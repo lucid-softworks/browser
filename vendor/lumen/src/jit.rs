@@ -336,6 +336,24 @@ pub struct JitCode {
     /// Whether any template reads `JitCtx::global_body` (free-name caches): frame setup skips
     /// the realm-global borrow otherwise.
     pub needs_global: bool,
+    /// Optional internal x64 entry for a guarded numeric expression. Owned by mem.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    pub(crate) numeric_entry: usize,
+    /// Pins the shared x64 leaf probes referenced by this code allocation.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    _prop_probes: Option<std::rc::Rc<x64::PropProbes>>,
+    /// Stable addresses referenced by the x64 array loop preheaders.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    _array_guards: Vec<Box<x64::array_loop::Guards>>,
 }
 
 impl JitCode {
@@ -496,6 +514,7 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::collection_insert::map_set as *const () as usize,
         crate::bytecode::collection_insert::set_add as *const () as usize,
         crate::bytecode::inline_closure::check_native as *const () as usize,
+        crate::bytecode::jit_poll as *const () as usize,
     ]
 }
 
@@ -665,7 +684,35 @@ pub const H_COLLECTION_LOOKUP: usize = 27;
 pub const H_COLLECTION_MAP_SET: usize = 28;
 pub const H_COLLECTION_SET_ADD: usize = 29;
 pub const H_INLINE_CLOSURE: usize = 30;
-pub const N_HELPERS: usize = 31;
+pub const H_POLL: usize = 31;
+pub const N_HELPERS: usize = 32;
+
+/// Mark destinations because comparison fusions can consume a conditional jump.
+/// Entry covers direct native calls, including recursion without a backwards branch.
+fn poll_sites(ops: &[crate::bytecode::Op], interruptible: bool) -> Vec<bool> {
+    use crate::bytecode::Op;
+    let mut sites = vec![false; ops.len()];
+    if interruptible && !ops.is_empty() {
+        // Entry is emitted separately before any whole-function optimization.
+        for (pc, op) in ops.iter().enumerate() {
+            match *op {
+                Op::Jump(t)
+                | Op::JumpIfFalse(t)
+                | Op::JumpIfFalsePeek(t)
+                | Op::JumpIfTruePeek(t)
+                | Op::JumpIfNotNullishPeek(t)
+                | Op::InlineGuard(_, t)
+                | Op::PushHandler(t)
+                    if t as usize <= pc =>
+                {
+                    sites[t as usize] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    sites
+}
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
@@ -1447,7 +1494,7 @@ mod asm {
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_exec_loop_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
@@ -1462,7 +1509,7 @@ fn regexp_exec_loop_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize
 }
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_literal_exec_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
@@ -1495,7 +1542,7 @@ fn regexp_literal_exec_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<us
 }
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_literal_replace_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
@@ -1517,7 +1564,7 @@ fn regexp_literal_replace_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option
 }
 
 #[cfg(all(
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_literal_match_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
@@ -1583,6 +1630,13 @@ pub fn compile(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(u32::MAX);
+    // Loop-spanning regions have private backedges that bypass bytecode labels.
+    let polls = poll_sites(ops, ilayout.interruptible);
+    let template_fast = if ilayout.interruptible {
+        template_fast & !(1 << 15)
+    } else {
+        template_fast
+    };
     // Complex regions can consume inline call setup. Numeric-only regions preserve it.
     let fast = if chunk.has_inline_closures() {
         template_fast & !(1 << 15)
@@ -1719,7 +1773,10 @@ pub fn compile(
             a.bind(write_fallback_labels[pc]);
             continue;
         }
-        if !chunk.has_inline_closures() {
+        if ilayout.interruptible && (pc == 0 || polls[pc]) {
+            emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+        }
+        if !ilayout.interruptible && !chunk.has_inline_closures() {
             mixed_loop::try_emit(
                 &mut a,
                 chunk,
@@ -1747,7 +1804,7 @@ pub fn compile(
         // the dense string range; a declined guard falls through to these untouched templates.
         // This must precede numeric-chain selection, which otherwise consumes the loop's
         // LoadLocal/Const/Lt header.
-        if let Some(exit) = regexp_exec_loop_exit(ops, pc) {
+        if let Some(exit) = regexp_exec_loop_exit(ops, pc).filter(|_| !ilayout.interruptible) {
             if std::env::var_os("LUMEN_JIT_REGIONLOG").is_some() {
                 eprintln!("[jit-region] head {pc}: regexp exec loop -> {exit}");
             }
@@ -2124,7 +2181,9 @@ pub fn compile(
             ) = (op, ops.get(pc + 1))
             {
                 let cond_pc = *cond_pc as usize;
-                if let Some(Op::JumpIfFalse(false_pc)) = ops.get(cond_pc) {
+                if let Some(Op::JumpIfFalse(false_pc)) =
+                    ops.get(cond_pc).filter(|_| !polls[cond_pc])
+                {
                     emit_eq_inline(
                         &mut a,
                         layout,
@@ -3769,7 +3828,26 @@ pub fn compile(
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 #[path = "jit_x64.rs"]
-mod x64;
+pub(crate) mod x64;
+
+/// The outer None keeps a pending chunk in the bytecode VM. An inner None
+/// permanently records an unsupported chunk. Forced-immediate JIT, small
+/// bodies and exceptionally large snapshots stay synchronous.
+pub(crate) fn compile_hot(
+    chunk: &Chunk,
+    layout: &crate::value::JitLayout,
+    ilayout: &crate::interpreter::InterpLayout,
+    _allow_background: bool,
+) -> Option<Option<JitCode>> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    if _allow_background && (128..=8192).contains(&chunk.jit_ops().len()) {
+        return x64::background::poll_or_start(chunk, layout, ilayout);
+    }
+    Some(compile(chunk, layout, ilayout))
+}
 
 #[cfg(all(
     target_arch = "x86_64",
@@ -4852,6 +4930,12 @@ fn emit_direct_call(
     a.str_imm(4, 19, cx_code_base);
     a.ldur(4, 31, 48);
     a.str_imm(4, 19, cx_pc_offsets);
+    // A return inside try can bypass PopHandler. Discard the callee's
+    // entries before restoring the caller's floor, or a later throw will
+    // interpret a callee catch PC against the caller's code. The entries
+    // are plain (u32, usize) pairs, so truncation needs no drops.
+    a.ldr_imm(4, 19, cx_floor);
+    a.str_imm(4, 19, handlers_len_off as u32);
     a.ldur(4, 31, 56);
     a.str_imm(4, 19, cx_floor);
     a.ldur(4, 31, 64);
@@ -7273,10 +7357,16 @@ fn emit_mirror_store(
         let i32_bit = asm::logical_imm_w(crate::value::MIRROR_ALL_I32 as u32).unwrap();
         a.logic_imm_w(0, 9, 13, i32_bit);
         a.cbz(9, false, i32_done);
+        // Stack stores keep the original double in d1, which the i32
+        // round-trip also uses. Compare against the original bits and
+        // restore them before writing the mirror (including -0 and NaN).
+        a.fmov_x_d(12, dv);
         a.fcvtzs_w_d(9, dv);
         a.scvtf_d_w(1, 9);
         a.fmov_x_d(9, 1);
-        a.fmov_x_d(12, dv);
+        if dv == 1 {
+            a.fmov_d_x(1, 12);
+        }
         a.cmp_reg_x(9, 12);
         a.b_cond(C_EQ, i32_done);
         let clear = asm::logical_imm_w(!(crate::value::MIRROR_ALL_I32 as u32)).unwrap();
@@ -10509,6 +10599,7 @@ fn plan_scheduler_handler_queue(
             || check_func.is_generator
             || check_func.is_async
             || check_func.params.len() != 2
+            || check_func.params.iter().any(|p| p.rest)
         {
             return None;
         }
@@ -10835,6 +10926,7 @@ fn plan_scheduler_handler_deliver(
         || check_func.is_generator
         || check_func.is_async
         || check_func.params.len() != 2
+        || check_func.params.iter().any(|p| p.rest)
     {
         return None;
     }
@@ -10935,6 +11027,7 @@ fn plan_scheduler_handler_deliver(
             || add_func.is_generator
             || add_func.is_async
             || add_func.params.len() != 1
+            || add_func.params.iter().any(|p| p.rest)
         {
             continue;
         }
@@ -22139,6 +22232,8 @@ pub fn run(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Abrupt> {
+    let params = chunk.prepare_parameters(i, args);
+    let args = params.as_ref();
     let env = chunk.jit_make_run_env(i, env, &this_val, args);
     let (mut slots, mut stack) = i.vm_pool.pop().unwrap_or_default();
     let (n_params, n_slots) = chunk.jit_frame();
@@ -22151,6 +22246,7 @@ pub fn run(
     for &s in chunk.jit_var_force_resets() {
         slots[s as usize] = Value::Undefined;
     }
+    drop(params);
     stack.clear();
     stack.reserve(code.max_stack);
 
@@ -22460,13 +22556,10 @@ pub(crate) unsafe fn run_moved_env(
     frame: (usize, usize),
 ) -> Result<Value, Abrupt> {
     let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
-    let activation = chunk.jit_make_run_env(i, unsafe { &*definition_env }, &this_val, args_ref);
-    let arguments = chunk.jit_arguments_slot().map(|slot| {
-        (
-            slot as usize,
-            Value::Obj(i.make_compiled_arguments_object(args_ref, &activation)),
-        )
-    });
+    let (activation, materialized) =
+        chunk.jit_prepare_moved_entry(i, unsafe { &*definition_env }, &this_val, args_ref);
+    // Only owned activation/materialized values survive here; the borrowed actual arguments
+    // can now be moved into the frame.
     unsafe {
         run_moved_inner(
             i,
@@ -22477,7 +22570,7 @@ pub(crate) unsafe fn run_moved_env(
             args,
             argc,
             frame,
-            arguments,
+            materialized,
         )
     }
 }
@@ -22501,9 +22594,10 @@ unsafe fn run_moved_inner(
     args: *mut Value,
     argc: usize,
     (n_params, n_slots): (usize, usize),
-    arguments: Option<(usize, Value)>,
+    materialized: Option<(usize, Value)>,
 ) -> Result<Value, Abrupt> {
     let seed = n_params.min(argc);
+    let materialized_slot = materialized.as_ref().map(|(slot, _)| *slot);
     // Frame memory: one fixed-size raw buffer from the freelist ([slots | operand stack]);
     // oversized frames use the legacy pooled-Vec pair. The buffer is a plain allocation (not a
     // bump arena), so parked coroutines holding frames on other threads can't be aliased.
@@ -22534,7 +22628,7 @@ unsafe fn run_moved_inner(
         for k in seed..n_slots {
             *(slots_ptr.add(k) as *mut u8) = 0;
         }
-        if let Some((slot, value)) = arguments {
+        if let Some((slot, value)) = materialized {
             if slot < seed {
                 std::ptr::drop_in_place(slots_ptr.add(slot));
             }
@@ -22542,7 +22636,7 @@ unsafe fn run_moved_inner(
         }
         for &s in chunk.jit_var_force_resets() {
             let s = s as usize;
-            if s < seed {
+            if s < seed || materialized_slot == Some(s) {
                 std::ptr::drop_in_place(slots_ptr.add(s));
                 slots_ptr.add(s).write(Value::Undefined);
             }

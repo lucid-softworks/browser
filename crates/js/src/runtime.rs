@@ -246,13 +246,15 @@ mod tests {
 mod cancellation_tests {
     use super::*;
     #[test]
-    fn deadline_stops_tree_walk_bytecode_calls_and_catch_loops() {
+    fn deadline_stops_tree_walk_hot_functions_calls_and_catch_loops() {
         std::thread::Builder::new()
             .stack_size(256 * 1024 * 1024)
             .spawn(|| {
                 for source in [
                     "while (true) {}",
                     "(function spin(){for (;;) {}})()",
+                    "function hot(n) { var i=0; while (i<n) i++; return i; }
+                     for (var k=0; k<100; k++) hot(k); hot(Infinity);",
                     "try { while(true) {} } catch(e) { while(true) {} } finally { while(true) {} }",
                     "(function spin(){while(true){ (()=>1)(); }})()",
                     "Array.prototype.indexOf.call({length: 9007199254740991}, 1)",

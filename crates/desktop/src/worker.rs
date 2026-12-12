@@ -525,24 +525,30 @@ mod tests {
 
     #[test]
     fn closing_a_tab_stops_its_running_javascript_thread() {
-        let worker = Worker::spawn(Arc::new(|| {})).unwrap();
-        assert!(worker.send(Command::Navigate("about:blank".into())));
-        assert!(worker.synchronize(Duration::from_secs(15)));
-        let mailbox = Arc::downgrade(&worker.mailbox);
-        assert!(worker.send(Command::Eval("for (;;) {}".into())));
-        // Let the worker enter the callback before closing it. The weak mailbox checks
-        // actual thread teardown, rather than merely a nonblocking Worker::drop.
-        std::thread::sleep(Duration::from_millis(100));
-        drop(worker);
-        let started = Instant::now();
-        while mailbox.strong_count() != 0 && started.elapsed() < Duration::from_secs(3) {
-            std::thread::sleep(Duration::from_millis(10));
+        for script in [
+            "for (;;) {}",
+            "function spin(n) { var i = 0; while (i < n) i++; return i; }
+             for (var k = 0; k < 100; k++) spin(k); spin(Infinity);",
+        ] {
+            let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+            assert!(worker.send(Command::Navigate("about:blank".into())));
+            assert!(worker.synchronize(Duration::from_secs(15)));
+            let mailbox = Arc::downgrade(&worker.mailbox);
+            assert!(worker.send(Command::Eval(script.into())));
+            // Let the worker enter the callback before closing it. The weak mailbox checks
+            // actual thread teardown, rather than merely a nonblocking Worker::drop.
+            std::thread::sleep(Duration::from_millis(100));
+            drop(worker);
+            let started = Instant::now();
+            while mailbox.strong_count() != 0 && started.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                mailbox.strong_count(),
+                0,
+                "closed tab thread is still alive"
+            );
         }
-        assert_eq!(
-            mailbox.strong_count(),
-            0,
-            "closed tab thread is still alive"
-        );
     }
 
     fn wait_for(worker: &Worker, predicate: impl Fn(&Snapshot) -> bool) -> Snapshot {
