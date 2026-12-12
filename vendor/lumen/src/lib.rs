@@ -26,6 +26,7 @@ mod ast;
 mod bigint;
 mod builtins;
 pub mod bytecode;
+mod compile_cache;
 mod coroutine;
 mod eval;
 pub mod execution;
@@ -139,7 +140,9 @@ pub enum Completion {
 /// A JavaScript engine instance: one realm (global object + intrinsics) that persists across
 /// [`eval`](Engine::eval) calls.
 pub struct Engine {
-    interp: Interp,
+    // Suspended coroutines retain an interpreter pointer across eval calls.
+    // Keep the allocation stable even when a caller moves its Engine.
+    interp: Box<Interp>,
 }
 
 impl Drop for Engine {
@@ -158,7 +161,7 @@ impl Engine {
     pub fn new() -> Engine {
         interpreter::sym_for_reset();
         Engine {
-            interp: Interp::new(),
+            interp: Box::new(Interp::new()),
         }
     }
 
@@ -215,7 +218,7 @@ impl Engine {
     /// original source; the resulting AST is otherwise identical to a parsed one, so execution
     /// is byte-for-byte the same.
     pub fn eval_snapshot(&mut self, bytes: &[u8], strict: bool) -> Result<Completion, ParseError> {
-        let body = snapshot::decode(bytes).map_err(|message| ParseError {
+        let body = snapshot::decode_eager(bytes).map_err(|message| ParseError {
             message,
             line: 0,
             at_eof: false,
@@ -350,6 +353,8 @@ impl Engine {
 /// published crate; it stabilizes together with the `lumen-host`/`lumen-runtime` crates.
 #[cfg(feature = "embed")]
 pub mod embed {
+    /// Decode the engine's internal string representation into JavaScript UTF-16 units.
+    pub use crate::jstr::units as string_utf16_units;
     pub use crate::host::{OpState, ResourceId, ResourceTable};
     /// The context a [`NativeFn`] receives: a curated view of the interpreter. Only the
     /// audited embedder-safe methods are `pub`; the rest of the interpreter is `pub(crate)`.

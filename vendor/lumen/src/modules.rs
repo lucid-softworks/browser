@@ -287,8 +287,9 @@ impl Interp {
             Some(s) => s,
             None => return Err(self.throw("TypeError", format!("module not found: {key}"))),
         };
-        let body =
-            crate::parser::parse_module(&src).map_err(|e| self.throw("SyntaxError", e.message))?;
+        let body = self
+            .parse_cached(&src, true)
+            .map_err(|e| self.throw("SyntaxError", e.message))?;
         let body = Rc::new(body);
 
         // Resolve every dependency specifier to a canonical key up front (fetching its source), so
@@ -1802,8 +1803,8 @@ pub(crate) fn body_has_tla(body: &[Stmt]) -> bool {
                         crate::ast::ForInit::Expr(e) => expr(e),
                     })
                     .unwrap_or(false)
-                    || test.as_ref().map(expr).unwrap_or(false)
-                    || update.as_ref().map(expr).unwrap_or(false)
+                    || test.as_deref().map(expr).unwrap_or(false)
+                    || update.as_deref().map(expr).unwrap_or(false)
                     || stmt(body)
             }
             Stmt::ForInOf {
@@ -1820,7 +1821,7 @@ pub(crate) fn body_has_tla(body: &[Stmt]) -> bool {
             } => {
                 block.iter().any(stmt)
                     || handler
-                        .as_ref()
+                        .as_deref()
                         .map(|(_, h)| h.iter().any(stmt))
                         .unwrap_or(false)
                     || finalizer

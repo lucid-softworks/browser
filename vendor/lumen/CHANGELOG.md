@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/lucid-softworks/lumen/compare/v0.1.4...v0.1.5) - 2026-12-12
+
+### Fixed
+
+- *(lumen)* suspend while closing for-await iterators ([#51](https://github.com/lucid-softworks/lumen/pull/51))
+- tail-call side effects, non-extensible array push, and nested async arrows ([#50](https://github.com/lucid-softworks/lumen/pull/50))
+- *(bytecode)* preserve arguments captured by arrow functions ([#49](https://github.com/lucid-softworks/lumen/pull/49))
+
+### Other
+
+- *(jit)* optimize x64 array loops, numeric inlining and object allocation ([#57](https://github.com/lucid-softworks/lumen/pull/57))
+- *(jit)* accelerate x64 calls, loops, property access and regex execution ([#56](https://github.com/lucid-softworks/lumen/pull/56))
+- speed up Vite builds and add a profiled Linux CLI build ([#55](https://github.com/lucid-softworks/lumen/pull/55))
+- reduce Vite startup overhead and add x64 JIT fast paths ([#54](https://github.com/lucid-softworks/lumen/pull/54))
+
+## [0.1.4](https://github.com/lucid-softworks/lumen/compare/v0.1.3...v0.1.4) - 2026-11-18
+
+### Added
+
+- *(lumen)* add default-on temporal feature
+
+### Other
+
+- *(jit)* inline numeric branch conditions
+- *(jit)* reuse cycle collector scratch buffers
+- *(lumen)* streamline exact name cache paths
+- *(jit)* scalar-replace dense call spreads
+- *(jit)* fast-path numeric modulo operations
+- *(lumen)* avoid fixed-width element write allocations
+- *(jit)* fast-path string operands in binary add
+- *(jit)* reuse numeric CFG array index conversions
+- *(jit)* skip impossible scheduler planner starts
+- *(lumen)* accelerate typed array numeric reads
+- *(lumen)* cache empty base-class construction
+- *(jit)* borrow local property receivers
+- *(jit)* skip non-loop region planning
+- *(lumen)* optimize repeated closure calls
+- *(lumen)* expand optimizing JIT coverage and runtime fast paths ([#20](https://github.com/lucid-softworks/lumen/pull/20))
+- *(lumen)* improve JIT and runtime performance ([#19](https://github.com/lucid-softworks/lumen/pull/19))
+
 ### Added
 
 - *(lumen)* gate the Temporal API behind a default-on `temporal` Cargo feature

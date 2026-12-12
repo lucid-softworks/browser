@@ -310,66 +310,48 @@ impl Binding {
     }
 }
 
-thread_local! {
-    /// Every Scope created on this thread, weakly — the cycle collector's scope snapshot
-    /// (mirrors `value::GC_REGISTRY` for objects).
-    static SCOPE_REGISTRY: RefCell<Rc<RefCell<Vec<std::rc::Weak<RefCell<Scope>>>>>> =
-        RefCell::new(Rc::new(RefCell::new(Vec::new())));
-}
-
-fn with_scope_registry<T>(f: impl FnOnce(&RefCell<Vec<std::rc::Weak<RefCell<Scope>>>>) -> T) -> T {
-    let registry = SCOPE_REGISTRY.with(|r| r.borrow().clone());
-    f(&registry)
-}
-
-pub(crate) struct CoroutineThreadState {
-    gc: Rc<crate::value::GcState>,
+pub(crate) struct CoroutineSymbols {
     symbols: Rc<RefCell<HashMap<String, Rc<crate::value::SymbolData>>>>,
-    scopes: Rc<RefCell<Vec<std::rc::Weak<RefCell<Scope>>>>>,
 }
 
-impl CoroutineThreadState {
+impl CoroutineSymbols {
     pub(crate) fn capture() -> Self {
         Self {
             symbols: SYM_FOR.with(|r| r.borrow().clone()),
-            gc: crate::value::gc_thread_state(),
-            scopes: SCOPE_REGISTRY.with(|r| r.borrow().clone()),
         }
     }
 
     pub(crate) fn replace(self) -> Self {
         Self {
             symbols: SYM_FOR.with(|r| r.replace(self.symbols)),
-            gc: crate::value::replace_gc_thread_state(self.gc),
-            scopes: SCOPE_REGISTRY.with(|r| r.replace(self.scopes)),
         }
     }
 }
 
 fn register_scope(e: &Env) {
-    with_scope_registry(|r| r.borrow_mut().push(Rc::downgrade(e)));
+    crate::value::with_scope_registry(|r| r.borrow_mut().push(Rc::downgrade(e)));
 }
 
-/// Registered scope entries (live + not-yet-purged dead weaks) on this thread.
+/// Registered scope entries (live + not-yet-purged dead weaks) in the active heap.
 fn scope_registry_len() -> usize {
-    with_scope_registry(|r| r.borrow().len())
+    crate::value::with_scope_registry(|r| r.borrow().len())
 }
 
 /// Purge dead weak entries, returning the live count. A dead `Weak` still pins its `RcBox`
 /// allocation, so an interpreter that churns through scopes without allocating many objects
 /// (which is what arms the main GC) must prune on scope volume too — see `gc_check`.
 fn scope_registry_prune() -> usize {
-    with_scope_registry(|r| {
+    crate::value::with_scope_registry(|r| {
         let mut reg = r.borrow_mut();
         reg.retain(|w| w.strong_count() > 0);
         reg.len()
     })
 }
 
-/// The live scopes on this thread (purging dead weak entries as it goes).
+/// The live scopes in the active heap (purging dead weak entries as it goes).
 fn scope_snapshot_into(live: &mut Vec<Env>) {
     live.clear();
-    with_scope_registry(|r| {
+    crate::value::with_scope_registry(|r| {
         let mut reg = r.borrow_mut();
         live.reserve(reg.len());
         reg.retain(|w| match w.upgrade() {
@@ -836,8 +818,6 @@ struct GcScratch {
     sidx: crate::fasthash::FastMap<usize, usize>,
     s_internal: Vec<u32>,
     s_mark: Vec<bool>,
-    object_refs: Vec<Gc>,
-    scope_refs: Vec<Env>,
     stack: Vec<Gc>,
     sstack: Vec<Env>,
 }
@@ -849,8 +829,6 @@ impl GcScratch {
         self.sidx.clear();
         self.s_internal.clear();
         self.s_mark.clear();
-        self.object_refs.clear();
-        self.scope_refs.clear();
         self.stack.clear();
         self.sstack.clear();
     }
@@ -882,6 +860,7 @@ pub struct Interp {
     pub(crate) tier: crate::bytecode::Tier,
     /// Calls before an eligible function tier-ups to bytecode (env `LUMEN_TIER_THRESHOLD`).
     pub(crate) tier_threshold: u32,
+    pub(crate) compile_cache: Option<crate::compile_cache::CompileCache>,
     /// Recycled (slots, operand stack) buffers for bytecode-VM activations, so a hot call tree
     /// doesn't allocate two `Vec`s per call (see `bytecode::run`).
     pub(crate) vm_pool: Vec<(Vec<Value>, Vec<Value>)>,
@@ -1575,6 +1554,7 @@ impl Interp {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8),
+            compile_cache: None,
             vm_pool: Vec::new(),
             stub_cache: vec![std::cell::RefCell::new(StubEntry::default()); STUB_CACHE_SIZE],
             frame_pool: FramePool(Vec::new()),
@@ -2327,6 +2307,34 @@ impl Interp {
         &mut self.host_state
     }
 
+    /// Enable an optional per-engine source-validated parse cache. Cache I/O failures after
+    /// initialization fall back to parsing; they never change JavaScript execution.
+    pub fn enable_compile_cache(
+        &mut self,
+        directory: &std::path::Path,
+    ) -> std::io::Result<std::path::PathBuf> {
+        if self.compile_cache.is_none() {
+            self.compile_cache = Some(crate::compile_cache::CompileCache::new(directory)?);
+        }
+        Ok(self.compile_cache.as_ref().unwrap().directory().to_owned())
+    }
+
+    /// The active build-specific directory, or None when caching is disabled.
+    pub fn compile_cache_directory(&self) -> Option<&std::path::Path> {
+        self.compile_cache.as_ref().map(|cache| cache.directory())
+    }
+
+    pub(crate) fn parse_cached(
+        &self,
+        source: &str,
+        module: bool,
+    ) -> Result<Vec<crate::ast::Stmt>, crate::parser::ParseError> {
+        match &self.compile_cache {
+            Some(cache) => cache.parse(source, module),
+            None => crate::compile_cache::parse(source, module),
+        }
+    }
+
     /// Shorthand for `op_state().get_mut::<T>()`.
     pub fn host_mut<T: std::any::Any>(&mut self) -> Option<&mut T> {
         self.host_state.get_mut()
@@ -2509,6 +2517,18 @@ impl Interp {
     /// handled by routing to their wrapper prototype (and string index/length specially). The
     /// receiver defaults to `base`.
     pub fn get_member(&mut self, base: &Value, key: &str) -> Result<Value, Abrupt> {
+        // Own data reads on ordinary objects need neither a receiver clone nor the
+        // side-table/prototype walk. The same per-object guard protects property ICs.
+        if let Value::Obj(object) = base {
+            let object = object.borrow();
+            if object.ic_plain.get() && matches!(object.exotic, Exotic::None | Exotic::Array) {
+                if let Some(property) = object.props.get(key) {
+                    if !property.accessor() {
+                        return Ok(property.value());
+                    }
+                }
+            }
+        }
         self.get_member_recv(base, key, base.clone())
     }
 
@@ -3281,8 +3301,8 @@ impl Interp {
         // Fill: prove the whole chain compatible with creating an own property. An inherited
         // writable data property is compatible too: OrdinarySet creates on the receiver in that
         // case. Accessors and non-writable data still reject. Each visited hop is marked as a
-        // live prototype so any later structural/descriptor change bumps the epoch; proto swaps
-        // and defineProperty bump it globally.
+        // live prototype so any later structural/descriptor change bumps the epoch; prototype
+        // swaps invalidate all proofs because they can change which objects are visited.
         let recv_shape = b.props.shape();
         let mut cur = b.proto.clone();
         {
@@ -4494,35 +4514,34 @@ impl Interp {
     /// This needs no root enumeration, so it is safe to run in the middle of evaluation.
     /// The scopes `o` refers to: a user function's closure environment, a mapped `arguments`
     /// object's aliased parameter scope, and a class constructor's field-initializer environment.
-    fn obj_scope_refs_into(&self, o: &Gc, out: &mut Vec<Env>) {
-        out.clear();
+    fn visit_scope_edges(&self, o: &Gc, mut visit: impl FnMut(&Env)) {
         if let Callable::User(user) = &o.borrow().call {
-            out.push(user.env.clone());
+            visit(&user.env);
         }
         let ptr = Rc::as_ptr(o) as usize;
         if let Some(bindings) = self.module_ns.get(&ptr) {
             for binding in bindings.values() {
                 if let crate::modules::NsBinding::Live(env, _) = binding {
-                    out.push(env.clone());
+                    visit(env);
                 }
             }
         }
         if let Some((env, _)) = self.mapped_arguments.get(&ptr) {
-            out.push(env.clone());
+            visit(env);
         }
         if let Some(ci) = self.class_info.get(&ptr) {
-            out.push(ci.field_env.clone());
+            visit(&ci.field_env);
         }
     }
 
     /// Heap values in pointer-keyed side tables are edges of their owning object, not
     /// permanent external roots. Include them in both reference counting and tracing.
-    fn object_refs_for_gc(&self, object: &Gc, refs: &mut Vec<Gc>, counting: bool) {
-        crate::value::gc_edges::object_refs_into(object, refs);
+    fn visit_object_edges(&self, object: &Gc, counting: bool, mut visit: impl FnMut(&Gc)) {
+        crate::value::gc_edges::visit(object, &mut visit);
         let ptr = Rc::as_ptr(object) as usize;
         let mut add = |value: &Value| {
             if let Value::Obj(o) = value {
-                refs.push(o.clone());
+                visit(o);
             }
         };
         if let Some(bindings) = self.module_ns.get(&ptr) {
@@ -4637,22 +4656,16 @@ impl Interp {
                 b.gc_internal.set(b.gc_internal.get() + 1);
             }
         }
-        let object_refs = &mut scratch.object_refs;
-        let scope_refs = &mut scratch.scope_refs;
-        object_refs.clear();
-        scope_refs.clear();
         for o in live {
-            self.object_refs_for_gc(o, object_refs, true);
-            for p in object_refs.drain(..) {
+            self.visit_object_edges(o, true, |p| {
                 let pb = p.borrow();
                 pb.gc_internal.set(pb.gc_internal.get() + 1);
-            }
-            self.obj_scope_refs_into(o, scope_refs);
-            for e in scope_refs.drain(..) {
-                if let Some(&k) = sidx.get(&(Rc::as_ptr(&e) as usize)) {
+            });
+            self.visit_scope_edges(o, |e| {
+                if let Some(&k) = sidx.get(&(Rc::as_ptr(e) as usize)) {
                     s_internal[k] += 1;
                 }
-            }
+            });
         }
         for e in scopes {
             let b = e.borrow();
@@ -4811,22 +4824,19 @@ impl Interp {
         // Mark everything reachable from the roots, across both node types.
         loop {
             if let Some(o) = stack.pop() {
-                self.object_refs_for_gc(&o, object_refs, false);
-                for p in object_refs.drain(..) {
-                    if !p.borrow().gc_mark.get() {
-                        p.borrow().gc_mark.set(true);
-                        stack.push(p);
+                self.visit_object_edges(&o, false, |p| {
+                    if !p.borrow().gc_mark.replace(true) {
+                        stack.push(p.clone());
                     }
-                }
-                self.obj_scope_refs_into(&o, scope_refs);
-                for e in scope_refs.drain(..) {
-                    if let Some(&k) = sidx.get(&(Rc::as_ptr(&e) as usize)) {
+                });
+                self.visit_scope_edges(&o, |e| {
+                    if let Some(&k) = sidx.get(&(Rc::as_ptr(e) as usize)) {
                         if !s_mark[k] {
                             s_mark[k] = true;
-                            sstack.push(e);
+                            sstack.push(e.clone());
                         }
                     }
-                }
+                });
                 continue;
             }
             if stack.is_empty() && sstack.is_empty() {
@@ -5802,10 +5812,14 @@ impl Interp {
                     let l = interp_layout(self);
                     self.interp_layout.set(l);
                 }
-                let _ = chunk.jit.set(
-                    crate::jit::compile(chunk, &layout, &self.interp_layout.get())
-                        .map(std::rc::Rc::new),
-                );
+                if let Some(code) = crate::jit::compile_hot(
+                    chunk,
+                    &layout,
+                    &self.interp_layout.get(),
+                    self.tier_threshold != 0 && func.calls.get() > self.tier_threshold,
+                ) {
+                    let _ = chunk.jit.set(code.map(Rc::new));
+                }
             }
             if let Some(Some(code)) = chunk.jit.get() {
                 jit_code = Some(code.clone());
@@ -6184,6 +6198,79 @@ impl Interp {
         }
     }
 
+    /// Commit a validated initializer on a fresh instance. The plan assigns
+    /// each argument at most once. On return all argument owners are consumed.
+    unsafe fn initialize_fields(
+        &self,
+        this: &Gc,
+        args: *mut Value,
+        argc: usize,
+        initializer_chunk: &crate::bytecode::Chunk,
+        plan: &crate::bytecode::InitializerPlan,
+        final_shape: u32,
+    ) {
+        let mut object = this.borrow_mut();
+        for field in 0..plan.len() {
+            let (slot, default, name, _) = initializer_chunk.jit_initializer_field(plan, field);
+            let value = if slot < argc {
+                let arg = unsafe { args.add(slot) };
+                if default.is_some() && !self.to_boolean(unsafe { &*arg }) {
+                    default.expect("default checked").clone()
+                } else {
+                    let value = unsafe { arg.read() };
+                    unsafe { arg.write(Value::Undefined) };
+                    value
+                }
+            } else {
+                default.cloned().unwrap_or(Value::Undefined)
+            };
+            object
+                .props
+                .append_proven_plain(name.clone(), Property::plain(value));
+        }
+        object.props.finish_proven_plain_shape(final_shape);
+        drop(object);
+        for k in 0..argc {
+            unsafe {
+                std::ptr::drop_in_place(args.add(k));
+            }
+        }
+    }
+
+    /// A forwarded constructor with a warmed, side-effect-free field plan
+    /// needs no physical frame. Recheck both live property paths and pinned
+    /// identities. Any miss leaves the fresh instance and arguments untouched.
+    unsafe fn cached_initializer(
+        &self,
+        chunk: &crate::bytecode::Chunk,
+        this: &Gc,
+        proto_ptr: usize,
+        args: *mut Value,
+        argc: usize,
+    ) -> Option<()> {
+        let epoch = crate::value::proto_epoch();
+        if epoch == u32::MAX || self.depth > MAX_EVAL_DEPTH - 2 {
+            return None;
+        }
+        let (name, init_cache, apply_cache) = chunk.jit_arguments_apply_forwarder()?;
+        let Value::Obj(init) = self.ic_shape_probe(Rc::as_ptr(this), name, init_cache.get())?
+        else {
+            return None;
+        };
+        let Value::Obj(apply) =
+            self.ic_shape_probe(Rc::as_ptr(&init), "apply", apply_cache.get())?
+        else {
+            return None;
+        };
+        let runtime = chunk.jit_forwarder_runtime(&init, Rc::as_ptr(&apply) as usize)?;
+        let plan = runtime.jit_initializer_plan()?;
+        let shapes = plan.cached_shapes(epoch, proto_ptr, 0)?;
+        unsafe {
+            self.initialize_fields(this, args, argc, &runtime, plan, shapes[plan.len() - 1]);
+        }
+        Some(())
+    }
+
     /// Execute `this.<initializer>.apply(this, arguments);` by forwarding the constructor's
     /// still-owned argument frame directly. The synthetic depth/gc step represents the elided
     /// native `Function.prototype.apply` call; the initializer's own call performs its normal
@@ -6280,7 +6367,7 @@ impl Interp {
                         if let Some(runtime) = &runtime {
                             chunk.cache_jit_forwarder_runtime(
                                 initializer_obj,
-                                apply_ptr,
+                                apply_obj,
                                 runtime.clone(),
                             );
                         }
@@ -6356,30 +6443,16 @@ impl Interp {
                 .jit_initializer_plan()
                 .expect("initializer plan checked above");
             chunk.note_forwarded_capacity(plan.len());
-            let mut object = this.borrow_mut();
-            for field in 0..plan.len() {
-                let (slot, default, name, _) = initializer_chunk.jit_initializer_field(plan, field);
-                let value = if slot < argc {
-                    let arg = unsafe { args.add(slot) };
-                    if default.is_some() && !self.to_boolean(unsafe { &*arg }) {
-                        default.expect("default checked").clone()
-                    } else {
-                        let value = unsafe { arg.read() };
-                        unsafe { arg.write(Value::Undefined) };
-                        value
-                    }
-                } else {
-                    default.cloned().unwrap_or(Value::Undefined)
-                };
-                object
-                    .props
-                    .append_proven_plain(name.clone(), Property::plain(value));
+            unsafe {
+                self.initialize_fields(
+                    this,
+                    args,
+                    argc,
+                    initializer_chunk,
+                    plan,
+                    shapes[plan.len() - 1],
+                );
             }
-            object
-                .props
-                .finish_proven_plain_shape(shapes[plan.len() - 1]);
-            drop(object);
-            drop_args();
             return Some(Ok(Value::Undefined));
         }
 
@@ -6569,7 +6642,6 @@ impl Interp {
         };
         let proto_ptr = Rc::as_ptr(&proto) as usize;
         let this = crate::value::Object::new_with_capacity(Some(proto), instance_capacity);
-        let this_val = Value::Obj(this.clone());
         // --- committed: identical shape to call_jit_cached's committed path ---
         self.depth += 1;
         if self.depth > MAX_EVAL_DEPTH {
@@ -6671,9 +6743,16 @@ impl Interp {
                     }
                 }
                 self.depth -= 1;
-                return Some(Ok(this_val));
+                return Some(Ok(Value::Obj(this)));
             }
         }
+        if arguments_apply_forwarder
+            && unsafe { self.cached_initializer(chunk, &this, proto_ptr, args, argc) }.is_some()
+        {
+            self.depth -= 1;
+            return Some(Ok(Value::Obj(this)));
+        }
+        let this_val = Value::Obj(this.clone());
         let saved_ctor = std::mem::replace(&mut self.constructing, false);
         // The body runs with new.target = the callee (what the layered path's pending-new-target
         // handoff produces for `new F()`); compiled chunks can't read it directly, but natives
@@ -7340,7 +7419,19 @@ impl Interp {
         // EvalDeclarationInstantiation conflict). For an ordinary async function this abrupt
         // completion rejects the returned promise rather than throwing synchronously; every other
         // kind of function (including async *generators*) throws synchronously.
-        let bind_result = self.bind_params(&func.params, args, &scope);
+        // The VM initializes parameters itself. Binding them here as well would evaluate default
+        // expressions twice (and give captured defaults a different object). Keep closures under
+        // `with` on the tree-walker, just as the synchronous compiled path does.
+        let async_chunk = if func.is_async && !func.is_generator && !scope.borrow().under_with {
+            self.async_vm_chunk(func)
+        } else {
+            None
+        };
+        let bind_result = if async_chunk.is_some() {
+            Ok(())
+        } else {
+            self.bind_params(&func.params, args, &scope)
+        };
 
         // With parameter expressions, the body runs in a fresh variable environment below the
         // parameter scope; a `var` sharing a parameter's name starts with that parameter's value.
@@ -7369,7 +7460,7 @@ impl Interp {
                 self.reject_promise(&promise, reason);
                 return Ok(promise);
             }
-            let r = self.run_async(func, &body, param_seed, args);
+            let r = self.run_async(func, &body, param_seed, args, async_chunk);
             self.strict = saved_strict;
             self.new_target = saved_new_target;
             self.in_field_init_code = saved_field_init;
@@ -7398,13 +7489,7 @@ impl Interp {
         }
 
         // Hoist `var`/function declarations into the function scope before executing the body.
-        // ("arguments" joins the blocked names: an Annex B block function of that name would
-        // clash with the arguments object, so it is not var-hoisted.)
-        let mut param_names = param_bound_names(&func.params);
-        if !func.is_arrow {
-            param_names.push("arguments".to_string());
-        }
-        self.hoist_fn_body(func, &body, &param_names);
+        self.hoist_fn_body(func, &body);
         if let Some(ps) = &param_seed {
             self.seed_param_vars(ps, &body);
         }
@@ -7513,11 +7598,7 @@ impl Interp {
             // (it can leak back to `true` across a `yield`/`await` resume) so a return here can't be
             // parked as a pending tail call that nothing runs. See the note in `run_async`.
             let saved_tco = std::mem::replace(&mut i.tco_ok, false);
-            let mut pn = param_bound_names(&func.params);
-            if !func.is_arrow {
-                pn.push("arguments".to_string());
-            }
-            i.hoist(&func.body, &scope, &pn);
+            i.hoist_fn_body(&func, &scope);
             if let Some(ps) = &param_seed {
                 i.seed_param_vars(ps, &scope);
             }
@@ -7574,23 +7655,16 @@ impl Interp {
         Ok(obj)
     }
 
-    /// Start an async function: spawn its coroutine, return a promise that settles when the body
-    /// finishes. Each `await` parks the coroutine; a microtask resumes it once the awaited value
-    /// settles.
-    /// The compiled chunk for an async function if it should run on the bytecode VM: the bytecode
-    /// tier is on and the body has been called past the tier threshold and fits the VM subset.
-    /// Mirrors the sync-call tiering in `call_inner`.
+    /// Compile async bodies on their first call when the bytecode tier is enabled. Unlike a
+    /// synchronous interpreted call, the async fallback needs an OS-thread coroutine and channel
+    /// handoffs at each await; even a one-shot body benefits from VM suspension. Unsupported bodies
+    /// cache the failed compilation and continue through the tree-walker fallback.
     fn async_vm_chunk(&self, func: &Rc<Function>) -> Option<Rc<crate::bytecode::Chunk>> {
         if matches!(self.tier, crate::bytecode::Tier::Interp) {
             return None;
         }
         if func.code.get().is_none() {
-            let n = func.calls.get().saturating_add(1);
-            func.calls.set(n);
-            // Loop-bearing bodies compile on first call, like the sync path.
-            if n > self.tier_threshold || func.scan_flags() & crate::ast::SCAN_HAS_LOOP != 0 {
-                let _ = func.code.set(crate::bytecode::compile(func));
-            }
+            let _ = func.code.set(crate::bytecode::compile(func));
         }
         match func.code2.get().or_else(|| func.code.get()) {
             Some(Some(chunk)) => Some(chunk.clone()),
@@ -7604,11 +7678,12 @@ impl Interp {
         scope: &Env,
         param_seed: Option<Env>,
         args: &[Value],
+        chunk: Option<Rc<crate::bytecode::Chunk>>,
     ) -> Result<Value, Abrupt> {
         // Fast path: an async body that compiles runs on the bytecode VM, suspending at each `await`
         // without an OS-thread coroutine (see `bytecode::VmCoro`). Params seed straight into slots
         // from `args`; the activation scope is only the root for free-name resolution.
-        let coro = if let Some(chunk) = self.async_vm_chunk(func) {
+        let coro = if let Some(chunk) = chunk {
             let this_val = if chunk.uses_this() {
                 self.get_var("this", scope)?
             } else {
@@ -7661,11 +7736,7 @@ impl Interp {
             // off before *each* statement rather than just once — a `return` reads `tco_ok` at its
             // very start, so this makes the body's own returns take the ordinary path.
             let saved_tco = std::mem::replace(&mut i.tco_ok, false);
-            let mut pn = param_bound_names(&func.params);
-            if !func.is_arrow {
-                pn.push("arguments".to_string());
-            }
-            i.hoist(&func.body, &scope, &pn);
+            i.hoist_fn_body(&func, &scope);
             if let Some(ps) = &param_seed {
                 i.seed_param_vars(ps, &scope);
             }
@@ -7885,15 +7956,11 @@ impl Interp {
 
     /// A `{ value, done }` iterator-result object.
     pub(crate) fn iter_result_obj(&mut self, value: Value, done: bool) -> Value {
-        let o = self.new_object();
-        {
-            let mut b = o.borrow_mut();
-            b.props
-                .insert("value", Property::data(value, true, true, true));
-            b.props
-                .insert("done", Property::data(Value::Bool(done), true, true, true));
-        }
-        Value::Obj(o)
+        Value::Obj(Object::new_with_parts(
+            Some(self.object_proto.clone()),
+            Props::iterator_result(value, done),
+            Exotic::None,
+        ))
     }
 
     fn make_async_gen_reaction(&mut self, key: usize, r: &Value, fulfil: bool) -> Value {
@@ -8434,26 +8501,29 @@ impl Interp {
 
     /// [`Self::hoist`] for a function body, with the hoisting plan cached on the [`Function`]
     /// (the body and parameter names never change, so the plan is computed once per function).
-    pub(crate) fn hoist_fn_body(
-        &mut self,
-        func: &Rc<Function>,
-        scope: &Env,
-        param_blocked: &[String],
-    ) {
+    pub(crate) fn hoist_fn_body(&mut self, func: &Rc<Function>, scope: &Env) {
         let strict = self.strict;
-        let cached = func.hoist.get_or_init(|| {
-            (
-                strict,
-                Rc::new(collect_hoist_ops(&func.body, strict, param_blocked)),
-            )
-        });
+        let make_plan = || {
+            // These names only affect sloppy Annex B promotion. Derive them once with the
+            // plan, not on every activation that replays it. "arguments" blocks promotion
+            // in ordinary functions, while arrows inherit their enclosing binding.
+            let mut blocked = Vec::new();
+            if !strict {
+                blocked = param_bound_names(&func.params);
+                if !func.is_arrow {
+                    blocked.push("arguments".to_string());
+                }
+            }
+            collect_hoist_ops(&func.body, strict, &blocked)
+        };
+        let cached = func.hoist.get_or_init(|| (strict, Rc::new(make_plan())));
         if cached.0 == strict {
             let ops = cached.1.clone();
             self.apply_hoist_ops(&ops, scope);
         } else {
             // Strictness differs from the cached computation (shouldn't happen — a function's
             // strictness is fixed at parse) — fall back to an uncached walk.
-            let ops = collect_hoist_ops(&func.body, strict, param_blocked);
+            let ops = make_plan();
             self.apply_hoist_ops(&ops, scope);
         }
     }
@@ -8648,7 +8718,7 @@ fn collect_hoist_stmt(stmt: &Stmt, out: &mut Vec<HoistOp>) {
             for s in block {
                 collect_hoist_stmt(s, out);
             }
-            if let Some((_, h)) = handler {
+            if let Some((_, h)) = handler.as_deref() {
                 for s in h {
                     collect_hoist_stmt(s, out);
                 }
@@ -8784,7 +8854,7 @@ fn collect_annexb_funcs(
                 }
                 blocked.truncate(blocked.len() - pushed);
             }
-            if let Some((param, h)) = handler {
+            if let Some((param, h)) = handler.as_deref() {
                 // A destructuring catch parameter blocks same-named function hoisting out of
                 // the handler; a simple `catch (f)` does not (the B.3.5 legacy var exemption).
                 let mut added = block_lexical_names(h);

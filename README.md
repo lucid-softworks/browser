@@ -52,7 +52,7 @@ cargo test --workspace --exclude browser-desktop
 ```
 
 Page scripts, DOM bindings, modules, workers, and iframe realms use our
-[Lumen JavaScript engine](https://github.com/lucid-softworks/lumen), pinned in `Cargo.lock`.
+[Lumen JavaScript engine](https://github.com/lucid-softworks/lumen), vendored with [browser patches](vendor/lumen/README.browser.md).
 No V8 library is needed. Run the browser binding tests with `cargo test -p js --locked`.
 
 ### Desktop app (Windows, Linux, macOS)
