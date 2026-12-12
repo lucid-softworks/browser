@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     # Only this job compiles Rust; the WPT matrix consumes its uploaded binary.
     env:
-      # Match release CI's Rust environment to reuse compatible compiler outputs.
+      # Populate the WebDriver cache used by both PR smoke jobs.
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
       CARGO_INCREMENTAL: 0
@@ -63,6 +63,7 @@ jobs:
         with:
           version: '2.1.1'
           cache-key-prefix: kache-release
+          cache-executables: true
           max-size: '2GiB'
           pr-comment: false
       - name: Build WebDriver server

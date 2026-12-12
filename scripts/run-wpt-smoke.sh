@@ -13,8 +13,9 @@ cd "$ROOT"
 rm -f "$OUT/report.json" "$OUT/run.json" "$OUT/raw.log" "$OUT/harness.log"
 mapfile -t tests < <(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' tools/wpt/smoke-tests.txt)
 code=0
+# Queue files individually so long-running worker tests can run concurrently.
 timeout --kill-after=15s "${WPT_SMOKE_TIMEOUT:-900}" scripts/run-wpt.sh "${tests[@]}" -- \
-  --test-types=testharness --processes=1 --timeout-multiplier=1 \
+  --test-types=testharness --fully-parallel --processes="${WPT_SMOKE_PROCESSES:-4}" --timeout-multiplier=1 \
   --log-wptreport="$OUT/report.json" --log-raw="$OUT/raw.log" \
   > "$OUT/harness.log" 2>&1 || code=$?
 python3 - "$OUT/run.json" "$ENGINE_REVISION" "$(git -C wpt rev-parse HEAD)" "$code" "${tests[@]}" <<'PY'
