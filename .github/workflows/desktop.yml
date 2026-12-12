@@ -17,7 +17,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # CI restores compiler outputs through Kache instead of retaining incremental state.
+  # Both caches reuse non-incremental compiler outputs.
   CARGO_INCREMENTAL: 0
 
 jobs:
@@ -50,8 +50,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.99.1'
+      # Reuse Cargo's compiled dependencies directly on macOS. A cold PR
+      # can populate its own archive for subsequent pushes and reruns.
+      - &mac-cache
+        name: Cache macOS dependencies
+        if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.platform }}-${{ github.job == 'package' && github.event_name == 'pull_request' && 'preview' || 'default' }}
+          cache-bin: false
       - &cache
         name: Cache Rust compilations
+        if: runner.os != 'macOS'
         uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
           version: '2.1.1'
@@ -66,7 +76,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers fonts-dejavu-core
+      - name: Test engine and desktop integration on macOS
+        if: runner.os == 'macOS'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        # Keep some interpreter optimization for the JS-heavy suites.
+        run: cargo test --locked --workspace --config profile.test.package.lumen.opt-level=1
       - name: Test engine and desktop integration
+        if: runner.os != 'macOS'
         run: cargo test --locked --workspace
 
   package:
@@ -76,14 +93,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - *toolchain
+      - *mac-cache
       - *cache
       - *linux-libraries
       # This also builds the FFI libraries and WebDriver previously built in CI.
       - name: Build release workspace including desktop
         if: runner.os == 'Linux'
         run: cargo build --locked --workspace --release
+      # PR installers exercise the same native packaging and launch checks.
+      # Keep the full release profile for main, tags and manual builds.
+      - name: Build macOS PR executable
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+        run: cargo build --locked --release -p browser-desktop
       - name: Build desktop executable
-        if: runner.os != 'Linux'
+        if: runner.os == 'Windows' || (runner.os == 'macOS' && github.event_name != 'pull_request')
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: cargo build --locked --release -p browser-desktop

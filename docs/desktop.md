@@ -117,8 +117,13 @@ Linux, Apple Silicon macOS, and Intel macOS. It runs on PRs, every push to `main
 and manual dispatch. Workspace tests and release packaging run in parallel on each platform.
 Check both jobs before using a build, since an artifact can be uploaded while tests are still
 running. macOS jobs create and verify an app bundle and a drag-to-Applications
-DMG; Windows and Linux jobs upload portable executables. These build checks do not
-replace manual checks of windowing, GPU drivers, input methods, and display scaling on each
+DMG. Windows and Linux jobs upload portable executables.
+
+macOS PR installers use the release profile with optimization level 1 and link-time
+optimization disabled. Use a manual build of the same commit for performance measurements.
+Manual, main and tagged builds retain optimization level 3 and thin LTO.
+
+These build checks do not replace manual checks of windowing, GPU drivers, input methods, and display scaling on each
 OS. macOS packaging verifies the executable architecture, bundle metadata, ad-hoc signature,
 and disk-image integrity on native runners. It then mounts the finished image read-only,
 checks the Finder layout and Applications shortcut, and verifies/launches a copy of the app
