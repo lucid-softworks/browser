@@ -938,7 +938,10 @@ impl Regex {
     /// Whole-match-only search for operations whose JavaScript result is dead. Capture groups
     /// can be recovered lazily if a legacy RegExp static is subsequently observed.
     pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Option<(usize, usize)> {
-        let search = || self.exec_text_shared(text, start).and_then(|captures| captures[0]);
+        let search = || {
+            self.exec_text_shared(text, start)
+                .and_then(|captures| captures[0])
+        };
         if start != 0 || self.literal_ascii.is_some() {
             return search();
         }

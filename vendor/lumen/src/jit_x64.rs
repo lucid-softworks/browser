@@ -19,12 +19,12 @@ mod fast_paths;
 mod names;
 #[path = "jit/x64/numeric_call.rs"]
 mod numeric_call;
-#[path = "jit/x64/ssa.rs"]
-mod ssa;
 #[path = "jit/x64/numeric_loop.rs"]
 mod numeric_loop;
 #[path = "jit/x64/predicates.rs"]
 mod predicates;
+#[path = "jit/x64/ssa.rs"]
+mod ssa;
 
 use super::{
     sys, JitCode, COND_PEEK_TRUTHY, COND_POP_TRUTHY, H_ADD_STRINGS, H_CALL, H_CALL_HIT, H_COND,
@@ -982,6 +982,7 @@ fn emit_set_elem_local_number(
     a.bytes(&[0x4d, 0x8b, 0x93]); // r10=entries.data
     a.bytes(&entries.to_le_bytes());
     a.bytes(&[0x4d, 0x01, 0xc2]); // r10=entry
+
     // MIRROR_OK|NO_HOLES proves every covered property is writable numeric data.
     // No allocation, JS call or fallible guard occurs between this point and commit.
     a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x8a]);

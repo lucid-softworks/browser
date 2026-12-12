@@ -49,8 +49,8 @@ fn numeric_element_stores_keep_properties_and_mirrors_coherent() {
             'passed'
         "#, false).unwrap();
         match result {
-            Completion::Value(v) => assert_eq!(v,"passed","{tier:?}"),
-            Completion::Throw{name,message} => panic!("{tier:?}: {name}: {message}"),
+            Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
         }
     }
 }
