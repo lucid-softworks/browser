@@ -9,6 +9,7 @@ on:
       - 'Cargo.lock'
       - 'tools/wpt/**'
       - 'scripts/*wpt*'
+      - '.github/actions/finish-cargo/**'
       - '.github/workflows/wpt-smoke.yml'
   workflow_dispatch:
     inputs:
@@ -77,9 +78,14 @@ jobs:
             gunzip -f "$RUNNER_TEMP/v8.a.gz"
             export RUSTY_V8_ARCHIVE="$RUNNER_TEMP/v8.a"
           fi
-          cargo build --locked --release -p webdriver
+          cargo build --locked --release -p webdriver --timings
           echo "ENGINE_REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "WEBDRIVER_BIN=$PWD/target/release/webdriver" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/finish-cargo
+        if: ${{ !cancelled() }}
+        with:
+          label: wpt-smoke-${{ matrix.engine }}
+          target-dir: engine-source/target
       - uses: actions/checkout@v7
         with:
           repository: web-platform-tests/wpt

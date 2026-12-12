@@ -18,12 +18,15 @@ fully optimized installers.
 - Linux lint and release tests have separate caches. Release tests keep optimization level 3
   but disable link-time optimization for test executables. The Linux desktop packaging job
   builds the full release workspace with the usual thin LTO.
+- Desktop tests have a 4 GiB local store and packaging has 3 GiB. Windows waits for MSVC
+  runtime hashes so the first compilations are eligible for caching.
 - Both WPT smoke jobs restore the nightly WebDriver cache before checking out the second
   source tree. This keeps the extra lockfile out of the archive key. Each job still builds
   the selected engine revision and runs the full smoke selection.
 
 PR jobs restore Kache archives without uploading copies on each PR. Pushes to `main` populate
 the lint, release-test and desktop caches. The nightly workflow populates the WebDriver cache.
+The workflows stop the Kache daemon before archiving so pending writes can finish.
 The first run after a cache change or eviction can be cold. The Kache size limits apply to
 individual local stores. GitHub manages the repository's total cache storage separately.
 
@@ -34,3 +37,13 @@ For Kache, check **Cache Rust compilations** for the archive key and restore res
 Kache job summary for compiler hits, misses and evictions. An archive hit can still leave
 work to compile, especially after source, dependency or toolchain changes. Compare the
 individual Cargo step durations and the time spent restoring the archive across runs.
+
+## Finding slow compilations
+
+Download the relevant `cargo-timings-*` artifact from the workflow run and open the HTML
+file locally. CI, desktop tests and packages, and WebDriver builds publish separate reports
+for seven days. The upload also runs after a failure if Cargo produced a report.
+
+The report shows which crates took longest to compile and which dependencies blocked other
+work. It covers compilation only. For test execution time, check the `test result` lines in
+the job log after Cargo's `Finished` line.

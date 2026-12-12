@@ -46,7 +46,11 @@ jobs:
           pr-comment: false
       - name: Install desktop build libraries
         run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --timings -- -D warnings
+      - uses: ./.github/actions/finish-cargo
+        if: ${{ !cancelled() }}
+        with:
+          label: lint
 
   # The Rust engine + all unit tests build and pass on Linux. Runs on PRs and main as a per-push
   # gate so test regressions surface before merge. Desktop builds also run on Windows and macOS
@@ -78,7 +82,11 @@ jobs:
       - name: Test release workspace
         env:
           CARGO_PROFILE_RELEASE_LTO: 'off'
-        run: cargo test --locked --workspace --release
+        run: cargo test --locked --workspace --release --timings
+      - uses: ./.github/actions/finish-cargo
+        if: ${{ !cancelled() }}
+        with:
+          label: release-tests
 
   lumen:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -96,4 +104,8 @@ jobs:
           fixture_source="https://raw.githubusercontent.com/mozilla/arewefastyet/0e2160885d0ca693577d54f1bbbe572f052282c6/benchmarks/v8-v7"
           curl -fL --retry 3 "$fixture_source/base.js" -o v8-v7/base.js
           curl -fL --retry 3 "$fixture_source/richards.js" -o v8-v7/richards.js
-          cargo test --config profile.test.package.lumen.opt-level=0 --locked -p lumen --lib -- stub_cache_ native_interrupt
+          cargo test --config profile.test.package.lumen.opt-level=0 --locked -p lumen --lib --timings -- stub_cache_ native_interrupt
+      - uses: ./.github/actions/finish-cargo
+        if: ${{ !cancelled() }}
+        with:
+          label: lumen

@@ -67,7 +67,11 @@ jobs:
           max-size: '2GiB'
           pr-comment: false
       - name: Build WebDriver server
-        run: cargo build --release -p webdriver
+        run: cargo build --release -p webdriver --timings
+      - uses: ./.github/actions/finish-cargo
+        if: ${{ !cancelled() }}
+        with:
+          label: webdriver
       - name: Upload WebDriver binary
         uses: actions/upload-artifact@v7
         with:
