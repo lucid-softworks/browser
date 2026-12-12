@@ -1,6 +1,6 @@
-//! Cooperative, sticky host cancellation. Enabled embedders use the bytecode tier because the
-//! current machine-code tier has no interrupt safe points. Cancellation is never reset: discard
-//! the engine after observing it, so author catch/finally blocks cannot resume a stopped page.
+//! Cooperative, sticky host cancellation. Native code polls at entry and loop headers.
+//! Discard the engine after cancellation so author catch/finally blocks cannot resume
+//! a stopped page.
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
@@ -13,6 +13,8 @@ pub struct ExecutionControl(Arc<State>);
 #[derive(Default)]
 struct State {
     cancelled: AtomicBool,
+    #[cfg(test)]
+    native_polls: AtomicU64,
     next_id: AtomicU64,
     deadlines: Mutex<Vec<(u64, Instant)>>,
 }
@@ -72,10 +74,13 @@ impl Drop for ExecutionGuard {
 }
 
 impl crate::interpreter::Interp {
-    /// Install before evaluating any author code. The native JIT lacks cancellation checks.
+    /// Install before evaluating author code. Compiled chunks cache their polling policy.
     pub fn set_execution_control(&mut self, control: ExecutionControl) {
+        assert!(
+            self.execution_control.is_some() || self.jit_layout.get().is_none(),
+            "install execution control before compiling native code"
+        );
         self.execution_control = Some(control);
-        self.tier = crate::bytecode::Tier::Bytecode;
         // A blocking Atomics.wait on this shared interpreter would bypass all safe points.
         self.can_block = false;
     }
@@ -97,5 +102,66 @@ impl crate::interpreter::Interp {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ExecutionControl {
+    pub(crate) fn record_native_poll(&self) {
+        self.0.native_polls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+mod tests {
+    use super::*;
+    use crate::{Completion, Engine};
+
+    #[test]
+    fn native_interrupt_deadline_and_external_cancel() {
+        for external in [false, true] {
+            let control = ExecutionControl::default();
+            let worker = control.clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn(move || {
+                    let mut engine = Engine::new();
+                    engine.ctx().set_execution_control(worker.clone());
+                    engine.set_tier_threshold(0);
+                    let _guard =
+                        worker.enter(Duration::from_millis(if external { 5000 } else { 100 }));
+                    // With no calls in the body, only a native backedge can poll repeatedly.
+                    let result = engine
+                        .eval(
+                            "function spin(n) { try { for (var i=0; i<n; i++) {} }
+                                catch(e) { return 1; } }
+                             spin(Infinity)",
+                            false,
+                        )
+                        .unwrap();
+                    send.send(matches!(result, Completion::Throw { .. }))
+                        .unwrap();
+                })
+                .unwrap();
+            if external {
+                let start = Instant::now();
+                while control.0.native_polls.load(Ordering::Relaxed) < 100 {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(2),
+                        "no native loop polls"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                control.cancel();
+            }
+            assert!(receive.recv_timeout(Duration::from_secs(3)).unwrap());
+            assert!(control.is_cancelled());
+            assert!(control.0.native_polls.load(Ordering::Relaxed) >= 100);
+        }
     }
 }

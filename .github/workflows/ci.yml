@@ -88,7 +88,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.99.1'
-      - name: Test Lumen property-cache regressions
+      - name: Test Lumen property-cache and native interruption regressions
         run: |
           # Upstream's unit-test module includes these benchmark fixtures at compile time.
           # Pin the same source used by Lumen's scripts/run-v8bench.sh.
@@ -96,6 +96,4 @@ jobs:
           fixture_source="https://raw.githubusercontent.com/mozilla/arewefastyet/0e2160885d0ca693577d54f1bbbe572f052282c6/benchmarks/v8-v7"
           curl -fL --retry 3 "$fixture_source/base.js" -o v8-v7/base.js
           curl -fL --retry 3 "$fixture_source/richards.js" -o v8-v7/richards.js
-          # These two Rust tests exercise cache operations directly. They don't
-          # need the optimized interpreter used by the browser test suite.
-          cargo test --config profile.test.package.lumen.opt-level=0 --locked -p lumen --lib stub_cache_
+          cargo test --config profile.test.package.lumen.opt-level=0 --locked -p lumen --lib -- stub_cache_ native_interrupt

@@ -1,7 +1,10 @@
-//! Stackful coroutines for generators (and async functions), built on OS threads.
+//! Stackful coroutines for generators (and async functions), using pooled threads by default.
+//!
+//! The opt-in Linux x86-64 fibers backend switches stacks on the driver thread.
+//! It falls back to the thread backend if stack allocation fails.
 //!
 //! lumen is a tree-walking interpreter, so suspending a generator mid-body means parking its native
-//! call stack. Each live coroutine runs on an OS thread; control is handed back and forth with a
+//! call stack. In the default backend each coroutine has an OS thread; control is handed back and forth with a
 //! pair of channels in strict ping-pong — exactly one of {driver, coroutine thread} runs at any
 //! instant, the other parked in `recv`. The shared [`Interp`] is therefore never touched
 //! concurrently, which is why shuttling a `*mut Interp` across the thread boundary (see
@@ -16,10 +19,10 @@
 //! eval finds the right channel and nested coroutines (each on their own worker) need no extra
 //! bookkeeping — every thread reads its own thread-local.
 //!
-//! Address stability: a coroutine never outlives the `Engine` that owns the interpreter, and that
-//! `Engine` is not moved between the `eval` calls that create and drive the coroutine, so the
-//! captured pointer stays valid for the coroutine's whole life.
+//! Engine owns a boxed interpreter so driver moves preserve suspended stack pointers.
 
+#[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+mod fiber;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
@@ -81,6 +84,10 @@ thread_local! {
 
 /// Whether the current thread is executing a generator body (so `yield` is legal here).
 pub fn in_coroutine() -> bool {
+    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    if fiber::active() {
+        return true;
+    }
     YIELDER.with(|y| y.borrow().is_some())
 }
 
@@ -94,11 +101,11 @@ pub fn in_async_gen() -> bool {
     ASYNC_GEN.with(|c| c.get())
 }
 
-/// The driver side of one coroutine, stored on the generator object in `Interp.generators`. Either
-/// an OS-thread-backed coroutine (generators, and async bodies the bytecode compiler declined) or a
-/// bytecode [`VmCoro`](crate::bytecode::VmCoro) (async bodies that compile) — both drive the same
-/// way, so `drive_async`/`drive_generator` are agnostic.
+/// Compiled async bodies suspend in the VM. Generators and interpreted async
+/// bodies use a native call stack, either a fiber or a pooled worker.
 pub enum Coroutine {
+    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    Fiber(fiber::Fiber),
     Thread(ThreadCoro),
     Vm(crate::bytecode::VmCoro),
 }
@@ -107,6 +114,8 @@ impl Coroutine {
     #[inline]
     pub(crate) fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
         match self {
+            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            Coroutine::Fiber(c) => c.resume(i, signal),
             Coroutine::Thread(c) => c.resume(i, signal),
             Coroutine::Vm(c) => c.resume(i, signal),
         }
@@ -115,6 +124,8 @@ impl Coroutine {
     #[inline]
     pub fn done(&self) -> bool {
         match self {
+            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            Coroutine::Fiber(c) => c.done,
             Coroutine::Thread(c) => c.done,
             Coroutine::Vm(c) => c.done,
         }
@@ -123,6 +134,8 @@ impl Coroutine {
     #[inline]
     pub fn started(&self) -> bool {
         match self {
+            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            Coroutine::Fiber(c) => c.started,
             Coroutine::Thread(c) => c.started,
             Coroutine::Vm(c) => c.started,
         }
@@ -131,6 +144,9 @@ impl Coroutine {
 
 /// An OS-thread-backed coroutine (a pooled worker runs the body; see [`spawn_coroutine`]).
 pub struct ThreadCoro {
+    // Until first drive, captures stay on the driver. Dropping an unstarted coroutine must
+    // not release its Rc values concurrently with Engine teardown on another thread.
+    pending: Option<(Sender<Job>, Job)>,
     resume_tx: Sender<Resume>,
     suspend_rx: Receiver<Suspend>,
     /// Set once the body has finished (Done/Throw); further resumes are no-ops.
@@ -157,6 +173,12 @@ impl ThreadCoro {
     pub(crate) fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
         if self.done {
             return Suspend::Done(Value::Undefined);
+        }
+        if let Some((worker, job)) = self.pending.take() {
+            if worker.send(job).is_err() {
+                self.done = true;
+                return Suspend::Throw(i.make_error("TypeError", "coroutine worker unavailable"));
+            }
         }
         self.started = true;
         let (saved_strict, saved_depth, saved_tco) = (i.strict, i.depth, i.tco_ok);
@@ -190,10 +212,25 @@ impl ThreadCoro {
     }
 }
 
+impl Drop for ThreadCoro {
+    fn drop(&mut self) {
+        if let Some((worker, job)) = self.pending.take() {
+            drop(job);
+            IDLE.lock().unwrap().push(worker);
+        }
+    }
+}
+
 /// Park the running coroutine, hand `msg` (a `Yield` or `Await`) to the driver, and block until
 /// resumed. Restores the body's scalar context (which the driver mutated while it ran).
 fn park(i: &mut Interp, msg: Suspend) -> Resume {
     let (gen_strict, gen_depth, gen_tco) = (i.strict, i.depth, i.tco_ok);
+    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    if fiber::active() {
+        let resumed = fiber::park(msg);
+        (i.strict, i.depth, i.tco_ok) = (gen_strict, gen_depth, gen_tco);
+        return resumed;
+    }
     let resumed = YIELDER.with(|y| {
         let b = y.borrow();
         let yl = b.as_ref().expect("suspend outside a coroutine");
@@ -240,16 +277,16 @@ pub const UNSUPPORTED_MSG: &str =
 /// so `Job` is `Send`; moving the captured `Rc`s to the worker is sound for the same ping-pong
 /// reason `spawn` was — the driver stops touching them the instant it sends.
 struct Job {
-    heap: SendHeap,
+    symbols: SendSymbols,
     ptr: InterpPtr,
     body: SendBody,
     resume_rx: Receiver<Resume>,
     suspend_tx: Sender<Suspend>,
 }
 
-// The heap registries travel with the interpreter under the same strict handoff as InterpPtr.
-struct SendHeap(crate::interpreter::CoroutineThreadState);
-unsafe impl Send for SendHeap {}
+// The symbol registry travels with the interpreter under the same strict handoff as InterpPtr.
+struct SendSymbols(crate::interpreter::CoroutineSymbols);
+unsafe impl Send for SendSymbols {}
 
 /// Idle worker threads waiting for their next coroutine. Guarded by a plain `Mutex`: under the
 /// strict ping-pong exactly one thread touches the interpreter at a time, so contention is
@@ -285,14 +322,14 @@ fn worker_loop(job_rx: Receiver<Job>, self_tx: Sender<Job>) {
 /// inherit from its previous job.
 fn run_job(job: Job) {
     let Job {
-        heap,
+        symbols,
         ptr,
         body,
         resume_rx,
         suspend_tx,
     } = job;
     let SendBody(body) = body;
-    let previous_heap = heap.0.replace();
+    let previous_symbols = symbols.0.replace();
     // A plain async body never sets ASYNC_GEN, so it must not inherit a previous async-generator
     // job's `true`.
     ASYNC_GEN.with(|c| c.set(false));
@@ -308,7 +345,7 @@ fn run_job(job: Job) {
         Err(_) => {
             YIELDER.with(|y| *y.borrow_mut() = None);
             drop(body);
-            previous_heap.replace();
+            previous_symbols.replace();
             return; // dropped before first drive
         }
         Ok(Resume::Next(_)) => {
@@ -324,36 +361,176 @@ fn run_job(job: Job) {
             Suspend::Throw(e)
         }
     };
-    // Release this worker's registry handles before waking the driver.
-    previous_heap.replace();
+    // Release this worker's symbol registry handle before waking the driver.
+    previous_symbols.replace();
     let _ = suspend_tx.send(outcome);
     // Clear the TLS so the next job starts clean and `in_coroutine()` reads false between jobs.
     YIELDER.with(|y| *y.borrow_mut() = None);
 }
 
-/// Spawn a coroutine over `body` on a pooled worker, parked until its first [`Coroutine::resume`].
+/// Create a stackful coroutine, parked until its first [`Coroutine::resume`].
 /// `Err` when the platform cannot spawn threads (wasm32).
 pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<Coroutine> {
+    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    if let Ok(stack) = fiber::stack() {
+        return Ok(Coroutine::Fiber(fiber::Fiber::new(interp, body, stack)));
+    }
     let (resume_tx, resume_rx) = channel::<Resume>();
     let (suspend_tx, suspend_rx) = channel::<Suspend>();
     let worker = get_worker()?;
+    let context = crate::value::gc_context();
+    let body = SendBody(Box::new(move |interp| {
+        let _context = context.enter();
+        (body.0)(interp)
+    }));
     let job = Job {
-        heap: SendHeap(crate::interpreter::CoroutineThreadState::capture()),
+        symbols: SendSymbols(crate::interpreter::CoroutineSymbols::capture()),
         ptr: InterpPtr(interp),
         body,
         resume_rx,
         suspend_tx,
     };
-    // The worker is idle in `job_rx.recv()`; hand it this coroutine. A send failure means the worker
-    // vanished — surface it like a failed spawn rather than wedging.
-    worker
-        .send(job)
-        .map_err(|_| std::io::Error::other("coroutine worker unavailable"))?;
     Ok(Coroutine::Thread(ThreadCoro {
+        pending: Some((worker, job)),
         id: CORO_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         resume_tx,
         suspend_rx,
         done: false,
         started: false,
     }))
+}
+
+#[cfg(test)]
+mod gc_tests {
+    use super::*;
+    use crate::value::{gc_snapshot, live_objects, Object};
+    use std::rc::Rc;
+
+    fn round_trips() {
+        let mut interp = Interp::new();
+        let baseline = live_objects();
+        for _ in 0..32 {
+            let parent = Object::new(None);
+            let parent_weak = Rc::downgrade(&parent);
+            let mut coroutine = spawn_coroutine(
+                &mut interp,
+                SendBody(Box::new(move |interp| {
+                    drop(parent);
+                    assert_eq!(live_objects(), baseline);
+                    let child = Object::new(None);
+                    assert!(gc_snapshot().iter().any(|o| Rc::ptr_eq(o, &child)));
+                    interp.collect_garbage_for_host();
+                    Suspend::Done(Value::Obj(child))
+                })),
+            )
+            .unwrap();
+            let Suspend::Done(Value::Obj(child)) =
+                coroutine.resume(&mut interp, Resume::Next(Value::Undefined))
+            else {
+                panic!("coroutine did not return its object");
+            };
+            assert!(parent_weak.upgrade().is_none());
+            assert!(gc_snapshot().iter().any(|o| Rc::ptr_eq(o, &child)));
+            assert_eq!(live_objects(), baseline + 1);
+            drop(child);
+            assert_eq!(live_objects(), baseline);
+        }
+    }
+
+    #[test]
+    fn gc_tracks_objects_across_coroutine_handoffs_and_worker_reuse() {
+        round_trips();
+    }
+
+    #[test]
+    fn gc_contexts_remain_independent_on_concurrent_drivers() {
+        let first = std::thread::spawn(round_trips);
+        let second = std::thread::spawn(round_trips);
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+
+    #[test]
+    fn gc_collects_scopes_created_by_nested_coroutines() {
+        let mut interp = Interp::new();
+        let observed = Rc::new(RefCell::new(None));
+        let capture = observed.clone();
+        let mut outer = spawn_coroutine(
+            &mut interp,
+            SendBody(Box::new(move |interp| {
+                let mut inner = spawn_coroutine(
+                    interp,
+                    SendBody(Box::new(move |_| {
+                        let scope = crate::interpreter::new_scope(None);
+                        scope.borrow_mut().parent = Some(scope.clone());
+                        *capture.borrow_mut() = Some(Rc::downgrade(&scope));
+                        Suspend::Done(Value::Undefined)
+                    })),
+                )
+                .unwrap();
+                inner.resume(interp, Resume::Next(Value::Undefined))
+            })),
+        )
+        .unwrap();
+        assert!(matches!(
+            outer.resume(&mut interp, Resume::Next(Value::Undefined)),
+            Suspend::Done(Value::Undefined)
+        ));
+        let weak = observed.borrow_mut().take().unwrap();
+        assert!(weak.upgrade().is_some());
+        interp.collect_garbage_for_host();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn dropping_unstarted_coroutines_releases_captures_on_driver() {
+        let mut interp = Interp::new();
+        let baseline = live_objects();
+        for _ in 0..32 {
+            let object = Object::new(None);
+            let weak = Rc::downgrade(&object);
+            let coroutine = spawn_coroutine(
+                &mut interp,
+                SendBody(Box::new(move |_| {
+                    drop(object);
+                    panic!("unstarted coroutine ran")
+                })),
+            )
+            .unwrap();
+            drop(coroutine);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(live_objects(), baseline);
+        }
+    }
+
+    #[test]
+    fn initial_return_and_throw_release_captures_before_handoff() {
+        let mut interp = Interp::new();
+        let baseline = live_objects();
+        for throwing in [false, true] {
+            let object = Object::new(None);
+            let weak = Rc::downgrade(&object);
+            let mut coroutine = spawn_coroutine(
+                &mut interp,
+                SendBody(Box::new(move |_| {
+                    drop(object);
+                    panic!("body ran on initial return/throw")
+                })),
+            )
+            .unwrap();
+            let signal = if throwing {
+                Resume::Throw(Value::Num(7.0))
+            } else {
+                Resume::Return(Value::Num(7.0))
+            };
+            let result = coroutine.resume(&mut interp, signal);
+            assert!(match result {
+                Suspend::Throw(Value::Num(7.0)) => throwing,
+                Suspend::Done(Value::Num(7.0)) => !throwing,
+                _ => false,
+            });
+            assert!(weak.upgrade().is_none());
+            assert_eq!(live_objects(), baseline);
+        }
+    }
 }
