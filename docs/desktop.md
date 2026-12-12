@@ -119,8 +119,10 @@ Check both jobs before using a build, since an artifact can be uploaded while te
 running. macOS jobs create and verify an app bundle and a drag-to-Applications
 DMG. Windows and Linux jobs upload portable executables.
 
-macOS PR installers use the release profile with optimization level 1 and link-time
-optimization disabled. Use a manual build of the same commit for performance measurements.
+macOS PR installers use the release profile without link-time optimization. The workspace
+and Lumen use optimization level 1. Other dependencies, including the graphics and image
+libraries, use level 0 to reduce compilation time. These previews can be larger and slower.
+Use a manual build of the same commit for performance measurements.
 Manual, main and tagged builds retain optimization level 3 and thin LTO.
 
 These build checks do not replace manual checks of windowing, GPU drivers, input methods, and display scaling on each

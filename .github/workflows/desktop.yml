@@ -58,9 +58,19 @@ jobs:
         name: Cache macOS dependencies
         if: runner.os == 'macOS'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          # Compressing a cold Intel test archive at the default level took 56s.
+          ZSTD_CLEVEL: '1'
         with:
-          key: ${{ matrix.platform }}-${{ github.job == 'package' && github.event_name == 'pull_request' && 'preview' || 'default' }}
+          key: ${{ matrix.platform }}-${{ github.job == 'package' && github.event_name == 'pull_request' && 'preview-v2' || 'default' }}
           cache-bin: false
+      # Register after rust-cache so this archive is saved before its cleanup.
+      - &lumen-cache
+        name: Cache vendored Lumen on macOS
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/cache-lumen
+        with:
+          profile: ${{ github.job == 'test' && 'test' || github.event_name == 'pull_request' && 'preview' || 'release' }}
       - &cache
         name: Cache Rust compilations
         if: runner.os != 'macOS'
@@ -100,6 +110,7 @@ jobs:
       - uses: actions/checkout@v7
       - *toolchain
       - *mac-cache
+      - *lumen-cache
       - *cache
       - *linux-libraries
       # This also builds the FFI libraries and WebDriver previously built in CI.
@@ -114,7 +125,12 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
           CARGO_PROFILE_RELEASE_LTO: 'off'
           CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
-        run: cargo build --locked --release -p browser-desktop --timings
+        # Avoid optimizing the GPU and codec stacks for a packaging check.
+        # Keep the browser workspace and the JS interpreter at level 1.
+        run: |
+          cargo build --locked --release -p browser-desktop --timings \
+            --config 'profile.release.package."*".opt-level=0' \
+            --config profile.release.package.lumen.opt-level=1
       - name: Build desktop executable
         if: runner.os == 'Windows' || (runner.os == 'macOS' && github.event_name != 'pull_request')
         env:

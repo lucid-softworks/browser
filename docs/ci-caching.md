@@ -11,6 +11,16 @@ and archiving large test binaries. A PR can populate a missing cache for later p
 PR. The two macOS architectures each have separate caches for tests, PR installers and
 fully optimized installers.
 
+Rust Cache removes local path dependencies before saving. The desktop workflow separately
+caches Lumen's compiled library, build script and Cargo fingerprints by architecture, build
+profile, compiler and the Git tree of `vendor/lumen`. Only an exact match backdates the
+checked-out Lumen files so Cargo can reuse them. A change anywhere in that tree starts
+with a fresh Lumen build. Cargo still validates the active features and compiler settings.
+
+Test caches from `main` can serve other PRs. The lighter macOS installer profile runs
+only on PRs, so the first installer build on a new PR starts cold. Subsequent pushes to
+that PR can reuse the saved dependencies.
+
 ## Linux and Windows
 
 [Kache](https://github.com/kunobi-ninja/kache-action) checks the inputs to each compilation.
