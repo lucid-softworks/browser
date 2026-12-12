@@ -18,7 +18,8 @@ fn check(source: &str) {
 
 #[test]
 fn loop_var_hoisting_preserves_parameters() {
-    check(r#"
+    check(
+        r#"
         function ordinary(value) { if (false) for (var value = 0; false;) {} return value; }
         const destructured = (value) => { if (false) for (var [value] = []; false;) {} return value; };
         function enumeration(value) { if (false) for (var value in {}) {} return value; }
@@ -27,18 +28,21 @@ fn loop_var_hoisting_preserves_parameters() {
         assert(destructured(12) === 12);
         assert(enumeration(13) === 13);
         assert(iteration(14) === 14);
-    "#);
+    "#,
+    );
 }
 
 #[test]
 fn function_body_in_for_initializer_allows_relational_in() {
-    check(r#"
+    check(
+        r#"
         var result = false;
         for (!function() { var obj = {expand: 1}; result = 'expand' in obj; }(); false;) {}
         assert(result);
         for (var f = function() { return 'x' in {x: 1}; }; false;) {}
         assert(f());
-    "#);
+    "#,
+    );
 }
 
 #[test]

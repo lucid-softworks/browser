@@ -16832,7 +16832,9 @@ fn gc_sparse_registry_reindexes_surviving_objects() {
     gc_restore_registry_slots();
     let after = gc_registry_stats();
     assert_eq!(after, (before.0 - before.1, 0));
-    assert!(gc_snapshot().iter().any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
+    assert!(gc_snapshot()
+        .iter()
+        .any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
     drop(survivor);
     assert_eq!(gc_registry_stats(), (after.0, 1));
 }

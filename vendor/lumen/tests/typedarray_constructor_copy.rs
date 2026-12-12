@@ -48,7 +48,7 @@ fn typedarray_constructor_copies_internal_elements() {
         "#, false).unwrap();
         match result {
             Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
-            Completion::Throw {name,message} => panic!("{tier:?}: {name}: {message}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
         }
     }
 }

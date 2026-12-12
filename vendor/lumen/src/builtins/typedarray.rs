@@ -1464,14 +1464,20 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
             // TypedArray inputs bypass @@iterator and array-like properties. Same-kind
             // copies preserve raw bits, including NaN payloads, in a fresh backing store.
             let source = i.typed_arrays[&(Rc::as_ptr(o) as usize)];
-            let len = i.ta_len(&source).ok_or_else(|| {
-                i.make_error("TypeError", "TypedArray source is out of bounds")
-            })?;
+            let len = i
+                .ta_len(&source)
+                .ok_or_else(|| i.make_error("TypeError", "TypedArray source is out of bounds"))?;
             if source.kind.is_bigint() != kind.is_bigint() {
                 return Err(i.make_error("TypeError", "TypedArray content types differ"));
             }
             let (bv, bp) = make_array_buffer(i, len * es);
-            let target = TaInfo { buffer: bp, offset: 0, len, kind, track: false };
+            let target = TaInfo {
+                buffer: bp,
+                offset: 0,
+                len,
+                kind,
+                track: false,
+            };
             if source.kind == kind {
                 let bytes = i.ta_read_bytes(&source, 0, len).ok_or_else(|| {
                     i.make_error("TypeError", "TypedArray source is out of bounds")
