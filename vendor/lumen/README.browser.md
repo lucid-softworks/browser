@@ -3,8 +3,9 @@
 This is the `crates/lumen` core crate from
 [lucid-softworks/lumen](https://github.com/lucid-softworks/lumen), version 0.1.5,
 commit `9e8fe3df5ef7385e6bbcdf69cd97b3d3b1223260`. The upstream MIT license is
-included in `LICENSE`. The root Cargo patch selects this source for the
-upstream Git dependency. Workspace-inherited package metadata is made explicit here.
+included in `LICENSE`. The `js` crate depends directly on this directory so external
+workspaces such as cargo-semver-checks also use the browser patches.
+Workspace-inherited package metadata is made explicit here.
 
 Local changes support the browser embedding:
 
