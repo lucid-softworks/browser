@@ -17,13 +17,17 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # CI restores compiler outputs through Kache instead of retaining incremental state.
+  # Both caches reuse non-incremental compiler outputs.
   CARGO_INCREMENTAL: 0
+  # Wait for MSVC runtime hashes so the first Windows compiles are cacheable.
+  KACHE_NATIVE_RUNTIME_WARMUP: '0'
 
 jobs:
-  desktop:
+  # Run tests and packaging independently. The single desktop binary is compiled
+  # in test and production configurations, covering the former cargo check pass.
+  test:
     name: Desktop (${{ matrix.platform }})
-    strategy:
+    strategy: &platforms
       fail-fast: false
       matrix:
         include:
@@ -43,30 +47,99 @@ jobs:
             binary: browser
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - &toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.99.1'
-      - name: Cache Rust compilations
-        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
+      # Reuse Cargo's compiled dependencies directly on macOS. A cold PR
+      # can populate its own archive for subsequent pushes and reruns.
+      - &mac-cache
+        name: Cache macOS dependencies
+        if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          # Compressing a cold Intel test archive at the default level took 56s.
+          ZSTD_CLEVEL: '1'
+        with:
+          key: ${{ matrix.platform }}-${{ github.job == 'package' && github.event_name == 'pull_request' && 'preview-v2' || 'default' }}
+          cache-bin: false
+      # Register after rust-cache so this archive is saved before its cleanup.
+      - &lumen-cache
+        name: Cache vendored Lumen on macOS
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/cache-lumen
+        with:
+          profile: ${{ github.job == 'test' && 'test' || github.event_name == 'pull_request' && 'preview' || 'release' }}
+      - &cache
+        name: Cache Rust compilations
+        if: runner.os != 'macOS'
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: '2.1.1'
-          cache-key-prefix: kache-desktop
-          max-size: '2GiB'
+          cache-key-prefix: kache-desktop-${{ github.job }}
+          cache-executables: true
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          max-size: ${{ github.job == 'test' && '4GiB' || '3GiB' }}
           pr-comment: false
-      - name: Install Linux libraries and fonts
+      - &linux-libraries
+        name: Install Linux libraries and fonts
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers fonts-dejavu-core
-      - name: Check desktop targets
-        run: cargo check --locked -p browser-desktop --all-targets
+      - name: Test engine and desktop integration on macOS
+        if: runner.os == 'macOS'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        # Keep some interpreter optimization for the JS-heavy suites.
+        run: cargo test --locked --workspace --timings --config profile.test.package.lumen.opt-level=1
       - name: Test engine and desktop integration
-        run: cargo test --locked --workspace
-      - name: Build desktop executable
+        if: runner.os != 'macOS'
+        run: cargo test --locked --workspace --timings
+      - uses: ./.github/actions/finish-cargo
+        if: ${{ !cancelled() }}
+        with:
+          label: desktop-test-${{ matrix.platform }}
+
+  package:
+    name: Package desktop (${{ matrix.platform }})
+    strategy: *platforms
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - *toolchain
+      - *mac-cache
+      - *lumen-cache
+      - *cache
+      - *linux-libraries
+      # This also builds the FFI libraries and WebDriver previously built in CI.
+      - name: Build release workspace including desktop
+        if: runner.os == 'Linux'
+        run: cargo build --locked --workspace --release --timings
+      # PR installers exercise the same native packaging and launch checks.
+      # Keep the full release profile for main, tags and manual builds.
+      - name: Build macOS PR executable
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
-        run: cargo build --locked --release -p browser-desktop
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+        # Avoid optimizing the GPU and codec stacks for a packaging check.
+        # Keep the browser workspace and the JS interpreter at level 1.
+        run: |
+          cargo build --locked --release -p browser-desktop --timings \
+            --config 'profile.release.package."*".opt-level=0' \
+            --config profile.release.package.lumen.opt-level=1
+      - name: Build desktop executable
+        if: runner.os == 'Windows' || (runner.os == 'macOS' && github.event_name != 'pull_request')
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: cargo build --locked --release -p browser-desktop --timings
+      - uses: ./.github/actions/finish-cargo
+        if: ${{ !cancelled() }}
+        with:
+          label: desktop-package-${{ matrix.platform }}
       - name: Stage executable and licenses
         if: runner.os != 'macOS'
         shell: bash
@@ -84,7 +157,7 @@ jobs:
           export DMG_LAYOUT_PYTHON="$RUNNER_TEMP/dmg-tools/bin/python"
           version="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "browser-desktop"))')"
           scripts/package-macos.sh target/release/browser "dist/browser-${{ matrix.platform }}" "$version" "$PACKAGE_ARCH" "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         id: package
         with:
           name: browser-${{ matrix.platform }}

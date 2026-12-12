@@ -114,9 +114,18 @@ Omit this flag during ordinary interactive browsing so the UI never waits for a 
 
 `.github/workflows/desktop.yml` checks, tests, and builds the desktop package on Windows,
 Linux, Apple Silicon macOS, and Intel macOS. It runs on PRs, every push to `main`, version tags,
-and manual dispatch. macOS jobs create and verify an app bundle and a drag-to-Applications
-DMG; Windows and Linux jobs upload portable executables. These build checks do not
-replace manual checks of windowing, GPU drivers, input methods, and display scaling on each
+and manual dispatch. Workspace tests and release packaging run in parallel on each platform.
+Check both jobs before using a build, since an artifact can be uploaded while tests are still
+running. macOS jobs create and verify an app bundle and a drag-to-Applications
+DMG. Windows and Linux jobs upload portable executables.
+
+macOS PR installers use the release profile without link-time optimization. The workspace
+and Lumen use optimization level 1. Other dependencies, including the graphics and image
+libraries, use level 0 to reduce compilation time. These previews can be larger and slower.
+Use a manual build of the same commit for performance measurements.
+Manual, main and tagged builds retain optimization level 3 and thin LTO.
+
+These build checks do not replace manual checks of windowing, GPU drivers, input methods, and display scaling on each
 OS. macOS packaging verifies the executable architecture, bundle metadata, ad-hoc signature,
 and disk-image integrity on native runners. It then mounts the finished image read-only,
 checks the Finder layout and Applications shortcut, and verifies/launches a copy of the app

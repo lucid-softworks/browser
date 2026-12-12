@@ -1,35 +1,59 @@
 # CI build caches
 
-Rust CI, Desktop, WPT smoke, and the nightly WPT build use two complementary caches:
+Desktop tests and packaging run in parallel, with separate caches per job, OS and
+architecture. Restoring an archive still runs Cargo, the tests and the packaging checks.
 
-- `Swatinem/rust-cache` restores Cargo downloads and compiled dependency artifacts. Its keys
-  include the runner platform, Rust compiler, build environment, and dependency manifests.
-  Desktop keeps a separate key for each OS/architecture. Release CI and nightly WPT builds
-  share `release-deps`. WPT smoke retains separate base/head keys because it uses a nested
-  checkout and a different target path.
-- `mozilla-actions/sccache-action` stores compiler results in GitHub Actions' cache. It can
-  reuse unchanged workspace library compilation, which rust-cache normally removes before
-  saving. Incremental compilation is disabled in these jobs because it prevents sccache hits.
+## macOS desktop
 
-Dependency caches are saved even if a later test or packaging step fails. Restoring a cache
-does not skip tests, lint, packaging, signature verification, or artifact uploads. Cargo still
-checks freshness, and sccache keys compiler results by their inputs.
+[Rust Cache](https://github.com/Swatinem/rust-cache) restores Cargo downloads and compiled
+dependencies directly into Cargo's directories. This avoids wrapping every compiler invocation
+and archiving large test binaries. A PR can populate a missing cache for later pushes to that
+PR. The two macOS architectures each have separate caches for tests, PR installers and
+fully optimized installers.
+
+Rust Cache removes local path dependencies before saving. The desktop workflow separately
+caches Lumen's compiled library, build script and Cargo fingerprints by architecture, build
+profile, compiler and the Git tree of `vendor/lumen`. Only an exact match backdates the
+checked-out Lumen files so Cargo can reuse them. A change anywhere in that tree starts
+with a fresh Lumen build. Cargo still validates the active features and compiler settings.
+
+Test caches from `main` can serve other PRs. The lighter macOS installer profile runs
+only on PRs, so the first installer build on a new PR starts cold. Subsequent pushes to
+that PR can reuse the saved dependencies.
+
+## Linux and Windows
+
+[Kache](https://github.com/kunobi-ninja/kache-action) checks the inputs to each compilation.
+
+- Linux lint and release tests have separate caches. Release tests keep optimization level 3
+  but disable link-time optimization for test executables. The Linux desktop packaging job
+  builds the full release workspace with the usual thin LTO.
+- Desktop tests have a 4 GiB local store and packaging has 3 GiB. Windows waits for MSVC
+  runtime hashes so the first compilations are eligible for caching.
+- Both WPT smoke jobs restore the nightly WebDriver cache before checking out the second
+  source tree. This keeps the extra lockfile out of the archive key. Each job still builds
+  the selected engine revision and runs the full smoke selection.
+
+PR jobs restore Kache archives without uploading copies on each PR. Pushes to `main` populate
+the lint, release-test and desktop caches. The nightly workflow populates the WebDriver cache.
+The workflows stop the Kache daemon before archiving so pending writes can finish.
+The first run after a cache change or eviction can be cold. The Kache size limits apply to
+individual local stores. GitHub manages the repository's total cache storage separately.
 
 ## Checking whether caching helped
 
-Open a workflow job's **Rust Cache** step for restore keys and hit/miss messages. Its post step
-shows whether new dependency artifacts were saved. The **Post Sccache Action** step reports
-cache hits, misses, and non-cacheable compiler calls.
+On macOS, check **Cache macOS dependencies** and the crates Cargo rebuilds after a restore.
+For Kache, check **Cache Rust compilations** for the archive key and restore result. Then look at the
+Kache job summary for compiler hits, misses and evictions. An archive hit can still leave
+work to compile, especially after source, dependency or toolchain changes. Compare the
+individual Cargo step durations and the time spent restoring the archive across runs.
 
-Expect a cold build for a new platform, toolchain, or dependency set. GitHub scopes caches by
-branch: PRs can restore the default branch's cache, but their new entries are scoped to the PR.
-Successful main builds therefore warm caches for later PRs. Cache eviction can cause misses
-again. The first run after a cache configuration change may also be cold.
+## Finding slow compilations
 
-Final executable/test linking, including release LTO, still takes time; sccache does not cache
-Rust binary linking. Tests and packaging also run on every build. Compare timings and cache
-statistics on subsequent runs before attributing a slow job to a cache miss.
+Download the relevant `cargo-timings-*` artifact from the workflow run and open the HTML
+file locally. CI, desktop tests and packages, and WebDriver builds publish separate reports
+for seven days. The upload also runs after a failure if Cargo produced a report.
 
-References: [rust-cache inputs](https://github.com/Swatinem/rust-cache#usage),
-[sccache setup](https://github.com/mozilla-actions/sccache-action#usage), and
-[GitHub cache access](https://docs.github.com/en/actions/using-workflows/caching-dependencies-to-speed-up-workflows#restrictions-for-accessing-a-cache).
+The report shows which crates took longest to compile and which dependencies blocked other
+work. It covers compilation only. For test execution time, check the `test result` lines in
+the job log after Cargo's `Finished` line.

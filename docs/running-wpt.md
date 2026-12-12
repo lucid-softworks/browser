@@ -68,6 +68,8 @@ ENGINE_REVISION=HEAD_COMMIT_SHA WEBDRIVER_BIN=/absolute/path/to/head/webdriver \
 python3 scripts/compare-wpt.py /tmp/wpt-base /tmp/wpt-head --output /tmp/wpt-comparison.md
 ```
 
+The smoke harness schedules each file independently across four processes. Set
+`WPT_SMOKE_PROCESSES=1` to reproduce a failure serially. Each process runs its own WebDriver.
 The default wall limit is 900 seconds per engine (`WPT_SMOKE_TIMEOUT` can override it
 locally). A cutoff fails validation rather than treating a partial report as success.
 The smoke selection is a merge-time check, not a replacement for the broad nightly suite.

@@ -9,6 +9,7 @@ on:
       - 'Cargo.lock'
       - 'tools/wpt/**'
       - 'scripts/*wpt*'
+      - '.github/actions/finish-cargo/**'
       - '.github/workflows/wpt-smoke.yml'
   workflow_dispatch:
     inputs:
@@ -28,7 +29,6 @@ env:
   # Explicitly update this pin and the smoke selection together. Both engines use identical tests.
   WPT_REVISION: c0f2b11f490d5849bf4d48c276b68681e894b1fb
   CARGO_INCREMENTAL: 0
-  CARGO_BUILD_JOBS: 2
 
 jobs:
   run:
@@ -42,24 +42,28 @@ jobs:
     steps:
       # The harness and selection come from the PR for BOTH binaries, so runner changes cannot
       # accidentally compare different suites. Pull-request jobs have no secrets/write token.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.engine == 'base' && (github.event.pull_request.base.sha || inputs.base_ref) || (github.event.pull_request.head.sha || github.sha) }}
-          path: engine-source
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.99.1'
+      # Restore before the second checkout so Kache sees one lockfile, as in
+      # the nightly WebDriver build. Each compiler invocation still checks its inputs.
       - name: Cache Rust compilations
-        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
+        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: '2.1.1'
-          cache-key-prefix: kache-wpt-smoke-${{ matrix.engine }}
+          cache-key-prefix: kache-release
+          cache-executables: true
+          save-cache: false
           max-size: '2GiB'
           pr-comment: false
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.engine == 'base' && (github.event.pull_request.base.sha || inputs.base_ref) || (github.event.pull_request.head.sha || github.sha) }}
+          path: engine-source
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install fonts
@@ -74,10 +78,15 @@ jobs:
             gunzip -f "$RUNNER_TEMP/v8.a.gz"
             export RUSTY_V8_ARCHIVE="$RUNNER_TEMP/v8.a"
           fi
-          cargo build --locked --release -p webdriver
+          cargo build --locked --release -p webdriver --timings
           echo "ENGINE_REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "WEBDRIVER_BIN=$PWD/target/release/webdriver" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: ./.github/actions/finish-cargo
+        if: ${{ !cancelled() }}
+        with:
+          label: wpt-smoke-${{ matrix.engine }}
+          target-dir: engine-source/target
+      - uses: actions/checkout@v7
         with:
           repository: web-platform-tests/wpt
           ref: ${{ env.WPT_REVISION }}
@@ -105,7 +114,7 @@ jobs:
         run: scripts/run-wpt-smoke.sh "reports/${{ matrix.engine }}"
       - name: Upload reports and harness logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wpt-smoke-${{ matrix.engine }}
           path: reports/${{ matrix.engine }}/
@@ -118,14 +127,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: wpt-smoke-base
           path: reports/base
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: wpt-smoke-head
           path: reports/head
@@ -135,7 +144,7 @@ jobs:
         if: always()
         run: |
           if [[ -f comparison.md ]]; then cat comparison.md >> "$GITHUB_STEP_SUMMARY"; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: wpt-smoke-comparison

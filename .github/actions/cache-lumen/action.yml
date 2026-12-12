@@ -1,0 +1,33 @@
+name: Cache vendored Lumen
+description: Reuse the compiled JavaScript engine when its entire source tree is unchanged.
+inputs:
+  profile:
+    description: Desktop build configuration (test, preview or release).
+    required: true
+runs:
+  using: composite
+  steps:
+    # rust-cache removes local path dependencies, including vendor/lumen.
+    # The Git tree captures filenames and modes as well as file contents.
+    - id: source
+      shell: bash
+      run: |
+        tree="$(git rev-parse --verify HEAD:vendor/lumen)"
+        compiler="$(rustc -Vv | awk '/^commit-hash:/ {print $2}')"
+        echo "tree=$tree" >> "$GITHUB_OUTPUT"
+        echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
+    - id: lumen
+      uses: actions/cache@v6
+      with:
+        key: lumen-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-${{ steps.source.outputs.compiler }}-${{ steps.source.outputs.tree }}
+        path: |
+          target/*/.fingerprint/lumen-*
+          target/*/build/lumen-*
+          target/*/deps/liblumen-*
+          target/*/deps/lumen-*.d
+    # A fresh checkout otherwise looks newer than the compiled path dependency.
+    # Only normalize timestamps for an exact source match. Cargo still checks
+    # features, compiler flags and dependencies against the restored fingerprints.
+    - if: steps.lumen.outputs.cache-hit == 'true'
+      shell: bash
+      run: find vendor/lumen -exec touch -t 200001010000 {} +

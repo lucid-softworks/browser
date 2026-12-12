@@ -1,0 +1,28 @@
+name: Finish Cargo build
+description: Drain Kache before archiving and retain Cargo compilation reports for seven days.
+inputs:
+  label:
+    description: Unique artifact suffix within this workflow run.
+    required: true
+  target-dir:
+    description: Cargo output directory relative to the workspace.
+    default: target
+runs:
+  using: composite
+  steps:
+    # Kache's post step archives the store before stopping its background writer.
+    - name: Finish pending cache writes
+      if: ${{ !cancelled() && github.ref == 'refs/heads/main' && env.KACHE_CACHE_DIR != '' }}
+      shell: bash
+      continue-on-error: true
+      run: kache daemon stop
+    - name: Upload compilation timings
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v7
+      continue-on-error: true
+      with:
+        name: cargo-timings-${{ inputs.label }}
+        # cargo-timing.html duplicates the newest timestamped report.
+        path: ${{ inputs.target-dir }}/cargo-timings/cargo-timing-*.html
+        if-no-files-found: ignore
+        retention-days: 7
