@@ -293,16 +293,11 @@ impl Engine {
         })
     }
 
-    /// Select the execution tier (see [`bytecode::Tier`]). `Interp` — the default — never
+    /// Select the execution tier (see [`bytecode::Tier`]). `Interp` never
     /// touches any codegen path; `Bytecode` compiles eligible functions after
     /// [`set_tier_threshold`](Engine::set_tier_threshold) calls.
     pub fn set_tier(&mut self, tier: bytecode::Tier) {
-        self.interp.tier = if self.interp.execution_control.is_some() && tier == bytecode::Tier::Jit
-        {
-            bytecode::Tier::Bytecode
-        } else {
-            tier
-        };
+        self.interp.tier = tier;
     }
 
     /// Calls before a function is considered for bytecode compilation (0 = immediately).

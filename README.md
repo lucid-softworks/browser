@@ -120,8 +120,9 @@ the platform-agnostic engine.
 Each tab owns a Lumen engine on its JavaScript thread within the browser process.
 The browser's vendored Lumen patches enforce a 20-second execution deadline, including
 timer and promise callbacks, and allow tab closure to cancel running JavaScript. Cancellation
-is sticky until reload; the last rendered document is retained. Controlled engines use the
-bytecode interpreter because the native JIT has no cancellation safe points. Synchronous
+is sticky until reload; the last rendered document is retained. Hot functions use Lumen's native JIT by default on
+supported x86-64 and ARM64 desktops. Compiled code checks for interruption on entry
+and at loop headers. Set `LUMEN_TIER=bytecode` to disable native compilation. Synchronous
 host I/O still relies on its own timeouts. Retired iframe and worker realms are collected
 when no live JavaScript references retain them.
 Heap-byte accounting and heap limits remain unavailable; heap telemetry reports 0.

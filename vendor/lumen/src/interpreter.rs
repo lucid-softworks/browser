@@ -700,6 +700,8 @@ fn stub_slot(shape: u32, name: &str) -> usize {
 #[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // consumed incrementally as the asm thunk lands
 pub(crate) struct InterpLayout {
+    /// Copied to background compilation jobs along with the measured offsets.
+    pub interruptible: bool,
     pub depth: usize,
     pub gc_tick: usize,
     pub gc_next: usize,
@@ -772,9 +774,13 @@ pub(crate) fn interp_layout(i: &mut Interp) -> InterpLayout {
     i.frame_pool.0.clear();
     i.frame_pool.0 = saved_pool;
     let (Some(fnf), Some(fp)) = (fnf, fp) else {
-        return InterpLayout::default(); // valid: false
+        return InterpLayout {
+            interruptible: i.execution_control.is_some(),
+            ..Default::default()
+        };
     };
     InterpLayout {
+        interruptible: i.execution_control.is_some(),
         depth: off(&i.depth as *const _ as usize),
         gc_tick: off(&i.gc_tick as *const _ as usize),
         gc_next: off(&i.gc_next as *const _ as usize),

@@ -1160,6 +1160,10 @@ fn emit_code(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
+    let polls = super::poll_sites(ops, ilayout.interruptible);
+    if ilayout.interruptible {
+        a.helper_spflag(super::H_POLL, 0, unwind);
+    }
     if layout.valid {
         ssa::function(&mut a, chunk, &pcs, layout);
     }
@@ -1170,9 +1174,12 @@ fn emit_code(
     for (pc, op) in ops.iter().enumerate() {
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
+        if polls[pc] {
+            a.helper_spflag(super::H_POLL, pc as u32, unwind);
+        }
         // A declined region leaves every original bytecode entry available.
         let region = match op {
-            Op::LoadLocal(_) => {
+            Op::LoadLocal(_) if !ilayout.interruptible => {
                 super::regexp_exec_loop_exit(ops, pc).map(|e| (e, super::H_REGEXP_EXEC_LOOP))
             }
             Op::MakeRegExp(..) => super::regexp_literal_exec_exit(ops, pc)
@@ -1578,6 +1585,11 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
+                // Fused loops repeat inside the region without visiting the header poll.
+                if ilayout.interruptible {
+                    a.jmp(pcs[*target as usize]);
+                    continue;
+                }
                 if array_loop::emit(
                     &mut a,
                     chunk,

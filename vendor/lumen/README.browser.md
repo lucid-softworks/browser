@@ -12,8 +12,12 @@ Local changes support the browser embedding:
   thread-safe, sticky cancellation token and nested deadlines. Interpreter entry,
   statement, call, property-access, bytecode-dispatch, and microtask safe points enforce
   cancellation, including native array methods iterating sparse array-like objects.
-  Controlled engines disable the native JIT and blocking `Atomics.wait`, whose execution
-  would bypass those safe points. Browser sessions set a 20-second command deadline.
+  Install execution control before compiling any scripts. The x86-64 and ARM64
+  emitters in `jit_x64.rs` and `jit.rs` poll at native entry and backward branch
+  targets. Controlled code uses ordinary native templates for loops whose fused
+  versions would bypass polling. Cancellation skips JavaScript catch handlers in
+  native frames. Blocking `Atomics.wait` stays disabled. Browser sessions set a
+  20-second command deadline.
   This is cooperative interruption, not process isolation or a JavaScript heap limit;
   native host I/O retains its own timeouts.
 - `interpreter.rs`, `eval.rs`, and `lib.rs` give realms traced host slots, retire

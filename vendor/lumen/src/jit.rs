@@ -514,6 +514,7 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::collection_insert::map_set as *const () as usize,
         crate::bytecode::collection_insert::set_add as *const () as usize,
         crate::bytecode::inline_closure::check_native as *const () as usize,
+        crate::bytecode::jit_poll as *const () as usize,
     ]
 }
 
@@ -683,7 +684,35 @@ pub const H_COLLECTION_LOOKUP: usize = 27;
 pub const H_COLLECTION_MAP_SET: usize = 28;
 pub const H_COLLECTION_SET_ADD: usize = 29;
 pub const H_INLINE_CLOSURE: usize = 30;
-pub const N_HELPERS: usize = 31;
+pub const H_POLL: usize = 31;
+pub const N_HELPERS: usize = 32;
+
+/// Mark destinations because comparison fusions can consume a conditional jump.
+/// Entry covers direct native calls, including recursion without a backwards branch.
+fn poll_sites(ops: &[crate::bytecode::Op], interruptible: bool) -> Vec<bool> {
+    use crate::bytecode::Op;
+    let mut sites = vec![false; ops.len()];
+    if interruptible && !ops.is_empty() {
+        // Entry is emitted separately before any whole-function optimization.
+        for (pc, op) in ops.iter().enumerate() {
+            match *op {
+                Op::Jump(t)
+                | Op::JumpIfFalse(t)
+                | Op::JumpIfFalsePeek(t)
+                | Op::JumpIfTruePeek(t)
+                | Op::JumpIfNotNullishPeek(t)
+                | Op::InlineGuard(_, t)
+                | Op::PushHandler(t)
+                    if t as usize <= pc =>
+                {
+                    sites[t as usize] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    sites
+}
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
@@ -1601,6 +1630,13 @@ pub fn compile(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(u32::MAX);
+    // Loop-spanning regions have private backedges that bypass bytecode labels.
+    let polls = poll_sites(ops, ilayout.interruptible);
+    let template_fast = if ilayout.interruptible {
+        template_fast & !(1 << 15)
+    } else {
+        template_fast
+    };
     // Complex regions can consume inline call setup. Numeric-only regions preserve it.
     let fast = if chunk.has_inline_closures() {
         template_fast & !(1 << 15)
@@ -1737,7 +1773,10 @@ pub fn compile(
             a.bind(write_fallback_labels[pc]);
             continue;
         }
-        if !chunk.has_inline_closures() {
+        if ilayout.interruptible && (pc == 0 || polls[pc]) {
+            emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+        }
+        if !ilayout.interruptible && !chunk.has_inline_closures() {
             mixed_loop::try_emit(
                 &mut a,
                 chunk,
@@ -1765,7 +1804,7 @@ pub fn compile(
         // the dense string range; a declined guard falls through to these untouched templates.
         // This must precede numeric-chain selection, which otherwise consumes the loop's
         // LoadLocal/Const/Lt header.
-        if let Some(exit) = regexp_exec_loop_exit(ops, pc) {
+        if let Some(exit) = regexp_exec_loop_exit(ops, pc).filter(|_| !ilayout.interruptible) {
             if std::env::var_os("LUMEN_JIT_REGIONLOG").is_some() {
                 eprintln!("[jit-region] head {pc}: regexp exec loop -> {exit}");
             }
@@ -2142,7 +2181,9 @@ pub fn compile(
             ) = (op, ops.get(pc + 1))
             {
                 let cond_pc = *cond_pc as usize;
-                if let Some(Op::JumpIfFalse(false_pc)) = ops.get(cond_pc) {
+                if let Some(Op::JumpIfFalse(false_pc)) =
+                    ops.get(cond_pc).filter(|_| !polls[cond_pc])
+                {
                     emit_eq_inline(
                         &mut a,
                         layout,
