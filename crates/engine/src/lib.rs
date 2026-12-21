@@ -270,6 +270,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_fallback_enables_layout_without_system_fonts() {
+        let mut engine = Engine::with_font(None);
+        assert!(!engine.ensure_default_font(b"invalid"));
+        assert!(
+            engine.ensure_default_font(include_bytes!("../../desktop/assets/Inter-Regular.ttf"))
+        );
+        engine.set_viewport(64, 64, 1.0);
+        assert_eq!(engine.load_url("about:blank"), 0);
+        engine.console_eval("document.body.style.backgroundColor = 'red'");
+        assert_eq!(&engine.render().pixels[..4], &[255, 0, 0, 255]);
+
+        // An existing face must survive a subsequent fallback request without reloading.
+        assert!(engine.ensure_default_font(b"invalid"));
+        assert!(engine.framebuffer().is_some());
+    }
+
+    #[test]
     fn fragment_navigation_compares_normalized_urls() {
         assert!(Engine::is_fragment_navigation(
             r"file://C:\Users\runneradmin\Temp\page.html",
