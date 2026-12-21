@@ -5529,7 +5529,12 @@
     "Live", "Modal", "MultiLine", "MultiSelectable", "Orientation", "Placeholder", "PosInSet",
     "Pressed", "ReadOnly", "Relevant", "Required", "RoleDescription", "RowCount", "RowIndex",
     "RowIndexText", "RowSpan", "Selected", "SetSize", "Sort", "ValueMax", "ValueMin", "ValueNow",
-    "ValueText"];
+    "ValueText"].map(function (nm) {
+      // Built once: applyReflection walks this list for every element, so lowercasing the names
+      // there costs one regex replacement per ARIA attribute per element.
+      return { idl: "aria" + nm, key: "aria:" + nm,
+        data: { type: "nullable string", domAttrName: "aria-" + __asciiLower(nm) } };
+    });
 
   // Define one reflected accessor on `el` for (idlName, data) backed by content attribute on `node`.
   var __reflectionDescriptors = Object.create(null);
@@ -5578,8 +5583,8 @@
     // ARIA nullable-string reflection (HTMLElement + Element).
     defineReflected(el, node, "role", { type: "nullable string", domAttrName: "role" }, "role");
     for (var ai = 0; ai < __reflAria.length; ai++) {
-      var nm = __reflAria[ai];
-      defineReflected(el, node, "aria" + nm, { type: "nullable string", domAttrName: "aria-" + __asciiLower(nm) }, "aria:" + nm);
+      var aria = __reflAria[ai];
+      defineReflected(el, node, aria.idl, aria.data, aria.key);
     }
     // ARIA element reflection (aria*Element / aria*Elements) — Element / FrozenArray<Element>.
     applyAomElementReflection(el, node);

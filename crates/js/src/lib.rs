@@ -1590,6 +1590,37 @@ mod tests {
     }
 
     #[test]
+    fn aria_string_reflection_maps_names_and_keeps_elements_separate() {
+        // The ARIA name table is shared by every element, so check the lowercased content attribute
+        // names, both directions, null removal, and that two elements don't share state.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var a = document.createElement("div"), b = document.createElement("input");
+                    r.push(a.ariaLabel === null);
+                    a.ariaLabel = "one"; b.ariaBrailleRoleDescription = "two";
+                    r.push(a.getAttribute("aria-label"));
+                    r.push(b.getAttribute("aria-brailleroledescription"));
+                    r.push(b.ariaLabel === null);
+                    b.setAttribute("aria-colindextext", "three");
+                    r.push(b.ariaColIndexText);
+                    r.push(a.ariaColIndexText === null);
+                    a.ariaLabel = null;
+                    r.push(a.hasAttribute("aria-label"));
+                    r.push("ariaValueText" in a);
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|one|two|true|three|true|false|true")
+        );
+    }
+
+    #[test]
     fn aria_element_reflection_single_and_array() {
         // ARIA element reflection: ariaActiveDescendantElement (single Element) and the
         // FrozenArray<Element> family. Covers content-attribute fallback, IDL set emptying the
