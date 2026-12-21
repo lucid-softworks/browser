@@ -51,6 +51,12 @@ impl Engine {
         }
     }
 
+    /// Ensure layout has a default face, preserving the system font when available.
+    /// Returns false if neither system discovery nor the supplied font succeeded.
+    pub fn ensure_default_font(&mut self, fallback: &[u8]) -> bool {
+        self.font.is_some() || self.set_font_data(fallback.to_vec())
+    }
+
     /// Set the default page font from host-supplied TrueType/OpenType or WOFF2 bytes.
     /// Desktop shells can bundle a font instead of relying on OS-specific discovery paths.
     /// Invalid data leaves the current font and rendered frame unchanged.

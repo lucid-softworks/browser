@@ -54,18 +54,32 @@ struct Session {
     script_timeout_ms: u64,
 }
 
+/// Layout needs a font even for pages containing only colored boxes. Headless hosts
+/// may have no fonts at the standard paths, so reuse the desktop shell's bundled face.
+fn window_engine(width: u32, height: u32, scale: f32) -> Result<engine::Engine, WdError> {
+    let mut engine = engine::Engine::new();
+    if !engine.ensure_default_font(include_bytes!("../../desktop/assets/Inter-Regular.ttf")) {
+        return Err(WdError::new(
+            500,
+            "session not created",
+            "No usable page font",
+        ));
+    }
+    engine.set_viewport(width, height, scale);
+    engine.load_url("about:blank");
+    for _ in 0..5 {
+        engine.tick();
+    }
+    Ok(engine)
+}
+
 impl Session {
     /// Create a fresh background window at `about:blank` and return its handle. Does not switch to
     /// it (the W3C `New Window` command leaves the current window unchanged).
-    fn new_window(&mut self) -> String {
+    fn new_window(&mut self) -> Result<String, WdError> {
+        let engine = window_engine(self.width, self.height, self.scale)?;
         let handle = format!("window-{}", self.next_window);
         self.next_window += 1;
-        let mut engine = engine::Engine::new();
-        engine.set_viewport(self.width, self.height, self.scale);
-        engine.load_url("about:blank");
-        for _ in 0..5 {
-            engine.tick();
-        }
         self.parked.insert(
             handle.clone(),
             ParkedWindow {
@@ -76,7 +90,7 @@ impl Session {
             },
         );
         self.order.push(handle.clone());
-        handle
+        Ok(handle)
     }
 
     /// Make `target` the current window, parking the previously-current one. `Err` if no such window.
@@ -454,15 +468,8 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         }
     }
 
-    let mut engine = engine::Engine::new();
     let scale = 1.0f32;
-    engine.set_viewport(width, height, scale);
-    // Start on `about:blank` (a real browser's initial document) so script execution / find work
-    // before the first navigation.
-    engine.load_url("about:blank");
-    for _ in 0..5 {
-        engine.tick();
-    }
+    let engine = window_engine(width, height, scale)?;
 
     let id = format!(
         "browser-wd-{:08}",
@@ -1445,7 +1452,7 @@ fn new_window_cmd(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult 
         .unwrap_or("tab")
         .to_string();
     with_session(id, sessions, |s| {
-        let handle = s.new_window();
+        let handle = s.new_window()?;
         Ok(obj(vec![
             ("handle", Json::Str(handle)),
             ("type", Json::Str(type_hint)),
