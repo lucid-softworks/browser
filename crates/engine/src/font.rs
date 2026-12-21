@@ -24,26 +24,27 @@ const FONT_CANDIDATES: &[&str] = &[
 
 #[cfg(target_os = "linux")]
 const FONT_CANDIDATES: &[&str] = &[
-    // Debian/Ubuntu layout, then Fedora/Arch (/usr/share/fonts/{TTF,...}).
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    // Proportional faces first: Debian/Ubuntu layout, then Fedora/Arch (/usr/share/fonts/{TTF,...}).
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    // Monospace — only if no proportional face is available.
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
 ];
 
 #[cfg(target_os = "windows")]
 const FONT_CANDIDATES: &[&str] = &[
-    r"C:\Windows\Fonts\consola.ttf", // Consolas (monospace)
-    r"C:\Windows\Fonts\lucon.ttf",   // Lucida Console
     r"C:\Windows\Fonts\segoeui.ttf", // Segoe UI
     r"C:\Windows\Fonts\arial.ttf",
     r"C:\Windows\Fonts\arialuni.ttf", // Arial Unicode MS (broad coverage, if installed)
     r"C:\Windows\Fonts\tahoma.ttf",
+    r"C:\Windows\Fonts\consola.ttf", // Consolas (monospace) — only if no proportional face is available
+    r"C:\Windows\Fonts\lucon.ttf",   // Lucida Console
 ];
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -201,5 +202,34 @@ impl GlyphRasterizer for SystemFont {
 
     fn advance(&self, ch: char, px: f32) -> f32 {
         self.font_for(ch).metrics(ch, px).advance_width
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FONT_CANDIDATES;
+
+    fn is_monospace(path: &str) -> bool {
+        let file = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase();
+        file.contains("mono") || file.starts_with("consola") || file.starts_with("lucon")
+    }
+
+    #[test]
+    fn default_font_prefers_proportional_faces() {
+        // The first readable candidate becomes every page's default font, so a monospace face
+        // listed before a proportional one renders ordinary pages fixed-width.
+        if let Some(first_mono) = FONT_CANDIDATES.iter().position(|p| is_monospace(p)) {
+            let late = FONT_CANDIDATES[first_mono..]
+                .iter()
+                .find(|p| !is_monospace(p));
+            assert!(
+                late.is_none(),
+                "proportional {late:?} is listed after a monospace face"
+            );
+        }
     }
 }
