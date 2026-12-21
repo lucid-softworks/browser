@@ -1,5 +1,4 @@
-//! A new session's window size must reach page JS as `window.innerWidth`/`innerHeight`.
-//!
+//! The headless window and viewport have the same dimensions, including after a resize.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
@@ -43,8 +42,7 @@ fn value(body: &str) -> Json {
         .unwrap_or(Json::Null)
 }
 
-/// `innerWidth x innerHeight` as page JS sees it, after navigating to a fresh document.
-fn seeded_inner_size(port: u16, sid: &str, page: &str) -> String {
+fn navigate(port: u16, sid: &str, page: &str) {
     let path = std::env::temp_dir().join(page);
     std::fs::write(&path, "<html><body>x</body></html>").unwrap();
     let nav = Json::Obj(
@@ -59,27 +57,28 @@ fn seeded_inner_size(port: u16, sid: &str, page: &str) -> String {
     let (st, body) = request(port, "POST", &format!("/session/{sid}/url"), Some(&nav));
     assert_eq!(st, 200, "navigate body: {body}");
 
-    let script = Json::Obj(
-        [
-            (
-                "script".to_string(),
-                Json::Str("return innerWidth + 'x' + innerHeight".to_string()),
-            ),
-            ("args".to_string(), Json::Arr(vec![])),
-        ]
-        .into_iter()
-        .collect(),
-    )
-    .to_string();
+    let _ = std::fs::remove_file(&path);
+}
+
+fn assert_window_size(port: u16, sid: &str, width: u32, height: u32) {
+    // WPT adds the outer-minus-inner difference when sizing its reftest viewport.
+    let script =
+        r#"{"script":"return [innerWidth, innerHeight, outerWidth, outerHeight]","args":[]}"#;
     let (st, body) = request(
         port,
         "POST",
         &format!("/session/{sid}/execute/sync"),
-        Some(&script),
+        Some(script),
     );
     assert_eq!(st, 200, "execute body: {body}");
-    let _ = std::fs::remove_file(&path);
-    value(&body).as_str().unwrap_or_default().to_string()
+    assert_eq!(
+        value(&body),
+        Json::Arr(
+            [width, height, width, height]
+                .map(|n| Json::Num(n as f64))
+                .into()
+        )
+    );
 }
 
 #[test]
@@ -105,11 +104,8 @@ fn session_window_size_is_seeded_into_page_js() {
         .to_string();
 
     // Even a default-sized session must seed its own per-engine metrics before navigation.
-    assert_eq!(
-        seeded_inner_size(port, &sid, "wd_viewport_default.html"),
-        "800x600",
-        "a default-sized session must still seed its own size, not the built-in metrics default",
-    );
+    navigate(port, &sid, "wd_viewport_default.html");
+    assert_window_size(port, &sid, 800, 600);
 
     // And the changed path still has to publish, so the fix can't be "always skip the guard".
     let rect = Json::Obj(
@@ -128,9 +124,7 @@ fn session_window_size_is_seeded_into_page_js() {
         Some(&rect),
     );
     assert_eq!(st, 200, "set window rect body: {body}");
-    assert_eq!(
-        seeded_inner_size(port, &sid, "wd_viewport_resized.html"),
-        "500x400",
-        "a resized window must seed the new size into the next document",
-    );
+    assert_window_size(port, &sid, 500, 400);
+    navigate(port, &sid, "wd_viewport_resized.html");
+    assert_window_size(port, &sid, 500, 400);
 }

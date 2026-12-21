@@ -657,8 +657,13 @@
   // Real viewport + scale injected by the engine (fall back to defaults if absent).
   var __iw = (typeof globalThis.__innerWidth === "number" && globalThis.__innerWidth > 0) ? globalThis.__innerWidth : 1200;
   var __ih = (typeof globalThis.__innerHeight === "number" && globalThis.__innerHeight > 0) ? globalThis.__innerHeight : 780;
-  globalThis.innerWidth = __iw; globalThis.innerHeight = __ih;
-  globalThis.outerWidth = __iw; globalThis.outerHeight = __ih + 40;
+  // The host supplies a viewport with no separate window decoration measurements.
+  // Inventing an inset makes WebDriver clients enlarge the requested viewport.
+  function setWindowSize(w, h) {
+    if (typeof w === "number" && w > 0) { globalThis.innerWidth = w; globalThis.outerWidth = w; }
+    if (typeof h === "number" && h > 0) { globalThis.innerHeight = h; globalThis.outerHeight = h; }
+  }
+  setWindowSize(__iw, __ih);
   globalThis.devicePixelRatio = (typeof globalThis.__devicePixelRatio === "number" && globalThis.__devicePixelRatio > 0) ? globalThis.__devicePixelRatio : 2;
   globalThis.scrollX = 0; globalThis.pageXOffset = 0; // no horizontal scroll
   // scrollY / pageYOffset reflect the engine's real vertical scroll (updated as the page scrolls).
@@ -791,8 +796,7 @@
   // engine from `set_viewport`. Re-evaluates media query lists too, since a resize can flip a
   // `(max-width: …)`, then fires `resize` so page code re-runs its own measurements.
   def(globalThis, "__viewportChanged", function (w, h, dpr) {
-    if (typeof w === "number" && w > 0) { globalThis.innerWidth = w; }
-    if (typeof h === "number" && h > 0) { globalThis.innerHeight = h; }
+    setWindowSize(w, h);
     if (typeof dpr === "number" && dpr > 0) { globalThis.devicePixelRatio = dpr; }
     try { globalThis.__mediaChanged(); } catch (e) {}
     try { globalThis.dispatchEvent(new globalThis.Event("resize")); } catch (e) {}
