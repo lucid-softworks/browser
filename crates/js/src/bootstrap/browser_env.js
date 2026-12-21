@@ -1623,6 +1623,80 @@
     if (sign === "-" && /^0(?:\.0*)?$/.test(body)) { sign = ""; }
     return sign + body;
   }
+  function formatLabNumber(num) {
+    if (num === 0) num = 0;
+    var s = String(parseFloat(num.toPrecision(12)));
+    return s === "-0" ? "0" : s;
+  }
+  function parseLabComponent(tok, pctDivisor, pctScale, minVal, maxVal) {
+    var t = tok.trim();
+    var tl = t.toLowerCase();
+    if (tl === "none") return "none";
+    if (/^calc\(/i.test(t)) return __calc.valid(t) ? t : null;
+    var m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%)?$/i.exec(t);
+    if (!m || /\.$/.test(m[1])) return null;
+    var num = parseFloat(m[1]);
+    if (!Number.isFinite(num)) return null;
+    if (m[2] === "%") num = (num * pctScale) / pctDivisor;
+    if (minVal != null && num < minVal) num = minVal;
+    if (maxVal != null && num > maxVal) num = maxVal;
+    return formatLabNumber(num);
+  }
+  // Parse and canonicalize a CSS Color 4 `lab(L a b [/ alpha])` value; returns null if invalid.
+  function normalizeLabColor(val) {
+    var m = /^lab\(([\s\S]*)\)$/i.exec(String(val).trim());
+    if (!m) return null;
+    var parts = splitTopLevel(m[1].trim(), "/");
+    if (parts.length > 2) return null;
+    var main = parts[0].trim();
+    var alphaPart = parts.length === 2 ? parts[1].trim() : null;
+    if (parts.length === 2 && !alphaPart) return null;
+    if (splitTopLevel(main, ",").length > 1) return null;
+    if (alphaPart !== null && splitTopLevel(alphaPart, ",").length > 1) return null;
+    var toks = splitCssTokens(main);
+    if (toks.length !== 3) return null;
+    var l = parseLabComponent(toks[0], 1, 1, 0, 100);
+    var a = parseLabComponent(toks[1], 1, 1.25, null, null);
+    var b = parseLabComponent(toks[2], 1, 1.25, null, null);
+    if (l === null || a === null || b === null) return null;
+    if (alphaPart === null) return "lab(" + l + " " + a + " " + b + ")";
+    var alphaToks = splitCssTokens(alphaPart);
+    if (alphaToks.length !== 1) return null;
+    var alpha = parseLabComponent(alphaToks[0], 100, 1, 0, 1);
+    if (alpha === null) return null;
+    if (alpha === "1") return "lab(" + l + " " + a + " " + b + ")";
+    return "lab(" + l + " " + a + " " + b + " / " + alpha + ")";
+  }
+  function normalizeLabFunctions(val) {
+    // Fast native check so large non-lab CSS values (e.g. huge grids) stay O(n) in native code.
+    if (!/lab\(/i.test(val)) return val;
+    var out = "", i = 0, n = val.length;
+    while (i < n) {
+      var ch = val[i];
+      if (ch === '"' || ch === "'") {
+        var start = i++;
+        while (i < n && val[i] !== ch) { if (val[i] === "\\") i++; i++; }
+        if (i < n) i++;
+        out += val.slice(start, i);
+        continue;
+      }
+      var atIdent = i === 0 || !/[a-zA-Z0-9_-]/.test(val[i - 1]);
+      if (atIdent && val.slice(i, i + 4).toLowerCase() === "lab(") {
+        var depth = 1, j = i + 4;
+        while (j < n && depth > 0) {
+          if (val[j] === "(") depth++;
+          else if (val[j] === ")") depth--;
+          j++;
+        }
+        if (depth === 0) {
+          var canon = normalizeLabColor(val.slice(i, j));
+          if (canon !== null) { out += canon; i = j; continue; }
+        }
+      }
+      out += ch; i++;
+    }
+    return out;
+  }
   // Canonicalize the numeric tokens inside a CSS value string (leading zeros, negative zero,
   // trailing fractional zeros), preserving units, identifiers, and `url(...)`/quoted segments.
   function normalizeCssValue(val) {
@@ -1636,6 +1710,7 @@
     // `counter(name, decimal)` / `counters(name, sep, decimal)`: the default `decimal` style is
     // omitted on serialization.
     val = val.replace(/counter\(\s*([^,)]+?)\s*,\s*decimal\s*\)/gi, function (_m, nm) { return "counter(" + nm.trim() + ")"; });
+    val = normalizeLabFunctions(val);
     // Numeric scanning crosses the host boundary once, so large grid values stay linear.
     return __normalizeCssNumbers(val);
   }
@@ -2869,7 +2944,8 @@
     if (NAMED_COLORS_OK[vl]) return true;
     if (vl === "transparent" || vl === "currentcolor" || vl === "inherit") return true;
     if (/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v)) return true;
-    if (/^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/i.test(v)) return true;
+    if (/^lab(?:\(|\s)/i.test(v)) return normalizeLabColor(v) !== null;
+    if (/^(rgba?|hsla?|hwb|lch|oklab|oklch|color)\s*\(/i.test(v)) return true;
     return false;
   }
   // A small set of common named colors used to validate <color> keywords. Not exhaustive — any

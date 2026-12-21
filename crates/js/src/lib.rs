@@ -2326,6 +2326,43 @@ mod tests {
     }
 
     #[test]
+    fn inline_style_serializes_lab_colors_canonically() {
+        let (mut doc, body) = doc_with_body("");
+        doc.append_element(body, "div");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var el = document.querySelectorAll('div')[0];
+                var results = [];
+                el.style['color'] = "lab(0 0 0 / 1)";
+                results.push(el.style['color']);
+                el.style['color'] = "lab(50 40 30 / 0.5)";
+                results.push(el.style['color']);
+                el.style['color'] = "lab(50% 40% -20% / 50%)";
+                results.push(el.style['color']);
+                el.style['color'] = "lab(-10 0 0 / 100%)";
+                results.push(el.style['color']);
+                el.style['color'] = "lab(120 0 0 / 2)";
+                results.push(el.style['color']);
+                el.style['color'] = "lab(none none none / none)";
+                results.push(el.style['color']);
+                el.style['color'] = "lab(0, 0, 0)";
+                results.push(el.style['color']);
+                results.join("|");
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                "lab(0 0 0)|lab(50 40 30 / 0.5)|lab(50 50 -25 / 0.5)|lab(0 0 0)|lab(100 0 0)|lab(none none none / none)|lab(none none none / none)"
+            )
+        );
+    }
+
+    #[test]
     fn webkit_flex_properties_are_true_aliases() {
         let (mut doc, body) = doc_with_body("");
         doc.append_element(body, "div");
