@@ -4,13 +4,18 @@
 #
 # It is a thin WebDriver product: wptrunner launches our `webdriver` binary
 # (`crates/webdriver`, built to `target/{debug,release}/webdriver`) as
-# `webdriver --port <port>`, then drives it with the standard WebDriver
+# `webdriver --port 0`, then drives it with the standard WebDriver
 # testharness/reftest/crashtest executors — exactly how Chrome/Firefox/Servo are run.
 #
 # This file is installed into a WPT checkout's `wptrunner.browsers` package by
 # `scripts/run-wpt.sh` (the checkout is gitignored, so the canonical copy lives here).
 
-from .base import (WebDriverBrowser,  # noqa: F401
+import re
+import threading
+import time
+
+from .base import (OutputHandler,
+                   WebDriverBrowser,  # noqa: F401
                    get_timeout_multiplier,  # noqa: F401
                    require_arg)
 from ..executors import executor_kwargs as base_executor_kwargs
@@ -64,6 +69,42 @@ def env_extras(**kwargs):
     return []
 
 
+class LucidOutputHandler(OutputHandler):
+    """Capture the bound port before wptrunner flushes buffered process output."""
+
+    def __init__(self, logger, cmd):
+        super().__init__(logger, cmd)
+        self.ready = threading.Event()
+        self.port = None
+
+    def __call__(self, line):
+        if not self.ready.is_set():
+            match = re.fullmatch(rb"webdriver listening on http://127\.0\.0\.1:(\d{1,5})", line.strip())
+            if match and 0 < int(match[1]) <= 65535:
+                self.port = int(match[1])
+                self.ready.set()
+        super().__call__(line)
+
+
 class LucidBrowser(WebDriverBrowser):
     def make_command(self):
-        return [self.webdriver_binary, "--port", str(self.port)] + self.webdriver_args
+        # Let the OS allocate a port atomically, even with parallel workers.
+        return [self.webdriver_binary, "--port", "0"] + self.webdriver_args
+
+    def create_output_handler(self, cmd):
+        return LucidOutputHandler(self.logger, cmd)
+
+    @property
+    def port(self):
+        handler = self._output_handler
+        if handler is None:
+            raise ValueError("WebDriver has not started")
+        while not handler.ready.is_set():
+            remaining = self.init_deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError("WebDriver did not announce its port")
+            if not self.is_alive():
+                raise RuntimeError("WebDriver exited before announcing its port")
+            # Wake immediately on output. Bound the wait to detect early exits.
+            handler.ready.wait(min(remaining, 0.1))
+        return handler.port
