@@ -517,7 +517,7 @@
     if (__nodeType(nodeId) === 11) {
       var moving = __children(nodeId).slice();
       for (var i = 0; i < moving.length; i++) { __insertBefore(parentId, moving[i], refId); }
-      if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
+      if (globalThis.__documentNamedInvalidate && moving.length) { globalThis.__documentNamedInvalidate.apply(null, moving); }
       if (globalThis.__ceOnInsert) { for (var k = 0; k < moving.length; k++) { try { globalThis.__ceOnInsert(moving[k]); } catch (e) {} } }
       if (globalThis.__frameOnInsert) { for (var fk = 0; fk < moving.length; fk++) { try { globalThis.__frameOnInsert(moving[fk]); } catch (e) {} } }
       if (globalThis.__adoptOnInsert) { for (var m = 0; m < moving.length; m++) { try { globalThis.__adoptOnInsert(moving[m]); } catch (e) {} } }
@@ -525,7 +525,7 @@
       return nodeId;
     }
     __insertBefore(parentId, nodeId, refId);
-    if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
+    if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(nodeId); }
     // Custom Elements: a newly-connected element (and its subtree) may need upgrading + connectedCallback.
     if (globalThis.__ceOnInsert) { try { globalThis.__ceOnInsert(nodeId); } catch (e) {} }
     // Iframes: a newly-connected <iframe> with src/srcdoc starts loading its nested browsing context.
@@ -1055,7 +1055,7 @@
       var storageKey = attrKeyByQualifiedName(nm);
       if (storageKey == null) { storageKey = nm; }
       __setAttr(id, storageKey, newVal);
-      if ((nm === "id" || nm === "name") && globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
+      if ((nm === "id" || nm === "name") && globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(id); }
       // Mutating an aria element-reflection content attribute directly clears any explicitly set
       // attr-element slot, so the IDL getter falls back to ID lookup (see __aomNoteAttrChange).
       if (typeof globalThis.__aomNoteAttrChange === "function") { globalThis.__aomNoteAttrChange(el, nm); }
@@ -1067,7 +1067,7 @@
       var key = attrKeyByQualifiedName(nm);
       var ceOld = (typeof globalThis.__ceNoteAttrChange === "function" && key != null) ? __getAttr(id, key) : null;
       if (key != null) { __detachCachedAttr(key); __removeAttr(id, key); delete __attrNs[key]; delete __attrNodeCache[key]; }
-      if ((nm === "id" || nm === "name") && globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
+      if ((nm === "id" || nm === "name") && globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(id); }
       if (typeof globalThis.__aomNoteAttrChange === "function") { globalThis.__aomNoteAttrChange(el, nm); }
       // Only a real removal is a mutation; removing an absent attribute is a no-op (oldValue null).
       if (ceOld != null && typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, null); }
@@ -1369,7 +1369,7 @@
       }
       if (__parent(cid) !== id) { notFoundError("The node to be removed is not a child of this node."); }
       __removeChild(id, cid);
-      if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
+      if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(cid); }
       return child;
     });
     def(el, "normalize", function () { normalizeNode(id); });
@@ -1402,11 +1402,11 @@
       }
       ensurePreInsertValid(id, nid, ref, oid);
       __removeChild(id, oid);
-      if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
+      if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(oid); }
       insertNode(id, nid, ref);
       return oldNode;
     });
-    def(el, "remove", function () { var p = __parent(id); if (p >= 0) { __removeChild(p, id); if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); } } });
+    def(el, "remove", function () { var p = __parent(id); if (p >= 0) { __removeChild(p, id); if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(id); } } });
     def(el, "append", function () { parentAppend(id, arguments); });
     def(el, "prepend", function () { parentPrepend(id, arguments); });
     def(el, "replaceChildren", function () { parentReplaceChildren(id, arguments); });
@@ -2051,7 +2051,28 @@
 
   var documentNamedCache = Object.create(null);
   var documentNamedInstalled = Object.create(null);
+  // Only iframe, embed, form, img and object elements can name a document property, so a change that
+  // touches none of them leaves the named properties as they are. Callers pass the inserted, removed
+  // or re-attributed nodes; skipping the full-document rescan for everything else keeps appending N
+  // rows linear instead of quadratic. With no ids the rescan always runs.
+  function subtreeHasNamedCandidate(nid) {
+    if (__nodeType(nid) === 1) {
+      var tag = __tag(nid);
+      if (tag === "iframe" || tag === "embed" || tag === "form" || tag === "img" || tag === "object") { return true; }
+    }
+    var kids = __children(nid);
+    for (var i = 0; i < kids.length; i++) { if (subtreeHasNamedCandidate(kids[i])) { return true; } }
+    return false;
+  }
   def(globalThis, "__documentNamedInvalidate", function () {
+    if (arguments.length) {
+      var touched = false;
+      for (var a = 0; a < arguments.length && !touched; a++) {
+        var nid = arguments[a];
+        touched = typeof nid !== "number" || nid < 0 || subtreeHasNamedCandidate(nid);
+      }
+      if (!touched) { return; }
+    }
     documentNamedCache = Object.create(null);
     for (var name in documentNamedInstalled) {
       try {

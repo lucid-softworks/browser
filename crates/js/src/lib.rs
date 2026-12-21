@@ -1261,6 +1261,51 @@ mod tests {
     }
 
     #[test]
+    fn document_named_properties_track_only_relevant_mutations() {
+        // Named properties are recomputed only when a change touches an iframe, embed, form, img or
+        // object element. Unrelated inserts, removals and id changes must leave them intact, and
+        // relevant ones (nested, renamed, removed, via a fragment) must still update them.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var f = document.createElement("form"); f.setAttribute("name", "pay");
+                    document.body.appendChild(f);
+                    r.push("form:" + (document.pay === f));
+                    var d = document.createElement("div"); document.body.appendChild(d);
+                    r.push("keep:" + (document.pay === f));
+                    var box = document.createElement("div"), img = document.createElement("img");
+                    img.setAttribute("id", "logo"); box.appendChild(img); document.body.appendChild(box);
+                    r.push("nested:" + (document.logo === img));
+                    img.setAttribute("id", "mark");
+                    r.push("rename:" + (document.logo === undefined) + ":" + (document.mark === img));
+                    d.setAttribute("id", "plain");
+                    r.push("plain:" + (document.plain === undefined));
+                    document.body.removeChild(d);
+                    r.push("still:" + (document.pay === f) + ":" + (document.mark === img));
+                    box.remove();
+                    r.push("removed:" + (document.mark === undefined));
+                    document.body.removeChild(f);
+                    r.push("gone:" + (document.pay === undefined));
+                    var frag = document.createDocumentFragment(), o = document.createElement("object");
+                    o.setAttribute("name", "obj"); frag.appendChild(o); document.body.appendChild(frag);
+                    r.push("frag:" + (document.obj === o));
+                    var old = document.body.appendChild(document.createElement("span"));
+                    var e = document.createElement("embed"); e.setAttribute("name", "swap");
+                    document.body.replaceChild(e, old);
+                    r.push("replace:" + (document.swap === e));
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("form:true|keep:true|nested:true|rename:true:true|plain:true|still:true:true|removed:true|gone:true|frag:true|replace:true")
+        );
+    }
+
+    #[test]
     fn form_parentnode_media_storage_stubs() {
         // sweep4 batch: ParentNode insertion (prepend/append), <input> stepUp/stepDown/select/
         // setSelectionRange, <video> play/addTextTrack, and StorageEvent.initStorageEvent.
