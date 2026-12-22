@@ -29,7 +29,7 @@ Use the base branch’s `AGENTS.md`, `.github/pull_request_template.md` and work
 - **Disclosure.** Verify the exact checked confirmation from the template under `## Disclosure` and a single `**Model used:**` line listing all models. If missing, ask the author to edit the description. Never attest on their behalf.
 - **Architecture.** Keep OS and shell concerns out of the portable engine. Check that new dependencies sit behind Browser-owned module boundaries and favor pure Rust.
 - **Validation.** Compare reported commands, outcomes and skips with applicable CI. Check workspace formatting, Clippy, tests and relevant desktop jobs. For UI changes look for labeled Before and After screenshots.
-- **Web Platform Tests.** Check workflow path filters before treating absent jobs as missing evidence. Where applicable, inspect the base and head smoke runs and WPT regression gate. Check individual regressions even if totals improve. Never accept edits to vendored tests to make them pass. Suggest a focused reproduction such as `scripts/run-wpt.sh dom/nodes` for a DOM regression. The scheduled full suite is separate from PR CI.
+- **Web Platform Tests.** Use the automated WPT smoke results and regression gate when applicable. Do not ask contributors to run WPT, provide a report or explain a skipped local run. Check individual regressions even if totals improve. Never accept edits to vendored tests to make them pass.
 
 ## Act on the reviewed revision
 

@@ -31,7 +31,7 @@ the current tab’s JavaScript console.
 
 Start with the [Web Platform Tests tracker](https://github.com/lucid-softworks/browser/issues/40).
 Comment `/claim` on an open issue to take it or `/unclaim` to release it.
-[Run the failing test](docs/running-wpt.md) locally and fix the engine without changing the test.
+Fix the engine without changing the test. CI runs the relevant WPT checks.
 
 We prefer changes authored by a coding model and reviewed by a human. Name the model and tools
 in your pull request, use a [Conventional Commit](https://www.conventionalcommits.org/) title

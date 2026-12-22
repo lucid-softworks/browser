@@ -39,13 +39,8 @@ adding a dependency, keep it behind such a boundary and prefer pure-Rust crates.
 
 - **Never edit WPT tests to make them pass — fix the engine.** The vendored tests are the spec
   oracle; changing them defeats the purpose. (Engine *unit* tests may change freely.)
-- Run the suite locally the way other browsers are tested — the real `wpt run` harness driving the
-  engine over WebDriver:
-  ```sh
-  scripts/run-wpt.sh dom/nodes        # an area, dir, or single test file
-  ```
-  See [`docs/running-wpt.md`](docs/running-wpt.md) for one-time setup (WPT checkout + hosts).
-- CI runs the WPT conformance suite on PRs that can affect it; don't regress it.
+- CI runs WPT smoke tests on relevant PRs. Contributors do not need to run WPT locally or
+  provide a report. For optional local debugging, see [Running WPT](docs/running-wpt.md).
 
 ## Layout
 
