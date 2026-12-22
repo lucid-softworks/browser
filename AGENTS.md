@@ -49,5 +49,5 @@ adding a dependency, keep it behind such a boundary and prefer pure-Rust crates.
 ## Layout
 
 Engine crates live under `crates/` (`net`, `html`, `css`, `dom`, `js`, `style`, `layout`, `paint`,
-`engine`, `ffi`, `webdriver`). The native app shell is under `swift/`. Keep platform-agnostic engine
-code free of OS/shell concerns.
+`engine`, `ffi`, `webdriver`). The Rust/Rune desktop shell is under `crates/desktop/`. Keep
+platform-agnostic engine code free of OS/shell concerns.
