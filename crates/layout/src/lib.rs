@@ -1485,6 +1485,37 @@ mod tests {
     }
 
     #[test]
+    fn flex_row_respects_button_minimum_and_border_box_height() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let button = doc.append_element(row, "button");
+        doc.append_child(button, dom::NodeData::Text("Install".into()));
+        let link = doc.append_element(row, "a");
+        set_attr(&mut doc, row, "style", "display:flex;align-items:center");
+        set_attr(
+            &mut doc,
+            button,
+            "style",
+            "min-height:44px;border:0;padding:0;line-height:20px",
+        );
+        set_attr(
+            &mut doc,
+            link,
+            "style",
+            "box-sizing:border-box;height:52px;border:1px solid; padding:3px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        let get = |id| find_box(&tree, &|b| b.node == Some(id)).unwrap();
+        assert_eq!(get(link).dimensions.border_box().height, 52.);
+        assert_eq!(get(button).dimensions.content.height, 44.);
+        assert_eq!(
+            collect_text_box_list(get(button))[0].dimensions.content.y,
+            16.
+        );
+    }
+
+    #[test]
     fn flex_grow_expands_middle_child() {
         let mut doc = dom::Document::new();
         let root = doc.root();

@@ -434,14 +434,28 @@ pub(crate) fn paint_box_opacity(
         // its flush neighbour's left line land on the same device pixel (a clean single-line grid,
         // not a doubled/gapped pair). Otherwise: the normal four filled edge rects.
         let e = b.dimensions.border;
-        let ba = scale_alpha(255, opacity);
-        let bcol = vlink(b.style.border_color);
-        let bc = Color {
-            r: bcol.0,
-            g: bcol.1,
-            b: bcol.2,
-            a: ba,
-        };
+        let (r, g, b_channel) = b.style.border_color;
+        let colors = b
+            .style
+            .border_colors
+            .unwrap_or(
+                [style::Rgba {
+                    r,
+                    g,
+                    b: b_channel,
+                    a: 255,
+                }; 4],
+            )
+            .map(|c| {
+                let (r, g, b) = vlink((c.r, c.g, c.b));
+                Color {
+                    r,
+                    g,
+                    b,
+                    a: scale_alpha(c.a, opacity),
+                }
+            });
+        let bc = colors[0];
         let collapsed_cell = b.style.is_table_cell
             && b.style.border_collapse == style::BorderCollapse::Collapse
             && (e.top > 0.0 || e.right > 0.0 || e.bottom > 0.0 || e.left > 0.0);
@@ -493,6 +507,17 @@ pub(crate) fn paint_box_opacity(
                 bc,
                 axis,
             );
+        } else if axis
+            && radius > 0.
+            && e.top > 0.
+            && e.top == e.bottom
+            && e.top == e.left
+            && e.top == e.right
+            && colors.iter().all(|c| *c == bc)
+        {
+            let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+            let scale = xf.a.abs();
+            fb.stroke_round_rect(dst, radius * scale, e.top * scale, bc);
         } else {
             if e.top > 0.0 {
                 fill_box(
@@ -503,7 +528,7 @@ pub(crate) fn paint_box_opacity(
                     border.width,
                     e.top,
                     radius.min(e.top.max(1.0)),
-                    bc,
+                    colors[0],
                     axis,
                 );
             }
@@ -516,7 +541,7 @@ pub(crate) fn paint_box_opacity(
                     border.width,
                     e.bottom,
                     radius.min(e.bottom.max(1.0)),
-                    bc,
+                    colors[2],
                     axis,
                 );
             }
@@ -529,7 +554,7 @@ pub(crate) fn paint_box_opacity(
                     e.left,
                     border.height,
                     0.0,
-                    bc,
+                    colors[3],
                     axis,
                 );
             }
@@ -542,7 +567,7 @@ pub(crate) fn paint_box_opacity(
                     e.right,
                     border.height,
                     0.0,
-                    bc,
+                    colors[1],
                     axis,
                 );
             }
@@ -593,7 +618,13 @@ pub(crate) fn paint_box_opacity(
                     a: ta,
                 };
                 let x = dx;
-                let baseline = dy + fs * 0.8;
+                // Split the extra space above and below the em box. The line may
+                // also be shorter than the font, giving negative half-leading.
+                let half_leading = b
+                    .style
+                    .line_height
+                    .map_or(0., |lh| (lh - b.style.font_size) * 0.5);
+                let baseline = dy + half_leading * scale + fs * 0.8;
                 // Selection highlight: if this run (identified by its DFS index) has a selected
                 // character sub-range, fill a rect behind those glyphs BEFORE drawing the text so the
                 // glyphs stay legible on top. Advance widths use the SAME scaled font size +

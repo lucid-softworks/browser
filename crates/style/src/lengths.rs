@@ -526,9 +526,10 @@ pub(crate) fn apply_border_shorthand(
     inherited_color: (u8, u8, u8),
 ) {
     let mut width: Option<f32> = None;
-    let mut color: Option<(u8, u8, u8)> = None;
+    let mut color = None;
     let mut saw_none = false;
-    for tok in val.split_whitespace() {
+    for token in tokenize_paren_aware(val) {
+        let tok = token.as_str();
         let lower = tok.to_ascii_lowercase();
         if lower == "none" || lower == "hidden" {
             saw_none = true;
@@ -548,7 +549,7 @@ pub(crate) fn apply_border_shorthand(
             }
         }
         if color.is_none() {
-            if let Some(c) = parse_color_ctx(tok, current_color, inherited_color) {
+            if let Some(c) = parse_border_color(tok, current_color, inherited_color) {
                 color = Some(c);
             }
         }
@@ -568,8 +569,54 @@ pub(crate) fn apply_border_shorthand(
         }
     }
     if let Some(c) = color {
-        style.border_color = c;
+        set_border_color(style, side, c);
     }
+}
+
+/// The common sRGB tint form mixes a color with transparent. Premultiplication
+/// leaves the RGB channels intact and scales only coverage.
+pub(crate) fn parse_border_color(
+    token: &str,
+    current: (u8, u8, u8),
+    inherited: (u8, u8, u8),
+) -> Option<Rgba> {
+    if let Some(c) = parse_rgba_ctx(token, current, inherited) {
+        return Some(c);
+    }
+    let lower = token.trim().to_ascii_lowercase();
+    let args = split_top_commas(lower.strip_prefix("color-mix(")?.strip_suffix(')')?);
+    let [space, tint, clear] = args.as_slice() else {
+        return None;
+    };
+    if space != "in srgb" || clear != "transparent" {
+        return None;
+    }
+    let (color, pct) = tint.rsplit_once(' ')?;
+    let amount = pct.strip_suffix('%')?.parse::<f32>().ok()?;
+    if !(0.0..=100.0).contains(&amount) {
+        return None;
+    }
+    let mut c = parse_rgba_ctx(color, current, inherited)?;
+    c.a = (c.a as f32 * amount / 100.).round() as u8;
+    Some(c)
+}
+
+pub(crate) fn set_border_color(style: &mut ComputedStyle, side: EdgeSide, c: Rgba) {
+    let i = match side {
+        EdgeSide::All => {
+            style.border_color = (c.r, c.g, c.b);
+            style.border_colors = (c.a != 255).then_some([c; 4]);
+            return;
+        }
+        EdgeSide::Top => 0,
+        EdgeSide::Right => 1,
+        EdgeSide::Bottom => 2,
+        EdgeSide::Left => 3,
+    };
+    let (r, g, b) = style.border_color;
+    style
+        .border_colors
+        .get_or_insert([Rgba { r, g, b, a: 255 }; 4])[i] = c;
 }
 
 /// Resolve CSS Fonts relative weights against the computed parent, before face matching.
