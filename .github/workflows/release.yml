@@ -94,16 +94,21 @@ jobs:
       (needs.macos.result == 'success' || needs.check-secrets.outputs.ready == 'false')
     permissions:
       contents: write
+      pull-requests: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Validate the version and extract the tagged changelog
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "browser-desktop").version')"
           test "$GITHUB_REF_NAME" = "v$version"
-          bash scripts/release-notes.sh "$GITHUB_REF_NAME" < CHANGELOG.md > release-notes.md
+          bash scripts/release-notes.sh "$GITHUB_REF_NAME" < CHANGELOG.md |
+            python3 scripts/release-credits.py > release-notes.md
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: browser-*
