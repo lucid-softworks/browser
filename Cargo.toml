@@ -1,6 +1,5 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/lumen"]
 members = [
     "crates/net",
     "crates/html",
