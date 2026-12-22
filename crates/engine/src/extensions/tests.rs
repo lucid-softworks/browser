@@ -753,6 +753,7 @@ fn worker_fetch_checks_hosts_and_does_not_forward_page_cookies() {
         &[("worker.js", &worker)],
     );
     let ext = Extension::load(&root).unwrap();
+    // Windows inherits the listener mode on accept. Only acceptance should poll.
     server.set_nonblocking(true).unwrap();
     let (mut socket, _) = (0..200)
         .find_map(|_| {
@@ -760,6 +761,7 @@ fn worker_fetch_checks_hosts_and_does_not_forward_page_cookies() {
             server.accept().ok()
         })
         .expect("extension requested permitted host");
+    socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .unwrap();
@@ -1267,6 +1269,7 @@ fn binary_downloads_are_bounded_and_do_not_overwrite_files() {
             server.accept().ok()
         })
         .expect("download requested");
+    socket.set_nonblocking(false).unwrap();
     use std::io::Read;
     socket
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
@@ -1293,6 +1296,10 @@ fn binary_downloads_are_bounded_and_do_not_overwrite_files() {
             server.accept().ok()
         })
         .expect("redirect followed");
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
     let mut lines = BufReader::new(&socket).lines();
     assert!(lines.next().unwrap().unwrap().starts_with("GET /download "));
     for line in lines {
@@ -2011,6 +2018,7 @@ fn fetch_post_redirects_and_binary_responses_respect_host_grants() {
                 listener.accept().ok()
             })
             .unwrap_or_else(|| panic!("Request {i} missing {:?}", ext.action_label()));
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
@@ -3425,6 +3433,7 @@ fn isolated_network_replies_and_user_world_connection_policy() {
         let mut seen = Vec::new();
         for _ in 0..400 {
             if let Ok((mut socket, _)) = server.accept() {
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                     .unwrap();

@@ -882,6 +882,20 @@ fn extension_omnibox_routes_only_keyword_queries() {
 
 #[test]
 fn extension_sharing_requires_a_native_choice_and_can_be_stopped() {
+    use std::time::{Duration, Instant};
+
+    // The capture worker ticks on a wall clock independently of Rune's virtual frames.
+    fn wait_for(app: &mut Runtime<Browser>, ready: impl Fn(&Browser) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            settle(app);
+            if ready(&app.state) || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     use std::io::{BufRead, BufReader, Write};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", server.local_addr().unwrap());
@@ -924,12 +938,8 @@ fn extension_sharing_requires_a_native_choice_and_can_be_stopped() {
     ] {
         if key != "stop-recording" {
             click(&mut app, "extension-0");
-            for _ in 0..50 {
-                settle(&mut app);
-                if app.state.review.is_some() {
-                    break;
-                }
-            }
+            wait_for(&mut app, |state| state.review.is_some());
+            assert!(app.state.review.is_some(), "capture chooser did not open");
             assert!(app.find("stop-recording").is_none());
             assert!(app.find("share-screen").is_none());
             while app.find("next-permissions").is_some() {
@@ -937,12 +947,10 @@ fn extension_sharing_requires_a_native_choice_and_can_be_stopped() {
             }
         }
         click(&mut app, key);
-        for _ in 0..100 {
-            settle(&mut app);
-            if ext.action_label().as_deref() == Some(expected) {
-                break;
-            }
-        }
+        wait_for(&mut app, |state| {
+            ext.action_label().as_deref() == Some(expected)
+                && state.tab().unwrap().snapshot.recording == (expected == "live")
+        });
         assert_eq!(ext.action_label().as_deref(), Some(expected));
         settle(&mut app);
     }
