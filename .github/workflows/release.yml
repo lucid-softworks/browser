@@ -1,30 +1,23 @@
 name: Release
 
-# Pushing a version tag (e.g. v0.1.0 — release-plz creates these) builds, signs, notarizes, and
-# publishes the app.
-#
-# CURRENTLY macOS ONLY. The engine is cross-platform, but only the macOS app *shell* (Swift/AppKit)
-# exists today. Linux (GTK4) and Windows (Win32) shells are planned; when they land, add `linux`
-# and `windows` jobs here (build the shell → package as .AppImage/.deb and a signed .msi/.exe →
-# attach to the same release). The CI workflow already builds+tests the engine on all three OSes.
-#
-# Requires these repo secrets:
-#   DEVELOPER_ID_P12_BASE64   base64 of the exported Developer ID Application .p12
-#   DEVELOPER_ID_P12_PASSWORD password set when exporting the .p12
-#   NOTARY_APPLE_ID           luna@lucidsoft.works
-#   NOTARY_TEAM_ID            3TH63SHTY2
-#   NOTARY_PASSWORD           an app-specific password (appleid.apple.com)
+# GITHUB_TOKEN pushes don't trigger other workflows, so release-plz
+# dispatches this workflow at the new tag. Manual tag pushes also work.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
-  contents: write   # create the GitHub release + upload assets
+  contents: read
 
 jobs:
-  # Gate: only attempt a signed release if the signing + notarization secrets are configured.
-  # Otherwise the build job is skipped (not failed), so tagging before secrets are set is harmless.
+  desktop:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    uses: ./.github/workflows/desktop.yml
+
+  # Only the optional Swift app needs Developer ID and notarization credentials.
   check-secrets:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     outputs:
       ready: ${{ steps.check.outputs.ready }}
@@ -32,9 +25,12 @@ jobs:
       - id: check
         env:
           CERT: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
           NOTARY: ${{ secrets.NOTARY_PASSWORD }}
         run: |
-          if [ -n "$CERT" ] && [ -n "$NOTARY" ]; then
+          if [[ -n "$CERT" && -n "$PASSWORD" && -n "$APPLE_ID" && -n "$TEAM_ID" && -n "$NOTARY" ]]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
@@ -46,8 +42,10 @@ jobs:
     if: needs.check-secrets.outputs.ready == 'true'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Cache Rust compilations
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
@@ -81,10 +79,51 @@ jobs:
         run: ./scripts/build.sh release-app
 
       - name: Zip the app
-        run: ditto -c -k --keepParent dist/Browser.app "dist/Browser-${{ github.ref_name }}-macos.zip"
-
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v3
+        run: ditto -c -k --keepParent dist/Browser.app "dist/Browser-$GITHUB_REF_NAME-macos.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          files: dist/Browser-*-macos.zip
-          generate_release_notes: true
+          name: browser-swift
+          path: dist/Browser-*-macos.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [desktop, check-secrets, macos]
+    if: >-
+      !cancelled() && needs.desktop.result == 'success' &&
+      needs.check-secrets.result == 'success' &&
+      (needs.macos.result == 'success' || needs.check-secrets.outputs.ready == 'false')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Validate the version and extract the tagged changelog
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "browser-desktop").version')"
+          test "$GITHUB_REF_NAME" = "v$version"
+          bash scripts/release-notes.sh "$GITHUB_REF_NAME" < CHANGELOG.md > release-notes.md
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: browser-*
+          path: artifacts
+      - name: Collect release assets
+        run: |
+          mkdir dist
+          # Artifact downloads lose executable permissions.
+          chmod +x artifacts/browser-linux/browser
+          tar -C artifacts/browser-linux -czf dist/browser-linux.tar.gz browser LICENSE Inter-LICENSE.txt
+          (cd artifacts/browser-windows && zip ../../dist/browser-windows.zip browser.exe LICENSE Inter-LICENSE.txt)
+          for arch in arm64 x86_64; do
+            mv "artifacts/browser-macos-$arch/"*.dmg{,.sha256} dist/
+          done
+          if [[ -d artifacts/browser-swift ]]; then
+            mv artifacts/browser-swift/*.zip dist/
+          fi
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@aa9b70174f03a7f4ac043d379809f662e5231d03 # v3
+        with:
+          files: dist/*
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
