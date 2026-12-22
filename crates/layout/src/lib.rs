@@ -1479,6 +1479,40 @@ mod tests {
     }
 
     #[test]
+    fn logical_auto_margins_center_in_blocks_and_columns() {
+        for display in ["block", "flex"] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let child = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("display:{display};flex-direction:column;width:400px"),
+            );
+            for (margin, x) in [
+                ("auto", 100.),
+                ("auto 20px", 180.),
+                ("auto; margin-inline:12px", 12.),
+            ] {
+                set_attr(
+                    &mut doc,
+                    child,
+                    "style",
+                    &format!("width:50%;margin-inline:{margin}"),
+                );
+                let styles = style::cascade(&doc, &[]);
+                let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+                let rect = find_box(&tree, &|b| b.node == Some(child))
+                    .unwrap()
+                    .dimensions
+                    .content;
+                assert_eq!((rect.x, rect.width), (x, 200.), "{display} {margin}");
+            }
+        }
+    }
+
+    #[test]
     fn flex_column_stacks_vertically() {
         let mut doc = dom::Document::new();
         let root = doc.root();

@@ -2190,16 +2190,24 @@ pub(crate) fn apply_declaration(
                 style.padding.right = b;
             }
         }
-        "margin-block" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
-                style.margin.top = a;
-                style.margin.bottom = b;
+        "margin-block" | "margin-inline" => {
+            let parts = tokenize_paren_aware(val);
+            let (start, end) = match parts.as_slice() {
+                [a] => (a, a),
+                [a, b] => (a, b),
+                _ => return,
+            };
+            if !parts.iter().all(|v| {
+                v.eq_ignore_ascii_case("auto") || parse_length_fs(v, style.font_size).is_some()
+            }) {
+                return;
             }
-        }
-        "margin-inline" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
-                style.margin.left = a;
-                style.margin.right = b;
+            if prop == "margin-inline" {
+                set_margin_side(style, EdgeSide::Left, 3, start);
+                set_margin_side(style, EdgeSide::Right, 1, end);
+            } else {
+                set_margin_side(style, EdgeSide::Top, 0, start);
+                set_margin_side(style, EdgeSide::Bottom, 2, end);
             }
         }
         // Logical margin/padding longhands → physical sides, assuming LTR horizontal-tb (the same

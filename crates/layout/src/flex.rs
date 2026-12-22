@@ -100,7 +100,16 @@ fn layout_flex_with_height(
     for &i in &items {
         let child = &boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
-        let m = child.dimensions.margin;
+        // Previous layout passes can leave used auto margins on the box.
+        let mut m = child.dimensions.margin;
+        if !main_horizontal {
+            if ccs.margin_auto[3] {
+                m.left = 0.0;
+            }
+            if ccs.margin_auto[1] {
+                m.right = 0.0;
+            }
+        }
         let b = child.dimensions.border;
         let p = child.dimensions.padding;
         let (main_edges, cross_edges) = if main_horizontal {
@@ -135,10 +144,12 @@ fn layout_flex_with_height(
             ccs.height
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
         } else {
-            ccs.width.unwrap_or_else(|| {
-                (intrinsic_width(child, styles, measurer) - (p.left + p.right + b.left + b.right))
-                    .max(0.0)
-            })
+            let edges = p.left + p.right + b.left + b.right;
+            match resolved_width(child, styles, content.width) {
+                Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
+                Some(w) => w,
+                None => (intrinsic_width(child, styles, measurer) - edges).max(0.0),
+            }
         };
         metas.push(Item {
             idx: i,
@@ -312,7 +323,7 @@ fn layout_flex_with_height(
             let has_explicit_cross = if main_horizontal {
                 explicit_height(child, styles).is_some()
             } else {
-                explicit_width(child, styles).is_some()
+                resolved_width(child, styles, content.width).is_some()
             };
             let cross_extent = if has_explicit_cross {
                 meta.cross
@@ -374,6 +385,20 @@ fn layout_flex_with_height(
                 style::AlignSelf::Auto => align_items_to_self(cs.align_items),
                 other => other,
             };
+            // Cross-axis auto margins absorb free space before alignment. A
+            // definite width also prevents stretching in a column.
+            let child = &boxx.children[meta.idx];
+            let auto_inline = !main_horizontal
+                && style_of(child, styles).is_some_and(|s| s.margin_auto[1] || s.margin_auto[3]);
+            let align = if auto_inline
+                || (!main_horizontal
+                    && align == style::AlignSelf::Stretch
+                    && resolved_width(child, styles, content.width).is_some())
+            {
+                style::AlignSelf::FlexStart
+            } else {
+                align
+            };
             let this_cross = actual_cross[mi];
             let item_cross_outer = match align {
                 style::AlignSelf::Stretch => line_cross,
@@ -426,6 +451,15 @@ fn layout_flex_with_height(
             // Place the child. content size along main = item_main - main_edges; along cross =
             // item_cross_outer - cross_edges.
             let child = &mut boxx.children[meta.idx];
+            if auto_inline {
+                resolve_block_margins(
+                    child,
+                    styles,
+                    line_cross,
+                    (item_cross_outer - meta.cross_edges).max(0.0),
+                    true,
+                );
+            }
             let m = child.dimensions.margin;
             let b = child.dimensions.border;
             let p = child.dimensions.padding;
