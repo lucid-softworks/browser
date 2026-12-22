@@ -201,7 +201,7 @@ pub(crate) fn layout_block(
     // If this box is positioned (relative/absolute/fixed/sticky), it becomes the containing
     // block for its absolutely-positioned descendants. Update the context's `positioned` rect to
     // this box's padding box for children.
-    let mut child_ctx = ctx;
+    let mut child_ctx = ctx.for_children(boxx, styles);
     if !matches!(position_of(boxx, styles), style::Position::Static) {
         child_ctx.positioned = boxx.dimensions.padding_box();
     }
@@ -277,8 +277,7 @@ pub(crate) fn layout_block(
     let resolve_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {
             positioned: boxx.dimensions.padding_box(),
-            viewport: child_ctx.viewport,
-            scrollport: child_ctx.scrollport,
+            ..child_ctx
         }
     } else {
         child_ctx
@@ -883,15 +882,27 @@ pub(crate) fn layout_out_of_flow(
     // `*_spec` and resolved here: left/right against `cb.width`, top/bottom against `cb.height`.
     // Fall back to the pre-resolved px field for any path that set only it (e.g. the `inset`
     // shorthand, which stores absolute lengths directly without a spec).
-    let inset_left = cs.left_spec.resolve_px(cb.width).or(cs.left);
-    let inset_right = cs.right_spec.resolve_px(cb.width).or(cs.right);
-    let inset_top = cs.top_spec.resolve_px(cb.height).or(cs.top);
-    let inset_bottom = cs.bottom_spec.resolve_px(cb.height).or(cs.bottom);
+    let deferred = |name: &str| {
+        let expression = cs.extra_properties.get(name)?;
+        style::eval_with_container_height(expression, cs.font_size, Some(ctx.query_height))
+    };
+    let inset_left = deferred("left")
+        .or_else(|| cs.left_spec.resolve_px(cb.width))
+        .or(cs.left);
+    let inset_right = deferred("right")
+        .or_else(|| cs.right_spec.resolve_px(cb.width))
+        .or(cs.right);
+    let inset_top = deferred("top")
+        .or_else(|| cs.top_spec.resolve_px(cb.height))
+        .or(cs.top);
+    let inset_bottom = deferred("bottom")
+        .or_else(|| cs.bottom_spec.resolve_px(cb.height))
+        .or(cs.bottom);
 
-    let specified_w = cs
-        .width
+    let specified_w = deferred("width")
+        .or(cs.width)
         .or_else(|| cs.width_pct.map(|p| (cb.width * p).max(0.0)));
-    let specified_h = cs.height.or_else(|| {
+    let specified_h = deferred("height").or(cs.height).or_else(|| {
         cs.height_pct
             .filter(|_| cb.height > 0.0)
             .map(|p| (cb.height * p).max(0.0))
@@ -913,6 +924,20 @@ pub(crate) fn layout_out_of_flow(
             height
         }
     });
+
+    // Opposing definite insets give a non-replaced auto-height box
+    // a definite height before percentage descendants are laid out.
+    let explicit_h = explicit_h
+        .or_else(|| {
+            if replaced {
+                return None;
+            }
+            Some(
+                (cb.height - inset_top? - inset_bottom? - margin.top - margin.bottom - own_v_edges)
+                    .max(0.0),
+            )
+        })
+        .map(|h| clamp_height(boxx, h, cb.height, styles));
 
     // Content width:
     //   * explicit `width` wins;
@@ -996,14 +1021,13 @@ pub(crate) fn layout_out_of_flow(
         x,
         y,
         width: content_width,
-        height: 0.0,
+        height: explicit_h.unwrap_or(0.0),
     };
 
     // This box is itself positioned, so it's the containing block for its abs descendants.
     let child_ctx = Ctx {
         positioned: boxx.dimensions.padding_box(),
-        viewport: ctx.viewport,
-        scrollport: ctx.scrollport,
+        ..ctx.for_children(boxx, styles)
     };
 
     let display = display_of(boxx, styles);
@@ -1116,8 +1140,7 @@ pub(crate) fn layout_out_of_flow(
     // `bottom` re-anchor shift) is final.
     let resolve_ctx = Ctx {
         positioned: boxx.dimensions.padding_box(),
-        viewport: ctx.viewport,
-        scrollport: ctx.scrollport,
+        ..ctx.for_children(boxx, styles)
     };
     resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
 }

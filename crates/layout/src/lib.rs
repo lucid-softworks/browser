@@ -88,6 +88,7 @@ pub fn layout_document(
     // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
     let ctx = Ctx {
         positioned: viewport,
+        query_height: viewport.height,
         viewport,
         scrollport: None,
     };
@@ -2305,6 +2306,40 @@ mod tests {
             bb.y,
             pad.y
         );
+    }
+
+    #[test]
+    fn absolute_layer_stretches_and_supplies_container_height() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "section");
+        let layer = doc.append_element(parent, "div");
+        let art = doc.append_element(layer, "div");
+        set_attr(
+            &mut doc,
+            layer,
+            "style",
+            "position:absolute;inset:0;container-type:size",
+        );
+        set_attr(&mut doc,art,"style","position:absolute;height:100%;width:max(100px,150cqh);right:min(0px,100px - 50cqh);bottom:0");
+        for h in [300., 120.] {
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("position:relative;height:{h}px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = |id| {
+                find_box(&tree, &|b| b.node == Some(id))
+                    .unwrap()
+                    .dimensions
+                    .content
+            };
+            assert_eq!(rect(layer).height, h);
+            assert_eq!((rect(art).width, rect(art).height), (h * 1.5, h));
+            assert_eq!(rect(art).x, 800. - h * 1.5 - (100. - 0.5 * h).min(0.));
+        }
     }
 
     #[test]

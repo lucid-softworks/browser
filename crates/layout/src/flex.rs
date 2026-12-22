@@ -972,11 +972,11 @@ fn layout_item_contents_with_height(
     measurer: &dyn TextMeasurer,
     definite_height: Option<f32>,
 ) -> f32 {
+    let ctx = ctx.for_children(boxx, styles);
     let child_ctx = if !matches!(position_of(boxx, styles), style::Position::Static) {
         Ctx {
             positioned: boxx.dimensions.padding_box(),
-            viewport: ctx.viewport,
-            scrollport: ctx.scrollport,
+            ..ctx
         }
     } else {
         ctx

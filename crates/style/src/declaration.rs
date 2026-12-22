@@ -1218,6 +1218,21 @@ pub(crate) fn apply_declaration(
         "max-block-size" => "max-height",
         other => other,
     };
+    // Preserve size-dependent expressions until out-of-flow layout has
+    // established the query container. A later ordinary declaration wins.
+    if matches!(
+        prop,
+        "width" | "height" | "left" | "right" | "top" | "bottom"
+    ) {
+        if val.to_ascii_lowercase().contains("cqh") {
+            if eval_with_container_height(val, style.font_size, Some(100.0)).is_none() {
+                return;
+            }
+            style.extra_properties.insert(prop.into(), val.into());
+        } else {
+            style.extra_properties.remove(prop);
+        }
+    }
     const CSS_TEXT_PROPERTIES: &[&str] = &[
         "hanging-punctuation",
         "hyphenate-character",
@@ -1392,6 +1407,12 @@ pub(crate) fn apply_declaration(
                         },
                     );
                 }
+            }
+        }
+        "container-type" => {
+            let lower = val.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "size" | "inline-size" | "normal") {
+                style.extra_properties.insert(prop.into(), lower);
             }
         }
         "contain" => {
@@ -2152,6 +2173,13 @@ pub(crate) fn apply_declaration(
         // --- Logical / shorthand insets ---
         "inset" => {
             if let Some(e) = parse_optional_edges_shorthand(val) {
+                for side in ["left", "right", "top", "bottom"] {
+                    style.extra_properties.remove(side);
+                }
+                style.left_spec = InsetValue::Auto;
+                style.right_spec = InsetValue::Auto;
+                style.top_spec = InsetValue::Auto;
+                style.bottom_spec = InsetValue::Auto;
                 style.top = e.top;
                 style.right = e.right;
                 style.bottom = e.bottom;
