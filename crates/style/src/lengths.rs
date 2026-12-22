@@ -24,12 +24,22 @@ pub enum EdgeSide {
 /// Returns `None` for plain lengths that contain no math function — callers should only reach for
 /// this when a `(`/math token is present, then fall back to their own parser.
 pub(crate) fn eval_length(value: &str, font_size_px: f32) -> Option<f32> {
+    eval_with_container_height(value, font_size_px, None)
+}
+
+/// Resolve a length once the nearest size container's content height is known.
+pub fn eval_with_container_height(
+    value: &str,
+    font_size_px: f32,
+    container_height: Option<f32>,
+) -> Option<f32> {
     let lower = value.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
         chars: &chars,
         pos: 0,
         font_size: font_size_px,
+        container_height,
     };
     p.skip_ws();
     let v = p.parse_expr()?;
@@ -51,6 +61,7 @@ pub(crate) struct MathParser<'a> {
     chars: &'a [char],
     pos: usize,
     font_size: f32,
+    container_height: Option<f32>,
 }
 
 impl<'a> MathParser<'a> {
@@ -224,6 +235,7 @@ impl<'a> MathParser<'a> {
             "em" => Some(num * self.font_size),
             "pt" => Some(num * 4.0 / 3.0),
             "vw" => Some(num * assumed_viewport_width() / 100.0),
+            "cqh" => Some(num * self.container_height? / 100.0),
             "vh" => Some(num * assumed_viewport_height() / 100.0),
             "vmin" => Some(num * assumed_viewport_width().min(assumed_viewport_height()) / 100.0),
             "vmax" => Some(num * assumed_viewport_width().max(assumed_viewport_height()) / 100.0),
