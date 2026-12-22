@@ -302,6 +302,16 @@ mod tests {
     }
 
     #[test]
+    fn logical_padding_preserves_math_arguments() {
+        let doc = html::parse(
+            r#"<div style="font-size:20px;padding-block:clamp(48px, 56px, 80px);padding-inline:calc(1em + 4px) 8px;padding-block:10px invalid;padding-inline:1px 2px 3px"></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let p = map[&elem(&doc, |e| e.tag == "div")].padding;
+        assert_eq!((p.top, p.bottom, p.left, p.right), (56., 56., 24., 8.));
+    }
+
+    #[test]
     fn logical_size_longhands_map_to_physical_width_height() {
         // inline-size/block-size (and their min/max) resolve to physical width/height under the
         // engine's LTR horizontal-tb assumption — incl. percentages routed through the width arm.
