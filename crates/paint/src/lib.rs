@@ -121,7 +121,18 @@ impl Framebuffer {
     /// (coverage scaled by how far inside the circle the pixel center lies). A radius of 0 is a
     /// plain [`fill_rect`](Self::fill_rect).
     pub fn fill_round_rect(&mut self, rect: Rect, radius: f32, c: Color) {
-        if radius <= 0.0 {
+        self.paint_round_rect(rect, radius, c, None);
+    }
+
+    /// Paint a uniform border without filling the interior or squaring off corners.
+    pub fn stroke_round_rect(&mut self, rect: Rect, radius: f32, width: f32, c: Color) {
+        if width > 0.0 && c.a != 0 {
+            self.paint_round_rect(rect, radius, c, Some(width));
+        }
+    }
+
+    fn paint_round_rect(&mut self, rect: Rect, radius: f32, c: Color, stroke: Option<f32>) {
+        if radius <= 0.0 && stroke.is_none() {
             self.fill_rect(rect, c);
             return;
         }
@@ -129,7 +140,7 @@ impl Framebuffer {
             .min(rect.w as f32 / 2.0)
             .min(rect.h as f32 / 2.0)
             .max(0.0);
-        if r <= 0.0 {
+        if r <= 0.0 && stroke.is_none() {
             self.fill_rect(rect, c);
             return;
         }
@@ -166,7 +177,7 @@ impl Framebuffer {
                 } else {
                     None
                 };
-                let coverage = match (cx, cy) {
+                let mut coverage = match (cx, cy) {
                     (Some(cx), Some(cy)) => {
                         // In a corner: distance from the circle center, with 1px AA falloff.
                         let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
@@ -182,6 +193,17 @@ impl Framebuffer {
                     // Straight edges / interior: fully covered.
                     _ => 255,
                 };
+                if let Some(width) = stroke {
+                    let inset = width.max(r);
+                    let dx = (px - (rect.x as f32 + rect.w as f32 * 0.5)).abs()
+                        - (rect.w as f32 * 0.5 - inset);
+                    let dy = (py - (rect.y as f32 + rect.h as f32 * 0.5)).abs()
+                        - (rect.h as f32 * 0.5 - inset);
+                    let distance =
+                        dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - (r - width).max(0.);
+                    let inner = ((0.5 - distance).clamp(0., 1.) * 255.).round() as u8;
+                    coverage = coverage.saturating_sub(inner);
+                }
                 if coverage == 0 {
                     continue;
                 }

@@ -67,6 +67,7 @@ impl Default for ComputedStyle {
             margin_auto: [false; 4],
             padding: Edges::default(),
             border: Edges::default(),
+            border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
             overflow_scrollport: false,
             border_collapse: BorderCollapse::Separate,
@@ -125,6 +126,7 @@ impl Default for ComputedStyle {
             transform: None,
             transform_origin: (0.5, 0.5),
             mask_image: None,
+            mask_gradient: None,
             content: None,
             before: None,
             after: None,
@@ -463,7 +465,18 @@ impl ComputedStyle {
             // Logical border colors resolve (in the default horizontal-tb / ltr writing mode) to the
             // same physical border color.
             | "border-block-start-color" | "border-block-end-color"
-            | "border-inline-start-color" | "border-inline-end-color" => rgb_str(self.border_color),
+            | "border-inline-start-color" | "border-inline-end-color" => {
+                let side = match name.as_str() {
+                    "border-right-color" | "border-inline-end-color" => 1,
+                    "border-bottom-color" | "border-block-end-color" => 2,
+                    "border-left-color" | "border-inline-start-color" => 3,
+                    _ => 0,
+                };
+                if let Some(colors) = self.border_colors {
+                    let c = colors[side];
+                    rgba_str((c.r,c.g,c.b),c.a)
+                } else {rgb_str(self.border_color)}
+            },
             // caret-color (auto) and outline-color (currentColor) resolve to the used color value.
             "caret-color" | "outline-color" => rgb_str(self.color),
             "color-scheme" => match self.color_scheme {

@@ -435,6 +435,8 @@ pub struct ComputedStyle {
     pub border: Edges,
     /// Border color (r, g, b).
     pub border_color: (u8, u8, u8),
+    /// Overrides for transparent and independently colored edges in TRBL order.
+    pub border_colors: Option<[Rgba; 4]>,
     /// Whether `overflow` (x or y) is anything other than `visible` (i.e. `hidden`/`scroll`/`auto`/
     /// `clip`). Such a box is a *scroll container* / scrollport — the containing block against which a
     /// `position: sticky` descendant's inset percentages resolve (CSSOM resolved value). Not inherited.
@@ -569,6 +571,8 @@ pub struct ComputedStyle {
     /// mask. When set, the painter composites the box's background/content only through the mask's
     /// opaque pixels. Not inherited.
     pub mask_image: Option<MaskImage>,
+    /// Gradient alpha mask for the element and its descendants.
+    pub mask_gradient: Option<Box<Gradient>>,
 
     /// The resolved `content` string for a generated pseudo-element box. `None` for ordinary
     /// elements and for pseudo-elements whose `content` is `none`/`normal`/unsupported (no box).

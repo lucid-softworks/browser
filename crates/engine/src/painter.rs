@@ -38,6 +38,7 @@ pub(crate) fn paint_box(
         svg_bitmaps,
         mask_bitmaps,
         bg_bitmaps,
+        64 * 1024 * 1024,
         1.0,
         sel_ranges,
         run_idx,
@@ -235,6 +236,7 @@ pub(crate) fn paint_box_opacity(
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     bg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
+    mask_budget: usize,
     parent_opacity: f32,
     sel_ranges: &[Option<(usize, usize)>],
     run_idx: &mut usize,
@@ -323,6 +325,17 @@ pub(crate) fn paint_box_opacity(
     if offscreen && sel_ranges.is_empty() {
         return;
     }
+
+    // Save only visible pixels. Nested masks share a bounded scratch budget.
+    let outer_clip = fb.clip;
+    let mask = extras
+        .and_then(|e| e.mask_gradient.as_deref())
+        .filter(|_| axis)
+        .and_then(|gradient| {
+            let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+            MaskBackdrop::capture(fb, gradient, dst, mask_budget)
+        });
+    let remaining_budget = mask_budget - mask.as_ref().map_or(0, |m| m.pixels.len());
 
     // `visibility: hidden`/`collapse` keeps the box in layout (so children still position and the
     // run counter still advances below) but paints none of its OWN content. Children are recursed
@@ -421,14 +434,28 @@ pub(crate) fn paint_box_opacity(
         // its flush neighbour's left line land on the same device pixel (a clean single-line grid,
         // not a doubled/gapped pair). Otherwise: the normal four filled edge rects.
         let e = b.dimensions.border;
-        let ba = scale_alpha(255, opacity);
-        let bcol = vlink(b.style.border_color);
-        let bc = Color {
-            r: bcol.0,
-            g: bcol.1,
-            b: bcol.2,
-            a: ba,
-        };
+        let (r, g, b_channel) = b.style.border_color;
+        let colors = b
+            .style
+            .border_colors
+            .unwrap_or(
+                [style::Rgba {
+                    r,
+                    g,
+                    b: b_channel,
+                    a: 255,
+                }; 4],
+            )
+            .map(|c| {
+                let (r, g, b) = vlink((c.r, c.g, c.b));
+                Color {
+                    r,
+                    g,
+                    b,
+                    a: scale_alpha(c.a, opacity),
+                }
+            });
+        let bc = colors[0];
         let collapsed_cell = b.style.is_table_cell
             && b.style.border_collapse == style::BorderCollapse::Collapse
             && (e.top > 0.0 || e.right > 0.0 || e.bottom > 0.0 || e.left > 0.0);
@@ -480,6 +507,17 @@ pub(crate) fn paint_box_opacity(
                 bc,
                 axis,
             );
+        } else if axis
+            && radius > 0.
+            && e.top > 0.
+            && e.top == e.bottom
+            && e.top == e.left
+            && e.top == e.right
+            && colors.iter().all(|c| *c == bc)
+        {
+            let dst = xf_rect(xf, border.x, border.y, border.width, border.height);
+            let scale = xf.a.abs();
+            fb.stroke_round_rect(dst, radius * scale, e.top * scale, bc);
         } else {
             if e.top > 0.0 {
                 fill_box(
@@ -490,7 +528,7 @@ pub(crate) fn paint_box_opacity(
                     border.width,
                     e.top,
                     radius.min(e.top.max(1.0)),
-                    bc,
+                    colors[0],
                     axis,
                 );
             }
@@ -503,7 +541,7 @@ pub(crate) fn paint_box_opacity(
                     border.width,
                     e.bottom,
                     radius.min(e.bottom.max(1.0)),
-                    bc,
+                    colors[2],
                     axis,
                 );
             }
@@ -516,7 +554,7 @@ pub(crate) fn paint_box_opacity(
                     e.left,
                     border.height,
                     0.0,
-                    bc,
+                    colors[3],
                     axis,
                 );
             }
@@ -529,7 +567,7 @@ pub(crate) fn paint_box_opacity(
                     e.right,
                     border.height,
                     0.0,
-                    bc,
+                    colors[1],
                     axis,
                 );
             }
@@ -580,7 +618,13 @@ pub(crate) fn paint_box_opacity(
                     a: ta,
                 };
                 let x = dx;
-                let baseline = dy + fs * 0.8;
+                // Split the extra space above and below the em box. The line may
+                // also be shorter than the font, giving negative half-leading.
+                let half_leading = b
+                    .style
+                    .line_height
+                    .map_or(0., |lh| (lh - b.style.font_size) * 0.5);
+                let baseline = dy + half_leading * scale + fs * 0.8;
                 // Selection highlight: if this run (identified by its DFS index) has a selected
                 // character sub-range, fill a rect behind those glyphs BEFORE drawing the text so the
                 // glyphs stay legible on top. Advance widths use the SAME scaled font size +
@@ -884,6 +928,7 @@ pub(crate) fn paint_box_opacity(
             svg_bitmaps,
             mask_bitmaps,
             bg_bitmaps,
+            remaining_budget,
             opacity,
             sel_ranges,
             run_idx,
@@ -891,7 +936,75 @@ pub(crate) fn paint_box_opacity(
             sel_styles,
         );
     }
-    fb.clip = saved_clip;
+    fb.clip = outer_clip;
+    // Interpolate with the backdrop once, after all children have painted.
+    if let Some(mask) = mask {
+        mask.composite(fb);
+    }
+}
+
+struct MaskBackdrop<'a> {
+    gradient: &'a style::Gradient,
+    dst: Rect,
+    area: Rect,
+    pixels: Vec<u8>,
+}
+
+impl<'a> MaskBackdrop<'a> {
+    fn capture(
+        fb: &mut Framebuffer,
+        gradient: &'a style::Gradient,
+        dst: Rect,
+        budget: usize,
+    ) -> Option<Self> {
+        let clip = intersect_clip(fb.clip, dst);
+        let area = intersect_clip(
+            Some(clip),
+            Rect {
+                x: 0,
+                y: 0,
+                w: fb.width as i32,
+                h: fb.height as i32,
+            },
+        );
+        let row_bytes = (area.w as usize).checked_mul(4)?;
+        let length = row_bytes.checked_mul(area.h as usize)?;
+        if length > budget {
+            return None;
+        }
+        fb.clip = Some(area);
+        if length == 0 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(length);
+        for y in area.y..area.y + area.h {
+            let start = y as usize * fb.stride as usize + area.x as usize * 4;
+            pixels.extend_from_slice(&fb.pixels[start..start + row_bytes]);
+        }
+        Some(Self {
+            gradient,
+            dst,
+            area,
+            pixels,
+        })
+    }
+
+    fn composite(self, fb: &mut Framebuffer) {
+        let sample = gradient_sampler(self.gradient, self.dst);
+        let area = self.area;
+        let row_bytes = area.w as usize * 4;
+        for (y, saved) in (area.y..area.y + area.h).zip(self.pixels.chunks_exact(row_bytes)) {
+            let start = y as usize * fb.stride as usize + area.x as usize * 4;
+            let row = &mut fb.pixels[start..start + row_bytes];
+            for (x, (pixel, old)) in row.chunks_mut(4).zip(saved.chunks(4)).enumerate() {
+                let alpha = sample(area.x as f32 + x as f32 + 0.5, y as f32 + 0.5).a as u32;
+                for (channel, backdrop) in pixel.iter_mut().zip(old) {
+                    *channel = ((*channel as u32 * alpha + *backdrop as u32 * (255 - alpha) + 127)
+                        / 255) as u8;
+                }
+            }
+        }
+    }
 }
 
 /// Intersect an optional existing clip rect with `r` (both device px) for nested overflow clipping.
@@ -1449,6 +1562,60 @@ pub(crate) fn blend_pixel(dst: &mut [u8], src: Color) {
     dst[3] = (sa + dst[3] as u32 * ia / 255).min(255) as u8;
 }
 
+/// Sample in the full border box, even when only a clipped part is visible.
+fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> style::Rgba + '_ {
+    let dw = (dst.w.max(1)) as f32;
+    let dh = (dst.h.max(1)) as f32;
+    // Linear gradient axis direction in normalized box space (CSS angle: 0=up, 90=right).
+    let (dirx, diry, half_len);
+    match grad {
+        style::Gradient::Linear { angle_deg, .. } => {
+            let a = angle_deg.to_radians();
+            // Direction the gradient progresses (toward 100%).
+            dirx = a.sin();
+            diry = -a.cos();
+            // Projection length so the gradient spans corner-to-corner along the axis.
+            half_len = (dw * dirx.abs() + dh * diry.abs()) * 0.5;
+        }
+        style::Gradient::Radial { .. } => {
+            dirx = 0.0;
+            diry = 0.0;
+            half_len = (dw * dw + dh * dh).sqrt() * 0.5;
+        }
+    }
+    let cx = dst.x as f32 + dw * 0.5;
+    let cy = dst.y as f32 + dh * 0.5;
+    let stops = match grad {
+        style::Gradient::Linear { stops, .. } => stops,
+        style::Gradient::Radial { stops } => stops,
+    };
+    move |px, py| {
+        let t = match grad {
+            style::Gradient::Linear { .. } => {
+                let proj = (px - cx) * dirx + (py - cy) * diry;
+                if half_len > 0.0 {
+                    (proj / half_len) * 0.5 + 0.5
+                } else {
+                    0.5
+                }
+            }
+            style::Gradient::Radial { .. } => {
+                let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                if half_len > 0.0 {
+                    dist / half_len
+                } else {
+                    0.0
+                }
+            }
+        };
+        let line_len = match grad {
+            style::Gradient::Linear { .. } => half_len * 2.0,
+            style::Gradient::Radial { .. } => half_len,
+        };
+        sample_stops(stops, t.clamp(0.0, 1.0), line_len)
+    }
+}
+
 /// Fill a box's border-box with a gradient. Each device pixel inside the (axis-aligned) destination
 /// rect is mapped back to the box's local 0..1 space, its gradient parameter `t` computed (linear:
 /// projection onto the angle vector; radial: normalized distance from center), and the surrounding
@@ -1472,35 +1639,11 @@ pub(crate) fn paint_gradient_fill(
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let dw = (dst.w.max(1)) as f32;
-    let dh = (dst.h.max(1)) as f32;
     let r = radius
         .min(dst.w as f32 / 2.0)
         .min(dst.h as f32 / 2.0)
         .max(0.0);
-    // Linear gradient axis direction in normalized box space (CSS angle: 0=up, 90=right).
-    let (dirx, diry, half_len);
-    match grad {
-        style::Gradient::Linear { angle_deg, .. } => {
-            let a = angle_deg.to_radians();
-            // Direction the gradient progresses (toward 100%).
-            dirx = a.sin();
-            diry = -a.cos();
-            // Projection length so the gradient spans corner-to-corner along the axis.
-            half_len = (dw * dirx.abs() + dh * diry.abs()) * 0.5;
-        }
-        style::Gradient::Radial { .. } => {
-            dirx = 0.0;
-            diry = 0.0;
-            half_len = (dw * dw + dh * dh).sqrt() * 0.5;
-        }
-    }
-    let cx = (x0 + x1) as f32 * 0.5;
-    let cy = (y0 + y1) as f32 * 0.5;
-    let stops = match grad {
-        style::Gradient::Linear { stops, .. } => stops,
-        style::Gradient::Radial { stops } => stops,
-    };
+    let sample = gradient_sampler(grad, dst);
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         let row = (y as u32 * fb.stride) as usize;
@@ -1510,29 +1653,7 @@ pub(crate) fn paint_gradient_fill(
             if r > 0.0 && !inside_round_rect(px, py, dst, r) {
                 continue;
             }
-            let t = match grad {
-                style::Gradient::Linear { .. } => {
-                    let proj = (px - cx) * dirx + (py - cy) * diry;
-                    if half_len > 0.0 {
-                        (proj / half_len) * 0.5 + 0.5
-                    } else {
-                        0.5
-                    }
-                }
-                style::Gradient::Radial { .. } => {
-                    let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-                    if half_len > 0.0 {
-                        dist / half_len
-                    } else {
-                        0.0
-                    }
-                }
-            };
-            let line_len = match grad {
-                style::Gradient::Linear { .. } => half_len * 2.0,
-                style::Gradient::Radial { .. } => half_len,
-            };
-            let col = sample_stops(stops, t.clamp(0.0, 1.0), line_len);
+            let col = sample(px, py);
             let a = scale_alpha(col.a, opacity);
             if a == 0 {
                 continue;

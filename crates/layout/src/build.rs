@@ -293,10 +293,12 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         italic: cs.italic,
         background_color: cs.background_color,
         background_alpha: cs.background_alpha,
+        border_colors: cs.border_colors,
         border_color: cs.border_color,
         border_collapse: cs.border_collapse,
         is_table_cell: cs.display == style::Display::TableCell,
         is_legend: false,
+        is_button: false,
         is_iframe: false,
         underline: cs.underline,
         line_through: cs.line_through,
@@ -320,6 +322,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.border_radius != 0.0
             || cs.border_radius_pct.is_some()
             || cs.mask_image.is_some()
+            || cs.mask_gradient.is_some()
             || cs.background_image_url.is_some()
         {
             Some(Box::new(PaintExtras {
@@ -330,6 +333,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,
                 mask_image: cs.mask_image.clone(),
+                mask_gradient: cs.mask_gradient.clone(),
                 background_image: cs.background_image_url.as_ref().map(|url| style::BgImage {
                     url: url.clone(),
                     size: cs.background_size,
@@ -378,6 +382,42 @@ pub(crate) fn build_children(
             continue;
         }
         build_box(doc, child, bx, &mut flat);
+    }
+
+    // Each element is a flex item, including inline and replaced elements.
+    // Only consecutive text runs need an anonymous item for line layout.
+    if matches!(
+        styles.get(&parent_id).map(|s| s.display),
+        Some(style::Display::Flex | style::Display::InlineFlex)
+    ) {
+        let mut items = Vec::new();
+        let mut run = Vec::new();
+        let flush = |items: &mut Vec<LayoutBox>, run: &mut Vec<LayoutBox>| {
+            if run.iter().any(|b| match &b.content {
+                BoxContent::Text(t) => {
+                    b.style.white_space.preserves_spaces()
+                        || !t.bytes().all(|c| c.is_ascii_whitespace())
+                }
+                _ => true,
+            }) {
+                let mut item = make_anonymous(std::mem::take(run));
+                item.style.font_size = item.children[0].style.font_size;
+                item.style.line_height = item.children[0].style.line_height;
+                items.push(item);
+            } else {
+                run.clear();
+            }
+        };
+        for child in flat {
+            if matches!(child.content, BoxContent::Text(_) | BoxContent::LineBreak) {
+                run.push(child);
+            } else {
+                flush(&mut items, &mut run);
+                items.push(child);
+            }
+        }
+        flush(&mut items, &mut run);
+        return items;
     }
 
     // Classify each box as block-level for flow purposes. A block-level Image counts as a block;
@@ -928,6 +968,7 @@ pub(crate) fn build_box(
             };
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
+            ps.is_button = el.tag.eq_ignore_ascii_case("button");
             ps.is_legend = el.tag.eq_ignore_ascii_case("legend");
             let mut bx = LayoutBox::new(content, ps, Some(id));
             bx.dimensions.margin = edges_of(cs.margin);
@@ -1039,7 +1080,23 @@ pub(crate) fn nearest_element_style(
     // The text node itself has no style entry; climb parents.
     while let Some(parent) = doc.get(id).parent {
         if let Some(cs) = styles.get(&parent) {
-            return paint_style_of(cs);
+            let mut run = paint_style_of(cs);
+            // Ordinary inline ancestors are flattened into their runs, so a
+            // span's background must stay. Block and atomic boxes paint their
+            // own effects once, independently of the number of text runs.
+            if cs.display != style::Display::Inline
+                || cs.display_block
+                || matches!(
+                    cs.position,
+                    style::Position::Absolute | style::Position::Fixed
+                )
+            {
+                run.background_color = None;
+                run.extras = None;
+                run.opacity = 1.;
+                run.clips_overflow = false;
+            }
+            return run;
         }
         id = parent;
     }

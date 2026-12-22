@@ -115,7 +115,7 @@ pub(crate) fn measure_text(font: &dyn GlyphRasterizer, text: &str, px: f32) -> f
 
 /// Paint a console panel along the bottom of the framebuffer: a divider, a "console" label,
 /// and the captured lines (in order). `panel_top` is the y where the page-text region ended.
-/// No longer called: the console now lives in the Swift devtools panel. Kept for reference.
+/// No longer called: the desktop shell draws the console. Kept for reference.
 #[allow(dead_code)]
 pub(crate) fn draw_console_panel(
     fb: &mut Framebuffer,

@@ -302,6 +302,16 @@ mod tests {
     }
 
     #[test]
+    fn logical_padding_preserves_math_arguments() {
+        let doc = html::parse(
+            r#"<div style="font-size:20px;padding-block:clamp(48px, 56px, 80px);padding-inline:calc(1em + 4px) 8px;padding-block:10px invalid;padding-inline:1px 2px 3px"></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let p = map[&elem(&doc, |e| e.tag == "div")].padding;
+        assert_eq!((p.top, p.bottom, p.left, p.right), (56., 56., 24., 8.));
+    }
+
+    #[test]
     fn logical_size_longhands_map_to_physical_width_height() {
         // inline-size/block-size (and their min/max) resolve to physical width/height under the
         // engine's LTR horizontal-tb assumption — incl. percentages routed through the width arm.
@@ -1403,6 +1413,24 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_initial_custom_properties_select_one_fallback() {
+        let sheet = css::parse(
+            ":root { --light: initial; --dark: ; --bg: var(--light,#fffbf4)var(--dark,#100f12) }
+             section { --light:; --dark: INITIAL }
+             div, p { background-color: var(--bg) }
+             section { --bg: var(--light,#fffbf4)var(--dark,#100f12) }",
+        );
+        let doc = html::parse("<html><body><div></div><section><p></p></section></body></html>");
+        let map = cascade(&doc, &[sheet]);
+        let light = &map[&elem(&doc, |e| e.tag == "div")];
+        let dark = &map[&elem(&doc, |e| e.tag == "p")];
+        assert_eq!(light.background_color, Some((255, 251, 244)));
+        assert_eq!(dark.background_color, Some((16, 15, 18)));
+        assert!(!dark.custom_props.contains_key("--dark"));
+        assert_eq!(dark.custom_props["--light"], "");
+    }
+
+    #[test]
     fn var_fallback_used_when_undefined() {
         let sheet = css::parse("p { color: var(--missing, #00ff00) }");
         let doc = html::parse(r#"<html><body><p>t</p></body></html>"#);
@@ -2400,6 +2428,26 @@ mod tests {
         let map = cascade(&doc, &[sheet]);
         assert_ne!(map[&btn].color, red());
         assert!(!map[&field].bold);
+    }
+
+    #[test]
+    fn escaped_identifiers_in_author_rules() {
+        let sheet = css::parse(
+            r".row:not(#\#):not(#\#) { display: flex }
+            .row { display: block }
+            .a\:b.\31 23.x\+y.c\,d { color: red }",
+        );
+        let doc =
+            html::parse(r##"<div class="row a:b 123 x+y c,d"></div><p class="row" id="#"></p>"##);
+        let styles = cascade(&doc, &[sheet]);
+        let row = &styles[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(row.display, Display::Flex);
+        assert_eq!(row.color, (255, 0, 0));
+        assert_eq!(
+            styles[&elem(&doc, |e| e.tag == "p")].display,
+            Display::Block
+        );
+        assert!(compile_selector(".bad\\").is_none());
     }
 
     #[test]
