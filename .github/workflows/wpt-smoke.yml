@@ -4,13 +4,20 @@ on:
   pull_request:
     paths:
       - 'crates/**'
+      # WebDriver does not link the desktop shell or C API. Cargo still reads their manifests.
+      - '!crates/desktop/**'
+      - '!crates/ffi/**'
+      - 'crates/*/Cargo.toml'
       - 'vendor/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - '.github/actions/finish-cargo/**'
       - 'tools/wpt/**'
       - 'scripts/*wpt*'
-      - '.github/actions/finish-cargo/**'
       - '.github/workflows/wpt-smoke.yml'
+      - '!**/*.md'
   workflow_dispatch:
     inputs:
       base_ref:
