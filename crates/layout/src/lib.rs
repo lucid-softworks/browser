@@ -489,6 +489,29 @@ mod tests {
     }
 
     #[test]
+    fn space_between_styled_runs_uses_the_same_spacing_as_text() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        doc.append_child(body, dom::NodeData::Text("a b ".into()));
+        let span = doc.append_element(body, "span");
+        doc.append_child(span, dom::NodeData::Text("c".into()));
+        let mut styles = HashMap::new();
+        for (id, block) in [(body, true), (span, false)] {
+            let mut cs = block_style(block);
+            cs.font_size = 20.;
+            cs.letter_spacing = -2.;
+            styles.insert(id, cs);
+        }
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&root);
+        // Four characters before c, each with 12px advance and -2px spacing.
+        assert_eq!(
+            runs[1].dimensions.content.x - runs[0].dimensions.content.x,
+            40.
+        );
+    }
+
+    #[test]
     fn two_stacked_blocks_increasing_y_and_heights() {
         // body > div#a (height 30), div#b (height 50)
         let mut doc = dom::Document::new();

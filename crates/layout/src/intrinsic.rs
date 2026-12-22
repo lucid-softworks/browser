@@ -109,7 +109,14 @@ pub(crate) fn intrinsic_width(
             let sp = if i == 0 {
                 0.0
             } else {
-                measurer.text_width(" ", w.style.font_size, w.style.font_weight, fam)
+                run_width(
+                    measurer,
+                    " ",
+                    w.style.font_size,
+                    w.style.font_weight,
+                    w.style.letter_spacing,
+                    fam,
+                )
             };
             line_w += ww + sp;
         }
