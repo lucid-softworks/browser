@@ -11,14 +11,6 @@ The title becomes the squash-merge commit and drives automatic versioning (relea
 
 <!-- Explain the problem, resulting behavior, and rationale. -->
 
-### How this was built
-This project is built **LLM-first**. We strongly prefer changes authored by a capable coding model
-(**Claude 4.8** or **GPT-5.5**) rather than hand-written code — the engine is large and intricate,
-and the agents are simply faster and more thorough here. Humans: drive a model, review its output,
-and ship that. Please note which model/tooling produced this PR.
-
-- [ ] Authored primarily with an LLM (which: __________)
-
 ## Validation
 
 <!-- List exact commands, results, and skipped checks. Include labeled Before and After screenshots for UI changes. -->
@@ -31,3 +23,12 @@ and ship that. Please note which model/tooling produced this PR.
 ## Risks and follow-ups
 
 <!-- Note rollout requirements, deviations, and remaining work, or write None. -->
+
+## Disclosure
+
+<!-- Browser strongly prefers changes authored primarily by an LLM and reviewed by a human.
+Check the box if applicable and list the models and tools used, or write "None". -->
+
+- [ ] An LLM authored most of this change.
+
+**Models and tools used:** <!-- Include model names and versions when available. -->
