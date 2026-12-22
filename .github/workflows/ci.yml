@@ -60,7 +60,7 @@ jobs:
 
   # The Rust engine + all unit tests build and pass on Linux. Runs on PRs and main as a per-push
   # gate so test regressions surface before merge. Desktop builds also run on Windows and macOS
-  # in desktop.yml; the optional Swift/AppKit shell has a separate release workflow.
+  # in desktop.yml.
   test:
     if: *run-ci
     runs-on: ubuntu-latest

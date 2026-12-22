@@ -15,83 +15,8 @@ jobs:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     uses: ./.github/workflows/desktop.yml
 
-  # Only the optional Swift app needs Developer ID and notarization credentials.
-  check-secrets:
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    runs-on: ubuntu-latest
-    outputs:
-      ready: ${{ steps.check.outputs.ready }}
-    steps:
-      - id: check
-        env:
-          CERT: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
-          PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
-          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-          TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
-          NOTARY: ${{ secrets.NOTARY_PASSWORD }}
-        run: |
-          if [[ -n "$CERT" && -n "$PASSWORD" && -n "$APPLE_ID" && -n "$TEAM_ID" && -n "$NOTARY" ]]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Release secrets not configured — skipping the signed macOS build. Add DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD, and NOTARY_* to enable."
-          fi
-
-  macos:
-    needs: check-secrets
-    if: needs.check-secrets.outputs.ready == 'true'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Cache Rust compilations
-        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
-        with:
-          version: '2.1.1'
-          cache-key-prefix: kache-swift-release
-          max-size: '2GiB'
-          pr-comment: false
-
-      - name: Import Developer ID certificate into a temporary keychain
-        env:
-          CERT_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
-          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
-        run: |
-          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
-          KEYCHAIN_PW="$(uuidgen)"
-          echo "$CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
-
-      - name: Build, sign, and notarize Browser.app
-        env:
-          SIGN_ID: "Developer ID Application: Lucid Softworks limited (3TH63SHTY2)"
-          NOTARIZE: "1"
-          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
-          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
-        run: ./scripts/build.sh release-app
-
-      - name: Zip the app
-        run: ditto -c -k --keepParent dist/Browser.app "dist/Browser-$GITHUB_REF_NAME-macos.zip"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: browser-swift
-          path: dist/Browser-*-macos.zip
-          if-no-files-found: error
-
   publish:
-    needs: [desktop, check-secrets, macos]
-    if: >-
-      !cancelled() && needs.desktop.result == 'success' &&
-      needs.check-secrets.result == 'success' &&
-      (needs.macos.result == 'success' || needs.check-secrets.outputs.ready == 'false')
+    needs: desktop
     permissions:
       contents: write
       pull-requests: read
@@ -123,9 +48,6 @@ jobs:
           for arch in arm64 x86_64; do
             mv "artifacts/browser-macos-$arch/"*.dmg{,.sha256} dist/
           done
-          if [[ -d artifacts/browser-swift ]]; then
-            mv artifacts/browser-swift/*.zip dist/
-          fi
       - name: Publish GitHub release
         uses: softprops/action-gh-release@aa9b70174f03a7f4ac043d379809f662e5231d03 # v3
         with:

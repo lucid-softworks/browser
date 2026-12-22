@@ -89,8 +89,7 @@ For a local build instead:
 
 Install the Xcode command-line tools (`xcode-select --install`) and Rust. The shared desktop
 app is a Rust executable and uses Rune's Metal presentation. It does not require building
-the separate Swift shell. The Swift shell's existing app-bundle and signing workflow remains
-separate.
+the separate Swift shell, which you can still build locally with `scripts/build.sh`.
 
 ## Headless inspection
 

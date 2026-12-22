@@ -146,7 +146,7 @@ Note the model/tooling on your PR.
 - **Releases.** The release-plz PR updates the shared workspace version and root changelog.
   Merging it tags `vX.Y.Z` and runs the desktop tests and packaging jobs. The GitHub release
   includes a Linux tarball, a Windows ZIP, and ad-hoc signed macOS DMGs for Apple silicon and
-  Intel. The optional Swift app ships separately as a signed, notarized ZIP when configured.
+  Intel.
 
 ### Release setup
 
@@ -155,9 +155,6 @@ variable `RELEASE_APP_CLIENT_ID` and secret `RELEASE_APP_PRIVATE_KEY` (PEM). The
 updates release PRs. Only same-repository PRs from `lumen-releases[bot]` targeting `main` from
 a `release-plz-*` branch skip PR checks. After merge, the workflow uses `GITHUB_TOKEN` to create
 the tag and dispatch Release at that tag. To retry, rerun Release on the same tag.
-
-For the Swift ZIP, configure `DEVELOPER_ID_P12_BASE64`, `DEVELOPER_ID_P12_PASSWORD`,
-`NOTARY_APPLE_ID`, `NOTARY_TEAM_ID`, and `NOTARY_PASSWORD` as Actions secrets.
 
 ### Where to start
 
