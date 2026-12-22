@@ -855,6 +855,9 @@ pub(crate) fn intrinsic_cross_height(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
+    if matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+        return boxx.dimensions.content.height;
+    }
     if let Some(h) = explicit_height(boxx, styles) {
         return h;
     }
