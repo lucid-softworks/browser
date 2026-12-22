@@ -715,7 +715,7 @@ pub struct Fixup {
 }
 
 /// Turn user-typed address-bar text into a URL, the way a browser's "URL fixup" does — shared by
-/// every shell (Swift app, WebDriver, …) so address handling is identical across platforms:
+/// every shell (desktop app, WebDriver, …) so address handling is identical across platforms:
 ///   * schemeless input ("example.com", "localhost:8080/x") becomes `https://…`, recorded in
 ///     `https_defaulted` so the caller can fall back to http on a *connection* failure;
 ///   * input that already carries a scheme passes through untouched — including the authority-less

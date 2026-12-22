@@ -154,7 +154,7 @@ pub struct Engine {
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
-    /// Whether the effective OS appearance is Dark. Pushed by the host (Swift) on launch and on
+    /// Whether the effective OS appearance is Dark. Pushed by the host on launch and on
     /// every Light/Dark toggle; surfaced to page JS (`matchMedia('(prefers-color-scheme: dark)')`)
     /// and the CSS cascade (`@media (prefers-color-scheme)`).
     is_dark: bool,
