@@ -42,7 +42,8 @@ jobs:
           - os: windows-latest
             platform: windows
             binary: browser.exe
-          - os: macos-15
+          # Tagged releases reuse this matrix and stay on GitHub-hosted macOS.
+          - os: ${{ github.ref_type == 'tag' && 'macos-15' || 'pulsar-macos' }}
             platform: macos-arm64
             arch: arm64
             binary: browser
