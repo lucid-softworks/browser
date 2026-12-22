@@ -2495,6 +2495,21 @@ mod tests {
     }
 
     #[test]
+    fn line_height_splits_leading_around_glyphs() {
+        if SystemFont::load().is_none() {
+            return;
+        }
+        let first_ink = |height: u32| {
+            let html=format!("<body style='margin:0;background:white;color:black;font-size:16px;line-height:{height}px'>Hello</body>");
+            let e = load_rendered(&html, "browser_line_leading.html", 100, 60);
+            (0..60)
+                .find(|&y| (0..100).any(|x| px_at(&e, x, y).0 < 128))
+                .unwrap()
+        };
+        assert_eq!(first_ink(36), first_ink(16) + 10);
+    }
+
+    #[test]
     fn mark_paints_yellow_behind_the_text() {
         let fb = render_html(
             r#"<html><body style="margin:0"><mark>hi</mark></body></html>"#,
