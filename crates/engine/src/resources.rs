@@ -45,55 +45,73 @@ pub enum StyleSource {
 /// fine there.
 pub(crate) fn build_request_fetcher(
 ) -> std::sync::Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> {
-    std::sync::Arc::new(|method: &str, url: &str, body: &str, headers_json: &str| {
-        let mut headers = parse_headers_json(headers_json);
-        let body_opt: Option<&[u8]> = if body.is_empty() {
-            None
-        } else {
-            Some(body.as_bytes())
-        };
-        // The CORS layer follows redirects itself (per-hop CORS checks), so it marks requests that
-        // must NOT be auto-followed with an internal `X-Lucid-No-Redirect` sentinel. Strip it here so
-        // it never reaches the network, and use it to disable redirect-following for that request.
-        let mut no_redirect = false;
-        let mut no_credentials = false;
-        headers.retain(|(name, _)| {
-            if name.eq_ignore_ascii_case("x-lucid-no-redirect") {
-                no_redirect = true;
-                false
-            } else if name.eq_ignore_ascii_case("x-lucid-no-credentials") {
-                no_credentials = true;
-                false
+    let policy = extensions::network::current();
+    std::sync::Arc::new(
+        move |method: &str, url: &str, body: &str, headers_json: &str| {
+            let mut watch = policy
+                .watch_body(url, "xmlhttprequest", method, Some(body))
+                .ok()?;
+            policy.check_method(url, "xmlhttprequest", method).ok()?;
+            let mut headers = parse_headers_json(headers_json);
+            let body_opt: Option<&[u8]> = if body.is_empty() {
+                None
             } else {
-                true
+                Some(body.as_bytes())
+            };
+            // The CORS layer follows redirects itself (per-hop CORS checks), so it marks requests that
+            // must NOT be auto-followed with an internal `X-Lucid-No-Redirect` sentinel. Strip it here so
+            // it never reaches the network, and use it to disable redirect-following for that request.
+            let mut no_redirect = false;
+            let mut no_credentials = false;
+            headers.retain(|(name, _)| {
+                if name.eq_ignore_ascii_case("x-lucid-no-redirect") {
+                    no_redirect = true;
+                    false
+                } else if name.eq_ignore_ascii_case("x-lucid-no-credentials") {
+                    no_credentials = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            // Fetch semantics: a 4xx/5xx is a real response (`ok:false`), not a transport error. A CORS
+            // preflight (OPTIONS) likewise must not follow redirects, and is always uncredentialed.
+            let opts = net::RequestOpts {
+                allow_error_status: true,
+                follow_redirects: !no_redirect && !method.eq_ignore_ascii_case("OPTIONS"),
+                credentials: !no_credentials && !method.eq_ignore_ascii_case("OPTIONS"),
+            };
+            policy.headers(url, "xmlhttprequest", method, false, &mut headers);
+            if let Some(w) = &mut watch {
+                w.sending(url, &mut headers).ok()?
             }
-        });
-        // Fetch semantics: a 4xx/5xx is a real response (`ok:false`), not a transport error. A CORS
-        // preflight (OPTIONS) likewise must not follow redirects, and is always uncredentialed.
-        let opts = net::RequestOpts {
-            allow_error_status: true,
-            follow_redirects: !no_redirect && !method.eq_ignore_ascii_case("OPTIONS"),
-            credentials: !no_credentials && !method.eq_ignore_ascii_case("OPTIONS"),
-        };
-        let resp = net::request_ext(method, url, body_opt, &headers, opts).ok()?;
-        let ok = (200..300).contains(&resp.status);
-        // The server's verbatim reason phrase; fall back to a synthesized one only when absent.
-        let status_text = if resp.status_text.is_empty() {
-            reason_phrase(resp.status).to_string()
-        } else {
-            resp.status_text.clone()
-        };
-        let body_str = String::from_utf8_lossy(&resp.body);
-        Some(build_response_envelope(
-            ok,
-            resp.status,
-            &status_text,
-            &resp.final_url,
-            &resp.content_type,
-            &resp.headers,
-            &body_str,
-        ))
-    })
+            let resp = policy
+                .send(url, "xmlhttprequest", method, watch.as_ref(), || {
+                    net::request_ext(method, url, body_opt, &headers, opts)
+                })
+                .ok()?;
+            if let Some(w) = watch {
+                w.response(resp.status, &resp.final_url, &resp.headers, &resp.body)
+            }
+            let ok = (200..300).contains(&resp.status);
+            // The server's verbatim reason phrase; fall back to a synthesized one only when absent.
+            let status_text = if resp.status_text.is_empty() {
+                reason_phrase(resp.status).to_string()
+            } else {
+                resp.status_text.clone()
+            };
+            let body_str = String::from_utf8_lossy(&resp.body);
+            Some(build_response_envelope(
+                ok,
+                resp.status,
+                &status_text,
+                &resp.final_url,
+                &resp.content_type,
+                &resp.headers,
+                &body_str,
+            ))
+        },
+    )
 }
 
 /// Build the cookie getter passed to the JS runtime: given the document URL, returns the
@@ -128,11 +146,13 @@ pub(crate) type WsConnector = std::sync::Arc<
 >;
 
 pub(crate) fn build_ws_connector() -> WsConnector {
+    let policy = extensions::network::current();
     std::sync::Arc::new(
-        |url: String,
-         id: u64,
-         evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>|
-         -> Result<std::sync::mpsc::Sender<(u8, String)>, String> {
+        move |url: String,
+              id: u64,
+              evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>|
+              -> Result<std::sync::mpsc::Sender<(u8, String)>, String> {
+            policy.check_method(&url, "websocket", "GET")?;
             // The JS side sends/closes through `out_tx`; the worker thread owns `out_rx`.
             let (out_tx, out_rx) = std::sync::mpsc::channel::<(u8, String)>();
             std::thread::Builder::new()
@@ -338,6 +358,18 @@ pub fn resolve_url(base: &str, href: &str) -> Option<String> {
     }
 }
 
+/// Extension URLs are subresources only. Navigation and base URL resolution stay unchanged.
+pub(crate) fn resolve_subresource(base: &str, href: &str) -> Option<String> {
+    if href.trim().is_empty() || href.trim().starts_with('#') {
+        return None;
+    }
+    resolve_url(base, href).or_else(|| {
+        let base = wurl::Url::parse(base).ok()?;
+        let url = wurl::Url::parse_with_base(href.trim(), &base).ok()?;
+        (url.scheme() == "chrome-extension").then(|| url.href())
+    })
+}
+
 /// Determine the page's base URL: the response's `final_url`, overridden by the `href` of the
 /// first `<base href>` element (resolved against `final_url`) if one is present.
 pub fn base_url(doc: &dom::Document, final_url: &str) -> String {
@@ -411,7 +443,7 @@ pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource
                         .any(|t| t.eq_ignore_ascii_case("stylesheet"));
                     if is_sheet {
                         if let Some(href) = e.attrs.get("href") {
-                            if let Some(abs) = resolve_url(base, href) {
+                            if let Some(abs) = resolve_subresource(base, href) {
                                 out.push(StyleSource::External(abs));
                             }
                         }
@@ -518,7 +550,7 @@ pub(crate) fn process_css_text(
     seen: &mut std::collections::HashSet<String>,
 ) {
     for spec in css::extract_imports(text) {
-        match resolve_url(base_url, &spec) {
+        match resolve_subresource(base_url, &spec) {
             Some(abs) => fetch_css(&abs, sheets, console, fetched, seen),
             None => console.push(format!("[skipped @import (unresolvable): {spec}]")),
         }
@@ -546,7 +578,7 @@ pub(crate) fn fetch_css(
         return;
     }
     *fetched += 1;
-    match net::fetch(url) {
+    match extensions::network::current().document_fetch(url, "stylesheet") {
         Ok(resp) => {
             let text = String::from_utf8_lossy(&resp.body).into_owned();
             // Resolve this file's own `@import`s relative to the URL it was fetched under.
@@ -589,7 +621,7 @@ pub(crate) fn collect_images(
                 let src = src.trim();
                 if src.starts_with("data:") {
                     out.push((id, src.to_string(), is_object));
-                } else if let Some(abs) = resolve_url(base, src) {
+                } else if let Some(abs) = resolve_subresource(base, src) {
                     out.push((id, abs, is_object));
                 }
             }
@@ -661,11 +693,12 @@ pub(crate) fn collect_images(
             let handles: Vec<_> = chunks
                 .into_iter()
                 .map(|chunk| {
+                    let policy = extensions::network::current();
                     s.spawn(move || {
                         chunk
                             .into_iter()
                             .map(|(node, url, is_object)| {
-                                let r = net::fetch(&url).and_then(|resp| {
+                                let r = policy.document_fetch(&url, "image").and_then(|resp| {
                                     decode_src(
                                         &resp.body,
                                         &resp.content_type,
@@ -833,7 +866,7 @@ pub(crate) fn fetch_favicon(url: &str, font: Option<&SystemFont>) -> Option<Deco
             .to_ascii_lowercase();
         (decode_data_url(url)?, mime)
     } else {
-        let resp = net::fetch(url).ok()?;
+        let resp = extensions::network::current().fetch(url, "image").ok()?;
         if resp.body.len() > MAX_FAVICON_BYTES {
             return None;
         }
@@ -959,8 +992,8 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
         }
     }
     if let Some(url) = css_background_image_url(&css) {
-        if let Some(abs) = resolve_url(base, &url) {
-            if let Ok(resp) = net::fetch(&abs) {
+        if let Some(abs) = resolve_subresource(base, &url) {
+            if let Ok(resp) = extensions::network::current().document_fetch(&abs, "image") {
                 if let Some(bg) = decode_any_image(&resp.body, &resp.content_type, &abs) {
                     // background-position 0 0, natural size (background-size auto), drawn once.
                     for y in 0..h.min(bg.h) {

@@ -4,6 +4,8 @@
 //! surface so that we can later swap in a hand-written HTTP implementation without
 //! touching callers. Keep the public surface stable.
 
+mod extension_proxy;
+pub use extension_proxy::{ProxyRoute, ResponseFilter};
 use std::io::Read;
 use std::sync::OnceLock;
 
@@ -31,6 +33,7 @@ struct StoredCookie {
     same_site: Option<String>,
     /// Monotonic insertion order, used to order the `Cookie` header and as a stable tie-break.
     creation: u64,
+    created_ms: u128,
 }
 
 fn jar() -> &'static std::sync::Mutex<Vec<StoredCookie>> {
@@ -124,7 +127,7 @@ fn collect_cookies(url: &str, include_http_only: bool) -> String {
         Ok(g) => g,
         Err(_) => return String::new(),
     };
-    guard.retain(|c| c.expires.is_none_or(|e| e > now));
+    retain_cookies(&mut guard, "expired", |c| c.expires.is_none_or(|e| e > now));
 
     let mut matches: Vec<&StoredCookie> = guard
         .iter()
@@ -325,7 +328,27 @@ fn store_cookie(url: &str, cookie_str: &str, from_http: bool) -> bool {
         return false;
     }
     // Preserve the original creation time on overwrite (RFC 6265 §5.3 step 11.3).
+    let created_ms = existing.map_or_else(
+        || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        },
+        |c| c.created_ms,
+    );
     let creation = existing.map(|c| c.creation);
+    if let Some(old) = existing {
+        cookie_change(
+            old,
+            true,
+            if expires.is_some_and(|e| e <= now) {
+                "expired_overwrite"
+            } else {
+                "overwrite"
+            },
+        );
+    }
     guard.retain(|c| {
         !(c.name == name && c.domain == domain && c.path == path && c.host_only == host_only)
     });
@@ -344,27 +367,30 @@ fn store_cookie(url: &str, cookie_str: &str, from_http: bool) -> bool {
         http_only,
         expires,
         same_site,
+        created_ms,
         creation: creation.unwrap_or_else(next_creation),
     });
+    cookie_change(guard.last().unwrap(), false, "explicit");
     true
 }
 
 /// Clear all cookies (supports WebDriver "Delete All Cookies" for test cleanup).
 pub fn clear_cookies() {
     if let Ok(mut guard) = jar().lock() {
-        guard.clear();
+        retain_cookies(&mut guard, "explicit", |_| false);
     }
 }
 
 /// Delete cookie(s) by name (best effort).
 pub fn delete_cookie(name: &str) {
     if let Ok(mut guard) = jar().lock() {
-        guard.retain(|c| c.name != name);
+        retain_cookies(&mut guard, "explicit", |c| c.name != name);
     }
 }
 
 /// Snapshot cookie for WebDriver protocol.
 pub struct WebDriverCookie {
+    pub host_only: bool,
     pub name: String,
     pub value: String,
     pub domain: String,
@@ -374,6 +400,87 @@ pub struct WebDriverCookie {
     pub expiry: Option<u64>,
     /// SameSite attribute, capitalized for WebDriver (`Strict`/`Lax`/`None`); `None`/absent → `Lax`.
     pub same_site: String,
+}
+
+fn snapshot_cookie(c: &StoredCookie) -> WebDriverCookie {
+    WebDriverCookie {
+        host_only: c.host_only,
+        name: c.name.clone(),
+        value: c.value.clone(),
+        domain: c.domain.clone(),
+        path: c.path.clone(),
+        secure: c.secure,
+        http_only: c.http_only,
+        expiry: c.expires,
+        same_site: match c.same_site.as_deref() {
+            Some("strict") => "Strict".to_string(),
+            Some("none") => "None".to_string(),
+            _ => "Lax".to_string(),
+        },
+    }
+}
+
+/// Subscribers never execute code under the cookie jar lock. Each listener
+/// has a bounded queue and disappears when its receiver is dropped.
+pub struct CookieChange {
+    pub cookie: WebDriverCookie,
+    pub removed: bool,
+    pub cause: &'static str,
+}
+type CookieSender = std::sync::mpsc::SyncSender<std::sync::Arc<CookieChange>>;
+static COOKIE_WATCHERS: std::sync::Mutex<Vec<std::sync::Weak<CookieSender>>> =
+    std::sync::Mutex::new(Vec::new());
+pub struct CookieChanges {
+    _sender: std::sync::Arc<CookieSender>,
+    receiver: std::sync::mpsc::Receiver<std::sync::Arc<CookieChange>>,
+}
+impl CookieChanges {
+    pub fn drain(&self) -> impl Iterator<Item = std::sync::Arc<CookieChange>> + '_ {
+        self.receiver.try_iter().take(128)
+    }
+}
+pub fn watch_cookies() -> CookieChanges {
+    let (send, receiver) = std::sync::mpsc::sync_channel(128);
+    let sender = std::sync::Arc::new(send);
+    let mut watchers = COOKIE_WATCHERS.lock().unwrap();
+    watchers.retain(|w| w.strong_count() > 0);
+    watchers.push(std::sync::Arc::downgrade(&sender));
+    CookieChanges {
+        _sender: sender,
+        receiver,
+    }
+}
+fn cookie_change(c: &StoredCookie, removed: bool, cause: &'static str) {
+    let mut watchers = COOKIE_WATCHERS.lock().unwrap();
+    if watchers.is_empty() {
+        return;
+    }
+    let event = std::sync::Arc::new(CookieChange {
+        cookie: snapshot_cookie(c),
+        removed,
+        cause,
+    });
+    watchers.retain(|w| {
+        let Some(sender) = w.upgrade() else {
+            return false;
+        };
+        let _ = sender.try_send(event.clone());
+        true
+    });
+}
+fn retain_cookies(
+    jar: &mut Vec<StoredCookie>,
+    cause: &'static str,
+    keep: impl Fn(&StoredCookie) -> bool,
+) {
+    jar.retain(|c| {
+        if keep(c) {
+            true
+        } else {
+            cookie_change(c, true, cause);
+            false
+        }
+    });
 }
 
 /// Return all (unexpired) cookies currently stored.
@@ -386,21 +493,37 @@ pub fn get_all_cookies() -> Vec<WebDriverCookie> {
     guard
         .iter()
         .filter(|c| c.expires.is_none_or(|e| e > now))
-        .map(|c| WebDriverCookie {
-            name: c.name.clone(),
-            value: c.value.clone(),
-            domain: c.domain.clone(),
-            path: c.path.clone(),
-            secure: c.secure,
-            http_only: c.http_only,
-            expiry: c.expires,
-            same_site: match c.same_site.as_deref() {
-                Some("strict") => "Strict".to_string(),
-                Some("none") => "None".to_string(),
-                _ => "Lax".to_string(),
-            },
-        })
+        .map(snapshot_cookie)
         .collect()
+}
+
+impl WebDriverCookie {
+    pub fn matches(&self, url: &wurl::Url) -> bool {
+        let host = url.hostname();
+        (!self.secure || url.scheme() == "https")
+            && (if self.host_only {
+                host == self.domain
+            } else {
+                domain_match(&host, &self.domain)
+            })
+            && path_match(&request_path(url), &self.path)
+    }
+}
+
+/// Remove only the selected path/domain tuple, leaving same-name siblings intact.
+pub fn remove_cookie(cookie: &WebDriverCookie) -> bool {
+    let Ok(mut cookies) = jar().lock() else {
+        return false;
+    };
+    let before = cookies.len();
+    retain_cookies(&mut cookies, "explicit", |c| {
+        !(c.name == cookie.name
+            && c.domain == cookie.domain
+            && c.host_only == cookie.host_only
+            && c.path == cookie.path
+            && c.secure == cookie.secure)
+    });
+    before != cookies.len()
 }
 
 /// Parse a cookie `Expires` date into absolute unix seconds, per RFC 6265 §5.1.1. Tolerant of the
@@ -526,6 +649,135 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// Extension requests use a separate client with no cookie jar, cache or
+/// automatic redirects. The caller authorizes the exact URL before dispatch.
+pub fn extension_request(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<Response, String> {
+    let response = extension_http(url, method, headers, body, 20)?;
+    let status = response.status();
+    let status_text = response.status_text().to_owned();
+    let content_type = response.content_type().to_owned();
+    let headers = response
+        .headers_names()
+        .into_iter()
+        .filter(|name| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
+        .filter_map(|name| Some((name.clone(), response.header(&name)?.to_owned())))
+        .collect();
+    let mut bytes = Vec::new();
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    response
+        .into_reader()
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Extension response exceeds 2 MiB".into());
+    }
+    Ok(Response {
+        status,
+        headers,
+        body: bytes,
+        final_url: url.into(),
+        status_text,
+        content_type,
+    })
+}
+
+fn extension_http(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: u64,
+) -> Result<ureq::Response, String> {
+    let mut request = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(timeout))
+        .build()
+        .request(method, url);
+    for (name, value) in headers {
+        request = request.set(name, value);
+    }
+    let result = match body {
+        Some(bytes) => request.send_bytes(bytes),
+        None => request.call(),
+    };
+    let response = match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(response)
+}
+
+/// Stream one credential-free download hop. Redirects go back to the broker
+/// so it can validate the new URL and check the current host grants.
+pub fn extension_download(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    mut chunk: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<Option<(u16, String)>, String> {
+    let response = extension_http(url, method, headers, body, 60).map_err(|_| "NETWORK_FAILED")?;
+    if matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
+        return Ok(Some((
+            response.status(),
+            response
+                .header("location")
+                .ok_or("SERVER_FAILED")?
+                .to_owned(),
+        )));
+    }
+    if !(200..300).contains(&response.status()) {
+        return Err("SERVER_FAILED".into());
+    }
+    let mut reader = response.into_reader();
+    let mut buf = [0; 32768];
+    let mut total = 0;
+    loop {
+        let n = reader.read(&mut buf).map_err(|_| "NETWORK_FAILED")?;
+        if n == 0 {
+            return Ok(None);
+        }
+        total += n;
+        if total > 64 * 1024 * 1024 {
+            return Err("FILE_TOO_LARGE".into());
+        }
+        chunk(&buf[..n])?;
+    }
+}
+
+/// Store downloads use an independent HTTPS client, without page credentials,
+/// the navigation cache, or WebDriver's test-only TLS overrides.
+pub fn download_extension(id: &str) -> Result<Vec<u8>, String> {
+    if id.len() != 32 || !id.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+        return Err("Expected a 32-letter Chrome extension ID".into());
+    }
+    let url=format!("https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0.0.0&acceptformat=crx3&x=id%3D{id}%26uc");
+    let response = ureq::AgentBuilder::new()
+        .https_only(true)
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .get(&url)
+        .call()
+        .map_err(|e| e.to_string())?;
+    let mut body = Vec::new();
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    response
+        .into_reader()
+        .take(LIMIT + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body.len() as u64 > LIMIT || !body.starts_with(b"Cr24") {
+        return Err("Store did not return a supported CRX package".into());
+    }
+    Ok(body)
 }
 
 /// A single shared HTTP agent: it pools TCP/TLS connections and caches DNS per host, so many
@@ -1067,12 +1319,19 @@ pub fn request(
 /// called with each block of bytes as it is read from the socket (do not buffer the whole body
 /// first). Returns the response metadata once the body is fully read, or Err on failure.
 pub fn fetch_streaming(url: &str, on_chunk: &mut dyn FnMut(&[u8])) -> Result<ResponseMeta, String> {
-    // GET-only streaming: no request body or custom headers. Records the network log exactly once.
+    fetch_streaming_with_headers(url, &[], on_chunk)
+}
+
+pub fn fetch_streaming_with_headers(
+    url: &str,
+    headers: &[(String, String)],
+    on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<ResponseMeta, String> {
     request_streaming_core(
         "GET",
         url,
         None,
-        &[],
+        headers,
         true,
         RequestOpts::default(),
         on_chunk,
@@ -1132,6 +1391,7 @@ fn request_streaming_inner(
     opts: RequestOpts,
     on_chunk: &mut dyn FnMut(&[u8]),
 ) -> Result<ResponseMeta, String> {
+    let (mut routes, filter) = extension_proxy::take(opts.follow_redirects);
     let method_uc = method.to_ascii_uppercase();
 
     // HSTS: force https for any http URL whose host is pinned (documents AND subresources), so a
@@ -1174,7 +1434,13 @@ fn request_streaming_inner(
 
     // On-disk cache (per-user OS cache dir by default; see `cache_dir`): serve a previously-cached
     // body so repeated loads don't re-hit the network. GET only (keyed by URL); non-GET bypasses it.
-    let cache = if is_get { cache_path(url) } else { None };
+    // An extension proxy can change the response. Do not reuse direct entries
+    // or expose a proxied response to other profiles through this shared cache.
+    let cache = if is_get && routes.is_empty() && filter.is_none() {
+        cache_path(url)
+    } else {
+        None
+    };
     if let Some(p) = &cache {
         if let Ok(bytes) = std::fs::read(p) {
             // Cache hit. New-format entries carry the post-redirect final URL and content-type in a
@@ -1223,7 +1489,9 @@ fn request_streaming_inner(
     //     modest timeout, never the multiply-the-timeout loop.
     let mut attempt = 0;
     let resp = loop {
-        let ag = if opts.follow_redirects {
+        let ag = if let Some(Some(active)) = routes.front() {
+            &active.agent
+        } else if opts.follow_redirects {
             agent()
         } else {
             agent_no_redirect()
@@ -1255,6 +1523,13 @@ fn request_streaming_inner(
         for (name, value) in headers {
             req = req.set(name, value);
         }
+        if let Some(header) = routes
+            .front()
+            .and_then(Option::as_ref)
+            .and_then(|a| a.header.as_deref())
+        {
+            req = req.set("Proxy-Authorization", header);
+        }
         let result = if has_body {
             req.send_bytes(body.unwrap_or(&[]))
         } else {
@@ -1268,7 +1543,65 @@ fn request_streaming_inner(
             })
         };
         match result {
-            Ok(resp) => break resp,
+            Ok(resp) => {
+                if opts.follow_redirects
+                    && (300..400).contains(&resp.status())
+                    && resp.header("Location").is_some()
+                    && routes
+                        .front()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|r| r.challenged)
+                {
+                    return Err("Authenticated proxy redirect requires manual handling".into());
+                }
+                break resp;
+            }
+            Err(ureq::Error::Status(407, ref response))
+                if url.starts_with("http://") && routes.front().is_some_and(Option::is_some) =>
+            {
+                if !matches!(method_uc.as_str(), "GET" | "HEAD")
+                    || has_body
+                    || response.get_url() != url
+                {
+                    return Err("Proxy challenge cannot be replayed".into());
+                }
+                let challenge = response
+                    .all("Proxy-Authenticate")
+                    .into_iter()
+                    .find_map(|s| {
+                        let (scheme, params) = s.split_once(' ').unwrap_or((s, ""));
+                        scheme.eq_ignore_ascii_case("basic").then_some(params)
+                    })
+                    .ok_or("Expected a Basic proxy challenge")?;
+                let realm = challenge
+                    .trim()
+                    .strip_prefix("realm=")
+                    .unwrap_or("")
+                    .trim_matches('"');
+                routes
+                    .front_mut()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .authenticate(false, realm)?;
+                continue;
+            }
+            Err(ref error)
+                if error.kind() == ureq::ErrorKind::ProxyUnauthorized
+                    && url.starts_with("https://")
+                    && routes.front().is_some_and(Option::is_some) =>
+            {
+                if !matches!(method_uc.as_str(), "GET" | "HEAD") || has_body {
+                    return Err("Proxy challenge cannot be replayed".into());
+                }
+                routes
+                    .front_mut()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .authenticate(true, "")?;
+                continue;
+            }
             // A 4xx/5xx status. The Fetch model (fetch()/XHR) wants the response itself — return it
             // verbatim, no status-based retry. Other callers keep the historical Err mapping (with a
             // backoff retry for rate-limit/server statuses).
@@ -1286,6 +1619,29 @@ fn request_streaming_inner(
             // Transport/connection error (reset, timeout, DNS): a single quick retry only, so a
             // stalled resource can't multiply an 8s timeout into a minute-long page-load freeze.
             Err(e) => {
+                if routes
+                    .front()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|r| r.challenged)
+                {
+                    return Err("Authenticated proxy connection failed".into());
+                }
+                // Never replay a write or switch routes on a response, TLS failure,
+                // or ambiguous read error. A direct route must be explicit in PAC.
+                if routes.len() > 1
+                    && matches!(method_uc.as_str(), "GET" | "HEAD")
+                    && !has_body
+                    && matches!(
+                        e.kind(),
+                        ureq::ErrorKind::ConnectionFailed
+                            | ureq::ErrorKind::Dns
+                            | ureq::ErrorKind::ProxyConnect
+                    )
+                {
+                    routes.pop_front();
+                    attempt = 0;
+                    continue;
+                }
                 if attempt < 1 {
                     attempt += 1;
                     std::thread::sleep(backoff(attempt));
@@ -1309,17 +1665,6 @@ fn request_streaming_inner(
         }
     };
 
-    // Store any Set-Cookie headers from the final response into our shared jar so that
-    // document.cookie can see them (and subsequent requests will send them). A non-credentialed
-    // request (`opts.credentials == false`) ignores them.
-    if opts.credentials {
-        for sc in resp.all("set-cookie") {
-            // A Set-Cookie response header (HttpOnly honoured), against the URL that sent it
-            // (final_url after redirects).
-            let _ = set_cookie_from_http(&final_url, sc);
-        }
-    }
-
     let content_type = resp
         .header("Content-Type")
         .unwrap_or("application/octet-stream")
@@ -1329,7 +1674,7 @@ fn request_streaming_inner(
     // Fetch standard) before the response is consumed by `into_reader`. Powers `fetch()`/XHR header
     // access (`Response.headers`, `getResponseHeader`) and the CORS layer that reads
     // `Access-Control-*` off the response.
-    let resp_headers: Vec<(String, String)> = resp
+    let mut resp_headers: Vec<(String, String)> = resp
         .headers_names()
         .into_iter()
         .map(|name| {
@@ -1345,6 +1690,24 @@ fn request_streaming_inner(
             (name.to_ascii_lowercase(), values)
         })
         .collect();
+
+    if let Some(filter) = filter {
+        filter(&final_url, status, &mut resp_headers)?;
+    }
+    // Store any Set-Cookie headers from the final response into our shared jar so that
+    // document.cookie can see them (and subsequent requests will send them). A non-credentialed
+    // request (`opts.credentials == false`) ignores them.
+    if opts.credentials
+        && resp_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+    {
+        for sc in resp.all("set-cookie") {
+            // A Set-Cookie response header (HttpOnly honoured), against the URL that sent it
+            // (final_url after redirects).
+            let _ = set_cookie_from_http(&final_url, sc);
+        }
+    }
 
     // Cross-origin isolation: COOP `same-origin` + COEP `require-corp`/`credentialless` (first token
     // of each, case-insensitive). Drives `self.crossOriginIsolated` for the loaded document.
@@ -1492,6 +1855,84 @@ fn cache_path(url: &str) -> Option<std::path::PathBuf> {
     Some(dir.join(format!("{:016x}", h.finish())))
 }
 
+/// Remove cookies without exposing their values to the caller.
+pub fn clear_matching_cookies(
+    since_ms: u128,
+    matches: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let mut cookies = jar().lock().map_err(|_| "Cookie store unavailable")?;
+    retain_cookies(&mut cookies, "explicit", |cookie| {
+        cookie.created_ms < since_ms || !matches(&cookie.domain)
+    });
+    Ok(())
+}
+
+/// Only remove regular files written in our cache format. NET_CACHE_DIR may
+/// point to a directory shared with other applications.
+pub fn clear_matching_cache(since_ms: u128, matches: impl Fn(&str) -> bool) -> Result<(), String> {
+    let Some(dir) = cache_dir() else {
+        return Ok(());
+    };
+    clear_cache_entries(&dir, since_ms, matches).map_err(|e| e.to_string())
+}
+fn clear_cache_entries(
+    dir: &std::path::Path,
+    since_ms: u128,
+    matches: impl Fn(&str) -> bool,
+) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.len() != 16
+            || !bytes.iter().all(u8::is_ascii_hexdigit)
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        if entry
+            .metadata()?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            < since_ms
+        {
+            continue;
+        }
+        let mut header = Vec::new();
+        std::fs::File::open(entry.path())?
+            .take(16384)
+            .read_to_end(&mut header)?;
+        if parse_cache_header(&header).is_some_and(|(url, _, _)| matches(&url)) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cache_removal_checks_format_origin_and_age() {
+    let dir = std::env::temp_dir().join(format!("cache-removal-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("1111111111111111");
+    let keep = dir.join("2222222222222222");
+    let unrelated = dir.join("3333333333333333");
+    std::fs::write(&target, b"BRWC1\nhttps://a.test/\ntext/plain\nhello").unwrap();
+    std::fs::write(&keep, b"BRWC1\nhttps://b.test/\ntext/plain\nhello").unwrap();
+    std::fs::write(&unrelated, b"unrelated").unwrap();
+    clear_cache_entries(&dir, u128::MAX, |_| true).unwrap();
+    assert!(target.exists());
+    clear_cache_entries(&dir, 0, |url| url == "https://a.test/").unwrap();
+    assert!(!target.exists() && keep.exists() && unrelated.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Guess a content type from a URL's file extension (used for cached responses).
 fn content_type_from_url(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
@@ -1584,6 +2025,36 @@ pub fn ws_run(
     evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>,
     out_rx: std::sync::mpsc::Receiver<(u8, String)>,
 ) {
+    run_socket(url, id, evt_tx, out_rx, None, || true)
+}
+
+/// Extension connections carry only the browser-assigned extension origin.
+/// Recheck access on every socket turn so removing a grant also ends live I/O.
+pub fn extension_socket(
+    url: String,
+    id: u64,
+    evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>,
+    out_rx: std::sync::mpsc::Receiver<(u8, String)>,
+    extension: &str,
+    allowed: impl Fn() -> bool,
+) {
+    run_socket(
+        url,
+        id,
+        evt_tx,
+        out_rx,
+        Some(format!("chrome-extension://{extension}")),
+        allowed,
+    )
+}
+fn run_socket(
+    url: String,
+    id: u64,
+    evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>,
+    out_rx: std::sync::mpsc::Receiver<(u8, String)>,
+    origin: Option<String>,
+    allowed: impl Fn() -> bool,
+) {
     use tungstenite::Message;
 
     // Helper: emit error + close, then we're done.
@@ -1595,7 +2066,7 @@ pub fn ws_run(
     // --- Connect (bounded). We resolve + connect the TCP socket ourselves with a timeout so a dead
     // host can't hang this thread forever, then let tungstenite do the (TLS +) WS handshake. The
     // read timeout bounds the handshake; we switch to non-blocking once it succeeds.
-    let mut socket = match ws_connect(&url) {
+    let mut socket = match ws_connect(&url, origin.as_deref()) {
         Ok(s) => s,
         Err(e) => {
             fail(&evt_tx, e);
@@ -1614,6 +2085,11 @@ pub fn ws_run(
     let _ = evt_tx.send((id, 0, String::new()));
 
     loop {
+        if !allowed() {
+            let _ = socket.close(None);
+            fail(&evt_tx, "Socket permission revoked".into());
+            return;
+        }
         // (a) Flush any queued outgoing commands.
         let mut closing = false;
         loop {
@@ -1701,6 +2177,7 @@ pub fn ws_run(
 /// the live socket (TLS already negotiated for `wss://`) or an error string.
 fn ws_connect(
     url: &str,
+    origin: Option<&str>,
 ) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>, String>
 {
     use std::net::{TcpStream, ToSocketAddrs};
@@ -1737,7 +2214,15 @@ fn ws_connect(
     let _ = stream.set_write_timeout(Some(WS_CONNECT_TIMEOUT));
 
     // tungstenite upgrades to TLS itself for `wss://` (rustls + webpki roots).
-    match tungstenite::client_tls(url, stream) {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    if let Some(origin) = origin {
+        request.headers_mut().insert(
+            "Origin",
+            origin.parse().map_err(|_| "Invalid socket origin")?,
+        );
+    }
+    match tungstenite::client_tls(request, stream) {
         Ok((socket, _resp)) => Ok(socket),
         Err(e) => Err(format!("WebSocket handshake failed: {e}")),
     }
@@ -2209,6 +2694,39 @@ mod tests {
         // file:// is delivered in exactly one chunk per the spec.
         assert_eq!(chunks, 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn extension_socket_echo_and_revocation() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        };
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", server.local_addr().unwrap());
+        let (commands, rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let live = Arc::new(AtomicBool::new(true));
+        let grant = live.clone();
+        let client = std::thread::spawn(move || {
+            extension_socket(url, 7, tx, rx, "example", || grant.load(Ordering::Acquire))
+        });
+        let (stream, _) = server.accept().unwrap();
+        let timeout = std::time::Duration::from_secs(3);
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let mut peer = tungstenite::accept(stream).unwrap();
+        assert_eq!(events.recv_timeout(timeout).unwrap().1, 0);
+        commands.send((0, "hello".into())).unwrap();
+        let text = peer.read().unwrap();
+        peer.send(text).unwrap();
+        assert_eq!(
+            events.recv_timeout(timeout).unwrap(),
+            (7, 1, "hello".to_string())
+        );
+        live.store(false, Ordering::Release);
+        assert_eq!(events.recv_timeout(timeout).unwrap().1, 4);
+        assert_eq!(events.recv_timeout(timeout).unwrap().1, 3);
+        client.join().unwrap();
     }
 
     #[test]

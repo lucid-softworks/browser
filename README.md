@@ -27,6 +27,8 @@ cargo run --locked -p browser-desktop -- --url https://lumenjs.org
 You can also open a local HTML file with a `file://` URL. Press **F12** to toggle
 the current tab’s JavaScript console.
 
+See [Chrome extensions](docs/desktop.md#chrome-extensions) for local packages, Web Store installation and compatibility limits.
+
 ## Contributing
 
 Start with the [Web Platform Tests tracker](https://github.com/lucid-softworks/browser/issues/40).

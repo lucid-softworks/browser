@@ -647,6 +647,15 @@ pub(crate) fn prim_scroll_set(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     set_pending_scroll(y.round() as f32);
 }
 
+fn prim_history_update(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
+    let state = host_state(scope);
+    if state.extension_frame_id.get() != 0 {
+        return;
+    }
+    let url = arg_str(scope, &args, 0);
+    let replace = arg_str(scope, &args, 1) == "true";
+    pending_history(url, replace)
+}
 pub(crate) fn prim_navigate(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let url = arg_str(scope, &args, 0);
     let replace = arg_str(scope, &args, 1) == "true";
@@ -715,7 +724,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
             d.get_mut(parent).children.push(child);
             old_parent
         };
-        if state.observers_active.get() {
+        if state.has_observers() {
             // A move is a removal from the old parent + an addition to the new one.
             if let Some(old_parent) = old_parent {
                 if old_parent != parent {
@@ -764,7 +773,7 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
             }
             old_parent
         };
-        if state.observers_active.get() {
+        if state.has_observers() {
             if let Some(old) = old_parent {
                 if old != parent {
                     state.record_mutation(MutationRec {
@@ -1294,7 +1303,7 @@ pub(crate) fn prim_set_text_content(scope: &mut Ctx, args: NativeArgs, _rv: &mut
                                   // For Text/Comment nodes, setting textContent/data is a `characterData` mutation; capture
                                   // the old string value first (for `characterDataOldValue`). For elements it replaces the
                                   // subtree (we don't emit a childList record for that simplification).
-        let char_old = if state.observers_active.get() {
+        let char_old = if state.has_observers() {
             match &state.doc.borrow().get(n).data {
                 dom::NodeData::Text(t) => Some(("characterData", t.clone())),
                 dom::NodeData::Comment(c) => Some(("characterData", c.clone())),
@@ -2277,8 +2286,12 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__setCookie", prim_set_cookie);
     set_fn(scope, global, "__cryptoRandom", prim_crypto_random);
     set_fn(scope, global, "__scrollY", prim_scroll_y);
+    set_fn(scope, global, "__doNotTrack", |_, _, rv| {
+        rv.set(Value::Bool(crate::host_context::do_not_track()))
+    });
     set_fn(scope, global, "__prefersDark", prim_prefers_dark);
     set_fn(scope, global, "__scrollSet", prim_scroll_set);
+    set_fn(scope, global, "__historyUpdate", prim_history_update);
     set_fn(scope, global, "__navigate", prim_navigate);
     set_fn(scope, global, "__focusedNode", prim_focused_node);
     set_fn(scope, global, "__scrollIntoView", prim_scroll_into_view);

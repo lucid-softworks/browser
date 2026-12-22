@@ -52,7 +52,7 @@ pub(super) struct Chrome {
     ink: Color,
     muted: Color,
     accent: Color,
-    surface: Color,
+    pub(super) surface: Color,
     hover: Color,
     pub(super) top: Color,
     pub(super) bottom: Color,
@@ -115,6 +115,40 @@ impl Chrome {
                 self.ink.alpha(0.37)
             }))
             .on_press_tx(action)
+    }
+
+    pub(super) fn extension_panel(&self, popup: El, side: bool) -> El {
+        let title = if side { "Side panel" } else { "Extension" };
+        let header = row()
+            .h(34.)
+            .w_full()
+            .pl(12.)
+            .pr(5.)
+            .center_y()
+            .child(text(title).font(type_::LABEL).color(self.muted).grow(1.))
+            .child(
+                self.control("close-popup", &CLOSE, true, |s, tx| {
+                    s.send(Command::ClosePopup);
+                    tx.focus("page", false);
+                })
+                .w(24.)
+                .h(24.)
+                .label(format!("Close {}", title.to_lowercase())),
+            );
+        let panel = col()
+            .key("popup-panel")
+            .w(320.)
+            .clip_rounded(11.)
+            .fill(self.surface)
+            .child(header)
+            .child(popup);
+        if side {
+            panel
+        } else {
+            panel
+                .pin(None, Some(0.), Some(10.), None)
+                .shadow(5., 18., Color::BLACK.alpha(0.24))
+        }
     }
 
     pub(super) fn toolbar(&self, state: &Browser) -> El {
@@ -193,7 +227,8 @@ impl Chrome {
         }
         bar.child(
             self.control("console-toggle", &CONSOLE, true, |s, _| {
-                s.console_open = !s.console_open
+                s.console_open = !s.console_open;
+                s.send(Command::Console(s.console_open));
             })
             .expanded(state.console_open)
             .fill(if state.console_open {
@@ -204,7 +239,7 @@ impl Chrome {
         )
     }
 
-    pub(super) fn sidebar(&self, state: &Browser) -> El {
+    pub(super) fn sidebar(&self, state: &Browser, dark: bool) -> El {
         let mut tabs = col()
             .key("tabs")
             .role("tablist")
@@ -218,6 +253,19 @@ impl Chrome {
         for (index, tab) in state.tabs.iter().enumerate() {
             let id = tab.id;
             let active = index == state.active;
+            if let Some(group) = tab.group {
+                if index == 0 || state.tabs[index - 1].group != Some(group) {
+                    tabs = tabs.child(state.group_button(group, dark));
+                }
+                if !active
+                    && state
+                        .groups
+                        .get(&group)
+                        .is_some_and(|g| g["collapsed"] == true)
+                {
+                    continue;
+                }
+            }
             let title = match tab.snapshot.title.as_str() {
                 "" if !matches!(tab.snapshot.url.as_str(), "" | "about:blank") => &tab.snapshot.url,
                 "" => "New tab",

@@ -926,7 +926,7 @@ pub(crate) fn prim_set_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     let state = host_state(scope);
     if let Some(n) = node {
         state.bump_dom_version(); // invalidate getComputedStyle cache
-        let old = if state.observers_active.get() {
+        let old = if state.has_observers() {
             // Capture the old value BEFORE overwriting (for `attributeOldValue`).
             match &state.doc.borrow().get(n).data {
                 dom::NodeData::Element(e) => e.attrs.get(&name).cloned(),
@@ -956,7 +956,7 @@ pub(crate) fn prim_remove_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nati
     let state = host_state(scope);
     if let Some(n) = node {
         state.bump_dom_version(); // invalidate getComputedStyle cache
-        let old = if state.observers_active.get() {
+        let old = if state.has_observers() {
             match &state.doc.borrow().get(n).data {
                 dom::NodeData::Element(e) => e.attrs.get(&name).cloned(),
                 _ => None,

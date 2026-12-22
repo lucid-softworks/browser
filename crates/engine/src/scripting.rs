@@ -51,7 +51,7 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, Sc
                         .or_else(|| e.attrs.get("href"))
                         .or_else(|| e.attrs.get("xlink:href"));
                     if let Some(src) = ext {
-                        if let Some(abs) = resolve_url(base, src) {
+                        if let Some(abs) = resolve_subresource(base, src) {
                             out.push((id, ScriptSource::External(abs)));
                         }
                     } else {
@@ -110,7 +110,7 @@ pub fn collect_module_entries(doc: &dom::Document, base: &str) -> Vec<ModuleEntr
             if e.tag == "script" {
                 if is_module_type(e.attrs.get("type").map(String::as_str)) {
                     if let Some(src) = e.attrs.get("src") {
-                        if let Some(abs) = resolve_url(base, src) {
+                        if let Some(abs) = resolve_subresource(base, src) {
                             out.push(ModuleEntry::External(abs));
                         }
                     } else {
@@ -454,11 +454,12 @@ pub fn collect_module_graph(
                 let handles: Vec<_> = chunks
                     .into_iter()
                     .map(|chunk| {
+                        let policy = extensions::network::current();
                         s.spawn(move || {
                             chunk
                                 .into_iter()
                                 .map(|u| {
-                                    let r = match net::fetch(&u) {
+                                    let r = match policy.document_fetch(&u, "script") {
                                         Ok(resp) if resp.body.len() > MAX_MODULE_BYTES => {
                                             Err(format!(
                                                 "[skipped large module: {} ({} bytes)]",
@@ -554,8 +555,9 @@ pub fn run_modules(doc: dom::Document, page_url: &str) -> (dom::Document, Vec<St
     }
     // On-demand fetcher for dynamic imports of modules not in the pre-fetched static graph.
     // Called only on the JS isolate's own worker thread, so blocking `net::fetch` is fine here.
-    let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(|u: &str| {
-        net::fetch(u).ok().map(|r| {
+    let policy = extensions::network::current();
+    let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(move |u: &str| {
+        policy.fetch(u, "script").ok().map(|r| {
             (
                 String::from_utf8_lossy(&r.body).into_owned(),
                 r.content_type,
@@ -631,7 +633,7 @@ pub fn run_scripts(doc: dom::Document, base: &str) -> (dom::Document, Vec<String
                     continue;
                 }
                 fetched += 1;
-                match net::fetch(&url) {
+                match extensions::network::current().document_fetch(&url, "script") {
                     Ok(resp) if resp.body.len() > MAX_SCRIPT_BYTES => {
                         slots.push(Slot::Note(format!(
                             "[skipped large script: {} ({} bytes)]",
@@ -693,6 +695,7 @@ pub(crate) fn start_session(
         f32,
         f32,
     )>,
+    scripts: js::ContentPlan,
 ) -> (Option<js::Session>, dom::Document, Vec<String>) {
     let mut notes: Vec<String> = Vec::new();
 
@@ -716,7 +719,7 @@ pub(crate) fn start_session(
                     continue;
                 }
                 fetched += 1;
-                match net::fetch(&url) {
+                match extensions::network::current().document_fetch(&url, "script") {
                     Ok(resp) if resp.body.len() > MAX_SCRIPT_BYTES => notes.push(format!(
                         "[skipped large script: {} ({} bytes)]",
                         url,
@@ -742,8 +745,9 @@ pub(crate) fn start_session(
     // scriptable document, so we now start a session even with zero author scripts — the cost is one
     // idle isolate, and it makes `Engine::console_eval` work on every loaded HTML page.
 
-    let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(|u: &str| {
-        net::fetch(u).ok().map(|r| {
+    let policy = extensions::network::current();
+    let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(move |u: &str| {
+        policy.fetch(u, "script").ok().map(|r| {
             (
                 String::from_utf8_lossy(&r.body).into_owned(),
                 r.content_type,
@@ -754,7 +758,7 @@ pub(crate) fn start_session(
     let ws_connector = build_ws_connector();
     let cookie_getter = build_cookie_getter();
     let cookie_setter = build_cookie_setter();
-    let (session, snapshot, results) = js::Session::new_with_script_nodes(
+    let (session, snapshot, results) = js::Session::new_with_content_scripts(
         doc,
         classic,
         entries,
@@ -766,6 +770,8 @@ pub(crate) fn start_session(
         cookie_getter,
         cookie_setter,
         initial_rects,
+        scripts,
+        None,
     );
     for result in results {
         notes.extend(result.console);

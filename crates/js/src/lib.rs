@@ -4,6 +4,12 @@ use lumen::{
     embed::{Ctx, Value},
     Engine,
 };
+mod audio;
+pub use audio::AudioTap;
+mod content_scripts;
+pub use content_scripts::{
+    ContentPlan, ContentScript, ContentWorld, ExtensionBridge, FrameScripts, RunAt,
+};
 mod embedding;
 mod execution;
 pub(crate) use embedding::*;
@@ -66,6 +72,7 @@ type SharedDoc = Rc<RefCell<dom::Document>>;
 /// (`__deliverMutations`) drains these as JSON, matches them against the JS-side observer
 /// registry, and builds the spec `MutationRecord` objects. We keep this Rust-side struct (rather
 /// than tracking mutations in JS) because the mutations happen inside the Rust DOM primitives.
+#[derive(Clone)]
 struct MutationRec {
     /// "childList" | "attributes" | "characterData".
     kind: &'static str,
@@ -84,6 +91,10 @@ struct MutationRec {
 /// State shared between Rust and native callbacks, registered per realm in Lumen OpState.
 /// Callbacks recover an Rc through host_state; RefCell permits DOM mutation on the session thread.
 struct HostState {
+    extension: RefCell<Option<ExtensionBridge>>,
+    worlds: RefCell<Option<content_scripts::Worlds>>,
+    world_events: RefCell<Vec<Rc<str>>>,
+    world_network: Option<content_scripts::WorldNetwork>,
     clock_origin: std::time::Instant,
     doc: SharedDoc,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
@@ -139,7 +150,8 @@ struct HostState {
     /// was computed at an older version it is stale and must be recomputed. browserscore.dev sets an
     /// inline style on a probe element and immediately reads it back via `getComputedStyle`, so
     /// invalidate-on-mutation is essential for the read to reflect the write.
-    dom_version: Cell<u64>,
+    dom_version: Rc<Cell<u64>>,
+    peers: Rc<RefCell<Vec<std::rc::Weak<HostState>>>>,
     /// Cached cascade for `getComputedStyle`, tagged with the `dom_version` it was computed at.
     /// `None` until the first `getComputedStyle` call. Recomputed lazily when the tag != the current
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
@@ -185,6 +197,7 @@ struct HostState {
     doc_height: Cell<f32>,
     /// The page URL (the document's address). Set once at bootstrap. Combined with any `<base href>`
     /// it yields the document base URL, used to resolve relative `url(...)` in inline styles.
+    extension_frame_id: std::cell::Cell<u64>,
     page_url: RefCell<String>,
     /// Cookie getter: given the page URL, return the current document.cookie string for it.
     cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
@@ -244,6 +257,10 @@ impl HostState {
         cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     ) -> Rc<Self> {
         Rc::new(HostState {
+            extension: RefCell::new(None),
+            worlds: RefCell::new(None),
+            world_events: RefCell::default(),
+            world_network: None,
             node_wrappers: RefCell::new(HashMap::new()),
             clock_origin: std::time::Instant::now(),
             doc,
@@ -259,7 +276,8 @@ impl HostState {
             next_ws_id: AtomicU64::new(1),
             mutations: RefCell::new(Vec::new()),
             observers_active: Cell::new(false),
-            dom_version: Cell::new(0),
+            dom_version: Rc::new(Cell::new(0)),
+            peers: Rc::default(),
             computed_cache: RefCell::new(None),
             layout_rects: RefCell::new(HashMap::new()),
             rects_dom_version: Cell::new(0),
@@ -270,6 +288,7 @@ impl HostState {
             canvas_pixels: RefCell::new(HashMap::new()),
             viewport_scroll_y: Cell::new(0.0),
             doc_height: Cell::new(0.0),
+            extension_frame_id: std::cell::Cell::new(0),
             page_url: RefCell::new(String::new()),
             cookie_getter,
             cookie_setter,
@@ -282,8 +301,28 @@ impl HostState {
         self.dom_version.set(self.dom_version.get().wrapping_add(1));
     }
 
+    fn has_observers(&self) -> bool {
+        self.observers_active.get()
+            || self
+                .peers
+                .borrow()
+                .iter()
+                .filter_map(std::rc::Weak::upgrade)
+                .any(|peer| peer.observers_active.get())
+    }
+
     /// Record a mutation if any `MutationObserver` is registered. Cheap no-op otherwise.
     fn record_mutation(&self, rec: MutationRec) {
+        for peer in self
+            .peers
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+        {
+            if !std::ptr::eq(self, peer.as_ref()) && peer.observers_active.get() {
+                peer.mutations.borrow_mut().push(rec.clone());
+            }
+        }
         if self.observers_active.get() {
             self.mutations.borrow_mut().push(rec);
         }
@@ -305,6 +344,17 @@ mod modules;
 mod primitives;
 mod runtime;
 mod selector;
+/// Reuse the page selector and HTML serialization algorithms for debugger snapshots.
+pub fn inspect_selector(
+    doc: &dom::Document,
+    root: dom::NodeId,
+    selector: &str,
+) -> Vec<dom::NodeId> {
+    selector::query_within(doc, root, selector)
+}
+pub fn inspect_markup(doc: &dom::Document, node: dom::NodeId) -> String {
+    dom_helpers::outer_html(doc, node)
+}
 mod session;
 mod style_query;
 mod worker;
@@ -320,6 +370,9 @@ pub(crate) use selector::*;
 pub use session::*;
 pub(crate) use style_query::*;
 pub use worker::*;
+
+#[cfg(feature = "desktop-audio")]
+pub use audio::enable_audio_output;
 
 #[cfg(test)]
 mod tests {

@@ -3,6 +3,11 @@ use crate::*;
 /// Commands sent to the session's runtime thread. Each variant that produces a result carries a
 /// one-shot reply channel (a fresh `mpsc` per call) so callers block on exactly their own answer.
 pub(crate) enum SessionCmd {
+    DebugCall {
+        owner: u64,
+        request: String,
+        reply: std::sync::mpsc::Sender<String>,
+    },
     /// Dispatch a synthetic bubbling event to a node, drain the loop, reply with snapshot + console.
     Dispatch {
         node_id: usize,
@@ -78,6 +83,7 @@ pub(crate) enum SessionCmd {
 /// running JS on this tab's thread — a CPU proxy, since the thread is otherwise blocked on `recv`.
 #[derive(Default)]
 pub struct TabStats {
+    audio: audio::Output,
     pub heap_bytes: AtomicU64,
     pub cpu_ns: AtomicU64,
 }
@@ -90,7 +96,34 @@ pub struct Session {
     stats: Arc<TabStats>,
 }
 
+/// An attachment owns its remote objects. Dropping it releases the page-side table.
+pub struct Inspector {
+    owner: u64,
+    tx: std::sync::mpsc::Sender<SessionCmd>,
+}
+impl Inspector {
+    pub fn command(&self, request: String) -> std::sync::mpsc::Receiver<String> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        let _ = self.tx.send(SessionCmd::DebugCall {
+            owner: self.owner,
+            request,
+            reply,
+        });
+        rx
+    }
+}
+impl Drop for Inspector {
+    fn drop(&mut self) {
+        let _ = self.command(String::new());
+    }
+}
 impl Session {
+    pub fn last_audible(&self) -> Option<std::time::Instant> {
+        self.stats.audio.last_audible()
+    }
+    pub fn capture_audio(&self) -> AudioTap {
+        self.stats.audio.subscribe()
+    }
     pub fn set_frame_pixels(&self, updates: Vec<crate::FramePixels>) {
         let _ = self.tx.send(SessionCmd::FramePixels { updates });
     }
@@ -241,6 +274,48 @@ impl Session {
             f32,
         )>,
     ) -> (Session, dom::Document, Vec<EvalOutput>) {
+        Self::new_with_content_scripts(
+            doc,
+            scripts,
+            entries,
+            modules,
+            url,
+            fetcher,
+            request_fetcher,
+            ws_connector,
+            cookie_getter,
+            cookie_setter,
+            initial_rects,
+            ContentPlan::default(),
+            None,
+        )
+    }
+
+    pub fn new_with_content_scripts(
+        doc: dom::Document,
+        scripts: Vec<(Option<usize>, String)>,
+        entries: Vec<String>,
+        modules: HashMap<String, String>,
+        url: &str,
+        fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
+        request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+        ws_connector: WsConnector,
+        cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
+        cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+        // Layout rects to seed into HostState BEFORE the page's scripts run, so synchronous
+        // layout-dependent reads during load see real geometry. `(rects, naturals, insets,
+        // margins, scroll_y_css, doc_height_css)` (CSS px). `None` to seed nothing.
+        initial_rects: Option<(
+            Vec<(usize, f32, f32, f32, f32)>,
+            Vec<(usize, f32, f32)>,
+            Vec<(usize, f32, f32, f32, f32)>,
+            Vec<(usize, f32, f32, f32, f32)>,
+            f32,
+            f32,
+        )>,
+        content: ContentPlan,
+        extension_page: Option<(ExtensionBridge, ExtensionContext)>,
+    ) -> (Session, dom::Document, Vec<EvalOutput>) {
         let url = url.to_string();
         let fallback = doc.clone();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SessionCmd>();
@@ -260,6 +335,49 @@ impl Session {
                 // Catch any panic so it never crosses the thread boundary; on panic the init
                 // channel is dropped and the caller falls back to an empty snapshot.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> =
+                        Rc::from(fetcher as Box<dyn Fn(&str) -> Option<(String, String)>>);
+                    if let Some((_, ExtensionContext::EventBackground { transition, .. })) =
+                        &extension_page
+                    {
+                        // Keep only the entry points and host endpoint while dormant. Rebuild
+                        // the realm on this same thread so no suspended engine is retained.
+                        loop {
+                            session_thread_main(
+                                doc.clone(),
+                                scripts.clone(),
+                                entries.clone(),
+                                modules.clone(),
+                                url.clone(),
+                                fetcher.clone(),
+                                request_fetcher.clone(),
+                                ws_connector.clone(),
+                                cookie_getter.clone(),
+                                cookie_setter.clone(),
+                                init_tx.clone(),
+                                &cmd_rx,
+                                None,
+                                stats_thread.clone(),
+                                thread_execution.clone(),
+                                ContentPlan::default(),
+                                extension_page.clone(),
+                            );
+                            while !thread_execution.is_cancelled()
+                                && !transition(BackgroundPhase::Wake)
+                            {
+                                match cmd_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                                    Ok(SessionCmd::Stop)
+                                    | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        return
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if thread_execution.is_cancelled() {
+                                return;
+                            }
+                        }
+                    }
                     session_thread_main(
                         doc,
                         scripts,
@@ -272,10 +390,12 @@ impl Session {
                         cookie_getter,
                         cookie_setter,
                         init_tx,
-                        cmd_rx,
+                        &cmd_rx,
                         initial_rects,
                         stats_thread,
                         thread_execution,
+                        content,
+                        extension_page,
                     );
                 }));
             });
@@ -465,7 +585,14 @@ impl Session {
         self.eval_interact(format!("__deliverObservations({arr_json})"))
     }
 
-    /// Evaluate `source` and return the (result value / error EvalOutput, snapshot, console).
+    pub fn attach_inspector(&self) -> Inspector {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Inspector {
+            owner: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            tx: self.tx.clone(),
+        }
+    }
+
     fn eval_full(&self, source: String) -> (EvalOutput, dom::Document, Vec<String>) {
         let (reply_tx, reply_rx) =
             std::sync::mpsc::channel::<(EvalOutput, dom::Document, Vec<String>)>();
@@ -599,13 +726,13 @@ pub(crate) fn session_thread_main(
     entries: Vec<String>,
     modules: HashMap<String, String>,
     url: String,
-    fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
+    fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
     ws_connector: WsConnector,
     cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
     cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     init_tx: std::sync::mpsc::Sender<(dom::Document, Vec<EvalOutput>)>,
-    cmd_rx: std::sync::mpsc::Receiver<SessionCmd>,
+    cmd_rx: &std::sync::mpsc::Receiver<SessionCmd>,
     initial_rects: Option<(
         Vec<(usize, f32, f32, f32, f32)>,
         Vec<(usize, f32, f32)>,
@@ -616,6 +743,8 @@ pub(crate) fn session_thread_main(
     )>,
     stats: Arc<TabStats>,
     execution: ExecutionControl,
+    content: ContentPlan,
+    extension_page: Option<(ExtensionBridge, ExtensionContext)>,
 ) {
     // A tab can close while navigation is fetching, before this thread is created.
     // Return its parsed document without attempting to bootstrap a cancelled realm.
@@ -638,8 +767,17 @@ pub(crate) fn session_thread_main(
     let (ws_evt_tx, ws_evt_rx) = std::sync::mpsc::channel::<WsEvent>();
     let initial_operation = execution.enter(execution_budget());
     let mut engine = controlled_engine(&execution);
-    let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(move |u: &str| fetcher(u));
+
     let registry = install_module_loader(&mut engine, modules, fetcher.clone(), &url);
+    let lifecycle = match &extension_page {
+        Some((_, ExtensionContext::EventBackground { transition, .. })) => Some(transition.clone()),
+        _ => None,
+    };
+    let background = extension_page
+        .as_ref()
+        .is_some_and(|(_, context)| !matches!(context, ExtensionContext::Document));
+    let worlds;
+    let _audio;
     {
         let scope = engine.ctx();
         // Share one fetcher between the module loader and the JS `fetch()` primitive (as run_modules).
@@ -655,6 +793,7 @@ pub(crate) fn session_thread_main(
         );
         install_host_state(scope, state);
         install_browser_environment(scope, &url);
+        _audio = (!background).then(|| audio::install(scope, stats.audio.clone()));
 
         // Register the page context NOW (before the initial scripts run), so a worker created during
         // page load can immediately deliver `postMessage` back into the page.
@@ -706,6 +845,33 @@ pub(crate) fn session_thread_main(
 
         // Run initial classic scripts in order, then the module graph, exactly as the load path.
         let mut results: Vec<EvalOutput> = Vec::with_capacity(scripts.len() + entries.len());
+        if let Some((endpoint, worker)) = extension_page {
+            content_scripts::bind(scope, endpoint);
+            if matches!(
+                worker,
+                ExtensionContext::ServiceWorker
+                    | ExtensionContext::EventBackground { worker: true, .. }
+            ) {
+                eval_internal(
+                    scope,
+                    "delete globalThis.document; delete globalThis.window;",
+                    "<service-worker>",
+                );
+            } else {
+                // Packaged HTML documents use the HTMLDocument interface.
+                eval_internal(
+                    scope,
+                    "Object.setPrototypeOf(document, HTMLDocument.prototype);",
+                    "<extension-document>",
+                );
+            }
+        }
+        if let Some(frames) = content.frames {
+            scope.op_state().put(frames);
+        }
+        let content = content.scripts;
+        worlds = content_scripts::Worlds::install(scope, &content);
+        worlds.run(scope, &content, RunAt::Start, &mut results);
         if scripts.iter().any(|(node, _)| node.is_some()) {
             eval_internal(scope, "__scriptPrepareParser()", "<parser-scripts>");
         }
@@ -722,7 +888,14 @@ pub(crate) fn session_thread_main(
         for entry in &entries {
             results.push(run_one_entry(&mut engine, &registry, entry));
         }
+        worlds.run(engine.ctx(), &content, RunAt::End, &mut results);
+        worlds.dispatch(engine.ctx(), "__fireLifecycleEvents()", &mut results);
         drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
+        worlds.run(engine.ctx(), &content, RunAt::Idle, &mut results);
+        if content.iter().any(|s| s.at == RunAt::Idle) {
+            drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
+        }
+        worlds.dispatch(engine.ctx(), "__enterRealtime()", &mut results);
         let scope = engine.ctx();
         // Load drain done; switch the timer clock to real time so subsequent ticks/events run
         // setInterval/setTimeout/rAF over actual elapsed time.
@@ -744,7 +917,52 @@ pub(crate) fn session_thread_main(
     }
     engine.ctx().op_state().put(crate::eval_loop::RenderTurns);
     // Commands reuse the persistent Lumen page realm.
-    for cmd in cmd_rx {
+    loop {
+        let cmd = if background {
+            match cmd_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(cmd) => cmd,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if execution.is_cancelled() {
+                        break;
+                    }
+                    let _operation = execution.enter(execution_budget());
+                    drain_runtime(
+                        &mut engine,
+                        &mut [EvalOutput::default()],
+                        Some(&fetch_rx),
+                        Some(&ws_evt_rx),
+                    );
+                    if let Some(transition) = &lifecycle {
+                        if host_state(engine.ctx()).ws_senders.borrow().is_empty()
+                            && transition(BackgroundPhase::Idle)
+                        {
+                            let ctx = engine.ctx();
+                            crate::worker::call_global_fn(
+                                ctx,
+                                "__extensionEvent",
+                                &[Value::str(r#"{"type":"suspend"}"#)],
+                            );
+                            if host_state(ctx).ws_senders.borrow().is_empty()
+                                && transition(BackgroundPhase::Suspend)
+                            {
+                                break;
+                            }
+                            crate::worker::call_global_fn(
+                                ctx,
+                                "__extensionEvent",
+                                &[Value::str(r#"{"type":"suspendCanceled"}"#)],
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else if let Ok(cmd) = cmd_rx.recv() {
+            cmd
+        } else {
+            break;
+        };
         if execution.is_cancelled() {
             break;
         }
@@ -768,6 +986,7 @@ pub(crate) fn session_thread_main(
                 );
                 // Run the dispatch as one op, then drain the loop, folding console into a result.
                 let mut results = vec![eval_source(scope, &source, "<dispatch>")];
+                worlds.dispatch(scope, &source, &mut results);
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console));
@@ -796,10 +1015,25 @@ pub(crate) fn session_thread_main(
                     let result = eval_source(scope, &source, "<key>");
                     allowed = result.value.as_deref() == Some("true");
                     results.push(result);
+                    // Only the page performs the default edit on the shared document.
+                    if phase != "default" {
+                        let before = results.len();
+                        worlds.dispatch(scope, &source, &mut results);
+                        allowed &= results[before..]
+                            .iter()
+                            .all(|out| out.value.as_deref() != Some("false"));
+                    }
                 }
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console));
+            }
+            SessionCmd::DebugCall {
+                owner,
+                request,
+                reply,
+            } => {
+                content_scripts::debug_command(engine.ctx(), owner, &request, reply);
             }
             SessionCmd::Eval { source, reply } => {
                 let scope = engine.ctx();
@@ -934,6 +1168,55 @@ mod cancellation_tests {
         .0
     }
     #[test]
+    fn html_audio_plays_decoded_samples() {
+        let page = session();
+        let tap = page.capture_audio();
+        let result=page.repl_eval(r#"const sound=new Audio("data:audio/wav;base64,UklGRiQBAABXQVZFZm10IBAAAAABAAEAgLsAAAB3AQACABAAZGF0YQABAAAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABA");sound.loop=true;sound.volume=.5;var statusText="pending";sound.play().then(()=>statusText="playing",e=>statusText=String(e));sound.tagName"#);
+        assert_eq!(result.0, "AUDIO");
+        page.tick();
+        assert_eq!(page.repl_eval("statusText").0, "playing");
+        let mut peak = 0;
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            peak = tap.read().into_iter().max().unwrap();
+            if peak > 0 {
+                break;
+            }
+        }
+        assert!((8100..=8300).contains(&peak), "{peak}");
+        assert_eq!(page.repl_eval("sound.pause();sound.paused").0, "true");
+    }
+    #[test]
+    fn document_audio_is_isolated_and_renders_real_samples() {
+        let page = session();
+        let other = session();
+        let tap = page.capture_audio();
+        let quiet = other.capture_audio();
+        let (result,_,_)=page.repl_eval("const ctx=new AudioContext(),osc=ctx.createOscillator(),gain=ctx.createGain();gain.gain.value=.25;osc.frequency.setValueAtTime(1000,0);osc.connect(gain).connect(ctx.destination);osc.start();ctx.state");
+        assert_eq!(result, "suspended");
+        assert_eq!(page.repl_eval("ctx.state").0, "running");
+        let mut peak = 0;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let block = tap.read();
+            peak = block.iter().map(|v| v.unsigned_abs()).max().unwrap();
+            if peak > 7000 {
+                assert!(block.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count() <= 22);
+                break;
+            }
+        }
+        assert!((7000..=8300).contains(&peak), "peak {peak}");
+        assert!(page.last_audible().is_some());
+        assert!(other.last_audible().is_none());
+        assert!(quiet.read().iter().all(|v| *v == 0));
+        assert_eq!(
+            page.repl_eval("osc.stop();ctx.close();ctx.state").0,
+            "running"
+        );
+        assert_eq!(page.repl_eval("ctx.state").0, "closed");
+    }
+
+    #[test]
     fn timer_and_promise_deadlines_stop_threads_and_preserve_the_document() {
         for source in [
             "setTimeout(function(){while(true){}},0)",
@@ -970,4 +1253,24 @@ mod cancellation_tests {
         cancel.join().unwrap();
         assert!(start.elapsed() < std::time::Duration::from_secs(3));
     }
+}
+
+/// Both background kinds poll their event queue independently of a visible tab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundPhase {
+    Idle,
+    Suspend,
+    Wake,
+}
+
+#[derive(Clone)]
+pub enum ExtensionContext {
+    /// Probe for idle, confirm after onSuspend, then poll for wake events.
+    EventBackground {
+        worker: bool,
+        transition: Arc<dyn Fn(BackgroundPhase) -> bool + Send + Sync>,
+    },
+    Document,
+    BackgroundPage,
+    ServiceWorker,
 }

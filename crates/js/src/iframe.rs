@@ -490,6 +490,22 @@ fn build_browsing_context(
         }
     };
 
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let parent_frame = page_state.extension_frame_id.get();
+    let hooks = if !is_aux && !opaque_origin {
+        scope.op_state().get::<crate::FrameScripts>().cloned()
+    } else {
+        None
+    };
+    let notify = |url: &str, event: &str| {
+        if srcdoc.is_none() {
+            if let Some(hooks) = &hooks {
+                (hooks.notify)(generation, parent_frame, url, event);
+            }
+        }
+    };
+    notify(url, "onBeforeNavigate");
     // Resolve the frame's document HTML + its base URL (+ the response's charset, if any).
     let (html_src, frame_url, frame_charset) = match &srcdoc {
         Some(s) => (s.clone(), url.to_string(), None),
@@ -511,24 +527,55 @@ fn build_browsing_context(
                                 extract_envelope_charset(&env),
                             )
                         }
-                        None => return false,
+                        None => {
+                            notify(url, "onErrorOccurred");
+                            return false;
+                        }
                     },
-                    None => return false,
+                    None => {
+                        notify(url, "onErrorOccurred");
+                        return false;
+                    }
                 }
             }
         }
     };
 
-    let doc = if html_src.is_empty() {
+    let mut doc = if html_src.is_empty() {
         dom::Document::new()
     } else {
         html::parse(&html_src)
     };
+    // Match the fetched frame's final URL independently. Never trust a
+    // caller-supplied srcdoc URL to select an extension.
+    let page_url = page_state.page_url.borrow().clone();
+    let inherited = srcdoc.is_some() || frame_url == "about:blank";
+    let actual = if srcdoc.is_some() {
+        "about:srcdoc"
+    } else {
+        &frame_url
+    };
+    notify(actual, "onCommitted");
+    let content = hooks
+        .as_ref()
+        .map(|hooks| {
+            (hooks.prepare)(
+                generation,
+                parent_frame,
+                actual,
+                inherited.then_some(page_url.as_str()),
+                &mut doc,
+            )
+        })
+        .unwrap_or_default();
+    let frame_notice = hooks
+        .as_ref()
+        .filter(|_| !inherited)
+        .map(|hooks| hooks.notify.clone());
     let scripts = collect_scripts(&doc, &frame_url);
 
     let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
     let (ws_tx, ws_evt_rx) = std::sync::mpsc::channel();
-    let page_url = page_state.page_url.borrow().clone();
     let same_origin_parent = !opaque_origin
         && (srcdoc.is_some() || frame_url == "about:blank" || same_origin(&page_url, &frame_url));
     let ctx_global = match Realm::new(scope) {
@@ -553,6 +600,7 @@ fn build_browsing_context(
         page_state.cookie_getter.clone(),
         page_state.cookie_setter.clone(),
     );
+    state.extension_frame_id.set(generation);
     register_host_state(scope, &ctx_global.global, state);
     let parent_addr = scope.object_addr(&parent.global);
     let had_prev = with_frames(scope, |r, scope| {
@@ -619,6 +667,9 @@ fn build_browsing_context(
             return false;
         }
         ctx.set_import_base_for_host(&frame_url);
+        let worlds = crate::content_scripts::Worlds::install(ctx, &content);
+        let mut outputs = Vec::new();
+        worlds.run(ctx, &content, crate::RunAt::Start, &mut outputs);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {
                 let Some(body) = request_fetcher("GET", &source, "", "{}")
@@ -644,12 +695,34 @@ fn build_browsing_context(
                 eval_source(ctx, &body, &key);
             }
         }
-        eval_internal(
+        if let Some(notify) = &frame_notice {
+            notify(generation, parent_frame, &frame_url, "onDOMContentLoaded")
+        }
+        worlds.run(ctx, &content, crate::RunAt::End, &mut outputs);
+        worlds.dispatch(ctx, "__fireLifecycleEvents()", &mut outputs);
+        let ok = eval_internal(
             ctx,
             "if (typeof __fireLifecycleEvents === 'function') { __fireLifecycleEvents(); } \
              if (typeof __enterRealtime === 'function') { __enterRealtime(); }",
             "<frame-lifecycle>",
-        )
+        );
+        if let Some(notify) = &frame_notice {
+            notify(
+                generation,
+                parent_frame,
+                &frame_url,
+                if ok { "onCompleted" } else { "onErrorOccurred" },
+            )
+        }
+        worlds.run(ctx, &content, crate::RunAt::Idle, &mut outputs);
+        worlds.dispatch(ctx, "__enterRealtime()", &mut outputs);
+        for output in outputs {
+            host_state(ctx)
+                .console
+                .borrow_mut()
+                .extend(output.console.into_iter().chain(output.error));
+        }
+        ok
     })
     .unwrap_or_else(|error| {
         let message = error.to_rust_string_lossy(scope);
@@ -686,10 +759,7 @@ fn build_browsing_context(
             ws_evt_rx,
             alive: true,
             is_aux,
-            generation: {
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            },
+            generation,
             host: frame_host,
         })
     });
@@ -806,9 +876,10 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
             continue;
         }
         if let Ok((ran, pending)) = with_realm(scope, &realm, |ctx| {
-            let ran = run_due_timers(ctx);
+            let (work, requests) = crate::content_scripts::pump(ctx);
+            let ran = run_due_timers(ctx) | work;
             ctx.drain_microtasks_for_host();
-            (ran, host_state(ctx).in_flight.get())
+            (ran, host_state(ctx).in_flight.get() + requests)
         }) {
             did_work |= ran;
             in_flight += pending;

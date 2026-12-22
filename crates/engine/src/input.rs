@@ -18,6 +18,33 @@ impl Engine {
         js::take_pending_navigation()
     }
 
+    /// Apply same-origin SPA history entries without rebuilding the page.
+    pub fn take_history_updates(&mut self) -> Vec<(String, bool)> {
+        let _host = self.js_context.enter();
+        js::take_history_updates()
+            .into_iter()
+            .filter(|(url, _)| self.commit_same_document(url, false))
+            .collect()
+    }
+    pub fn commit_same_document(&mut self, url: &str, fragment: bool) -> bool {
+        let LoadState::Loaded { url: current, .. } = &mut self.state else {
+            return false;
+        };
+        let (Ok(from), Ok(to)) = (wurl::Url::parse(current), wurl::Url::parse(url)) else {
+            return false;
+        };
+        if !matches!(from.scheme(), "http" | "https")
+            || from.origin() != to.origin()
+            || !to.username().is_empty()
+            || !to.password().is_empty()
+            || fragment && from.href().split('#').next() != to.href().split('#').next()
+        {
+            return false;
+        }
+        *current = to.href();
+        self.extension_same_document(&to, fragment);
+        true
+    }
     /// Traverse a fragment history entry in the existing JS realm. Return false when the host
     /// must load another document instead. Preserves application state and notifies hash routers.
     pub fn traverse_same_document_history(&mut self, url: &str) -> bool {
@@ -29,8 +56,10 @@ impl Engine {
         if self.console_eval(&format!("__traverseFragmentHistory({})", json_str(url))) != "true" {
             return false;
         }
-        if let LoadState::Loaded { url: current, .. } = &mut self.state {
-            *current = url.to_owned();
+        if !self.commit_same_document(url, true) {
+            if let LoadState::Loaded { url: current, .. } = &mut self.state {
+                *current = url.to_owned();
+            }
         }
         true
     }

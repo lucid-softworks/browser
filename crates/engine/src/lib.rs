@@ -6,6 +6,12 @@
 //! (`html::parse`, `style`, `layout`) already exist as stubs so wiring them in is additive.
 
 mod canvas;
+mod extensions;
+pub use extensions::{
+    register_native_host, register_system_metrics, Appearance, CaptureFrame, DesktopSource,
+    Extension, ExtensionTools, KeywordInput, MenuItem, NativePort, Notice, StoreOffer,
+    SystemMetric, TabOperation, TabRequest,
+};
 mod font;
 mod frames;
 mod svg;
@@ -139,6 +145,9 @@ impl InterruptHandle {
 }
 
 pub struct Engine {
+    extensions: Vec<Extension>,
+    extension_tab: u64,
+    archive: Option<extensions::archive::Archive>,
     /// Browser-owned settings and outputs shared with this tab's JS worker.
     js_context: js::HostContext,
     /// Logical viewport size in points and the backing scale factor (e.g. 2.0 on Retina).
@@ -264,6 +273,9 @@ pub use resources::*;
 pub use scripting::*;
 pub(crate) use text_helpers::*;
 pub(crate) use traversal::*;
+
+#[cfg(feature = "desktop-audio")]
+pub use js::enable_audio_output;
 
 #[cfg(test)]
 mod tests {

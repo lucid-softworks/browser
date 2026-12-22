@@ -35,6 +35,24 @@ impl Runtime {
         }
     }
 
+    /// Bind a string-only host service to this runtime, never to page realms.
+    pub fn bind_string_function(&mut self, name: &str, call: impl Fn(&str) -> String + 'static) {
+        let ctx = self.engine.ctx();
+        let global = ctx.global_this();
+        let func = ctx.new_native_fn(
+            name,
+            1,
+            Rc::new(move |ctx, _, args| {
+                let input = args
+                    .first()
+                    .map(|v| v.to_rust_string_lossy(ctx))
+                    .unwrap_or_default();
+                Ok(Value::from_string(call(&input)))
+            }),
+        );
+        let _ = ctx.member_set(&global, name, func);
+    }
+
     /// Evaluate a script in the owned context. Globals persist across calls. Never panics on a JS
     /// error — it is captured into `EvalOutput.error`.
     pub fn eval(&mut self, source: &str) -> EvalOutput {

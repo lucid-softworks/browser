@@ -169,7 +169,8 @@ pub(crate) fn eval_source(scope: &mut Ctx, source: &str, name: &str) -> EvalOutp
 pub(crate) fn pump_realms(scope: &mut Ctx) -> (bool, usize) {
     let (w_did, w_if) = crate::pump_workers(scope);
     let (f_did, f_if) = crate::pump_frames(scope);
-    (w_did || f_did, w_if + f_if)
+    let (content_did, content_if) = crate::content_scripts::pump(scope);
+    (w_did || f_did || content_did, w_if + f_if + content_if)
 }
 
 /// Drive the event loop to completion (or the time/iteration cap) after page sources have run.
@@ -188,6 +189,7 @@ pub(crate) fn drain_event_loop(
         state.console.borrow_mut().clear();
     }
 
+    crate::content_scripts::begin_drain(scope);
     // Reset the per-drain interval-fired set, then fire lifecycle events
     // (readystatechange/DOMContentLoaded/load) — idempotent, so re-running on a tick costs nothing.
     eval_internal(

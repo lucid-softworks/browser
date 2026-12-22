@@ -374,3 +374,578 @@ fn overflowing_sidebar_reveals_the_active_tab_at_minimum_window_size() {
     let (first, _) = runtime.presented("tab-1").unwrap();
     assert!(first[1] >= list[1] - 1.0);
 }
+
+#[test]
+fn extension_action_opens_an_interactive_popup_and_restores_the_page() {
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-popup-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("manifest.json"),r#"{"name":"Example","version":"1","manifest_version":3,"action":{"default_popup":"panel.html"}}"#).unwrap();
+    std::fs::write(root.join("panel.html"),r#"<button style="position:absolute;left:0;top:0;width:300px;height:340px">Test</button><script src="panel.js"></script>"#).unwrap();
+    std::fs::write(
+        root.join("panel.js"),
+        "document.querySelector('button').onclick=()=>chrome.action.setBadgeText({text:'OK'})",
+    )
+    .unwrap();
+    app.state.send(Command::LoadFixture(root.clone()));
+    settle(&mut app);
+    let full_width = app.state.viewport.0;
+    click(&mut app, "extension-0");
+    assert!(app.state.tab().unwrap().snapshot.popup.is_some());
+    assert_eq!(app.state.viewport.0, full_width);
+    assert!(app.find("page").unwrap().0 < app.find("extension-popup").unwrap().0);
+    click(&mut app, "extension-popup");
+    assert_eq!(
+        app.state.tab().unwrap().snapshot.actions[0].1,
+        "Example (OK)"
+    );
+    click(&mut app, "close-popup");
+    assert!(app.state.tab().unwrap().snapshot.popup.is_none());
+    assert_eq!(app.state.viewport.0, full_width);
+    assert_eq!(app.state.tab().unwrap().snapshot.url, "about:blank");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extension_review_requires_all_pages_and_explicit_consent() {
+    let mut app = runtime(1.);
+    for allow in [false, true] {
+        let (reply, answer) = std::sync::mpsc::channel();
+        app.state.review = Some(crate::platform::Review::new(
+            &vec!["Access".into(); 7],
+            reply,
+        ));
+        app.state.console_open = true;
+        app.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        settle(&mut app);
+        assert!(app.find("approve-extension").is_none());
+        assert!(answer.try_recv().is_err());
+        if allow {
+            click(&mut app, "next-permissions");
+            click(&mut app, "previous-permissions");
+            click(&mut app, "next-permissions");
+            click(&mut app, "approve-extension");
+        } else {
+            click(&mut app, "deny-extension");
+        }
+        assert_eq!(answer.try_recv().unwrap(), allow);
+        assert!(app.find("extension-review").is_none());
+    }
+}
+
+#[test]
+fn extension_manages_real_tabs_and_rejects_local_urls() {
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-tabs-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("manifest.json"),r#"{"name":"Tabs","version":"1","manifest_version":3,"action":{},"background":{"service_worker":"worker.js"}}"#).unwrap();
+    std::fs::write(
+        root.join("worker.js"),
+        r#"
+        chrome.action.onClicked.addListener(async () => {
+            try {
+                await chrome.tabs.create({url:"file:///etc/example"});
+                return;
+            } catch (_) {}
+            const tab = await chrome.tabs.create({active:false});
+            if (tab.active) return;
+            const changed = await chrome.tabs.update(tab.id,{active:true});
+            if (!changed.active) return;
+            const moved=await chrome.tabs.move(tab.id,{index:0});
+            if(moved.index!==0) return;
+            await chrome.tabs.reload(tab.id);
+            await chrome.tabs.remove(tab.id);
+            chrome.action.setTitle({title:"Done"});
+        });
+    "#,
+    )
+    .unwrap();
+    let ext = engine::Extension::load(&root).unwrap();
+    app.state.installed.push(ext.clone());
+    app.state.send(Command::Enable(ext));
+    settle(&mut app);
+    click(&mut app, "extension-0");
+    for _ in 0..60 {
+        settle(&mut app);
+        if app.state.tabs.len() == 1 && app.state.tabs[0].snapshot.actions[0].1 == "Done" {
+            break;
+        }
+    }
+    assert_eq!(app.state.next_id, 3);
+    assert_eq!(app.state.tabs.len(), 1);
+    assert_eq!(app.state.tabs[0].snapshot.actions[0].1, "Done");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extension_shortcut_requests_optional_access_through_browser_ui() {
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-consent-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("manifest.json"),r#"{"name":"Access","version":"1","manifest_version":3,"action":{},"optional_permissions":["tabs"],"commands":{"ask":{"suggested_key":{"default":"Ctrl+Shift+Y"}}},"background":{"service_worker":"worker.js"}}"#).unwrap();
+    std::fs::write(
+        root.join("worker.js"),
+        r#"
+        chrome.commands.onCommand.addListener(async () => {
+            const granted=await chrome.permissions.request({permissions:["tabs"]});
+            const enabled=await chrome.permissions.contains({permissions:["tabs"]});
+            chrome.action.setTitle({title:granted+"/"+enabled});
+        });
+    "#,
+    )
+    .unwrap();
+    app.state.send(Command::LoadFixture(root.clone()));
+    settle(&mut app);
+    for (key, expected) in [
+        ("deny-extension", "false/false"),
+        ("approve-extension", "true/true"),
+    ] {
+        app.key(KeyEvent {
+            key: Key::Command('y'),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        for _ in 0..30 {
+            settle(&mut app);
+            if app.find(key).is_some() {
+                break;
+            }
+        }
+        click(&mut app, key);
+        for _ in 0..30 {
+            settle(&mut app);
+            if app.state.tabs[0].snapshot.actions[0].1 == expected {
+                break;
+            }
+        }
+        assert_eq!(app.state.tabs[0].snapshot.actions[0].1, expected);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extension_traverses_tab_history() {
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-ext-history-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("manifest.json"),r#"{"name":"History","version":"1","manifest_version":3,"action":{},"background":{"service_worker":"worker.js"}}"#).unwrap();
+    std::fs::write(
+        root.join("worker.js"),
+        r#"
+        let back=true;
+        chrome.action.onClicked.addListener(tab=>{
+            if (back) chrome.tabs.goBack(tab.id);
+            else chrome.tabs.goForward(tab.id);
+            back=!back;
+        });
+    "#,
+    )
+    .unwrap();
+    app.state.send(Command::LoadFixture(root.clone()));
+    let page = Page::new();
+    navigate(&mut app, &page);
+    for expected in ["about:blank", &page.url] {
+        click(&mut app, "extension-0");
+        for _ in 0..30 {
+            settle(&mut app);
+            if app.state.tabs[0].snapshot.url == expected {
+                break;
+            }
+        }
+        assert_eq!(app.state.tabs[0].snapshot.url, expected);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extension_menu_and_devtools_panel_run_in_native_controls() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<body>Example</body>").unwrap();
+    });
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-menu-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, text) in [
+        (
+            "manifest.json",
+            r#"{"name":"Menus","version":"1","manifest_version":3,"action":{},"permissions":["contextMenus"],"background":{"service_worker":"worker.js"},"devtools_page":"tools.html"}"#,
+        ),
+        (
+            "worker.js",
+            r#"chrome.contextMenus.create({id:"example",contexts:["page"],title:"Run action"});
+            chrome.contextMenus.create({id:"links",contexts:["link"],title:"Links only"});
+            chrome.contextMenus.onClicked.addListener((info,tab)=>chrome.action.setTitle({title:info.menuItemId+"/"+tab.id}));"#,
+        ),
+        ("tools.html", r#"<script src="tools.js"></script>"#),
+        (
+            "tools.js",
+            r#"chrome.devtools.panels.create("Inspector","","panel.html",panel=>{
+            panel.onHidden.addListener(()=>chrome.action.setTitle({title:"hidden"}));
+        })"#,
+        ),
+        (
+            "panel.html",
+            r#"<body>Inspector<script src="panel.js"></script></body>"#,
+        ),
+        (
+            "panel.js",
+            r#"chrome.action.setTitle({title:"panel/"+chrome.devtools.inspectedWindow.tabId})"#,
+        ),
+    ] {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    app.state.send(Command::LoadFixture(root.clone()));
+    app.state.send(Command::Navigate(url));
+    settle(&mut app);
+    server.join().unwrap();
+    app.state.send(Command::Mouse {
+        kind: "contextmenu".into(),
+        x: 60.,
+        y: 40.,
+    });
+    settle(&mut app);
+    assert_eq!(app.state.tabs[0].snapshot.menu, ["Run action"]);
+    click(&mut app, "extension-menu-0");
+    for _ in 0..30 {
+        settle(&mut app);
+        if app.state.tabs[0].snapshot.actions[0].1 == "example/1" {
+            break;
+        }
+    }
+    assert_eq!(app.state.tabs[0].snapshot.actions[0].1, "example/1");
+    click(&mut app, "console-toggle");
+    click(&mut app, "devtools-panel-0-0");
+    assert!(app.state.tabs[0].snapshot.popup.is_some());
+    assert_eq!(app.state.tabs[0].snapshot.actions[0].1, "panel/1");
+    click(&mut app, "close-popup");
+    for _ in 0..30 {
+        settle(&mut app);
+        if app.state.tabs[0].snapshot.actions[0].1 == "hidden" {
+            break;
+        }
+    }
+    assert_eq!(app.state.tabs[0].snapshot.actions[0].1, "hidden");
+    click(&mut app, "console-toggle");
+    assert!(app.state.tabs[0].snapshot.panels.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn notification_button_and_side_panel_use_real_desktop_controls() {
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-controls-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, text) in [
+        (
+            "manifest.json",
+            r#"{"name":"Controls","version":"1","manifest_version":3,"action":{},"permissions":["sidePanel","notifications"],"side_panel":{"default_path":"view.html"},"background":{"service_worker":"worker.js"}}"#,
+        ),
+        (
+            "worker.js",
+            r#"
+            chrome.notifications.onButtonClicked.addListener((id,n)=>chrome.action.setTitle({title:id+"/"+n}));
+            chrome.action.setIcon({imageData:{width:1,height:1,data:[1,2,3,255]}});
+            chrome.action.setBadgeBackgroundColor({color:'#abcdef'});
+            chrome.notifications.create("notice",{type:"progress",progress:10,title:"Title",message:"Hello",buttons:[{title:"Read"}]});
+            chrome.notifications.update("notice",{progress:75,contextMessage:"Working"});
+            chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:true});
+            chrome.sidePanel.onClosed.addListener(()=>chrome.action.setTitle({title:"closed"}));"#,
+        ),
+        (
+            "view.html",
+            r#"<body>Panel<script src="view.js"></script></body>"#,
+        ),
+        ("view.js", r#"chrome.action.setTitle({title:"panel"})"#),
+    ] {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    app.state.send(Command::LoadFixture(root.clone()));
+    settle(&mut app);
+    let snapshot = &app.state.tabs[0].snapshot;
+    assert_eq!(snapshot.notice.as_ref().unwrap().progress, Some(75));
+    assert_eq!(snapshot.actions[0].2.background, [171, 205, 239, 255]);
+    assert_eq!(
+        &snapshot.actions[0].2.icon.as_ref().unwrap()[..4],
+        &[1, 2, 3, 255]
+    );
+    click(&mut app, "notification-button-0");
+    for _ in 0..25 {
+        settle(&mut app);
+        if app.state.tabs[0].snapshot.actions[0].1 == "notice/0" {
+            break;
+        }
+    }
+    assert_eq!(app.state.tabs[0].snapshot.actions[0].1, "notice/0");
+    assert!(app.find("extension-notification").is_none());
+    click(&mut app, "extension-0");
+    assert!(app.state.tabs[0].snapshot.side);
+    assert_eq!(app.state.tabs[0].snapshot.actions[0].1, "panel");
+    click(&mut app, "reload");
+    assert!(app.state.tabs[0].snapshot.side);
+    click(&mut app, "close-popup");
+    for _ in 0..25 {
+        settle(&mut app);
+        if app.state.tabs[0].snapshot.actions[0].1 == "closed" {
+            break;
+        }
+    }
+    assert_eq!(app.state.tabs[0].snapshot.actions[0].1, "closed");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extension_pins_tabs_and_zooms_the_rendered_viewport() {
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-zoom-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("manifest.json"),r#"{"name":"Zoom","version":"1","manifest_version":3,"action":{},"background":{"service_worker":"worker.js"}}"#).unwrap();
+    std::fs::write(
+        root.join("worker.js"),
+        r#"
+        let observed=0;
+        chrome.tabs.onZoomChange.addListener(e=>observed=e.newZoomFactor);
+        chrome.action.onClicked.addListener(async()=>{
+            const tab=await chrome.tabs.create({pinned:true});
+            const [pinned]=await chrome.tabs.query({pinned:true,index:0});
+            if(pinned.id!==tab.id) return;
+            await chrome.tabs.setZoom(tab.id,2);
+            const factor=await chrome.tabs.getZoom(tab.id);
+            try{await chrome.tabs.setZoom(tab.id,-1);return;}catch(_){}
+            chrome.action.setTitle({title:[factor,observed].join("/")});
+        });
+    "#,
+    )
+    .unwrap();
+    let ext = engine::Extension::load(&root).unwrap();
+    app.state.installed.push(ext.clone());
+    app.state.send(Command::Enable(ext));
+    settle(&mut app);
+    click(&mut app, "extension-0");
+    for _ in 0..90 {
+        settle(&mut app);
+        if app
+            .state
+            .tab()
+            .unwrap()
+            .snapshot
+            .actions
+            .first()
+            .is_some_and(|a| a.1 == "2/2")
+        {
+            break;
+        }
+    }
+    assert_eq!(app.state.active, 0);
+    let tab = app.state.tab().unwrap();
+    assert_eq!(tab.snapshot.actions[0].1, "2/2");
+    assert!(tab.pinned);
+    assert_eq!(tab.zoom, 2.);
+    let Command::Viewport { width, scale, .. } = app.state.viewport_command(tab.zoom) else {
+        unreachable!()
+    };
+    assert_eq!(scale, 2.);
+    assert_eq!(width, app.state.viewport.0.div_ceil(2));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extension_groups_real_tabs_and_receives_group_events() {
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-groups-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("manifest.json"),r#"{"name":"Groups","version":"1","manifest_version":3,"action":{},"permissions":["tabGroups"],"background":{"service_worker":"worker.js"}}"#).unwrap();
+    std::fs::write(root.join("worker.js"),r#"
+        const groups=chrome.tabGroups,seen=[];
+        groups.onCreated.addListener(g=>seen.push(g.color));
+        groups.onMoved.addListener(g=>seen.push(g.title));
+        groups.onUpdated.addListener(g=>seen.push(g.collapsed));
+        chrome.action.onClicked.addListener(async original=>{
+            try{
+                await chrome.tabs.create({active:false});
+                const end=await chrome.tabs.create({active:false});
+                const groupId=await chrome.tabs.group({tabIds:[original.id,end.id]});
+                await groups.update(groupId,{title:"Work",color:"blue",collapsed:true});
+                await groups.move(groupId,{index:-1});
+                const [group]=await groups.query({title:"W*",color:"blue"});
+                const members=await chrome.tabs.query({groupId});
+                if(group.id!==groupId || members.length!==2 || members[0].index!==1)throw Error("Group order");
+                await chrome.tabs.ungroup(end.id);
+                chrome.action.setTitle({title:seen.join("/")});
+            }catch(e){chrome.action.setTitle({title:String(e)});}
+        });
+    "#).unwrap();
+    let ext = engine::Extension::load(&root).unwrap();
+    app.state.installed.push(ext.clone());
+    app.state.send(Command::Enable(ext));
+    settle(&mut app);
+    click(&mut app, "extension-0");
+    for _ in 0..100 {
+        settle(&mut app);
+        if app
+            .state
+            .tab()
+            .unwrap()
+            .snapshot
+            .actions
+            .first()
+            .is_some_and(|a| a.1 != "Groups")
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        app.state.tab().unwrap().snapshot.actions[0].1,
+        "grey/true/Work"
+    );
+    let id = app.state.tabs[1].group.unwrap();
+    assert!(app.state.tabs[2].group.is_none());
+    click(&mut app, &format!("group-{id}"));
+    assert_eq!(app.state.groups[&id]["collapsed"], false);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extension_omnibox_routes_only_keyword_queries() {
+    let mut app = runtime(1.);
+    let root = std::env::temp_dir().join(format!("browser-omnibox-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("manifest.json"),r#"{"name":"Search","version":"1","manifest_version":3,"action":{},"omnibox":{"keyword":"docs"},"background":{"service_worker":"worker.js"}}"#).unwrap();
+    std::fs::write(root.join("worker.js"),r#"
+        const api=chrome.omnibox;
+        let count=0;
+        api.setDefaultSuggestion({description:"Look up %s"});
+        api.onInputStarted.addListener(()=>count++);
+        api.onInputChanged.addListener((text,suggest)=>suggest([{content:text+"!",description:"<match>"+text+"</match>",deletable:true}]));
+        api.onInputEntered.addListener((text,mode)=>chrome.action.setTitle({title:[count,text,mode].join("/")}));
+    "#).unwrap();
+    let ext = engine::Extension::load(&root).unwrap();
+    app.state.installed.push(ext.clone());
+    app.state.send(Command::Enable(ext.clone()));
+    settle(&mut app);
+    for query in ["other private", "docs hello", "docs click"] {
+        app.key(KeyEvent {
+            key: Key::Command('l'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        settle(&mut app);
+        app.paste(query);
+        settle(&mut app);
+        if query.starts_with("other") {
+            assert!(app.find("suggestion-0").is_none());
+            continue;
+        }
+        for _ in 0..80 {
+            settle(&mut app);
+            if app.find("suggestion-1").is_some() {
+                break;
+            }
+        }
+        assert!(app.find("suggestion-1").is_some());
+        let expected = if query.ends_with("hello") {
+            key(&mut app, Key::Down);
+            key(&mut app, Key::Enter);
+            "1/hello!/currentTab"
+        } else {
+            click(&mut app, "suggestion-1");
+            "2/click!/currentTab"
+        };
+        for _ in 0..80 {
+            settle(&mut app);
+            if ext.action_label().as_deref() == Some(expected) {
+                break;
+            }
+        }
+        assert_eq!(ext.action_label().as_deref(), Some(expected));
+        assert_eq!(app.state.address.text, "about:blank");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn extension_sharing_requires_a_native_choice_and_can_be_stopped() {
+    use std::io::{BufRead, BufReader, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let thread = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        for line in BufReader::new(&stream).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><head><link rel=icon href='data:,'></head><body>Shared</body></html>").unwrap();
+    });
+    let root = std::env::temp_dir().join(format!("browser-share-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("manifest.json"),r#"{"name":"Share","version":"1","manifest_version":3,"action":{},"permissions":["desktopCapture"],"background":{"service_worker":"worker.js"}}"#).unwrap();
+    std::fs::write(root.join("worker.js"),r#"
+      chrome.action.onClicked.addListener(()=>{
+        chrome.desktopCapture.chooseDesktopMedia(["tab"],async(key,info)=>{
+          if(!key) return chrome.action.setTitle({title:"declined"});
+          if(info.canRequestAudioTrack || chrome.tabCapture) return;
+          const stream=await navigator.mediaDevices.getUserMedia({video:{mandatory:{chromeMediaSource:"desktop",chromeMediaSourceId:key}}});
+          const track=stream.getVideoTracks()[0];
+          track.onended=()=>chrome.action.setTitle({title:"ended"});
+          const reader=new MediaStreamTrackProcessor({track}).readable.getReader();
+          const {value}=await reader.read();
+          if(value.displayWidth>0) chrome.action.setTitle({title:"live"});
+        });
+      });
+    "#).unwrap();
+    let mut app = runtime(1.);
+    let ext = engine::Extension::load(&root).unwrap();
+    app.state.send(Command::Enable(ext.clone()));
+    app.state.send(Command::Navigate(url));
+    settle(&mut app);
+    thread.join().unwrap();
+    for (key, expected) in [
+        ("deny-extension", "declined"),
+        ("share-tab", "live"),
+        ("stop-recording", "ended"),
+    ] {
+        if key != "stop-recording" {
+            click(&mut app, "extension-0");
+            for _ in 0..50 {
+                settle(&mut app);
+                if app.state.review.is_some() {
+                    break;
+                }
+            }
+            assert!(app.find("stop-recording").is_none());
+            assert!(app.find("share-screen").is_none());
+            while app.find("next-permissions").is_some() {
+                click(&mut app, "next-permissions");
+            }
+        }
+        click(&mut app, key);
+        for _ in 0..100 {
+            settle(&mut app);
+            if ext.action_label().as_deref() == Some(expected) {
+                break;
+            }
+        }
+        assert_eq!(ext.action_label().as_deref(), Some(expected));
+        settle(&mut app);
+    }
+    assert!(app.find("stop-recording").is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}

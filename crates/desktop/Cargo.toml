@@ -10,9 +10,14 @@ name = "browser"
 path = "src/main.rs"
 
 [dependencies]
-engine = { path = "../engine" }
+serde_json = "1"
+engine = { path = "../engine", features = ["desktop-audio"] }
 # The reusable window/input/GPU toolkit stays behind this desktop-shell boundary.
 rune = { git = "https://github.com/anomalyco/rune", rev = "1dba3423fd1f1904553422e7814700f817abe8af", default-features = false, features = ["embedded-fonts", "accessibility", "dbus", "metal-backend", "tooling"] }
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["composite", "screensaver", "randr"] }
+rustix = { version = "1.1", features = ["param", "fs"] }

@@ -1,5 +1,7 @@
 (function () {
   // Events remain branded when passed between same-origin browsing contexts.
+  var contentWorld = globalThis.__contentWorld === true;
+  delete globalThis.__contentWorld;
   var eventBrand = globalThis.__eventBrands;
   function brandEvent(event) { Object.defineProperty(event, eventBrand, { value: event }); }
   function isEvent(event) { return !!event && event[eventBrand] === event; }
@@ -43,7 +45,7 @@
     languages: ["en-US", "en"],
     onLine: true,
     cookieEnabled: true,
-    doNotTrack: null,
+    doNotTrack: typeof __doNotTrack==="function" && __doNotTrack() ? "1" : null,
     maxTouchPoints: 0,
     hardwareConcurrency: 8,
     deviceMemory: 8,
@@ -583,10 +585,15 @@
   }
 
   // --- history (pushState/replaceState update location so SPA routers see the new URL) -------
-  function __applyURLToLocation(url) {
+  const notifyHistory = globalThis.__historyUpdate;
+  delete globalThis.__historyUpdate;
+  function __applyURLToLocation(url, replace) {
     var resolved;
     try { resolved = new URL(String(url), location.href).href; } catch (e) { resolved = String(url); }
     var p = parseURL(resolved);
+    if (!contentWorld && typeof notifyHistory === "function" && p && !p.__invalid && p.origin === locationState.origin) {
+      notifyHistory(p.href, replace);
+    }
     __syncLocation(p);
   }
   globalThis.history = {
@@ -594,11 +601,11 @@
     pushState: function (state, title, url) {
       this.state = (state === undefined ? null : state);
       this.length++;
-      if (url != null && url !== "") { __applyURLToLocation(url); }
+      if (url != null && url !== "") { __applyURLToLocation(url, false); }
     },
     replaceState: function (state, title, url) {
       this.state = (state === undefined ? null : state);
-      if (url != null && url !== "") { __applyURLToLocation(url); }
+      if (url != null && url !== "") { __applyURLToLocation(url, true); }
     },
     back: fn, forward: fn, go: fn
   };
@@ -991,7 +998,19 @@
       if (!isEvent(ev) || !ev.__ev) {
         throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
       }
-      return globalThis.__dispatchEventObject(target, ev);
+      var result = globalThis.__dispatchEventObject(target, ev);
+      if ((target === globalThis || target === globalThis.document) && typeof globalThis.__relayDocumentEvent === "function") {
+        try {
+          if (ev.constructor === Event || ev instanceof CustomEvent) {
+            globalThis.__relayDocumentEvent(JSON.stringify({
+              kind: ev instanceof CustomEvent ? "custom" : "event",
+              window: target === globalThis, type: ev.type, detail: ev.detail,
+              bubbles: ev.bubbles, cancelable: ev.cancelable, composed: ev.composed
+            }));
+          }
+        } catch (_) {}
+      }
+      return result;
     });
   }
   // Invoke the listeners registered on `target` for `type` whose capture flag matches `wantCapture`,
@@ -1040,7 +1059,8 @@
     var path = [target];
     // Only DOM nodes propagate to ancestors / document / window. Non-node EventTargets
     // (AbortSignal, XMLHttpRequest, WebSocket, …) dispatch to themselves only.
-    var isNode = target === globalThis || target === document ||
+    if (!globalThis.document) { return path; }
+    var isNode = target === globalThis || target === globalThis.document ||
                  (target && typeof target.__node === "number");
     if (!isNode) { return path; }
     var cur = target, guard = 0;
@@ -1299,6 +1319,22 @@
   installEvents(globalThis);
   installEvents(document);
 
+  // Reconstruct events inside the destination realm. Never relay them twice.
+  def(globalThis, "__receiveDocumentEvent", function (payload) {
+    var e = JSON.parse(payload);
+    if (e.kind === "message") {
+      var origin = globalThis.location.origin;
+      if (e.targetOrigin !== "*" && e.targetOrigin !== origin) return;
+      globalThis.__dispatchEventObject(globalThis, new MessageEvent("message", {
+        source: globalThis, data: e.data, origin: origin
+      }));
+    } else if (e.kind === "event" || e.kind === "custom") {
+      var init = {bubbles: !!e.bubbles, composed: !!e.composed, cancelable: !!e.cancelable, detail: e.detail};
+      var ev = e.kind === "custom" ? new CustomEvent(e.type, init) : new Event(e.type, init);
+      globalThis.__dispatchEventObject(e.window ? globalThis : document, ev);
+    }
+  });
+
   // `window.postMessage(message, targetOrigin[, transfer])` / `window.postMessage(message, options)`.
   // Single browsing context: there are no cross-origin frames to route to, so this is same-window
   // delivery — structured-clone the message now (per spec, serialization happens at call time) and
@@ -1316,6 +1352,16 @@
     var origin = "";
     try { origin = (globalThis.location && globalThis.location.origin) || ""; } catch (e2) {}
     if (origin === "null") { origin = ""; }
+    if (!ports.length && typeof globalThis.__relayDocumentEvent === "function") {
+      try {
+        var dest = typeof targetOriginOrOptions === "string" ? targetOriginOrOptions :
+          (targetOriginOrOptions && targetOriginOrOptions.targetOrigin) || "/";
+        if (dest === "/") dest = globalThis.location.origin;
+        if (dest === "*" || dest === globalThis.location.origin) {
+          globalThis.__relayDocumentEvent(JSON.stringify({kind:"message", data:data, targetOrigin:dest}));
+        }
+      } catch (_) {}
+    }
     setTimeout(function () {
       var ev = new globalThis.MessageEvent("message", {
         data: data, origin: origin, source: globalThis, ports: ports
@@ -1480,7 +1526,11 @@
       // dispatchEvent already invokes both addEventListener listeners AND the `on<type>` handler
       // (e.g. window.onload), so we must NOT call the handler again here — that double-fires `load`,
       // which makes pages that build state in onload (e.g. testharness `test()`s) run twice.
-      try { target.dispatchEvent(makeEvent(type)); } catch (e) { (globalThis.__timerErrors || []).push((e&&e.stack||String(e))); }
+      try {
+        // Each realm runs its own lifecycle. Bypass the synthetic event relay.
+        if ((target === globalThis || target === globalThis.document) && typeof globalThis.__relayDocumentEvent === "function") globalThis.__dispatchEventObject(target, makeEvent(type));
+        else target.dispatchEvent(makeEvent(type));
+      } catch (e) { (globalThis.__timerErrors || []).push((e&&e.stack||String(e))); }
       return;
     }
     // Fallback for a target without a real dispatchEvent: invoke the `on<type>` handler directly.
@@ -1499,13 +1549,18 @@
     __lifecycleFired = true;
     // Build child browsing contexts for static iframes first (in the drain, where it's safe), so their
     // realms are ready before this document's load event and its onload handlers run.
-    globalThis.__loadStaticFrames();
+    if (!contentWorld) globalThis.__loadStaticFrames();
     readyState = "interactive";
     globalThis.__finalizeNavTiming("interactive");
     fireOn(document, "readystatechange");
     fireOn(document, "DOMContentLoaded");
     readyState = "complete";
     fireOn(document, "readystatechange");
+    if (contentWorld) {
+      fireOn(window, "load");
+      fireOn(window, "pageshow");
+      return;
+    }
     // Fire `load` on each connected, enabled stylesheet <link> with an inline `data:` sheet before
     // the window load — those are available synchronously. We deliberately do NOT fire for external
     // hrefs here: we can't tell when a real (possibly slow / render-blocking) sheet has finished
@@ -6028,7 +6083,7 @@
     // on-handler so they run when the event is dispatched. The handler body runs with `event` in scope
     // and `this` bound to the element (dispatchEvent calls `el.on<type>`).
     try {
-      if (el.tagName && typeof el.getAttributeNames === "function") {
+      if (!contentWorld && el.tagName && typeof el.getAttributeNames === "function") {
         // The "Window-reflecting body element event handler set" (HTML §8.1.7.2.1): on <body> and
         // <frameset> these content attributes set the handler on the WINDOW, not the element. The
         // `load` event in particular is dispatched at the window (see fireLifecycle), so a
@@ -6810,7 +6865,7 @@
       if (__activationTag(this) === "form") { __submitForm(this, submitter || null, true); }
     }); }
     if (typeof el.requestClose !== "function") { def(el, "requestClose", function () { try { this.open = false; this.removeAttribute("open"); } catch (e) {} }); }
-    // <audio>/<video>: no media pipeline, so playback methods are accepted (play resolves immediately).
+    if (el.tagName === "AUDIO" && globalThis.__installAudioElement) globalThis.__installAudioElement(el);
     if (typeof el.play !== "function") { def(el, "play", function () { return Promise.resolve(); }); }
     if (typeof el.pause !== "function") { def(el, "pause", fn); }
     if (typeof el.load !== "function") { def(el, "load", fn); }

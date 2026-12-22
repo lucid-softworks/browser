@@ -15,6 +15,9 @@ impl Engine {
             js::set_device_metrics(800, 600, 1.0);
         }
         Engine {
+            extensions: Vec::new(),
+            extension_tab: extensions::tab_id(),
+            archive: None,
             js_context,
             vp_w: 800,
             vp_h: 600,
@@ -226,12 +229,15 @@ impl Engine {
         self.frame_snapshots = None;
         self.frame_canvas_lists = None;
         self.frame_scroll_offsets = None;
+        self.archive = None;
+        self.begin_extension_navigation();
         self.session = None; // drop the previous page's runtime (stops its thread)
         self.selection = None; // a new page starts with nothing selected
         js::set_active_selection(None); // and no programmatic (::selection) selection
         js::set_interaction_state(None, None);
         js::take_pending_scroll();
         js::take_pending_navigation();
+        js::take_history_updates();
         js::set_cross_origin_isolated(false);
         js::set_response_body_size(0);
         js::clear_active_highlights(); // and no CSS Custom Highlight registrations
@@ -251,37 +257,64 @@ impl Engine {
         // A schemeless address we defaulted to https that can't *connect* falls back to http once
         // (some sites are http-only), unless HSTS pins the host to https. A real HTTP error status
         // is NOT a fallback trigger. Each attempt streams into a fresh parser.
+        let _network = extensions::network::enter_tab(&self.extensions, self.extension_tab);
         let mut target = fixup.url;
+        self.extension_navigation(&target, "onBeforeNavigate", None);
+        let mut fallback = fixup.https_defaulted;
         let (parser, raw_body, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut raw_body: Vec<u8> = Vec::new();
             let mut last_paint: Option<Instant> = None;
-            let result = net::fetch_streaming(&target, &mut |chunk| {
-                parser.feed(chunk);
-                // Keep the raw bytes too: an XML/SVG/XHTML document is parsed from them by the XML
-                // parser (the HTML stream parser is only used for HTML).
-                raw_body.extend_from_slice(chunk);
-                // Partial frames are pure cost when nobody is listening — only paint when a frame
-                // callback is installed.
-                if !streaming {
-                    return;
+            let policy = extensions::network::current();
+            let mut watch = match policy.watch(&target, "main_frame", "GET") {
+                Ok(w) => w,
+                Err(error) => break (parser, raw_body, Err(error)),
+            };
+            match policy.route(&target, "main_frame") {
+                Err(error) => break (parser, raw_body, Err(error)),
+                Ok(url) => {
+                    fallback &= url == target;
+                    target = url;
                 }
-                let now = Instant::now();
-                let due = match last_paint {
-                    Some(t) => now.duration_since(t) >= PARTIAL_PAINT_INTERVAL,
-                    None => true, // always emit the first partial frame
-                };
-                if !due {
-                    return;
+            }
+            let mut headers = vec![];
+            policy.headers(&target, "main_frame", "GET", false, &mut headers);
+            if let Some(w) = &mut watch {
+                if let Err(error) = w.sending(&target, &mut headers) {
+                    break (parser, raw_body, Err(error));
                 }
-                last_paint = Some(now);
-                // Partial frame: inline-only styles, no images/console, scripts have NOT run yet.
-                let snapshot = parser.snapshot();
-                self.install_partial(snapshot, &target);
-                self.emit_partial_frame();
+            }
+            let result = policy.send(&target, "main_frame", "GET", watch.as_ref(), || {
+                net::fetch_streaming_with_headers(&target, &headers, &mut |chunk| {
+                    parser.feed(chunk);
+                    // Keep the raw bytes too: an XML/SVG/XHTML document is parsed from them by the XML
+                    // parser (the HTML stream parser is only used for HTML).
+                    raw_body.extend_from_slice(chunk);
+                    // Partial frames are pure cost when nobody is listening — only paint when a frame
+                    // callback is installed.
+                    if !streaming {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let due = match last_paint {
+                        Some(t) => now.duration_since(t) >= PARTIAL_PAINT_INTERVAL,
+                        None => true, // always emit the first partial frame
+                    };
+                    if !due {
+                        return;
+                    }
+                    last_paint = Some(now);
+                    // Partial frame: inline-only styles, no images/console, scripts have NOT run yet.
+                    let snapshot = parser.snapshot();
+                    self.install_partial(snapshot, &target);
+                    self.emit_partial_frame();
+                })
             });
+            if let (Ok(meta), Some(w)) = (&result, watch) {
+                w.response(meta.status, &meta.final_url, &meta.headers, &raw_body)
+            }
             if let Err(e) = &result {
-                if fixup.https_defaulted
+                if fallback
                     && target.starts_with("https://")
                     && net::is_connection_error(e)
                     && !net::hsts_pinned_url(&target)
@@ -315,7 +348,7 @@ impl Engine {
                 let is_image = !is_xml
                     && (ct.starts_with("image/")
                         || (!ct.contains("html") && url_has_image_extension(&meta.final_url)));
-                let final_doc = if is_image {
+                let mut final_doc = if is_image {
                     html::parse(&image_viewer_html(&meta.final_url))
                 } else if is_xml {
                     html::parse_xml(&String::from_utf8_lossy(&raw_body))
@@ -345,44 +378,65 @@ impl Engine {
                 } else {
                     None
                 };
+                self.extension_navigation(&meta.final_url, "onCommitted", None);
                 let doc = if scriptable {
-                    // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
-                    // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
-                    // reads during load (getBoundingClientRect / elementFromPoint / caret*FromPoint)
-                    // then see real geometry instead of 0/null. Best-effort: external CSS/images
-                    // aren't loaded yet, and the engine re-lays-out + re-pushes authoritatively after.
-                    // Load @font-face web fonts before scripts so the seed layout measures text in
-                    // the right font (the inline cascade below names the family; the face is loaded
-                    // here from the page's stylesheets, including external ones like WPT's ahem.css).
-                    self.load_web_fonts_early(&final_doc, &base);
-                    let initial_rects = {
-                        let inline_styles = collect_inline_stylesheets(&final_doc, &base);
-                        let no_images: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
-                        compute_initial_rects(
-                            &final_doc,
-                            &inline_styles,
-                            &no_images,
-                            self.font.as_ref(),
-                            &self.font_faces,
-                            self.vp_w,
-                            self.vp_h,
-                            self.scale,
-                            self.is_dark,
-                        )
-                    };
-                    // Start a persistent JS runtime: runs classic scripts + ES modules and stays
-                    // alive so event handlers/timers keep working. Returns the initial snapshot.
-                    let (session, mut snapshot, sess_console) =
-                        start_session(final_doc, &base, initial_rects);
-                    console.extend(sess_console);
-                    // Page JS can leave stale node ids; drop any out of the arena.
-                    snapshot.prune_invalid();
-                    self.session = session;
-                    Some(snapshot)
+                    self.archive =
+                        extensions::network::bind_document(&self.extensions, &meta.final_url);
+                    if let Some(parts) = &self.archive {
+                        parts.lock().unwrap().document(&raw_body);
+                    }
+                    let scripts = extensions::prepare(
+                        self.extension_tab,
+                        &self.extensions,
+                        &meta.final_url,
+                        &mut final_doc,
+                    );
+                    let policy = extensions::network::current();
+                    self.js_context
+                        .set_site_muted(policy.blocked("sound", None));
+                    self.js_context.set_do_not_track(policy.do_not_track());
+                    if policy.blocked("javascript", None) {
+                        Some(final_doc)
+                    } else {
+                        // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
+                        // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
+                        // reads during load (getBoundingClientRect / elementFromPoint / caret*FromPoint)
+                        // then see real geometry instead of 0/null. Best-effort: external CSS/images
+                        // aren't loaded yet, and the engine re-lays-out + re-pushes authoritatively after.
+                        // Load @font-face web fonts before scripts so the seed layout measures text in
+                        // the right font (the inline cascade below names the family; the face is loaded
+                        // here from the page's stylesheets, including external ones like WPT's ahem.css).
+                        self.load_web_fonts_early(&final_doc, &base);
+                        let initial_rects = {
+                            let inline_styles = collect_inline_stylesheets(&final_doc, &base);
+                            let no_images: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+                            compute_initial_rects(
+                                &final_doc,
+                                &inline_styles,
+                                &no_images,
+                                self.font.as_ref(),
+                                &self.font_faces,
+                                self.vp_w,
+                                self.vp_h,
+                                self.scale,
+                                self.is_dark,
+                            )
+                        };
+                        // Start a persistent JS runtime: runs classic scripts + ES modules and stays
+                        // alive so event handlers/timers keep working. Returns the initial snapshot.
+                        let (session, mut snapshot, sess_console) =
+                            start_session(final_doc, &base, initial_rects, scripts);
+                        console.extend(sess_console);
+                        // Page JS can leave stale node ids; drop any out of the arena.
+                        snapshot.prune_invalid();
+                        self.session = session;
+                        Some(snapshot)
+                    }
                 } else {
                     None
                 };
 
+                self.extension_navigation(&meta.final_url, "onDOMContentLoaded", None);
                 // Collect stylesheets AFTER scripts run (runtime-injected CSS is included), and
                 // images after that (script-inserted/mutated `src` are seen). Full external fetches.
                 let styles = match &doc {
@@ -406,6 +460,7 @@ impl Engine {
                 // Fetch + decode the site favicon (best-effort; the page is already painted via the
                 // streaming/final frame, so this only gates the shell's icon update).
                 self.favicon = favicon_url.and_then(|u| fetch_favicon(&u, self.font.as_ref()));
+                self.extension_navigation(&meta.final_url, "onCompleted", None);
                 self.state = LoadState::Loaded {
                     url: meta.final_url,
                     doc,
@@ -413,6 +468,7 @@ impl Engine {
                     console,
                     images,
                 };
+                self.record_extension_history();
                 self.layout_cache = None; // partial frames left a stale (inline-only) cache
                                           // Build the initial layout and push the rects to the JS Session so the first
                                           // getBoundingClientRect/offsetWidth/scrollHeight reads after load see real geometry.
@@ -435,6 +491,7 @@ impl Engine {
                 0
             }
             Err(e) => {
+                self.extension_navigation(&target, "onErrorOccurred", Some(&e));
                 self.state = LoadState::Failed {
                     url: target,
                     error: e,
@@ -530,10 +587,10 @@ impl Engine {
             }
             let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
             for src in &ff.src {
-                let Some(abs) = resolve_url(sheet_base, src) else {
+                let Some(abs) = resolve_subresource(sheet_base, src) else {
                     continue;
                 };
-                if let Ok(resp) = net::fetch(&abs) {
+                if let Ok(resp) = extensions::network::current().document_fetch(&abs, "font") {
                     if let Some(face) = SystemFont::from_bytes(resp.body) {
                         let face = face.with_ranges(ff.unicode_ranges.clone());
                         if let Some(family) = self.font_faces.get_mut(&key) {
@@ -650,8 +707,12 @@ impl Engine {
             // Inline <svg> is a replaced element too: its intrinsic size is its width/height attrs
             // (or its viewBox w/h, else 300x150). The engine rasterizes the SVG subtree to a bitmap.
             collect_svg_intrinsics(d, &mut intrinsic_sizes);
+            let mut styles = styles.clone();
+            if !self.extensions.is_empty() {
+                extensions::append_injected_styles(d, &mut styles);
+            }
             let (computed, root_scheme_dark) =
-                style::cascade_with_root_scheme(d, styles, self.is_dark);
+                style::cascade_with_root_scheme(d, &styles, self.is_dark);
             let mut root = layout::layout_document(
                 d,
                 &computed,
@@ -666,7 +727,7 @@ impl Engine {
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
             scale_layout_tree(&mut root, self.scale);
             let content_h = root.dimensions.margin_box().height;
-            Some((root, content_h, root_scheme_dark, computed, styles.clone()))
+            Some((root, content_h, root_scheme_dark, computed, styles))
         } else {
             None
         };
@@ -1097,8 +1158,36 @@ impl Engine {
 
         self.update_frame_bitmaps();
 
+        let (fb, scroll_y) = self.paint_surface(dw, dh, self.scroll_y);
+        self.scroll_y = scroll_y;
+        self.framebuffer = Some(fb);
+        self.framebuffer.as_ref().unwrap()
+    }
+
+    /// Paint the already laid-out document at viewport width without resizing
+    /// the page, scrolling it, or swapping the visible framebuffer.
+    pub(crate) fn document_surface(&mut self) -> Result<Framebuffer, String> {
+        let _host = self.js_context.enter();
+        let (width, height) = {
+            let fb = self.render();
+            (fb.width, fb.height)
+        };
+        let height = height.max(
+            self.layout_cache
+                .as_ref()
+                .ok_or("Layout unavailable")?
+                .content_h
+                .ceil() as u32,
+        );
+        if u64::from(width) * u64::from(height) > 16_777_216 {
+            return Err("Document exceeds capture limit".into());
+        }
+        Ok(self.paint_surface(width, height, 0.).0)
+    }
+
+    fn paint_surface(&self, dw: u32, dh: u32, mut scroll_y: f32) -> (Framebuffer, f32) {
+        let header_h = 0.;
         let mut fb = Framebuffer::new(dw, dh);
-        let mut scroll_y = self.scroll_y;
 
         // A loaded HTML page paints on a real document canvas (white by default, or the html/body
         // background). The splash / non-HTML / error states (no layout tree) keep the chrome gradient.
@@ -1110,7 +1199,7 @@ impl Engine {
                 if let Some(bg) = &self.canvas_bg {
                     let dst = Rect {
                         x: 0,
-                        y: -(self.scroll_y.round() as i32),
+                        y: -(scroll_y.round() as i32),
                         w: bg.w as i32,
                         h: bg.h as i32,
                     };
@@ -1341,9 +1430,7 @@ impl Engine {
             }
         }
 
-        self.scroll_y = scroll_y; // persist the clamped offset
-        self.framebuffer = Some(fb);
-        self.framebuffer.as_ref().unwrap()
+        (fb, scroll_y)
     }
 
     /// Borrow the last-rendered framebuffer, if any.

@@ -13,6 +13,10 @@ use std::{
 pub struct HostContext(Arc<Mutex<HostData>>);
 
 struct HostData {
+    muted: Arc<std::sync::atomic::AtomicBool>,
+    do_not_track: bool,
+    site_muted: bool,
+    tab_muted: bool,
     execution: crate::ExecutionControl,
     shutdown: bool,
     metrics: (u32, u32, f32),
@@ -23,6 +27,7 @@ struct HostData {
     highlights: Vec<(usize, String)>,
     scroll: Option<f32>,
     navigation: Option<(String, bool)>,
+    history_updates: Vec<(String, bool)>,
     interaction: (Option<usize>, Option<usize>),
     revision: u64,
     font: Option<Arc<fontdue::Font>>,
@@ -32,6 +37,10 @@ impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
             execution: crate::ExecutionControl::default(),
+            muted: Default::default(),
+            do_not_track: false,
+            site_muted: false,
+            tab_muted: false,
             shutdown: false,
             metrics: (1200, 780, 2.0),
             dark: false,
@@ -41,6 +50,7 @@ impl Default for HostContext {
             highlights: Vec::new(),
             scroll: None,
             navigation: None,
+            history_updates: Vec::new(),
             interaction: (None, None),
             revision: 0,
             font: None,
@@ -60,6 +70,28 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    pub fn set_audio_muted(&self, muted: bool) {
+        let mut state = self.0.lock().unwrap();
+        state.tab_muted = muted;
+        state.muted.store(
+            muted || state.site_muted,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+    }
+    pub fn set_do_not_track(&self, enabled: bool) {
+        self.0.lock().unwrap().do_not_track = enabled;
+    }
+    pub fn set_site_muted(&self, muted: bool) {
+        let mut state = self.0.lock().unwrap();
+        state.site_muted = muted;
+        state.muted.store(
+            muted || state.tab_muted,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+    }
+    pub(crate) fn audio_mute_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.0.lock().unwrap().muted.clone()
+    }
     /// A child document shares browser settings and cancellation, but owns its viewport and outputs.
     pub(crate) fn child_viewport(&self, width: u32, height: u32) -> Self {
         let child = Self::default();
@@ -70,6 +102,7 @@ impl HostContext {
             data.shutdown = parent.shutdown;
             data.metrics = (width.max(1), height.max(1), parent.metrics.2);
             data.dark = parent.dark;
+            data.do_not_track = parent.do_not_track;
             data.isolated = parent.isolated;
             data.font = parent.font.clone();
         }
@@ -163,6 +196,16 @@ pub(crate) fn set_pending_scroll(y: f32) {
 pub fn take_pending_navigation() -> Option<(String, bool)> {
     with_data(|d| d.navigation.take())
 }
+pub fn take_history_updates() -> Vec<(String, bool)> {
+    with_data(|d| std::mem::take(&mut d.history_updates))
+}
+pub(crate) fn pending_history(url: String, replace: bool) {
+    with_data(|d| {
+        if d.history_updates.len() < 128 && url.len() <= 65536 {
+            d.history_updates.push((url, replace))
+        }
+    });
+}
 pub(crate) fn set_pending_navigation(url: String, replace: bool) {
     with_data(|d| d.navigation = Some((url, replace)));
 }
@@ -185,6 +228,9 @@ pub fn set_color_scheme_dark(dark: bool) {
             d.revision += 1;
         }
     });
+}
+pub(crate) fn do_not_track() -> bool {
+    with_data(|d| d.do_not_track)
 }
 pub(crate) fn color_scheme_dark() -> bool {
     with_data(|d| d.dark)

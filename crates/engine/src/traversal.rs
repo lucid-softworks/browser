@@ -650,7 +650,7 @@ pub(crate) fn load_bg_source(url: &str, base: &str) -> Option<DecodedImage> {
         return decode_any_image(&bytes, "", url);
     }
     let abs = resolve_url(base, url)?;
-    let resp = net::fetch(&abs).ok()?;
+    let resp = extensions::network::current().fetch(&abs, "image").ok()?;
     decode_any_image(&resp.body, &resp.content_type, &abs)
 }
 
@@ -790,7 +790,7 @@ pub(crate) fn load_mask_source(url: &str, base: &str) -> Option<MaskSource> {
     }
     // Network / same-origin: resolve and fetch.
     let abs = resolve_url(base, url)?;
-    let resp = net::fetch(&abs).ok()?;
+    let resp = extensions::network::current().fetch(&abs, "image").ok()?;
     if abs.to_ascii_lowercase().ends_with(".svg") || sniff_svg(&resp.body) {
         return Some(MaskSource::Svg(
             String::from_utf8_lossy(&resp.body).into_owned(),
@@ -1097,8 +1097,7 @@ pub(crate) fn find_by_attr_id(
     None
 }
 
-/// Test-only: depth-first search for the first element with the given lowercase tag name.
-#[cfg(test)]
+/// Depth-first search for the first element with the given lowercase tag name.
 pub(crate) fn find_tag(doc: &dom::Document, root: dom::NodeId, tag: &str) -> Option<dom::NodeId> {
     if root.0 >= doc.len() {
         return None;
