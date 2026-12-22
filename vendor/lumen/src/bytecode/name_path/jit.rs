@@ -7,6 +7,42 @@ use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
+/// Probe a warmed lexical path directly. The low bit requests a call receiver.
+/// A miss returns null without touching operands, so the cold path can execute
+/// the original instruction with its full source location and diagnostics.
+///
+/// # Safety
+/// The same frame and stack requirements as `load_cached` apply. The generated
+/// caller passes the name cache index from the current load instruction.
+pub(crate) unsafe extern "C" fn probe_outer(
+    ctx: *const JitCtx,
+    packed: u32,
+    mut sp: *mut Value,
+) -> *mut Value {
+    let frame = unsafe { &*ctx };
+    if frame.opstat_enabled {
+        return std::ptr::null_mut();
+    }
+    let chunk = unsafe { &*frame.chunk };
+    let env = ManuallyDrop::new(unsafe { Rc::from_raw(frame.env_raw.cast::<RefCell<Scope>>()) });
+    // The index is already available here. Handle layout slots and globals
+    // without a second helper call and an opcode decode on every hit.
+    let Some(value) = chunk.name_path_hit(unsafe { &*frame.interp }, &env, packed >> 1) else {
+        return std::ptr::null_mut();
+    };
+    #[cfg(test)]
+    OUTER_HITS.with(|hits| hits.set(hits.get() + 1));
+    // This probe cannot throw or invoke JS, just like a shallow native hit.
+    unsafe {
+        if packed & 1 != 0 {
+            sp.write(Value::Undefined);
+            sp = sp.add(1);
+        }
+        sp.write(value);
+        sp.add(1)
+    }
+}
+
 /// # Safety
 /// `ctx` is the active generated frame and `sp` has space for the opcode's declared outputs.
 /// Its env is kept alive by the frame or the pinned direct callee, as in `jit_exec_inner`.
@@ -46,12 +82,102 @@ pub(crate) unsafe extern "C" fn load_cached(
 
 #[cfg(test)]
 thread_local! {
+    static OUTER_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn global_parent_rechecks_shadowing_shape_and_accessors() {
+        for tier in [Tier::Interp, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            let result = engine
+                .eval(
+                    r#"
+                globalThis.shared = 3;
+                let log=[];
+                function make() {
+                    eval('var spare=1');
+                    return [function(){return shared},function(){return spare}];
+                }
+                let read=make()[0];
+                for(let i=0;i<500;i++)if(read()!==3)throw i;
+                globalThis.shared=4;
+                log.push(read());
+                Object.defineProperty(globalThis,'shared',{get(){log.push('get');return 6},
+                    configurable:true});
+                log.push(read());
+                delete globalThis.shared;
+                try{read()}catch(e){log.push(e.name)}
+                globalThis.shared=9;
+                log.push(read());
+                (function(){
+                    eval('var spare=0');
+                    function get(){return shared}
+                    for(let i=0;i<500;i++)if(get()!==9)throw i;
+                    eval('var shared=8');
+                    log.push(get(),read());
+                })();
+                log.join(',')
+            "#,
+                    false,
+                )
+                .unwrap();
+            match result {
+                Completion::Value(v) => assert_eq!(v, "4,get,6,ReferenceError,9,8,9"),
+                Completion::Throw { name, message } => panic!("{name}: {message}"),
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn cold_native_loads_follow_outer_calls_and_late_shadowing() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        super::OUTER_HITS.with(|hits| hits.set(0));
+        let result = engine
+            .eval(
+                r#"
+            const make = Function(`
+                var x = 1;
+                function get(n) { 'use strict'; if (this !== undefined) throw 'this'; return n; }
+                return function() {
+                    eval('var y = 2');
+                    // Keep get beyond the immediate parent probe even after x is shadowed.
+                    var read = (function() {
+                        eval('var inner = 0');
+                        return function(){return get(x)};
+                    })();
+                    for(let i=0;i<500;++i) if(read()!==1) throw 'outer';
+                    eval('var x = 3');
+                    return read;
+                }();
+            `);
+            const read = make();
+            for (let i = 0; i < 500; ++i) {
+                if (read() !== 3) throw 'shadow';
+                if (i % 100 === 0) $262.gc();
+            }
+            'passed'
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "passed"));
+        if !crate::bytecode::jit_opstat_enabled() {
+            assert!(super::OUTER_HITS.with(|hits| hits.get()) > 0);
+        }
+    }
 
     #[test]
     fn exact_scope_cache_keeps_owned_values_alive_across_collection() {

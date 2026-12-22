@@ -2,9 +2,19 @@
 
 use super::*;
 
+pub(crate) fn nf_math_imul(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let x = to_uint32(ab(i.to_number(&arg(args, 0)))?) as i32;
+    let y = to_uint32(ab(i.to_number(&arg(args, 1)))?) as i32;
+    Ok(Value::Num(x.wrapping_mul(y) as f64))
+}
+
 pub(crate) fn nf_math_sqrt(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let x = ab(i.to_number(&arg(args, 0)))?;
     Ok(Value::Num(x.sqrt()))
+}
+
+pub(crate) fn nf_math_random(_: &mut Interp, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(next_random()))
 }
 
 pub(super) fn install_math(it: &mut Interp) {
@@ -33,14 +43,17 @@ pub(super) fn install_math(it: &mut Interp) {
     macro_rules! unary {
         ($name:expr, $f:expr) => {
             it.def_method(&math, $name, 1, |i, _t, a| {
-                let x = ab(i.to_number(&arg(a, 0)))?;
+                let x = match a.first() {
+                    Some(Value::Num(x)) => *x,
+                    _ => ab(i.to_number(&arg(a, 0)))?,
+                };
                 Ok(Value::Num($f(x)))
             });
         };
     }
-    unary!("abs", f64::abs);
-    unary!("floor", f64::floor);
-    unary!("ceil", f64::ceil);
+    it.def_method(&math, "abs", 1, nf_math_abs);
+    it.def_method(&math, "floor", 1, nf_math_floor);
+    it.def_method(&math, "ceil", 1, nf_math_ceil);
     // Math.round ties toward +Inf and keeps a negative sign for [-0.5, 0). Computed from floor(x)
     // (not floor(x + 0.5), which wrongly rounds up e.g. 0.5 - ε/4 and some large odd integers).
     unary!("round", |x: f64| {
@@ -56,9 +69,9 @@ pub(super) fn install_math(it: &mut Interp) {
             }
         }
     });
-    unary!("trunc", f64::trunc);
+    it.def_method(&math, "trunc", 1, nf_math_trunc);
     it.def_method(&math, "sqrt", 1, nf_math_sqrt);
-    unary!("cbrt", f64::cbrt);
+    it.def_method(&math, "cbrt", 1, nf_math_cbrt);
     unary!("sign", |x: f64| if x.is_nan() || x == 0.0 {
         x
     } else {
@@ -66,11 +79,11 @@ pub(super) fn install_math(it: &mut Interp) {
     });
     unary!("expm1", f64::exp_m1);
     unary!("log1p", f64::ln_1p);
-    unary!("sinh", f64::sinh);
-    unary!("cosh", f64::cosh);
-    unary!("tanh", f64::tanh);
-    unary!("asinh", f64::asinh);
-    unary!("acosh", f64::acosh);
+    it.def_method(&math, "sinh", 1, nf_math_sinh);
+    it.def_method(&math, "cosh", 1, nf_math_cosh);
+    it.def_method(&math, "tanh", 1, nf_math_tanh);
+    it.def_method(&math, "asinh", 1, nf_math_asinh);
+    it.def_method(&math, "acosh", 1, nf_math_acosh);
     // fdlibm atanh — the platform libm loses ~400 ulp near |x| = 1; log1p keeps it exact.
     unary!("atanh", |x: f64| {
         let ax = x.abs();
@@ -178,58 +191,25 @@ pub(super) fn install_math(it: &mut Interp) {
             sum.sqrt()
         }))
     });
-    it.def_method(&math, "imul", 2, |i, _t, a| {
-        let x = to_uint32(ab(i.to_number(&arg(a, 0)))?) as i32;
-        let y = to_uint32(ab(i.to_number(&arg(a, 1)))?) as i32;
-        Ok(Value::Num(x.wrapping_mul(y) as f64))
-    });
-    it.def_method(&math, "random", 0, |_i, _t, _a| {
-        Ok(Value::Num(next_random()))
-    });
-    unary!("log", f64::ln);
-    unary!("log2", f64::log2);
-    unary!("log10", f64::log10);
-    unary!("exp", f64::exp);
-    unary!("sin", f64::sin);
-    unary!("cos", f64::cos);
-    unary!("tan", f64::tan);
-    unary!("atan", f64::atan);
-    unary!("asin", f64::asin);
-    unary!("acos", f64::acos);
-    it.def_method(&math, "pow", 2, |i, _t, a| {
-        let base = ab(i.to_number(&arg(a, 0)))?;
-        let exp = ab(i.to_number(&arg(a, 1)))?;
-        // Number::exponentiate special cases Rust's powf doesn't share: a NaN exponent is NaN even
-        // for base 1, and a base of ±1 with an infinite exponent is NaN.
-        let r = if exp.is_nan() || (base.abs() == 1.0 && exp.is_infinite()) {
-            f64::NAN
-        } else {
-            base.powf(exp)
-        };
-        Ok(Value::Num(r))
-    });
+    it.def_method(&math, "imul", 2, nf_math_imul);
+    it.def_method(&math, "random", 0, nf_math_random);
+    it.def_method(&math, "log", 1, nf_math_log);
+    it.def_method(&math, "log2", 1, nf_math_log2);
+    it.def_method(&math, "log10", 1, nf_math_log10);
+    it.def_method(&math, "exp", 1, nf_math_exp);
+    it.def_method(&math, "sin", 1, nf_math_sin);
+    it.def_method(&math, "cos", 1, nf_math_cos);
+    it.def_method(&math, "tan", 1, nf_math_tan);
+    it.def_method(&math, "atan", 1, nf_math_atan);
+    it.def_method(&math, "asin", 1, nf_math_asin);
+    it.def_method(&math, "acos", 1, nf_math_acos);
+    it.def_method(&math, "pow", 2, nf_math_pow);
     it.def_method(&math, "atan2", 2, |i, _t, a| {
         Ok(Value::Num(
             ab(i.to_number(&arg(a, 0)))?.atan2(ab(i.to_number(&arg(a, 1)))?),
         ))
     });
-    it.def_method(&math, "max", 2, |i, _t, a| {
-        // ToNumber every argument first (side effects in order), then reduce. +0 is larger than -0.
-        let mut nums = Vec::with_capacity(a.len());
-        for v in a {
-            nums.push(ab(i.to_number(v))?);
-        }
-        let mut m = f64::NEG_INFINITY;
-        for &n in &nums {
-            if n.is_nan() {
-                return Ok(Value::Num(f64::NAN));
-            }
-            if n > m || (n == 0.0 && m == 0.0 && n.is_sign_positive() && m.is_sign_negative()) {
-                m = n;
-            }
-        }
-        Ok(Value::Num(m))
-    });
+    it.def_method(&math, "max", 2, nf_math_max);
     it.def_method(&math, "min", 2, |i, _t, a| {
         let mut nums = Vec::with_capacity(a.len());
         for v in a {
@@ -299,4 +279,139 @@ fn fsum_exact(values: &[f64]) -> f64 {
         }
     }
     hi
+}
+
+pub(crate) fn nf_math_pow(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    let base = ab(i.to_number(&arg(a, 0)))?;
+    let exp = ab(i.to_number(&arg(a, 1)))?;
+    // Number::exponentiate special cases Rust's powf doesn't share: a NaN exponent is NaN even
+    // for base 1, and a base of ±1 with an infinite exponent is NaN.
+    let r = if exp.is_nan() || (base.abs() == 1.0 && exp.is_infinite()) {
+        f64::NAN
+    } else {
+        base.powf(exp)
+    };
+    Ok(Value::Num(r))
+}
+
+pub(crate) fn nf_math_max(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    // ToNumber every argument first (side effects in order), then reduce. +0 is larger than -0.
+    let mut nums = Vec::with_capacity(a.len());
+    for v in a {
+        nums.push(ab(i.to_number(v))?);
+    }
+    let mut m = f64::NEG_INFINITY;
+    for &n in &nums {
+        if n.is_nan() {
+            return Ok(Value::Num(f64::NAN));
+        }
+        if n > m || (n == 0.0 && m == 0.0 && n.is_sign_positive() && m.is_sign_negative()) {
+            m = n;
+        }
+    }
+    Ok(Value::Num(m))
+}
+
+pub(crate) fn nf_math_floor(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(ab(i.to_number(&arg(a, 0)))?.floor()))
+}
+
+// Keep the ordinary entry and the JIT's primitive operation in one
+// definition. The cache records a scalar tag only for a known native
+// function, independent of its property name or current receiver.
+macro_rules! scalar_methods {
+    ($($vis:vis $entry:ident => $op:ident,)+) => {
+        $(
+            $vis fn $entry(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+                let n = match args.first() {
+                    Some(Value::Num(n)) => *n,
+                    _ => ab(i.to_number(&arg(args, 0)))?,
+                };
+                Ok(Value::Num(n.$op()))
+            }
+        )+
+
+        #[cfg(lumen_jit)]
+        pub(crate) mod scalar {
+            use super::*;
+
+            pub(crate) const BASE: u8 = 32;
+
+            #[allow(non_camel_case_types)]
+            #[repr(u8)]
+            enum Tag {
+                Decimal = BASE,
+                Floor,
+                $($entry,)+
+            }
+
+            pub(crate) const FLOOR: u8 = Tag::Floor as u8;
+
+            pub(crate) fn identify(native: usize) -> Option<u8> {
+                if native == globals::nf_parse_int as *const () as usize {
+                    return Some(Tag::Decimal as u8);
+                }
+                if native == nf_math_floor as *const () as usize {
+                    return Some(Tag::Floor as u8);
+                }
+                $(
+                    if native == $entry as *const () as usize {
+                        return Some(Tag::$entry as u8);
+                    }
+                )+
+                None
+            }
+
+            // Only pure unary Math operations can run in a numeric fill.
+            // Other scalar tags can have different coercion or exit rules.
+            #[cfg(lumen_arm64)]
+            type Unary = extern "C" fn(f64) -> f64;
+            #[cfg(lumen_x64)]
+            type Unary = extern "sysv64" fn(f64) -> f64;
+            pub(crate) fn unary_intrinsic(native: usize) -> Option<Unary> {
+                $(
+                    if native == $entry as *const () as usize {
+                        #[cfg(lumen_arm64)]
+                        extern "C" fn apply(n:f64)->f64 { n.$op() }
+                        #[cfg(lumen_x64)]
+                        extern "sysv64" fn apply(n: f64) -> f64 {
+                            n.$op()
+                        }
+                        return Some(apply);
+                    }
+                )+
+                None
+            }
+
+            pub(crate) fn evaluate(tag: u8, n: f64) -> Option<f64> {
+                match tag {
+                    t if t == Tag::Decimal as u8 => globals::decimal_prefix(n),
+                    t if t == Tag::Floor as u8 => Some(n.floor()),
+                    $(t if t == Tag::$entry as u8 => Some(n.$op()),)+
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+scalar_methods! {
+    pub(crate) nf_math_abs => abs,
+    nf_math_ceil => ceil,
+    nf_math_trunc => trunc,
+    nf_math_sin => sin,
+    nf_math_cos => cos,
+    nf_math_tan => tan,
+    nf_math_atan => atan,
+    nf_math_asin => asin,
+    nf_math_acos => acos,
+    nf_math_cbrt => cbrt,
+    nf_math_exp => exp,
+    nf_math_log => ln,
+    nf_math_log2 => log2,
+    nf_math_log10 => log10,
+    nf_math_sinh => sinh,
+    nf_math_cosh => cosh,
+    nf_math_tanh => tanh,
+    nf_math_asinh => asinh,
+    nf_math_acosh => acosh,
 }

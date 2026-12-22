@@ -167,6 +167,81 @@ fn instanceof_default_intrinsic_and_override() {
 }
 
 #[test]
+fn jit_borrowed_binding_fields_retry_before_observable_reads() {
+    let script = r#"
+        var owner = {inner: {value: 4}}, calls = 0, out = [];
+        function read() { return owner.inner.value; }
+        function capture(box) {
+            var root = box;
+            return [function() { return root.inner.value; },
+                    function(next) { root = next; }];
+        }
+        var pair = capture(owner);
+        for (var i = 0; i < 2000; i++) { read(); pair[0](); }
+        var original = owner, token = {};
+        owner = {inner: {value: token}};
+        out.push(read() === token, pair[0]());
+        Object.defineProperty(original.inner, "value", {
+            get: function() { calls++; pair[1](owner); return 9; }
+        });
+        out.push(pair[0](), pair[0]() === token);
+        owner.inner = new Proxy({}, {get: function(t, k) {
+            calls++; throw token;
+        }});
+        try { read(); } catch (e) { out.push(e === token); }
+        owner = {inner: {value: 15n}};
+        out.push(String(read()));
+        owner = null;
+        try { read(); } catch (e) { out.push(e.name); }
+        out.push(calls);
+        out.join(":")
+    "#;
+    let expected = "true:4:9:true:true:15:TypeError:2";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+    // Check delayed tiering as well as forced-immediate JIT.
+    let mut engine = Engine::new();
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(1);
+    match engine.eval(script, false).unwrap() {
+        Completion::Value(value) => assert_eq!(value, expected),
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
+#[test]
+fn shared_field_creation_rechecks_displaced_prototypes() {
+    let script = r#"
+        function fill(o, v) {
+            "use strict";
+            o.a=v; o.b=v; o.c=v; o.d=v; o.e=v; o.f=v;
+            o.g=v; o.h=v; o.i=v; o.j=v; o.k=v; o.l=v;
+        }
+        var ps=[], trace=[], token={};
+        for (var k=0;k<13;k++) ps.push({id:k});
+        for (var i=0;i<1300;i++) fill(Object.create(ps[i%13]), token);
+        var before=Object.create(ps[0]);
+        fill(before,token);
+        Object.defineProperty(ps[0],"j",{set:function(v){
+            trace.push(this.i===v,v===token,Object.hasOwn(this,"k"));
+            this.k=42;
+        }});
+        var changed=Object.create(ps[0]);
+        fill(changed,token);
+        trace.push(before.j===token,changed.k===token,Object.hasOwn(changed,"j"));
+        Object.setPrototypeOf(ps[1],Object.defineProperty({},"c",{value:1}));
+        var stopped=Object.create(ps[1]);
+        try { fill(stopped, token); } catch(e) { trace.push(e.name,Object.keys(stopped)); }
+        try { fill(Object.preventExtensions(Object.create(ps[2])),token); }
+        catch(e) { trace.push(e.name); }
+        trace.join(":")
+    "#;
+    let expected = "true:true:false:true:true:false:TypeError:a,b:TypeError";
+    assert_eq!(run(script), expected);
+    assert_eq!(run_jit(script), expected);
+}
+
+#[test]
 fn jit_constructor_creation_cache_deopts_on_prototype_changes() {
     assert_eq!(
         run_jit(
@@ -341,6 +416,10 @@ fn function_apply_dense_and_observable_fallbacks() {
 
 #[test]
 fn template_literals() {
+    assert_eq!(
+        run(r#"`outer ${`inner ${/[`]/.test("`")} ${1}`}`"#),
+        "outer inner true 1"
+    );
     assert_eq!(run("`hello`"), "hello");
     assert_eq!(run("let x = 5; `x is ${x}`"), "x is 5");
     assert_eq!(run("let a=2,b=3; `${a}+${b}=${a+b}`"), "2+3=5");
@@ -724,16 +803,17 @@ fn generators() {
     );
 }
 
+fn after(setup: &str, read: &str) -> String {
+    let mut e = Engine::new();
+    e.eval(setup, false).expect("setup");
+    match e.eval(read, false).expect("read") {
+        Completion::Value(v) => v,
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
 #[test]
 fn async_functions() {
-    fn after(setup: &str, read: &str) -> String {
-        let mut e = Engine::new();
-        e.eval(setup, false).expect("setup");
-        match e.eval(read, false).expect("read") {
-            Completion::Value(v) => v,
-            Completion::Throw { name, message } => panic!("threw {name}: {message}"),
-        }
-    }
     assert_eq!(
         run("async function f(){ return 5; } typeof f().then"),
         "function"
@@ -753,6 +833,72 @@ fn async_functions() {
         "9"
     );
     assert_eq!(after("var r; async function f(){ try { await Promise.reject('e'); } catch(x){ return 'caught'; } } f().then(v=>{r=v;});", "r"), "caught");
+}
+
+#[test]
+fn await_resumes_in_reaction_order_and_forwards_failures() {
+    assert_eq!(
+        after(
+            r#"
+        var order = [], resolve;
+        var pending = new Promise(r => { resolve = r; });
+        pending.then(() => order.push("before"));
+        async function run() {
+            order.push(await pending);
+            try { await Promise.reject("caught"); } catch (e) { order.push(e); }
+            order.push(await 42);
+            return "done";
+        }
+        run().then().then(x => order.push(x));
+        pending.then(() => order.push("after"));
+        resolve("resume");
+        order.push("sync");
+        Promise.resolve().then(() => order.push("tick"));
+    "#,
+            "order.join()"
+        ),
+        "sync,before,resume,after,tick,caught,42,done"
+    );
+}
+
+#[test]
+fn direct_eval_checks_both_function_and_nested_block_bindings() {
+    for declaration in ["const x = 1", "let [x] = [1]", "let {x} = {x:1}"] {
+        for block in [
+            format!("{declaration}; eval('var x')"),
+            format!("{{{declaration}; eval('var x')}}"),
+        ] {
+            assert_eq!(
+                throws(&format!("function f(){{{block}}} f()")),
+                "SyntaxError"
+            );
+        }
+    }
+}
+
+#[test]
+fn microtask_checkpoint_finishes_long_await_chain() {
+    let mut engine = Engine::new();
+    // The former checkpoint budget discarded job 100,000 and all later reactions.
+    engine
+        .eval(
+            r#"
+            var result = 0;
+            async function count() {
+                const one = Promise.resolve(1);
+                let total = 0;
+                for (let i = 0; i < 100000; i++) total += await one;
+                return total;
+            }
+            count().then(n => { result = n; });
+            "#,
+            false,
+        )
+        .expect("setup");
+    match engine.eval("result", false).expect("read result") {
+        Completion::Value(value) => assert_eq!(value, "100000"),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
 }
 
 #[test]
@@ -1218,6 +1364,28 @@ fn destructuring_assignment() {
     );
     assert_eq!(run("var a,b; [a,,b]=[1,2,3]; a+','+b"), "1,3");
     assert_eq!(run("var a,b; [[a],{x:b}]=[[7],{x:8}]; a+','+b"), "7,8");
+}
+
+#[test]
+fn interpreted_literals_preserve_order_holes_and_home_object() {
+    assert_eq!(
+        run(r#"
+        const log = [];
+        const put = x => {log.push(x);return x};
+        const data = [put(1), put(2), put(3)];
+        const sparse = [, ...data];
+        function names(){return ["a","b","c"];}
+        const first = names();
+        first[0] = "changed";
+        if(names().join() !== "a,b,c") throw "shared";
+        const obj = {data, get value(){return super.x}, m(){return super.x+1}};
+        Object.setPrototypeOf(obj, {x: 4});
+        const before = obj.value;
+        Object.setPrototypeOf(obj, {x: 5});
+        [log.join(""), 0 in sparse, sparse[3], before, obj.value, obj.m()].join()
+    "#),
+        "123,false,3,4,5,6"
+    );
 }
 
 #[test]
@@ -2623,17 +2791,27 @@ fn jit_scheduler_graph_active_device_packet_fallback_parity_case() {
     );
 }
 
+// Preserve the configured cross-runner when a parity test re-executes
+// this binary. A native host can always start the test executable directly.
+fn scheduler_test_command() -> std::process::Command {
+    let executable = std::env::current_exe().expect("current test executable");
+    #[cfg(target_os = "linux")]
+    if let Some(runner) = std::env::var_os("LUMEN_TEST_RUNNER") {
+        let mut command = std::process::Command::new(runner);
+        command.arg(executable);
+        return command;
+    }
+    std::process::Command::new(executable)
+}
+
 #[cfg(all(
     target_arch = "aarch64",
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 #[test]
 fn jit_scheduler_graph_active_packet_role_router_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for router_disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_graph_active_device_packet_fallback_parity_case")
@@ -3521,11 +3699,8 @@ fn jit_scheduler_graph_core_epoch_soft_rejects_foreign_task_scheduler_once() {
 ))]
 #[test]
 fn jit_scheduler_graph_core_suspend_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_graph_core_suspend_parity_case")
@@ -3716,11 +3891,8 @@ fn jit_scheduler_graph_core_incoming_suspend_parity_case() {
 ))]
 #[test]
 fn jit_scheduler_graph_core_incoming_suspend_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_graph_core_incoming_suspend_parity_case")
@@ -3764,10 +3936,7 @@ fn jit_scheduler_graph_core_incoming_suspend_enabled_disabled_parity() {
 ))]
 #[test]
 fn jit_scheduler_graph_core_incoming_suspend_uses_saved_record_under_trace() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
-    let output = Command::new(&executable)
+    let output = scheduler_test_command()
         .arg("--exact")
         .arg("tests::jit_scheduler_graph_core_incoming_suspend_parity_case")
         .arg("--nocapture")
@@ -6170,11 +6339,8 @@ fn jit_scheduler_active_handler_incoming_work_delivery_parity_case() {
 ))]
 #[test]
 fn jit_scheduler_active_handler_incoming_work_delivery_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_active_handler_incoming_work_delivery_parity_case")
@@ -6452,11 +6618,8 @@ fn jit_scheduler_active_handler_incoming_suspend_parity_case() {
 
 #[test]
 fn jit_scheduler_active_handler_incoming_suspend_enabled_disabled_parity() {
-    use std::process::Command;
-
-    let executable = std::env::current_exe().expect("current test executable");
     for disabled in [false, true] {
-        let mut command = Command::new(&executable);
+        let mut command = scheduler_test_command();
         command
             .arg("--exact")
             .arg("tests::jit_scheduler_active_handler_incoming_suspend_parity_case")
@@ -7508,8 +7671,46 @@ fn proto_wrapper_exotics() {
     assert_eq!(run("new Number(7) == 7"), "true");
 }
 #[test]
+fn regex_lookaround_capture_rollback() {
+    assert_eq!(run("/(?=(a))b|a/.exec('a')[1] === undefined"), "true");
+    assert_eq!(run("/(?<=(a))b|c/.exec('ac')[1] === undefined"), "true");
+    assert_eq!(run(r"/(?=(a))\1/.exec('a')[1]"), "a");
+}
+
+#[test]
+fn regex_decimal_escape_overflow() {
+    // Both 2^32 + 1 and 2^64 + 1 would wrap to a valid capture index.
+    for digits in ["4294967297", "18446744073709551617"] {
+        let pattern = format!(r"(a)\{digits}");
+        for flags in ["u", "v"] {
+            assert!(crate::regex::Regex::validate(&pattern, flags).is_err());
+        }
+        assert_eq!(run(&format!("/{pattern}/.test('aa')")), "false");
+    }
+    // Annex B consumes the octal prefix and leaves the trailing digits.
+    assert_eq!(
+        run(r"/(a)\18446744073709551617/.test('a\x018446744073709551617')"),
+        "true"
+    );
+}
+
+#[test]
+fn regex_huge_counts() {
+    assert_eq!(run("/a{99999999999999999999}/.test('')"), "false");
+    assert_eq!(run("/a{99999999999999999999}/.test('aaa')"), "false");
+    assert_eq!(run("/a{1,99999999999999999999}/.exec('aaaa')[0]"), "aaaa");
+    assert_eq!(run("/a{2,99999999999999999999}/.exec('aaaa')[0]"), "aaaa");
+}
+
+#[test]
 fn regex_validation() {
     for src in [
+        "RegExp('^*')",
+        "RegExp('$+')",
+        r"RegExp('\\b{2}')",
+        r"RegExp('\\B?')",
+        "RegExp('(?=a)*', 'u')",
+        "RegExp('(?<=a)*')",
         "RegExp('a**')",
         "RegExp('?a')",
         "RegExp('*a')",
@@ -7520,6 +7721,7 @@ fn regex_validation() {
         assert_eq!(throws(src), "SyntaxError", "should reject: {src}");
     }
     // valid patterns still compile
+    assert_eq!(run("/(?=a)*/.test('a')"), "true");
     assert_eq!(run("/a+b*/.test('aab')"), "true");
     assert_eq!(run("/a{2,3}/.test('aa')"), "true");
     assert_eq!(run("/[a-z]/.test('m')"), "true");
@@ -7610,6 +7812,21 @@ fn string_lastindexof() {
     assert_eq!(run("'ABC'.toLocaleLowerCase()"), "abc");
     assert_eq!(run("'abc'.toLocaleUpperCase()"), "ABC");
     assert_eq!(run("'abab'.lastIndexOf('ab')"), "2");
+}
+#[test]
+fn lastindexof_bounds_match_starts_in_utf16_units() {
+    assert_eq!(run("'aaaa'.lastIndexOf('aa', 1.9)"), "1");
+    assert_eq!(run("'ababa'.lastIndexOf('aba', NaN)"), "2");
+    assert_eq!(run("'abc'.lastIndexOf('', -Infinity)"), "0");
+    assert_eq!(run("'abc'.lastIndexOf('é', Infinity)"), "-1");
+    assert_eq!(run("'😀😀'.lastIndexOf('😀', 1)"), "0");
+    assert_eq!(run(r"'😀😀'.lastIndexOf('\ude00', 2)"), "1");
+    assert_eq!(run("'😀'.lastIndexOf('', 1)"), "1");
+    assert_eq!(run("'😀'.lastIndexOf('😀😀')"), "-1");
+    assert_eq!(
+        run("var log=''; 'abc'.lastIndexOf({toString(){log+='s';return 'b'}}, {valueOf(){log+='p';return 1}}) + log"),
+        "1sp"
+    );
 }
 #[test]
 fn arraylike_huge_length() {
@@ -7971,6 +8188,47 @@ fn async_tail_return_survives_leaked_tco() {
 }
 
 #[test]
+fn property_stubs_keep_names_alive_across_sites() {
+    use crate::bytecode::{IcState, PROP_IC_WAYS};
+    use crate::value::Value;
+    use std::{cell::Cell, rc::Rc};
+
+    let site = || [const { Cell::new(IcState::EMPTY) }; PROP_IC_WAYS];
+    for write_first in [false, true] {
+        let mut engine = Engine::new();
+        engine.eval("var key = 1, KEY = 2;", false).unwrap();
+        let i = &mut engine.interp;
+        let object = Value::Obj(i.global.clone());
+        let mut name: Rc<str> = Rc::from("key");
+        if write_first {
+            assert!(i
+                .set_prop_ic(&object, &name, Value::Num(3.0), &site()[0])
+                .is_ok());
+        } else {
+            assert!(matches!(
+                i.get_prop_ic(&object, &name, &site()[0]),
+                Ok(Value::Num(1.0))
+            ));
+        }
+
+        // Model an allocator reusing a dead site's name address without
+        // relying on allocator behavior. Only a retained key forces a copy.
+        Rc::make_mut(&mut name).make_ascii_uppercase();
+        assert!(matches!(
+            i.get_prop_ic(&object, &name, &site()[0]),
+            Ok(Value::Num(2.0))
+        ));
+        assert!(i
+            .set_prop_ic(&object, &name, Value::Num(4.0), &site()[0])
+            .is_ok());
+        let expected = if write_first { "3,4" } else { "1,4" };
+        assert!(
+            matches!(engine.eval("key + ',' + KEY", false), Ok(Completion::Value(v)) if v == expected)
+        );
+    }
+}
+
+#[test]
 fn bytecode_property_inline_cache() {
     // Exercise the GetProp/SetProp inline caches under the bytecode tier: repeated access at one
     // site across same- and different-shaped objects (slot revalidation), accessor shadowing (must
@@ -8178,6 +8436,102 @@ fn compiled_regexp_literal_is_fresh() {
 }
 
 #[test]
+fn temporary_regexp_literals_release_matchers_without_sharing_live_state() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let before = engine.interp.regexps.len();
+        let result = engine
+            .eval(
+                r#"
+            function make(n) { return n & 1 ? /a/g : /b/y; }
+            function drive() {
+                const held = make(1);
+                held.lastIndex = 17;
+                for (let n = 0; n < 2000; n++) {
+                    let r = make(n);
+                    if (r === held || r.lastIndex !== 0 || !r.test(n & 1 ? "a" : "b"))
+                        throw "stale literal";
+                    // Explicitly release the slot before the next RHS is evaluated.
+                    r = null;
+                }
+                return held.source === "a" && held.lastIndex === 17;
+            }
+            drive()
+            "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "true"));
+        assert!(
+            engine.interp.regexps.len() <= before + 4,
+            "{tier:?} before {before} after {}",
+            engine.interp.regexps.len()
+        );
+    }
+}
+
+#[test]
+fn regexp_literal_storage_respects_observers_and_modified_descriptors() {
+    let mut engine = Engine::new();
+    let re = engine
+        .interp
+        .compiled_regexp("abc", "g")
+        .ok()
+        .expect("valid regex");
+    let make = |e: &mut Engine| {
+        e.interp
+            .make_regexp_compiled(re.clone())
+            .ok()
+            .expect("literal")
+    };
+    let first = make(&mut engine);
+    let weak = std::rc::Rc::downgrade(first.as_obj().unwrap());
+    drop(first);
+    let second = make(&mut engine);
+    assert_ne!(weak.as_ptr(), std::rc::Rc::as_ptr(second.as_obj().unwrap()));
+    drop(second);
+    engine.set_tier(crate::bytecode::Tier::Jit);
+    engine.set_tier_threshold(0);
+    let result = engine
+        .eval(
+            r#"
+        function fresh() { return /x/g; }
+        function dirty(n) {
+            const r = fresh();
+            if (n === 0) Object.freeze(r);
+            if (n === 1) r.extra = 1;
+            if (n === 2) Object.setPrototypeOf(r, null);
+            if (n === 3) r.lastIndex = {valueOf(){ throw "leaked"; }};
+        }
+        for (let i = 0; i < 4; i++) {
+            dirty(i);
+            const r = fresh();
+            if (r.extra !== undefined || !Object.isExtensible(r) || !r.test("x")) throw "modified";
+        }
+        const saved = [];
+        const original = RegExp.prototype.exec;
+        RegExp.prototype.exec = function(s) {
+            saved.push(this);
+            return original.call(this, s);
+        };
+        function probe() { return /q/g.test("q"); }
+        for (let i = 0; i < 100; i++) {
+            if (!probe()) throw "test";
+            if (i % 20 === 0) $262.gc();
+        }
+        RegExp.prototype.exec = original;
+        if (new Set(saved).size !== 100 || saved[0].lastIndex !== 1) throw "escaped receiver";
+        "passed"
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "passed"));
+}
+
+#[test]
 fn bytecode_compiles_labelled_loops() {
     // Labelled loops used to bail out of the compiler (falling back to the interpreter). They now
     // compile to the fast tier: assert `compile` actually produces a chunk rather than `None`.
@@ -8203,8 +8557,40 @@ fn bytecode_compiles_labelled_loops() {
     assert!(compiles(
         "function f(){ outer: for(var i=0;i<2;i++){ for(var j=0;j<2;j++){ continue outer; } } }"
     ));
-    // A label on a non-loop statement stays outside the compiled subset (bails to the interpreter).
-    assert!(!compiles("function f(){ a: { break a; } }"));
+    assert!(compiles("function f(){ a: { break a; } }"));
+    assert!(compiles("function f(x){ a: if (x) break a; }"));
+    assert!(compiles(
+        "function f(xs){ a: for (const x of xs) break a; }"
+    ));
+}
+#[test]
+fn loop_var_hoisting_preserves_existing_bindings() {
+    use crate::bytecode::Tier;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        for src in [
+            "function f(a){ for(var a; false;); return a } f(42) === 42",
+            "function f(a){ 'use strict'; for(var a=a+1; false;); return a } f(41) === 42",
+            "function f(a){ for(var a in {}); return a } f(42) === 42",
+            "function f(a){ for(var [a] of []); return a } f(42) === 42",
+            "function f(a=42){ for(var a; false;); return () => a } f()() === 42",
+            "function f(a){ var get=()=>a, before=get(); for(var a of [2,3]); return before+get() } f(39) === 42",
+            "function f(a){ for(var a=a+1; false;); return arguments[0] } f(41) === 42",
+            "function f(a){ eval('for(var a; false;);'); return a } f(42) === 42",
+            "function f(a){ try { for(var a=a.fail(); false;); } catch(e){ return a===e } }
+             f({ fail(){ throw this } })",
+            "function f(a){ for(var a; false;); return a } function call(x){ return f(x) }
+             for(var i=0; i<300; ++i) if(call(i)!==i) throw i;
+             var obj={}; call(obj)===obj && call('x')==='x' && call()===undefined",
+        ] {
+            let mut engine = Engine::new();
+            engine.interp.tier = tier;
+            engine.interp.tier_threshold = 0;
+            match engine.eval(src, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, "true", "{tier:?}: {src}"),
+                Completion::Throw { name, message } => panic!("{tier:?}: {src}: {name}: {message}"),
+            }
+        }
+    }
 }
 
 #[test]
@@ -8344,6 +8730,108 @@ fn bytecode_try_catch() {
 }
 
 #[test]
+fn jit_map_unary_arrow_preserves_identity_captures_and_throws() {
+    assert_eq!(
+        run_jit(
+            r#"
+            let calls=0, stop=-1;
+            const rows=Array.from({length:64}, (_,i)=>({i}));
+            const project=row=>{
+                calls++;
+                if(row.i===stop) throw row;
+                return {row, read:()=>row.i};
+            };
+            const out=rows.map(project);
+            stop=27;
+            let caught;
+            try { rows.map(project); } catch(e) { caught=e; }
+            $262.gc();
+            [out[0].row===rows[0], out[42].read(), caught===rows[27], calls].join(',')
+        "#
+        ),
+        "true,42,true,92"
+    );
+}
+
+#[test]
+fn jit_map_preserves_full_arguments_and_lexical_receiver() {
+    assert_eq!(
+        run_jit(
+            r#"
+            const a=[1,2,3];
+            function run(k) {
+                const lexical=a.map(x=>this.n+x+arguments[0], {n:100});
+                const rest=a.map((...args)=>args[2]===a && args[1]);
+                const ordinary=a.map(function(x){return this.n+x+arguments.length}, {n:2});
+                const proxy=a.map(new Proxy(x=>x, {apply(t,self,args){
+                    return self.n+args.length+args[1];
+                }}), {n:10});
+                return [lexical,rest,ordinary,proxy].join('|');
+            }
+            run.call({n:4}, 5)
+        "#
+        ),
+        "10,11,12|0,1,2|6,7,8|13,14,15"
+    );
+}
+
+#[test]
+fn array_map_keeps_cycles_alive_across_gc_and_holes() {
+    assert_eq!(
+        run(r#"
+            const rows=Array.from({length:64}, (_,i)=>i);
+            const out=rows.map((v,k,src)=>{
+                if(k===30) { delete src[32]; $262.gc(); }
+                if(k===40) $262.gc();
+                const row={v};
+                row.self=row;
+                return row;
+            });
+            $262.gc();
+            const d=Object.getOwnPropertyDescriptor(out, '31');
+            [out.length, out[0].self===out[0], out[31].self.v, 32 in out,
+             out[33].self.v, d.writable, d.enumerable, d.configurable].join(',')
+        "#),
+        "64,true,31,false,33,true,true,true"
+    );
+}
+
+#[test]
+fn array_map_observes_changes_after_dense_prefix() {
+    assert_eq!(
+        run(r#"
+            const a = [1, 2, 3, 4, 5];
+            Object.setPrototypeOf(a, { 3: 40 });
+            const b = Array.prototype.map.call(a, (v, k, src) => {
+                if (k === 0) {
+                    delete src[1];
+                    Object.defineProperty(src, 2, { get() { return 30 } });
+                    delete src[3];
+                    src[4] = 50;
+                }
+                return { v };
+            });
+            [b.length, b[0].v, 1 in b, b[2].v, b[3].v, b[4].v].join(',')
+        "#),
+        "5,1,false,30,40,50"
+    );
+}
+
+#[test]
+fn array_map_custom_species_observes_each_write() {
+    assert_eq!(
+        run(r#"
+            const a = [1, 2, 3];
+            const out = {};
+            a.constructor = { [Symbol.species]: function() { return out } };
+            const b = a.map((v, k) => k ? out[k - 1] + v : v);
+            [b === out, b[0], b[1], b[2]].join(',')
+        "#),
+        "true,1,3,6"
+    );
+}
+
+#[test]
 fn array_species() {
     assert_eq!(run("[1,2,3].map(x=>x*2).join(',')"), "2,4,6");
     assert_eq!(run("[1,2,3,4].filter(x=>x%2===0).join(',')"), "2,4");
@@ -8450,6 +8938,245 @@ fn template_octal_escape() {
     assert_eq!(run("`a\\u0041b`"), "aAb");
     assert_eq!(run("`hi ${1+1}`"), "hi 2");
     assert_eq!(run("`\\t`.length"), "1");
+}
+#[test]
+fn descriptor_inheritance_and_getter_order() {
+    assert_eq!(
+        run(r#"
+        const proto = {value: 4, configurable: true, writable: false};
+        const d = Object.create(proto);
+        d.enumerable=true; d.writable=true;
+        const obj=Object.defineProperty({}, "x", d);
+        obj.x++;
+        let seen="";
+        const dynamic = {get enumerable(){seen+="e"; this.value=9;return true},
+                         get configurable(){seen+="c";return false}};
+        Object.defineProperty(obj,"y",dynamic);
+        [obj.x,obj.y,seen,Object.keys(obj).join()].join("/")
+    "#),
+        "5/9/ec/x,y"
+    );
+}
+#[test]
+fn jit_resets_lexical_slots_on_every_loop_entry() {
+    let script = r#"
+        function visit(values) {
+            let caught = 0;
+            for (let i = 0; i < values.length; ++i) {
+                try { if (typeof local !== 'undefined') return -1; }
+                catch (e) { if (e.name === 'ReferenceError') ++caught; }
+                const local = values[i];
+                if (local !== values[i]) return -2;
+            }
+            return caught;
+        }
+        const values = [{}, 'text', Symbol(), 7n, 3, true, undefined, null];
+        let total = 0;
+        for (let i = 0; i < 200; ++i) total += visit(values);
+        total
+    "#;
+    assert_eq!(run_jit(script), "1600");
+}
+
+#[test]
+fn for_of_numeric_updates_preserve_operand_order_and_completion() {
+    assert_eq!(
+        run(r#"
+            let sum = 1, reads = 0;
+            const rows = [
+                {p:{x:2}},
+                {p:{get x(){ reads++; sum = 100; return 4; }}},
+                {p:new Proxy({x:8}, {get(o,k){ reads++; return o[k]; }})},
+                {p:{x:16}}, {p:{x:'!'}}, {p:{x:32}}
+            ];
+            for (const row of rows) sum += row.p.x;
+            [sum, reads].join(',')
+        "#),
+        "31!32,2"
+    );
+    assert_eq!(run("let n=2; for (let v of [3,4]) { n *= v; }"), "24");
+    assert_eq!(run("let n=2; for (let n of [3,4]) n += n; n"), "2");
+    assert_eq!(throws("const n=2; for (let v of [3]) n += v"), "TypeError");
+}
+
+#[test]
+fn dense_for_of_rechecks_field_positions_and_descriptors() {
+    assert_eq!(
+        run(r#"
+            function row(n) { return {id:99, meta:{x:n, y:100}}; }
+            const a=[row(1), row(2), {meta:{y:100,x:4}, id:99}, row(8)];
+            let sum=0, reads=0;
+            for (const r of a) sum += r.meta.x;
+            const first=sum;
+            Object.defineProperty(a[1].meta,'x',{get(){reads++;return 20}});
+            sum=0;
+            for (const r of a) sum += r.meta.x;
+            [first,sum,reads].join(',')
+        "#),
+        "15,33,1"
+    );
+}
+
+#[test]
+fn dense_for_of_updates_preserve_order_and_fall_back_before_observable_reads() {
+    assert_eq!(
+        run("let n=0; for (const r of [{x:1e20},{x:-1e20},{x:3}]) n += r.x;"),
+        "3"
+    );
+    assert_eq!(run("let n=5; for (const x of []) n += x;"), "undefined");
+    assert_eq!(
+        run(r#"
+            let total=1, reads=0, seen;
+            const rows=[{x:2}, {x:3}, , {x:4}];
+            const parent=Object.create(Array.prototype);
+            Object.defineProperty(parent, 2, {get(){
+                reads++;
+                seen=total;
+                rows.push({x:5});
+                return {x:10};
+            }});
+            Object.setPrototypeOf(rows, parent);
+            for (const row of rows) total += row.x;
+            [total, reads, seen].join(',')
+        "#),
+        "25,1,6"
+    );
+    assert_eq!(
+        run(r#"
+            let n=0;
+            const a=[1,2,3];
+            a[Symbol.iterator]=function*(){ yield 9; yield 8; };
+            for (let v of a) n += v;
+            n
+        "#),
+        "17"
+    );
+}
+
+#[test]
+fn for_of_numeric_updates_observe_iterator_effects_and_close_on_error() {
+    assert_eq!(
+        run(r#"
+            let sum=0, closed=0;
+            function* rows() {
+                try {
+                    yield {x:1};
+                    sum *= 10;
+                    yield {x:2};
+                    yield null;
+                } finally { closed++; }
+            }
+            try { for (const row of rows()) sum += row.x; }
+            catch (e) { [sum, closed, e.name].join(','); }
+        "#),
+        "12,1,TypeError"
+    );
+}
+
+#[test]
+fn for_of_preserves_captured_iterations() {
+    assert_eq!(
+        run(r#"
+        let a=[];
+        for (const x of [1,2,3,4]) {
+            try { a.push(y); } catch(e) { a.push(e.name); }
+            const y=x+1;
+            if (x===2) a.push(()=>x+y);
+        }
+        [a[2](),a[1],a[4]].join()
+    "#),
+        "5,ReferenceError,ReferenceError"
+    );
+    assert_eq!(
+        run("let a=[]; for(const x of [1,2]) { const x=7; a.push(x); } a.join()"),
+        "7,7"
+    );
+    assert_eq!(run("let a=[]; for(let x of [1,2,3,4,5]) { x++; if(x%2) a.push(()=>++x); } [a[0](),a[1](),a[0]()].join()"), "4,6,5");
+    assert_eq!(
+        run("let a=[]; for(const x of [1,2,3,4]) { if(x===2) a.push(eval('()=>x')); } a[0]()"),
+        "2"
+    );
+}
+#[test]
+fn object_methods_keep_home_for_arrows_parameters_and_eval() {
+    let source = r#"
+        function factory(x) {
+            return {
+                simple() { return x; },
+                arrow() { return () => super.x; },
+                arg(v = super.x) { return v; },
+                dynamic() { return eval('super.x'); },
+                get prop() { return super.x; },
+                set prop(v) { super.x = v; }
+            };
+        }
+        let o = factory(7);
+        Object.setPrototypeOf(o, {x: 2});
+        let read = o.arrow();
+        let first = o.arg();
+        Object.setPrototypeOf(o, {x: 4});
+        let d = Object.getOwnPropertyDescriptor(o, 'prop');
+        let plain = { plain() { return this; } };
+        [first, read(), o.dynamic(), o.prop, o.simple(), o.simple.name,
+         d.get.name, d.set.name, plain.plain.name, plain.plain() === plain,
+         'prototype' in plain.plain].join()
+    "#;
+    let expected = "2,4,4,4,7,simple,get prop,set prop,plain,true,false";
+    assert_eq!(run(source), expected);
+    assert_eq!(run_jit(source), expected);
+}
+
+#[test]
+fn collection_pair_closures_keep_each_body_scope() {
+    let script = r#"
+        const getters = [];
+        const map = new Map([['a', 3], ['b', 8]]);
+        for (const [key, value] of map.entries()) {
+            let count = 0;
+            getters.push(() => key + (value + count++));
+        }
+        for (const [key, value] of map.entries()) {
+            const key = 'shadow';
+            getters.push(() => key + value);
+        }
+        [getters[0](), getters[1](), getters[0](), getters[2](), getters[3]()].join()
+    "#;
+    assert_eq!(run(script), "a3,b8,a4,shadow3,shadow8");
+    assert_eq!(run_jit(script), "a3,b8,a4,shadow3,shadow8");
+}
+
+#[test]
+fn collection_iteration_observes_mutations_next_and_close() {
+    assert_eq!(
+        run(r#"
+        const map = new Map([[1,2],[3,4]]);
+        const saved = Array.prototype[Symbol.iterator];
+        let seen="";
+        for (const [k,v] of map.entries()) {
+            seen += k+":"+v+";";
+            Array.prototype[Symbol.iterator] = function*(){yield 8;yield 9};
+        }
+        Array.prototype[Symbol.iterator] = saved;
+        seen
+    "#),
+        "1:2;8:9;"
+    );
+    assert_eq!(
+        run(r#"
+        const map = new Map([[1,2],[3,4]]), out = [];
+        const iter = map.entries();
+        iter.return = () => {out.push('closed'); return {}};
+        for (const [k,v] of iter) {
+            out.push(k,v);
+            if(k===1) {map.delete(3); map.set(5,6)} else break;
+        }
+        const custom = new Set([9]).values();
+        custom.next = () => ({value: 12, done: false});
+        for(const v of custom) {out.push(v); break}
+        out.join()
+    "#),
+        "1,2,5,6,closed,12"
+    );
 }
 #[test]
 fn for_of_member_target() {
@@ -8678,6 +9405,29 @@ fn set_methods() {
     );
     assert_eq!(throws("new Set([1]).union(5)"), "TypeError");
 }
+
+#[test]
+fn set_disjoint_from_checks_live_receiver() {
+    assert_eq!(
+        run(r#"
+            function check(add) {
+                const set = new Set([1, 2]);
+                return set.isDisjointFrom({
+                    size: 1,
+                    has() { throw new Error("unexpected has"); },
+                    *keys() {
+                        if (add) set.add(3);
+                        else set.delete(2);
+                        yield add ? 3 : 2;
+                    }
+                });
+            }
+            [check(true), check(false)].join(",")
+        "#),
+        "false,true"
+    );
+}
+
 #[test]
 fn iterator_flatmap() {
     assert_eq!(
@@ -9161,6 +9911,184 @@ fn promise_combinator_reject_noniterable() {
         "1,2,3"
     );
 }
+#[test]
+fn promise_all_array_iterator_close_exposes_advanced_position() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], saved;
+            var proto = Object.getPrototypeOf([][Symbol.iterator]());
+            proto.return = function() { saved = this; return {}; };
+            var p = Promise.resolve(2);
+            Object.defineProperty(p, 'then', { get() { throw 'stop'; } });
+            Promise.all([Promise.resolve(1), p, 3]).catch(e => log.push(e));
+            log.push(saved.next().value);
+            "#,
+            "log.join(',')"
+        ),
+        "3,stop"
+    );
+}
+
+#[test]
+fn promise_all_array_getter_and_out_of_order_results() {
+    assert_eq!(
+        after(
+            r#"
+            var result, finish, a = Array(301).fill(Promise.resolve(7));
+            var pending = new Promise(r => { finish = r; });
+            a.fill(pending, 0, 300);
+            Object.defineProperty(a, 299, {get() { a[300] = 9; return pending; }});
+            Promise.all(a).then(xs => { result = [xs.length, xs[0], xs[299], xs[300]].join(','); });
+            finish(4);
+            "#,
+            "result"
+        ),
+        "301,4,4,9"
+    );
+}
+
+#[test]
+fn promise_gc_traces_settled_values_and_pending_reactions() {
+    use crate::value::{set_data, Value};
+    use std::rc::Rc;
+
+    let mut e = Engine::new();
+    let i = &mut e.interp;
+    let p = i.new_promise();
+    let obj = i.new_object();
+    let weak = Rc::downgrade(&obj);
+    set_data(&obj, "owner", p.clone());
+    i.resolve_promise(&p, Value::Obj(obj));
+    i.gc_collect();
+    assert!(weak.upgrade().is_some());
+    drop(p);
+    i.gc_collect();
+    assert!(weak.upgrade().is_none());
+
+    let p = i.new_promise();
+    let q = i.promise_then(&p, Value::Undefined, Value::Undefined);
+    let weak = Rc::downgrade(q.as_obj().unwrap());
+    set_data(q.as_obj().unwrap(), "owner", p.clone());
+    drop(q);
+    i.gc_collect();
+    assert!(weak.upgrade().is_some());
+    drop(p);
+    i.gc_collect();
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn promise_abandoned_pending_chain_drops_iteratively() {
+    use crate::value::Value;
+    let mut e = Engine::new();
+    let first = e.interp.new_promise();
+    let mut last = first.clone();
+    for _ in 0..20_000 {
+        last = e
+            .interp
+            .promise_then(&last, Value::Undefined, Value::Undefined);
+    }
+    let weak = std::rc::Rc::downgrade(last.as_obj().unwrap());
+    drop(last);
+    drop(first);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn promise_all_rechecks_properties_after_iterator_step() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(1), q = Promise.resolve(2);
+            var original = Promise.prototype.then;
+            function* inputs() {
+                yield p;
+                Object.defineProperty(q, 'constructor', {get() { log.push('ctor'); return Promise; }});
+                Object.defineProperty(q, 'then', {get() { log.push('then'); return original; }});
+                Object.defineProperty(Promise, Symbol.species, { configurable: true,
+                    get() { log.push('species'); return Promise; } });
+                yield q;
+                delete Promise[Symbol.species];
+            }
+            Promise.all(inputs()).then(a => log.push(a.join('+')));
+            "#,
+            "log.join(',')"
+        ),
+        "ctor,then,ctor,species,1+2"
+    );
+}
+
+#[test]
+fn promise_native_reactions_preserve_job_order() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [];
+            var p = Promise.resolve(1).then(x => {
+                log.push('handler');
+                return { get then() {
+                    log.push('get');
+                    return (res, rej) => { log.push('call'); res(x); rej(2); throw 3; };
+                }};
+            });
+            Promise.all([p, Promise.resolve(4)]).then(a => log.push(a.join('+')));
+            Promise.resolve().then(() => log.push('tick')).then(() => log.push('tick2'));
+            p.then(() => log.push('sibling'));
+            log.push('sync');
+            "#,
+            "log.join(',')"
+        ),
+        "sync,handler,get,tick,call,tick2,sibling,1+4"
+    );
+    assert_eq!(
+        after(
+            "var log=[]; Promise.all([Promise.reject('first'),Promise.reject('second')]).catch(e=>log.push(e)); Promise.resolve().then(()=>log.push('tick'))",
+            "log.join(',')"
+        ),
+        "tick,first"
+    );
+}
+
+#[test]
+fn promise_all_mixed_subscriptions_share_count() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(1), q = Promise.resolve(3);
+            Promise.resolve = x => x;
+            class Child extends Promise { constructor(f) { super(f); log.push('child'); } }
+            q.constructor = { get [Symbol.species]() { log.push('species'); return Child; } };
+            Promise.all([p, {then(f) { f(2); f(99); }}, q]).then(a => log.push(a.join('+')));
+            "#,
+            "log.join(',')"
+        ),
+        "species,child,1+2+3"
+    );
+}
+
+#[test]
+fn promise_all_closes_iterator_on_throwing_species() {
+    assert_eq!(
+        after(
+            r#"
+            var log = [], p = Promise.resolve(0);
+            Object.defineProperty(Promise, Symbol.species, {configurable:true, get() {
+                log.push('species'); throw 'oops';
+            }});
+            var it = { [Symbol.iterator]() { return this; },
+                next() { return {value:p, done:log.length > 0}; },
+                return() { log.push('close'); return {}; } };
+            var result = Promise.all(it);
+            delete Promise[Symbol.species];
+            result.catch(e => log.push(e));
+            "#,
+            "log.join(',')"
+        ),
+        "species,close,oops"
+    );
+}
+
 #[test]
 fn promise_all_user_then() {
     let mut e = Engine::new();
@@ -10161,6 +11089,46 @@ fn sort_comparator_validation() {
     assert_eq!(run("[3,1,2].sort((a,b)=>a-b).join(',')"), "1,2,3");
     assert_eq!(run("[3,1,2].sort(undefined).join(',')"), "1,2,3");
 }
+
+#[test]
+fn sort_singleton_observes_length_only() {
+    assert_eq!(
+        run(r#"
+            const log = [];
+            const receiver = new Proxy([7], {
+                get(target, key) { log.push(key); return target[key]; },
+                has() { throw "unexpected has"; },
+                set() { throw "unexpected write"; }
+            });
+            const result = Array.prototype.sort.call(receiver);
+            [result === receiver, ...log].join(',')
+        "#),
+        "true,length"
+    );
+    assert_eq!(run("Object.freeze([7]).sort()[0]"), "7");
+}
+
+#[test]
+fn sort_rechecks_typed_array_indices_when_deleting_holes() {
+    assert_eq!(
+        run(r#"
+            const buffer = new ArrayBuffer(2, {maxByteLength: 3});
+            const view = new Uint8Array(buffer);
+            view.set([7, 5]);
+            Object.defineProperty(view, "length", {value: 3});
+            let error;
+            try {
+                Array.prototype.sort.call(view, (a, b) => {
+                    buffer.resize(3);
+                    return a - b;
+                });
+            } catch (e) { error = e.name; }
+            [error, view[0], view[1], view[2]].join(',')
+        "#),
+        "TypeError,5,7,0"
+    );
+}
+
 #[test]
 fn string_replace_all_regex() {
     assert_eq!(run("'aaa'.replaceAll(/a/g,'b')"), "bbb");
@@ -10270,6 +11238,24 @@ fn async_coroutine() {
             Err(_) => "P".into(),
         }
     }
+    // The destructured parameter forces a stackful body. The second return
+    // must run its own call even if a strict caller started both functions.
+    assert_eq!(
+        two(
+            r#"
+        "use strict";
+        const calls = [];
+        function put(x) { calls.push(x); return x; }
+        async function task({x}) { await 0; return put(x); }
+        function launch(x) { const result = task({x}); return result; }
+        Promise.all([launch(1),launch(2)]).then(values => {
+            globalThis.r = values.join() + "/" + calls.join();
+        });
+    "#,
+            "r"
+        ),
+        "1,2/1,2"
+    );
     assert_eq!(
         two("globalThis.r=0;(async()=>{globalThis.r=await 5})()", "r"),
         "5"
@@ -10406,6 +11392,29 @@ fn string_search_position_and_regexp() {
 }
 
 #[test]
+fn string_search_ascii_boundaries() {
+    assert_eq!(
+        run(r#"
+          const s = "start😀middle\uD800end";
+          [s.startsWith("start"), s.includes("middle"), s.endsWith("end", undefined),
+           s.includes("\uDE00"), s.startsWith("middle", 7), s.endsWith("middle", 13),
+           s.includes("middle", 8), "abc".endsWith("é"), "abc".includes("", Infinity),
+           "abc".startsWith("", Infinity)].join(",")
+        "#),
+        "true,true,true,true,true,true,false,false,true,true"
+    );
+    assert_eq!(
+        run(r#"
+          let calls = 0;
+          const pos = { valueOf() { calls++; return 1; } };
+          "abc".startsWith("b", pos) && "abc".endsWith("a", pos) &&
+              "abc".includes("b", pos) && calls
+        "#),
+        "3"
+    );
+}
+
+#[test]
 fn string_trim_feff() {
     // U+FEFF (ZWNBSP) is whitespace for trim and ToNumber.
     assert_eq!(run("'\\uFEFF abc \\uFEFF'.trim()"), "abc");
@@ -10421,6 +11430,67 @@ fn string_replace_substitution() {
     assert_eq!(run("'aaa'.replaceAll('a', '$&$&')"), "aaaaaa");
     // An empty search inserts between every character.
     assert_eq!(run("'ab'.replaceAll('', '-')"), "-a-b-");
+}
+
+#[test]
+fn json_stringify_compact_data_tree() {
+    assert_eq!(
+        run(r#"
+            function Record() { this.x = -0; this.y = '雪\n"\\'; }
+            const child = new Record();
+            const obj = {skip: undefined, a: child, [Symbol()]: 2, b: child,
+                         list: [undefined, Symbol(), NaN, Infinity, true, null, '\ud800']};
+            Object.defineProperty(obj, 'hidden', {value: 3});
+            JSON.stringify(obj)
+        "#),
+        r#"{"a":{"x":0,"y":"雪\n\"\\"},"b":{"x":0,"y":"雪\n\"\\"},"list":[null,null,null,null,true,null,"\ud800"]}"#
+    );
+}
+
+#[test]
+fn json_stringify_compact_fallback_observes_reads_once() {
+    assert_eq!(
+        run(r#"
+            let calls = '';
+            const child = Object.create({get toJSON() {
+                calls += 'g';
+                return function(key) { calls += key; obj.last = 5; return 3; };
+            }});
+            const obj = {first: [1,2], child, get next() { calls += 'n'; return 4; }, last: 0};
+            JSON.stringify(obj) + calls
+        "#),
+        r#"{"first":[1,2],"child":3,"next":4,"last":5}gchildn"#
+    );
+    assert_eq!(
+        run(r#"
+            const a = [1,,3];
+            Object.setPrototypeOf(a, {1: 'inherited'});
+            JSON.stringify({a, b: {z: 0, 8: 'eight', 2: 'two'}, raw: JSON.rawJSON('1.20')})
+        "#),
+        r#"{"a":[1,"inherited",3],"b":{"2":"two","8":"eight","z":0},"raw":1.20}"#
+    );
+    assert_eq!(
+        run("const a = [{}]; a[0].self = a; try { JSON.stringify(a) } catch(e) { e.name }"),
+        "TypeError"
+    );
+}
+
+#[test]
+fn json_stringify_pretty_omissions() {
+    assert_eq!(
+        run(r#"JSON.stringify({
+            first: undefined, a: {hidden: undefined}, skip: 1,
+            b: [undefined, {}, []], last: function() {}
+        }, (k, v) => k === "skip" ? undefined : v, 2)"#),
+        r#"{
+  "a": {},
+  "b": [
+    null,
+    {},
+    []
+  ]
+}"#
+    );
 }
 
 #[test]
@@ -10867,6 +11937,42 @@ fn object_assign_semantics() {
 }
 
 #[test]
+fn descriptors_observe_mutation_and_inherited_fields_in_order() {
+    assert_eq!(
+        run(r#"
+        const proto = { value: 1, writable: true };
+        const desc = { get enumerable() { proto.value = 2; return true; } };
+        Object.setPrototypeOf(desc, proto);
+        const out = Object.defineProperty({}, "x", desc);
+        const log = [];
+        const observed = new Proxy({value: 3}, {
+            has(t,k) { log.push("?" + k); return k in t },
+            get(t,k) { log.push(k); return t[k] }
+        });
+        Object.defineProperty(out, "y", observed);
+        [out.x, out.y, Object.keys(out), ...log].join()
+    "#),
+        "2,3,x,?enumerable,?configurable,?value,value,?writable,?get,?set"
+    );
+}
+
+#[test]
+fn spread_copies_plain_data_without_sharing_writes() {
+    assert_eq!(
+        run(r#"
+        const src = {first: 1, second: 2, third: 3};
+        const a = {...src};
+        const b = {...src, first: 4};
+        a.second = 8;
+        delete src.third;
+        const c = {...src, ...{second: 9}};
+        [Object.keys(a), a.second, b.first, b.second, b.third, c.second, src.second].join()
+    "#),
+        "first,second,third,8,4,2,3,9,2"
+    );
+}
+
+#[test]
 fn object_descriptors_coercion() {
     // getOwnPropertyDescriptors / getOwnPropertySymbols coerce primitives via ToObject.
     assert_eq!(run("Object.getOwnPropertyDescriptors('ab')[0].value"), "a");
@@ -11028,6 +12134,54 @@ fn math_constants_and_hypot() {
 }
 
 #[test]
+fn jit_character_comparisons_fall_back_for_unicode_aliases_and_coercion() {
+    let source = r#"
+        function compare(a, b) {
+            return (a < b) + 2 * (a <= b) + 4 * (a > b) + 8 * (a >= b);
+        }
+        var alphabet = "Ω\u0000Az7.😄\ud800\ue000";
+        for (var j = 0; j < 1000; j++) {
+            var x = alphabet.charAt(j % alphabet.length);
+            var y = alphabet.charAt((j * 3 + 1) % alphabet.length);
+            if (compare(x, y) !== compare(x.charCodeAt(0), y.charCodeAt(0))) throw "unit";
+        }
+        if (compare("a", "a") !== 10 || compare("abc", "ab") !== 12) throw "length";
+        if (compare("", "b") !== 3 || compare("a", 1) !== 0) throw "mixed";
+        var reads = 0, obj = { valueOf() { reads++; return "z"; } };
+        if (compare("a", obj) !== 3 || reads !== 4) throw "coercion";
+        "ok"
+    "#;
+    assert_eq!(run_jit(source), "ok");
+}
+
+#[test]
+fn jit_math_floor_and_random_guard_inputs_and_callee_identity() {
+    let source = r#"
+        function round(x) { return Math.floor(x); }
+        function sample() { return Math.random(); }
+        function plain(f) { return f(); }
+        function unary(f,x) { return f(x); }
+        var saved = Math.random, count = 0, first, varied = false;
+        for (var i = 0; i < 2000; i++) {
+            var r = i % 2 ? sample() : plain(saved);
+            if (!(r >= 0 && r < 1)) throw "random";
+            if (i === 0) first = r; else if (r !== first) varied = true;
+            if (round(i - 0.25) !== i - 1 || unary(Math.floor, -i - 0.1) !== -i - 1) throw "round";
+        }
+        if (!varied) throw "constant random";
+        if (!Object.is(round(-0), -0) || !Number.isNaN(round(NaN)) || round(Infinity) !== Infinity) throw "edge";
+        if (round({valueOf(){ count++; return -1.5; }}) !== -2 || count !== 1) throw "coercion";
+        try { round(Symbol()); throw "missing"; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+        Math.random = function() { count++; return 7; };
+        Math.floor = function(x) { count++; return x + 1; };
+        if (sample() !== 7 || round(4) !== 5 || count !== 3) throw "replacement";
+        if (unary(Math.sqrt, 64) !== 8) throw "polymorphic";
+        "ok"
+    "#;
+    assert_eq!(run_jit(source), "ok");
+}
+
+#[test]
 fn jit_math_sqrt_intrinsic_preserves_fallbacks_and_identity_guards() {
     assert_eq!(
         run_jit(
@@ -11099,6 +12253,47 @@ fn array_sort_holes_and_delete() {
     );
     // A non-callable, non-undefined comparator throws.
     assert_eq!(throws("[1,2].sort({})"), "TypeError");
+}
+
+#[test]
+fn sort_keeps_equal_keys_stable_during_a_nested_sort() {
+    assert_eq!(
+        run(r#"
+            const records = [2, 1, 2, 1, 1].map((key, id) => ({ key, id }));
+            let nested, calls = 0;
+            const copy = records.toSorted((a, b) => {
+                if (++calls === 4) {
+                    nested = new Uint8Array([3, 1, 5, 2, 4]).sort((x, y) => (x & 1) - (y & 1));
+                }
+                return a.key - b.key;
+            });
+            [copy.map(x => x.id).join(''), records.map(x => x.id).join(''), nested.join('')].join('|')
+        "#),
+        "13402|01234|24315"
+    );
+}
+
+#[test]
+fn sort_stops_on_throw_without_writing_back_the_snapshot() {
+    assert_eq!(
+        run(r#"
+            const marker = {};
+            for (const a of [[5, 4, 3, 2, 1], new Int32Array([5, 4, 3, 2, 1])]) {
+                let calls = 0;
+                try {
+                    a.sort((x, y) => {
+                        if (++calls === 4) throw marker;
+                        return x - y;
+                    });
+                    throw "missing exception";
+                } catch (e) {
+                    if (e !== marker || calls !== 4 || a.join('') !== '54321') throw "bad sort";
+                }
+            }
+            "ok"
+        "#),
+        "ok"
+    );
 }
 
 #[test]
@@ -11729,6 +12924,13 @@ fn typedarray_sort_semantics() {
         run("var a=new Float64Array([NaN,1,-0]); a.sort(); 1/a[0]"),
         "-Infinity"
     );
+    assert_eq!(
+        run(r#"
+            const a = new Float64Array([-NaN, 0, Infinity, NaN, -0, -Infinity]).toSorted();
+            [a[0], 1 / a[1], 1 / a[2], a[3], a[4], a[5]].join(',')
+        "#),
+        "-Infinity,-Infinity,Infinity,Infinity,NaN,NaN"
+    );
     // toSorted/toReversed return a new same-type array without mutating the source.
     assert_eq!(
         run("var a=new Uint8Array([3,1,2]); var b=a.toSorted(); a.join(',')+'|'+b.join(',')"),
@@ -11896,6 +13098,333 @@ fn regexp_split_uses_species_and_captures() {
     assert_eq!(run("'a1b2c'.split(/(\\d)/).join('|')"), "a|1|b|2|c");
     // A limit truncates the result.
     assert_eq!(run("'a,b,c,d'.split(/,/, 2).length"), "2");
+}
+
+#[test]
+fn dense_string_join_preserves_observable_reads() {
+    assert_eq!(
+        run(r#"
+        let a = ["a", "b", "c"], events = [];
+        let first = a.join({toString() {
+            events.push("separator");
+            Object.defineProperty(a, 1, {get() {
+                events.push("getter");
+                a[2] = "changed";
+                return "B";
+            }});
+            return "/";
+        }});
+        let b = ["d", "e", "f"];
+        let second = b.join({toString() { b.length = 1; return "-"; }});
+        let c = ["p",, "r"];
+        Object.setPrototypeOf(c, {1: "inherited"});
+        [first, second, Array.prototype.join.call(c, ":"),
+         ["\ud83d", "\ude80"].join(""), events.join(",")].join("|")
+        "#),
+        "a/B/changed|d--|p:inherited:r|🚀|separator,getter"
+    );
+    assert_eq!(
+        run(r#"
+        let a = ["s", {toString() { a[2] = "late"; return "middle"; }}, "early"];
+        a.join(",")
+        "#),
+        "s,middle,late"
+    );
+}
+
+#[test]
+fn repeated_regexp_splits_keep_fresh_arrays_and_live_statics() {
+    assert_eq!(
+        run(r#"
+        let sep = /[,;]+/g, source = "é,,猫;🙂";
+        sep.lastIndex = 4;
+        let results = [];
+        for (let k = 0; k < 4; k++) {
+            /(x)/.exec("x");
+            let a = source.split(sep);
+            results.push([a.join("-"), RegExp.lastMatch, RegExp.rightContext, RegExp.$1].join(":"));
+            a[0] = "changed";
+            a.length = 1;
+        }
+        results.push(sep.lastIndex, source.split(sep, 1).join(""), "x;y".split(sep).join(""));
+        Object.defineProperty(sep, "flags", {get() { results.push("getter"); return "g"; }});
+        results.push(source.split(sep).length);
+        results.join("|")
+        "#),
+        "é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|é-猫-🙂:;:🙂:|4|é|xy|getter|3"
+    );
+    assert_eq!(
+        run(r#"
+        let empty = /(?:)/u, miss = /!/;
+        for (let n = 0; n < 4; n++) "🙂z".split(empty);
+        let result = [RegExp.leftContext, RegExp.rightContext];
+        for (let n = 0; n < 4; n++) {
+            /(q)/.exec("q");
+            "abc".split(miss);
+        }
+        result.push(RegExp.$1);
+        result.join("|")
+        "#),
+        "🙂|z|q"
+    );
+}
+
+#[test]
+fn regexp_repeat_keeps_ambiguous_counts_and_capture_rollback() {
+    assert_eq!(
+        run(r#"
+        [
+            /([a-z]+)x/.exec("abxx")[1],
+            /([a-z]+)X/i.exec("abcX")[1],
+            /([a-z]+?)b/.exec("aabb")[1],
+            /([a-z]+)!(\d{2})/.exec("oops?ok!23").slice(1).join(""),
+            /(?<=a([a-z]+))!/.exec("abc!")[1],
+            /(?:(a+)b|(a+)c)/.exec("aaac").slice(1).join(","),
+            /^([α-ωa-z]+)\d+/u.exec("zλx3")[1],
+            /^([a-z]{2})\1/.exec("abab")[1]
+        ].join("|")
+        "#),
+        "abx|abc|aa|ok23|bc|,aaa|zλx|ab"
+    );
+}
+
+#[test]
+fn regexp_subject_cache_keeps_unicode_modes_and_long_string_identities_separate() {
+    use crate::lstr::LStr;
+    use std::rc::Rc;
+
+    let mut i = crate::interpreter::Interp::new();
+    let short = "😀".repeat(16);
+    let a = LStr::from(short.as_str());
+    let b = LStr::from(short.as_str());
+    let units = i.re_text(false, &a);
+    assert!(Rc::ptr_eq(&units, &i.re_text(false, &b)));
+    assert_eq!(units.len(), 32);
+    assert_eq!(i.re_text(true, &b).len(), 16);
+    let long = short + "!";
+    let a = LStr::from(long.as_str());
+    let b = LStr::from(long.as_str());
+    let first = i.re_text(false, &a);
+    assert!(Rc::ptr_eq(&first, &i.re_text(false, &a)));
+    assert!(!Rc::ptr_eq(&first, &i.re_text(false, &b)));
+}
+
+#[test]
+fn string_replace_rechecks_symbol_dispatch_and_global_state() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, results = [];
+        function replace() { return "aba".replace(r, "x"); }
+        results.push(replace());
+        Object.defineProperty(r, Symbol.replace, {configurable: true, get() {
+            results.push("own");
+            return function(s, v) { return this === r ? s + v : "bad"; };
+        }});
+        results.push(replace());
+        delete r[Symbol.replace];
+        let original = RegExp.prototype[Symbol.replace];
+        RegExp.prototype[Symbol.replace] = (s, v) => v + s;
+        results.push(replace());
+        Object.defineProperty(RegExp.prototype, Symbol.replace, {get() {
+            results.push("proto");
+            return original;
+        }, configurable: true});
+        results.push(replace());
+        Object.defineProperty(RegExp.prototype, Symbol.replace, {value: original});
+        let sticky = /a/gy;
+        sticky.lastIndex = 2;
+        results.push("aaba".replace(sticky, "z"), sticky.lastIndex);
+        let empty = /(?:)/gu;
+        results.push("🙂a".replace(empty, "_"), empty.lastIndex);
+        results.join("|")
+        "#),
+        "xbx|own|abax|xaba|proto|xbx|zzba|0|_🙂_a_|0"
+    );
+    assert_eq!(
+        throws(r#"let r = /a/g; Object.freeze(r); "a".replace(r, "x")"#),
+        "TypeError"
+    );
+}
+
+#[test]
+fn regexp_literal_replace_observes_live_component_getters() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, seen = [];
+        r.lastIndex = {valueOf() { throw "global reset must skip coercion"; }};
+        let warm = "aba".replace(r, "x");
+        let replacement = {toString() {
+            Object.defineProperty(r, "global", {get() { seen.push("own"); return true; }});
+            return "y";
+        }};
+        let own = "aba".replace(r, replacement);
+        Object.defineProperty(RegExp.prototype, "sticky", {get() {
+            seen.push("prototype");
+            this.exec = () => null;
+            return false;
+        }});
+        let inherited = "aba".replace(/a/g, "z");
+        [warm, own, inherited, r.lastIndex, seen.join(",")].join("|")
+        "#),
+        "xbx|yby|aba|0|own,prototype"
+    );
+}
+
+#[test]
+fn regexp_optional_literal_branches_preserve_backtracking() {
+    assert_eq!(
+        run(r#"
+        let out = [
+            /^([^:;]+)(?::[^;]*)?;(.+)$/.exec("α:😀;z"),
+            /^([^:;]+)(?::[^;]*)?;(.+)$/.exec("β;z"),
+            /^(a+)(?:ab)?c$/.exec("aaabc"),
+            /^(a+)(?:x)?a$/.exec("aaa"),
+            /^(?:aX|Ay)$/i.test("ay"),
+            /^(?:aX|ay)$/.test("ay"),
+            /^(?:(a?)|b){0,3}c$/.exec("abc"),
+            /^(?:xy){0,3}?xz$/.test("xyxyxz"),
+            /(?<=(?:ab|cd))x/.test("cdx"),
+            /^(?:🚀a|🌍b)$/u.test("🌍b")
+        ];
+        out.join("|")
+        "#),
+        "α:😀;z,α,z|β;z,β,z|aaabc,aa|aaa,aa|true|true|abc,|true|true|true"
+    );
+}
+
+#[test]
+fn regexp_repeated_literal_substitutions_observe_program_and_statics() {
+    assert_eq!(
+        run(r#"
+        let r = /(\d+)/g, s = "é12🚀", out = [];
+        for (let replacement of ["x", "x", "", "", "中", "中"]) {
+            r.lastIndex = 9;
+            /(z)/.exec("z");
+            out.push(s.replace(r, replacement), RegExp.$1, r.lastIndex);
+        }
+        r.compile("(\\d)", "g");
+        out.push(s.replace(r, "中"), RegExp.$1, s.replace(r, "中"));
+        out.join("|")
+        "#),
+        "éx🚀|12|0|éx🚀|12|0|é🚀|12|0|é🚀|12|0|é中🚀|12|0|é中🚀|12|0|é中中🚀|2|é中中🚀"
+    );
+}
+
+#[test]
+fn regexp_literal_replacements_keep_indices_captures_and_empty_matches() {
+    assert_eq!(
+        run(r#"
+        let r = /(?<letter>[a-z])(\d)?/gd;
+        let text = "a1/b/".replace(r, "!");
+        let out = [text, r.lastIndex, RegExp.$1, RegExp.$2, RegExp.rightContext];
+        let sticky = /b/y;
+        sticky.lastIndex = 1;
+        out.push("abc".replace(sticky, "B"), sticky.lastIndex,
+                 "abc".replace(sticky, "B"), sticky.lastIndex);
+        out.push("😀".replace(/(?:)/gu, "_"), "😀".replace(/(?:)/g, "_").length,
+                 "\ud83dx\ude00".replace(/x/, ""));
+        out.join("|")
+        "#),
+        "!/!/|0|b||/|aBc|2|abc|0|_😀_|5|😀"
+    );
+}
+
+#[test]
+fn regexp_callback_collects_before_running_user_code() {
+    assert_eq!(
+        run(r#"
+        let r = /[ab]/g, log = [];
+        r.lastIndex = 9;
+        let result = "a-b".replace(r, function(m, pos, input) {
+            log.push(m, pos, input, arguments.length, r.lastIndex, RegExp.lastMatch);
+            r.lastIndex = 7;
+            r.exec = () => { throw "late exec"; };
+            return {toString() { log.push("str"); /z/.exec("z"); return pos; }};
+        });
+        [result, ...log, r.lastIndex].join("|")
+        "#),
+        "0-2|a|0|a-b|3|0|b|str|b|2|a-b|3|7|z|str|7"
+    );
+    assert_eq!(
+        run(r#"
+        let r = /./g, seen = [];
+        try {
+            "abc".replace(r, m => {
+                seen.push(m);
+                if (m === "b") throw "stop";
+                return m;
+            });
+        } catch (e) { seen.push(e, r.lastIndex, RegExp.lastMatch); }
+        seen.join("|")
+        "#),
+        "a|b|stop|0|c"
+    );
+}
+
+#[test]
+fn regexp_callback_preserves_utf16_offsets_and_sticky_state() {
+    assert_eq!(
+        run(r#"
+        let out = [], sticky = /b/y;
+        sticky.lastIndex = 2;
+        out.push("😀b".replace(sticky, (m, p) => p + ":" + sticky.lastIndex),
+                 "😀b".replace(sticky, () => { throw "unexpected"; }), sticky.lastIndex);
+        let units = [];
+        out.push("😀".replace(/(?:)/gu, (_, pos) => pos),
+                 "😀".replace(/(?:)/g, (_, pos) => { units.push(pos); return ""; }),
+                 units.join(","));
+        out.join("|")
+        "#),
+        "😀2:3|😀b|0|0😀2|😀|0,1,2"
+    );
+}
+
+#[test]
+fn regexp_callback_respects_captures_and_custom_exec() {
+    assert_eq!(
+        run(r#"
+        let r = /a/g, calls = 0;
+        r.exec = () => { calls++; return null; };
+        let s = "a".replace(r, () => { throw "unexpected"; });
+        let t = "a1b".replace(/(?<letter>[ab])(\d)?/g,
+            (m, a, b, p, input, groups) => [groups.letter, a, b === undefined, p, input].join(":"));
+        [s, calls, t].join("|")
+        "#),
+        "a|1|a:a:false:0:a1bb:b:true:2:a1b"
+    );
+}
+
+#[test]
+fn regexp_replacement_rechecks_exec_after_coercion_and_observes_last_index() {
+    assert_eq!(
+        run(r#"
+        let hits = [], r = /a/g;
+        let replacement = {toString() {
+            Object.defineProperty(r, "exec", {get() {
+                hits.push("get");
+                return function() { hits.push("call"); return null; };
+            }});
+            return "b";
+        }};
+        let a = "a".replace(r, replacement);
+        let sticky = /a/y;
+        sticky.lastIndex = {valueOf() {hits.push("index"); return 1;}};
+        let b = "ba".replace(sticky, "c");
+        let plain = /b/;
+        Object.defineProperty(plain, "flags", { get() {
+            hits.push("flags");
+            plain.exec = () => null;
+            return "";
+        }});
+        let c = "b".replace(plain, "z");
+        [a,b,c,sticky.lastIndex,hits.join(",")].join("|")
+        "#),
+        "a|bc|b|2|get,call,index,flags"
+    );
+    assert_eq!(
+        throws(r#"let r = /a/y; Object.freeze(r); "a".replace(r, "x")"#),
+        "TypeError"
+    );
 }
 
 #[test]
@@ -13457,6 +14986,60 @@ fn parse_float_infinity_and_prefix() {
 }
 
 #[test]
+fn parse_int_numeric_prefix_and_coercion_order() {
+    assert_eq!(
+        run("parseInt('425642754649743400px') === 425642754649743400"),
+        "true"
+    );
+    assert_eq!(
+        run("parseInt('-45276415650732820000.3') === -45276415650732820000"),
+        "true"
+    );
+    assert_eq!(
+        run(r#"
+        function read(x, r) { return parseInt(x, r); }
+        for (let i = 0; i < 500; ++i) read(i + 0.5, 10);
+        let ok = true;
+        for (let x of [-0, 0, -0.1, -1e-6, 9.999999999999997e-7, 1e-7,
+                       1e21, -1.3e25, 9007199254740991, 9007199254740992,
+                       Infinity, -Infinity, NaN, 42.99, -42.99]) {
+            for (let r of [undefined, 0, -0, 10, 2, 16, 4294967306]) {
+                ok = ok && Object.is(read(x, r), parseInt(String(x), r));
+            }
+        }
+        let log = "";
+        const radix = {valueOf() { log += "r"; return 2; }};
+        const input = {toString() { log += "s"; return "101"; }};
+        let a = read(input, radix), b = read(11.5, radix);
+        try { read(10, {valueOf() { throw 7; }}); } catch (e) { log += e; }
+        [ok, a, b, log, Object.is(parseInt(-0), 0), Object.is(parseInt(-0.2), -0)].join()
+        "#),
+        "true,5,3,srr7,true,true"
+    );
+}
+
+#[test]
+fn unary_math_rechecks_inputs_and_callee_after_numeric_warmup() {
+    assert_eq!(
+        run(r#"
+        function read(x) { return Math.cos(x); }
+        for (let i = 0; i < 1000; ++i) read(i);
+        let log = [];
+        const input = {valueOf() {
+            log.push("coerce");
+            Math.cos = function(y) { return y === input ? 42 : 0; };
+            return 0;
+        }};
+        log.push(read(input), read(input));
+        try { Math.sin({valueOf() { throw 7; }}); } catch (e) { log.push(e); }
+        log.push(Object.is(Math.sin(-0), -0), Number.isNaN(Math.sin()));
+        log.join()
+        "#),
+        "coerce,1,42,7,true,true"
+    );
+}
+
+#[test]
 fn parse_int_radix_to_uint32() {
     // The radix goes through ToUint32: Infinity wraps to 0 (-> default 10), 2^32+2 wraps to 2.
     assert_eq!(run("String(parseInt('11', Infinity))"), "11");
@@ -14398,6 +15981,36 @@ fn cross_realm_calls_and_constructs() {
 }
 
 #[test]
+fn regexp_v_classes_include_lone_surrogates() {
+    assert_eq!(
+        run(r#"
+        let s = "\ud800X\udfff😀";
+        [s.replace(/[^\x00-\x7f]/gv, "!"),
+         s.replace(/[\uD800-\uDFFF]/gv, "!"),
+         s.replace(/[\q{\uD800X|\uDFFF}]/gv, "!"),
+         /[\q{\uD800X}]/v.test("\ufffdX"),
+         /[\p{Any}--[\uDC00-\uDFFF]]/v.test("\ud800")].join("|")
+        "#),
+        "!X!!|!X!😀|!!😀|false|true"
+    );
+}
+
+#[test]
+fn regexp_v_case_folding_precedes_set_operations_and_tracks_modifiers() {
+    assert_eq!(
+        run(r#"
+        [/[^\p{ASCII}]/iv.test("K"), /\P{ASCII}/iv.test("ſ"),
+         /[\p{Lu}&&a]/iv.test("a"), /[\p{Any}--\q{k}]/iv.test("K"),
+         /^[\q{AB}&&\q{ab}]$/iv.test("Ab"), /[\W]/iv.test("ſ"),
+         /(?i:[^a])[^a]/v.test("AA"), /(?i:[^a])[^a]/v.test("bA"),
+         /(?-i:[^a])[^a]/iv.test("AA"), /(?-i:[^a])[^a]/iv.test("Ab"),
+         /\P{ASCII}/iu.test("ſ")].join("|")
+        "#),
+        "false|false|true|false|true|false|false|true|false|true|true"
+    );
+}
+
+#[test]
 fn regexp_v_flag_class_sets() {
     // Set operations: difference, intersection, nested classes.
     assert_eq!(run("String(/[\\d--[0-5]]/v.test('7'))"), "true");
@@ -14938,6 +16551,286 @@ fn dbg_slice_to_immutable() {
              first + ' / ' + second + ' / ' + calls.join('|')"),
         "start.valueOf|end.valueOf / start.valueOf|end[tp](number) / start[tp](number)|end[tp](number)"
     );
+}
+
+#[test]
+fn scope_maintenance_releases_expired_headers_and_keeps_live_scopes() {
+    use crate::interpreter::new_scope;
+    use crate::value::with_scope_registry;
+    use std::rc::Rc;
+
+    let mut engine = Engine::new();
+    let keep = new_scope(None);
+    // Register a full maintenance interval before dropping the batch. A live
+    // scope above it prevents suffix reclamation from hiding holes from gc_check.
+    let expired: Vec<_> = (0..=crate::interpreter::GC_DIRECT_MAINT_MASK)
+        .map(|_| new_scope(None))
+        .collect();
+    let escaped = new_scope(Some(keep.clone()));
+    drop(expired);
+    assert!(engine.interp.gc_check().is_ok());
+    with_scope_registry(|registry| {
+        let entries = registry.borrow();
+        assert!(entries.iter().all(|entry| entry.strong_count() > 0));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_ptr() == Rc::as_ptr(&escaped)));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_ptr() == Rc::as_ptr(&keep)));
+    });
+}
+
+#[test]
+fn gc_traces_proxy_targets_and_handlers_and_reclaims_cycles() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.proxies.len();
+    let result = engine
+        .eval(
+            r#"
+        function get(target, key) { return target[key] + this.offset; }
+        function build() {
+            const target = {}, handler = {}, both = {};
+            target.proxy = new Proxy(target, {});
+            handler.proxy = new Proxy({}, handler);
+            both.proxy = new Proxy(both, both);
+            return new Proxy({ n: 40 }, { get, offset: 2 });
+        }
+        let retained = build();
+        'ready'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(engine.interp.proxies.len(), initial + 4);
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.proxies.len(), initial + 1);
+    let result = engine
+        .eval("let answer = retained.n; retained = null; answer", false)
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "42"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.proxies.len(), initial);
+}
+
+#[test]
+fn gc_rechecks_proxy_edges_after_mutation_and_revocation() {
+    assert_eq!(
+        run(r#"
+        const { proxy, revoke } = Proxy.revocable({}, {});
+        $262.gc();
+        proxy.child = { answer: 42 };
+        $262.gc();
+        const answer = proxy.child.answer;
+        revoke();
+        $262.gc();
+        let revoked = false;
+        try { proxy.child; } catch (e) { revoked = e instanceof TypeError; }
+        [answer, revoked].join()
+        "#),
+        "42,true"
+    );
+}
+
+#[test]
+fn gc_follows_pending_weak_map_values_through_leaf_keys() {
+    assert_eq!(
+        run(r#"
+        const links = new WeakMap(), root = {};
+        function fill() {
+            const first = {}, last = {};
+            // Visit each dependent entry before the entry that makes its key live.
+            links.set(last, { answer: 42 });
+            links.set(first, last);
+            links.set(root, first);
+        }
+        fill();
+        $262.gc();
+        links.get(links.get(links.get(root))).answer
+        "#),
+        "42"
+    );
+}
+
+#[test]
+fn gc_traces_collection_owners_and_reclaims_cycles_in_one_pass() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.map_data.len();
+    let result = engine
+        .eval(
+            r#"
+        function make(n) {
+            const map = new Map(), set = new Set(), weak = new WeakMap();
+            const key = { n, map };
+            set.add(key).add(set);
+            map.set('gone', set);
+            map.delete('gone');
+            map.set(key, set);
+            map.set('weak', weak);
+            weak.set(key, { map, n });
+            return map;
+        }
+        let retained = make(42);
+        for (let i = 0; i < 10; ++i) make(i);
+        'ok'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(engine.interp.map_data.len(), initial + 33);
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial + 3);
+    let result = engine
+        .eval(
+            r#"
+        function read(map) {
+            const key = map.keys().next().value;
+            const set = map.get(key), val = map.get('weak').get(key);
+            return [key.n, key.map === map, set.has(key), set.has(set), val.map === map, val.n].join();
+        }
+        let answer = read(retained);
+        retained = null;
+        answer
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "42,true,true,true,true,42"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial);
+}
+
+#[test]
+fn gc_retains_collection_graphs_owned_only_by_live_iterators() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let initial = engine.interp.map_data.len();
+    let result = engine
+        .eval(
+            r#"
+        function build() {
+            const map = new Map(), weak = new WeakSet();
+            const key = { map, weak };
+            weak.add(key);
+            map.set(key, key);
+            return map.entries();
+        }
+        let cursor = build();
+        'ready'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial + 2);
+    let result = engine
+        .eval(
+            r#"
+        function consume(entry) {
+            const [key, value] = entry;
+            return key === value && key.weak.has(key) && key.map.get(key) === key;
+        }
+        const valid = consume(cursor.next().value);
+        cursor = null;
+        valid
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "true"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.map_data.len(), initial);
+}
+
+#[test]
+fn gc_retries_private_host_buffers_after_a_burst_of_reads() {
+    use crate::value::Value;
+    use std::rc::Rc;
+
+    let mut engine = Engine::new();
+    let i = &mut engine.interp;
+    let proto = Value::Obj(i.object_proto.clone());
+    let initial = i.array_buffers.len();
+    let make = |i: &mut crate::interpreter::Interp, byte| {
+        i.make_owned_uint8array_with_proto(vec![byte; 32768], &proto)
+            .unwrap_or_else(|_| panic!("failed to create host buffer"))
+    };
+    let retained = make(i, 42);
+    let exposed = make(i, 99);
+    let ptr = Rc::as_ptr(exposed.as_obj().unwrap()) as usize;
+    let buffer = crate::builtins::view_buffer(i, ptr);
+    let key = Rc::as_ptr(buffer.as_obj().unwrap()) as usize;
+    drop(exposed);
+
+    // The previous chunk is still in use when the next one is allocated.
+    // Only a delayed check can reclaim these chunks without a full GC.
+    let mut previous = make(i, 1);
+    for _ in 0..400 {
+        let next = make(i, 2);
+        drop(previous);
+        previous = next;
+    }
+    assert!(i.array_buffers.len() <= initial + 130);
+    assert_eq!(i.typed_array_bytes(&retained).unwrap()[0], 42);
+    assert_eq!(i.array_buffers[&key][0], 99);
+    drop(previous);
+    i.gc_collect();
+    // Stale hints after collection must be harmless, including reused addresses.
+    for _ in 0..300 {
+        drop(make(i, 3));
+    }
+    assert_eq!(i.typed_array_bytes(&retained).unwrap()[0], 42);
+    assert_eq!(i.array_buffers[&key][0], 99);
+}
+
+#[test]
+fn gc_evicts_unreachable_pinned_objects_and_keeps_live_neighbors() {
+    let mut engine = Engine::new();
+    let counts = |e: &Engine| {
+        [
+            e.interp.map_data.len(),
+            e.interp.regexps.len(),
+            e.interp.typed_arrays.len(),
+            e.interp.data_views.len(),
+            e.interp.proxies.len(),
+        ]
+    };
+    engine.interp.gc_collect();
+    let before = counts(&engine);
+    let result = engine
+        .eval(
+            r#"
+        function bundle(n) {
+            let buf = new ArrayBuffer(8);
+            let a = new Uint8Array(buf);
+            a[0] = n;
+            let obj = { map: new Map(), pattern: new RegExp('ok'), bytes: a,
+                        view: new DataView(buf), proxy: new Proxy({n}, {}) };
+            obj.map.set('id', n);
+            obj.self = obj;
+            return obj;
+        }
+        let kept = bundle(42);
+        for (let i = 0; i < 10; ++i) bundle(i);
+        'done'
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(_)));
+    assert_eq!(counts(&engine), before.map(|n| n + 11));
+    engine.interp.gc_collect();
+    assert_eq!(counts(&engine), before.map(|n| n + 1));
+    let result = engine.eval(
+        "const k=kept.self; [k.map.get('id'),k.pattern.test('ok'),k.bytes[0],k.view.getUint8(0),k.proxy.n].join(',')",
+        false,
+    ).unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "42,true,42,42,42"));
 }
 
 #[test]
@@ -16443,6 +18336,109 @@ fn inline_throw_from_spliced_body() {
 }
 
 #[test]
+fn jit_shared_slots_recheck_live_keys_and_descriptors_across_shapes() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function check(ok) { if (!ok) throw 'incorrect shared slot'; }
+            function read(o) { return o.ab + o.abc + o.kind + o.seven77 + o.eight888; }
+            let rows=[];
+            for (let i=0; i<32; i++) {
+                let o={ab:1, abc:2, kind:i, seven77:4, eight888:5};
+                o['extra'+i]=i;
+                rows.push(o);
+            }
+            for(let i=0;i<3000;i++)check(read(rows[i%32])===12+i%32);
+            const reordered={az:90, abd:80, kine:70, seven78:60, eight889:50,
+                ab:1, abc:2, kind:3, seven77:4, eight888:5};
+            check(read(reordered)===15);
+            let calls=0;
+            const getter={ab:1,abc:2,get kind(){calls++;return 9},seven77:4,eight888:5};
+            check(read(getter)===21 && calls===1);
+            const child=Object.create({kind:10});
+            child.ab=1; child.abc=2; child.kine=88; child.seven77=4; child.eight888=5;
+            check(read(child)===22);
+            const proxy=new Proxy(rows[0],{get(o,k){calls++;return o[k]}});
+            check(read(proxy)===12 && calls===6);
+            function write(o,v){'use strict';o.kind=v}
+            for(let i=0;i<3000;i++) {
+                const row=rows[i%32];
+                write(row,i);
+                check(row.kind===i);
+            }
+            write(reordered,42);
+            check(reordered.kind===42 && reordered.kine===70);
+            let seen=0;
+            write({ab:0,abc:0,set kind(v){seen=v}},19);
+            check(seen===19);
+            write(new Proxy(rows[0],{set(o,k,v){seen=v;return true}}),27);
+            check(seen===27);
+            const frozen=Object.freeze({ab:0,abc:0,kind:7});
+            let threw=false;
+            try {write(frozen,3)} catch(e) {threw=e instanceof TypeError}
+            check(threw && frozen.kind===7);
+            'ok'
+            "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_captured_assignments_transfer_values_and_preserve_aliases() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function make(seed) {
+                let current=seed;
+                function read(){return current}
+                function write(v){current=v}
+                return [read,write];
+            }
+            const [read,write]=make(42);
+            const shared={x:6};
+            const values=[shared,shared,42,1n,NaN,Infinity,null,Symbol('yes'),false,'text'];
+            for(let i=0;i<3000;i++) {
+                const v=i%13===0?{i}:values[i%values.length];
+                write(v);
+                if(!Object.is(v,read())) throw 'write';
+                write(read());
+                if(i%100===0)$262.gc();
+                if(!Object.is(v,read())) throw 'alias';
+            }
+            'ok'
+            "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_closure_parent_reads_and_updates_follow_live_bindings() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function factory(seed) {
+                let counter=seed;
+                function current(){'use strict';if(this!==undefined)throw 'receiver';return counter}
+                return function create(step) {
+                    return function update() { counter+=step; return current(); };
+                };
+            }
+            const makeA=factory(0), makeB=factory(500);
+            const a=makeA(1), b=makeB(2), c=makeA(3);
+            for(let i=0;i<1000;i++) {
+                if(a()!==4*i+1 || b()!==502+i*2 || c()!==4*i+4) throw 'scope';
+                if(i%100===0)$262.gc();
+            }
+            'ok'
+            "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
 fn inline_recompile_preserves_monomorphic_and_polymorphic_property_sites() {
     // The second-stage compiler seeds property ICs from the hot source chunks. Own-field reads
     // should remain monomorphic after splicing, while the shared virtual-call site must retain
@@ -16784,6 +18780,49 @@ fn jit_function_call_intrinsic_preserves_target_and_receiver_guards() {
     );
 }
 
+#[cfg(lumen_x64)]
+#[test]
+fn jit_reuses_deep_frames_and_bounds_the_pool_after_unwind() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let mut engine = Engine::new();
+            engine.set_tier(crate::bytecode::Tier::Jit);
+            engine.set_tier_threshold(0);
+            engine
+                .eval(
+                    r#"
+                    function dive(n, value, fail) {
+                        if (n === 0) {
+                            if (fail) throw value;
+                            return value;
+                        }
+                        const saved = value;
+                        const out = dive(n - 1, value, fail);
+                        if (out !== saved) throw 'lost owner';
+                        return out;
+                    }
+                    function check(n, fail) {
+                        const value = {};
+                        try { return dive(n, value, fail) === value && !fail; }
+                        catch (e) { return fail && e === value; }
+                    }
+                    "#,
+                    false,
+                )
+                .unwrap();
+            for source in ["check(96, false)", "check(300, true)", "check(96, true)"] {
+                let result = engine.eval(source, false).unwrap();
+                assert!(matches!(result, Completion::Value(v) if v == "true"));
+                let retained = engine.interp.frame_pool.len();
+                assert_eq!(retained, crate::jit::FRAME_POOL_LIMIT);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn interp_layout_probes() {
     // The asm call thunk's foundation: every probed Interp offset must resolve, and the Vec
@@ -16824,12 +18863,13 @@ fn interp_layout_probes() {
 
 #[test]
 fn gc_sparse_registry_reindexes_surviving_objects() {
-    use crate::value::{gc_registry_stats, gc_restore_registry_slots, gc_snapshot, Object};
+    use crate::value::{gc_registry_stats, gc_snapshot, Object};
+    let mut engine = Engine::new();
     let objects: Vec<_> = (0..4096).map(|_| Object::new(None)).collect();
     let survivor = objects.last().unwrap().clone();
     drop(objects);
     let before = gc_registry_stats();
-    gc_restore_registry_slots();
+    engine.interp.gc_collect();
     let after = gc_registry_stats();
     assert_eq!(after, (before.0 - before.1, 0));
     assert!(gc_snapshot()
@@ -16837,4 +18877,1022 @@ fn gc_sparse_registry_reindexes_surviving_objects() {
         .any(|o| std::rc::Rc::ptr_eq(o, &survivor)));
     drop(survivor);
     assert_eq!(gc_registry_stats(), (after.0, 1));
+}
+
+#[test]
+fn regexp_split_unlimited_handles_empty_matches_captures_and_overrides() {
+    assert_eq!(
+        run(r#"
+        let re = /(,)|(;)/g;
+        re.lastIndex = 7;
+        let parts = 'a,b;'.split(re);
+        let out = [JSON.stringify(parts), parts[2] === undefined, re.lastIndex, RegExp.$2];
+        out.push('a😀b'.split(/(?:)/u).join('-'), '😀'.split(/(?:)/).length,
+                 'abc'.split(/(?=b)|$/).join('-'), ''.split(/(?:)/).length,
+                 ''.split(/,/).length, 'aaa'.split(/a*/).join('-'));
+        let reads = 0;
+        Object.defineProperty(re, Symbol.match, { get() { reads++; return true; } });
+        out.push('a,b'.split(re).join('-'), reads);
+        out.join('|')
+        "#),
+        r#"["a",",",null,"b",null,";",""]|true|7|;|a-😀-b|2|a-bc|0|1|-|a-,--b|1"#
+    );
+}
+
+#[test]
+fn regexp_literal_prefix_keeps_boundaries_captures_and_branches() {
+    assert_eq!(
+        run(r#"
+        let rx = /\b(fun)(ction)\s+(\w+)/gu;
+        let s = '😀funny afunction bad function good function two fu';
+        let a = rx.exec(s), b = rx.exec(s);
+        [a.index, a[1], a[3], b[3], rx.exec(s), /foo|far/.exec('far')[0],
+         /foo(?i:bar)/.exec('foofOOfooBAR')[0], /foo(d)?/.exec('food')[1]].join('|')
+        "#),
+        "22|fun|good|two||far|fooBAR|d"
+    );
+}
+
+#[test]
+fn regexp_test_rechecks_exec_and_preserves_last_index_and_captures() {
+    assert_eq!(
+        run(r#"
+        let re = /(b)/g;
+        let out = [re.test('ab'), re.lastIndex, re.test('ab'), re.lastIndex, RegExp.$1];
+        let input = { toString() { re.exec = () => null; return 'b'; } };
+        out.push(re.test(input));
+        let sticky = /x/y;
+        sticky.lastIndex = { valueOf() { out.push('index'); return 1; } };
+        out.push(sticky.test('ax'), sticky.lastIndex);
+        let frozen = Object.freeze(/a/g);
+        try { frozen.test('a'); } catch (e) { out.push(e.name); }
+        out.join('|')
+        "#),
+        "true|2|false|0|b|false|index|true|2|TypeError"
+    );
+}
+
+#[test]
+fn regexp_ascii_case_insensitive_literals_and_wide_fallback_agree() {
+    assert_eq!(
+        run(r#"
+        let r = /cat/ig;
+        let a = r.exec('cCaTcat'), b = r.exec('cCaTcat');
+        let sticky = /Ab/iy;
+        sticky.lastIndex = 1;
+        [a.index, a[0], b.index, r.lastIndex, sticky.exec('xaB')[0],
+         /^abc$/i.test('ABC'), /xy$/i.exec('nXY')[0], /k/iu.test('K'),
+         /k/i.test('K'), /\x23a/i.test('#A')].join('|')
+        "#),
+        "1|CaT|4|7|aB|true|XY|true|false|true"
+    );
+}
+
+#[test]
+fn regexp_continuation_cache_keeps_program_and_start_position() {
+    assert_eq!(
+        run(r#"
+        let s = 'a1 b2 c3', r = /([a-z])\d/g, other = /(\d)/g, out = [];
+        for (let n = 0; n < 3; n++) {
+            out.push(s.replace(r, '!'), RegExp.$1);
+            r.lastIndex = 5;
+            out.push(r.test(s), RegExp.$1, r.lastIndex);
+            out.push(s.replace(other, '?'), RegExp.$1);
+        }
+        out.join('|')
+        "#),
+        ["! ! !|c|true|c|8|a? b? c?|3"; 3].join("|")
+    );
+}
+
+#[test]
+fn jit_instanceof_primitives_preserves_custom_dispatch() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function C() {}
+            function check(x) { return x instanceof C; }
+            function branch(x) { if (!(x instanceof C)) return 1; return 0; }
+            var obj = new C(), values = [null, undefined, false, 1, "key", Symbol(), 1n];
+            var count = 0;
+            for (var i = 0; i < 500; ++i) {
+                var x = values[i % values.length];
+                if (check(obj) && !check(x)) count += branch(x);
+            }
+            Object.defineProperty(C, Symbol.hasInstance, { value: function(x) {
+                return x === "key";
+            }});
+            [count, check("key"), branch("key"), check(obj)].join("/");
+            "#,
+        ),
+        "500/true/0/false"
+    );
+}
+
+#[test]
+fn jit_closure_names_and_constructor_fields_are_instance_local() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function factory() {
+                var Item = function(a, b) { this.first = a; this.second = b; };
+                return Item;
+            }
+            var old = factory();
+            Object.defineProperty(old, "name", { value: "changed" });
+            var C = factory();
+            var desc = Object.getOwnPropertyDescriptor(C, "name");
+            function pair(a, b) { return new C(a, b); }
+            var tail = null;
+            for (var i = 0; i < 500; ++i) tail = pair({id: i}, tail);
+            var short = new C("a"), extra = new C("b", tail, {});
+            [old.name, C.name, desc.writable, desc.enumerable, desc.configurable,
+             C.prototype.constructor === C, tail.first.id, tail.second.first.id,
+             short.second === undefined, extra.second === tail].join("/");
+            "#,
+        ),
+        "changed/Item/false/false/true/true/499/498/true/true"
+    );
+}
+
+#[test]
+fn ordinary_function_properties_survive_collection_and_redefinition() {
+    let mut engine = Engine::new();
+    engine
+        .eval(
+            r#"
+        function make() { return function F(x, y) { this.x = x; }; }
+        var first = make(), second = make(), held = first.prototype;
+        var untouched = make();
+    "#,
+            false,
+        )
+        .unwrap();
+    engine.interp.gc_collect();
+    let result = engine
+        .eval(
+            r#"
+        var descriptor = Object.getOwnPropertyDescriptor(second, "prototype");
+        var keys = Object.getOwnPropertyNames(second).join(",");
+        var other = second.prototype;
+        second.prototype = { changed: true };
+        [first.prototype === held, held.constructor === first,
+         other !== held, other.constructor === second,
+         (new second()).changed, (new first(42)).x,
+         descriptor.writable, descriptor.enumerable, descriptor.configurable,
+         untouched.length, untouched.name, untouched.prototype.constructor === untouched,
+         keys].join("/");
+    "#,
+            false,
+        )
+        .unwrap();
+    let Completion::Value(value) = result else {
+        panic!("function reflection failed")
+    };
+    assert_eq!(
+        value,
+        "true/true/true/true/true/42/true/false/false/2/F/true/length,name,prototype"
+    );
+}
+
+#[test]
+fn jit_completed_activations_keep_escaped_recursive_closures() {
+    assert_eq!(
+        run_jit(
+            r#"
+            var saved, sibling;
+            function make(n, escape) {
+                var recur = function(k) {
+                    return k ? recur(k - 1) + 1 : n;
+                };
+                var other = function() { return recur(2); };
+                if (escape === 1) saved = recur;
+                if (escape === 2) return other;
+                if (escape === 3) sibling = function() {
+                    return function() { return other() + 1; };
+                }();
+                return other();
+            }
+            var sum = 0;
+            for (var i = 0; i < 1000; ++i) sum += make(i, 0);
+            make(11, 1);
+            var returned = make(31, 2);
+            make(41, 3);
+            for (var i = 0; i < 1000; ++i) make(i, 0);
+            [sum, saved(4), returned(), sibling()].join("/");
+            "#,
+        ),
+        "501500/15/33/44"
+    );
+}
+
+#[test]
+fn regexp_subject_eviction_preserves_live_views_and_modes() {
+    use crate::lstr::LStr;
+    use std::rc::Rc;
+
+    let mut engine = Engine::new();
+    let input = LStr::from("𝄞a");
+    let units = engine.interp.re_text(false, &input);
+    let points = engine.interp.re_text(true, &input);
+    assert_eq!(units.unit_index(1), 1);
+    assert_eq!(points.unit_index(1), 2);
+    let large = LStr::from("a".repeat(16 * 1024 * 1024 + 1).as_str());
+    let view = engine.interp.re_text(false, &large);
+    assert_eq!(engine.interp.re_texts.len(), 1);
+    assert!(Rc::ptr_eq(&view, &engine.interp.re_text(false, &large)));
+    let rebuilt = engine.interp.re_text(true, &input);
+    assert_eq!(engine.interp.re_texts.len(), 1);
+    assert!(!Rc::ptr_eq(&points, &rebuilt));
+    assert_eq!(points.unit_index(1), rebuilt.unit_index(1));
+}
+
+#[test]
+fn gc_weak_entries_require_independently_reachable_keys() {
+    for tier in [crate::bytecode::Tier::Interp, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let entries = |engine: &Engine| {
+            engine
+                .interp
+                .map_data
+                .values()
+                .filter(|data| data.is_weak())
+                .map(|data| data.len())
+                .sum::<usize>()
+        };
+        let before = entries(&engine);
+        let result = engine
+            .eval(
+                r#"
+            const first = new WeakMap(), second = new WeakMap(), set = new WeakSet();
+            let root = {};
+            function populate(key) {
+                const child = {};
+                first.set(key, child);
+                second.set(child, { key, n: 42 });
+                set.add(child);
+            }
+            populate(root);
+            for (let i = 0; i < 64; ++i) populate({});
+            'ok'
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(_)));
+        engine.interp.gc_collect();
+        assert_eq!(entries(&engine), before + 3);
+        let result = engine
+            .eval(
+                r#"
+            function verify() {
+                const child = first.get(root);
+                const value = second.get(child);
+                return set.has(child) && value.key === root && value.n === 42;
+            }
+            const valid = verify();
+            root = null;
+            valid
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "true"));
+        engine.interp.gc_collect();
+        assert_eq!(entries(&engine), before);
+    }
+}
+
+#[test]
+fn jit_literal_test_concat_append_and_remainder_guards() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function check(x) { if (!x) throw Error("guard failed"); }
+            function literal(s) { var re = /(.)(z)/gu; return re.test(s); }
+            function sticky(s) { return /(a)/y.test(s); }
+            function live(s) { var re = /a/g; re.test(s); return re.lastIndex; }
+            function append(a,b) { result += a + b; }
+            function cat(s,x) { return s.concat(x); }
+            function rem(n) { return n % 8; }
+            var result = "", alias;
+            for (var j=0; j<300; j++) {
+                check(literal("az") && !literal("ab") && sticky("a") && !sticky("ba"));
+                check(live("ba") === 2 && cat("s", j) === "s" + j);
+                append("a", "b");
+                check(rem(j) === (j & 7));
+            }
+            check(literal("x😀z") && RegExp.$1 === "😀" && RegExp.$2 === "z");
+            var exec = RegExp.prototype.exec, test = RegExp.prototype.test, saved = [];
+            RegExp.prototype.exec = function() { saved.push(this); return null; };
+            check(!literal("az") && !literal("az") && saved[0] !== saved[1]);
+            RegExp.prototype.exec = exec;
+            Object.defineProperty(RegExp.prototype,"test",{configurable:true,get:function(){
+                saved.push(this); return function() { return this === saved[2]; };
+            }});
+            check(literal("no") && saved.length === 3);
+            Object.defineProperty(RegExp.prototype,"test",{value:test,writable:true,configurable:true});
+            check(!literal({toString:function(){ RegExp.prototype.exec=function(){return null;}; return "az"; }}));
+            RegExp.prototype.exec = exec;
+            check(literal("bz") && RegExp.$1 === "b");
+            alias = result;
+            append(1,2);
+            append("\ud83d", "\ude00");
+            append("", "\ud83d");
+            append("", "\ude00");
+            check(alias.length === 600 && result === alias + "3😀😀");
+            var concat = String.prototype.concat;
+            String.prototype.concat = function(x) { return x; };
+            check(cat("abc", 42) === 42);
+            String.prototype.concat = concat;
+            var caught = false;
+            try { cat("a", {toString:function(){throw 42;}}); } catch(e) { caught = e === 42; }
+            check(caught && cat("a", -0) === "a0");
+            check(Object.is(rem(-0),-0) && Object.is(rem(-8),-0) && rem(-9) === -1);
+            check(rem(10.25) === 2.25 && rem(4294967297) === 1 && rem("13") === 5);
+            check(isNaN(rem(NaN)) && isNaN(rem(Infinity)));
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn regexp_repeated_initial_captures_keep_arrays_fresh_and_offsets_distinct() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function reuse(s, re) {
+                var seen = re.test(s);
+                var a = re.exec(s);
+                if (seen !== !!a) throw Error("wrong success");
+                if (!seen) return "";
+                var key = a.join("/");
+                a[1] = "changed";
+                if (a.groups) a.groups.head = "changed";
+                var b = re.exec(s);
+                if (a === b || b.join("/") !== key || (b.groups && b.groups.head !== b[1]))
+                    throw Error("not fresh");
+                return key;
+            }
+            var first = /(?<head>.)(a)(b)(c)(d)(e)?/u, second = /(.)(a)(b)(c)(d)/;
+            for (var i=0; i<100; i++) {
+                var s = "😀abcd";
+                if (reuse(s,first) !== "😀abcd/😀/a/b/c/d/" || RegExp.$1 !== "😀") throw Error("unicode");
+                if (reuse(s,second) !== "\ude00abcd/\ude00/a/b/c/d") throw Error("units");
+                if (reuse(s,/(foo)/u) || reuse(s,first) === "") throw Error("program");
+                var r = /(a)(b)(c)(d)/g;
+                if (!r.exec(s) || r.lastIndex !== 6 || r.exec(s) !== null || r.lastIndex !== 0) throw Error("start");
+            }
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_append_byte_respects_aliases_capacity_and_unicode() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function build(input, start) {
+                var text = start, saved = [];
+                for (var j = 0; j < input.length; j++) {
+                    if (j % 9 === 0) saved.push(text);
+                    text += input[j];
+                }
+                return [text, saved];
+            }
+            var letters = ["a", "b", "c", "0", "\u0000", "x", "ü", "\ud83d", "\ude00", "Ω"];
+            var seq = [], expected = "", history = [];
+            for (var j = 0; j < 350; j++) {
+                if (j % 9 === 0) history.push(expected);
+                seq.push(letters[j % letters.length]);
+                expected = seq.join("");
+            }
+            var result = build(seq, "");
+            if (expected !== result[0] || history.join("|") !== result[1].join("|")) throw "append";
+            if (build(["a", "b", {toString(){ return "c"; }}], "δ")[0] !== "δabc") throw "coerce";
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_regexp_array_guard_rechecks_elements_bounds_and_program() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function exercise() {
+                var data = [], pattern = /item-(\d+)/, reads = 0;
+                function scan(n) {
+                    for (var i = 0; i < n; i++) pattern.exec(data[i]);
+                    return RegExp.$1;
+                }
+                for (var j=0; j<100; ++j) data.push("item-" + j);
+                for (var j=0; j<100; ++j) if (scan(100) !== "99") throw "warm";
+                data[99] = "miss";
+                if (scan(100) !== "98" || scan(35) !== "34") throw "length";
+                pattern = /item-(\d)\d/;
+                if (scan(100) !== "9") throw "program";
+                for (var j=0; j<50; ++j) scan(100);
+                Object.defineProperty(data,99,{get:function(){ ++reads; return "item-21"; }});
+                if (scan(100) !== "2" || reads !== 1) throw "getter";
+                pattern.exec = function(){ ++reads; };
+                scan(100);
+                if (reads !== 102) throw "replacement";
+                return "ok";
+            }
+            exercise();
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_regexp_batch_keeps_match_order_and_replays_guard_misses() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function exerciseMany() {
+                var a = [], b = [], c = [], re = /A(\d+)/, search = /B(\d+)/g, end = /C(\d+)/;
+                function scan(n) {
+                    for (var i = 0; i < n; i++) {
+                        re.exec(a[i]);
+                        b[i].replace(search, "");
+                        end.exec(c[i]);
+                    }
+                    return RegExp.$1;
+                }
+                for (var k=0; k<40; k++) {
+                    a.push("A" + k);
+                    b.push("B" + (100+k));
+                    c.push("C" + (200+k));
+                }
+                for (var j=0; j<100; j++) {
+                    search.lastIndex = 7;
+                    if (scan(40) !== "239" || search.lastIndex !== 0) throw "reset";
+                }
+                c[39] = "none";
+                for (var j=0; j<50; j++) if (scan(40) !== "139") throw "last column";
+                b[39] = "none";
+                for (var j=0; j<50; j++) if (scan(40) !== "39") throw "order";
+                if (scan(20) !== "219") throw "bound";
+                re = /B(\d+)/;
+                if (scan(40) !== "238") throw "program";
+                var count = 0;
+                Object.defineProperty(c, 39, {get:function(){count++; return "C501";}});
+                if (scan(40) !== "501" || count !== 1) throw "accessor";
+                return "ok";
+            }
+            exerciseMany();
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_borrowed_char_at_checks_actual_method_and_index_effects() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function at(text, i) {
+                if (i < text.length) return text.charAt(i);
+                return "end";
+            }
+            function fetch(text, i) { return text.charAt(i); }
+            for (var k=0; k<200; k++) {
+                if (at("abc", k%3) !== "abc"[k%3] || fetch("xyz", k%3) !== "xyz"[k%3]) throw "bad";
+            }
+            if (at("abc", 1.9)!=="b" || at("a",-1)!=="" || fetch("b", NaN)!=="b") throw "number";
+            if (at("x😀",2)!=="\ude00" || at("",0)!=="end") throw "units";
+            var savedAt = String.prototype.charAt, seen = [];
+            Object.defineProperty(String.prototype, "charAt", {configurable:true, get:function(){
+                seen.push("get"); return function(i){ seen.push(i); return String(this); };
+            }});
+            if (at("ok",1) !== "ok" || seen.join() !== "get,1") throw "getter";
+            Object.defineProperty(String.prototype, "charAt", {configurable:true,writable:true,value:savedAt});
+            var index = {valueOf:function(){seen.push("index");return 0;}};
+            if (at("abc", index) !== "a" || seen.join() !== "get,1,index,index") throw "coercion";
+            var obj = {get length(){seen.push("len"); return 1;}, charAt:function(){return "obj";}};
+            if (at(obj,0) !== "obj" || seen.pop() !== "len") throw "object";
+            "ok";
+            "#,
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_script_numeric_loops_preserve_order_and_completion() {
+    assert_eq!(
+        run_jit("var x=4294967297.25,i;for(i=0;i<4;i++){ x = (x << 1) | i; x += 0.5; }"),
+        "23.5"
+    );
+    assert_eq!(run_jit("var i=0; for(;i<=5;i++) i += 1;"), "5");
+    assert_eq!(run_jit("var i=3; for(;i<2;i++) i += 1;"), "undefined");
+    assert_eq!(
+        run_jit(
+            r#"
+        var a=-3.75,b=35,c=-0,d=0,i;
+        for(i=4;i>=1;--i) { a >>>= b; b = (b ^ a) & 31; c *= i; d += (a % i) / i; }
+        if(!Object.is(c,-0) || i!==0) throw "sign";
+        [a,b,c,d,i].join();
+    "#
+        ),
+        run(r#"
+        var a=-3.75,b=35,c=-0,d=0,i;
+        for(i=4;i>=1;--i) { a >>>= b; b = (b ^ a) & 31; c *= i; d += (a % i) / i; }
+        [a,b,c,d,i].join();
+    "#)
+    );
+}
+
+#[test]
+fn jit_script_numeric_loop_guards_run_after_initializer() {
+    assert_eq!(
+        run_jit(
+            r#"
+        var count=0,i,obs=1;
+        globalThis.x=42;
+        function change() {
+            Object.defineProperty(globalThis,"x",{get(){count++;return obs},set(v){count++;obs=v}});
+            return 0;
+        }
+        for(i=change();i<4;i++) x += i;
+        if(count!==8 || obs!==7) throw "accessor";
+        globalThis.y=100;
+        let y=2;
+        for(i=0;i<3;i++) y *= 2;
+        if(y!==16 || globalThis.y!==100) throw "shadow";
+        Object.defineProperty(globalThis,"z",{value:2,writable:false});
+        for(i=0;i<2;i++) z += i;
+        if(z!==2) throw "readonly";
+        var obj={valueOf(){throw 21}}, caught=false;
+        try {for(i=0;i<3;i++) obj &= i;} catch(e){caught=e===21}
+        if(!caught || i!==0) throw "conversion";
+        "ok";
+    "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_positional_constructor_defaults_and_invalidation() {
+    assert_eq!(
+        run_jit(
+            r#"
+        function Row(a,b){ this.a=a?a:42; this.b=b?b:"missing"; }
+        var o={valueOf(){ throw "conversion"; }};
+        for(var i=0;i<500;i++) {
+            var r=new Row(o,o), s=new Row(-0,NaN);
+            if(r.a!==o || r.b!==o || s.a!==42 || s.b!=="missing") throw "default";
+        }
+        if(new Row(false).b!=="missing" || new Row("",null,o).a!==42) throw "arity";
+        var seen;
+        Object.defineProperty(Row.prototype,"a",{set(v){seen=v}});
+        var changed=new Row(0,o);
+        if(seen!==42 || changed.hasOwnProperty("a") || changed.b!==o) throw "prototype";
+        "ok";
+    "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_computed_method_keeps_receiver_and_retries_before_arguments() {
+    let src = r#"
+        var hits = "", calls = 0;
+        function call(a, k) { return a[k](++calls); }
+        function f(v) { return this.x + v; }
+        var a = [f, f];
+        a.x = 7;
+        var sum = 0;
+        for (var j = 0; j < 1000; j++) sum += call(a, j & 1);
+        Object.setPrototypeOf(a, {0: f});
+        delete a[0];
+        var inherited = call(a, -0);
+        Object.defineProperty(a, 1, {get: function() { hits += 'g'; this.x++; return f }});
+        var accessor = call(a, 1);
+        var key = {toString: function() { hits += 'k'; return '1' }};
+        var keyed = call(a, key);
+        var proxy = new Proxy(a, {get: function(t,k,r) { hits += k; return Reflect.get(t,k,r) }});
+        var trapped = call(proxy, 0);
+        Object.defineProperty(a, 2, {get: function() { throw 37 }});
+        try { call(a, 2) } catch (e) { hits += e }
+        a[3] = 1;
+        try { call(a, 3) } catch (e) { hits += e.name }
+        var tmp = call([function() { return this.length }], 0);
+        [sum, inherited, accessor, keyed, trapped, hits, calls, tmp].join('/');
+    "#;
+    assert_eq!(
+        run_jit(src),
+        "507500/1008/1010/1012/1013/gkg0x37TypeError/1006/1"
+    );
+}
+
+#[test]
+fn jit_nested_math_validates_all_targets_before_effects() {
+    let src = r#"
+        function distance(x,y){ return Math.floor(Math.sqrt(x*x+y*y)-Math.sqrt(y)/2); }
+        function sample(x){ return Math.sqrt((x+Math.random())/(Math.random()+1)); }
+        function nested(x){ return Math.floor(Math.sqrt(x)); }
+        var hash=0;
+        for(var i=0;i<2500;i++) {
+            var n=sample(i);
+            if(!(n>=Math.sqrt(i/2) && n<=Math.sqrt(i+1))) throw "range";
+            hash=(31*hash+distance(i,i%25)+nested(i))|0;
+        }
+        if(!Object.is(nested(-0),-0) || !Number.isNaN(nested(-1))) throw "specials";
+        var saved=Math.sqrt, log=[];
+        Object.defineProperty(Math,"sqrt",{configurable:true,get(){log.push("S");return saved;}});
+        Object.defineProperty(Math,"floor",{configurable:true,get(){
+            log.push("F");return function(x){log.push(x);return x+7;};
+        }});
+        var result=nested({valueOf(){log.push("V");return 16;}});
+        if(result!==11 || log.join()!=="F,S,V,4") throw "lookup order";
+        Math.random=function(){log.push("R");return 1;};
+        if(sample(7)!==2 || log.join()!=="F,S,V,4,S,R,R") throw "replacement";
+        hash;
+    "#;
+    assert_eq!(run_jit(src), run(src));
+}
+
+#[test]
+fn byte_reductions_preserve_order_and_observable_callbacks() {
+    let source = r#"
+        let bytes = new Uint8ClampedArray([90,1,2,3,99]).subarray(1,4);
+        let add = (a,b) => a+b;
+        let results = [bytes.reduce(add), bytes.reduceRight(add,-10),
+            bytes.reduce(add,"x"), bytes.reduceRight(add,"x"),
+            new Uint8Array([1,1]).reduce(add, 2**53) === 2**53,
+            Object.is(new Uint8Array(0).reduce(add,-0),-0)];
+        let calls = 0;
+        results.push(bytes.reduce((a,b) => {calls++; bytes[1]=20; return a+b},0),calls);
+        results.join()
+    "#;
+    assert_eq!(run(source), "6,-4,x123,x321,true,true,24,3");
+}
+
+fn assert_guarded_body(e: &mut Engine, name: &str) {
+    let env = e.interp.global_env.clone();
+    let Ok(crate::value::Value::Obj(obj)) = e.interp.get_var(name, &env) else {
+        panic!("missing function {name}")
+    };
+    let crate::value::Callable::User(f) = &obj.borrow().call else {
+        panic!("expected user function {name}")
+    };
+    assert!(matches!(f.func.body.guarded.get(), Some(Some(_))));
+}
+
+#[test]
+fn local_class_updates_and_escape() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut e = Engine::new();
+        e.interp.tier = tier;
+        e.interp.tier_threshold = 0;
+        let src = r#"
+            function advance(x) {
+                class Cursor {
+                    #position = x;
+                    move() { return this.#position--; }
+                    read() { return this.#position; }
+                }
+                const cursor = new Cursor();
+                for (let j = 4; j > 1; --j) { cursor.move(); }
+                return cursor.read();
+            }
+            function expose(x) {
+                class Box { #v = x; get() { return this.#v; } }
+                const b = new Box();
+                return b;
+            }
+            function shadow(x) {
+                class Box { #v = x; get() { return this.#v; } }
+                const b = new Box();
+                for (let b = 0; b < 1; b++) b.get();
+                return b.get();
+            }
+            let rejected = false;
+            try { shadow(2) } catch(e) { rejected = e instanceof TypeError; }
+            function conversion() { return conversion.caller === null ? 5 : 9; }
+            [advance("8"), advance(10n), expose(4).get(), rejected, advance({valueOf: conversion})].join()
+        "#;
+        assert!(matches!(e.eval(src, false).unwrap(), Completion::Value(v) if v == "5,7,4,true,2"));
+        assert_guarded_body(&mut e, "advance");
+    }
+}
+
+#[test]
+fn direct_await_preserves_jobs_and_observable_resolution() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut e = Engine::new();
+        e.interp.tier = tier;
+        let src = r#"
+            var log = [];
+            async function fold(n) {
+                let x = n;
+                for (let j = 1; j <= 3; j++) x *= await Promise.resolve(j);
+                return x;
+            }
+            async function main() {
+                log.push(await fold(2));
+                log.push(await fold(3));
+                Promise.resolve().then(() => log.push("queued"));
+                log.push(await fold(4));
+                const resolve = Promise.resolve;
+                Promise.resolve = function(v) { return resolve.call(Promise, v + 1); };
+                log.push(await fold(1));
+                Promise.resolve = resolve;
+                let reads = 0;
+                Object.defineProperty(Promise.prototype, "constructor", {
+                    get() { reads++; return Promise; }, configurable: true
+                });
+                log.push(await fold(5), reads);
+            }
+            main();
+        "#;
+        e.eval(src, false).unwrap();
+        assert_guarded_body(&mut e, "fold");
+        assert!(
+            matches!(e.eval("log.join()", false).unwrap(), Completion::Value(v) if v == "12,18,queued,24,24,30,4")
+        );
+    }
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn direct_await_single_job_stepping() {
+    let mut e = Engine::new();
+    e.interp.tier = crate::bytecode::Tier::Bytecode;
+    assert!(e
+        .eval_value(
+            r#"
+        async function step(n) { return await n; }
+        async function main() { await step(1); await step(2); }
+        main();
+    "#
+        )
+        .unwrap()
+        .is_ok());
+    for _ in 0..4 {
+        assert!(e.run_one_job());
+    }
+    assert!(!e.run_one_job());
+}
+
+#[test]
+fn super_calls_in_arrows_capture_the_method_receiver() {
+    for tier in [crate::bytecode::Tier::Bytecode, crate::bytecode::Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(1);
+        let result = engine
+            .eval(
+                r#"
+            class Parent { receiver() { return this; } }
+            class Child extends Parent {
+                read() { return () => super.receiver(); }
+            }
+            for (let i = 0; i < 32; ++i) {
+                const child = new Child();
+                const read = child.read();
+                if (read() !== child) throw "lost receiver";
+            }
+            "ok"
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "ok"));
+    }
+}
+
+#[test]
+fn native_calls_preserve_receivers_search_positions_and_proxy_errors() {
+    assert_eq!(
+        run_jit(
+            r#"
+        function check(s, needle, pos) {
+            const f = s.indexOf(needle, pos), r = s.lastIndexOf(needle, pos);
+            const boxed = Object(needle);
+            if (f !== s.indexOf(boxed, pos) || r !== s.lastIndexOf(boxed, pos)) throw "position";
+        }
+        function take(a) { return a.reverse(); }
+        function classify(x) { return Array.isArray(x); }
+        function probe(needle, pos) { return "aaba".lastIndexOf(needle, pos); }
+        for (let i=0; i<80; ++i) {
+            for (const n of ["", "a", "ab", "ba", "b", "x", "é", "\ud800"]) {
+                for (const p of [NaN, undefined, Infinity, -Infinity, -1, -0, 1.4, 2, 4, 5]) {
+                    check("aaba", n, p);
+                }
+            }
+            check("a🌙b", "b", 2);
+            const a = [i, i+1];
+            if (take(a) !== a || take([i, i+1])[0] !== i+1) throw "receiver";
+            if (!classify(a) || classify({}) || classify(null) || !classify(new Proxy(a, {}))) throw "array";
+        }
+        let order = "";
+        if (probe({ toString(){ order += "a"; return "a"; } },
+                  { valueOf(){ order += "b"; return 2; } }) !== 1 || order !== "ab") throw "coercion";
+        const pair = Proxy.revocable([], {});
+        pair.revoke();
+        let caught = false;
+        try { classify(pair.proxy); } catch(e) { caught = e instanceof TypeError; }
+        if (!caught) throw "revoked";
+        "ok"
+    "#
+        ),
+        "ok"
+    );
+}
+
+#[test]
+fn jit_wide_property_probes_compare_every_byte_before_reads_and_writes() {
+    for len in [9, 12, 15, 16, 17, 18, 21, 24, 25] {
+        let key = "k".repeat(len);
+        let source = r#"
+            function read(o) { return o.KEY; }
+            function write(o,v) { o.KEY = v; }
+            function test(o) { return o.KEY === 71; }
+            const key = "KEY";
+            for (let i=0; i<240; i++) {
+                const a={KEY:71};
+                a["shape"+i]=1;
+                if(!test(a) || read(a)!==71) throw "own";
+                write(a,i);
+                if(a[key]!==i) throw "write";
+                const pos=i%key.length;
+                const other=key.slice(0,pos)+"q"+key.slice(pos+1);
+                const b = {[other]:71, KEY:33};
+                if(test(b) || read(b)!==33) throw "different key";
+                write(b,42);
+                if(b[other]!==71 || b[key]!==42) throw "wrong slot";
+            }
+            let hits=0;
+            const c={get KEY(){hits++; return 2;}, set KEY(v){hits+=v;}};
+            if(read(c)!==2) throw "get";
+            write(c,5);
+            if(hits!==6) throw "set";
+            "passed"
+        "#
+        .replace("KEY", &key);
+        assert_eq!(run_jit(&source), "passed", "length {len}");
+    }
+}
+
+#[cfg(all(lumen_jit, target_arch = "x86_64"))]
+#[test]
+fn jit_arrow_cache_preserves_closure_and_lexical_state() {
+    use crate::value::{Callable, Value};
+    let mut e = Engine::new();
+    e.interp.tier = crate::bytecode::Tier::Jit;
+    e.interp.tier_threshold = 0;
+    let src = r#"
+        function invoke(fn) { const v = fn(); return v; }
+        const make = x => [() => x, v => { x = v; }];
+        var a = make(3), b = make(5), read = a[0];
+        for (let i = 0; i < 10; i++) invoke(read);
+    "#;
+    assert!(matches!(e.eval(src, false), Ok(Completion::Value(_))));
+    {
+        let env = e.interp.global_env.clone();
+        let Ok(Value::Obj(invoke)) = e.interp.get_var("invoke", &env) else {
+            panic!()
+        };
+        let Ok(Value::Obj(read)) = e.interp.get_var("read", &env) else {
+            panic!()
+        };
+        let Callable::User(user) = &invoke.borrow().call else {
+            panic!()
+        };
+        let chunk = user.func.code.get().unwrap().as_ref().unwrap();
+        assert!(chunk
+            .call_site(0)
+            .entries
+            .iter()
+            .any(|slot| { slot.get().callee == std::rc::Rc::as_ptr(&read) as usize }));
+    }
+    let src = r#"
+        function Box(n) {
+            this.n = n + 1;
+            this.get = () => () => [this.n, arguments[0], new.target === Box].join("/");
+        }
+        const box = new Box(8);
+        const out = [];
+        for (let i = 0; i < 50; i++) {
+            a[1](i);
+            if (invoke(read) !== i || invoke(b[0]) !== 5) throw "aliased";
+            if (invoke(invoke(box.get)) !== "9/8/true") throw "lexical";
+            try { invoke(() => { throw invoke(read); }); }
+            catch (v) { out.push(v); }
+        }
+        [out.length, out[49], invoke(read)].join(",");
+    "#;
+    assert!(matches!(e.eval(src, false), Ok(Completion::Value(v)) if v == "50,49,49"));
+}
+
+#[test]
+fn dense_unshift_preserves_ownership_and_observable_writes() {
+    assert_eq!(
+        run(r#"
+        const a = Array.from({length: 64}, (_,n) => n), obj = {};
+        for (let k=0; k<50; k++) {
+            if (a.unshift(obj, k) !== 66 || a.shift() !== obj || a.shift() !== k) throw 1;
+            a.splice(4, 1, a.pop());
+            a.push(k);
+        }
+        const b = [1,,3];
+        b.unshift('x');
+        if (2 in b || b[3] !== 3) throw 2;
+        const c = [1,2];
+        Object.defineProperty(c, '0', {writable:false});
+        try { c.unshift(3); throw 3 } catch(e) { if (!(e instanceof TypeError)) throw e }
+        const d = [4,5];
+        let seen = 0;
+        Object.defineProperty(Array.prototype, '2', {set(v){seen = v}, configurable:true});
+        d.unshift(6);
+        delete Array.prototype[2];
+        [a.length,a[4],c.join(''),seen,d.length,2 in d].join()
+    "#),
+        "64,48,112,5,3,false"
+    );
+}
+
+#[test]
+fn array_search_rechecks_holes_callbacks_and_proxies() {
+    assert_eq!(
+        run(r#"
+        let a = [1,2,3,4], log = '';
+        const receiver = {};
+        a.some(function(x,k,o) {
+            if (this !== receiver || o !== a || arguments.length !== 3) throw 1;
+            if (!k) { delete a[1]; a[2] = 7; a.push(5) }
+            log += x;
+        }, receiver);
+        if (a.findIndex(x => x === undefined) !== 1 || !a.includes(undefined)) throw 2;
+        let key = 5, eq = x => x === key;
+        for (let j=0; j<30; j++) if (![5].some(eq)) throw 3;
+        Object.defineProperty(a, 1, {get(){ key=7; return 6 }});
+        if (a.find(eq) !== 7) throw 4;
+        let p = new Proxy([2,,3], {
+            has(o,k){ log += 'h'+k; return k in o },
+            get(o,k){ if(k !== 'length') log += 'g'+k; return o[k] }
+        });
+        Array.prototype.every.call(p, x => x !== 3);
+        Array.prototype.includes.call(p, undefined);
+        log
+    "#),
+        "174h0g0h1h2g2g0g1"
+    );
+}
+
+#[test]
+fn regexp_exhaustion_is_neither_a_miss_nor_a_success() {
+    // Each individual start is cheap. Together the suffix scans exceed the budget.
+    assert_eq!(
+        run(r#"let s = "a".repeat(7000), r = /a+b/g, errors = 0;
+            r.lastIndex = 1;
+            for (let n = 0; n < 2; n++) {
+                try { r.exec(s); } catch (e) { if (e instanceof RangeError) errors++; }
+            }
+            [errors, r.lastIndex, r.exec("aaaa") === null, r.lastIndex].join(",")"#),
+        "2,1,true,0"
+    );
+    // Exhausting the inner search cannot satisfy a negative assertion.
+    assert_eq!(
+        run(r#"try { /^(?!a+a+b)/.test("a".repeat(7000)) } catch (e) { e.name }"#),
+        "RangeError"
+    );
+}
+
+#[test]
+fn regexp_iterative_backtracking() {
+    assert_eq!(
+        run(r#"let s = 'ab'.repeat(50000) + 'c';
+            let m = /^(a|b)*bc$/.exec(s);
+            [m[0].length, m[1]].join(',')"#),
+        "100001,a"
+    );
+    assert_eq!(
+        run(r#"let s = 'a'.repeat(100000) + 'b';
+            /^(a|b)*?b$/.exec(s)[1]"#),
+        "a"
+    );
+    assert_eq!(
+        run(r#"/^(?:(?=(a+))(?i:b)|(?<=(?!x))(a+?))a$/.exec('aaa').slice(1).join(',')"#),
+        ",aa"
+    );
+    assert_eq!(run(r#"/(?<=^(a|b)*?)c/.exec('abc')[1]"#), "a");
+    assert_eq!(run(r#"/^(?=(a+))a*b\1$/.test('aaba')"#), "false");
 }

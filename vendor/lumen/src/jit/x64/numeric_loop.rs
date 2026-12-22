@@ -1,31 +1,188 @@
 //! Enter on a backward Jump, after the ordinary templates ran the first iteration.
 //! XMM0..5 are volatile on both x64 ABIs. Stack temporaries grow up from XMM0,
-//! local slots grow down from XMM5. No calls or observable effects are allowed.
+//! local slots grow down from XMM5 (XMM7 for SysV loops with external inputs).
+//! Guards run before any changes. No JS can run until all writes are committed.
+#[path = "numeric_loop/guards.rs"]
+mod guards;
 #[path = "numeric_loop/integer.rs"]
 mod integer;
+#[path = "numeric_loop/views.rs"]
+mod views;
 use super::{Asm, Op, Source, UpdKind};
 
-const REGS: u8 = 6;
+struct Input {
+    pc: usize,
+    receiver: Option<u16>,
+    end: usize,
+    indexed: bool,
+}
+
+enum Body {
+    Inline(super::ssa::LoopExpr),
+    Method(super::ssa::LoopExpr, u16),
+    Sqrt,
+}
+
+struct Call {
+    load: usize,
+    guard: usize,
+    base: u8,
+    body: Body,
+    exit: usize,
+}
 
 struct Plan {
+    views: views::Views,
+    call: Option<Call>,
     slots: Vec<u16>,
-    fields: Vec<(usize, u16)>,
+    inputs: Vec<Input>,
+    write: bool,
+    regs: u8,
 }
 
 impl Plan {
     fn build(chunk: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
         let ops = chunk.jit_ops();
         let mut slots = Vec::new();
-        let mut fields = Vec::new();
+        // Field-backed reads use the existing per-access bailout. The
+        // range planner accepts only local and named view receivers.
+        let memory = !ops[head..jump]
+            .iter()
+            .any(|op| matches!(op, Op::GetPropLocal(..) | Op::GetProp(..)))
+            && ops[head..jump].iter().any(|op| {
+                matches!(
+                    op,
+                    Op::GetElem | Op::GetElemLocal(_) | Op::SetElemDrop | Op::SetElemLocalDrop(_)
+                )
+            });
+        let mut views = views::Views::default();
+        let mut committed = false;
+        let mut inputs: Vec<Input> = Vec::new();
+        let mut write = false;
         let mut depth = 0u8;
         let mut peak = 0;
         let mut tested = false;
+        let mut pending = None;
+        // Method receivers must stay rooted and unchanged. Reserve registers
+        // for either their numeric fields or the entire invariant result.
+        let mut homes = 0;
+        let mut objects = Vec::new();
+        let mut call = None;
+        let mut skip = 0;
         for pc in head..jump {
-            match ops[pc] {
-                Op::LoadLocal(s) | Op::StoreLocal(s) | Op::UpdateLocal(s, _) => {
-                    if !slots.contains(&s) {
-                        slots.push(s);
+            if pc < skip {
+                continue;
+            }
+            if memory {
+                match ops[pc] {
+                    Op::UpdateLocal(_, UpdKind::IncDiscard | UpdKind::DecDiscard)
+                        if tested && depth == 0 =>
+                    {
+                        committed = true
                     }
+                    _ if committed => return None,
+                    Op::LoadName(..) if tested => {
+                        views.name(pc, depth);
+                        continue;
+                    }
+                    Op::GetElem | Op::GetElemLocal(_) if tested => {
+                        let local = if let Op::GetElemLocal(s) = ops[pc] {
+                            Some(s)
+                        } else {
+                            None
+                        };
+                        views.access(pc, local, depth.checked_sub(1)?)?;
+                        continue;
+                    }
+                    Op::SetElemDrop | Op::SetElemLocalDrop(_) if tested && depth == 2 => {
+                        let local = if let Op::SetElemLocalDrop(s) = ops[pc] {
+                            Some(s)
+                        } else {
+                            None
+                        };
+                        views.access(pc, local, 0)?;
+                        depth = 0;
+                        committed = true;
+                        continue;
+                    }
+                    Op::LoadLocal(_) | Op::Const(_) | Op::LoadName(..) => {}
+                    Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::BitAnd
+                    | Op::BitOr
+                    | Op::BitXor
+                    | Op::Shl
+                    | Op::Shr
+                    | Op::UShr
+                        if depth >= views.floor() + 2 => {}
+                    Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::JumpIfFalse(_) => {}
+                    _ => return None,
+                }
+            }
+            if let Some((_, base)) = pending {
+                // A failed argument conversion resumes at the name load.
+                // No prior argument may have changed any state.
+                if depth < base
+                    || !matches!(
+                        ops[pc],
+                        Op::LoadLocal(_)
+                            | Op::Const(_)
+                            | Op::Add
+                            | Op::Sub
+                            | Op::Mul
+                            | Op::Div
+                            | Op::BitAnd
+                            | Op::BitOr
+                            | Op::BitXor
+                            | Op::Shl
+                            | Op::Shr
+                            | Op::UShr
+                            | Op::InlineGuard(..)
+                            | Op::CallWithThis(1, _)
+                    )
+                {
+                    return None;
+                }
+            }
+            if tested && pending.is_none() && call.is_none() {
+                if let [Op::LoadLocal(receiver), Op::GetMethod(..), Op::LoadLocal(arg), Op::InlineGuard(..), ..] =
+                    ops[pc..jump]
+                {
+                    let expr = super::ssa::LoopExpr::parse(chunk, pc + 3, Some((receiver, arg)))?;
+                    if receiver == arg || expr.exit > jump {
+                        return None;
+                    }
+                    objects.push(receiver);
+                    if expr.invariant() {
+                        objects.push(arg);
+                        homes = 1;
+                    } else {
+                        if !slots.contains(&arg) {
+                            slots.push(arg);
+                        }
+                        homes = expr.fields();
+                        peak = peak.max(depth + expr.width);
+                    }
+                    skip = expr.exit;
+                    call = Some(Call {
+                        load: pc,
+                        guard: pc + 3,
+                        base: depth,
+                        exit: skip,
+                        body: Body::Method(expr, arg),
+                    });
+                    depth += 1;
+                    peak = peak.max(depth);
+                    continue;
+                }
+            }
+            match ops[pc] {
+                Op::LoadLocal(s) | Op::StoreLocal(s) | Op::UpdateLocal(s, _)
+                    if !slots.contains(&s) =>
+                {
+                    slots.push(s);
                 }
                 _ => {}
             }
@@ -36,12 +193,122 @@ impl Plan {
                 }
                 Op::LoadLocal(_) => depth += 1,
                 Op::GetPropLocal(slot, ..) => {
-                    fields.push((pc, slot));
+                    inputs.push(Input {
+                        pc,
+                        receiver: Some(slot),
+                        end: pc,
+                        indexed: false,
+                    });
                     depth += 1;
+                }
+                Op::GetProp(..)
+                    if pc > head
+                        && matches!(ops[pc - 1], Op::GetPropLocal(..) | Op::GetProp(..)) =>
+                {
+                    inputs.last_mut()?.end = pc;
+                }
+                Op::LoadNameForCall(..) if tested && call.is_none() => {
+                    pending = Some((pc, depth));
+                }
+                Op::InlineGuard(..) => {
+                    let (load, base) = pending.take()?;
+                    if !matches!(ops[load], Op::LoadNameForCall(..)) {
+                        return None;
+                    }
+                    let expr = super::ssa::LoopExpr::parse(chunk, pc, None)?;
+                    if depth != base + expr.argc || expr.exit > jump {
+                        return None;
+                    }
+                    peak = peak.max(base + expr.width);
+                    depth = base + 1;
+                    skip = expr.exit;
+                    call = Some(Call {
+                        load,
+                        guard: pc,
+                        base,
+                        exit: expr.exit,
+                        body: Body::Inline(expr),
+                    });
+                }
+                Op::LoadName(..)
+                    if tested
+                        && call.is_none()
+                        && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) =>
+                {
+                    let (Source::Live(live), Op::GetMethod(key, _)) = (chunk, ops[pc + 1]) else {
+                        return None;
+                    };
+                    if live.jit_name(key) != "sqrt" {
+                        return None;
+                    }
+                    pending = Some((pc, depth));
+                    skip = pc + 2;
+                }
+                Op::CallWithThis(1, _) => {
+                    let (load, base) = pending.take()?;
+                    if !matches!(ops[load], Op::LoadName(..)) || depth != base + 1 {
+                        return None;
+                    }
+                    call = Some(Call {
+                        load,
+                        guard: pc,
+                        base,
+                        body: Body::Sqrt,
+                        exit: pc + 1,
+                    });
+                }
+                Op::LoadName(..) => {
+                    inputs.push(Input {
+                        pc,
+                        receiver: None,
+                        end: pc,
+                        indexed: false,
+                    });
+                    depth += 1;
+                }
+                Op::UpdateNameCached(_, _, UpdKind::IncDiscard | UpdKind::DecDiscard) if tested => {
+                    inputs.push(Input {
+                        pc,
+                        receiver: None,
+                        end: pc,
+                        indexed: false,
+                    });
+                    write = true;
+                    peak = peak.max(depth + 1);
+                }
+                Op::SetPropLocalDrop(s, key, _) if tested => {
+                    let input = inputs.first()?;
+                    if write
+                        || input.pc != input.end
+                        || chunk.site(pc).cache == 0
+                        || !matches!(ops[input.pc], Op::GetPropLocal(r, k, _) if s == r && k == key)
+                    {
+                        return None;
+                    }
+                    write = true;
+                    depth = depth.checked_sub(1)?;
                 }
                 Op::StoreLocal(_) if tested => depth = depth.checked_sub(1)?,
                 Op::UpdateLocal(_, UpdKind::IncDiscard | UpdKind::DecDiscard) if tested => {
                     peak = peak.max(depth + 1);
+                }
+                Op::GetElem if depth >= 2 => {
+                    // Keep only borrowed field receivers. An index load with
+                    // no effects lets a miss resume at the original field read
+                    // without materializing a borrowed pointer on the JS stack.
+                    let input = inputs.last_mut()?;
+                    if input.receiver.is_none()
+                        || input.end + 2 != pc
+                        || !matches!(ops[pc - 1], Op::LoadLocal(_) | Op::Const(_))
+                    {
+                        return None;
+                    }
+                    input.indexed = true;
+                    depth -= 1;
+                }
+                Op::Mod if depth >= 2 => {
+                    peak = peak.max(depth + 1);
+                    depth -= 1;
                 }
                 Op::Add
                 | Op::Sub
@@ -73,19 +340,62 @@ impl Plan {
                 _ => return None,
             }
             peak = peak.max(depth);
-            if peak as usize + slots.len() + fields.len() > REGS as usize {
-                return None;
-            }
         }
-        (tested && depth == 0 && fields.iter().all(|(_, slot)| !slots.contains(slot)))
-            .then_some(Self { slots, fields })
+        // Only one externally visible location may be written. With no other
+        // heap inputs, aliasing cannot make a hoisted read stale.
+        let regs = if !memory && inputs.is_empty() && call.is_none() {
+            6
+        } else {
+            8
+        };
+        if memory && (!views.valid(&slots) || peak > 4 || slots.len() + inputs.len() > 2) {
+            return None;
+        }
+        if pending.is_some()
+            || (call.is_some() && !inputs.is_empty())
+            || !tested
+            || depth != 0
+            || (write && (inputs.len() != 1 || inputs[0].indexed))
+            || peak as usize + slots.len() + inputs.len() + homes > regs as usize
+            || objects.iter().any(|s| slots.contains(s))
+            || inputs
+                .iter()
+                .any(|i| i.receiver.is_some_and(|s| slots.contains(&s)))
+        {
+            return None;
+        }
+        Some(Self {
+            views,
+            call,
+            slots,
+            inputs,
+            write,
+            regs,
+        })
+    }
+
+    fn input(&self, index: usize) -> u8 {
+        self.regs - 1 - (self.slots.len() + index) as u8
     }
 
     fn reg(&self, slot: u16) -> u8 {
-        REGS - 1 - self.slots.iter().position(|&s| s == slot).unwrap() as u8
+        self.regs - 1 - self.slots.iter().position(|&s| s == slot).unwrap() as u8
     }
 
     fn flush(&self, a: &mut Asm) {
+        if self.write {
+            // r8 holds the guarded address throughout the loop. Canonicalize
+            // NaNs before writing a potentially packed property.
+            let src = self.input(0);
+            let ordered = a.label();
+            a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc2 | src << 3]);
+            a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | src << 3 | src]);
+            a.jcc(0x8b, ordered);
+            a.bytes(&[0x48, 0xba]);
+            a.bytes(&crate::value::PACK_CANON_NAN.to_le_bytes());
+            a.bind(ordered);
+            a.bytes(&[0x49, 0x89, 0x10]);
+        }
         for &slot in &self.slots {
             a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x87 | self.reg(slot) << 3]);
             a.bytes(&(i32::from(slot) * 16 + 8).to_le_bytes());
@@ -94,6 +404,10 @@ impl Plan {
 }
 
 pub(super) fn constant(a: &mut Asm, dst: u8, bits: u64) {
+    if bits == 0 {
+        a.bytes(&[0x0f, 0x57, 0xc0 | dst << 3 | dst]); // xorps produces positive zero
+        return;
+    }
     a.bytes(&[0x48, 0xb8]); // movabs rax,bits
     a.bytes(&bits.to_le_bytes());
     a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | dst << 3]); // movq xmm,rax
@@ -106,37 +420,39 @@ pub(super) fn emit(
     pcs: &[usize],
     head: usize,
     jump: usize,
+    name_probe: Option<usize>,
+    borrow: Option<usize>,
+    reads: &mut Option<(usize, usize)>,
+    stores: &mut Option<(usize, usize, usize, usize)>,
 ) -> bool {
     if head >= jump || jump + 1 >= pcs.len() || jump - head > 64 {
         return false;
     }
+    if chunk.site(jump).affine_loop {
+        // The bytecode plan is owned by the active chunk. Only the PC
+        // crosses the background compiler boundary.
+        #[cfg(not(windows))]
+        a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]); // rdi=ctx, esi=jump
+        #[cfg(windows)]
+        a.bytes(&[0x48, 0x83, 0xec, 32, 0x4c, 0x89, 0xe1, 0xba]);
+        a.bytes(&(jump as u32).to_le_bytes());
+        a.bytes(&[0x48, 0xb8]);
+        a.bytes(&(crate::bytecode::Chunk::jit_affine_loop as *const () as usize).to_le_bytes());
+        a.bytes(&[0xff, 0xd0]);
+        #[cfg(windows)]
+        a.bytes(&[0x48, 0x83, 0xc4, 32]);
+        a.bytes(&[0x84, 0xc0]); // test al,al
+        a.jcc(0x85, pcs[jump + 1]);
+        // Keep existing numeric lowering for unsupported entry values.
+    }
     let Some(plan) = Plan::build(chunk, head, jump) else {
         return false;
     };
-    // No heap writes or calls occur in this plan. Validate each own data
-    // field once before entering the loop, while all locals are still intact.
-    if !plan.fields.is_empty() {
-        let Some(offsets) = super::prop_probe_offsets(layout) else {
-            return false;
-        };
-        for (index, &(pc, slot)) in plan.fields.iter().enumerate() {
-            let off = i32::from(slot) * 16;
-            a.load_byte_r15(off);
-            a.bytes(&[0x83, 0xf8, 8]);
-            a.jcc(0x85, pcs[head]);
-            a.bytes(&[0x4d, 0x8b, 0x9f]); // r11=object
-            a.bytes(&(off + 8).to_le_bytes());
-            let dst = REGS - 1 - (plan.slots.len() + index) as u8;
-            super::numeric_call::field(
-                a,
-                layout,
-                offsets,
-                chunk.site(pc).cache,
-                None,
-                dst,
-                pcs[head],
-            );
-        }
+    if !guards::emit(a, chunk, layout, &plan, pcs[head], name_probe) {
+        return false;
+    }
+    if !plan.views.guard(a, chunk, layout, borrow, pcs[head]) {
+        return false;
     }
     for &slot in &plan.slots {
         let off = i32::from(slot) * 16;
@@ -149,21 +465,67 @@ pub(super) fn emit(
     let start = a.label();
     let exit = a.label();
     let mut bailouts = Vec::new();
-    if plan.fields.is_empty() {
-        integer::emit(a, chunk, &plan, &chunk.jit_ops()[head..jump], start, exit);
+    if plan.views.active() {
+        plan.views.range(a, chunk, &plan, head, jump, start, exit);
     }
+    let interrupted = a.label();
+    if !plan.views.active() && plan.inputs.is_empty() && plan.call.is_none() {
+        integer::emit(
+            a,
+            chunk,
+            &plan,
+            &chunk.jit_ops()[head..jump],
+            start,
+            exit,
+            interrupted,
+        );
+    }
+    let retry = a.label();
     a.bind(start);
     let mut depth = 0u8;
     for pc in head..jump {
+        if let Some(call) = &plan.call {
+            if matches!(call.body, Body::Method(..)) && (call.load..call.guard).contains(&pc) {
+                continue;
+            }
+            if pc == call.load || (matches!(call.body, Body::Sqrt) && pc == call.load + 1) {
+                continue;
+            }
+            if pc == call.guard {
+                match &call.body {
+                    Body::Inline(expr) => expr.emit(a, call.base, None),
+                    Body::Method(expr, arg) => {
+                        let src = if expr.invariant() { 0 } else { plan.reg(*arg) };
+                        expr.emit(a, call.base, Some((plan.input(0), src)));
+                    }
+                    Body::Sqrt => a.bytes(&[0xf2, 0x0f, 0x51, 0xc0 | call.base << 3 | call.base]),
+                }
+                depth = call.base + 1;
+            }
+            if (call.guard..call.exit).contains(&pc) {
+                continue;
+            }
+        }
         let op = chunk.jit_ops()[pc];
         match op {
             Op::Const(k) => {
                 constant(a, depth, chunk.jit_const_num(k).unwrap());
                 depth += 1;
             }
-            Op::GetPropLocal(..) => {
-                let index = plan.fields.iter().position(|&(p, _)| p == pc).unwrap();
-                let src = REGS - 1 - (plan.slots.len() + index) as u8;
+            Op::GetElem | Op::GetElemLocal(_) if plan.views.active() => {
+                plan.views.select(a, pc);
+                super::scalar::read(a, reads, true, depth - 1, retry);
+            }
+            Op::SetElemDrop | Op::SetElemLocalDrop(_) => {
+                plan.views.select(a, pc);
+                super::scalar::store(a, stores, true, retry);
+                depth = 0;
+            }
+            Op::LoadName(..) if plan.views.active() && !plan.inputs.iter().any(|i| i.pc == pc) => {}
+            Op::GetProp(..) => {} // folded into the root load
+            Op::GetPropLocal(..) | Op::LoadName(..) => {
+                let index = plan.inputs.iter().position(|i| i.pc == pc).unwrap();
+                let src = plan.input(index);
                 a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | depth << 3 | src]);
                 depth += 1;
             }
@@ -175,14 +537,87 @@ pub(super) fn emit(
                 depth -= 1;
                 a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | plan.reg(s) << 3 | depth]);
             }
-            Op::UpdateLocal(s, kind) => {
+            Op::SetPropLocalDrop(..) => {
+                depth -= 1;
+                a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | plan.input(0) << 3 | depth]);
+            }
+            Op::UpdateLocal(_, kind) | Op::UpdateNameCached(_, _, kind) => {
+                let dst = match op {
+                    Op::UpdateLocal(s, _) => plan.reg(s),
+                    _ => plan.input(0),
+                };
                 constant(a, depth, 1f64.to_bits());
                 let opcode = if matches!(kind, UpdKind::IncDiscard) {
                     0x58
                 } else {
                     0x5c
                 };
-                a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | plan.reg(s) << 3 | depth]);
+                a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | dst << 3 | depth]);
+            }
+            Op::GetElem => {
+                let receiver = plan
+                    .inputs
+                    .iter()
+                    .find(|i| i.indexed && i.end + 2 == pc)
+                    .unwrap();
+                let slow = a.label();
+                bailouts.push((slow, receiver.pc, depth - 2));
+                depth -= 1;
+                super::typed::expression(a, layout, depth - 1, slow);
+            }
+            Op::Mod => {
+                let slow = a.label();
+                bailouts.push((slow, pc, depth));
+                // A constant positive integer needs no runtime divisor
+                // conversion. The RHS stays live for the exact side exit.
+                let divisor = match chunk.jit_ops()[pc - 1] {
+                    Op::Const(k) if plan.call.is_none() => {
+                        chunk.jit_const_num(k).and_then(|bits| {
+                            let f = f64::from_bits(bits);
+                            let d = f as i32;
+                            (d > 0 && f == f64::from(d)).then_some(d as u32)
+                        })
+                    }
+                    _ => None,
+                };
+                // Guard the divisor first so either sign of zero can keep
+                // its original dividend bits on success. The signed check
+                // also excludes the conversion sentinel for unordered inputs.
+                for (reg, src) in [(1, depth - 1), (0, depth - 2)] {
+                    if reg == 1 && divisor.is_some() {
+                        continue;
+                    }
+                    a.bytes(&[0xf2, 0x0f, 0x2c, 0xc0 | reg << 3 | src]);
+                    a.bytes(&[0x85, 0xc0 | reg << 3 | reg]);
+                    a.jcc(if reg == 1 { 0x8e } else { 0x88 }, slow);
+                    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | depth << 3 | reg]);
+                    a.bytes(&[0x66, 0x0f, 0x2e, 0xc0 | depth << 3 | src]);
+                    a.jcc(0x85, slow);
+                }
+                let zero = a.label();
+                a.bytes(&[0x85, 0xc0]);
+                a.jcc(0x84, zero);
+                match divisor {
+                    Some(d) if d.is_power_of_two() => {
+                        a.bytes(&[0x89, 0xc2, 0x81, 0xe2]);
+                        a.bytes(&(d - 1).to_le_bytes());
+                    }
+                    Some(d) => {
+                        // The high half of n * ceil(2^64/d) is floor(n/d).
+                        // Rounding up introduces error < n/2^64 < 1/d for
+                        // these i32 inputs, too small to cross an integer.
+                        let reciprocal = u64::MAX / u64::from(d) + 1;
+                        a.bytes(&[0x89, 0xc1, 0x48, 0xba]); // save n in ecx
+                        a.bytes(&reciprocal.to_le_bytes());
+                        a.bytes(&[0x48, 0xf7, 0xe2, 0x69, 0xd2]); // mul rdx; imul edx,edx,-d
+                        a.bytes(&(-(d as i32)).to_le_bytes());
+                        a.bytes(&[0x01, 0xca]);
+                    }
+                    None => a.bytes(&[0x31, 0xd2, 0xf7, 0xf1]),
+                }
+                depth -= 1;
+                a.bytes(&[0xf2, 0x0f, 0x2a, 0xc2 | (depth - 1) << 3]);
+                a.bind(zero);
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 depth -= 1;
@@ -195,18 +630,23 @@ pub(super) fn emit(
                 a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | (depth - 1) << 3 | depth]);
             }
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
+                if plan.views.active() {
+                    depth -= 1;
+                    a.checked_bitop(&op, depth - 1, depth, depth - 1, retry);
+                    continue;
+                }
                 let slow = a.label();
-                bailouts.push((slow, pc, depth));
-                a.bytes(&[0x49, 0xba]);
-                a.bytes(&i64::MIN.to_le_bytes());
-                for rhs in 0..=1 {
-                    // cvttsd2si rax/rcx,xmm. Invalid conversions return i64::MIN.
-                    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0 | rhs << 3 | (depth - 2 + rhs)]);
-                    a.bytes(&[0x4c, 0x39, 0xd0 | rhs]);
-                    a.jcc(0x84, slow);
+                if let Some(call) = plan
+                    .call
+                    .as_ref()
+                    .filter(|c| (c.load..c.guard).contains(&pc))
+                {
+                    bailouts.push((slow, call.load, call.base));
+                } else {
+                    bailouts.push((slow, pc, depth));
                 }
                 depth -= 1;
-                a.bitop_result(&op, depth - 1);
+                a.checked_bitop(&op, depth - 1, depth, depth - 1, slow);
             }
             Op::Lt | Op::Le | Op::Gt | Op::Ge => {
                 // Compare as > or >= so unordered always takes the false edge.
@@ -226,12 +666,24 @@ pub(super) fn emit(
             _ => unreachable!(),
         }
     }
+    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
+    a.bytes(&(crate::jit::JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
+    a.bytes(&[0x80, 0x38, 0x00]);
+    a.jcc(0x85, interrupted);
     a.jmp(start);
+    a.bind(interrupted);
+    plan.flush(a);
+    a.jmp(pcs[jump]);
     a.bind(exit);
     plan.flush(a);
     a.jmp(pcs[jump + 1]);
 
-    // Resume at the failing bit operation, preserving earlier writes and any
+    a.bind(retry);
+    if plan.views.active() {
+        plan.flush(a);
+        a.jmp(pcs[head]);
+    }
+    // Resume at the failing operation, preserving earlier writes and any
     // partially evaluated expression above the original operand stack.
     for (label, pc, depth) in bailouts {
         a.bind(label);

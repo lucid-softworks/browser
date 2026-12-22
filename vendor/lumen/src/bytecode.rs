@@ -18,33 +18,57 @@
 //! `--tier`, or `Engine::set_tier`.
 
 mod activation;
+mod affine_loop;
+pub(crate) mod aot;
 pub(crate) mod array_destructure;
+#[cfg(lumen_jit)]
+pub(crate) mod array_fold;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
+pub(crate) mod array_search;
+mod async_inline;
 mod call_site;
 mod call_spread;
 mod captured_objects;
+#[cfg(lumen_jit)]
+pub(crate) mod closure_loop;
+#[cfg(lumen_jit)]
+pub(crate) mod closure_sum;
+pub(crate) mod local_class;
+pub(crate) mod promise_arrow;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
+#[cfg(lumen_jit)]
+pub(crate) mod field_run;
 mod for_in;
+mod initializer;
+#[cfg(lumen_jit)]
+pub(crate) mod region;
+pub(crate) use initializer::InitializerPlan;
 pub(crate) mod inline_closure;
 mod inline_frames;
 mod inlining;
 mod iterator_entry;
+#[cfg(any(target_arch = "x86_64", lumen_arm64))]
+pub(crate) mod literal_factory;
 #[cfg(test)]
 mod logical_assignment;
+pub(crate) mod map_literal;
 mod name_path;
 pub(crate) use name_path::jit::load_cached as jit_load_cached_name;
+pub(crate) use name_path::jit::probe_outer as jit_probe_outer;
 #[cfg(test)]
 mod computed_objects;
 #[cfg(test)]
 mod named_functions;
 mod object_literal;
 mod parameters;
+pub(crate) mod regexp_loop;
 #[cfg(test)]
 mod rest_parameters;
 mod switch;
+mod text;
 mod this_binding;
 mod write_strictness;
 
@@ -89,6 +113,8 @@ pub struct IcState {
     pub holder_shape: u32,
     pub slot: u32,
     pub depth: u8,
+    /// For own slots and one-hop key-checked arrays on x64 these fields encode
+    /// the short key length and bytes (see `with_short_key`).
     /// Bit 0: `mid_shape` was recorded (a `depth ≥ 2` fill whose depth-1 hop was a plain
     /// ordinary object); bit 1: `mid2_shape` too (depth 3). Flags are needed because shape id 0
     /// is a real shape (the empty object).
@@ -100,6 +126,38 @@ pub struct IcState {
     /// methods three hops from an instance; without this they'd re-walk every access). Recorded
     /// iff `mid_ok & 2`. The JIT templates handle depth ≤ 2 and route deeper hits to the helper.
     pub mid2_shape: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl IcState {
+    /// An own slot or immediate array prototype has no intermediate shapes. Use their
+    /// space for an exact key comparison, never a hash. Own names of 9–24
+    /// bytes have an additional immutable suffix cell after the four ways.
+    pub(crate) fn with_short_key(mut self, name: &str) -> Self {
+        if self.depth == 0 || self.depth == (IC_ARR_KEYCHK | 1) {
+            let bytes = name.as_bytes();
+            let len = bytes.len();
+            let (first, last) = match len {
+                2..=3 => (
+                    u16::from_le_bytes(bytes[..2].try_into().unwrap()) as u32,
+                    u16::from_le_bytes(bytes[len - 2..].try_into().unwrap()) as u32,
+                ),
+                4..=8 => (
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[len - 4..].try_into().unwrap()),
+                ),
+                9..=24 if self.depth == 0 => (
+                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                ),
+                _ => return self,
+            };
+            self.mid_ok = len as u8;
+            self.mid_shape = first;
+            self.mid2_shape = last;
+        }
+        self
+    }
 }
 
 /// Byte offsets into an [`IcState`] `Cell`, for the JIT inline templates.
@@ -132,7 +190,7 @@ pub const PROP_IC_WAYS: usize = 4;
 /// `depth < 0x80` (`IC_CREATE`/`IC_EMPTY` have the bit set but are filtered by range first).
 pub const IC_ARR_KEYCHK: u8 = 0x40;
 /// Deepest prototype hop the IC will record; hotter sites deeper than this stay on the slow path.
-pub const IC_MAX_DEPTH: u8 = 4;
+pub const IC_MAX_DEPTH: u8 = 8;
 /// `IcState::depth` marker for a property-*creation* cache (constructor `this.x = v` on a fresh
 /// shape): `recv_shape` is the shape BEFORE the insert and `mid_shape` holds the
 /// [`crate::value::proto_epoch`] at fill. A hit requires the same shape, the same receiver
@@ -175,6 +233,8 @@ pub struct NameIc {
     /// are ≥8-aligned): bit 0 = global-object mode; bit 1 = depth-1 mode, where the pointer
     /// is the current env's PARENT — the current env is this chunk's activation, whose fresh
     /// per-call pointer could never hit an exact compare (see `Chunk::name_ic_fill`).
+    /// On x64 bit 2 pins the exact child instead. Its immutable parent link
+    /// keeps the binding holder live even for a shared closure body.
     pub env: usize,
     /// Scope mode: the resolved `&Binding` within that scope's map. Global mode: shape<<32|slot.
     /// `u64` (not `usize`) so the packing is well-defined on 32-bit targets (wasm).
@@ -188,6 +248,17 @@ pub struct NameIc {
 }
 
 impl NameIc {
+    pub(crate) const EXACT_PARENT: usize = 4;
+    // An exact chain of four scopes fits four 16-bit generations in
+    // gen and act_gen. The JIT compares each against the full live u32.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const EXACT_CHAIN: usize = 6;
+
+    #[inline]
+    fn matches_child(self, raw: usize) -> bool {
+        cfg!(target_arch = "x86_64") && self.env == raw | Self::EXACT_PARENT
+    }
+
     pub const EMPTY: NameIc = NameIc {
         env: 0,
         binding: 0,
@@ -237,7 +308,7 @@ impl IcState {
 #[derive(Clone, Copy)]
 /// `repr(C)` with this field order gives the JIT call template fixed byte offsets for its
 /// inline way-1 probe: callee@0, env@8, chunk@16, code@24, global_env@32, strict@40,
-/// uses_this@41, n_params@42, n_slots@44, func@48, epoch@56 — 64-byte stride inside
+/// uses_this@41, n_params@42, n_slots@44, func@48, epoch@56 — 104-byte stride inside
 /// [`CallSite::entries`] (compile-asserted in jit.rs).
 #[repr(C)]
 pub struct CallIc {
@@ -260,8 +331,8 @@ pub struct CallIc {
     /// `Chunk::jit_frame()` at fill time: the callee frame shape without touching the chunk.
     pub n_params: u16,
     pub n_slots: u16,
-    /// Direct-call gates computed at fill: bit 0 = the chunk has NO `jit_var_force_resets`
-    /// (the asm sequence's tag-byte slot init suffices); bit 1 = the chunk needs the realm's
+    /// Direct-call gates computed at fill: bit 0 = no rest parameter to materialize;
+    /// bit 1 = the chunk needs the realm's
     /// global body pointer (the sequence requires the caller's `ctx.global_body` to be live).
     pub direct: u8,
     /// `Rc::as_ptr` of the callee's `ast::Function` (alive while the callee object is: `call`
@@ -270,6 +341,9 @@ pub struct CallIc {
     /// [`CALL_IC_EPOCH`] at fill time; a mismatch forces a re-fill (so a fresh second-stage
     /// compile of the callee replaces the cached chunk/code pointers).
     pub epoch: u32,
+    /// The pinned machine code's stack bound, in the padding before chunk_raw.
+    /// The direct entry's frame-fit guard caps this at FRAME_BUF.
+    pub max_stack: u32,
     /// `Rc::as_ptr` of the callee's chunk — what `ctx.chunk` holds (the direct-call sequence
     /// swaps it in without the RcBox-offset arithmetic a `*const Rc<Chunk>` deref would need).
     /// NULL for a NATIVE entry (see `native`) — every machine-code consumer that dereferences
@@ -278,7 +352,12 @@ pub struct CallIc {
     /// The callee machine code's entry address (`JitCode::mem`).
     pub code_mem: *const u8,
     /// The callee's pc→code-offset table data pointer (`JitCode::pc_offsets.as_ptr()`).
+    #[cfg(not(target_arch = "x86_64"))]
     pub pc_offs_ptr: *const u32,
+    // x64 resolves catch targets from the chunk on unwind, leaving this
+    // pointer slot available for a generation-guarded closure binding.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) binding: *const crate::interpreter::Binding,
     /// Native-callee entry: the builtin's fn pointer (0 = a user-function entry). A hit
     /// invokes it straight from the IC — no receiver borrow, no `Callable` dispatch, no
     /// re-probe. Identity/epoch/realm guards are exactly the user-entry ones; the callee
@@ -288,6 +367,8 @@ pub struct CallIc {
     /// Intrinsic id for a native entry the call template can inline entirely (0 = none;
     /// see `INTRINSIC_ASCII_CODE_UNIT`). Filled from the fn pointer at record time.
     pub intrinsic: u8,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) binding_gen: u32,
 }
 
 /// [`CallIc::direct`] bit 4: the callee needs an activation environment (captured locals or
@@ -297,11 +378,13 @@ pub struct CallIc {
 pub const CALL_IC_NEEDS_ENV: u8 = 16;
 
 /// The x64 callee has an additional entry that accepts numeric arguments in place.
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_os = "macos", target_os = "linux", target_os = "windows")
-))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const CALL_IC_NUMERIC: u8 = 32;
+
+#[cfg(lumen_jit)]
+pub(crate) const CALL_IC_ARRAY_LOOP: u8 = 64;
+#[cfg(lumen_x64)]
+pub(crate) const CALL_IC_GRAPH_PROBE: u8 = 128;
 
 /// `String.prototype.charCodeAt` and `codePointAt`: inline the all-ASCII receiver + exact-u32
 /// in-bounds index case to a byte load (see `crate::lstr::ASCII_HINT`).
@@ -317,9 +400,58 @@ pub const INTRINSIC_REGEXP_EXEC_DISCARD: u8 = 9;
 pub const INTRINSIC_STRING_REPLACE_DISCARD: u8 = 10;
 pub const INTRINSIC_STRING_SPLIT_DISCARD: u8 = 11;
 pub const INTRINSIC_CHAR_AT: u8 = 12;
-// IDs 13..=17 belong to collection lookup/insertion and their dedicated consuming helpers.
+pub const INTRINSIC_FROM_CHAR_CODE: u8 = 19;
+pub const INTRINSIC_STRING_CONCAT: u8 = 20;
+pub const INTRINSIC_MATH_RANDOM: u8 = 21;
+
+// IDs 13..=17 are collection operations. The JIT also reserves 18
+// for virtual arguments and 32 and above for scalar built-ins.
+fn other_intrinsic(native: usize) -> u8 {
+    #[cfg(lumen_jit)]
+    if let Some(tag) = crate::builtins::scalar::identify(native) {
+        return tag;
+    }
+    crate::builtins::collection_intrinsic(native)
+}
+
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
 
 impl CallIc {
+    /// Unlike the callee chunk's name site, each call-cache way identifies
+    /// one closure. Two closures sharing code can keep distinct live bindings.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn bind_reader(&mut self, chunk: &Chunk, env: &Env) {
+        self.binding = std::ptr::null();
+        if self.direct & CALL_IC_NUMERIC == 0 {
+            return;
+        }
+        let name = match chunk.ops.as_slice() {
+            [Op::LoadName(n, _), Op::Return, Op::ReturnUndef] => &chunk.names[*n as usize],
+            #[cfg(not(lumen_jit))]
+            _ => return,
+            #[cfg(lumen_jit)]
+            _ => {
+                let Some(plan) = chunk.closure_loop() else {
+                    return;
+                };
+                &plan.input
+            }
+        };
+        let Ok(scope) = env.try_borrow() else {
+            return;
+        };
+        if scope.with_obj.is_some() {
+            return;
+        }
+        if let Some(b) = scope.vars.get(name) {
+            if b.initialized && b.import_ref.is_none() {
+                self.binding = b;
+                self.binding_gen = scope.vars.generation();
+            }
+        }
+    }
+
     pub const EMPTY: CallIc = CallIc {
         callee: 0,
         env: std::ptr::null(),
@@ -333,11 +465,17 @@ impl CallIc {
         direct: 0,
         func: std::ptr::null(),
         epoch: 0,
+        max_stack: 0,
         chunk_raw: std::ptr::null(),
         code_mem: std::ptr::null(),
+        #[cfg(not(target_arch = "x86_64"))]
         pc_offs_ptr: std::ptr::null(),
         native: 0,
         intrinsic: 0,
+        #[cfg(target_arch = "x86_64")]
+        binding_gen: 0,
+        #[cfg(target_arch = "x86_64")]
+        binding: std::ptr::null(),
     };
 }
 
@@ -430,9 +568,11 @@ pub enum Op {
     /// guarded numeric update; misses retain the complete free-name/ToNumeric semantics.
     UpdateNameCached(u32, u32, UpdKind),
     /// Create a closure over the current environment from `Chunk::funcs[fidx]`. The second
-    /// operand names an anonymous function expression per NamedEvaluation (`names` index, or
+    /// operand names an anonymous function expression per NamedEvaluation (`consts` index, or
     /// `u32::MAX` for none).
     MakeClosure(u32, u32),
+    /// As MakeClosure, with a snapshot of one initialized for-of const.
+    MakeLoopClosure(u32, u32, u16),
     /// `++`/`--` on a local slot, done in place (no LoadLocal/Plus/Add dance). Applies ToNumeric
     /// so a BigInt slot stays a BigInt — the `Plus`-based lowering this replaces was ToNumber and
     /// wrongly threw on BigInt. The `UpdKind` says increment vs decrement and which value (old,
@@ -443,10 +583,15 @@ pub enum Op {
     /// Read a free name (resolved through the scope chain / global). Operands: name index,
     /// per-site [`NameIc`] index into `Chunk::name_caches`.
     LoadName(u32, u32),
+    /// Read in a guarded inline callee's environment. Name index, exact target,
+    /// hidden owner slot and whether to push a call receiver before the value.
+    LoadClosureName(u32, u32, u16, bool),
     StoreName(u32),
     /// [`Op::StoreName`] with a per-site generation-checked name cache.
     StoreNameCached(u32, u32),
     LoadThis,
+    /// The active named function expression, read from its physical call frame.
+    LoadCallee,
     /// Resolve lexical this at the read, preserving derived-constructor TDZ semantics.
     LoadLexicalThis,
     /// `obj.name`. First operand is the name index; second is the per-site inline-cache index into
@@ -471,7 +616,7 @@ pub enum Op {
     /// Template-literal substitution: ToString (string hint) on the top of the stack.
     ToStr,
     /// `for…of` prologue: pops the iterable, pushes the iterator object then its `next` method
-    /// (GetIterator with the sync hint, via the interpreter's own helper).
+    /// or a deferred index/array pair in the same two adjacent slots.
     GetIter,
     /// Snapshot for-in keys with the interpreter's enumeration rules.
     ForInKeys,
@@ -492,6 +637,8 @@ pub enum Op {
     /// stack (peeked, not popped) is null/undefined — GetProp's own nullish error has a
     /// different message, and the check must run before any property read.
     DestructureGuard,
+    /// Copy remaining own enumerable properties after the named bindings.
+    ObjectRest(u16),
     /// Array-destructuring prologue: pops the iterable and walks the iterator protocol for `n`
     /// pattern elements (undefined once exhausted; IteratorClose when the pattern didn't drain
     /// it), pushing the `n` element values (last element on top — the stores emit in reverse,
@@ -499,6 +646,8 @@ pub enum Op {
     /// ident/hole elements only: a nested pattern's own reads would interleave with the
     /// iterator steps in the wrong order.
     DestructureArr(u16),
+    /// Discarded [a,b] = [left,right]. Both operands are evaluated before any store.
+    AssignPair(u16, u16),
     /// `delete obj.name` (pops obj, pushes the bool result). Operands: name index and the
     /// *function's* strictness — the oracle's `self.strict` is not maintained across direct
     /// JIT→JIT call sequences, so it travels in the op.
@@ -617,6 +766,8 @@ pub enum Op {
     /// JS RegExp object while `Interp::regexp_programs` shares the immutable compiled matcher.
     MakeRegExp(u32, u32),
     MakeArray(u16),
+    /// Fresh array sharing immutable primitive slots until its first mutation.
+    MakeConstArray(u32),
     /// Append one value, or exhaust one iterable, into a fresh private array literal.
     ArrayLiteralAppend(bool),
     /// Append a run of already-evaluated items without invoking the iterator protocol.
@@ -626,12 +777,19 @@ pub enum Op {
     /// Consume a fresh literal object, a pre-coerced key, and a value. Define an own data
     /// property without invoking setters; the flag requests anonymous-function name inference.
     DefineLiteralData(bool),
+    /// Consume a literal and its key, capturing the literal as the method's home object.
+    DefineLiteralMethod(u32, MemberKind),
+    /// Copy enumerable own properties into a fresh literal, leaving it on the stack.
+    SpreadLiteral,
     Throw,
     Return,
     ReturnUndef,
     /// `await expr`: suspend the async body, handing the popped operand to the driver; on resume the
     /// settled value is pushed back (or a rejection is thrown). Only emitted for async functions.
     Await,
+    /// `yield expr` (sync generators only): suspend, handing the popped operand to the driver as
+    /// the iterator value; on resume the sent value is pushed back (or a throw is injected).
+    Yield,
     /// Enter a `try` region: register a handler that, on a throw anywhere in the region, unwinds the
     /// stack and jumps to the operand (the catch pc, with the exception pushed).
     PushHandler(u32),
@@ -660,9 +818,16 @@ pub(crate) enum CapInit {
 }
 
 pub struct Chunk {
+    #[cfg(lumen_jit)]
+    pub(crate) aot_native: Option<aot::Native>,
+    affine_loops: Box<[affine_loop::Plan]>,
+    text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
     consts: Vec<Value>,
+    array_templates: Vec<crate::value::Props>,
+    rest_exclusions: Vec<Box<[String]>>,
+    string_adds: std::cell::RefCell<Option<Box<[Option<StringAdd>; 4]>>>,
     names: Vec<Rc<str>>,
     n_slots: usize,
     /// Slot names, for TDZ ReferenceError messages.
@@ -675,16 +840,13 @@ pub struct Chunk {
     /// parameterless synchronous functions for now, avoiding mapped-parameter aliasing while
     /// covering common variadic helpers.
     arguments_slot: Option<u16>,
-    /// Slots reset to undefined after parameter seeding (the tree-walker's `for`-head var
-    /// hoisting overwrites same-named params; replicated bug-for-bug — it is the oracle).
-    var_force_resets: Vec<u16>,
     uses_this: bool,
     /// Distinct `this.name = …` stores before the body's first control-flow split, capped small.
     /// `new` uses this to reserve the instance property vector exactly once; it costs no bytes
     /// per object and avoids retaining geometric-growth slack.
     instance_capacity_hint: u8,
-    /// Field count learned from a structurally proven `initialize.apply(this, arguments)`
-    /// forwarder. Once set it is as stable as the immutable forwarding/initializer chunks.
+    /// Allocation hint from an initializer forwarder or a completed constructor
+    /// with conditional stores. Never used to infer the actual shape or field count.
     forwarded_capacity_hint: std::cell::Cell<u8>,
     /// Inner function templates for `MakeClosure`.
     funcs: Vec<Rc<Function>>,
@@ -706,7 +868,7 @@ pub struct Chunk {
     /// One [`NameIc`] slot per free-name op (`LoadName`/`LoadNameForCall`), persisting across
     /// calls like `caches`.
     name_caches: Vec<std::cell::Cell<NameIc>>,
-    name_paths: Vec<std::cell::RefCell<Option<name_path::NamePath>>>,
+    name_paths: Vec<std::cell::RefCell<Option<name_path::CachedPath>>>,
     iterator_entry_feedback: Option<Box<iterator_entry::Feedback>>,
     /// Weak handles pinning each name cache's scope allocation (parallel to `name_caches`), so
     /// the cached raw `env` pointer can never be recycled into a different scope while cached.
@@ -717,7 +879,7 @@ pub struct Chunk {
     /// before using it, so ordinary assignment needs no invalidation. Split validity/bits keeps
     /// this at nine bytes per site rather than padding a feedback struct to sixteen.
     name_num_bits: Vec<std::cell::Cell<u64>>,
-    name_num_valid: Vec<std::cell::Cell<bool>>,
+    name_feedback: Vec<std::cell::Cell<NameFeedback>>,
     /// Captured-binding cache keyed by the chunk's interned-name index. Unlike a free-name cache,
     /// this always resolves in the current activation; a weak pin keeps its raw scope pointer
     /// ABA-safe until a fresh/recursive activation refills the entry.
@@ -725,19 +887,36 @@ pub struct Chunk {
     cap_pins: std::cell::RefCell<
         Vec<Option<std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope>>>>,
     >,
-    /// Parsed straight-line initializer body (`this.x = arg` with optional truthy defaults).
+    /// Complete field initialization plan, shared by direct and forwarded construction.
     initializer_plan: std::cell::OnceCell<Option<InitializerPlan>>,
-    /// Complete creation-shape chain for an exact straight-line constructor, keyed by the live
-    /// prototype epoch/identity and fresh receiver shape.
-    simple_constructor_shapes: std::cell::Cell<InitializerShapes>,
-    /// Parsed exact straight-line constructor fields; immutable bytecode makes this a one-time
-    /// structural decision rather than work repeated by every `new`.
-    simple_constructor_plan: std::cell::OnceCell<Option<Vec<InitializerField>>>,
+    #[cfg(lumen_jit)]
+    regions: std::cell::RefCell<Vec<region::Site>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
+    #[cfg(lumen_jit)]
+    virtual_arguments: std::cell::OnceCell<Option<u16>>,
     /// Immutable callable metadata behind a warmed forwarding constructor. Observable
     /// properties are still IC-validated on every construction before this cache is used.
-    arguments_forwarder_runtime: std::cell::RefCell<Option<ForwarderRuntime>>,
+    arguments_forwarder_runtime: std::cell::RefCell<Vec<ForwarderRuntime>>,
+    #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+    literal_program: literal_factory::Cache,
+    #[cfg(lumen_jit)]
+    pub(crate) array_fold: Option<Box<array_fold::Plan>>,
+    #[cfg(lumen_jit)]
+    closure_loop: std::cell::OnceCell<Option<Box<closure_loop::Plan>>>,
+    #[cfg(lumen_arm64)]
+    pub(crate) closure_sum: std::cell::OnceCell<Option<closure_sum::Plan>>,
+    #[cfg(lumen_jit)]
+    pub(crate) private_graph:
+        std::cell::OnceCell<Option<Box<crate::jit::kernels::graph::private::Code>>>,
+    #[cfg(lumen_jit)]
+    pub(crate) graph_code: std::cell::OnceCell<Box<crate::jit::kernels::graph::Code>>,
+    #[cfg(lumen_jit)]
+    pub(crate) output_traces: std::cell::RefCell<crate::jit::kernels::trace::Cache>,
+    #[cfg(lumen_jit)]
+    pub(crate) bigint_plans: std::cell::OnceCell<Box<[crate::jit::kernels::bigint_loop::Plan]>>,
+    #[cfg(lumen_jit)]
+    pub(crate) numeric_trace: std::cell::OnceCell<Option<Box<crate::jit::kernels::trace::Code>>>,
     /// Compiled matcher per RegExp-literal bytecode pc. Literal evaluation still allocates a
     /// fresh JS wrapper and `lastIndex`; only immutable source/flags compilation is shared.
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
@@ -756,6 +935,10 @@ pub struct Chunk {
     /// Guard data for speculatively inlined call sites (`Op::InlineGuard` indexes this).
     inline_targets: Vec<InlineTarget>,
     inline_frames: Option<inline_frames::Locations>,
+    /// Allow one bytecode invocation to populate field feedback before
+    /// the x64 compiler snapshots inline caches.
+    #[cfg(lumen_x64)]
+    pub(crate) field_warmup: std::cell::Cell<bool>,
     /// Machine-code runs of this chunk (the [`plan_inlines`] trigger counts these).
     pub(crate) jit_runs: std::cell::Cell<u32>,
     /// Whether the one-shot inline recompile has been attempted for this chunk.
@@ -771,114 +954,23 @@ pub struct Chunk {
     pub(crate) jit: std::cell::OnceCell<Option<Rc<crate::jit::JitCode>>>,
 }
 
-/// Borrowed description of a constructor whose complete body is a sequence of unique
-/// parameter-to-`this` stores followed by implicit return.
-pub(crate) struct SimpleConstructor<'a> {
-    chunk: &'a Chunk,
-    fields: &'a [InitializerField],
-}
-
-pub(crate) struct InitializerPlan {
-    fields: Vec<InitializerField>,
-    shapes: std::cell::Cell<InitializerShapes>,
-}
-
-struct InitializerField {
-    slot: u16,
-    default: Option<u32>,
-    name: u32,
-    cache: u32,
-}
+type PropertySite<'a> = (&'a Rc<str>, &'a std::cell::Cell<IcState>);
 
 #[derive(Clone, Copy)]
 struct ArgumentsForwarder {
     initializer: u32,
+    apply: u32,
     initializer_cache: u32,
     apply_cache: u32,
 }
 
 struct ForwarderRuntime {
-    initializer: usize,
+    proto_hint: usize,
+    init_path: IcState,
+    apply_path: IcState,
     apply: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     pin: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     chunk: Rc<Chunk>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct InitializerShapes {
-    epoch: u32,
-    proto: usize,
-    start: u32,
-    len: u8,
-    transitions: [u32; 16],
-}
-
-impl InitializerPlan {
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.fields.len()
-    }
-
-    pub(crate) fn cached_shapes(&self, epoch: u32, proto: usize, start: u32) -> Option<[u32; 16]> {
-        let cached = self.shapes.get();
-        (cached.epoch == epoch
-            && cached.proto == proto
-            && cached.start == start
-            && cached.len as usize == self.fields.len())
-        .then_some(cached.transitions)
-    }
-
-    pub(crate) fn cache_shapes(&self, epoch: u32, proto: usize, start: u32, values: &[u32]) {
-        debug_assert!(values.len() <= 16);
-        let mut transitions = [0; 16];
-        transitions[..values.len()].copy_from_slice(values);
-        self.shapes.set(InitializerShapes {
-            epoch,
-            proto,
-            start,
-            len: values.len() as u8,
-            transitions,
-        });
-    }
-}
-
-impl SimpleConstructor<'_> {
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.fields.len()
-    }
-
-    #[inline(always)]
-    pub(crate) fn field(&self, index: usize) -> (usize, &Rc<str>, &std::cell::Cell<IcState>) {
-        let field = &self.fields[index];
-        (
-            field.slot as usize,
-            &self.chunk.names[field.name as usize],
-            &self.chunk.caches[field.cache as usize],
-        )
-    }
-
-    pub(crate) fn cached_shapes(&self, epoch: u32, proto: usize, start: u32) -> Option<[u32; 16]> {
-        let cached = self.chunk.simple_constructor_shapes.get();
-        (cached.epoch == epoch
-            && cached.proto == proto
-            && cached.start == start
-            && cached.len as usize == self.fields.len())
-        .then_some(cached.transitions)
-    }
-
-    pub(crate) fn cache_shapes(&self, epoch: u32, proto: usize, start: u32, values: &[u32]) {
-        debug_assert!(values.len() <= 16);
-        let mut transitions = [0; 16];
-        transitions[..values.len()].copy_from_slice(values);
-        self.chunk.simple_constructor_shapes.set(InitializerShapes {
-            epoch,
-            proto,
-            start,
-            len: values.len() as u8,
-            transitions,
-        });
-    }
 }
 
 impl Chunk {
@@ -909,15 +1001,22 @@ impl Chunk {
     }
 
     #[inline]
-    fn record_name_number(&self, cache: usize, value: &Value) {
+    fn record_name(&self, i: &Interp, cache: usize, value: &Value) {
         if let Value::Num(n) = value {
             if !n.is_nan() {
                 self.name_num_bits[cache].set(n.to_bits());
-                self.name_num_valid[cache].set(true);
+                self.name_feedback[cache].set(NameFeedback::Number);
                 return;
             }
         }
-        self.name_num_valid[cache].set(false);
+        #[cfg(target_arch = "x86_64")]
+        if let Value::Obj(obj) = value {
+            if let Some(view) = i.typed_arrays.get(&(Rc::as_ptr(obj) as usize)) {
+                self.name_feedback[cache].set(NameFeedback::View(view.kind));
+                return;
+            }
+        }
+        self.name_feedback[cache].set(NameFeedback::Empty);
     }
 
     /// Whether the body (or an inner arrow chain) reads `this`, so the caller must bind it.
@@ -1012,29 +1111,34 @@ struct CaptureScan {
     /// Declared-name scopes, innermost last, each tagged with the function-nesting depth it
     /// belongs to (0 = the function being compiled) and its push serial.
     scopes: Vec<(FastSet<String>, u32, u32)>,
-    /// The outer named function expression can omit its private self environment only if
-    /// no reference uses this spelling. Shadowed references conservatively keep the fallback.
+    /// Track uses of the private name separately from parameters and declarations
+    /// that shadow it. Only an uncaptured, unshadowed self binding gets a slot.
     self_name: Option<String>,
     self_referenced: bool,
+    self_shadowed: bool,
+    self_tail: bool,
     fn_depth: u32,
     /// Names resolving from depth > 0 to a depth-0 scope.
     captured: FastSet<String>,
     /// Names declared by a depth-0 scope that is NOT the function's top scope (block lexicals,
     /// for-head lexicals, catch params). If one of these is captured, per-block binding
     /// freshness matters — unless the name qualifies for activation homing (see
-    /// `homable_inner_lets`), the caller bails.
+    /// `candidates`), the caller bails.
     depth0_inner_decls: FastSet<String>,
-    /// Activation-homing candidates: a plain `let` declared by a once-per-call depth-0 scope
+    /// Activation-homing candidates: a `let` or `const` declared by a once-per-call depth-0 scope
     /// (a block/switch outside every loop — freshness never matters) with no ENCLOSING
     /// declaration of the same name (an enclosing slot would wrongly shadow the env binding
-    /// inside the block), keyed name → declaring scope serial. Same-name declarations nested
-    /// INSIDE the candidate's scope are fine (their slots shadow the env binding correctly);
+    /// inside the block). Store the declaring scope serial and constness. Declarations nested
+    /// inside the candidate's scope are fine (their slots shadow the env binding correctly);
     /// any other same-name declaration poisons the entry. At the end a candidate homes only
     /// if every capture of the name resolved through ITS scope (see `captured_serials`) and
     /// the name was never a free/global reference.
-    candidates: FastMap<String, u32>,
+    candidates: FastMap<String, (u32, bool)>,
+    // Sibling const heads may reuse a spelling. Each loop creates its
+    // own per-iteration binding, so their captures need not share a slot.
+    const_heads: FastMap<String, Vec<u32>>,
     /// Names that ever entered (or were disqualified from) candidacy — a second same-name
-    /// once-per-call `let` cannot home (both would map to ONE activation binding).
+    /// once-per-call lexical cannot home (both would map to ONE activation binding).
     ever_candidates: FastSet<String>,
     /// For candidate names: the scope serials their captures resolved through.
     captured_serials: FastMap<String, FastSet<u32>>,
@@ -1053,25 +1157,31 @@ struct CaptureScan {
 
 /// Collect every binding a `Pattern` introduces.
 fn pat_idents(p: &Pattern, out: &mut FastSet<String>) {
+    visit_pattern_names(p, &mut |name| {
+        out.insert(name.clone());
+    });
+}
+
+fn visit_pattern_names(p: &Pattern, visit: &mut impl FnMut(&String)) {
     match p {
         Pattern::Ident(n) => {
-            out.insert(n.clone());
+            visit(n);
         }
         Pattern::Array(elems) => {
             for e in elems {
                 match e {
                     ArrayPatElem::Hole => {}
-                    ArrayPatElem::Elem { pattern, .. } => pat_idents(pattern, out),
-                    ArrayPatElem::Rest(p) => pat_idents(p, out),
+                    ArrayPatElem::Elem { pattern, .. } => visit_pattern_names(pattern, visit),
+                    ArrayPatElem::Rest(p) => visit_pattern_names(p, visit),
                 }
             }
         }
         Pattern::Object(o) => {
             for pr in &o.props {
-                pat_idents(&pr.value, out);
+                visit_pattern_names(&pr.value, visit);
             }
             if let Some(r) = &o.rest {
-                out.insert(r.clone());
+                visit(r);
             }
         }
         Pattern::Member(_) => {}
@@ -1168,16 +1278,27 @@ fn hoisted_vars_stmt(s: &Stmt, top: bool, strict: bool, out: &mut FastSet<String
 }
 
 impl CaptureScan {
-    /// Analyze `func`, returning (captured names, inner-arrow-reads-this) or `None` to bail.
-    fn run(func: &Function) -> Option<(FastSet<String>, bool, Vec<String>)> {
+    /// Collect captures, lexical this, block bindings and the need for a self slot.
+    fn run(
+        func: &Function,
+    ) -> Option<(
+        FastSet<String>,
+        bool,
+        Vec<(String, bool)>,
+        bool,
+        FastSet<String>,
+    )> {
         let mut sc = CaptureScan {
             scopes: Vec::new(),
             self_name: func.is_fn_expr.then(|| func.name.clone()).flatten(),
             self_referenced: false,
+            self_shadowed: false,
+            self_tail: false,
             fn_depth: 0,
             captured: Default::default(),
             depth0_inner_decls: Default::default(),
             candidates: Default::default(),
+            const_heads: Default::default(),
             ever_candidates: Default::default(),
             captured_serials: Default::default(),
             free_refs: Default::default(),
@@ -1187,11 +1308,16 @@ impl CaptureScan {
             arrow_path: vec![func.is_arrow],
         };
         sc.fn_body(func)?;
-        if sc.self_referenced {
-            log_bail(
-                "fn",
-                "named function expression references its self binding",
-            );
+        // A read-only self binding can live in a local. Captures need a real
+        // environment, and defaults run before the normal body prologue.
+        if sc.self_referenced
+            && (sc.self_shadowed
+                || (func.is_strict && sc.self_tail)
+                || func.is_async
+                || func.is_arrow
+                || func.params.iter().any(|p| p.default.is_some())
+                || sc.captured.contains(func.name.as_ref()?))
+        {
             return None;
         }
         // A captured name declared by an inner depth-0 scope needs per-block freshness —
@@ -1199,52 +1325,69 @@ impl CaptureScan {
         // capture through any other binding — a for-of head, another block — captured a
         // DIFFERENT binding, which one activation slot can't express), which the compiler
         // homes activation-wide instead.
-        let mut homed: Vec<String> = Vec::new();
+        let mut homed = Vec::new();
+        let mut loop_consts = FastSet::default();
         for n in &sc.captured {
             if sc.depth0_inner_decls.contains(n) {
-                let ok = sc.candidates.get(n).is_some_and(|cs| {
-                    !sc.free_refs.contains(n)
-                        && sc
-                            .captured_serials
-                            .get(n)
-                            .is_some_and(|set| set.len() == 1 && set.contains(cs))
-                });
+                // All captures must belong to eligible, disjoint loop heads.
+                // Other declarations invalidate the recorded list in push_scope.
+                if !sc.free_refs.contains(n)
+                    && sc.const_heads.get(n).is_some_and(|heads| {
+                        sc.captured_serials.get(n).is_some_and(|set| {
+                            set.iter().all(|serial| heads.binary_search(serial).is_ok())
+                        })
+                    })
+                {
+                    loop_consts.insert(n.clone());
+                    continue;
+                }
+                let &(serial, is_const) = sc.candidates.get(n)?;
+                let ok = !sc.free_refs.contains(n)
+                    && sc
+                        .captured_serials
+                        .get(n)
+                        .is_some_and(|set| set.len() == 1 && set.contains(&serial));
                 if !ok {
                     return None;
                 }
-                homed.push(n.clone());
+                homed.push((n.clone(), is_const));
             }
         }
         // Homed names leave `captured`: the remaining consumers (param/var/body-lexical
         // homing, the for-of gates) concern OTHER bindings of the name, and any same-name
         // binding that could conflict already poisoned candidacy above.
-        for n in &homed {
+        for n in homed.iter().map(|(name, _)| name).chain(&loop_consts) {
             sc.captured.remove(n);
         }
         homed.sort(); // deterministic cap_init order
-        Some((sc.captured, sc.env_this, homed))
+        Some((
+            sc.captured,
+            sc.env_this,
+            homed,
+            sc.self_referenced,
+            loop_consts,
+        ))
     }
 
     fn push_scope(&mut self, names: FastSet<String>) {
-        self.push_scope_lets(names, Default::default());
+        self.push_scope_lexicals(names, Default::default());
     }
 
-    /// Like [`CaptureScan::push_scope`]; `lets` is the subset of `names` declared by plain
-    /// `let`s, which qualify for activation homing when the scope runs at most once per call
-    /// (outside every loop) and the name is unique/unambiguous (see `homable_inner_lets`).
-    fn push_scope_lets(&mut self, names: FastSet<String>, lets: FastSet<String>) {
+    /// Eligible block bindings carry their constness into the activation.
+    fn push_scope_lexicals(&mut self, names: FastSet<String>, eligible: FastMap<String, bool>) {
         let serial = self.next_serial;
         self.next_serial += 1;
         if self.fn_depth == 0 && !self.scopes.is_empty() {
             for n in &names {
+                self.const_heads.remove(n);
                 self.depth0_inner_decls.insert(n.clone());
                 let enclosed = self.scopes.iter().any(|(s, _, _)| s.contains(n));
                 if self.loop_depth == 0
-                    && lets.contains(n)
+                    && eligible.contains_key(n)
                     && !enclosed
                     && self.ever_candidates.insert(n.clone())
                 {
-                    self.candidates.insert(n.clone(), serial);
+                    self.candidates.insert(n.clone(), (serial, eligible[n]));
                 } else {
                     // A non-qualifying declaration doesn't poison an existing candidate: a
                     // later same-name SLOT declaration (nested or sibling) shadows the env
@@ -1274,21 +1417,34 @@ impl CaptureScan {
         if !func.is_arrow {
             names.insert("arguments".to_string());
         }
-        if func.is_fn_expr {
-            if let Some(n) = &func.name {
-                names.insert(n.clone());
+        // An inner function's parameter expressions can capture our locals
+        // even if that function stays interpreted. Scan them before its body
+        // declarations enter scope, matching the separate parameter environment.
+        if self.fn_depth > 0 && crate::interpreter::params_have_expr(&func.params) {
+            if let Some(name) = func.name.as_ref().filter(|_| func.is_fn_expr) {
+                names.insert(name.clone());
             }
+            self.push_scope(names);
+            self.parameter_exprs(func)?;
+            names = self.scopes.pop()?.0;
         }
         if !hoisted_vars(&func.body, true, func.is_strict, &mut names) {
             return None;
         }
         self.declare_lexicals(&func.body, &mut names);
-        self.push_scope(names);
-        // Parameter defaults evaluate in the function scope.
-        for p in &func.params {
-            if let Some(d) = &p.default {
-                self.expr(d)?;
+        if func.is_fn_expr {
+            if let Some(n) = &func.name {
+                if !names.insert(n.clone()) && self.fn_depth == 0 {
+                    self.self_shadowed = true;
+                }
             }
+        }
+        if self.fn_depth == 0 && !parameters::object_defaults_safe(func, &names) {
+            return None;
+        }
+        self.push_scope(names);
+        if self.fn_depth == 0 {
+            self.parameter_exprs(func)?;
         }
         for s in &func.body {
             self.stmt(s)?;
@@ -1297,38 +1453,40 @@ impl CaptureScan {
         Some(())
     }
 
-    /// Add a statement list's block-scoped declarations (let/const/class, strict block functions).
-    /// `lets` (when wanted) additionally collects the plain-`let` names — the only kind that
-    /// qualifies for activation homing when captured (see `homable_inner_lets`).
-    fn declare_lexicals(&self, stmts: &[Stmt], out: &mut FastSet<String>) {
-        self.declare_lexicals_lets(stmts, out, &mut Default::default());
+    fn parameter_exprs(&mut self, func: &Function) -> Option<()> {
+        for p in &func.params {
+            self.pat_decl_exprs(&p.pattern)?;
+            if let Some(d) = &p.default {
+                self.expr(d)?;
+            }
+        }
+        Some(())
     }
 
-    fn declare_lexicals_lets(
+    /// Add a statement list's block-scoped declarations (let/const/class, strict block functions).
+    fn declare_lexicals(&self, stmts: &[Stmt], out: &mut FastSet<String>) {
+        self.collect_lexicals(stmts, out, &mut Default::default());
+    }
+
+    fn collect_lexicals(
         &self,
         stmts: &[Stmt],
         out: &mut FastSet<String>,
-        lets: &mut FastSet<String>,
+        eligible: &mut FastMap<String, bool>,
     ) {
         for s in stmts {
             match s {
-                Stmt::VarDecl {
-                    kind: DeclKind::Let | DeclKind::Const | DeclKind::Using | DeclKind::AwaitUsing,
-                    decls,
-                } => {
-                    if matches!(
-                        s,
-                        Stmt::VarDecl {
-                            kind: DeclKind::Let,
-                            ..
-                        }
-                    ) {
-                        for (p, _) in decls {
-                            pat_idents(p, lets);
-                        }
-                    }
-                    for (p, _) in decls {
-                        pat_idents(p, out);
+                Stmt::VarDecl { kind, decls } if !matches!(kind, DeclKind::Var) => {
+                    let can_home = self.fn_depth == 0
+                        && self.loop_depth == 0
+                        && matches!(kind, DeclKind::Let | DeclKind::Const);
+                    for (pattern, _) in decls {
+                        visit_pattern_names(pattern, &mut |name| {
+                            out.insert(name.clone());
+                            if can_home {
+                                eligible.insert(name.clone(), matches!(kind, DeclKind::Const));
+                            }
+                        });
                     }
                 }
                 Stmt::ClassDecl(c) => {
@@ -1351,9 +1509,9 @@ impl CaptureScan {
 
     fn block(&mut self, stmts: &[Stmt]) -> Option<()> {
         let mut names = FastSet::default();
-        let mut lets = FastSet::default();
-        self.declare_lexicals_lets(stmts, &mut names, &mut lets);
-        self.push_scope_lets(names, lets);
+        let mut eligible = FastMap::default();
+        self.collect_lexicals(stmts, &mut names, &mut eligible);
+        self.push_scope_lexicals(names, eligible);
         for s in stmts {
             self.stmt(s)?;
         }
@@ -1475,6 +1633,20 @@ impl CaptureScan {
             Stmt::FuncDecl(f) => self.inner_fn(f),
             Stmt::Return(e) => {
                 if let Some(e) = e {
+                    // Strict tail calls rely on the interpreter trampoline.
+                    // Include every expression form that eval_return_expr
+                    // can descend into, even for an indirect call.
+                    if self.fn_depth == 0 && self.self_name.is_some() {
+                        self.self_tail |= matches!(
+                            e,
+                            Expr::Call { .. }
+                                | Expr::TaggedTemplate { .. }
+                                | Expr::Cond { .. }
+                                | Expr::Logical { .. }
+                                | Expr::Seq(_)
+                                | Expr::Paren(_)
+                        );
+                    }
                     self.expr(e)?;
                 }
                 Some(())
@@ -1552,6 +1724,7 @@ impl CaptureScan {
                 left,
                 right,
                 body,
+                of,
                 ..
             } => {
                 self.expr(right)?;
@@ -1566,7 +1739,27 @@ impl CaptureScan {
                     None => {}
                 }
                 self.loop_depth += 1;
+                let candidate = match left.as_ref() {
+                    Pattern::Ident(name)
+                        if *of
+                            && self.fn_depth == 0
+                            && matches!(decl, Some(DeclKind::Const))
+                            && (!self.ever_candidates.contains(name)
+                                || self.const_heads.contains_key(name))
+                            && !self.scopes.iter().any(|(s, _, _)| s.contains(name)) =>
+                    {
+                        // Save previously validated siblings across push_scope,
+                        // which invalidates any same-name declaration by default.
+                        Some((name, self.const_heads.remove(name).unwrap_or_default()))
+                    }
+                    _ => None,
+                };
+                let serial = self.next_serial;
                 self.push_scope(names);
+                if let Some((name, mut heads)) = candidate {
+                    heads.push(serial);
+                    self.const_heads.insert(name.clone(), heads);
+                }
                 let r = (|| {
                     if decl.is_none() {
                         self.pat_targets(left)?;
@@ -1613,11 +1806,11 @@ impl CaptureScan {
             Stmt::Switch { disc, cases } => {
                 self.expr(disc)?;
                 let mut names = FastSet::default();
-                let mut lets = FastSet::default();
+                let mut eligible = FastMap::default();
                 for c in cases {
-                    self.declare_lexicals_lets(&c.body, &mut names, &mut lets);
+                    self.collect_lexicals(&c.body, &mut names, &mut eligible);
                 }
-                self.push_scope_lets(names, lets);
+                self.push_scope_lexicals(names, eligible);
                 let r = (|| {
                     for c in cases {
                         if let Some(t) = &c.test {
@@ -1700,10 +1893,10 @@ impl CaptureScan {
             | Expr::Null
             | Expr::Undefined
             | Expr::Regex { .. }
-            | Expr::Super
             | Expr::NewTarget
             | Expr::ImportMeta => Some(()),
-            Expr::This => {
+            Expr::This | Expr::Super => {
+                // A super property also uses the lexical receiver, even without explicit this.
                 // `this` read through an unbroken arrow chain from the outer function observes
                 // the outer `this` — the activation must carry it.
                 if self.fn_depth > 0 && self.arrow_path[1..].iter().all(|a| *a) {
@@ -1728,12 +1921,14 @@ impl CaptureScan {
                 Some(())
             }
             Expr::Object(props) => {
-                // Own object literals with non-data properties cannot be lowered by
+                // Cover and prototype setter forms cannot be lowered by
                 // object_literal. Avoid analyzing their nested closures only to discard
                 // that work during lowering. Inner functions still need the full capture
                 // walk: the enclosing function can compile while those bodies interpret.
                 if self.fn_depth == 0
-                    && props.iter().any(|p| !matches!(p, PropDef::KeyValue { .. }))
+                    && props
+                        .iter()
+                        .any(|p| matches!(p, PropDef::Cover { .. } | PropDef::Proto(_)))
                 {
                     return None;
                 }
@@ -1851,6 +2046,23 @@ pub fn compile(func: &Function) -> Option<Rc<Chunk>> {
     compile_inner(func, &Default::default(), None)
 }
 
+thread_local! {
+    /// Set only by [`compile_generator`]: generator chunks must never reach `func.code`, where
+    /// ordinary call paths and call caches would run the body synchronously.
+    static GENERATOR_COMPILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Compile a sync generator body for [`VmCoro`]. The caller owns the result (side table).
+pub(crate) fn compile_generator(func: &Function) -> Option<Rc<Chunk>> {
+    if !func.is_generator || func.is_async {
+        return None;
+    }
+    GENERATOR_COMPILE.with(|g| g.set(true));
+    let chunk = compile_inner(func, &Default::default(), None);
+    GENERATOR_COMPILE.with(|g| g.set(false));
+    chunk
+}
+
 /// Second-stage compile: same as [`compile`], with hot monomorphic callees from `plan` spliced
 /// inline at their call sites (guarded; see [`plan_inlines`]).
 pub(crate) fn compile_with_inlines(
@@ -1890,7 +2102,15 @@ fn property_cache_seeds(chunk: &Chunk) -> Vec<(Rc<str>, [IcState; PROP_IC_WAYS])
 }
 
 type NamePin = Option<std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope>>>;
-type NameSeed = (Rc<str>, NameIc, NamePin, Option<u64>);
+// Hints alone never authorize a load. Code checks the current receiver,
+// element kind and bounds, or checks the current Number bits.
+#[derive(Clone, Copy)]
+enum NameFeedback {
+    Empty,
+    Number,
+    View(crate::value::TaKind),
+}
+type NameSeed = (Rc<str>, NameIc, NamePin, NameFeedback, u64);
 type CallPin = std::rc::Weak<std::cell::RefCell<crate::value::Object>>;
 
 struct CallSeed {
@@ -1912,14 +2132,12 @@ fn name_cache_seeds(chunk: &Chunk) -> Vec<NameSeed> {
                 | Op::UpdateNameCached(n, c, _) => (n, c as usize),
                 _ => return None,
             };
-            let number = chunk.name_num_valid[cache]
-                .get()
-                .then(|| chunk.name_num_bits[cache].get());
             Some((
                 chunk.names[name as usize].clone(),
                 chunk.name_caches[cache].get(),
                 pins[cache].clone(),
-                number,
+                chunk.name_feedback[cache].get(),
+                chunk.name_num_bits[cache].get(),
             ))
         })
         .collect()
@@ -1970,19 +2188,43 @@ fn compile_inner(
 ) -> Option<Rc<Chunk>> {
     // Reject unsupported signatures before walking the body or analyzing nested captures.
     // These checks do not depend on either analysis.
-    if func.is_generator {
+    if func.is_generator && (func.is_async || !GENERATOR_COMPILE.with(|g| g.get())) {
         log_bail("fn", "generator");
         return None;
     }
+    let mut has_rest_or_ident_default = false;
+    let mut has_objects = false;
     for (k, p) in func.params.iter().enumerate() {
         if p.rest && (k + 1 != func.params.len() || p.default.is_some()) {
             log_bail("params", "invalid rest parameter layout");
             return None;
         }
-        if !matches!(&p.pattern, Pattern::Ident(_)) {
-            log_bail("params", "destructuring parameter");
-            return None;
+        has_rest_or_ident_default |=
+            p.rest || (p.default.is_some() && matches!(p.pattern, Pattern::Ident(_)));
+        match &p.pattern {
+            Pattern::Ident(_) => {}
+            Pattern::Object(obj)
+                if !func.is_async
+                    && obj.rest.is_none()
+                    && obj.props.iter().all(|field| {
+                        matches!(field.key, PropKey::Ident(_) | PropKey::Str(_))
+                            && matches!(&field.value,Pattern::Ident(n) if n!="arguments")
+                    }) =>
+            {
+                has_objects = true
+            }
+            _ => {
+                log_bail("params", "destructuring parameter");
+                return None;
+            }
         }
+    }
+    if has_objects && has_rest_or_ident_default {
+        log_bail(
+            "params",
+            "object pattern with rest or identifier initializer",
+        );
+        return None;
     }
     // Body facts the scanner already knows: `new.target` is an observation channel into the
     // activation that slots do not provide; `arguments` in an arrow is a free variable
@@ -2001,7 +2243,8 @@ fn compile_inner(
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
     // env), and whether an inner arrow chain reads `this`. `None` = unanalyzable — bail.
-    let Some((captured, env_this, block_lets)) = CaptureScan::run(func) else {
+    let Some((captured, env_this, block_lexicals, bind_self, loop_consts)) = CaptureScan::run(func)
+    else {
         if tier_logging() {
             let head: String = func
                 .source
@@ -2030,6 +2273,7 @@ fn compile_inner(
     }
 
     let mut c = Compiler {
+        loop_consts,
         // Arrows forward the enclosing binding through their scope chain. They must not
         // synthesize a new this binding for nested arrows, especially before super().
         env_this: env_this && !func.is_arrow,
@@ -2052,24 +2296,25 @@ fn compile_inner(
         c.scope_bind("arguments", slot, false);
         c.arguments_slot = Some(slot);
     }
-    // Captured once-per-call block `let`s home in the activation (TDZ from entry, initialized
+    // Captured once-per-call block lexicals home in the activation (TDZ from entry, initialized
     // by the declaring block's own StoreCapInit); CaptureScan proved no enclosing same-name
     // declaration and block-resolved references only, so the function-flat env map is
     // faithful (nested same-name declarations shadow it through their slots).
-    for name in &block_lets {
+    for (name, is_const) in &block_lexicals {
         c.cap_inits
-            .push(CapInit::Lexical(Rc::from(name.as_str()), false));
-        c.env_bind(name, false);
-        c.homed_lets.insert(name.clone());
+            .push(CapInit::Lexical(Rc::from(name.as_str()), *is_const));
+        c.env_bind(name, *is_const);
+        c.homed_lexicals.insert(name.clone());
         c.homed_pending.insert(name.clone());
     }
-    // Parameters: plain identifiers only, one positional slot each (a sloppy duplicate name
+    // Parameters: one positional slot each (a sloppy duplicate name
     // resolves to the later parameter, matching the env behavior where the later insert wins).
     // A captured parameter keeps its positional slot (dead) but homes in the activation env.
     let mut defaulted: Vec<(u16, &Expr, Option<u32>)> = Vec::new();
     for (k, p) in func.params.iter().enumerate() {
         let Pattern::Ident(name) = &p.pattern else {
-            unreachable!("parameter shapes checked before capture analysis");
+            c.fresh_slot("%parameter%");
+            continue;
         };
         if let Some(d) = &p.default {
             // Captured defaults need a bounded initialization proof; uncaptured defaults
@@ -2104,7 +2349,43 @@ fn compile_inner(
             c.scope_bind(name, slot, false);
         }
     }
+    // All incoming values occupy the leading positional slots. Allocate
+    // destructured names after them so a field cannot overwrite a later
+    // argument. Read each property once in parameter and source order.
+    for (input, p) in func.params.iter().enumerate() {
+        if let Pattern::Object(obj) = &p.pattern {
+            for field in &obj.props {
+                let Pattern::Ident(name) = &field.value else {
+                    return None;
+                };
+                if captured.contains(name) {
+                    c.cap_inits
+                        .push(CapInit::Lexical(Rc::from(name.as_str()), false));
+                    c.env_bind(name, false);
+                } else {
+                    let slot = c.fresh_slot(name);
+                    c.scope_bind(name, slot, false);
+                }
+            }
+            // Initialize the positional input immediately before destructuring it,
+            // so earlier getters run before later parameter defaults.
+            if let Some(default) = &p.default {
+                c.parameter_default(input as u16, default, None).ok()?;
+            }
+            c.emit(Op::LoadLocal(input as u16));
+            c.destructure_store(&p.pattern, DeclKind::Let).ok()?;
+        }
+    }
     c.n_params = func.params.len();
+    if bind_self {
+        // The same chunk can serve many different closures. Materialize the
+        // current callee once per call. Const writes cause a compiler bailout.
+        let name = func.name.as_deref()?;
+        let slot = c.fresh_slot(name);
+        c.scope_bind(name, slot, true);
+        c.emit(Op::LoadCallee);
+        c.emit(Op::StoreLocal(slot));
+    }
     // Parameter defaults fill missing/undefined arguments before anything else runs (spec
     // order: parameter binding precedes var/function hoisting).
     for (slot, d, cap) in defaulted {
@@ -2124,26 +2405,17 @@ fn compile_inner(
                     c.scope_bind(&name, slot, false);
                 }
             }
-            HoistOp::VarForce(name) => {
-                if captured.contains(&name) {
-                    return None; // for-head reset of a captured param — stay in the oracle
-                }
-                let slot = match c.lookup(&name) {
-                    Some((s, _)) => s,
-                    None => {
-                        let s = c.fresh_slot(&name);
-                        c.scope_bind(&name, s, false);
-                        s
-                    }
-                };
-                if (slot as usize) < func.params.len() {
-                    if func.params[slot as usize].default.is_some() {
-                        return None; // reset would clobber the default (oracle order differs)
-                    }
-                    c.var_force_resets.push(slot);
-                }
-            }
             HoistOp::Fn(name, f) => {
+                // Captured function declarations are installed before the
+                // bytecode prologue, which would reverse a parameter override.
+                if captured.contains(&name)
+                    && func.params.iter().any(|param| {
+                        matches!(&param.pattern, Pattern::Object(obj) if obj.props.iter()
+                        .any(|field| matches!(&field.value, Pattern::Ident(n) if n == &name)))
+                    })
+                {
+                    return None;
+                }
                 let fidx = c.funcs.len() as u16;
                 c.funcs.push(f.clone());
                 if captured.contains(&name) {
@@ -2208,6 +2480,7 @@ fn compile_inner(
             | Op::Return
             | Op::ReturnUndef
             | Op::Await
+            | Op::Yield
             | Op::PushHandler(..) => break,
             _ => {}
         }
@@ -2222,20 +2495,31 @@ fn compile_inner(
                 .any(|entry| entry.get().callee == *callee)
         })
     });
+    Some(Rc::new(finish_chunk(c, instance_capacity_hint, func)))
+}
+
+fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Chunk {
     let cap_cache_len = c.names.len();
     let op_count = c.ops.len();
-    let activation_layout = activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names);
-    Some(Rc::new(Chunk {
+    let activation_layout =
+        activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names, &c.funcs);
+    Chunk {
+        #[cfg(lumen_jit)]
+        aot_native: None,
+        affine_loops: affine_loop::plans(&c.ops, &c.consts, &c.names),
+        text_plan: Default::default(),
         iterator_entry_feedback: iterator_entry::Feedback::for_ops(&c.ops),
         ops: c.ops,
         consts: c.consts,
+        array_templates: c.array_templates,
+        rest_exclusions: c.rest_exclusions,
+        string_adds: Default::default(),
         names: c.names,
         n_slots: c.slot_names.len(),
         slot_names: c.slot_names,
         n_params: c.n_params,
         rest_slot: c.rest_slot,
         arguments_slot: c.arguments_slot,
-        var_force_resets: c.var_force_resets,
         uses_this: c.uses_this,
         instance_capacity_hint,
         forwarded_capacity_hint: std::cell::Cell::new(0),
@@ -2253,14 +2537,34 @@ fn compile_inner(
             .collect(),
         name_caches: c.name_caches,
         name_num_bits: c.name_num_bits,
-        name_num_valid: c.name_num_valid,
+        name_feedback: c.name_feedback,
         cap_caches: vec![std::cell::Cell::new(NameIc::EMPTY); cap_cache_len],
         cap_pins: std::cell::RefCell::new(vec![None; cap_cache_len]),
         initializer_plan: std::cell::OnceCell::new(),
-        simple_constructor_shapes: std::cell::Cell::new(InitializerShapes::default()),
-        simple_constructor_plan: std::cell::OnceCell::new(),
+        #[cfg(lumen_jit)]
+        regions: Default::default(),
         arguments_forwarder: std::cell::OnceCell::new(),
-        arguments_forwarder_runtime: std::cell::RefCell::new(None),
+        #[cfg(lumen_jit)]
+        virtual_arguments: std::cell::OnceCell::new(),
+        arguments_forwarder_runtime: Default::default(),
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        literal_program: Default::default(),
+        #[cfg(lumen_jit)]
+        array_fold: array_fold::Plan::build(_func).map(Box::new),
+        #[cfg(lumen_jit)]
+        closure_loop: Default::default(),
+        #[cfg(lumen_arm64)]
+        closure_sum: Default::default(),
+        #[cfg(lumen_jit)]
+        private_graph: Default::default(),
+        #[cfg(lumen_jit)]
+        graph_code: Default::default(),
+        #[cfg(lumen_jit)]
+        output_traces: Default::default(),
+        #[cfg(lumen_jit)]
+        bigint_plans: Default::default(),
+        #[cfg(lumen_jit)]
+        numeric_trace: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
         call_refresh_pins: Default::default(),
@@ -2268,27 +2572,117 @@ fn compile_inner(
         call_pins: std::cell::RefCell::new(c.call_pins),
         inline_frames: c.inline_frames.finish(&c.inline_targets),
         inline_targets: c.inline_targets,
+        #[cfg(lumen_x64)]
+        field_warmup: Default::default(),
         jit_runs: std::cell::Cell::new(0),
-        inline_attempted: std::cell::Cell::new(false),
+        // With recompilation explicitly disabled, the first machine entry
+        // is already final. Direct-call guards need not wait for a second tier.
+        inline_attempted: std::cell::Cell::new(inline_override() == Some(0)),
         #[cfg(all(
             target_arch = "x86_64",
             any(target_os = "macos", target_os = "linux", target_os = "windows")
         ))]
         pending_jit: Default::default(),
         jit: std::cell::OnceCell::new(),
-    }))
+    }
 }
 
 /// How many machine-code runs of a chunk trigger the one-shot inline recompile
 /// (`LUMEN_INLINE_AT` overrides; 0 disables).
 pub(crate) fn inline_recompile_at() -> u32 {
-    static AT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    inline_override().unwrap_or(100)
+}
+
+fn inline_override() -> Option<u32> {
+    static AT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *AT.get_or_init(|| {
         std::env::var("LUMEN_INLINE_AT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(100)
     })
+}
+
+impl Chunk {
+    /// A single run can already make thousands of calls. Check once after
+    /// warmup for a stable user call inside a small loop. Leave polymorphic
+    /// sites and explicit LUMEN_INLINE_AT settings on their original schedule.
+    #[inline]
+    pub(crate) fn should_inline(&self, threshold: u32) -> bool {
+        let runs = self.jit_runs.get().wrapping_add(1);
+        self.jit_runs.set(runs);
+        runs == threshold
+            || (cfg!(lumen_x64)
+                && runs == 8
+                && inline_override().is_none()
+                && self.has_monomorphic_loop_call())
+    }
+
+    #[cold]
+    fn has_monomorphic_loop_call(&self) -> bool {
+        if self.call_caches.is_empty() || !self.inline_targets.is_empty() {
+            return false;
+        }
+        // Compilation is one-shot for the entire chunk. Give a polymorphic
+        // site its full warmup even when a sibling call is monomorphic.
+        let mut found = false;
+        for c in self.loop_calls(64) {
+            let mut ways = self
+                .call_site(c)
+                .entries
+                .iter()
+                .map(|entry| entry.get())
+                .filter(|ic| ic.callee != 0);
+            found |= ways.next().is_some_and(|ic| ic.native == 0);
+            if ways.next().is_some() {
+                return false;
+            }
+        }
+        #[cfg(lumen_jit)]
+        if !found
+            && self.n_params == 0
+            && !self.uses_this()
+            && self.ops.iter().any(|op| matches!(op, Op::New(..)))
+        {
+            // A private graph can spend its entire running time inside a
+            // method loop even if the allocating caller has no back edge.
+            for op in &self.ops {
+                let Op::CallWithThis(_, site) = *op else {
+                    continue;
+                };
+                let Some((_, target)) = self.jit_call_target(site) else {
+                    return false;
+                };
+                let b = target.borrow();
+                if let crate::value::Callable::User(u) = &b.call {
+                    if let Some(Some(body)) = u.func.code.get() {
+                        found |= body
+                            .ops
+                            .iter()
+                            .enumerate()
+                            .any(|(pc, op)| matches!(*op, Op::Jump(t) if (t as usize) < pc));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    // Walking backwards lets a single lower bound cover nested back edges.
+    fn loop_calls(&self, max_len: usize) -> impl Iterator<Item = u32> + '_ {
+        let mut start = usize::MAX;
+        self.ops
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(move |(pc, op)| match *op {
+                Op::Jump(head) if (head as usize) < pc && pc - head as usize <= max_len => {
+                    start = start.min(head as usize);
+                    None
+                }
+                Op::CallWithThis(_, c) | Op::Call(_, c) if pc >= start => Some(c),
+                _ => None,
+            })
+    }
 }
 
 mod inline_plan;
@@ -2300,14 +2694,17 @@ struct Compiler {
     lexical_this: bool,
     /// The compiled function's strictness (carried into ops whose runtime behavior forks on it).
     strict: bool,
-    /// Captured once-per-call block `let`s homed in the activation (see CaptureScan's
+    /// Captured once-per-call block lexicals homed in the activation (see CaptureScan's
     /// `candidates`). `homed_pending` holds the ones whose declaring block hasn't been reached
     /// yet: the FIRST block-level declaration of the name consumes it (skipping slot creation);
     /// any later same-name declaration is a nested shadow and binds a slot normally.
-    homed_lets: FastSet<String>,
+    homed_lexicals: FastSet<String>,
     homed_pending: FastSet<String>,
+    loop_consts: FastSet<String>,
     ops: Vec<Op>,
     consts: Vec<Value>,
+    array_templates: Vec<crate::value::Props>,
+    rest_exclusions: Vec<Box<[String]>>,
     names: Vec<Rc<str>>,
     /// Lexical scopes for slot resolution: (name, slot, is_const), innermost last.
     scopes: Vec<Vec<(String, u16, bool)>>,
@@ -2315,7 +2712,6 @@ struct Compiler {
     n_params: usize,
     rest_slot: Option<u16>,
     arguments_slot: Option<u16>,
-    var_force_resets: Vec<u16>,
     loops: Vec<LoopCtx>,
     /// Labels collected from an enclosing `Stmt::Labeled` chain, waiting to be attached to the next
     /// loop's `LoopCtx` (drained when that loop pushes its context).
@@ -2333,7 +2729,7 @@ struct Compiler {
     name_caches: Vec<std::cell::Cell<NameIc>>,
     name_pins: Vec<NamePin>,
     name_num_bits: Vec<std::cell::Cell<u64>>,
-    name_num_valid: Vec<std::cell::Cell<bool>>,
+    name_feedback: Vec<std::cell::Cell<NameFeedback>>,
     name_seed_stack: Vec<(Vec<NameSeed>, usize)>,
     call_caches: Vec<CallSite>,
     construct_caches: Vec<std::cell::Cell<ConstructSite>>,
@@ -2391,6 +2787,8 @@ pub struct InlineWay {
     pub expected_env: usize,
     /// Whether this is a shared non-global lexical environment.
     pub shared_lexical: bool,
+    /// Resolve this splice's free reads through the exact function object.
+    pub closure_reads: bool,
     /// The callee's OWN inline plan (depth-capped recursion): call sites inside the spliced
     /// body splice too, keyed by the callee-frame ordinal — its first-compile cache numbering,
     /// which the splice reproduces by walking the same AST in the same order.
@@ -2402,6 +2800,14 @@ enum Home {
     Slot(u16, bool),
     /// Captured: lives in the activation env; bool = is_const.
     Env(bool),
+}
+
+#[derive(Default, PartialEq)]
+enum JumpTarget {
+    #[default]
+    Loop,
+    Switch,
+    Label,
 }
 
 #[derive(Default)]
@@ -2420,9 +2826,8 @@ struct LoopCtx {
     /// Labels naming this loop (usually zero or one; `a: b: for(…)` stacks several). A labelled
     /// `break`/`continue` searches the loop stack for the ctx carrying its target label.
     labels: Vec<String>,
-    /// A `switch` context: an unlabelled `break` targets it, but `continue` skips past it to the
-    /// innermost enclosing loop.
-    is_switch: bool,
+    /// Only loops accept continue. A plain label only accepts named breaks.
+    target: JumpTarget,
 }
 
 /// Debug (`LUMEN_TIER_LOG=1`): report the AST construct a compile bail came from.
@@ -2534,6 +2939,24 @@ impl Compiler {
                 seed.map(|states| states[way]).unwrap_or(IcState::EMPTY),
             ));
         }
+        // The property name is fixed for this site, including when an
+        // inlined copy inherits shape feedback. Keep its remaining bytes
+        // outside the replacement set. No pointers into strings are cached.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let bytes = self.names[name as usize].as_bytes();
+            let len = bytes.len();
+            if (9..=24).contains(&len) {
+                let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+                self.caches.push(std::cell::Cell::new(IcState {
+                    recv_shape: word(len - 8),
+                    holder_shape: word(len - 4),
+                    mid_shape: if len > 16 { word(8) } else { 0 },
+                    mid2_shape: if len > 16 { word(12) } else { 0 },
+                    ..IcState::EMPTY
+                }));
+            }
+        }
         idx
     }
     /// Reserve one cache cell for an op whose generated template has a single stable shape.
@@ -2552,16 +2975,14 @@ impl Compiler {
             site.filter(|(hot_name, ..)| &**hot_name == &*self.names[name as usize])
                 .cloned()
         });
-        let (ic, pin, number) = match seed {
-            Some((_, ic, pin, number)) => (ic, pin, number),
-            None => (NameIc::EMPTY, None, None),
+        let (ic, pin, feedback, bits) = match seed {
+            Some((_, ic, pin, feedback, bits)) => (ic, pin, feedback, bits),
+            None => (NameIc::EMPTY, None, NameFeedback::Empty, 0),
         };
         self.name_caches.push(std::cell::Cell::new(ic));
         self.name_pins.push(pin);
-        self.name_num_bits
-            .push(std::cell::Cell::new(number.unwrap_or(0)));
-        self.name_num_valid
-            .push(std::cell::Cell::new(number.is_some()));
+        self.name_num_bits.push(std::cell::Cell::new(bits));
+        self.name_feedback.push(std::cell::Cell::new(feedback));
         (self.name_caches.len() - 1) as u32
     }
     fn emit_store_name(&mut self, name: u32) {
@@ -2633,7 +3054,7 @@ impl Compiler {
             self.name_caches.truncate(snap.4);
             self.name_pins.truncate(snap.4);
             self.name_num_bits.truncate(snap.4);
-            self.name_num_valid.truncate(snap.4);
+            self.name_feedback.truncate(snap.4);
             self.call_caches.truncate(snap.5);
             self.inline_targets.truncate(snap.6);
             self.slot_names.truncate(snap.7);
@@ -2653,7 +3074,7 @@ impl Compiler {
         match pat {
             Pattern::Ident(name) => {
                 if self.homed_pending.remove(name) {
-                    // The homed block `let`'s own declaration (see `Compiler::homed_lets`):
+                    // The homed block lexical's own declaration (see `Compiler::homed_lexicals`):
                     // in TDZ since entry, no slot, no per-entry Tdz (the block runs at most
                     // once per call by construction). Consumed so any LATER same-name
                     // declaration (a nested for-of head, a sibling block) slot-shadows.
@@ -2666,16 +3087,14 @@ impl Compiler {
                 Ok(())
             }
             Pattern::Object(o) => {
-                if o.rest.is_some() {
-                    return Err(Bail);
-                }
                 for prop in &o.props {
-                    if prop.default.is_some()
-                        || !matches!(&prop.key, PropKey::Ident(_) | PropKey::Str(_))
-                    {
+                    if !matches!(&prop.key, PropKey::Ident(_) | PropKey::Str(_)) {
                         return Err(Bail);
                     }
                     self.declare_lexical_pattern(&prop.value, is_const)?;
+                }
+                if let Some(name) = &o.rest {
+                    self.declare_lexical_pattern(&Pattern::Ident(name.clone()), is_const)?;
                 }
                 Ok(())
             }
@@ -2697,7 +3116,7 @@ impl Compiler {
     }
 
     /// Lower a declaration destructuring against the value on the stack (consumed): the
-    /// KeyedBindingInitialization subset with plain (non-computed) keys, no defaults, no rest —
+    /// KeyedBindingInitialization subset with plain (non-computed) keys, defaults, optional rest —
     /// per property: Dup + GetProp (the oracle's GetV), recursing into nested object patterns.
     /// The nullish guard throws the oracle's exact TypeError before any read.
     fn destructure_store(&mut self, pat: &Pattern, kind: DeclKind) -> CResult {
@@ -2720,26 +3139,50 @@ impl Compiler {
                 Ok(())
             }
             Pattern::Object(o) => {
-                if o.rest.is_some() {
-                    return Err(Bail);
-                }
                 self.emit(Op::DestructureGuard);
+                let mut excluded = Vec::new();
                 for prop in &o.props {
-                    if prop.default.is_some() {
-                        return Err(Bail);
-                    }
                     let key: String = match &prop.key {
                         PropKey::Ident(k) => k.clone(),
                         PropKey::Str(k) => k.to_string(),
                         _ => return Err(Bail),
                     };
                     let ki = self.name_idx(&key);
+                    if o.rest.is_some() {
+                        excluded.push(key);
+                    }
                     self.emit(Op::Dup);
                     let c = self.new_cache(ki);
                     self.emit(Op::GetProp(ki, c));
+                    if let Some(default) = &prop.default {
+                        // Keep the source object and the result of the single
+                        // GetV live until StrictEq selects the initializer.
+                        self.emit(Op::Dup);
+                        self.emit(Op::Undef);
+                        self.emit(Op::StrictEq);
+                        let present = self.emit(Op::JumpIfFalse(0));
+                        self.emit(Op::Pop);
+                        if let Pattern::Ident(name) = &prop.value {
+                            let mut value: &Expr = default;
+                            while let Expr::Paren(inner) = value {
+                                value = inner;
+                            }
+                            self.named_expr(value, name)?;
+                        } else {
+                            self.expr(default)?;
+                        }
+                        self.patch(present);
+                    }
                     self.destructure_store(&prop.value, kind)?;
                 }
-                self.emit(Op::Pop);
+                if let Some(name) = &o.rest {
+                    let index = u16::try_from(self.rest_exclusions.len()).map_err(|_| Bail)?;
+                    self.rest_exclusions.push(excluded.into_boxed_slice());
+                    self.emit(Op::ObjectRest(index));
+                    self.destructure_store(&Pattern::Ident(name.clone()), kind)?;
+                } else {
+                    self.emit(Op::Pop);
+                }
                 Ok(())
             }
             Pattern::Array(elems) => {
@@ -2838,8 +3281,8 @@ impl Compiler {
     /// nullish pops what the link would have consumed and jumps to a shared pad that pushes the
     /// chain's `undefined` result (skipping every later link, key expression, and argument, per
     /// spec). Non-optional links compile as usual. Supported spine: Member/Index reads and
-    /// Member-callee method calls; anything else (optional `delete`, `?.()` on a plain callee,
-    /// private names, `super`) bails to the tree-walker.
+    /// method calls and optional calls of local bindings. Free callees, private names
+    /// and `super` stay on the tree-walker.
     fn opt_chain(&mut self, e: &Expr, shorts: &mut Vec<usize>) -> CResult {
         match e {
             Expr::Member {
@@ -2867,6 +3310,23 @@ impl Compiler {
                 }
                 self.expr(index)?;
                 self.emit(Op::GetElem);
+                Ok(())
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional: true,
+            } if matches!(&**callee, Expr::Ident(n) if n != "eval" && self.home(n).is_some()) => {
+                // A local binding has no receiver. Test it before evaluating
+                // arguments, and skip the rest of the chain on a nullish value.
+                self.expr(callee)?;
+                self.opt_link(1, shorts);
+                if self.call_args(args)? {
+                    self.emit(Op::CallSpread(args.len() as u16));
+                } else {
+                    let cc = self.new_call_cache();
+                    self.emit(Op::Call(args.len() as u16, cc));
+                }
                 Ok(())
             }
             Expr::Call {
@@ -3189,6 +3649,7 @@ impl Compiler {
                 let jf = self.emit(Op::JumpIfFalse(0));
                 self.loops.push(LoopCtx {
                     labels,
+                    entry_try_depth: self.try_depth,
                     ..LoopCtx::default()
                 });
                 let r = self.stmt(body);
@@ -3212,6 +3673,7 @@ impl Compiler {
                 let start = self.ops.len();
                 self.loops.push(LoopCtx {
                     labels,
+                    entry_try_depth: self.try_depth,
                     ..LoopCtx::default()
                 });
                 let r = self.stmt(body);
@@ -3245,7 +3707,11 @@ impl Compiler {
                 r
             }
             Stmt::Break(None) => {
-                let idx = self.loops.len().checked_sub(1).ok_or(Bail)?;
+                let idx = self
+                    .loops
+                    .iter()
+                    .rposition(|c| c.target != JumpTarget::Label)
+                    .ok_or(Bail)?;
                 self.emit_exit_cleanup(idx, false)?;
                 let j = self.emit(Op::Jump(0));
                 self.loops[idx].breaks.push(j);
@@ -3253,15 +3719,17 @@ impl Compiler {
             }
             Stmt::Continue(None) => {
                 // `continue` skips switch contexts: it targets the innermost enclosing *loop*.
-                let idx = self.loops.iter().rposition(|c| !c.is_switch).ok_or(Bail)?;
+                let idx = self
+                    .loops
+                    .iter()
+                    .rposition(|c| c.target == JumpTarget::Loop)
+                    .ok_or(Bail)?;
                 self.emit_exit_cleanup(idx, true)?;
                 let j = self.emit(Op::Jump(0));
                 self.loops[idx].continues.push(j);
                 Ok(())
             }
-            // Labelled break/continue: jump to the loop on the stack that carries the target label.
-            // A `break` to a labelled *block* (not a loop) isn't modeled here — no ctx matches, so
-            // it bails to the interpreter.
+            // Named breaks may also leave non-loop statements.
             Stmt::Break(Some(name)) => {
                 let idx = self
                     .loops
@@ -3279,26 +3747,42 @@ impl Compiler {
                 let idx = self
                     .loops
                     .iter()
-                    .rposition(|c| !c.is_switch && c.labels.iter().any(|l| l == name))
+                    .rposition(|c| {
+                        c.target == JumpTarget::Loop && c.labels.iter().any(|l| l == name)
+                    })
                     .ok_or(Bail)?;
                 self.emit_exit_cleanup(idx, true)?;
                 let j = self.emit(Op::Jump(0));
                 self.loops[idx].continues.push(j);
                 Ok(())
             }
-            // A label naming a loop or switch attaches to that context; stacked labels
-            // (`a: b: for`) accumulate through the recursion. A label on any other statement bails.
-            Stmt::Labeled { label, body } => match &**body {
-                Stmt::While { .. }
-                | Stmt::DoWhile { .. }
-                | Stmt::For { .. }
-                | Stmt::Switch { .. }
-                | Stmt::Labeled { .. } => {
-                    self.pending_labels.push(label.clone());
-                    self.stmt(body)
+            Stmt::Labeled { label, body } => {
+                self.pending_labels.push(label.clone());
+                match &**body {
+                    Stmt::While { .. }
+                    | Stmt::DoWhile { .. }
+                    | Stmt::For { .. }
+                    | Stmt::ForInOf { .. }
+                    | Stmt::Switch { .. }
+                    | Stmt::Labeled { .. } => self.stmt(body),
+                    Stmt::Block(_) | Stmt::If { .. } => {
+                        self.loops.push(LoopCtx {
+                            labels: std::mem::take(&mut self.pending_labels),
+                            target: JumpTarget::Label,
+                            entry_try_depth: self.try_depth,
+                            ..LoopCtx::default()
+                        });
+                        let result = self.stmt(body);
+                        let ctx = self.loops.pop().unwrap();
+                        result?;
+                        for jump in ctx.breaks {
+                            self.patch(jump);
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Bail),
                 }
-                _ => Err(Bail),
-            },
+            }
             // `switch`: the discriminant lands in a hidden slot; case tests run in source order
             // (exactly the oracle's two-phase evaluation), then bodies are laid out contiguously
             // so fall-through is just falling through. Any lexical/class/function declaration
@@ -3402,9 +3886,10 @@ impl Compiler {
                         return Err(Bail);
                     }
                     (Pattern::Ident(name), Some(kind)) => {
-                        // An env-homed name blocks a head slot — except a homed block `let`
-                        // (`Compiler::homed_lets`), which a fresh slot shadows correctly.
-                        if self.env_names.contains_key(name) && !self.homed_lets.contains(name) {
+                        // An env-homed name blocks a head slot — except a homed block lexical
+                        // (`Compiler::homed_lexicals`), which a fresh slot shadows correctly.
+                        if self.env_names.contains_key(name) && !self.homed_lexicals.contains(name)
+                        {
                             self.scopes.pop();
                             return Err(Bail);
                         }
@@ -3423,12 +3908,11 @@ impl Compiler {
                         // the oracle.
                         let mut leaf_names = FastSet::default();
                         pat_idents(pat, &mut leaf_names);
-                        if leaf_names
-                            .iter()
-                            .any(|n| self.env_names.contains_key(n) && !self.homed_lets.contains(n))
-                            || self
-                                .declare_lexical_pattern(pat, matches!(kind, DeclKind::Const))
-                                .is_err()
+                        if leaf_names.iter().any(|n| {
+                            self.env_names.contains_key(n) && !self.homed_lexicals.contains(n)
+                        }) || self
+                            .declare_lexical_pattern(pat, matches!(kind, DeclKind::Const))
+                            .is_err()
                         {
                             self.scopes.pop();
                             return Err(Bail);
@@ -3496,12 +3980,28 @@ impl Compiler {
                 let push = self.emit(Op::PushHandler(0));
                 self.try_depth += 1;
                 self.loops.last_mut().expect("just pushed").body_try_depth = self.try_depth;
+                let body_start = self.ops.len();
                 let r = match bind {
                     Bind::Pattern(kind) => self
                         .destructure_store(left, kind)
                         .and_then(|()| self.stmt(body)),
                     _ => self.stmt(body),
                 };
+                if let (Bind::Slot(slot), Pattern::Ident(name)) = (bind, &**left) {
+                    if self.loop_consts.contains(name) {
+                        // No closure in the RHS or initializer is rewritten.
+                        // A method or nested snapshot needs a different environment layout.
+                        for op in &mut self.ops[body_start..] {
+                            match *op {
+                                Op::MakeClosure(f, n) => *op = Op::MakeLoopClosure(f, n, slot),
+                                Op::MakeLoopClosure(..) | Op::DefineLiteralMethod(..) => {
+                                    return Err(Bail)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 let ctx = self.loops.pop().expect("just pushed");
                 self.scopes.pop();
                 r?;
@@ -3625,19 +4125,22 @@ impl Compiler {
                     let Pattern::Ident(name) = pat else {
                         return Err(Bail);
                     };
-                    let (slot, _) = self.lookup(name).ok_or(Bail)?;
+                    let home = self.home(name).ok_or(Bail)?;
                     match initv {
-                        Some(e) => {
-                            self.expr(e)?;
-                            self.emit(Op::StoreLocal(slot));
-                        }
+                        Some(e) => self.named_expr(e, name)?,
+                        None if matches!(kind, DeclKind::Var) => continue,
                         None => {
-                            if !matches!(kind, DeclKind::Var) {
-                                self.emit(Op::Undef);
-                                self.emit(Op::StoreLocal(slot));
-                            }
+                            self.emit(Op::Undef);
                         }
                     }
+                    match home {
+                        Home::Slot(slot, _) => self.emit(Op::StoreLocal(slot)),
+                        Home::Env(false) if matches!(kind, DeclKind::Var) => {
+                            let n = self.name_idx(name);
+                            self.emit(Op::StoreCap(n))
+                        }
+                        Home::Env(_) => return Err(Bail),
+                    };
                 }
             }
             Some(ForInit::Expr(e)) => {
@@ -3655,6 +4158,7 @@ impl Compiler {
         };
         self.loops.push(LoopCtx {
             labels,
+            entry_try_depth: self.try_depth,
             ..LoopCtx::default()
         });
         let r = self.stmt(body);
@@ -3733,6 +4237,21 @@ impl Compiler {
         // Logical assignment needs the generic path's short-circuiting and retained Reference.
         if matches!(op, "&&=" | "||=" | "??=") {
             return Ok(false);
+        }
+        if let ("=", Expr::Array(lhs), Expr::Array(rhs)) = (op, target, value) {
+            use ArrayElem::Item;
+            if let ([Item(Expr::Ident(a)), Item(Expr::Ident(b))], [Item(x), Item(y)]) =
+                (lhs.as_slice(), rhs.as_slice())
+            {
+                if let (Some(Home::Slot(a, false)), Some(Home::Slot(b, false))) =
+                    (self.home(a), self.home(b))
+                {
+                    self.expr(x)?;
+                    self.expr(y)?;
+                    self.emit(Op::AssignPair(a, b));
+                    return Ok(true);
+                }
+            }
         }
         match target {
             Expr::Ident(name) => match self.home(name) {
@@ -3905,7 +4424,7 @@ impl Compiler {
         let fidx = self.funcs.len() as u32;
         self.funcs.push(f.clone());
         let name_idx = match name {
-            Some(n) if f.name.is_none() && !f.is_method => self.name_idx(n),
+            Some(n) if f.name.is_none() => self.const_idx(Value::Str(n.into())),
             _ => u32::MAX,
         };
         self.emit(Op::MakeClosure(fidx, name_idx));
@@ -3978,11 +4497,11 @@ impl Compiler {
             }
             Expr::Paren(inner) => self.expr(inner),
             Expr::Seq(exprs) => {
-                for (k, ex) in exprs.iter().enumerate() {
-                    self.expr(ex)?;
-                    if k + 1 < exprs.len() {
-                        self.emit(Op::Pop);
+                if let Some((last, discarded)) = exprs.split_last() {
+                    for ex in discarded {
+                        self.expr_stmt(ex)?;
                     }
+                    self.expr(last)?;
                 }
                 Ok(())
             }
@@ -4114,6 +4633,9 @@ impl Compiler {
                         self.expr(arg)?;
                         self.emit(Op::BitNot);
                     }
+                    "void" if matches!(&**arg, Expr::Num(_)) => {
+                        self.emit(Op::Undef);
+                    }
                     "void" => {
                         self.expr(arg)?;
                         self.emit(Op::Void);
@@ -4137,6 +4659,26 @@ impl Compiler {
             Expr::Await(arg) => {
                 self.expr(arg)?;
                 self.emit(Op::Await);
+                Ok(())
+            }
+            Expr::Yield { delegate, arg } => {
+                // `yield*` needs the delegation protocol (return/throw forwarding); not yet.
+                if *delegate || !GENERATOR_COMPILE.with(|g| g.get()) {
+                    return Err(Bail);
+                }
+                // `return()` at this yield completes the body without unwinding, so an enclosing
+                // for-of iterator would never see IteratorClose. Keep those on the coroutine.
+                if self.loops.iter().any(|l| l.foreach_iter.is_some()) {
+                    log_bail("expr", "yield inside for-of");
+                    return Err(Bail);
+                }
+                match arg {
+                    Some(a) => self.expr(a)?,
+                    None => {
+                        self.emit(Op::Undef);
+                    }
+                }
+                self.emit(Op::Yield);
                 Ok(())
             }
             Expr::Update { op, prefix, arg } => {
@@ -4348,6 +4890,41 @@ impl Compiler {
     fn assign(&mut self, op: &str, target: &Expr, value: &Expr) -> CResult {
         if matches!(op, "&&=" | "||=" | "??=") {
             return self.logical_assign(op, target, value);
+        }
+        // Flat object assignment to mutable local slots. Leave the RHS on
+        // the stack as the expression result. A getter can throw or observe
+        // earlier stores, so interleave reads and writes in source order.
+        if let ("=", Expr::Object(props)) = (op, target) {
+            self.expr(value)?;
+            self.emit(Op::DestructureGuard);
+            for prop in props {
+                let PropDef::KeyValue {
+                    key,
+                    value: Expr::Ident(name),
+                } = prop
+                else {
+                    return Err(Bail);
+                };
+                let Some(Home::Slot(slot, false)) = self.home(name) else {
+                    return Err(Bail);
+                };
+                let key = match key {
+                    PropKey::Ident(k) => self.name_idx(k),
+                    PropKey::Str(k) => self.name_idx(k),
+                    _ => return Err(Bail),
+                };
+                self.emit(Op::Dup);
+                let cache = self.new_cache(key);
+                self.emit(Op::GetProp(key, cache));
+                // StoreLocal also initializes declarations. Check TDZ here
+                // at PutValue, after the potentially observable GetV.
+                if self.tdz_slots.contains(&slot) {
+                    self.emit(Op::LoadLocal(slot));
+                    self.emit(Op::Pop);
+                }
+                self.emit(Op::StoreLocal(slot));
+            }
+            return Ok(());
         }
         match target {
             Expr::Ident(name) => match self.home(name) {
@@ -4586,6 +5163,7 @@ impl Compiler {
 pub enum VmStep {
     Done(Value),
     Await(Value),
+    Yield(Value),
 }
 
 /// Execute a compiled function body. `env` is the root for free-name resolution — the *definition*
@@ -4615,9 +5193,6 @@ pub fn run(
     if let Some(s) = chunk.arguments_slot {
         slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
     }
-    for &s in &chunk.var_force_resets {
-        slots[s as usize] = Value::Undefined;
-    }
     drop(params);
     let mut pc = 0usize;
     let mut handlers: Vec<Handler> = Vec::new();
@@ -4630,6 +5205,7 @@ pub fn run(
         &mut pc,
         &this_val,
         &mut handlers,
+        false,
         None,
     );
     slots.clear();
@@ -4639,7 +5215,9 @@ pub fn run(
     }
     match r? {
         VmStep::Done(v) => Ok(v),
-        VmStep::Await(_) => unreachable!("a synchronous bytecode function cannot await"),
+        VmStep::Await(_) | VmStep::Yield(_) => {
+            unreachable!("a synchronous bytecode function cannot suspend")
+        }
     }
 }
 
@@ -4657,12 +5235,15 @@ fn drive_vm(
     pc: &mut usize,
     this_val: &Value,
     handlers: &mut Vec<Handler>,
+    draining: bool,
     mut pending_throw: Option<Value>,
 ) -> Result<VmStep, Abrupt> {
     loop {
         let outcome = match pending_throw.take() {
             Some(e) => Err(Abrupt::Throw(e)),
-            None => run_vm(i, chunk, env, slots, stack, pc, this_val, handlers),
+            None => run_vm(
+                i, chunk, env, slots, stack, pc, this_val, handlers, draining,
+            ),
         };
         match outcome {
             Ok(step) => return Ok(step),
@@ -4693,6 +5274,7 @@ fn run_vm(
     pc: &mut usize,
     this_val: &Value,
     handlers: &mut Vec<Handler>,
+    draining: bool,
 ) -> Result<VmStep, Abrupt> {
     macro_rules! pop {
         () => {
@@ -4838,12 +5420,25 @@ fn run_vm(
                 let old = chunk.load_name_ic(i, env, n, c)?;
                 step_and_store(i, stack, kind, old, |i, v| i.assign_free_name(name, v, env))?;
             }
-            Op::MakeClosure(fidx, name_n) => {
-                let v = i.make_function(chunk.funcs[fidx as usize].clone(), env.clone());
-                if name_n != u32::MAX {
-                    i.set_fn_name(&v, &chunk.names[name_n as usize]);
-                }
+            Op::MakeLoopClosure(fidx, name_n, slot) => {
+                let v = chunk.make_loop_closure(i, env, slots, fidx, name_n, slot);
                 stack.push(v);
+            }
+            Op::MakeClosure(fidx, name_n) => {
+                let v = i.make_named_function(
+                    chunk.funcs[fidx as usize].clone(),
+                    env.clone(),
+                    chunk.consts.get(name_n as usize),
+                );
+                stack.push(v);
+            }
+            Op::LoadClosureName(n, _, slot, call) => {
+                let (value, receiver) =
+                    inline_closure::read_name(i, &slots[slot as usize], &chunk.names[n as usize])?;
+                if call {
+                    stack.push(receiver.unwrap_or(Value::Undefined));
+                }
+                stack.push(value);
             }
             Op::LoadName(n, c) => {
                 let v = chunk.load_name_ic(i, env, n, c)?;
@@ -4858,6 +5453,7 @@ fn run_vm(
                 chunk.store_name_ic(i, env, n, c, v)?;
             }
             Op::LoadThis => stack.push(this_val.clone()),
+            Op::LoadCallee => stack.push(Value::Obj(i.fn_frames.last().unwrap().callee())),
             Op::LoadLexicalThis => stack.push(i.lexical_this(env)?),
             Op::GetProp(n, c) => {
                 let obj = pop!();
@@ -4933,11 +5529,21 @@ fn run_vm(
                     return Err(i.throw("TypeError", "cannot destructure null or undefined"));
                 }
             }
+            Op::AssignPair(a, b) => {
+                let right = pop!();
+                let left = pop!();
+                array_destructure::assign_pair(i, chunk, slots, [a, b], [left, right])?;
+            }
+            Op::ObjectRest(index) => {
+                let source = pop!();
+                let rest =
+                    i.copy_data_properties(&source, &chunk.rest_exclusions[index as usize])?;
+                stack.push(Value::Obj(rest));
+            }
             Op::DestructureArr(n) => {
                 let v = pop!();
-                if let Some(values) = array_destructure::try_dense(i, &v, n) {
-                    stack.extend(values);
-                } else {
+                if array_destructure::try_dense_into(i, &v, n, |value| stack.push(value)).is_none()
+                {
                     let (it, nx) = i.get_iterator(&v)?;
                     let mut done = false;
                     for _ in 0..n {
@@ -4966,7 +5572,7 @@ fn run_vm(
                         format!("cannot delete property '{prop}' of null or undefined"),
                     ));
                 }
-                let v = i.delete_prop_with(base, prop, strict)?;
+                let v = i.delete_prop_with(&base, prop, strict)?;
                 stack.push(v);
             }
             Op::DeleteElem(strict) => {
@@ -4979,7 +5585,7 @@ fn run_vm(
                         format!("cannot delete property '{key}' of null or undefined"),
                     ));
                 }
-                let v = i.delete_prop_with(base, &key, strict)?;
+                let v = i.delete_prop_with(&base, &key, strict)?;
                 stack.push(v);
             }
             Op::CallSpread(argc) | Op::CallSpreadThis(argc) => {
@@ -5018,17 +5624,7 @@ fn run_vm(
             Op::GetElem => {
                 let key = pop!();
                 let obj = pop!();
-                if let (Value::Obj(o), Value::Num(n)) = (&obj, &key) {
-                    if let Some(v) = i.fast_get_elem(o, *n) {
-                        stack.push(v);
-                        continue;
-                    }
-                }
-                if matches!(obj, Value::Undefined | Value::Null) {
-                    return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-                }
-                let k = i.to_property_key(&key)?;
-                let v = i.get_member(&obj, &k)?;
+                let v = get_element(i, &obj, &key)?;
                 stack.push(v);
             }
             Op::SetElem => {
@@ -5073,18 +5669,8 @@ fn run_vm(
             }
             Op::GetElemLocal(s) => {
                 let key = pop!();
-                if let (Value::Obj(o), Value::Num(n)) = (&slots[s as usize], &key) {
-                    if let Some(v) = i.fast_get_elem(o, *n) {
-                        stack.push(v);
-                        continue;
-                    }
-                }
-                let obj = slots[s as usize].clone();
-                if matches!(obj, Value::Undefined | Value::Null) {
-                    return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-                }
-                let k = i.to_property_key(&key)?;
-                let v = i.get_member(&obj, &k)?;
+                let obj = &slots[s as usize];
+                let v = get_element(i, obj, &key)?;
                 stack.push(v);
             }
             Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => {
@@ -5190,6 +5776,13 @@ fn run_vm(
             }
             Op::GetMethod(n, c) => {
                 let obj = pop!();
+                if &*chunk.names[n as usize] == "then" {
+                    if let Some(promise) = promise_arrow::then(i, chunk, *pc, slots, &obj) {
+                        *pc += 2;
+                        stack.push(promise);
+                        continue;
+                    }
+                }
                 let m = i.get_prop_ic(&obj, &chunk.names[n as usize], &chunk.caches[c as usize])?;
                 stack.push(obj);
                 stack.push(m);
@@ -5197,25 +5790,9 @@ fn run_vm(
             Op::GetMethodElem => {
                 let key = pop!();
                 let obj = pop!();
-                let m = if let (Value::Obj(o), Value::Num(n)) = (&obj, &key) {
-                    match i.fast_get_elem(o, *n) {
-                        Some(v) => v,
-                        None => {
-                            let k = i.to_property_key(&key)?;
-                            i.get_member(&obj, &k)?
-                        }
-                    }
-                } else {
-                    if matches!(obj, Value::Undefined | Value::Null) {
-                        return Err(
-                            i.throw("TypeError", "cannot read property of null or undefined")
-                        );
-                    }
-                    let k = i.to_property_key(&key)?;
-                    i.get_member(&obj, &k)?
-                };
+                let v = get_element(i, &obj, &key)?;
                 stack.push(obj);
-                stack.push(m);
+                stack.push(v);
             }
             Op::Add => bin_num(i, &mut *stack, "+", |a, b| a + b)?,
             Op::Sub => bin_num(i, &mut *stack, "-", |a, b| a - b)?,
@@ -5263,6 +5840,7 @@ fn run_vm(
                 let a = pop!();
                 match a {
                     Value::Num(n) => stack.push(Value::Num(-n)),
+                    Value::BigInt(n) => stack.push(Value::BigInt(n.into_neg())),
                     other => {
                         let v = i.eval_unary_vm("-", other)?;
                         stack.push(v);
@@ -5305,7 +5883,15 @@ fn run_vm(
                 pop!();
                 stack.push(Value::Undefined);
             }
-            Op::Jump(t) => *pc = t as usize,
+            Op::Jump(t) => {
+                if (t as usize) < *pc {
+                    i.check_interrupt()?;
+                }
+                if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)
+                {
+                    *pc = t as usize;
+                }
+            }
             Op::InlineGuard(t, target) => {
                 let it = &chunk.inline_targets[t as usize];
                 let d = it.argc as usize + 1;
@@ -5353,13 +5939,6 @@ fn run_vm(
             // The callee/receiver slots below the window are cloned out first, then the whole
             // region is truncated away after the call. On a throw the stack is left long, which is
             // fine: the handler unwind (or function exit) truncates it.
-            Op::Call(argc, _) => {
-                let at = stack.len() - argc as usize;
-                let callee = stack[at - 1].clone();
-                let v = i.call(callee, Value::Undefined, &stack[at..])?;
-                stack.truncate(at - 1);
-                stack.push(v);
-            }
             Op::LoadNameForCall(n, c) => {
                 // A depth-0 cache hit/fill can't have come through a `with` object: `this` is
                 // undefined. Only the full walk can produce a with-object receiver.
@@ -5375,12 +5954,40 @@ fn run_vm(
                     stack.push(callee);
                 }
             }
-            Op::CallWithThis(argc, _) => {
+            Op::Call(argc, _) | Op::CallWithThis(argc, _) => {
                 let at = stack.len() - argc as usize;
-                let m = stack[at - 1].clone();
-                let this = stack[at - 2].clone();
-                let v = i.call(m, this, &stack[at..])?;
-                stack.truncate(at - 2);
+                let with_this = matches!(op, Op::CallWithThis(..));
+                let base = at - 1 - usize::from(with_this);
+                #[cfg(lumen_jit)]
+                if with_this
+                    && argc == 1
+                    && matches!(chunk.ops.get(*pc), Some(Op::CallWithThis(1, _)))
+                {
+                    if let Some(result) = promise_arrow::map_all(i, stack) {
+                        stack.truncate(base - 2);
+                        stack.push(result);
+                        *pc += 1;
+                        continue;
+                    }
+                }
+                if draining
+                    && matches!(chunk.ops.get(*pc), Some(Op::Await))
+                    && i.microtasks.is_empty()
+                {
+                    if let Some(result) = async_inline::run(i, &stack[at - 1], &stack[at..]) {
+                        stack.truncate(base);
+                        stack.push(result?);
+                        *pc += 1;
+                        continue;
+                    }
+                }
+                let this = if with_this {
+                    stack[base].clone()
+                } else {
+                    Value::Undefined
+                };
+                let v = i.call(stack[at - 1].clone(), this, &stack[at..])?;
+                stack.truncate(base);
                 stack.push(v);
             }
             Op::New(argc, _) => {
@@ -5391,10 +5998,9 @@ fn run_vm(
                 stack.push(v);
             }
             Op::MakeRegExp(body, flags) => {
-                stack.push(
-                    i.make_regexp(&chunk.names[body as usize], &chunk.names[flags as usize])?,
-                );
+                stack.push(chunk.make_regexp_literal(i, *pc - 1, body, flags)?);
             }
+            Op::MakeConstArray(t) => stack.push(chunk.const_array(i, t)),
             Op::MakeArray(n) => {
                 let at = stack.len() - n as usize;
                 let items: Vec<Value> = stack.split_off(at);
@@ -5422,6 +6028,20 @@ fn run_vm(
                 };
                 stack.push(v);
             }
+            Op::SpreadLiteral => {
+                let source = pop!();
+                let target = pop!();
+                let Value::Obj(ref obj) = target else {
+                    unreachable!()
+                };
+                i.copy_data_properties_into(obj, &source, &[])?;
+                stack.push(target);
+            }
+            Op::DefineLiteralMethod(index, kind) => {
+                let key = pop!();
+                let object = pop!();
+                i.define_literal_method(object, key, &chunk.funcs[index as usize], kind, env)?;
+            }
             Op::DefineLiteralData(infer_name) => {
                 let value = pop!();
                 let key = pop!();
@@ -5446,18 +6066,18 @@ fn run_vm(
             }
             Op::GetIter => {
                 let v = pop!();
-                let (it, nx) = i.get_iterator(&v)?;
+                let (it, nx) = array_iterator_step::start(chunk, i, v)?;
                 stack.push(it);
                 stack.push(nx);
             }
             Op::IterStepL(is, ns) => {
+                if let Some(exit) = promise_arrow::chain_loop(i, chunk, *pc, slots, is, ns) {
+                    *pc = exit;
+                    continue;
+                }
                 // The pure fast path borrows rooted slots; only fallback crosses a callback.
-                let stepped = match array_iterator_step::try_yield(
-                    i,
-                    &slots[is as usize],
-                    &slots[ns as usize],
-                ) {
-                    Some(value) => Some(value),
+                let stepped = match array_iterator_step::step(i, slots, is, ns) {
+                    Some(value) => value,
                     None => {
                         let it = slots[is as usize].clone();
                         let nx = slots[ns as usize].clone();
@@ -5476,12 +6096,12 @@ fn run_vm(
                 }
             }
             Op::IterCloseL(s) => {
-                let it = slots[s as usize].clone();
+                let it = array_iterator_step::for_close(i, slots, s);
                 i.iterator_close_normal(&it)?;
             }
             Op::IterAbortL(s) => {
                 let exc = pop!();
-                let it = slots[s as usize].clone();
+                let it = array_iterator_step::for_close(i, slots, s);
                 i.iterator_close(&it);
                 return Err(Abrupt::Throw(exc));
             }
@@ -5492,6 +6112,7 @@ fn run_vm(
             Op::Return => return Ok(VmStep::Done(pop!())),
             Op::ReturnUndef => return Ok(VmStep::Done(Value::Undefined)),
             Op::Await => return Ok(VmStep::Await(pop!())),
+            Op::Yield => return Ok(VmStep::Yield(pop!())),
             Op::PushHandler(catch_pc) => handlers.push(Handler {
                 catch_pc: catch_pc as usize,
                 stack_depth: stack.len(),
@@ -5519,9 +6140,18 @@ pub struct VmCoro {
     handlers: Vec<Handler>,
     pub done: bool,
     pub started: bool,
+    /// The body's strictness for generator coroutines, installed on every resume and restored on
+    /// suspension, completion or throw (a generator can be resumed from code of either mode).
+    strict: Option<bool>,
 }
 
 impl VmCoro {
+    /// Run every resume of this coroutine with `strict` as the ambient strictness.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+
     /// Build an async coroutine for `chunk` with params seeded from `args`, parked before its first
     /// step (run on the first `resume`).
     pub fn new(i: &Interp, chunk: Rc<Chunk>, env: Env, this_val: Value, args: &[Value]) -> VmCoro {
@@ -5531,9 +6161,6 @@ impl VmCoro {
         let mut slots = vec![Value::Undefined; chunk.n_slots];
         for (k, a) in args.iter().take(chunk.n_params).enumerate() {
             slots[k] = a.clone();
-        }
-        for &s in &chunk.var_force_resets {
-            slots[s as usize] = Value::Undefined;
         }
         drop(params);
         VmCoro {
@@ -5546,6 +6173,7 @@ impl VmCoro {
             handlers: Vec::new(),
             done: false,
             started: false,
+            strict: None,
         }
     }
 
@@ -5556,6 +6184,15 @@ impl VmCoro {
         &mut self,
         i: &mut Interp,
         signal: crate::coroutine::Resume,
+    ) -> crate::coroutine::Suspend {
+        self.resume_vm(i, signal, false)
+    }
+
+    pub(crate) fn resume_vm(
+        &mut self,
+        i: &mut Interp,
+        signal: crate::coroutine::Resume,
+        draining: bool,
     ) -> crate::coroutine::Suspend {
         use crate::coroutine::{Resume, Suspend};
         if self.done {
@@ -5580,7 +6217,8 @@ impl VmCoro {
             }
         };
         self.started = true;
-        match drive_vm(
+        let saved_strict = self.strict.map(|s| std::mem::replace(&mut i.strict, s));
+        let step = drive_vm(
             i,
             &self.chunk,
             &self.env,
@@ -5589,9 +6227,15 @@ impl VmCoro {
             &mut self.pc,
             &self.this_val,
             &mut self.handlers,
+            draining,
             pending_throw,
-        ) {
+        );
+        if let Some(s) = saved_strict {
+            i.strict = s;
+        }
+        match step {
             Ok(VmStep::Await(a)) => Suspend::Await(a),
+            Ok(VmStep::Yield(v)) => Suspend::Yield(v),
             Ok(VmStep::Done(v)) => {
                 self.done = true;
                 Suspend::Done(v)
@@ -5778,6 +6422,95 @@ impl Chunk {
         self.caches.as_ptr() as usize
             + idx as usize * std::mem::size_of::<std::cell::Cell<IcState>>()
     }
+    /// A loop can reach machine code on the very first invocation, before
+    /// any bytecode has populated its field caches. Seed empty own-data
+    /// sites from entry values without performing a JS property read. The
+    /// receiver is only a hint, even for a parameter reassigned in the body.
+    /// Generated probes still check the actual shape, slot and descriptor.
+    #[cfg(lumen_x64)]
+    pub(crate) fn seed_entry_fields(&self, this: &Value, args: &[Value]) {
+        if self.caches.is_empty() || self.pending_jit.borrow().is_some() {
+            return;
+        }
+        let args = &args[..args.len().min(self.n_params)];
+        // Recover a receiver hint for stack-based compound and chained
+        // assignments. Bound the backwards walk independently of chunk size.
+        // This never substitutes the entry value for the actual receiver.
+        let stacked = |pc: usize, mut depth: usize| {
+            for at in (pc.saturating_sub(24)..pc).rev() {
+                let (pop, push) = self.jit_stack_effect(at)?;
+                if depth < push {
+                    match self.ops[at] {
+                        Op::LoadThis => return Some(this),
+                        Op::LoadLocal(s) => return args.get(s as usize),
+                        Op::Dup => depth = 0,
+                        _ => return None,
+                    }
+                } else {
+                    depth = depth - push + pop;
+                }
+            }
+            None
+        };
+        for (pc, &op) in self.ops.iter().enumerate() {
+            let (base, name, cache) = match op {
+                Op::GetProp(n, c)
+                | Op::SetProp(n, c)
+                | Op::SetPropDrop(n, c)
+                | Op::AppendProp(n, c)
+                | Op::UpdateProp(n, c, _) => {
+                    let depth = match op {
+                        Op::AppendProp(..) => 2,
+                        Op::SetProp(..) | Op::SetPropDrop(..) => 1,
+                        _ => 0,
+                    };
+                    let Some(base) = stacked(pc, depth) else {
+                        continue;
+                    };
+                    (base, n, c)
+                }
+                Op::GetPropThis(n, c) | Op::SetPropThisDrop(n, c) => (this, n, c),
+                Op::GetPropLocal(s, n, c) | Op::SetPropLocalDrop(s, n, c) => {
+                    let Some(base) = args.get(s as usize) else {
+                        continue;
+                    };
+                    (base, n, c)
+                }
+                _ => continue,
+            };
+            let Value::Obj(obj) = base else { continue };
+            let site = &self.caches[cache as usize];
+            if site.get().depth != IC_EMPTY {
+                continue;
+            }
+            let key = &self.names[name as usize];
+            if key.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let Ok(b) = obj.try_borrow() else { continue };
+            if !b.ic_plain.get() || !matches!(b.exotic, crate::value::Exotic::None) {
+                continue;
+            }
+            let Some(slot) = b.props.slot_of(key) else {
+                continue;
+            };
+            let Some((_, prop)) = b.props.entry_at(slot) else {
+                continue;
+            };
+            if prop.accessor() {
+                continue;
+            }
+            let shape = b.props.shape();
+            site.set(IcState {
+                recv_shape: shape,
+                holder_shape: shape,
+                slot: slot as u32,
+                depth: 0,
+                ..IcState::EMPTY
+            });
+        }
+    }
+
     /// The hottest property-cache way observed during bytecode warmup. A compact JIT site may
     /// bake this state behind full shape/prototype guards and route misses to the checked helper.
     pub(crate) fn jit_cache_preferred(&self, idx: u32) -> Option<IcState> {
@@ -5790,6 +6523,15 @@ impl Chunk {
             (1..PROP_IC_WAYS).all(|way| self.caches[idx as usize + way].get().depth == IC_EMPTY);
         (st.depth != IC_EMPTY && mono).then_some(st)
     }
+    /// A pair of own data layouts can share a borrowed field consumer.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_own_pair(&self, idx: u32) -> Option<[IcState; 2]> {
+        let ways = &self.caches[idx as usize..][..PROP_IC_WAYS];
+        let mut own = ways.iter().map(|way| way.get()).filter(|s| s.depth == 0);
+        let pair = [own.next()?, own.next()?];
+        own.next().is_none().then_some(pair)
+    }
+
     /// The property-cache way for one exact receiver shape at a polymorphic site. Region
     /// planners use this when an earlier guarded discriminator has already proved the receiver
     /// shape (for example, one arm of a virtual task dispatch). Returning `None` for duplicate
@@ -5871,9 +6613,28 @@ impl Chunk {
     /// Numeric value observed at this name site before second-stage compilation. Generated code
     /// compares the live binding/property bits before taking the specialized decode path.
     pub(crate) fn jit_name_number(&self, idx: u32) -> Option<u64> {
-        self.name_num_valid[idx as usize]
-            .get()
+        matches!(self.name_feedback[idx as usize].get(), NameFeedback::Number)
             .then(|| self.name_num_bits[idx as usize].get())
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_name_view(&self, idx: u32) -> Option<crate::value::TaKind> {
+        match self.name_feedback[idx as usize].get() {
+            NameFeedback::View(kind) => Some(kind),
+            _ => None,
+        }
+    }
+    /// A first-stage compile can run before the name sites are warm.
+    /// Permit the existing one-shot recompile to consume the observed
+    /// element kinds even if no JS call can be inlined.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn has_view_feedback(&self) -> bool {
+        self.name_feedback
+            .iter()
+            .any(|f| matches!(f.get(), NameFeedback::View(_)))
+            && self
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::GetElem | Op::SetElem | Op::SetElemDrop))
     }
     /// Name-cache hit check (see [`NameIc`] for the validation story): a pointer compare, a
     /// generation compare, and a value clone. `None` = miss (including TDZ — the slow path
@@ -5918,7 +6679,7 @@ impl Chunk {
             }
             return Some(p.value());
         }
-        if ic.env & 2 != 0 {
+        if ic.env & 2 != 0 || ic.matches_child(raw) {
             // Depth-1 mode (see NameIc): `env` is this chunk's fresh activation. Its expected
             // generation proves it holds exactly the chunk's cap_inits — which can never
             // include a LoadName'd free name — so the parent resolution still applies; the
@@ -5928,7 +6689,7 @@ impl Chunk {
                 return None;
             }
             let p = b.parent.as_ref()?;
-            if Rc::as_ptr(p) as usize | 2 != ic.env {
+            if !ic.matches_child(raw) && Rc::as_ptr(p) as usize | 2 != ic.env {
                 return None;
             }
             let pb = p.borrow();
@@ -5949,7 +6710,7 @@ impl Chunk {
     /// and misses, an own data property of the ordinary global object fills the global mode
     /// instead. Returns the value on success; `None` = not cacheable at this site (the caller
     /// runs the interpreter's full walk, uncached).
-    fn name_ic_fill(&self, i: &Interp, env: &Env, n: u32, c: u32) -> Option<Value> {
+    pub(crate) fn name_ic_fill(&self, i: &Interp, env: &Env, n: u32, c: u32) -> Option<Value> {
         {
             let b = env.borrow();
             if b.with_obj.is_some() {
@@ -5960,42 +6721,43 @@ impl Chunk {
                     return None;
                 }
                 let v = bd.value.clone();
-                self.record_name_number(c as usize, &v);
-                self.name_caches[c as usize].set(NameIc {
-                    env: Rc::as_ptr(env) as usize,
-                    binding: bd as *const _ as usize as u64,
-                    gen: b.vars.generation(),
-                    act_gen: 0,
-                });
-                drop(b);
-                // Pin the scope allocation so the raw `env` compare stays ABA-safe.
-                self.name_pins.borrow_mut()[c as usize] = Some(Rc::downgrade(env));
+                self.record_name(i, c as usize, &v);
+                let previous = self.name_caches[c as usize].get().env;
+                if previous != 0 && previous != Rc::as_ptr(env) as usize {
+                    if let Some(layout) = b.vars.template_layout() {
+                        self.cache_layout_slot(c, n, layout);
+                    }
+                }
+                self.cache_binding(c, env, bd, b.vars.generation());
                 return Some(v);
             }
-            // Depth-1 fill, ONLY for a chunk that runs under an activation: `env` is then that
-            // activation — fresh pointer every call (the depth-0 mode above can never hit) but
-            // chunk-determined CONTENTS, so its generation alone re-proves "this name still
-            // isn't shadowed here" on any later activation. Never valid for no-activation
-            // chunks: their run env is a closure-instance-specific scope whose generation says
-            // nothing about which names it holds.
-            if self.makes_env() {
+            // A compiled activation has a known layout, so its generation
+            // and the parent's identity suffice. A closure without its own
+            // activation can instead pin the exact child on x64. Its parent
+            // link is immutable, but both generations still need checking.
+            let activation = self.makes_env();
+            if activation || cfg!(target_arch = "x86_64") {
                 if let Some(p) = &b.parent {
                     let pb = p.borrow();
                     if pb.with_obj.is_none() {
                         if let Some(bd) = pb.vars.get(&*self.names[n as usize]) {
                             if bd.initialized && bd.import_ref.is_none() {
                                 let v = bd.value.clone();
-                                self.record_name_number(c as usize, &v);
+                                self.record_name(i, c as usize, &v);
+                                let (owner, tag) = if activation {
+                                    (p, 2)
+                                } else {
+                                    (env, NameIc::EXACT_PARENT)
+                                };
                                 self.name_caches[c as usize].set(NameIc {
-                                    env: Rc::as_ptr(p) as usize | 2,
+                                    env: Rc::as_ptr(owner) as usize | tag,
                                     binding: bd as *const _ as usize as u64,
                                     gen: pb.vars.generation(),
                                     act_gen: b.vars.generation(),
                                 });
-                                let pin = Rc::downgrade(p);
+                                let pin = Rc::downgrade(owner);
                                 drop(pb);
                                 drop(b);
-                                // Pin the PARENT: that's the raw pointer the hit compares.
                                 self.name_pins.borrow_mut()[c as usize] = Some(pin);
                                 return Some(v);
                             }
@@ -6022,7 +6784,7 @@ impl Chunk {
             return None;
         }
         let v = p.value();
-        self.record_name_number(c as usize, &v);
+        self.record_name(i, c as usize, &v);
         self.name_caches[c as usize].set(NameIc {
             env: Rc::as_ptr(env) as usize | 1,
             binding: ((g.props.shape() as u64) << 32) | slot as u64,
@@ -6166,7 +6928,7 @@ impl Chunk {
                 }
             }
             value
-        } else if ic.env & 2 != 0 {
+        } else if ic.env & 2 != 0 || ic.matches_child(raw) {
             let parent = {
                 let b = env.borrow();
                 (b.vars.generation() == ic.act_gen)
@@ -6174,7 +6936,7 @@ impl Chunk {
                     .flatten()
             };
             if let Some(parent) = parent {
-                if Rc::as_ptr(&parent) as usize | 2 == ic.env {
+                if ic.matches_child(raw) || Rc::as_ptr(&parent) as usize | 2 == ic.env {
                     let pb = parent.borrow_mut();
                     if pb.vars.generation() == ic.gen {
                         let bd = unsafe {
@@ -6198,6 +6960,22 @@ impl Chunk {
     pub(crate) fn jit_frame(&self) -> (usize, usize) {
         (self.n_params, self.n_slots)
     }
+    #[cfg(lumen_jit)]
+    pub(crate) fn virtual_arguments(&self) -> Option<u16> {
+        let slot = self.arguments_slot?;
+        *self.virtual_arguments.get_or_init(|| {
+            // The call helper packs its bytecode PC in the low 16 bits.
+            if self.n_params != 0
+                || self.rest_slot.is_some()
+                || self.makes_env()
+                || self.ops.len() > u16::MAX as usize
+            {
+                return None;
+            }
+            crate::jit::kernels::arguments::analyze(&self.ops, slot)
+        })
+    }
+
     pub(crate) fn jit_arguments_slot(&self) -> Option<u16> {
         self.arguments_slot
     }
@@ -6210,7 +6988,7 @@ impl Chunk {
     #[inline]
     pub(crate) fn jit_arguments_apply_forwarder(
         &self,
-    ) -> Option<(&str, &std::cell::Cell<IcState>, &std::cell::Cell<IcState>)> {
+    ) -> Option<(PropertySite<'_>, PropertySite<'_>)> {
         let plan = self.arguments_forwarder.get_or_init(|| {
             let [Op::GetPropThis(initializer, initializer_cache), Op::GetMethod(apply, apply_cache), Op::LoadThis, Op::LoadLocal(arguments), Op::CallWithThis(2, _), Op::Pop, Op::ReturnUndef] =
                 self.ops.as_slice()
@@ -6220,16 +6998,71 @@ impl Chunk {
             (self.arguments_slot == Some(*arguments) && &*self.names[*apply as usize] == "apply")
                 .then_some(ArgumentsForwarder {
                     initializer: *initializer,
+                    apply: *apply,
                     initializer_cache: *initializer_cache,
                     apply_cache: *apply_cache,
                 })
         });
         let plan = plan.as_ref()?;
         Some((
-            &self.names[plan.initializer as usize],
-            &self.caches[plan.initializer_cache as usize],
-            &self.caches[plan.apply_cache as usize],
+            (
+                &self.names[plan.initializer as usize],
+                &self.caches[plan.initializer_cache as usize],
+            ),
+            (
+                &self.names[plan.apply as usize],
+                &self.caches[plan.apply_cache as usize],
+            ),
         ))
+    }
+
+    /// A factory can share one constructor body across several prototypes.
+    /// The prototype address only selects a candidate. Both property paths
+    /// and the weakly pinned callable identities must still match.
+    pub(crate) fn probe_forwarder(&self, prototype: &crate::value::Gc) -> Option<Rc<Chunk>> {
+        use crate::value::{Exotic, Gc};
+        // The receiver is freshly allocated and empty. Restrict this path to
+        // one-hop ordinary lookups, checking the live holder and descriptor.
+        // Deeper chains still use the general property IC in the caller.
+        #[inline]
+        fn read(holder: &Gc, path: IcState) -> Option<Gc> {
+            let h = holder.borrow();
+            if path.depth != 1
+                || !h.ic_plain.get()
+                || !matches!(h.exotic, Exotic::None)
+                || h.props.shape() != path.holder_shape
+            {
+                return None;
+            }
+            let (_, prop) = h.props.entry_at(path.slot as usize)?;
+            if prop.accessor() {
+                return None;
+            }
+            let Value::Obj(found) = prop.value() else {
+                return None;
+            };
+            Some(found)
+        }
+        let entries = self.arguments_forwarder_runtime.borrow();
+        let entry = entries
+            .iter()
+            .find(|e| e.proto_hint == Rc::as_ptr(prototype) as usize)?;
+        if entry.init_path.recv_shape != 0 {
+            return None;
+        }
+        let init = read(prototype, entry.init_path)?;
+        if entry.pin.as_ptr() != Rc::as_ptr(&init) {
+            return None;
+        }
+        let f = init.borrow();
+        if !f.ic_plain.get()
+            || !matches!(f.exotic, Exotic::None)
+            || f.props.shape() != entry.apply_path.recv_shape
+        {
+            return None;
+        }
+        let apply = read(f.proto.as_ref()?, entry.apply_path)?;
+        (entry.apply.as_ptr() == Rc::as_ptr(&apply)).then(|| entry.chunk.clone())
     }
 
     pub(crate) fn jit_forwarder_runtime(
@@ -6237,194 +7070,39 @@ impl Chunk {
         initializer: &crate::value::Gc,
         apply: usize,
     ) -> Option<Rc<Chunk>> {
-        let initializer_ptr = Rc::as_ptr(initializer) as usize;
         self.arguments_forwarder_runtime
             .borrow()
-            .as_ref()
-            .filter(|runtime| {
-                runtime.initializer == initializer_ptr
-                    && runtime.apply.as_ptr() as usize == apply
-                    && runtime.pin.as_ptr() == Rc::as_ptr(initializer)
+            .iter()
+            .find(|e| {
+                e.pin.as_ptr() == Rc::as_ptr(initializer) && e.apply.as_ptr() as usize == apply
             })
-            .map(|runtime| runtime.chunk.clone())
+            .map(|e| e.chunk.clone())
     }
 
     pub(crate) fn cache_jit_forwarder_runtime(
         &self,
+        proto: usize,
         initializer: &crate::value::Gc,
         apply: &crate::value::Gc,
         runtime_chunk: Rc<Chunk>,
     ) {
-        let initializer_ptr = Rc::as_ptr(initializer) as usize;
-        *self.arguments_forwarder_runtime.borrow_mut() = Some(ForwarderRuntime {
-            initializer: initializer_ptr,
+        let Some(((_, init_path), (_, apply_path))) = self.jit_arguments_apply_forwarder() else {
+            return;
+        };
+        let mut entries = self.arguments_forwarder_runtime.borrow_mut();
+        if let Some(i) = entries.iter().position(|e| e.proto_hint == proto) {
+            entries.swap_remove(i);
+        } else if entries.len() == CALL_IC_WAYS {
+            entries.remove(0);
+        }
+        entries.push(ForwarderRuntime {
+            proto_hint: proto,
+            init_path: init_path.get(),
+            apply_path: apply_path.get(),
             apply: Rc::downgrade(apply),
             pin: Rc::downgrade(initializer),
             chunk: runtime_chunk,
         });
-    }
-
-    fn parse_initializer_plan(&self) -> Option<InitializerPlan> {
-        if self.arguments_slot.is_some()
-            || !self.var_force_resets.is_empty()
-            || self.needs_env()
-            || self.n_params > 128
-            || !matches!(self.ops.last(), Some(Op::ReturnUndef))
-        {
-            return None;
-        }
-
-        let finish = |fields: Vec<InitializerField>| {
-            let mut used = 0u128;
-            if fields.is_empty()
-                || fields.len() > 8
-                || fields.iter().any(|field| {
-                    if field.slot as usize >= self.n_params {
-                        return true;
-                    }
-                    let bit = 1u128 << field.slot;
-                    let duplicate = used & bit != 0;
-                    used |= bit;
-                    duplicate
-                })
-            {
-                None
-            } else {
-                Some(InitializerPlan {
-                    fields,
-                    shapes: std::cell::Cell::new(InitializerShapes::default()),
-                })
-            }
-        };
-
-        // `this.x = arg ? arg : constant`, repeated, then implicit return.
-        let mut pc = 0usize;
-        let mut fields = Vec::new();
-        while let Some(
-            [Op::LoadLocal(test), Op::JumpIfFalse(on_false), Op::LoadLocal(value), Op::Jump(done), Op::Const(default), Op::SetPropThisDrop(name, cache)],
-        ) = self.ops.get(pc..pc + 6)
-        {
-            if test != value || *on_false as usize != pc + 4 || *done as usize != pc + 5 {
-                break;
-            }
-            fields.push(InitializerField {
-                slot: *test,
-                default: Some(*default),
-                name: *name,
-                cache: *cache,
-            });
-            pc += 6;
-        }
-        if pc + 1 == self.ops.len() && matches!(self.ops[pc], Op::ReturnUndef) {
-            return finish(fields);
-        }
-
-        // `if (!arg) arg = constant` prefixes followed by direct `this.x = arg` stores.
-        let mut defaults = [None; 128];
-        pc = 0;
-        while let Some(
-            [Op::LoadLocal(test), Op::Not, Op::JumpIfFalse(done), Op::Const(default), Op::StoreLocal(store)],
-        ) = self.ops.get(pc..pc + 5)
-        {
-            if test != store
-                || *test as usize >= self.n_params
-                || *done as usize != pc + 5
-                || defaults[*test as usize].is_some()
-            {
-                break;
-            }
-            defaults[*test as usize] = Some(*default);
-            pc += 5;
-        }
-        fields = Vec::new();
-        while let Some([Op::LoadLocal(slot), Op::SetPropThisDrop(name, cache)]) =
-            self.ops.get(pc..pc + 2)
-        {
-            fields.push(InitializerField {
-                slot: *slot,
-                default: defaults.get(*slot as usize).copied().flatten(),
-                name: *name,
-                cache: *cache,
-            });
-            pc += 2;
-        }
-        if pc + 1 == self.ops.len() && matches!(self.ops[pc], Op::ReturnUndef) {
-            return finish(fields);
-        }
-        None
-    }
-
-    pub(crate) fn jit_initializer_plan(&self) -> Option<&InitializerPlan> {
-        self.initializer_plan
-            .get_or_init(|| self.parse_initializer_plan())
-            .as_ref()
-    }
-
-    #[inline(always)]
-    pub(crate) fn jit_initializer_field(
-        &self,
-        plan: &InitializerPlan,
-        index: usize,
-    ) -> (usize, Option<&Value>, &Rc<str>, &std::cell::Cell<IcState>) {
-        let field = &plan.fields[index];
-        (
-            field.slot as usize,
-            field
-                .default
-                .map(|constant| &self.consts[constant as usize]),
-            &self.names[field.name as usize],
-            &self.caches[field.cache as usize],
-        )
-    }
-
-    /// Exact straight-line field constructor recognized without function or benchmark identity.
-    /// Unique parameter slots let the construct path move owned values directly into the fresh
-    /// object. Any computed value, control flow, duplicate parameter use, forced `var` reset, or
-    /// materialized `arguments` object declines to ordinary execution.
-    pub(crate) fn jit_simple_constructor(&self) -> Option<SimpleConstructor<'_>> {
-        let fields = self
-            .simple_constructor_plan
-            .get_or_init(|| {
-                if self.ops.len() < 3
-                    || self.ops.len() > 17
-                    || self.ops.len() % 2 == 0
-                    || !matches!(self.ops.last(), Some(Op::ReturnUndef))
-                    || !self.var_force_resets.is_empty()
-                    || self.arguments_slot.is_some()
-                    || self.rest_slot.is_some()
-                    || self.n_params > 128
-                {
-                    return None;
-                }
-                let count = self.ops.len() / 2;
-                let mut fields = Vec::with_capacity(count);
-                let mut used = 0u128;
-                for pair in self.ops[..count * 2].chunks_exact(2) {
-                    let [Op::LoadLocal(slot), Op::SetPropThisDrop(name, cache)] = pair else {
-                        return None;
-                    };
-                    if *slot as usize >= self.n_params {
-                        return None;
-                    }
-                    let bit = 1u128 << *slot;
-                    if used & bit != 0 {
-                        return None;
-                    }
-                    used |= bit;
-                    fields.push(InitializerField {
-                        slot: *slot,
-                        default: None,
-                        name: *name,
-                        cache: *cache,
-                    });
-                }
-                Some(fields)
-            })
-            .as_deref()?;
-        Some(SimpleConstructor {
-            chunk: self,
-            fields,
-        })
     }
 
     /// Whether calls run without an activation environment (nothing captured, no lexical
@@ -6439,13 +7117,27 @@ impl Chunk {
     }
     /// [`CallIc::direct`] gates for this chunk (see its docs).
     pub(crate) fn jit_direct_flags(&self, code: &crate::jit::JitCode) -> u8 {
+        #[cfg(lumen_jit)]
+        if self.array_fold.is_some() {
+            return 0;
+        }
         if self.rest_slot.is_some() {
             return 0;
         }
-        let mut f = 0u8;
-        if self.jit_var_force_resets().is_empty() {
-            f |= 1;
+        #[cfg(lumen_arm64)]
+        if code.has_direct_array() {
+            return CALL_IC_ARRAY_LOOP;
         }
+        #[cfg(lumen_arm64)]
+        if self.closure_loop().is_some()
+            || self
+                .closure_sum
+                .get_or_init(|| closure_sum::Plan::build(self))
+                .is_some()
+        {
+            return 0;
+        }
+        let mut f = 1u8;
         #[cfg(all(
             any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "macos", target_os = "linux", target_os = "windows")
@@ -6474,10 +7166,18 @@ impl Chunk {
         if code.numeric_entry != 0 {
             f |= CALL_IC_NUMERIC;
         }
+        #[cfg(lumen_x64)]
+        {
+            if code.has_array_guards() {
+                f |= CALL_IC_ARRAY_LOOP;
+            }
+            // The one-shot recompiler may still publish a graph on the
+            // original chunk without invalidating an existing call site.
+            if !self.inline_attempted.get() || self.graph_code.get().is_some() {
+                f |= CALL_IC_GRAPH_PROBE;
+            }
+        }
         f
-    }
-    pub(crate) fn jit_var_force_resets(&self) -> &[u16] {
-        &self.var_force_resets
     }
     /// Whether const `k` is a trivially-copyable value the JIT may materialize inline.
     pub(crate) fn jit_const_copyable(&self, k: u32) -> bool {
@@ -6490,6 +7190,45 @@ impl Chunk {
     /// string-const template copies the Value and bumps its refcount inline.
     pub(crate) fn jit_const_ptr(&self, k: u32) -> *const Value {
         &self.consts[k as usize] as *const Value
+    }
+    /// These typeof comparisons depend only on the wide Value tag.
+    /// Object, function and undefined also need callable/HTMLDDA checks.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_typeof_tag(&self, k: u32) -> Option<u8> {
+        let Value::Str(name) = &self.consts[k as usize] else {
+            return None;
+        };
+        match &**name {
+            "undefined" => Some(0),
+            "boolean" => Some(3),
+            "number" => Some(4),
+            "bigint" => Some(5),
+            "string" => Some(6),
+            "symbol" => Some(7),
+            _ => None,
+        }
+    }
+    #[cfg(lumen_jit)]
+    pub(crate) fn private_inputs(&self) -> Option<(&[CapInit], &[Rc<Function>])> {
+        (!self.env_this && self.arguments_slot.is_none() && self.rest_slot.is_none())
+            .then_some((&self.cap_inits, &self.funcs))
+    }
+    #[cfg(lumen_jit)]
+    pub(crate) fn graph_array(&self, idx: u32) -> Option<Vec<Value>> {
+        let props = self
+            .array_templates
+            .get(idx as usize)?
+            .instantiate_array_literal();
+        let Value::Num(len) = props.length_property()?.value() else {
+            return None;
+        };
+        (0..len as u32)
+            .map(|i| Some(props.get_index(i)?.value()))
+            .collect()
+    }
+    #[cfg(lumen_jit)]
+    pub(crate) fn graph_const(&self, k: u32) -> &Value {
+        &self.consts[k as usize]
     }
     /// Whether const `k` is a string (payload strong count at offset 0 — the template's bump).
     pub(crate) fn jit_const_is_str(&self, k: u32) -> bool {
@@ -6571,8 +7310,10 @@ impl Chunk {
             | Op::LoadCap(_)
             | Op::LoadName(..)
             | Op::LoadThis
+            | Op::LoadCallee
             | Op::LoadLexicalThis
-            | Op::MakeClosure(..) => (0, 1),
+            | Op::MakeClosure(..)
+            | Op::MakeLoopClosure(..) => (0, 1),
             Op::Dup => (1, 2),
             Op::Dup2 => (2, 4),
             Op::Pop
@@ -6597,8 +7338,9 @@ impl Chunk {
             Op::SetElem => (3, 1),
             Op::SetElemDrop => (3, 0),
             Op::AppendProp(..) => (3, 0),
-            Op::DestructureGuard => (1, 1),
+            Op::DestructureGuard | Op::ObjectRest(_) => (1, 1),
             Op::DestructureArr(n) => (1, *n as usize),
+            Op::AssignPair(..) => (2, 0),
             Op::DeleteProp(..) => (1, 1),
             Op::DeleteElem(_) => (2, 1),
             Op::CallSpread(argc) => (*argc as usize + 1, 1),
@@ -6647,17 +7389,22 @@ impl Chunk {
             Op::JumpIfFalsePeek(_) | Op::JumpIfTruePeek(_) | Op::JumpIfNotNullishPeek(_) => (1, 1),
             Op::Call(argc, _) => (*argc as usize + 1, 1),
             Op::LoadNameForCall(..) => (0, 2),
+            Op::LoadClosureName(_, _, _, call) => (0, 1 + usize::from(*call)),
             Op::CallWithThis(argc, _) => (*argc as usize + 2, 1),
             Op::New(argc, _) => (*argc as usize + 1, 1),
             Op::MakeRegExp(..) => (0, 1),
+            Op::MakeConstArray(_) => (0, 1),
             Op::MakeArray(n) => (*n as usize, 1),
             Op::ArrayLiteralAppend(_) => (2, 1),
             Op::ArrayLiteralItems(n) => (*n as usize + 1, 1),
             Op::MakeObject(_, count, _) => (*count as usize, 1),
             Op::DefineLiteralData(_) => (3, 0),
+            Op::DefineLiteralMethod(..) => (2, 0),
+            Op::SpreadLiteral => (2, 1),
             Op::Throw | Op::Return => (1, 0),
             Op::ReturnUndef => (0, 0),
             Op::Await => (1, 1),
+            Op::Yield => (1, 1),
             Op::PushHandler(_) | Op::PopHandler => (0, 0),
         })
     }
@@ -6713,6 +7460,7 @@ pub(crate) unsafe extern "C" fn jit_exec(
             | Op::GetPropLocal(..)
             | Op::SetPropLocalDrop(..)
             | Op::GetElemLocal(_)
+            | Op::LoadClosureName(..)
             | Op::SetElemLocal(_)
             | Op::SetElemLocalDrop(_)
             | Op::ToPropKeyLocal(_)
@@ -6801,6 +7549,71 @@ pub(crate) unsafe extern "C" fn jit_strict_eq(
     }
 }
 
+// Enter only for a direct literal or a store/reload proven to be the
+// last read of a private local. All declines leave the frame untouched.
+// The first execution uses normal allocation to compile the expression.
+#[cfg(lumen_jit)]
+crate::jit::kernels::kernel! {
+pub(crate) unsafe fn jit_literal_test(
+    raw: *mut crate::jit::JitCtx,
+    pc: usize,
+    sp: *mut Value,
+) -> bool {
+    let ctx = &mut *raw;
+    let chunk = &*ctx.chunk;
+    let i = &mut *ctx.interp;
+    let tick = i.gc_tick.wrapping_add(1);
+    if ctx.slots_packed
+        || tick & crate::interpreter::GC_CALL_POLL_MASK == 0
+        || i.depth >= crate::interpreter::MAX_EVAL_DEPTH
+        || !crate::builtins::literal_test_is_canonical(i)
+    {
+        return false;
+    }
+    let Some(re) = chunk.regexp_literals[pc].get() else {
+        return false;
+    };
+    let (method, destination) = match chunk.ops[pc + 1] {
+        Op::StoreLocal(slot) => (pc + 3, Some(slot)),
+        _ => (pc + 1, None),
+    };
+    let Op::GetMethod(n, _) = chunk.ops[method] else {
+        return false;
+    };
+    if &*chunk.names[n as usize] != "test" {
+        return false;
+    }
+    let value = match chunk.ops[method + 1] {
+        Op::Const(k) => chunk.consts[k as usize].clone(),
+        Op::LoadLocal(s) if Some(s) != destination => (*ctx.slots.add(s as usize)).clone(),
+        Op::LoadName(_, cache) => {
+            // Same pinned activation as jit_exec_inner. Only take an
+            // already validated plain binding, never a getter or proxy.
+            let env = std::mem::ManuallyDrop::new(Rc::from_raw(
+                ctx.env_raw
+                    .cast::<std::cell::RefCell<crate::interpreter::Scope>>(),
+            ));
+            let Some(v) = chunk.name_ic_hit(i, &env, cache) else {
+                return false;
+            };
+            v
+        }
+        _ => return false,
+    };
+    let Value::Str(input) = value else {
+        return false;
+    };
+    // Decline before committing the fused call so ordinary execution can throw.
+    let Ok(matched) = crate::builtins::test_literal(i, re, &input) else { return false };
+    i.gc_tick = tick;
+    if let Some(slot) = destination {
+        *ctx.slots.add(slot as usize) = Value::Undefined;
+    }
+    sp.write(Value::Bool(matched));
+    true
+}
+}
+
 /// Allocate a fresh RegExp literal wrapper from the chunk's per-site compiled matcher.
 pub(crate) unsafe extern "C" fn jit_make_regexp(
     ctx: *mut crate::jit::JitCtx,
@@ -6828,6 +7641,171 @@ pub(crate) unsafe extern "C" fn jit_make_regexp(
     }
 }
 
+/// Small per-chunk cache for repeated concatenation of shared immutable
+/// inputs. Holding both keys prevents address reuse and in-place mutation.
+/// Unique temporaries (including string builders) stay on the growing path.
+struct StringAdd {
+    left: crate::lstr::LStr,
+    right: crate::lstr::LStr,
+    result: crate::lstr::LStr,
+}
+
+/// Operate on the two live operands only after proving that no conversion
+/// can run JS or exceed the string limit. ASCII digits cannot join surrogates.
+fn add_integer_string(left: &mut Value, right: &mut Value) -> Option<()> {
+    let mut buf = [0; 11];
+    match (&mut *left, &mut *right) {
+        (Value::Str(s), Value::Num(n)) => {
+            let digits = crate::jstr::integer_digits(*n, &mut buf)?;
+            if s.len() + digits.len() > crate::interpreter::MAX_STR_LEN {
+                return None;
+            }
+            if !s.append_in_place(digits) {
+                *s = s.concat_grown(digits);
+            }
+        }
+        (Value::Num(n), Value::Str(s)) => {
+            let digits = crate::jstr::integer_digits(*n, &mut buf)?;
+            if digits.len() + s.len() > crate::interpreter::MAX_STR_LEN {
+                return None;
+            }
+            *left = Value::Str(crate::lstr::LStr::concat2(digits, s));
+            *right = Value::Undefined;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// An immediately following name store may own the only other handle to the
+/// left string. Revalidate the cached binding or global resolution after
+/// the RHS, then release the duplicate handle for the duration of the append.
+/// No JS can intervene before the store.
+fn append_name_in_place(
+    i: &Interp,
+    chunk: &Chunk,
+    env_raw: *const u8,
+    pc: usize,
+    left: &mut crate::lstr::LStr,
+    right: &str,
+    tail: &str,
+) -> bool {
+    let Some(&Op::StoreNameCached(name, c)) = chunk.ops.get(pc + 1) else {
+        return false;
+    };
+    let ic = chunk.name_caches[c as usize].get();
+    if left.len() + right.len() + tail.len() > crate::interpreter::MAX_STR_LEN
+        || crate::jstr::needs_join_fixup(left, right)
+        || crate::jstr::needs_join_fixup(if right.is_empty() { left } else { right }, tail)
+    {
+        return false;
+    }
+    if ic.env == env_raw as usize {
+        // Check the live binding after the RHS. A callback may have
+        // replaced the accumulator or changed its declaration.
+        let Some(owner) = chunk.name_pins.borrow()[c as usize]
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+        else {
+            return false;
+        };
+        let Ok(mut scope) = owner.try_borrow_mut() else {
+            return false;
+        };
+        if Rc::as_ptr(&owner).cast::<u8>() != env_raw || scope.with_obj.is_some() {
+            return false;
+        }
+        let Some(binding) = scope.vars.get_mut(&chunk.names[name as usize]) else {
+            return false;
+        };
+        if !binding.initialized
+            || !binding.mutable
+            || binding.import_ref.is_some()
+            || !matches!(&binding.value, Value::Str(cur) if crate::lstr::LStr::ptr_eq(cur, left))
+        {
+            return false;
+        }
+        binding.value = Value::Undefined;
+        let appended = left.append_pair_in_place(right, tail);
+        binding.value = Value::Str(left.clone());
+        return appended;
+    }
+    if env_raw != Rc::as_ptr(&i.global_env).cast()
+        || ic.env != (env_raw as usize | 1)
+        || i.global_env.borrow().vars.generation() != ic.gen
+    {
+        return false;
+    }
+    let mut global = i.global.borrow_mut();
+    if !global.ic_plain.get()
+        || !matches!(global.exotic, crate::value::Exotic::None)
+        || global.props.shape() != (ic.binding >> 32) as u32
+    {
+        return false;
+    }
+    let Some((_, p)) = global.props.entry_at_mut(ic.binding as u32 as usize) else {
+        return false;
+    };
+    if p.accessor()
+        || !p.writable()
+        || !matches!(p.value(), Value::Str(cur) if crate::lstr::LStr::ptr_eq(&cur, left))
+    {
+        return false;
+    }
+    drop(p.take_value());
+    let appended = left.append_pair_in_place(right, tail);
+    p.set_value(Value::Str(left.clone()));
+    appended
+}
+
+// Try a primitive string append, including `destination += a + b`.
+// Emitted only on the nonnumeric edge of Add with an immediate store.
+// Both addition boundaries are checked before transferring any owner.
+#[cfg(lumen_jit)]
+crate::jit::kernels::kernel! {
+pub(crate) unsafe fn jit_append_global(
+    raw: *mut crate::jit::JitCtx,
+    pc: usize,
+    sp: *mut Value,
+) -> bool {
+    let ctx = &*raw;
+    let chunk = &*ctx.chunk;
+    let pair = matches!(chunk.ops[pc + 1], Op::Add);
+    let width = if pair { 3 } else { 2 };
+    let base = sp.sub(width);
+    let Value::Str(left) = &mut *base else {
+        return false;
+    };
+    if left.strong_count() != 2 {
+        return false;
+    }
+    let Value::Str(first) = &*base.add(1) else {
+        return false;
+    };
+    let tail = if pair {
+        let Value::Str(second) = &*base.add(2) else {
+            return false;
+        };
+        second.as_str()
+    } else {
+        ""
+    };
+    if !append_name_in_place(
+        &*ctx.interp,
+        chunk,
+        ctx.env_raw,
+        pc + usize::from(pair),
+        left,
+        first,
+        tail,
+    ) {
+        return false;
+    }
+    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(base, width));
+    true
+}
+}
+
 /// Fast `String + String` after the generated-code tag guards. Moving the left operand out of
 /// the stack lets a temporary concatenation grow in place; otherwise the replacement reserves
 /// spare capacity so a following concatenation can do so. This is the ordinary string-add
@@ -6842,10 +7820,16 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     if !matches!(unsafe { &*base }, Value::Str(_))
         || !matches!(unsafe { &*base.add(1) }, Value::Str(_))
     {
+        if unsafe { add_integer_string(&mut *base, &mut *base.add(1)) }.is_some() {
+            return crate::jit::SpFlag {
+                sp: unsafe { base.add(1) },
+                flag: 0,
+            };
+        }
         return unsafe { jit_exec(ctx, pc, sp) };
     }
 
-    let Value::Str(left) = (unsafe { base.read() }) else {
+    let Value::Str(mut left) = (unsafe { base.read() }) else {
         unreachable!()
     };
     let Value::Str(right) = (unsafe { base.add(1).read() }) else {
@@ -6853,8 +7837,87 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
     };
     let ctx = unsafe { &mut *ctx };
     let i = unsafe { &mut *ctx.interp };
+    let chunk = unsafe { &*ctx.chunk };
+    if left.strong_count() == 1
+        && left.len() + right.len() <= crate::interpreter::MAX_STR_LEN
+        && !crate::jstr::needs_join_fixup(&left, &right)
+        && left.append_in_place(&right)
+    {
+        base.write(Value::Str(left));
+        return crate::jit::SpFlag {
+            sp: base.add(1),
+            flag: 0,
+        };
+    }
+    #[cfg(not(lumen_x64))]
+    if left.strong_count() == 2
+        && append_name_in_place(i, chunk, ctx.env_raw, pc as usize, &mut left, &right, "")
+    {
+        unsafe { base.write(Value::Str(left)) };
+        return crate::jit::SpFlag {
+            sp: unsafe { base.add(1) },
+            flag: 0,
+        };
+    }
+    // At Add followed by StoreLocal, the old destination is dead once we
+    // know the add cannot throw. The RHS may have changed the local, so
+    // compare the live allocation, not just the preceding bytecode. Releasing
+    // this last duplicate lets concat_string_values grow the buffer in place.
+    let mut accumulating = false;
+    if !ctx.slots_packed && left.len() + right.len() <= crate::interpreter::MAX_STR_LEN {
+        if let Some(Op::StoreLocal(slot)) = chunk.ops.get(pc as usize + 1) {
+            // SAFETY: StoreLocal identifies a valid wide slot of this frame.
+            // No callback or safepoint occurs before the fallthrough store.
+            let dst = unsafe { &mut *ctx.slots.add(*slot as usize) };
+            if matches!(dst, Value::Str(old) if crate::lstr::LStr::ptr_eq(old, &left)) {
+                accumulating = true;
+                if left.strong_count() == 2 {
+                    *dst = Value::Undefined;
+                }
+            }
+        }
+    }
+    // Caching a growing result would keep the next prefix shared.
+    let cacheable = !accumulating
+        && right.len() > 1
+        && left.strong_count() > 1
+        && right.strong_count() > 1
+        && left.len() + right.len() <= 128;
+    let site = pc as usize % 4;
+    if cacheable {
+        if let Some(hit) = chunk
+            .string_adds
+            .borrow()
+            .as_ref()
+            .and_then(|entries| entries[site].as_ref())
+            .filter(|hit| {
+                // Short strings from distinct allocations can still have
+                // identical contents. The combined comparison is bounded above.
+                hit.left == left && hit.right == right
+            })
+        {
+            unsafe { base.write(Value::Str(hit.result.clone())) };
+            return crate::jit::SpFlag {
+                sp: unsafe { base.add(1) },
+                flag: 0,
+            };
+        }
+    }
+    let key = cacheable.then(|| (left.clone(), right.clone()));
     match concat_string_values(i, left, right) {
-        Ok(value) => unsafe { base.write(value) },
+        Ok(value) => {
+            if let (Some((left, right)), Value::Str(result)) = (key, &value) {
+                chunk
+                    .string_adds
+                    .borrow_mut()
+                    .get_or_insert_with(Default::default)[site] = Some(StringAdd {
+                    left,
+                    right,
+                    result: result.clone(),
+                });
+            }
+            unsafe { base.write(value) };
+        }
         Err(abrupt) => {
             ctx.error = Some(abrupt);
             return crate::jit::SpFlag { sp: base, flag: 1 };
@@ -6898,15 +7961,33 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
     let call_argc = (packed >> 24) as usize;
     let _pc = (packed & 0xffff) as usize;
     let width = match intrinsic {
-        INTRINSIC_CHAR_AT => 3,    // [receiver, callee, index]
-        INTRINSIC_ARRAY_PUSH => 3, // [receiver, callee, arg]
-        INTRINSIC_ARRAY_POP => 2,  // [receiver, callee]
+        INTRINSIC_CHAR_AT | INTRINSIC_STRING_CONCAT => 3, // [receiver, callee, index]
+        INTRINSIC_ARRAY_PUSH => 3,                        // [receiver, callee, arg]
+        INTRINSIC_ARRAY_POP => 2,                         // [receiver, callee]
         INTRINSIC_FUNCTION_CALL => call_argc + 2,
         INTRINSIC_REGEXP_EXEC_DISCARD => 3,
         INTRINSIC_STRING_SPLIT_DISCARD => 3,
         _ => 4, // [receiver, callee, arg0, arg1]
     };
     let base = sp.sub(width);
+    if intrinsic == INTRINSIC_STRING_CONCAT {
+        // The call probe established builtin identity and a string receiver.
+        // Integer conversion cannot run JS. Keep the result in the receiver
+        // slot, dropping only the function (the argument is a number).
+        let tick = i.gc_tick.wrapping_add(1);
+        if tick & crate::interpreter::GC_CALL_POLL_MASK != 0
+            && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+            && matches!(&*base.add(2), Value::Num(_))
+            && add_integer_string(&mut *base, &mut *base.add(2)).is_some()
+        {
+            i.gc_tick = tick;
+            std::ptr::drop_in_place(base.add(1));
+            return crate::jit::SpFlag {
+                sp: base.add(1),
+                flag: 0,
+            };
+        }
+    }
     let mut this_moved = false;
     let mut push_arg_moved = false;
     let mut call_args_moved = 0usize;
@@ -6921,6 +8002,17 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
             let saved_ctor = std::mem::replace(&mut i.constructing, false);
             let saved_nt = std::mem::replace(&mut i.new_target, Value::Undefined);
             let r = match intrinsic {
+                INTRINSIC_STRING_CONCAT => {
+                    // The call cache checked builtin identity. Move the
+                    // receiver so a last-use string can grow in place.
+                    let receiver = base.replace(Value::Undefined);
+                    crate::builtins::nf_string_concat(
+                        i,
+                        receiver,
+                        std::slice::from_ref(&*base.add(2)),
+                    )
+                    .map_err(Abrupt::Throw)
+                }
                 INTRINSIC_CHAR_AT => {
                     let Value::Str(s) = &*base else {
                         unreachable!("charAt intrinsic receiver guard")
@@ -7005,6 +8097,11 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                         )
                         .map_err(Abrupt::Throw),
                     }
+                }
+                #[cfg(lumen_jit)]
+                crate::jit::kernels::arguments::FORWARD => {
+                    let list = ctx.arguments.as_ref().expect("guarded virtual arguments");
+                    i.call((*base).clone(), (*base.add(2)).clone(), &list.args)
                 }
                 INTRINSIC_FUNCTION_APPLY => {
                     // The dominant `initialize.apply(this, arguments)` shape has an unmapped,
@@ -7191,169 +8288,55 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
     }
 }
 
-/// Batch the canonical `for (i=...; i<limit; i++) re.exec(strings[i]);` shape. The generated
-/// code calls this before the ordinary loop header. A zero result declines without side effects,
-/// one means the helper completed the loop and updated the index slot, and two propagates a throw.
+/// A decline leaves the entire original loop available to the JIT.
 pub(crate) unsafe extern "C" fn jit_regexp_exec_loop(
     ctx: *mut crate::jit::JitCtx,
     head: u32,
 ) -> u64 {
     (*(*ctx).chunk).record_jit_inline_location(&*ctx, head as usize);
-    macro_rules! decline {
-        () => {{
-            return 0;
-        }};
-    }
     let _wide_slots = unsafe { JitWideSlots::enter(ctx) };
     let ctx = unsafe { &mut *ctx };
-    let i = unsafe { &mut *ctx.interp };
-    let chunk = unsafe { &*ctx.chunk };
-    let pc = head as usize;
-    let Some(
-        [Op::LoadLocal(local0), Op::Const(limit_const), Op::Lt, Op::JumpIfFalse(exit), Op::LoadName(re_name, re_cache), Op::GetMethod(exec_name, _), Op::LoadName(array_name, array_cache), Op::LoadLocal(local1), Op::GetElem, Op::CallWithThis(1, _), Op::Pop, Op::UpdateLocal(local2, UpdKind::IncDiscard), Op::Jump(back)],
-    ) = chunk.ops.get(pc..pc + 13)
-    else {
-        decline!();
-    };
-    if local0 != local1
-        || local0 != local2
-        || *back != head
-        || *exit as usize != pc + 13
-        || chunk.names[*exec_name as usize].as_ref() != "exec"
-    {
-        decline!();
-    }
-    let Value::Num(limit_num) = chunk.consts[*limit_const as usize] else {
-        decline!();
-    };
-    if !limit_num.is_finite()
-        || limit_num < 0.0
-        || limit_num.fract() != 0.0
-        || limit_num > crate::interpreter::MAX_ARRAY_OP_LEN as f64
-    {
-        decline!();
-    }
-    let Value::Num(mut index_num) = *ctx.slots.add(*local0 as usize) else {
-        decline!();
-    };
-    if !index_num.is_finite()
-        || index_num < 0.0
-        || index_num.fract() != 0.0
-        || index_num > limit_num
-    {
-        decline!();
-    }
-
     let env_ptr = ctx
         .env_raw
         .cast::<std::cell::RefCell<crate::interpreter::Scope>>();
     if env_ptr.is_null() {
-        decline!();
+        return 0;
     }
     unsafe { Rc::increment_strong_count(env_ptr) };
     let env = unsafe { Rc::from_raw(env_ptr) };
-    let Some(regexp) = chunk
-        .name_ic_hit(i, &env, *re_cache)
-        .or_else(|| chunk.name_ic_fill(i, &env, *re_name, *re_cache))
-    else {
-        decline!();
-    };
-    let Some(strings) = chunk
-        .name_ic_hit(i, &env, *array_cache)
-        .or_else(|| chunk.name_ic_fill(i, &env, *array_name, *array_cache))
-    else {
-        decline!();
-    };
-    drop(env);
-
-    // Prove the repeated GetMethod is the realm's untouched built-in RegExp#exec data property.
-    let (Value::Obj(re_obj), Value::Obj(array_obj)) = (&regexp, &strings) else {
-        decline!();
-    };
-    let Some(re_proto) = i.extra_protos.get("RegExp") else {
+    let chunk = unsafe { &*ctx.chunk };
+    let Op::LoadLocal(local) = chunk.ops[head as usize] else {
         return 0;
     };
-    {
-        let b = re_obj.borrow();
-        if b.props.contains("exec")
-            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, re_proto))
-            || !i.regexps.contains_key(&(Rc::as_ptr(re_obj) as usize))
-        {
-            decline!();
-        }
-    }
-    let canonical_exec = {
-        let p = re_proto.borrow();
-        match p.props.get("exec") {
-            Some(prop) if !prop.accessor() => prop.value(),
-            _ => decline!(),
-        }
-    };
-    let Value::Obj(exec_obj) = canonical_exec else {
-        decline!();
-    };
-    if !matches!(
-        exec_obj.borrow().call,
-        crate::value::Callable::Native(function)
-            if function as usize == crate::builtins::regexp_exec as *const () as usize
-    ) {
-        decline!();
-    }
-
-    let regexp_matcher = match i.regexps.get(&(Rc::as_ptr(re_obj) as usize)) {
-        Some(matcher) => matcher.clone(),
-        None => decline!(),
-    };
-    {
-        let b = re_obj.borrow();
-        let Some(last_index) = b.props.get("lastIndex") else {
-            decline!();
-        };
-        if last_index.accessor()
-            || !last_index.writable()
-            || !matches!(
-                last_index.value(),
-                Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0
+    if let Some(plan) = regexp_loop::collect::parse(&chunk.ops, head as usize) {
+        // JitWideSlots has expanded the full live frame for this helper.
+        let slots = unsafe { std::slice::from_raw_parts_mut(ctx.slots, ctx.n_slots) };
+        return plan
+            .run(
+                unsafe { &mut *ctx.interp },
+                chunk,
+                &env,
+                head as usize,
+                slots,
             )
-        {
-            decline!();
-        }
+            .is_some() as u64;
     }
-
-    let limit = limit_num as usize;
-    let start = index_num as usize;
-    let array = array_obj.borrow();
-    if !matches!(array.exotic, crate::value::Exotic::Array) {
-        decline!();
-    }
-    // A late guard miss must never replay earlier lastIndex updates.
-    for k in start..limit {
-        let Some(prop) = array.props.get_index(k as u32) else {
-            decline!();
-        };
-        if prop.accessor() {
-            decline!();
-        }
-        if !matches!(prop.value(), Value::Str(_)) {
-            decline!();
-        }
-    }
-    for k in start..limit {
-        let Value::Str(subject) = array.props.get_index(k as u32).unwrap().value() else {
-            unreachable!()
-        };
-        match crate::builtins::regexp_exec_discard_direct(i, re_obj, &regexp_matcher, &subject) {
-            Ok(_) => {}
-            Err(v) => {
-                *ctx.slots.add(*local0 as usize) = Value::Num(index_num);
-                ctx.error = Some(Abrupt::Throw(v));
-                return 2;
-            }
-        }
-        index_num += 1.0;
-    }
-    *ctx.slots.add(*local0 as usize) = Value::Num(index_num);
-    1
+    let bound = match chunk.ops[head as usize + 1] {
+        Op::Const(c) => &chunk.consts[c as usize],
+        Op::LoadLocal(j) => unsafe { &*ctx.slots.add(j as usize) },
+        _ => return 0,
+    };
+    let Value::Num(limit) = *bound else { return 0 };
+    let index = unsafe { &mut *ctx.slots.add(local as usize) };
+    regexp_loop::run(
+        unsafe { &mut *ctx.interp },
+        chunk,
+        &env,
+        head as usize,
+        index,
+        limit,
+    )
+    .is_some() as u64
 }
 
 /// Fuse a dead-result `/<literal>/.exec(strings[i])` or `/<literal>/.exec("<constant>")`
@@ -7672,6 +8655,16 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
     threw: u32,
     _sp: *mut Value,
 ) -> u64 {
+    finish_frame(ctx, threw != 0, true) as u64
+}
+
+/// Non-pooled frames borrow storage from the caller. Drop their live values
+/// on all exits but never publish an interior pointer to the frame pool.
+pub(crate) unsafe fn finish_frame(
+    ctx: *mut crate::jit::JitCtx,
+    mut threw: bool,
+    pooled: bool,
+) -> bool {
     let ctx = &mut *ctx;
     let caller_uses_packed_slots = ctx.slots_packed;
     // Expand the packed callee once for the existing destructor loop. Assembly restores the
@@ -7685,44 +8678,28 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
         std::ptr::drop_in_place(p);
         p = p.add(1);
     }
-    // Slot drops with the shared-reference fast path (mirrors run_moved's exit loop).
-    let rc_dec_ok = i
-        .jit_layout
-        .get()
-        .is_some_and(|l| l.valid && l.rc_strong_off == 0);
-    for k in 0..ctx.n_slots {
-        let p = ctx.slots.add(k);
-        let tag = *(p as *const u8);
-        if tag < 5 {
-            continue;
+    drop_frame_slots(ctx.slots, ctx.n_slots, i);
+    if pooled {
+        // Return the frame buffer (asm popped it from the freelist; base == ctx.slots).
+        let buf = std::ptr::NonNull::new_unchecked(ctx.slots);
+        if i.frame_pool.len() < crate::jit::FRAME_POOL_LIMIT {
+            i.frame_pool.0.push(buf);
+        } else {
+            drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                ctx.slots as *mut std::mem::MaybeUninit<Value>,
+                crate::jit::FRAME_BUF,
+            )));
         }
-        if rc_dec_ok && tag >= 6 {
-            let strong = *(p as *const usize).add(1) as *mut usize;
-            if *strong > 1 {
-                *strong -= 1;
-                continue;
-            }
-        }
-        std::ptr::drop_in_place(p);
     }
-    // Return the frame buffer (asm popped it from the freelist; base == ctx.slots).
-    let buf = std::ptr::NonNull::new_unchecked(ctx.slots);
-    if i.frame_pool.len() < 64 {
-        i.frame_pool.0.push(buf);
-    } else {
-        drop(Box::from_raw(std::slice::from_raw_parts_mut(
-            ctx.slots as *mut std::mem::MaybeUninit<Value>,
-            crate::jit::FRAME_BUF,
-        )));
+    // x64 direct calls borrow the receiver from the caller's operand stack.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        ctx.this_val = Value::Undefined;
     }
-    // The callee's `this` binding lives in the shared ctx — drop it before the asm restores
-    // the caller's value over it (a plain overwrite would leak a refcounted `this` per call).
-    ctx.this_val = Value::Undefined;
     // FnFrame pop (the asm pushed it; a materialized `extra` drops here).
-    if let Some(f) = i.fn_frames.pop() {
-        drop(f.extra);
+    if let Some(extra) = i.fn_frames.pop().and_then(|frame| frame.extra) {
+        drop(extra);
     }
-    let mut threw = threw != 0;
     // Proper-tail-call trampoline, exactly like the layered paths.
     if !threw {
         loop {
@@ -7745,7 +8722,35 @@ pub(crate) unsafe extern "C" fn jit_direct_finish(
     }
     i.depth -= 1;
     ctx.slots_packed = caller_uses_packed_slots;
-    threw as u64
+    threw
+}
+
+#[inline(always)]
+pub(crate) unsafe fn drop_frame_slots(
+    slots: *mut Value,
+    count: usize,
+    i: &crate::interpreter::Interp,
+) {
+    // Slot drops with the shared-reference fast path (mirrors run_moved's exit loop).
+    let rc_dec_ok = i
+        .jit_layout
+        .get()
+        .is_some_and(|l| l.valid && l.rc_strong_off == 0);
+    for k in 0..count {
+        let p = slots.add(k);
+        let tag = *(p as *const u8);
+        if tag < 5 {
+            continue;
+        }
+        if rc_dec_ok && tag >= 6 {
+            let strong = *(p as *const usize).add(1) as *mut usize;
+            if *strong > 1 {
+                *strong -= 1;
+                continue;
+            }
+        }
+        std::ptr::drop_in_place(p);
+    }
 }
 
 /// The call template's inline-probe HIT entry: the emitted code already validated one way
@@ -7759,6 +8764,12 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
     mut sp: *mut Value,
 ) -> crate::jit::SpFlag {
     let ctx = &mut *ctx;
+    // A secondary x64 hit has no primary way. If its direct entry
+    // declined, repeat validation rather than reading an unrelated cell.
+    #[cfg(target_arch = "x86_64")]
+    if (pc >> 16) as usize == CALL_IC_WAYS {
+        return jit_call(ctx, pc & 0xffff, sp);
+    }
     let way = (pc >> 16) as usize & (CALL_IC_WAYS - 1);
     let pc = pc & 0xFFFF;
     jit_opstat(ctx, pc);
@@ -7771,12 +8782,49 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
     };
     let ic = chunk.call_caches[c as usize].entries[way].get();
     jit_callstat(i, ctx, &ic, argc, with_this, sp);
+    // ARM reaches this helper after validating the call identity and epoch.
+    // Keep observable coercions and collection polls on the ordinary path.
+    #[cfg(lumen_arm64)]
+    if argc == 1
+        && ic.native != 0
+        && ic.intrinsic >= crate::builtins::scalar::BASE
+        && !ctx.opstat_enabled
+        && !ctx.callstat_enabled
+        && i.pending_tail.is_none()
+        && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+        && i.gc_tick.wrapping_add(1) & crate::interpreter::GC_CALL_POLL_MASK != 0
+    {
+        let tick = i.gc_tick.wrapping_add(1);
+        if let Value::Num(x) = &*sp.sub(1) {
+            if let Some(result) = crate::builtins::scalar::evaluate(ic.intrinsic, *x) {
+                i.gc_tick = tick;
+                let base = sp.sub(2 + usize::from(with_this));
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                    base,
+                    1 + usize::from(with_this),
+                ));
+                base.write(Value::Num(result));
+                return crate::jit::SpFlag {
+                    sp: base.add(1),
+                    flag: 0,
+                };
+            }
+        }
+    }
     if ic.native == 0 {
         let chunk_ref = &*ic.chunk;
-        let runs = chunk_ref.jit_runs.get().wrapping_add(1);
-        chunk_ref.jit_runs.set(runs);
-        if runs == ctx.inline_recompile_at {
-            i.try_inline_recompile(ic.func, chunk_ref, ic.env);
+        if chunk_ref.should_inline(ctx.inline_recompile_at) {
+            i.try_inline_recompile(
+                ic.func,
+                chunk_ref,
+                ic.env,
+                if with_this {
+                    &*sp.sub(argc + 2)
+                } else {
+                    &Value::Undefined
+                },
+                std::slice::from_raw_parts(sp.sub(argc), argc),
+            );
         }
     }
     let args_ptr = sp.sub(argc);
@@ -7868,12 +8916,14 @@ pub(crate) unsafe extern "C" fn jit_make_array(
     let ctx = unsafe { &mut *ctx };
     jit_opstat(ctx, pc);
     let chunk = unsafe { &*ctx.chunk };
-    let Op::MakeArray(count) = chunk.ops[pc as usize] else {
-        unreachable!("jit_make_array emitted only for MakeArray");
+    let value = match chunk.ops[pc as usize] {
+        Op::MakeConstArray(t) => chunk.const_array(unsafe { &*ctx.interp }, t),
+        Op::MakeArray(count) => {
+            sp = unsafe { sp.sub(count as usize) };
+            unsafe { (&*ctx.interp).make_array_from_raw(sp, count as usize) }
+        }
+        _ => unreachable!("expected array literal"),
     };
-    let base = unsafe { sp.sub(count as usize) };
-    let value = unsafe { (&*ctx.interp).make_array_from_raw(base, count as usize) };
-    sp = base;
     unsafe { sp.write(value) };
     crate::jit::SpFlag {
         sp: unsafe { sp.add(1) },
@@ -7895,6 +8945,29 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
     jit_opstat(ctx, pc);
     let i = unsafe { &mut *ctx.interp };
     let chunk = unsafe { &*ctx.chunk };
+    // A numeric TypedArray store cannot invoke JS or depend on strictness.
+    // Probe borrowed operands first. On a miss the full stack is still owned
+    // by the caller and ordinary conversion and exception handling apply.
+    if !i.typed_arrays.is_empty() && matches!(chunk.ops[pc as usize], Op::SetElemDrop | Op::SetElem)
+    {
+        if let (Value::Obj(obj), Value::Num(key), Value::Num(value)) =
+            (&*sp.sub(3), &*sp.sub(2), &*sp.sub(1))
+        {
+            let value = *value;
+            if !obj.borrow().ic_plain.get() && i.fast_typed_array_set(obj, *key, value) {
+                #[cfg(target_arch = "x86_64")]
+                i.remember_view(obj);
+                sp = sp.sub(3);
+                // Both Number operands are trivially droppable.
+                drop(sp.read());
+                if matches!(chunk.ops[pc as usize], Op::SetElem) {
+                    sp.write(Value::Num(value));
+                    sp = sp.add(1);
+                }
+                return crate::jit::SpFlag { sp, flag: 0 };
+            }
+        }
+    }
     let saved_strict = write_strictness::enter(i, chunk, pc);
     let result: Result<(), Abrupt> = (|| match chunk.ops[pc as usize] {
         Op::SetElem | Op::SetElemDrop => {
@@ -7937,7 +9010,13 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
             let local = unsafe { &*ctx.slots.add(slot as usize) };
             if let (Value::Obj(o), Value::Num(n)) = (local, &key) {
                 match i.fast_set_elem(o, *n, value) {
-                    Ok(()) => {}
+                    Ok(()) =>
+                    {
+                        #[cfg(target_arch = "x86_64")]
+                        if !i.typed_arrays.is_empty() && !o.borrow().ic_plain.get() {
+                            i.remember_view(o);
+                        }
+                    }
                     Err(back) => {
                         let object = local.clone();
                         let property_key = i.to_property_key(&key)?;
@@ -8072,6 +9151,38 @@ unsafe fn jit_new_inner(
     Ok(())
 }
 
+impl IcState {
+    /// The caller has proved an ordinary receiver with this entry's
+    /// pre-transition shape. Recheck the live prototype and descriptors
+    /// before moving the value. A miss leaves both operands untouched.
+    #[inline]
+    pub(crate) fn try_create(
+        self,
+        receiver: &mut crate::value::Object,
+        name: &Rc<str>,
+        value: &mut Value,
+    ) -> bool {
+        if self.depth != IC_CREATE || !receiver.extensible {
+            return false;
+        }
+        let epoch = crate::value::proto_epoch();
+        let proto = receiver
+            .proto
+            .as_ref()
+            .map_or(0, |p| Rc::as_ptr(p) as usize);
+        let cached = ((u64::from(self.mid2_shape) << 32) | u64::from(self.slot)) as usize;
+        if self.mid_shape != epoch || epoch == u32::MAX || proto != cached {
+            return false;
+        }
+        receiver.props.append_new(
+            name.clone(),
+            crate::value::Property::plain(std::mem::take(value)),
+            self.holder_shape,
+        );
+        true
+    }
+}
+
 /// Dedicated property-store entry (same contract as [`jit_exec`]): straight into
 /// [`crate::interpreter::Interp::set_prop_ic`] for the four store shapes, skipping the
 /// generic op decode — creation-heavy code (`node.value = x` on a shape that lacks the key)
@@ -8081,11 +9192,35 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     pc: u32,
     mut sp: *mut Value,
 ) -> crate::jit::SpFlag {
-    let _wide_slots = unsafe { JitWideSlots::enter(ctx) };
     let ctx = &mut *ctx;
     jit_opstat(ctx, pc);
     let i = &mut *ctx.interp;
     let chunk = &*ctx.chunk;
+    // A cached creation cannot call JS or depend on strictness. Borrow
+    // the receiver directly, before setting up a possibly reentrant write.
+    #[cfg(lumen_jit)]
+    if let Op::SetPropThisDrop(n, c) | Op::SetPropLocalDrop(_, n, c) = chunk.ops[pc as usize] {
+        let st = chunk.caches[c as usize].get();
+        if st.depth == IC_CREATE && !ctx.slots_packed {
+            let receiver = match chunk.ops[pc as usize] {
+                Op::SetPropLocalDrop(slot, ..) => &*ctx.slots.add(slot as usize),
+                _ => &*ctx.this_raw,
+            };
+            if let Value::Obj(o) = receiver {
+                let mut b = o.borrow_mut();
+                if b.ic_plain.get()
+                    && matches!(b.exotic, crate::value::Exotic::None)
+                    && b.props.shape() == st.recv_shape
+                    && st.try_create(&mut b, &chunk.names[n as usize], &mut *sp.sub(1))
+                {
+                    return crate::jit::SpFlag {
+                        sp: sp.sub(1),
+                        flag: 0,
+                    };
+                }
+            }
+        }
+    }
     let saved_strict = write_strictness::enter(i, chunk, pc);
     let r: Result<(), Abrupt> = (|| match chunk.ops[pc as usize] {
         Op::SetProp(n, c) => {
@@ -8113,18 +9248,19 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
         Op::SetPropThisDrop(n, c) => {
             sp = sp.sub(1);
             let v = sp.read();
-            let this = (*ctx.this_raw).clone();
-            i.set_prop_ic(
-                &this,
-                &chunk.names[n as usize],
-                v,
-                &chunk.caches[c as usize],
-            )
+            let this = &*ctx.this_raw;
+            i.set_prop_ic(this, &chunk.names[n as usize], v, &chunk.caches[c as usize])
         }
         Op::SetPropLocalDrop(s, n, c) => {
             sp = sp.sub(1);
             let v = sp.read();
-            let obj = (*ctx.slots.add(s as usize)).clone();
+            // Only the receiver is needed. Leave packed locals in place,
+            // including across a setter that re-enters JavaScript.
+            let obj = if ctx.slots_packed {
+                crate::value::PackedValue::clone_raw(ctx.slots.cast::<u64>().add(s as usize))
+            } else {
+                (*ctx.slots.add(s as usize)).clone()
+            };
             if matches!(obj, Value::Empty) {
                 return Err(i.throw(
                     "ReferenceError",
@@ -8148,36 +9284,95 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     }
 }
 
-thread_local! {
-    /// Scratch site cells for COMPUTED string-key property reads (`o[k]` where `k` is a
-    /// string): `get_prop_ic` needs a site, and probes address all `PROP_IC_WAYS` CONSECUTIVE
-    /// cells relative to the one passed (`Interp::ic_way`), so the scratch must be a full
-    /// way-array. Computed sites have no cells of their own — the global stub cache (keyed by
-    /// receiver shape + key data pointer, both stable for the shared LStr instances that flow
-    /// through dispatch tables like astring's `this[node.type]`) carries the real caching;
-    /// these cells just absorb the fills.
-    static ELEM_IC: [std::cell::Cell<IcState>; PROP_IC_WAYS] =
-        const { [const { std::cell::Cell::new(IcState::EMPTY) }; PROP_IC_WAYS] };
+/// Computed keys have no fixed name to associate with a property IC. Borrow string
+/// keys directly, including indices, and leave observable coercions to ToPropertyKey.
+#[inline]
+pub(crate) fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Value, Abrupt> {
+    if let (Value::Obj(o), Value::Num(n)) = (obj, key) {
+        if let Some(v) = i.fast_get_elem(o, *n) {
+            return Ok(v);
+        }
+    }
+    if matches!(obj, Value::Undefined | Value::Null) {
+        return Err(i.throw("TypeError", "cannot read property of null or undefined"));
+    }
+    if let Value::Str(name) = key {
+        if matches!(obj, Value::Obj(_)) && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return i.get_prop_keyed(obj, name);
+        }
+        return i.get_member(obj, name);
+    }
+    let name = i.to_property_key(key)?;
+    i.get_member(obj, &name)
 }
 
-/// Computed string-key read fast path: route through the property-IC machinery instead of the
-/// raw `get_member` chain walk. The way cells are CLEARED first — an `IcState` carries no
-/// name (a real site cell binds one implicitly), so a stale way entry filled for one key
-/// would answer a different key on the same shape. Resolution therefore comes from the
-/// name-keyed STUB cache (hit: shape-validated, no scan) or a rederive; the scratch ways
-/// only absorb the fills. Digit-leading keys keep the element paths.
-#[inline]
-fn get_elem_str_ic(
-    i: &mut crate::interpreter::Interp,
-    obj: &Value,
-    key: &crate::lstr::LStr,
-) -> Result<Value, Abrupt> {
-    ELEM_IC.with(|cells| {
-        for c in cells {
-            c.set(IcState::EMPTY);
+/// Computed reads that missed the numeric element probe. Consume the key and
+/// any stack receiver even on throw, leaving locals owned by the active frame.
+///
+/// # Safety
+/// Same stack contract as [`jit_exec`]. The x64 emitter uses wide locals.
+pub(crate) unsafe extern "C" fn jit_get_elem(
+    ctx: *mut crate::jit::JitCtx,
+    pc: u32,
+    mut sp: *mut Value,
+) -> crate::jit::SpFlag {
+    let ctx = &mut *ctx;
+    jit_opstat(ctx, pc);
+    let i = &mut *ctx.interp;
+    // Stack receivers have already missed the generated dense-array probe.
+    // Keep both operands intact until the side table confirms a TypedArray.
+    if !i.typed_arrays.is_empty() && matches!((&*ctx.chunk).ops[pc as usize], Op::GetElem) {
+        if let (Value::Obj(obj), Value::Num(key)) = (&*sp.sub(2), &*sp.sub(1)) {
+            if !obj.borrow().ic_plain.get() {
+                if let Some(value) = i.fast_typed_array_get(obj, *key) {
+                    #[cfg(target_arch = "x86_64")]
+                    i.remember_view(obj);
+                    sp = sp.sub(2);
+                    // The numeric key needs no drop. Replace the owned receiver.
+                    *sp = value;
+                    return crate::jit::SpFlag {
+                        sp: sp.add(1),
+                        flag: 0,
+                    };
+                }
+            }
         }
-        i.get_prop_keyed(obj, key, &cells[0])
-    })
+    }
+    sp = sp.sub(1);
+    let key = sp.read();
+    let result = match (&*ctx.chunk).ops[pc as usize] {
+        Op::GetElemLocal(slot) => {
+            debug_assert!(!ctx.slots_packed);
+            let local = &*ctx.slots.add(slot as usize);
+            #[cfg(target_arch = "x86_64")]
+            if let (Value::Obj(o), Value::Num(_)) = (local, &key) {
+                if !i.typed_arrays.is_empty() && !o.borrow().ic_plain.get() {
+                    i.remember_view(o);
+                }
+            }
+            get_element(i, local, &key)
+        }
+        Op::GetElem => {
+            sp = sp.sub(1);
+            let obj = sp.read();
+            get_element(i, &obj, &key)
+        }
+        _ => unreachable!("jit_get_elem emitted only for element reads"),
+    };
+    match result {
+        Ok(value) => {
+            sp.write(value);
+            crate::jit::SpFlag {
+                sp: sp.add(1),
+                flag: 0,
+            }
+        }
+        Err(error) => {
+            ctx.error = Some(error);
+            crate::jit::SpFlag { sp, flag: 1 }
+        }
+    }
 }
 
 /// Dedicated property-read entry (same contract as [`jit_exec`]): straight into
@@ -8290,16 +9485,21 @@ unsafe fn jit_call_inner(
     };
     let mut r = i.call_jit_cached(chunk, c, &*sp.sub(argc + 1), this_slot, args_ptr, argc);
     if r.is_none() {
-        // Plain-native fast call: a bare `fn` callee in a proxy-free single-realm engine skips the
+        // Plain-native fast call: a bare `fn` callee in a single-realm engine skips the
         // call/call_inner/call_dispatch layering. The callee is ALSO recorded as a native IC
         // entry (identity-pinned like a user callee), so subsequent calls take the machine-code
         // probe + `call_native_committed` — no receiver borrow, no `Callable` dispatch.
-        if i.proxies.is_empty() && !i.multi_realm() {
+        if !i.multi_realm() {
             let callee = &*sp.sub(argc + 1);
             if let Value::Obj(o) = callee {
-                let nf = match &o.borrow().call {
-                    crate::value::Callable::Native(nf) => Some(*nf),
-                    _ => None,
+                // Callable proxies use a native placeholder. Creation and revocation
+                // both clear ic_plain, so their traps stay on the generic path.
+                let nf = {
+                    let b = o.borrow();
+                    match &b.call {
+                        crate::value::Callable::Native(nf) if b.ic_plain.get() => Some(*nf),
+                        _ => None,
+                    }
                 };
                 if let Some(nf) = nf {
                     {
@@ -8329,10 +9529,16 @@ unsafe fn jit_call_inner(
                                 direct: 0, // bit 0 clear: the direct sequence's first gate bails
                                 func: std::ptr::null(),
                                 epoch: CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+                                max_stack: 0,
                                 chunk_raw: std::ptr::null(),
                                 code_mem: std::ptr::null(),
+                                #[cfg(not(target_arch = "x86_64"))]
                                 pc_offs_ptr: std::ptr::null(),
                                 native: nf as usize,
+                                #[cfg(target_arch = "x86_64")]
+                                binding_gen: 0,
+                                #[cfg(target_arch = "x86_64")]
+                                binding: std::ptr::null(),
                                 intrinsic: match nf as *const () as usize {
                                     p if p
                                         == crate::builtins::nf_char_code_at as *const ()
@@ -8341,6 +9547,12 @@ unsafe fn jit_call_inner(
                                             as usize =>
                                     {
                                         INTRINSIC_ASCII_CODE_UNIT
+                                    }
+                                    p if p
+                                        == crate::builtins::nf_from_char_code as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_FROM_CHAR_CODE
                                     }
                                     p if p == crate::builtins::nf_char_at as *const () as usize => {
                                         INTRINSIC_CHAR_AT
@@ -8367,6 +9579,18 @@ unsafe fn jit_call_inner(
                                         == crate::builtins::nf_math_sqrt as *const () as usize =>
                                     {
                                         INTRINSIC_MATH_SQRT
+                                    }
+                                    p if p
+                                        == crate::builtins::nf_math_random as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_MATH_RANDOM
+                                    }
+                                    p if p
+                                        == crate::builtins::nf_string_concat as *const ()
+                                            as usize =>
+                                    {
+                                        INTRINSIC_STRING_CONCAT
                                     }
                                     p if p
                                         == crate::builtins::nf_array_push as *const () as usize =>
@@ -8401,7 +9625,7 @@ unsafe fn jit_call_inner(
                                     {
                                         INTRINSIC_STRING_SPLIT_DISCARD
                                     }
-                                    p => crate::builtins::collection_intrinsic(p),
+                                    p => other_intrinsic(p),
                                 },
                             });
                         }
@@ -8567,7 +9791,7 @@ unsafe fn jit_callstat(
             break 'r "emit: argc > 64";
         }
         if ic.direct & 1 == 0 {
-            break 'r "gate: var force resets";
+            break 'r "gate: rest parameter";
         }
         if ic.direct & 8 == 0 {
             break 'r "gate: frame > FRAME_BUF";
@@ -8779,12 +10003,25 @@ unsafe fn jit_exec_inner(
                 push!(v);
             }
         }
-        Op::MakeClosure(fidx, name_n) => {
-            let v = i.make_function(chunk.funcs[fidx as usize].clone(), env.clone());
-            if name_n != u32::MAX {
-                i.set_fn_name(&v, &chunk.names[name_n as usize]);
-            }
+        Op::MakeLoopClosure(fidx, name_n, slot) => {
+            let v = chunk.make_loop_closure(i, env, slots, fidx, name_n, slot);
             push!(v);
+        }
+        Op::MakeClosure(fidx, name_n) => {
+            let v = i.make_named_function(
+                chunk.funcs[fidx as usize].clone(),
+                env.clone(),
+                chunk.consts.get(name_n as usize),
+            );
+            push!(v);
+        }
+        Op::LoadClosureName(n, _, slot, call) => {
+            let (value, receiver) =
+                inline_closure::read_name(i, &slots[slot as usize], &chunk.names[n as usize])?;
+            if call {
+                push!(receiver.unwrap_or(Value::Undefined));
+            }
+            push!(value);
         }
         Op::LoadName(n, c) => {
             let v = chunk.load_name_ic(i, env, n, c)?;
@@ -8798,7 +10035,8 @@ unsafe fn jit_exec_inner(
             let v = pop!();
             chunk.store_name_ic(i, env, n, c, v)?;
         }
-        Op::LoadThis => push!(ctx.this_val.clone()),
+        Op::LoadThis => push!((*ctx.this_raw).clone()),
+        Op::LoadCallee => push!(Value::Obj(i.fn_frames.last().unwrap().callee())),
         Op::LoadLexicalThis => push!(i.lexical_this(env)?),
         Op::GetProp(n, c) => {
             let obj = pop!();
@@ -8869,13 +10107,19 @@ unsafe fn jit_exec_inner(
                 return Err(i.throw("TypeError", "cannot destructure null or undefined"));
             }
         }
+        Op::AssignPair(a, b) => {
+            let right = pop!();
+            let left = pop!();
+            array_destructure::assign_pair(i, chunk, slots, [a, b], [left, right])?;
+        }
+        Op::ObjectRest(index) => {
+            let source = pop!();
+            let rest = i.copy_data_properties(&source, &chunk.rest_exclusions[index as usize])?;
+            push!(Value::Obj(rest));
+        }
         Op::DestructureArr(n) => {
             let v = pop!();
-            if let Some(values) = array_destructure::try_dense(i, &v, n) {
-                for value in values {
-                    push!(value);
-                }
-            } else {
+            if array_destructure::try_dense_into(i, &v, n, |value| push!(value)).is_none() {
                 let (it, nx) = i.get_iterator(&v)?;
                 let mut done = false;
                 for _ in 0..n {
@@ -8904,7 +10148,7 @@ unsafe fn jit_exec_inner(
                     format!("cannot delete property '{prop}' of null or undefined"),
                 ));
             }
-            let v = i.delete_prop_with(base, prop, strict)?;
+            let v = i.delete_prop_with(&base, prop, strict)?;
             push!(v);
         }
         Op::DeleteElem(strict) => {
@@ -8917,7 +10161,7 @@ unsafe fn jit_exec_inner(
                     format!("cannot delete property '{key}' of null or undefined"),
                 ));
             }
-            let v = i.delete_prop_with(base, &key, strict)?;
+            let v = i.delete_prop_with(&base, &key, strict)?;
             push!(v);
         }
         Op::CallSpread(argc) | Op::CallSpreadThis(argc) => {
@@ -8961,24 +10205,7 @@ unsafe fn jit_exec_inner(
         Op::GetElem => {
             let key = pop!();
             let obj = pop!();
-            if let (Value::Obj(o), Value::Num(n)) = (&obj, &key) {
-                if let Some(v) = i.fast_get_elem(o, *n) {
-                    push!(v);
-                    return Ok(());
-                }
-            }
-            if let (Value::Obj(_), Value::Str(s)) = (&obj, &key) {
-                if !s.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
-                    let v = get_elem_str_ic(i, &obj, s)?;
-                    push!(v);
-                    return Ok(());
-                }
-            }
-            if matches!(obj, Value::Undefined | Value::Null) {
-                return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-            }
-            let k = i.to_property_key(&key)?;
-            let v = i.get_member(&obj, &k)?;
+            let v = get_element(i, &obj, &key)?;
             push!(v);
         }
         Op::SetElem => {
@@ -9023,18 +10250,8 @@ unsafe fn jit_exec_inner(
         }
         Op::GetElemLocal(s) => {
             let key = pop!();
-            if let (Value::Obj(o), Value::Num(n)) = (&slots[s as usize], &key) {
-                if let Some(v) = i.fast_get_elem(o, *n) {
-                    push!(v);
-                    return Ok(());
-                }
-            }
-            let obj = slots[s as usize].clone();
-            if matches!(obj, Value::Undefined | Value::Null) {
-                return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-            }
-            let k = i.to_property_key(&key)?;
-            let v = i.get_member(&obj, &k)?;
+            let obj = &slots[s as usize];
+            let v = get_element(i, obj, &key)?;
             push!(v);
         }
         Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => {
@@ -9127,30 +10344,9 @@ unsafe fn jit_exec_inner(
         Op::GetMethodElem => {
             let key = pop!();
             let obj = pop!();
-            let m = if let (Value::Obj(o), Value::Num(n)) = (&obj, &key) {
-                match i.fast_get_elem(o, *n) {
-                    Some(v) => v,
-                    None => {
-                        let k = i.to_property_key(&key)?;
-                        i.get_member(&obj, &k)?
-                    }
-                }
-            } else if let (Value::Obj(_), Value::Str(s)) = (&obj, &key) {
-                if !s.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
-                    get_elem_str_ic(i, &obj, s)?
-                } else {
-                    let k = i.to_property_key(&key)?;
-                    i.get_member(&obj, &k)?
-                }
-            } else {
-                if matches!(obj, Value::Undefined | Value::Null) {
-                    return Err(i.throw("TypeError", "cannot read property of null or undefined"));
-                }
-                let k = i.to_property_key(&key)?;
-                i.get_member(&obj, &k)?
-            };
+            let v = get_element(i, &obj, &key)?;
             push!(obj);
-            push!(m);
+            push!(v);
         }
         Op::Add => jit_bin_num(i, sp, "+", |a, b| a + b)?,
         Op::Sub => jit_bin_num(i, sp, "-", |a, b| a - b)?,
@@ -9198,6 +10394,7 @@ unsafe fn jit_exec_inner(
             let a = pop!();
             match a {
                 Value::Num(n) => push!(Value::Num(-n)),
+                Value::BigInt(n) => push!(Value::BigInt(n.into_neg())),
                 other => {
                     let v = i.eval_unary_vm("-", other)?;
                     push!(v);
@@ -9336,6 +10533,9 @@ unsafe fn jit_exec_inner(
         Op::MakeRegExp(body, flags) => {
             push!(chunk.make_regexp_literal(i, pc as usize, body, flags)?);
         }
+        Op::MakeConstArray(t) => {
+            push!(chunk.const_array(i, t));
+        }
         Op::MakeArray(n) => {
             let n = n as usize;
             let mut items = Vec::with_capacity(n);
@@ -9378,6 +10578,20 @@ unsafe fn jit_exec_inner(
             };
             push!(v);
         }
+        Op::SpreadLiteral => {
+            let source = pop!();
+            let target = pop!();
+            let Value::Obj(ref obj) = target else {
+                unreachable!()
+            };
+            i.copy_data_properties_into(obj, &source, &[])?;
+            push!(target);
+        }
+        Op::DefineLiteralMethod(index, kind) => {
+            let key = pop!();
+            let object = pop!();
+            i.define_literal_method(object, key, &chunk.funcs[index as usize], kind, env)?;
+        }
         Op::DefineLiteralData(infer_name) => {
             let value = pop!();
             let key = pop!();
@@ -9402,21 +10616,20 @@ unsafe fn jit_exec_inner(
         }
         Op::GetIter => {
             let v = pop!();
-            let (it, nx) = i.get_iterator(&v)?;
+            let (it, nx) = array_iterator_step::start(chunk, i, v)?;
             push!(it);
             push!(nx);
         }
         Op::IterStepL(is, ns) => {
             // The pure fast path borrows rooted slots; only fallback crosses a callback.
-            let stepped =
-                match array_iterator_step::try_yield(i, &slots[is as usize], &slots[ns as usize]) {
-                    Some(value) => Some(value),
-                    None => {
-                        let it = slots[is as usize].clone();
-                        let nx = slots[ns as usize].clone();
-                        iterator_entry::fallback(chunk, pc as usize, i, it, nx)?
-                    }
-                };
+            let stepped = match array_iterator_step::step(i, slots, is, ns) {
+                Some(value) => value,
+                None => {
+                    let it = slots[is as usize].clone();
+                    let nx = slots[ns as usize].clone();
+                    iterator_entry::fallback(chunk, pc as usize, i, it, nx)?
+                }
+            };
             match stepped {
                 Some(v) => {
                     push!(v);
@@ -9429,12 +10642,12 @@ unsafe fn jit_exec_inner(
             }
         }
         Op::IterCloseL(s) => {
-            let it = slots[s as usize].clone();
+            let it = array_iterator_step::for_close(i, slots, s);
             i.iterator_close_normal(&it)?;
         }
         Op::IterAbortL(s) => {
             let exc = pop!();
-            let it = slots[s as usize].clone();
+            let it = array_iterator_step::for_close(i, slots, s);
             i.iterator_close(&it);
             return Err(Abrupt::Throw(exc));
         }
@@ -9456,6 +10669,7 @@ unsafe fn jit_exec_inner(
         | Op::Return
         | Op::ReturnUndef
         | Op::Await
+        | Op::Yield
         | Op::PushHandler(_)
         | Op::PopHandler => unreachable!("control-flow op reached jit_exec"),
     }
@@ -9501,7 +10715,7 @@ unsafe fn jit_bin_num(
     Ok(())
 }
 
-/// Number-only modulo entry used by the native ARM64 template. Keeping the exact ECMAScript
+/// Number-only modulo entry used by the native templates. Keeping the exact ECMAScript
 /// edge handling in `js_mod` means the generated path can avoid the generic opcode decoder
 /// without duplicating its NaN, infinity, and signed-zero rules.
 #[inline(never)]
@@ -9626,6 +10840,16 @@ pub(crate) unsafe extern "C" fn jit_poll(
     crate::jit::SpFlag { sp, flag: 0 }
 }
 
+/// Record an uncatchable termination abrupt completion on `ctx` (from a JIT loop safepoint).
+pub(crate) unsafe extern "C" fn jit_terminate(
+    ctx: *mut crate::jit::JitCtx,
+    _imm: u32,
+    sp: *mut Value,
+) -> *mut Value {
+    (*ctx).error = Some(Abrupt::Terminate);
+    sp
+}
+
 /// Throw routing: land on the innermost `try` handler (returning its code address and the
 /// unwound sp with the exception pushed), or (0, sp) to leave the function throwing.
 pub(crate) unsafe extern "C" fn jit_unwind(
@@ -9666,6 +10890,18 @@ pub(crate) unsafe extern "C" fn jit_unwind(
                 unreachable!()
             };
             target.write(exc);
+            // Only a caught exception needs the code and landing-pad table.
+            // x64 direct calls already install the owning chunk in the context.
+            #[cfg(target_arch = "x86_64")]
+            let addr = {
+                let code = (*ctx.chunk)
+                    .jit
+                    .get()
+                    .and_then(Option::as_ref)
+                    .expect("active JIT code");
+                code.mem_ptr() as usize + *code.pc_offsets_ptr().add(catch_pc as usize) as usize
+            };
+            #[cfg(not(target_arch = "x86_64"))]
             let addr = ctx.code_base as usize + *ctx.pc_offsets.add(catch_pc as usize) as usize;
             crate::jit::SpFlag {
                 sp: addr as *mut Value,
@@ -9684,6 +10920,136 @@ mod jit_string_add_tests {
         let mut engine = Engine::new();
         engine.set_tier(Tier::Jit);
         engine.eval(source, false).expect("test source parses")
+    }
+
+    #[test]
+    fn append_rechecks_the_destination_after_rhs_evaluation() {
+        let source = r#"
+            globalThis.text=""; var snapshot, events=[];
+            function extend(suffix) { text += suffix(); }
+            function chunk() { return "ñ"; }
+            for (var i=0;i<250;i++) extend(chunk);
+            snapshot=text;
+            extend(function(){text="replacement";return "!"});
+            if (text!==snapshot+"!") throw "lost left value";
+            for (var i=0;i<250;i++) extend(chunk);
+            snapshot=text;
+            extend(function() {
+                Object.defineProperty(globalThis, "text", {
+                    get(){return "different";},
+                    set(v){events.push(v);}
+                });
+                return "?";
+            });
+            if (events.length!==1 || events[0]!==snapshot+"?") throw "setter";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    fn append_preserves_unicode_and_optional_captures() {
+        let source = r#"
+            var audit = "", saved;
+            function record(re, input) {
+                var pair = re.exec(input);
+                if (!pair) return;
+                if (!saved) saved = pair;
+                audit += pair[1].concat("/", pair[2], ";");
+            }
+            var rules = [/^(\w+):(\d+)$/, /^(.)(.*)$/u, /^(x)(y)?$/];
+            for (var i = 0; i < 100; i++) {
+                record(rules[0], "id:" + i);
+                record(rules[1], "😄é");
+                record(rules[2], "x");
+                record(rules[0], "invalid");
+            }
+            if (saved.input !== "id:0" || saved[1] !== "id" || saved[2] !== "0") throw "captures";
+            if (!audit.endsWith("id/99;😄/é;x/undefined;")) throw "audit";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    #[cfg(lumen_jit)]
+    fn global_append_reuses_unaliased_storage() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        engine
+            .eval("var text = ''; function append(s) { text += s; }", false)
+            .unwrap();
+        let mut previous = std::ptr::null();
+        let mut reused = 0;
+        for _ in 0..40 {
+            engine.eval("append('abcdefgh');", false).unwrap();
+            let global = engine.interp.global.borrow();
+            let crate::value::Value::Str(s) = global.props.get("text").unwrap().value() else {
+                panic!("expected a string");
+            };
+            if s.as_ptr() == previous {
+                reused += 1;
+            }
+            previous = s.as_ptr();
+        }
+        assert!(reused > 10, "only reused the buffer {reused} times");
+    }
+
+    #[test]
+    fn concat_converts_in_order_and_compares_utf16() {
+        let source = r#"
+            function combine(x, y) { return x.concat(y, -0, -2147483648, 2.5); }
+            for (let i = 0; i < 100; i++) {
+                let original = "abc" + i;
+                if (combine(original, i) !== original + i + "0-21474836482.5") throw i;
+                if (original !== "abc" + i) throw "alias";
+            }
+            let order = "";
+            let a = { toString() { order += "a"; return "a"; } };
+            let b = { toString() { order += "b"; throw 42; } };
+            try { String.prototype.concat.call(a, b, a); } catch (e) { if (e !== 42) throw e; }
+            if (order !== "ab") throw order;
+            let face = "".concat("\ud83d", "\ude00");
+            if (face !== "😀" || !(face < "\ue000") || !("az" < "b")) throw "order";
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
+    }
+
+    #[test]
+    fn global_append_rechecks_aliases_and_descriptors() {
+        let source = r#"
+            globalThis.text = ""; var saved = [], seen = [], calls = 0;
+            function append(x) { text += x; }
+            function check(b) { if (!b) throw Error("bad append"); }
+            for (var i=0;i<250;i++) {
+                if (i%25===0) saved.push(text);
+                append("abc");
+            }
+            for (var j=0;j<saved.length;j++) check(saved[j]==="abc".repeat(25*j));
+            append(text);
+            check(text==="abc".repeat(500));
+            append("\ud83d");
+            append("\udcbb");
+            check(text.slice(-2)==="💻" && text.length===1502);
+            var old=text;
+            append({toString(){text="replaced";return "!"}});
+            check(text===old+"!");
+            try {append({valueOf(){throw 17}});throw Error("expected throw")} catch(e){check(e===17)}
+            check(text===old+"!");
+            Object.defineProperty(globalThis,"text",{configurable:true,get(){calls++;return "x"},set(v){seen.push(v)}});
+            append("y");
+            check(calls===1 && seen.join("")==="xy");
+            Object.defineProperty(globalThis,"text",{configurable:true,value:"readonly",writable:false});
+            append("z");
+            check(text==="readonly");
+            Object.defineProperty(globalThis,"text",{configurable:true,value:"",writable:true});
+            for(var t=0;t<150;t++) append("b");
+            check(text==="b".repeat(150));
+            "ok"
+        "#;
+        assert!(matches!(eval_jit(source), Completion::Value(value) if value == "ok"));
     }
 
     #[test]

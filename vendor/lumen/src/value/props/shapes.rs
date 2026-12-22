@@ -74,6 +74,19 @@ thread_local! {
     });
 }
 
+impl super::Props {
+    /// Realm initialization installs thousands of builtin properties. Reserve once
+    /// per realm thread, leaving threads that only resume coroutines small.
+    pub(crate) fn reserve_builtin_shapes() {
+        SHAPES.with(|table| {
+            let mut table = table.borrow_mut();
+            if table.transitions.is_empty() {
+                table.transitions.reserve(4096);
+            }
+        });
+    }
+}
+
 impl ShapeTable {
     fn fresh(&mut self) -> u32 {
         let id = self.next;
@@ -98,6 +111,41 @@ pub(super) fn shape_transition(parent: u32, key: &Rc<str>) -> u32 {
     })
 }
 
+/// Builtins often define the same sequences of borrowed names on fresh
+/// objects. Retain the key and its transition together, so a hit needs
+/// neither a new Rc<str> allocation nor a second hash-table lookup.
+pub(super) fn named_transition(parent: u32, name: &str) -> (Rc<str>, u32) {
+    struct Edge {
+        parent: u32,
+        key: Rc<str>,
+        child: u32,
+    }
+    thread_local! {
+        static RECENT: RefCell<[Option<Edge>; 512]> = const { RefCell::new([const { None }; 512]) };
+    }
+    RECENT.with(|recent| {
+        let mut recent = recent.borrow_mut();
+        // Empty objects all have the same parent. Mix in the name to avoid
+        // displacing every other first property on each miss.
+        let first = name.as_bytes().first().copied().unwrap_or(0);
+        let index = (parent as usize ^ (name.len() << 5) ^ first as usize) & 511;
+        let slot = &mut recent[index];
+        if let Some(edge) = slot {
+            if edge.parent == parent && &*edge.key == name {
+                return (edge.key.clone(), edge.child);
+            }
+        }
+        let key = Rc::from(name);
+        let child = shape_transition(parent, &key);
+        *slot = Some(Edge {
+            parent,
+            key: key.clone(),
+            child,
+        });
+        (key, child)
+    })
+}
+
 /// A fresh unique shape id (a structural removal / deopt — no cache should still match).
 pub(super) fn shape_fresh() -> u32 {
     SHAPES.with(|t| t.borrow_mut().fresh())
@@ -106,12 +154,20 @@ pub(super) fn shape_fresh() -> u32 {
 /// Entry count up to which a `Props` runs without a hash index (linear-scan lookups, no hash
 /// allocation or rehash on insert). Most objects — instance fields, cons cells, literals — stay
 /// under it for their whole life.
-pub(super) const INDEX_THRESHOLD: usize = 8;
+pub(super) const INDEX_THRESHOLD: usize = if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+{
+    16
+} else {
+    8
+};
 
 thread_local! {
     /// Interned key strings for small array indices — every dense array element key "0".."63"
     /// shares one allocation per thread instead of allocating per element.
     static INDEX_KEYS: Vec<Rc<str>> = (0..64).map(|i| Rc::from(i.to_string().as_str())).collect();
+    // Keep a bounded prefix for sequential growth. An isolated large
+    // index never forces allocation of preceding keys.
+    static DENSE_KEYS: RefCell<Vec<Rc<str>>> = const { RefCell::new(Vec::new()) };
     /// Interned keys for the properties every function object carries — closure creation in a
     /// hot loop would otherwise allocate each key string per closure.
     static FN_KEYS: [Rc<str>; 4] = [
@@ -129,6 +185,18 @@ thread_local! {
 pub(crate) fn index_key(n: usize) -> Rc<str> {
     if n < 64 {
         INDEX_KEYS.with(|k| k[n].clone())
+    } else if n < 1 << 14 {
+        DENSE_KEYS.with(|keys| {
+            let mut keys = keys.borrow_mut();
+            if let Some(key) = keys.get(n - 64) {
+                return key.clone();
+            }
+            let key: Rc<str> = Rc::from(n.to_string().as_str());
+            if keys.len() == n - 64 {
+                keys.push(key.clone());
+            }
+            key
+        })
     } else {
         Rc::from(n.to_string().as_str())
     }

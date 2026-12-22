@@ -1,4 +1,4 @@
-//! Shared bounded packed-array construction from owned values.
+//! Shared packed-array construction from owned values.
 use super::shapes::{fn_key, shape_transition, ARRAY_LENGTH_SHAPE, SHAPE_EMPTY};
 use super::storage::{DenseBuffers, DenseStorage, InlinePacked, INLINE_PACKED_CAPACITY};
 use super::{Props, NO_SLOT};
@@ -6,6 +6,8 @@ use crate::value::{Property, Value};
 use std::cell::Cell;
 
 impl Props {
+    pub(crate) const INLINE_CAPACITY: usize = INLINE_PACKED_CAPACITY;
+
     /// Construct from initialized stack values relinquished by the caller.
     ///
     /// # Safety
@@ -16,10 +18,16 @@ impl Props {
         Self::packed_array_from_values((0..len).map(|index| unsafe { items.add(index).read() }))
     }
 
-    /// Construct at most 32 elements without per-index keys or incremental insertion.
+    /// Construct packed elements without per-index keys or incremental insertion.
     pub(crate) fn packed_array_from_values(values: impl ExactSizeIterator<Item = Value>) -> Props {
+        assert!(values.len() <= 32);
+        Self::packed_builtin_array(values)
+    }
+
+    /// Owned builtin results can also use the heap-backed packed representation
+    /// above the literal and raw-stack builder limit.
+    pub(crate) fn packed_builtin_array(values: impl ExactSizeIterator<Item = Value>) -> Props {
         let len = values.len();
-        assert!(len <= 32);
         let inline = len <= INLINE_PACKED_CAPACITY;
         let (inline_packed, packed) = if inline {
             let inline = InlinePacked::from_values(values);
@@ -34,6 +42,53 @@ impl Props {
             assert_eq!(packed.len(), len, "incorrect exact iterator length");
             (InlinePacked::default(), Some(Box::new(packed)))
         };
+        let elems = DenseStorage(Some(std::rc::Rc::new(DenseBuffers {
+            index: Default::default(),
+            packed,
+            inline_packed,
+            elems: Vec::new(),
+            mirror: Vec::new(),
+            column: None,
+        })));
+        Self::from_packed(len, elems)
+    }
+
+    /// A template has only primitive inline elements, never heap object
+    /// edges or raw JIT write targets. Each instance owns its length and
+    /// named properties. The first mutable access detaches the sidecar.
+    pub(crate) fn instantiate_array_literal(&self) -> Props {
+        let len = self.elems.inline_packed.len as usize;
+        debug_assert!(len > 0 && self.elems.packed.is_none());
+        debug_assert!(self
+            .elems
+            .inline_packed
+            .as_slice()
+            .iter()
+            .all(|p| !p.accessor() && !matches!(p.value(), Value::Obj(_))));
+        Self::from_packed(len, DenseStorage(self.elems.0.clone()))
+    }
+
+    /// A fresh match array has only length in its named map. Replay the same
+    /// transitions as insert once, then share only the keys and final shape.
+    pub(crate) fn init_regexp_result(
+        &mut self,
+        layout: &std::cell::OnceCell<(u32, [std::rc::Rc<str>; 3])>,
+        values: [Value; 3],
+    ) {
+        debug_assert_eq!(self.entries.len(), 1);
+        debug_assert_eq!(&*self.entries[0].0, "length");
+        let (shape, keys) = layout.get_or_init(|| {
+            let keys = ["index", "input", "groups"].map(std::rc::Rc::from);
+            let shape = keys.iter().fold(self.shape, shape_transition);
+            (shape, keys)
+        });
+        for (key, value) in keys.iter().zip(values) {
+            self.entries.push((key.clone(), Property::plain(value)));
+        }
+        self.shape = *shape;
+    }
+
+    fn from_packed(len: usize, elems: DenseStorage) -> Props {
         let length_key = fn_key(0);
         let shape = ARRAY_LENGTH_SHAPE.with(|cached| {
             let shape = cached.get();
@@ -46,18 +101,16 @@ impl Props {
             }
         });
         Props {
-            entries: vec![(
-                length_key,
-                Property::data(Value::Num(len as f64), true, false, false),
-            )],
+            entries: {
+                let mut entries = super::Entries::with_capacity(1);
+                entries.push((
+                    length_key,
+                    Property::data(Value::Num(len as f64), true, false, false),
+                ));
+                entries
+            },
             shape,
-            elems: DenseStorage(Some(Box::new(DenseBuffers {
-                index: Default::default(),
-                packed,
-                inline_packed,
-                elems: Vec::new(),
-                mirror: Vec::new(),
-            }))),
+            elems,
             mirror_flags: 0,
             mirror_holes: 0,
             proto_flag: Cell::new(false),

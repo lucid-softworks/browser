@@ -36,7 +36,20 @@ pub(crate) fn remember_values(i: &mut Interp, values: &Value) {
 
 /// None is a pure miss: the caller still owns the original input, and must run
 /// the complete existing DestructureArr opcode, including its IteratorClose.
-pub(super) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Value>> {
+pub(crate) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Value>> {
+    let mut outputs = Vec::new();
+    try_dense_into(i, input, count, |value| outputs.push(value))?;
+    Some(outputs)
+}
+
+/// Emit directly to the operand stack after the entire walk is proven
+/// effect-free. The sink may only move values, never run JavaScript.
+pub(super) fn try_dense_into(
+    i: &Interp,
+    input: &Value,
+    count: u16,
+    mut emit: impl FnMut(Value),
+) -> Option<()> {
     let count = usize::from(count);
     if count > LIMIT {
         return None;
@@ -47,7 +60,7 @@ pub(super) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Val
         return None;
     };
     let len = array_length(array)?;
-    let key = Interp::sym_key(i.iterator_sym.as_ref()?);
+    let key = crate::builtins::well_known_key(i, "iterator")?;
     if !identity(plain_lookup(array, &key)??, values) {
         return None;
     }
@@ -66,36 +79,186 @@ pub(super) fn try_dense(i: &Interp, input: &Value, count: u16) -> Option<Vec<Val
     }
     let b = array.borrow();
     let yielded = count.min(len);
-    // Guard every read before cloning outputs; holes/inherited/accessor elements
-    // fall back, since any one can execute JS and invalidate earlier proofs.
-    for index in 0..yielded {
-        if b.props.get_index(index as u32)?.accessor() {
+    // Keep the verified descriptors, so no second lookup or fallible
+    // operation remains after the first stack write.
+    let mut props = [None; LIMIT];
+    for (index, slot) in props[..yielded].iter_mut().enumerate() {
+        let p = b.props.get_index(index as u32)?;
+        if p.accessor() || p.is_hole() {
             return None;
         }
+        *slot = Some(p);
     }
-    let mut outputs = Vec::with_capacity(count);
-    for index in 0..yielded {
-        outputs.push(b.props.get_index(index as u32)?.value());
+    for slot in &props[..count] {
+        emit(slot.map_or(Value::Undefined, |p| p.value()));
     }
-    outputs.resize(count, Value::Undefined);
     #[cfg(test)]
     SUCCESSES.with(|n| n.set(n.get() + 1));
-    Some(outputs)
+    Some(())
 }
 
-fn array_length(array: &Gc) -> Option<usize> {
+/// Collect an intrinsic values iterator to exhaustion. GetMethod already
+/// ran and may have changed the array or the iterator prototype. Check
+/// both now, without reading @@iterator again. No IteratorClose is needed
+/// because dense_range only accepts own data properties and consumes all
+/// of them before the caller starts coercing values.
+pub(crate) fn try_collect(i: &Interp, input: &Value, method: &Value) -> Option<Vec<Value>> {
+    let array = input.as_obj()?;
+    if !Rc::ptr_eq(method.as_obj()?, original_values(i)?)
+        || i.depth + 1 >= crate::interpreter::MAX_EVAL_DEPTH
+        || !i.ordinary_get_ptr(Rc::as_ptr(array) as usize)
+    {
+        return None;
+    }
+    let len = array_length(array)?;
+    let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
+    if len > crate::interpreter::MAX_ARRAY_OP_LEN
+        || !identity(plain_lookup(proto, "next")??, original_next(i)?)
+    {
+        return None;
+    }
+    array.borrow().props.dense_range(0, len)
+}
+
+pub(crate) fn literal_iterator(i: &Interp) -> Option<Rc<str>> {
+    let key = crate::builtins::well_known_key(i, "iterator")?;
+    let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
+    if !identity(plain_lookup(&i.array_proto, &key)??, original_values(i)?)
+        || !identity(plain_lookup(proto, "next")??, original_next(i)?)
+        || !matches!(
+            plain_lookup(proto, "return")?,
+            None | Some(Value::Undefined | Value::Null)
+        )
+    {
+        return None;
+    }
+    Some(key)
+}
+
+pub(super) fn assign_pair(
+    i: &mut Interp,
+    chunk: &super::Chunk,
+    slots: &mut [Value],
+    targets: [u16; 2],
+    values: [Value; 2],
+) -> Result<(), crate::interpreter::Abrupt> {
+    if targets
+        .iter()
+        .all(|&s| !matches!(slots[s as usize], Value::Empty))
+        && literal_iterator(i).is_some()
+    {
+        for (s, v) in targets.into_iter().zip(values) {
+            slots[s as usize] = v;
+        }
+        return Ok(());
+    }
+    // A replacement iterator can retain the literal, stop early or throw after
+    // the first store. Only a failed store closes in throw mode.
+    let array = i.make_array(Vec::from(values));
+    let (iter, next) = i.get_iterator(&array)?;
+    let mut done = false;
+    for s in targets.map(usize::from) {
+        let value = if done {
+            None
+        } else {
+            i.iterator_step(&iter, &next)?
+        };
+        done = value.is_none();
+        if matches!(slots[s], Value::Empty) {
+            let err = i.throw(
+                "ReferenceError",
+                format!(
+                    "cannot access '{}' before initialization",
+                    chunk.slot_names[s]
+                ),
+            );
+            if !done {
+                i.iterator_close(&iter);
+            }
+            return Err(err);
+        }
+        slots[s] = value.unwrap_or(Value::Undefined);
+    }
+    if !done {
+        i.iterator_close_normal(&iter)?;
+    }
+    Ok(())
+}
+
+/// Read an ordinary array of own, exact signed integers without invoking JS.
+#[cfg(lumen_jit)]
+pub(super) fn dense_integers<'a>(b: &'a crate::value::Object, proto: &Gc) -> Option<&'a [f64]> {
+    if !matches!(b.exotic, Exotic::Array)
+        || !b.ic_plain.get()
+        || !Rc::ptr_eq(b.proto.as_ref()?, proto)
+    {
+        return None;
+    }
+    let length = b.props.get("length")?;
+    let data = b.props.int_slice()?;
+    (!length.accessor() && matches!(length.value(), Value::Num(n) if n == data.len() as f64))
+        .then_some(data)
+}
+
+/// Share the realm checks across a non-reentrant walk of ordinary array pairs.
+#[cfg(lumen_jit)]
+pub(crate) struct PairReader<'a> {
+    proto: &'a Gc,
+    key: Rc<str>,
+}
+
+#[cfg(lumen_jit)]
+impl<'a> PairReader<'a> {
+    pub(crate) fn new(i: &'a Interp) -> Option<Self> {
+        let key = literal_iterator(i)?;
+        Some(Self {
+            proto: &i.array_proto,
+            key,
+        })
+    }
+
+    pub(crate) fn integers<'b>(&self, b: &'b crate::value::Object) -> Option<&'b [f64]> {
+        if b.props.get(&self.key).is_some() {
+            return None;
+        }
+        dense_integers(b, self.proto)
+    }
+
+    pub(crate) fn read(&self, input: &Value) -> Option<[Value; 2]> {
+        let Value::Obj(array) = input else {
+            return None;
+        };
+        let b = array.try_borrow().ok()?;
+        if !matches!(b.exotic, Exotic::Array)
+            || !b.ic_plain.get()
+            || !Rc::ptr_eq(b.proto.as_ref()?, self.proto)
+            || b.props.get(&self.key).is_some()
+        {
+            return None;
+        }
+        // An ordinary Array with its own element 1 has length >= 2.
+        let first = b.props.get_index(0)?;
+        let second = b.props.get_index(1)?;
+        if first.accessor() || second.accessor() {
+            return None;
+        }
+        Some([first.value(), second.value()])
+    }
+}
+
+pub(crate) fn array_length(array: &Gc) -> Option<usize> {
     let b = array.borrow();
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {
         return None;
     }
-    let p = b.props.get("length")?;
+    let p = b.props.length_property()?;
     if p.accessor() {
         return None;
     }
     let Value::Num(n) = p.value() else {
         return None;
     };
-    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+    if f64::from(n as u32) != n {
         return None;
     }
     Some(n as usize)
@@ -106,7 +269,7 @@ fn identity(actual: Value, expected: &Gc) -> bool {
 }
 
 /// Outer None means unsafe lookup; inner None means proven absent through null.
-fn plain_lookup(start: &Gc, name: &str) -> Option<Option<Value>> {
+pub(crate) fn plain_lookup(start: &Gc, name: &str) -> Option<Option<Value>> {
     let mut current = Some(start.clone());
     for _ in 0..8 {
         let Some(object) = current else {
@@ -136,6 +299,116 @@ thread_local! { static SUCCESSES: std::cell::Cell<usize> = const { std::cell::Ce
 #[cfg(test)]
 mod tests {
     use crate::{bytecode::Tier, Completion, Engine};
+
+    #[test]
+    fn interpreted_lexical_pairs_respect_custom_close_and_default_side_effects() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Interp);
+        super::SUCCESSES.with(|n| n.set(0));
+        let result = engine
+            .eval(
+                r#"
+            const [a,b] = [1,2];
+            const source = [undefined,3];
+            const [x = (source[1] = 4), y] = source;
+            const proto = Object.getPrototypeOf([].values());
+            let closes = 0;
+            proto.return = function() { closes++; return {}; };
+            const [c,d] = [5,6];
+            if (a+b !== 3 || x !== 4 || y !== 4 || c+d !== 11 || closes !== 1) throw "pair";
+            "passed"
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(v) if v == "passed"));
+        let enabled = std::env::var_os("LUMEN_NO_ARRAY_DESTRUCTURE").is_none();
+        assert_eq!(super::SUCCESSES.with(|n| n.get()), usize::from(enabled));
+    }
+
+    #[test]
+    fn pair_assignment_order_and_abrupt_completions() {
+        check(
+            r#"
+            function swap(a,b){[a,b]=[b,a];return a*10+b}
+            function duplicate(a){[a,a]=[a+1,a+2];return a}
+            function partial(){
+                let a=1,b=2;
+                try {[a,b]=[3,4]} catch(e) {return a*10+b}
+                return 0
+            }
+            function tdz(){
+                let a=1;
+                try {[a,b]=[3,4]} catch(e) {return e instanceof ReferenceError && a===3}
+                let b;
+            }
+            assert(swap(4,8)===84 && duplicate(1)===3 && tdz());
+            function fail(){throw 9}
+            function rhs(a,b){
+                try {[a,b]=[a++,fail()]} catch(e) {return a*10+b}
+            }
+            assert(rhs(1,4)===24);
+            let log='';
+            function left(){log+='L';return 3}
+            function right(){
+                log+='R';
+                Array.prototype[Symbol.iterator]=function(){
+                    log+='I'+this[0]+this[1];
+                    let k=0;
+                    return {next(){log+='N';return {value:++k}},return(){log+='C';return {}}}
+                };
+                return 4
+            }
+            function order(){let a,b;[a,b]=[left(),right()];return a*10+b}
+            assert(order()===12 && log==='LRI34NNC');
+            let closed=0;
+            Array.prototype[Symbol.iterator]=function(){
+                let k=0;
+                return {next(){if(k++)throw 9;return {value:7}},return(){closed++;return {}}}
+            };
+            assert(partial()===72 && closed===0);
+            Array.prototype[Symbol.iterator]=function(){
+                return {next(){return {value:5}},return(){closed++;throw 8}}
+            };
+            assert(partial()===55 && closed===1);
+            Array.prototype[Symbol.iterator]=function(){
+                let k=0;
+                return {next(){return {value:++k,done:k>1}},return(){closed++;return {}}}
+            };
+            assert(duplicate(2)===undefined && closed===1);
+            "#,
+            0,
+        );
+    }
+
+    #[test]
+    fn pair_assignment_closes_inner_then_outer_on_abrupt_exit() {
+        check(
+            r#"
+            let log='';
+            const proto=Object.getPrototypeOf([].values());
+            proto.return=function(){
+                log+='I';
+                throw 7
+            };
+            const source={
+                [Symbol.iterator](){
+                    return {
+                        next(){return {value:4}},
+                        return(){log+='O';throw 9}
+                    }
+                }
+            };
+            function run(xs){
+                let a=2,b=3;
+                try {for (const x of xs) [a,b]=[b,(a+x)%17]}
+                catch(e){return 100*a+10*b+e}
+            }
+            assert(run(source)===367 && log==='IO');
+            "#,
+            0,
+        );
+    }
 
     fn check(source: &str, expected: usize) {
         for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
@@ -289,6 +562,29 @@ mod tests {
             }});
             assert(pair(a)===12&&log==='first,second,return-get,return-call,body,');
             delete proto.return;log='';assert(pair([{v:2},{v:3}])===5);
+            "#,
+            2,
+        );
+    }
+
+    #[test]
+    fn late_miss_never_emits_partial_stack_values() {
+        check(
+            r#"
+            function scan(a) {
+                var [a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5] = a;
+                $262.gc();
+                return a0.v + a8.v + (b5 === undefined ? 0 : b5.v);
+            }
+            const items = Array.from({length:16},(_,i)=>({v:i+1}));
+            assert(scan(items)===26);
+            let calls=0;
+            Object.defineProperty(items,15,{get(){
+                calls++; items[0]={v:100}; $262.gc(); return {v:30};
+            },configurable:true});
+            assert(scan(items)===40 && calls===1);
+            items.length=9;
+            assert(scan(items)===109);
             "#,
             2,
         );

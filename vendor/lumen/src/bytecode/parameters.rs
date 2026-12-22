@@ -36,6 +36,28 @@ pub(super) fn captured_default_safe(func: &Function, name: &str, expr: &Expr) ->
         .any(|op| matches!(op, HoistOp::Fn(n, _) | HoistOp::AnnexB(n, _) if n == name))
 }
 
+// A literal or a static property read rooted at a free name resolves identically in the
+// parameter environment and body scope. Refuse local references, including
+// later parameters in TDZ and names shadowed by hoisted body functions.
+pub(super) fn object_defaults_safe(func: &Function, names: &super::FastSet<String>) -> bool {
+    func.params.iter().all(|p| {
+        let crate::ast::Pattern::Object(obj) = &p.pattern else {
+            return true;
+        };
+        if p.default.as_ref().is_some_and(|d| !literal_default(d)) {
+            return false;
+        }
+        obj.props.iter().all(|field| match &field.default {
+            None => true,
+            Some(Expr::Ident(n)) => n.as_str() != "arguments" && !names.contains(n.as_str()),
+            Some(Expr::Member { obj, optional: false, .. }) => {
+                matches!(&**obj, Expr::Ident(n) if n.as_str() != "arguments" && !names.contains(n.as_str()))
+            }
+            Some(d) => literal_default(d),
+        })
+    })
+}
+
 fn literal_default(expr: &Expr) -> bool {
     match expr {
         Expr::Num(_)

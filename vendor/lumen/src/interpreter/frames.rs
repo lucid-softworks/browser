@@ -51,17 +51,24 @@ impl Default for FrameExtra {
 impl FnFrame {
     /// Snapshot only callee identity; the hidden local owns the function throughout
     /// the inline. Weak snapshots neither prolong reachability nor change frame ABI.
+    #[inline]
     pub(crate) fn record_inline(
         &mut self,
         state: *const InlineFrame,
-        mut local: impl FnMut(u16) -> Value,
+        local: impl FnMut(u16) -> Value,
     ) {
         self.inline = state;
         // The executing activation owns the immutable metadata chain.
-        let mut current = unsafe { state.as_ref() };
-        if !current.is_some_and(|inline| inline.dynamic) {
-            return;
+        if let Some(inline) = unsafe { state.as_ref() }.filter(|inline| inline.dynamic) {
+            self.record_dynamic_callees(inline, local);
         }
+    }
+
+    // Keep the snapshot walk and its allocation paths out of the prologue of
+    // every JIT helper. Static chains only need the pointer update above.
+    #[inline(never)]
+    fn record_dynamic_callees(&mut self, head: &InlineFrame, mut local: impl FnMut(u16) -> Value) {
+        let mut current = Some(head);
         while let Some(inline) = current {
             if let Some(slot) = inline.callee_slot {
                 let Value::Obj(callee) = local(slot) else {
@@ -161,6 +168,32 @@ impl Interp {
             frames[start..].reverse();
         }
         frames
+    }
+
+    /// Snapshot names for the host, starting at the caller of the innermost matching
+    /// activation. Do not expose live functions or invoke user-defined name getters.
+    pub fn stack_frame_names_above(&self, cutoff: &Value, limit: usize) -> Vec<Value> {
+        let Value::Obj(function) = cutoff else {
+            return Vec::new();
+        };
+        let frames = self.reflected_frames();
+        let identity = Rc::as_ptr(function) as usize;
+        let Some(end) = frames.iter().rposition(|frame| frame.fn_ptr == identity) else {
+            return Vec::new();
+        };
+        frames[..end]
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|frame| {
+                let callee = frame.callee();
+                let name = callee.borrow().props.get("name").map(|p| p.value());
+                match name {
+                    Some(Value::Str(name)) if !name.is_empty() => Value::Str(name),
+                    _ => Value::Null,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn inline_gc_roots(&self) -> Vec<Gc> {

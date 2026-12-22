@@ -9,9 +9,56 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     if let Some(proto) = &object.proto {
         edge(proto);
     }
-    for property in object.props.values() {
-        property.visit_edges(&mut edge);
+    if let super::Exotic::Proxy(slots) = &object.exotic {
+        edge(&slots.target);
+        if let Some(handler) = &slots.handler {
+            edge(handler);
+        }
     }
+    if let super::Exotic::Promise(state) = &object.exotic {
+        use crate::interpreter::Reaction;
+        let visit_value = |v: &Value, edge: &mut dyn FnMut(&Gc)| {
+            if let Value::Obj(o) = v {
+                edge(o);
+            }
+        };
+        visit_value(&state.value, &mut edge);
+        for reaction in &state.reactions {
+            match reaction {
+                Reaction::Then { on_f, on_r, result } => {
+                    visit_value(on_f, &mut edge);
+                    visit_value(on_r, &mut edge);
+                    visit_value(result, &mut edge);
+                }
+                Reaction::Arithmetic(_, promise) | Reaction::Await(promise) => {
+                    visit_value(promise, &mut edge)
+                }
+                Reaction::All { state, .. } => edge(state),
+            }
+        }
+    }
+    // Unobserved literal templates contain no JS edges other than
+    // their realm prototypes. Do not allocate children during tracing.
+    #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+    if object.props.visit_pending(&mut edge) {
+        debug_assert!(matches!(object.call, Callable::None | Callable::User(_)));
+        return;
+    }
+    // Never instantiate lazy closures while walking the GC snapshot.
+    // The scope edge is accounted for by Interp::visit_scope_edges.
+    #[cfg(lumen_jit)]
+    if let Some(factory) = object.props.arrow_factory() {
+        edge(&factory.proto);
+        if object.props.arrows_pending() {
+            for (_, property) in object.props.iter() {
+                property.visit_edges(&mut edge);
+            }
+            return;
+        }
+    }
+    object
+        .props
+        .visit_values(|property| property.visit_edges(&mut edge));
     if let Callable::Bound(bound) = &object.call {
         edge(&bound.target);
         if let Value::Obj(object) = &bound.this {
@@ -25,18 +72,42 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     }
 }
 
+impl super::Props {
+    /// Bounded, non-materializing scan of named properties. Each visited
+    /// edge is owned by exactly one property, just as in the full GC walk.
+    pub(crate) fn visit_local_objects(&self, mut edge: impl FnMut(&Gc)) {
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        if !self.has_eager_entries() {
+            return;
+        }
+        for (_, property) in self.iter().take(16) {
+            property.visit_edges(&mut edge);
+        }
+    }
+}
+
 impl Property {
     pub(super) fn is_empty(&self) -> bool {
         self.packed.tag() == PACK_EMPTY
     }
 
-    fn visit_edges(&self, edge: &mut impl FnMut(&Gc)) {
+    /// Borrow the object payload only for the callback. The property
+    /// remains its owner and the callback cannot return the borrowed handle.
+    #[inline(always)]
+    pub(crate) fn with_object<R>(&self, visit: impl FnOnce(&Gc) -> R) -> Option<R> {
         if self.packed.tag() == PACK_OBJ {
             // read_word reconstructs the handle owned by the property. Never
             // release that owner or let the borrowed handle escape the visit.
             let owner = std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<Gc>() });
-            edge(&owner);
+            Some(visit(&owner))
+        } else {
+            None
         }
+    }
+
+    #[inline(always)]
+    fn visit_edges(&self, edge: &mut impl FnMut(&Gc)) {
+        self.with_object(&mut *edge);
         if let Some(Value::Obj(object)) = self.getter() {
             edge(object);
         }
@@ -93,6 +164,30 @@ mod tests {
         assert_eq!(Rc::strong_count(&target), before + 3);
         refs.clear();
         assert_eq!(Rc::strong_count(&target), before);
+    }
+
+    #[test]
+    fn visits_packed_and_named_edges_once_per_reference() {
+        use crate::value::{Exotic, Props};
+
+        let element = Object::new(None);
+        let named = Object::new(None);
+        for len in [3, Props::INLINE_CAPACITY + 1] {
+            let mut props = Props::packed_builtin_array((0..len).map(|i| {
+                if i == 0 || i == len - 1 {
+                    Value::Obj(element.clone())
+                } else {
+                    Value::Empty
+                }
+            }));
+            props.insert("extra", Property::plain(Value::Obj(named.clone())));
+            let array = Object::new_with_parts(None, props, Exotic::Array);
+            let mut refs = Vec::new();
+            visit(&array, |o| refs.push(o.clone()));
+            assert_eq!(refs.len(), 3);
+            assert_eq!(refs.iter().filter(|o| Rc::ptr_eq(o, &element)).count(), 2);
+            assert_eq!(refs.iter().filter(|o| Rc::ptr_eq(o, &named)).count(), 1);
+        }
     }
 
     #[test]

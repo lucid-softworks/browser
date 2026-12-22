@@ -6,6 +6,16 @@ pub(in crate::value) use storage::DenseStorage;
 mod access;
 mod array_builder;
 mod elements;
+#[cfg(any(target_arch = "x86_64", lumen_arm64))]
+mod entries;
+#[cfg(lumen_arm64)]
+use entries::ArmEntries as Entries;
+#[cfg(target_arch = "x86_64")]
+use entries::Entries;
+#[cfg(any(target_arch = "x86_64", lumen_arm64))]
+pub(crate) use entries::{Literal, LiteralObject, RecordGraph};
+#[cfg(not(any(target_arch = "x86_64", lumen_arm64)))]
+type Entries = Vec<(Rc<str>, Property)>;
 mod iterator_result;
 mod mirror;
 mod mutation;
@@ -14,13 +24,8 @@ mod storage;
 pub(crate) use shapes::{bump_proto_epoch, fn_key, index_key, proto_epoch, proto_epoch_ptr};
 pub(in crate::value) use storage::DenseBuffers;
 #[derive(Clone)]
+#[cfg_attr(target_arch = "x86_64", repr(C))]
 pub struct Props {
-    pub(in crate::value) entries: Vec<(Rc<str>, Property)>,
-    /// This object serves (or once served) as some object's prototype: structural/descriptor changes
-    /// bump the global [`proto_epoch`], invalidating every property-*creation* inline cache
-    /// (their fill-time chain walks proved "no hop shadows this name" — see
-    /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way.
-    pub(in crate::value) proto_flag: std::cell::Cell<bool>,
     /// Object shape (hidden class): the id encoding this map's ordered key sequence (see
     /// [`shapes::ShapeTable`]). Two `Props` share an id exactly when they added the same keys in the same
     /// order, so an inline cache that recorded (shape, slot) from one object can trust that slot
@@ -28,11 +33,11 @@ pub struct Props {
     /// new-key insert, to a fresh unique on a structural removal. Only consulted for non-exotic
     /// objects (arrays keep the key-compare path — same shape can mean different element counts).
     pub(in crate::value) shape: u32,
-    /// One nullable cold-sidecar pointer shared by the optional hash index, packed elements,
-    /// dense slot map and numeric mirror. Ordinary small named-property objects allocate none of
-    /// it. Within the sidecar, `elems[n]` is the `entries` slot of canonical-index key `n`, or
-    /// `NO_SLOT`; see `note_inserted` and `get_index`.
-    pub(in crate::value) elems: DenseStorage,
+    /// This object serves (or once served) as some object's prototype: structural/descriptor changes
+    /// bump the global [`proto_epoch`], invalidating every property-*creation* inline cache
+    /// (their fill-time chain walks proved "no hop shadows this name" — see
+    /// [`crate::bytecode::IC_CREATE`]). Set by the creation-IC fill walk itself, one-way.
+    pub(in crate::value) proto_flag: std::cell::Cell<bool>,
     /// Raw-f64 read mirror of the dense elements. While `mirror_flags & MIRROR_OK`:
     /// `mirror.len() == elems.len()`, and for every `n`: `mirror[n]` is [`MIRROR_HOLE`] exactly
     /// when `elems[n]` names no element, else the element is a plain writable data property
@@ -43,9 +48,6 @@ pub struct Props {
     /// `entry_at_mut` on an index key) invalidates the mirror instead of tracking it.
     /// [`MIRROR_OK`] | [`MIRROR_ALL_I32`] | [`MIRROR_NO_HOLES`].
     pub(in crate::value) mirror_flags: u8,
-    /// Live hole count in `mirror` (descending array fills pad with holes and then fill them:
-    /// `MIRROR_NO_HOLES` comes back when this returns to zero).
-    pub(in crate::value) mirror_holes: u32,
     /// Some canonical-index key lives ONLY in the string-keyed map (inserted too far past the
     /// dense frontier — see `note_inserted`): `elems` coverage is no longer proof of element
     /// absence, so the dense append/pop fast paths stand down. One-way (sparse arrays are rare
@@ -58,6 +60,15 @@ pub struct Props {
     /// so elements must not churn it: a stable shape is what lets `arr.push(..)`/`arr.length`
     /// sites cache at all.
     pub(in crate::value) elem_mode: std::cell::Cell<bool>,
+    pub(in crate::value) entries: Entries,
+    /// One nullable cold-sidecar pointer shared by the optional hash index, packed elements,
+    /// dense slot map and numeric mirror. Ordinary small named-property objects allocate none of
+    /// it. Within the sidecar, `elems[n]` is the `entries` slot of canonical-index key `n`, or
+    /// `NO_SLOT`; see `note_inserted` and `get_index`.
+    pub(in crate::value) elems: DenseStorage,
+    /// Live hole count in `mirror` (descending array fills pad with holes and then fill them:
+    /// `MIRROR_NO_HOLES` comes back when this returns to zero).
+    pub(in crate::value) mirror_holes: u32,
     /// The `entries` slot of the `"prototype"` key, or `NO_SLOT` — same memo discipline as
     /// `len_slot`. Every `new` reads the constructor's `.prototype`; function objects are
     /// ordinary maps, so this skips the scan on the construct hot path.
@@ -107,15 +118,55 @@ impl Default for Props {
 }
 
 impl Props {
+    /// The collector temporarily owns the registry. Even diagnostic
+    /// logging must not force allocations while traversing the graph.
+    pub(crate) fn diagnostic_keys(&self) -> Vec<&str> {
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        if let Some(keys) = self.pending_keys() {
+            return keys;
+        }
+        self.iter().take(4).map(|(k, _)| &**k).collect()
+    }
+
+    // Bound constructor specialization independently of the hash index cutoff.
+    pub(crate) const PLAIN_FIELD_LIMIT: usize = 8;
+    pub(crate) const EMPTY_SHAPE: u32 = SHAPE_EMPTY;
+
+    /// Speculative reads must not materialize deferred objects or closures.
+    pub(crate) fn eager_storage(&self) -> bool {
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        if !self.has_eager_entries() {
+            return false;
+        }
+        self.elems.column.is_none()
+    }
+
+    /// Existing objects can share the fresh-object append path only if
+    /// no structural notifications or secondary index updates are due.
+    #[cfg(lumen_jit)]
+    pub(crate) fn can_append_plain_run(&self, count: usize) -> bool {
+        !self.proto_flag.get()
+            && self.elems.0.is_none()
+            && self.entries.len() + count <= shapes::INDEX_THRESHOLD
+    }
+
+    pub(crate) fn has_drop_children(&self) -> bool {
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        let has_entries = self.entries.has_drop_children();
+        #[cfg(not(any(target_arch = "x86_64", lumen_arm64)))]
+        let has_entries = !self.entries.is_empty();
+        has_entries || self.elems.0.is_some()
+    }
+
     pub(crate) fn new() -> Props {
         Self::with_capacity(0)
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Props {
-        Self::with_entries(Vec::with_capacity(capacity))
+        Self::with_entries(Entries::with_capacity(capacity))
     }
 
-    pub(super) fn with_entries(entries: Vec<(Rc<str>, Property)>) -> Props {
+    pub(super) fn with_entries(entries: Entries) -> Props {
         debug_assert!(entries.is_empty());
         Props {
             entries,
@@ -131,25 +182,50 @@ impl Props {
         }
     }
 
+    /// A fresh spread target can share the source shape when every key is
+    /// an ordinary enumerable string and there are no observable reads.
+    pub(crate) fn spread_into_empty(&self, target: &mut Props) -> bool {
+        if !target.entries.is_empty()
+            || target.proto_flag.get()
+            || target.elems.0.is_some()
+            || self.elems.0.is_some()
+            || self.entries.iter().any(|(key, prop)| {
+                prop.accessor()
+                    || !prop.enumerable()
+                    || !prop.configurable()
+                    || !prop.writable()
+                    || crate::interpreter::Interp::is_private_key(key)
+                    || crate::interpreter::Interp::is_sym_key(key)
+                    || crate::value::canonical_index(key).is_some()
+            })
+        {
+            return false;
+        }
+        *target = self.instantiate_plain(self.entries.iter().map(|(_, p)| p.value()));
+        true
+    }
+
     /// Instantiate a compiler-proved plain-data object template with its final values.
     ///
     /// Cloning the whole template would clone every placeholder [`crate::value::PackedValue`] and then drop it
     /// again as the caller overwrote each slot. Object-heavy parsers do this millions of times.
     /// The key/shape and lookup sidecars are the reusable part; plain property descriptors are
     /// cheaper and safer to construct directly around the moved values.
-    pub(crate) fn instantiate_plain<I>(&self, mut values: I) -> Props
+    pub(crate) fn instantiate_plain<I>(&self, values: I) -> Props
     where
         I: ExactSizeIterator<Item = Value>,
     {
-        assert_eq!(values.len(), self.entries.len(), "object-template arity");
-        let mut entries = Vec::with_capacity(self.entries.len());
-        for (key, _) in &self.entries {
-            entries.push((
-                key.clone(),
-                Property::plain(values.next().expect("object-template value")),
-            ));
-        }
-        debug_assert!(values.next().is_none());
+        #[cfg(target_arch = "x86_64")]
+        let entries = self.entries.from_template(values);
+        #[cfg(not(target_arch = "x86_64"))]
+        let entries = {
+            assert_eq!(values.len(), self.entries.len(), "object-template arity");
+            self.entries
+                .iter()
+                .zip(values)
+                .map(|((key, _), value)| (key.clone(), Property::plain(value)))
+                .collect()
+        };
         Props {
             entries,
             proto_flag: std::cell::Cell::new(false),

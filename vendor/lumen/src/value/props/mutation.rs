@@ -7,10 +7,11 @@ use std::rc::Rc;
 impl Props {
     /// Whether adding `key` should create the string-key hash index. Dense array elements already
     /// have O(1) lookup through `elems`, so counting them toward the generic-map threshold creates
-    /// a redundant hash table for every modest-sized array. Only named properties count toward
-    /// the threshold on arrays; once an index exists we continue maintaining all of its entries.
+    /// a redundant hash table for every modest-sized array. Sparse elements, however, may
+    /// have no dense storage at all, so lookup cannot lazily install an index there. Count
+    /// all entries once a map-only index has appeared to avoid quadratic sparse inserts.
     pub(super) fn should_build_index(&self, key: &str) -> bool {
-        if !self.elem_mode.get() {
+        if !self.elem_mode.get() || self.has_far.get() {
             return self.entries.len() + 1 > INDEX_THRESHOLD;
         }
         if canonical_index(key).is_some() {
@@ -29,10 +30,11 @@ impl Props {
         self.elems.set_index(Some(self.make_index()));
     }
 
-    pub(super) fn make_index(&self) -> Box<crate::fasthash::FastMap<Rc<str>, usize>> {
-        let mut index = Box::<crate::fasthash::FastMap<Rc<str>, usize>>::default();
+    pub(super) fn make_index(&self) -> Box<super::storage::NamedIndex> {
+        let mut index = Box::<super::storage::NamedIndex>::default();
+        index.slots.reserve(self.entries.len() + 1);
         for (j, (k, _)) in self.entries.iter().enumerate() {
-            index.insert(k.clone(), j);
+            index.slots.insert(k.clone(), j);
         }
         index
     }
@@ -42,21 +44,32 @@ impl Props {
         self.note_structural();
         self.entries.clear();
         self.elems.clear();
-        self.elems.mirror_clear();
         self.mirror_flags = MIRROR_OK | MIRROR_ALL_I32 | MIRROR_NO_HOLES;
         self.mirror_holes = 0;
         self.len_slot.set(NO_SLOT);
         self.proto_slot.set(NO_SLOT);
-        self.shape = shape_fresh();
+        // All keys are gone. Reuse the empty shape instead of consuming
+        // a new shape id for every unreachable object in a cycle.
+        self.shape = super::SHAPE_EMPTY;
     }
 
     /// Insert a key *known to be absent* (the caller shape-validated the map), landing on a
     /// *known* child shape: skips both the existence scan and the transition-table lookup that
     /// [`Props::insert`] pays. `new_shape` must be the memoized `shape_transition(shape, key)`
     /// result recorded when this (shape, key) pair was first inserted the slow way.
+    #[inline]
     pub(crate) fn append_new(&mut self, key: Rc<str>, prop: Property, new_shape: u32) {
         self.note_structural();
         let slot = self.entries.len();
+        // Creation ICs exclude digit-leading names. Small ordinary maps
+        // have no secondary index to maintain. Entries::push handles growth.
+        #[cfg(target_arch = "x86_64")]
+        if slot < INDEX_THRESHOLD && self.elems.0.is_none() {
+            debug_assert!(!key.as_bytes().first().is_some_and(u8::is_ascii_digit));
+            self.entries.push((key, prop));
+            self.shape = new_shape;
+            return;
+        }
         if let Some(index) = self.elems.index_mut() {
             index.insert(key.clone(), slot);
         } else if self.should_build_index(&key) {
@@ -77,6 +90,7 @@ impl Props {
         debug_assert!(self.entries.len() < INDEX_THRESHOLD);
         debug_assert!(canonical_index(&key).is_none());
         debug_assert!(self.elems.0.is_none());
+        #[cfg(not(target_arch = "x86_64"))]
         self.reserve_entry();
         self.entries.push((key, prop));
     }
@@ -85,6 +99,26 @@ impl Props {
         debug_assert!(!self.entries.is_empty());
         debug_assert!(self.entries.len() <= INDEX_THRESHOLD);
         self.shape = shape;
+    }
+
+    /// Install an ordinary builtin data property. Small maps with no hash
+    /// index need no side-table updates for a non-index, non-memoized name.
+    pub(crate) fn insert_data(&mut self, name: &str, value: Value) {
+        if self.entries.len() < INDEX_THRESHOLD
+            && self.elems.index.get().is_none()
+            && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && !matches!(name, "length" | "prototype")
+            && name.len() <= 64
+            && !self.entries.iter().any(|(key, _)| &**key == name)
+        {
+            let (key, shape) = super::shapes::named_transition(self.shape, name);
+            self.note_structural();
+            self.reserve_entry();
+            self.entries.push((key, Property::plain(value)));
+            self.shape = shape;
+        } else {
+            self.insert(name, Property::plain(value));
+        }
     }
 
     pub(crate) fn insert(&mut self, key: impl AsRef<str> + Into<Rc<str>>, prop: Property) {
@@ -123,18 +157,31 @@ impl Props {
                 }
             }
         } else {
-            let key = key.into();
-            self.note_structural();
             let slot = self.entries.len();
+            // Repeated small records can reuse both the key and the edge. Keep
+            // index-like names on the normal path for array mirrors and holes.
+            let (key, next_shape) = if slot < INDEX_THRESHOLD
+                && name.len() <= 64
+                && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                super::shapes::named_transition(self.shape, name)
+            } else {
+                let key = key.into();
+                let shape = if self.elem_mode.get() && canonical_index(&key).is_some() {
+                    self.shape
+                } else {
+                    shape_transition(self.shape, &key)
+                };
+                (key, shape)
+            };
+            self.note_structural();
             if let Some(index) = self.elems.index_mut() {
                 index.insert(key.clone(), slot);
             } else if self.should_build_index(&key) {
                 self.build_index();
                 self.elems.index_mut().unwrap().insert(key.clone(), slot);
             }
-            if !(self.elem_mode.get() && canonical_index(&key).is_some()) {
-                self.shape = shape_transition(self.shape, &key);
-            }
+            self.shape = next_shape;
             if &*key == "length" {
                 self.len_slot.set(slot as u32);
             } else if &*key == "prototype" {
@@ -154,9 +201,10 @@ impl Props {
             Some(n) => (n as usize) < from,
             None => true,
         };
-        let packed_remove = self.elems.packed_ref().is_some_and(|p| {
-            p.len() > from && p[from..].iter().any(|p| !matches!(p.value(), Value::Empty))
-        });
+        let packed_remove = self
+            .elems
+            .packed_ref()
+            .is_some_and(|p| p.len() > from && p[from..].iter().any(|p| !p.is_hole()));
         if !packed_remove && self.entries.iter().all(|(k, _)| keep(k)) {
             return;
         }
@@ -183,10 +231,7 @@ impl Props {
 
     pub(crate) fn remove(&mut self, key: &str) -> bool {
         if let (Some(n), Some(packed)) = (canonical_index(key), self.elems.packed_ref()) {
-            if packed
-                .get(n as usize)
-                .is_some_and(|p| !matches!(p.value(), Value::Empty))
-            {
+            if packed.get(n as usize).is_some_and(|p| !p.is_hole()) {
                 self.note_structural();
                 self.elems.packed_mut().unwrap()[n as usize] = Property::plain(Value::Empty);
                 return true;
@@ -196,6 +241,22 @@ impl Props {
             return false;
         };
         self.note_structural();
+        #[cfg(target_arch = "x86_64")]
+        if i == 0
+            && self.elems.len() == 0
+            && self.elems.index.get().is_some()
+            && canonical_index(key).is_none()
+            && self.entries.remove_front()
+        {
+            let index = self.elems.buffers_mut().index.get_mut().unwrap();
+            index.strings.take();
+            index.slots.remove(key);
+            index.front += 1;
+            self.shape = shape_fresh();
+            self.len_slot.set(NO_SLOT);
+            self.proto_slot.set(NO_SLOT);
+            return true;
+        }
         self.entries.remove(i);
         // Slots shifted — deopt to a fresh shape id (see remove_indices_from). Array maps skip
         // this for ELEMENT keys: their shape tracks named keys only, and array entry slots are
@@ -238,4 +299,118 @@ impl Props {
         }
         true
     }
+}
+
+#[test]
+fn sparse_arrays_index_map_only_keys_without_allocating_dense_slots() {
+    let mut props = Props::new();
+    props.mark_array();
+    for n in 0..=INDEX_THRESHOLD {
+        props.insert(
+            (10000 + n).to_string(),
+            Property::plain(Value::Num(n as f64)),
+        );
+    }
+    assert_eq!(props.elems.len(), 0);
+    assert_eq!(
+        props.elems.index.get().unwrap().slots.len(),
+        INDEX_THRESHOLD + 1
+    );
+    assert!(props.remove("10000"));
+    assert_eq!(props.slot_of("10001"), Some(0));
+    props.remove_indices_from(10003);
+    assert!(props.contains("10002"));
+    assert!(!props.contains("10003"));
+
+    let mut dense = Props::new();
+    dense.mark_array();
+    for n in 0..=INDEX_THRESHOLD {
+        dense.insert(n.to_string(), Property::plain(Value::Num(n as f64)));
+    }
+    assert!(dense.elems.index.get().is_none());
+}
+
+#[test]
+fn named_slots_survive_index_creation_and_reinsertion() {
+    let mut props = Props::new();
+    for n in 0..INDEX_THRESHOLD {
+        props.insert(format!("field{n}"), Property::plain(Value::Num(n as f64)));
+    }
+    assert!(props.elems.index.get().is_none());
+    props.insert("field1", Property::plain(Value::Bool(true)));
+    assert_eq!(props.slot_of("field1"), Some(1));
+    props.insert("extra", Property::plain(Value::Null));
+    assert_eq!(
+        props.elems.index.get().unwrap().slots.len(),
+        INDEX_THRESHOLD + 1
+    );
+    assert!(props.remove("field1"));
+    assert_eq!(props.slot_of("extra"), Some(INDEX_THRESHOLD - 1));
+    props.insert("field1", Property::plain(Value::Bool(false)));
+    assert_eq!(props.slot_of("field1"), Some(INDEX_THRESHOLD));
+    for n in 2..INDEX_THRESHOLD {
+        assert_eq!(props.slot_of(&format!("field{n}")), Some(n - 1));
+    }
+}
+
+#[test]
+fn borrowed_data_names_match_generic_insertion() {
+    for array in [false, true] {
+        for _ in 0..3 {
+            let mut cached = Props::new();
+            let mut generic = Props::new();
+            if array {
+                cached.mark_array();
+                generic.mark_array();
+            }
+            let names = [
+                "alpha",
+                "beta",
+                "alpha",
+                "3",
+                "length",
+                "prototype",
+                "00",
+                "constructor",
+                "x",
+                "y",
+                "z",
+                "longer",
+                "beta",
+            ];
+            for (idx, name) in names.into_iter().enumerate() {
+                cached.insert_data(name, Value::Num(idx as f64));
+                generic.insert(name, Property::plain(Value::Num(idx as f64)));
+                assert_eq!(cached.shape(), generic.shape());
+                assert_eq!(cached.slot_of(name), generic.slot_of(name));
+                assert!(
+                    matches!(cached.get(name).unwrap().value(), Value::Num(n) if n == idx as f64)
+                );
+            }
+            assert_eq!(cached.entries.len(), generic.entries.len());
+        }
+    }
+}
+
+#[test]
+fn enumeration_cache_validates_shifted_slots() {
+    let mut props = Props::new();
+    for n in 0..=INDEX_THRESHOLD {
+        props.insert(format!("field{n}"), Property::plain(Value::Num(n as f64)));
+    }
+    let before = props.enumeration_string(1, "field1");
+    assert_eq!(
+        before.as_ptr(),
+        props.enumeration_string(1, "field1").as_ptr()
+    );
+    assert!(props.contains_enumerated("field1", 1));
+    assert!(props.remove("field0"));
+    assert!(matches!(
+        props.get_keyed("field1").unwrap().value(),
+        Value::Num(1.0)
+    ));
+    assert_eq!(&*props.enumeration_string(1, "field2"), "field2");
+    assert_eq!(&*before, "field1");
+    assert!(props.remove("field1"));
+    assert!(props.get_keyed("field1").is_none());
 }

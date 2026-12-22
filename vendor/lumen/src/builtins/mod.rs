@@ -11,6 +11,7 @@ use std::rc::Rc;
 // are reachable from each submodule via `use super::*`.
 mod array_iterator;
 mod atomics;
+pub(crate) mod capture_cache;
 pub(crate) mod collection_data;
 mod collections;
 use collections::brand::{coll_ptr, coll_ptr_kind};
@@ -26,8 +27,11 @@ mod globals;
 mod host;
 mod json;
 mod math;
+#[cfg(lumen_jit)]
+pub(crate) use math::scalar;
 mod primitives;
-mod promise;
+pub(crate) use primitives::{nf_bigint, nf_number};
+pub(crate) mod promise;
 mod proxy;
 mod reflect;
 mod regexp;
@@ -39,7 +43,9 @@ mod typedarray;
 mod weakrefs;
 
 pub(crate) use function_proto::nf_function_call;
-pub(crate) use math::nf_math_sqrt;
+#[cfg(lumen_jit)]
+pub(crate) use math::{nf_math_abs, nf_math_max, nf_math_pow};
+pub(crate) use math::{nf_math_floor, nf_math_imul, nf_math_random, nf_math_sqrt};
 
 /// `args[i]` or `undefined`.
 fn arg(args: &[Value], i: usize) -> Value {
@@ -568,9 +574,12 @@ fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
         if let Some(info) = ta_info(i, o) {
             let resizable = Rc::as_ptr(o) as usize;
             let resizable = i
-                .ta_buffer
-                .get(&resizable)
-                .and_then(|b| b.as_obj())
+                .typed_arrays
+                .backing(&resizable)
+                .and_then(|b| match b {
+                    crate::interpreter::buffers::Backing::Private(_) => None,
+                    crate::interpreter::buffers::Backing::Published(v) => Some(v),
+                })
                 .is_some_and(|b| {
                     matches!(
                         b.borrow().props.get("__abResizable").map(|p| p.value()),
@@ -637,13 +646,30 @@ fn ta_length_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Val
 fn ta_buffer_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let _ = ta_receiver(i, &this)?;
     let ptr = map_ptr(&this).unwrap();
-    Ok(i.ta_buffer.get(&ptr).cloned().unwrap_or(Value::Undefined))
+    Ok(view_buffer(i, ptr))
+}
+
+pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
+    use crate::interpreter::buffers::Backing;
+    let buffer = match i.typed_arrays.backing(&ptr) {
+        None => return Value::Undefined,
+        Some(Backing::Published(v)) => return Value::Obj(v.clone()),
+        Some(Backing::Private(o)) => o.clone(),
+    };
+    // No JS can access this object until the brand and independent
+    // lifetime are installed. Subarrays and later getters share it.
+    let bytes = i.array_buffers[&(Rc::as_ptr(&buffer) as usize)].len();
+    i.gc_pin(&buffer);
+    set_internal(&buffer, "__abMaxByteLength", Value::Num(bytes as f64));
+    set_internal(&buffer, "__abResizable", Value::Bool(false));
+    i.typed_arrays.publish(ptr, buffer.clone());
+    Value::Obj(buffer)
 }
 
 /// If `v` is a Proxy, its (target, handler) pair.
 pub(crate) fn proxy_pair(i: &Interp, v: &Value) -> Option<(Value, Value)> {
     if let Value::Obj(o) = v {
-        i.proxies.get(&(Rc::as_ptr(o) as usize)).cloned()
+        i.proxy_at(o)
     } else {
         None
     }
@@ -1123,7 +1149,7 @@ fn assign_set(i: &mut Interp, to: &Value, key: &str, value: Value) -> Result<(),
 }
 
 /// IsArray, seeing through proxies (a Proxy whose target is an Array is itself an Array).
-fn json_is_array(i: &mut Interp, v: &Value) -> Result<bool, Value> {
+pub(crate) fn json_is_array(i: &mut Interp, v: &Value) -> Result<bool, Value> {
     if let Some((target, handler)) = proxy_pair(i, v) {
         if matches!(handler, Value::Null) {
             return Err(i.make_error("TypeError", "Cannot perform IsArray on a revoked Proxy"));
@@ -1191,6 +1217,30 @@ fn enumerable_own_value_list(i: &mut Interp, o: &Value, entries: bool) -> Result
             }
         }
     } else {
+        if let Some(obj) = o.as_obj() {
+            let b = obj.borrow();
+            if b.ic_plain.get() && matches!(b.exotic, Exotic::None) {
+                // Preflight the entire list. Even one getter could change
+                // the descriptors of later keys or remove them altogether.
+                if let Some(named) = b.props.enumerable_named() {
+                    if named.clone().all(|(_, _, p)| !p.accessor()) {
+                        let values = named
+                            .map(|(slot, key, p)| {
+                                if entries {
+                                    i.make_entry_pair(
+                                        Value::Str(b.props.enumeration_string(slot, key)),
+                                        p.value(),
+                                    )
+                                } else {
+                                    p.value()
+                                }
+                            })
+                            .collect();
+                        return Ok(i.make_array(values));
+                    }
+                }
+            }
+        }
         // EnumerableOwnProperties: snapshot the key list, but re-read each property's descriptor
         // just before its Get — a getter may delete or hide keys not yet visited.
         let keys: Vec<Rc<str>> = o
@@ -1278,6 +1328,9 @@ fn reflect_ordinary_set(
         // non-index is an inert success.
         if let Some(info) = map_ptr(&current).and_then(|p| i.typed_arrays.get(&p).copied()) {
             if i.canonical_numeric_index(key).is_some() {
+                if i.immutable_buffers.contains(&info.buffer) {
+                    return Ok(false);
+                }
                 let same = matches!((&current, receiver), (Value::Obj(a), Value::Obj(b)) if Rc::ptr_eq(a, b));
                 if same {
                     if info.kind.is_bigint() {
@@ -1480,32 +1533,10 @@ pub(crate) fn reflect_ordinary_get(
     }
 }
 
-/// DeletePropertyOrThrow(O, P): [[Delete]] and throw a TypeError if it returns false. An absent
-/// property deletes successfully (returns true), matching the spec used by Array mutators.
+/// DeletePropertyOrThrow uses the same [[Delete]] as a strict delete expression.
+/// A comparator or getter may have changed which indices exist.
 fn delete_or_throw(i: &mut Interp, holder: &Value, key: &str) -> Result<(), Value> {
-    if let Some((target, handler)) = proxy_pair(i, holder) {
-        let ok = ab(i.proxy_delete(target, handler, key))?;
-        if !ok {
-            return Err(i.make_error("TypeError", format!("Cannot delete property '{key}'")));
-        }
-        return Ok(());
-    }
-    if let Value::Obj(o) = holder {
-        let present = o.borrow().props.contains(key);
-        if !present {
-            return Ok(());
-        }
-        let configurable = o
-            .borrow()
-            .props
-            .get(key)
-            .map(|p| p.configurable())
-            .unwrap_or(true);
-        if !configurable {
-            return Err(i.make_error("TypeError", format!("Cannot delete property '{key}'")));
-        }
-        o.borrow_mut().props.remove(key);
-    }
+    ab(i.delete_prop_with(holder, key, true))?;
     Ok(())
 }
 
@@ -1524,10 +1555,8 @@ fn make_aggregate_error(i: &mut Interp, errors: Value) -> Result<Value, Value> {
 
 /// `Promise.resolve(x)` as a value helper (returns existing promises unchanged).
 fn promise_resolve_value(i: &mut Interp, v: Value) -> Value {
-    if let Value::Obj(o) = &v {
-        if i.promises.contains_key(&(Rc::as_ptr(o) as usize)) {
-            return v;
-        }
+    if i.is_promise_value(&v) {
+        return v;
     }
     let p = i.new_promise();
     i.resolve_promise(&p, v);
@@ -1842,13 +1871,13 @@ fn ctor_realm_proto(i: &mut Interp, nt: &Value, default_proto: &str) -> Result<O
     let mut ntobj: Gc = o.clone();
     // GetFunctionRealm unwraps bound functions and (unrevoked) proxies to their targets.
     for _ in 0..64 {
-        if let Some((target, handler)) = i.proxies.get(&(Rc::as_ptr(&ntobj) as usize)) {
+        if let Some((target, handler)) = i.proxy_at(&ntobj) {
             if matches!(handler, Value::Null) {
                 return Err(i.make_error("TypeError", "cannot get the realm of a revoked proxy"));
             }
             match target {
                 Value::Obj(t) => {
-                    ntobj = t.clone();
+                    ntobj = t;
                     continue;
                 }
                 _ => return Ok(None),
@@ -1922,16 +1951,19 @@ fn regexp_exec_abstract(i: &mut Interp, r: &Value, s: crate::lstr::LStr) -> Resu
     regexp_exec(i, r.clone(), &[Value::Str(s)])
 }
 
-/// Coerce `v` to a RegExp object (returning it unchanged if already one).
-/// All non-overlapping matches of `re` in `text`, each as capture spans (element indices).
+fn regexp_exhausted(i: &Interp) -> Value {
+    i.make_error("RangeError", "regular expression execution limit exceeded")
+}
+
+/// All non-overlapping matches as capture spans in element indices.
 fn regex_find_all(
     re: &crate::regex::Regex,
     text: &crate::regex::ReText,
-) -> Vec<Vec<Option<(usize, usize)>>> {
+) -> Result<Vec<Vec<Option<(usize, usize)>>>, crate::regex::Exhausted> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos <= text.len() {
-        match re.exec_text_shared(text, pos) {
+        match re.exec_text_shared(text, pos)? {
             None => break,
             Some(caps) => {
                 let (a, b) = caps[0].unwrap();
@@ -1943,7 +1975,7 @@ fn regex_find_all(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// ToLength of a value (clamped to a non-negative integer).
@@ -1990,6 +2022,12 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
         .get(&ptr)
         .cloned()
         .ok_or_else(|| i.make_error("TypeError", "exec on non-RegExp"))?;
+    if re.rejects_start(&input) {
+        if re.global || re.sticky {
+            set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
+        }
+        return Ok(Value::Null);
+    }
     // Elements are code units (non-unicode) or code points (u/v); JS-visible indices are units.
     let text = i.re_text(re.unicode, &input);
     let use_last = re.global || re.sticky;
@@ -2001,14 +2039,18 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
         return Ok(Value::Null);
     }
     let last = text.elem_at_unit(last_units);
-    match re.exec_text_discard_shared(&text, last) {
+    match i
+        .regexp_captures
+        .exec(&re, &text, last, true)
+        .map_err(|_| regexp_exhausted(i))?
+    {
         None => {
             if use_last {
                 set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
             }
             Ok(Value::Null)
         }
-        Some(caps) => {
+        Some((caps, template)) => {
             let (start, end) = caps[0].unwrap();
             if use_last {
                 set_throw(
@@ -2019,14 +2061,14 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                 )?;
             }
             update_regexp_legacy_statics(i, &re, &caps, &text, &input);
-            let mut items = vec![Value::from_string(text.slice(start, end))];
-            for g in 1..=re.ngroups {
-                items.push(match caps[g] {
-                    Some((a, b)) => Value::from_string(text.slice(a, b)),
-                    None => Value::Undefined,
-                });
-            }
-            let result = i.make_array(items);
+            let result = match template {
+                Some(template) => Value::Obj(Object::new_with_parts(
+                    Some(i.array_proto.clone()),
+                    template.instantiate_array_literal(),
+                    Exotic::Array,
+                )),
+                None => i.make_array(capture_cache::items(&text, &caps).collect()),
+            };
             // `groups`: a null-prototype object of named captures, or undefined if there are none.
             let groups = if re.names.is_empty() {
                 Value::Undefined
@@ -2046,7 +2088,7 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                         .iter()
                         .filter(|(n, _)| n == name)
                         .find_map(|(_, idx)| caps.get(*idx).copied().flatten())
-                        .map(|(a, b)| Value::from_string(text.slice(a, b)))
+                        .map(|(a, b)| Value::Str(text.capture_string(a, b)))
                         .unwrap_or(Value::Undefined);
                     set_data(&g, name, v);
                 }
@@ -2097,9 +2139,14 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                 None
             };
             if let Value::Obj(o) = &result {
-                set_data(o, "index", Value::Num(text.unit_index(start) as f64));
-                set_data(o, "input", Value::Str(input));
-                set_data(o, "groups", groups);
+                o.borrow_mut().props.init_regexp_result(
+                    &i.regexp_result_layout,
+                    [
+                        Value::Num(text.unit_index(start) as f64),
+                        Value::Str(input),
+                        groups,
+                    ],
+                );
                 if let Some(ind) = indices {
                     set_data(o, "indices", ind);
                 }
@@ -2121,6 +2168,22 @@ pub(crate) fn regexp_exec_discard_fast(
     let Value::Obj(obj) = this else {
         return None;
     };
+    let re = direct_exec_program(i, obj)?;
+    Some(regexp_exec_discard_direct(i, obj, &re, input))
+}
+
+/// Check the method lookup as well as the object's internal matcher and lastIndex.
+/// Callers must check the realm's prototype exec identity before using this.
+pub(crate) fn inherited_exec_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
+    let re = direct_exec_program(i, obj)?;
+    let b = obj.borrow();
+    if b.props.contains("exec") || !Rc::ptr_eq(b.proto.as_ref()?, i.extra_protos.get("RegExp")?) {
+        return None;
+    }
+    Some(re)
+}
+
+fn direct_exec_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
     let ptr = Rc::as_ptr(obj) as usize;
     let re = i.regexps.get(&ptr)?.clone();
     {
@@ -2137,7 +2200,7 @@ pub(crate) fn regexp_exec_discard_fast(
             _ => return None,
         }
     }
-    Some(regexp_exec_discard_direct(i, obj, &re, input))
+    Some(re)
 }
 
 /// Committed half of [`regexp_exec_discard_fast`] for a caller that has already proven the
@@ -2178,21 +2241,26 @@ pub(crate) fn regexp_exec_discard_direct(
         return Ok(false);
     }
     let last = text.elem_at_unit(last_units);
-    match re.find_text_shared(&text, last) {
-        None => {
-            if use_last {
-                set_last(0);
+    Ok(
+        match re
+            .find_text_shared(&text, last)
+            .map_err(|_| regexp_exhausted(i))?
+        {
+            None => {
+                if use_last {
+                    set_last(0);
+                }
+                false
             }
-            Ok(false)
-        }
-        Some(whole @ (_, end)) => {
-            if use_last {
-                set_last(text.unit_index(end));
+            Some(whole @ (_, end)) => {
+                if use_last {
+                    set_last(text.unit_index(end));
+                }
+                update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
+                true
             }
-            update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
-            Ok(true)
-        }
-    }
+        },
+    )
 }
 
 /// Whether a fresh RegExp literal's inherited `exec` lookup is the untouched intrinsic. A fused
@@ -2221,6 +2289,46 @@ pub(crate) fn regexp_literal_exec_is_canonical(i: &Interp) -> bool {
         })
 }
 
+/// A fresh, nonescaping literal has lastIndex zero and no own methods.
+/// Read both descriptors live. Any accessor, replacement or realm switch
+/// needs the actual receiver and the ordinary RegExpExec protocol.
+pub(crate) fn literal_test_is_canonical(i: &Interp) -> bool {
+    if i.multi_realm() || i.constructing || !regexp_literal_exec_is_canonical(i) {
+        return false;
+    }
+    let proto = i.extra_protos["RegExp"].borrow();
+    proto.props.get("test").is_some_and(|p| {
+        !p.accessor()
+            && matches!(p.value(), Value::Obj(f)
+            if matches!(f.borrow().call, Callable::Native(n)
+                if n as usize == regexp::regexp_test as *const () as usize))
+    })
+}
+
+pub(crate) fn test_literal(
+    i: &mut Interp,
+    re: &Rc<crate::regex::Regex>,
+    input: &crate::lstr::LStr,
+) -> Result<bool, crate::regex::Exhausted> {
+    // For short ASCII text, element and UTF-16 indices coincide. Search
+    // the existing bytes without retaining every streaming input in the
+    // prepared-subject table. Legacy captures can be reconstructed lazily.
+    if input.ascii_hint() && input.len() <= 64 {
+        let text = crate::regex::ReText::new_rc(re.unicode, input);
+        if let Some(whole) = re.exec_text_shared(&text, 0)?.and_then(|caps| caps[0]) {
+            publish_legacy_match(i, re, whole, 0, None, input);
+            return Ok(true);
+        }
+    } else {
+        let text = i.re_text(re.unicode, input);
+        if let Some(whole) = re.find_text_shared(&text, 0)? {
+            update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Execute the matcher side of a fresh RegExp literal whose `exec` result and wrapper identity
 /// are both dead. The immutable program is still shared by source/flags, every subject is
 /// actually matched, and successful captures update the realm's legacy RegExp statics.
@@ -2230,7 +2338,10 @@ pub(crate) fn regexp_literal_exec_discard(
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
     let text = i.re_text(re.unicode, input);
-    if let Some(whole) = re.find_text_shared(&text, 0) {
+    if let Some(whole) = re
+        .find_text_shared(&text, 0)
+        .map_err(|_| Abrupt::Throw(regexp_exhausted(i)))?
+    {
         update_regexp_legacy_statics_lazy(i, re, whole, 0, &text, input);
     }
     Ok(())
@@ -2258,7 +2369,13 @@ pub(crate) fn regexp_literal_replace_is_canonical(i: &Interp) -> bool {
                     )
             )
         });
-    if !string_replace || !regexp::literal_match_dependencies_canonical(i) {
+    string_replace && regexp_replace_method_is_canonical(i)
+}
+
+/// Only the RegExp side of the protocol matters once String.prototype.replace
+/// has been entered (including calls via a saved reference to that builtin).
+fn regexp_replace_method_is_canonical(i: &Interp) -> bool {
+    if !regexp::literal_match_dependencies_canonical(i) {
         return false;
     }
     let Some(key) = well_known_key(i, "replace") else {
@@ -2296,27 +2413,44 @@ pub(crate) fn regexp_literal_replace_discard(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
+    regexp_discard_matches(i, re, input, re.global).map_err(Abrupt::Throw)
+}
+
+/// With no callbacks or intermediate observers only the final success updates legacy statics.
+pub(crate) fn regexp_discard_matches(
+    i: &mut Interp,
+    re: &Rc<crate::regex::Regex>,
+    input: &crate::lstr::LStr,
+    global: bool,
+) -> Result<(), Value> {
+    if re.rejects_start(input) {
+        return Ok(());
+    }
     let text = i.re_text(re.unicode, input);
-    let mut position = 0usize;
-    loop {
-        let search_start = position;
-        let Some((start, end)) = re.find_text_shared(&text, position) else {
-            break;
-        };
-        update_regexp_legacy_statics_lazy(i, re, (start, end), search_start, &text, input);
-        if !re.global {
-            break;
-        }
-        position = if end > start {
-            end
-        } else {
-            end.saturating_add(1)
-        };
-        if position > text.len() {
-            break;
-        }
+    if let Some((whole, search_start)) =
+        last_match_span(re, &text, global).map_err(|_| regexp_exhausted(i))?
+    {
+        update_regexp_legacy_statics_lazy(i, re, whole, search_start, &text, input);
     }
     Ok(())
+}
+
+/// The search offset is needed to reconstruct captures on a later legacy static read.
+pub(crate) fn last_match_span(
+    re: &crate::regex::Regex,
+    text: &crate::regex::ReText,
+    global: bool,
+) -> crate::regex::Search<((usize, usize), usize)> {
+    let mut position = 0;
+    let mut last = None;
+    while let Some((start, end)) = re.find_text_shared(text, position)? {
+        last = Some(((start, end), position));
+        if !global || (start == end && end == text.len()) {
+            break;
+        }
+        position = end + usize::from(start == end);
+    }
+    Ok(last)
 }
 
 /// Live builtin-identity guards for a dead-result `string.match(/literal/)` fusion.
@@ -2376,27 +2510,7 @@ pub(crate) fn regexp_literal_match_discard(
     re: &Rc<crate::regex::Regex>,
     input: &crate::lstr::LStr,
 ) -> Result<(), Abrupt> {
-    let text = i.re_text(re.unicode, input);
-    let mut position = 0usize;
-    loop {
-        let search_start = position;
-        let Some((start, end)) = re.find_text_shared(&text, position) else {
-            break;
-        };
-        update_regexp_legacy_statics_lazy(i, re, (start, end), search_start, &text, input);
-        if !re.global {
-            break;
-        }
-        position = if end > start {
-            end
-        } else {
-            end.saturating_add(1)
-        };
-        if position > text.len() {
-            break;
-        }
-    }
-    Ok(())
+    regexp_literal_replace_discard(i, re, input)
 }
 
 /// Allocation-free dead-result `String.prototype.replace` for the direct ordinary RegExp case.
@@ -2410,66 +2524,76 @@ pub(crate) fn string_replace_discard_fast(
     let (Value::Str(input), Value::Obj(obj), Value::Str(_)) = (input, search, replacement) else {
         return None;
     };
-    let ptr = Rc::as_ptr(obj) as usize;
-    let re = i.regexps.get(&ptr)?.clone();
-    let proto = i.extra_protos.get("RegExp")?.clone();
-    let replace_key = well_known_key(i, "replace")?;
-    {
-        let b = obj.borrow();
-        if !matches!(b.exotic, Exotic::None)
-            || b.props.contains(&replace_key)
-            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, &proto))
-            || [
-                "exec",
-                "flags",
-                "hasIndices",
-                "global",
-                "ignoreCase",
-                "multiline",
-                "dotAll",
-                "unicode",
-                "unicodeSets",
-                "sticky",
-            ]
-            .iter()
-            .any(|name| b.props.contains(name))
-        {
-            return None;
-        }
-        let last = b.props.get("lastIndex")?;
-        if last.accessor() || !last.writable() {
-            return None;
-        }
-        if re.sticky
-            && !re.global
-            && !matches!(
-                last.value(),
-                Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0
-            )
-        {
-            return None;
-        }
-    }
-    if !regexp::literal_match_dependencies_canonical(i) {
-        return None;
-    }
-    let canonical = {
-        let p = proto.borrow();
-        let Value::Obj(method) = p.props.get(&replace_key)?.value() else {
-            return None;
-        };
-        let canonical = matches!(
-            method.borrow().call,
-            Callable::Native(nf)
-                if nf as usize == regexp::re_sym_replace as *const () as usize
-        );
-        canonical
-    };
-    if !canonical {
+    let re = direct_replace_program(i, obj)?;
+    if !regexp_literal_replace_is_canonical(i) {
         return None;
     }
     Some(regexp::re_sym_replace_discard_direct(i, obj, &re, input))
 }
+
+pub(crate) fn direct_replace_program(i: &Interp, obj: &Gc) -> Option<Rc<crate::regex::Regex>> {
+    direct_replace_target(i, obj).map(|(re, _)| re)
+}
+
+/// Return the program and its initial UTF-16 offset for ordinary @@replace.
+fn direct_replace_target(i: &Interp, obj: &Gc) -> Option<(Rc<crate::regex::Regex>, usize)> {
+    let ptr = Rc::as_ptr(obj) as usize;
+    let re = i.regexps.get(&ptr)?.clone();
+    let proto = i.extra_protos.get("RegExp")?;
+    let first = {
+        let b = obj.borrow();
+        if !matches!(b.exotic, Exotic::None)
+            || b.proto.as_ref().is_none_or(|p| !Rc::ptr_eq(p, proto))
+        {
+            return None;
+        }
+        // A fresh RegExp has a single named property, lastIndex. Once we
+        // have found it, a second entry is necessary for any own override.
+        let last = b.props.get("lastIndex")?;
+        if b.props.entry_at(1).is_some()
+            && (b.props.contains(&well_known_key(i, "replace")?)
+                || [
+                    "exec",
+                    "flags",
+                    "hasIndices",
+                    "global",
+                    "ignoreCase",
+                    "multiline",
+                    "dotAll",
+                    "unicode",
+                    "unicodeSets",
+                    "sticky",
+                ]
+                .iter()
+                .any(|name| b.props.contains(name)))
+        {
+            return None;
+        }
+        if last.accessor() || !last.writable() {
+            return None;
+        }
+        // RegExpBuiltinExec coerces lastIndex even when a non-sticky
+        // match starts at zero. Only global replace resets it first.
+        if re.global {
+            0
+        } else {
+            let Value::Num(n) = last.value() else {
+                return None;
+            };
+            if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                return None;
+            }
+            if re.sticky {
+                n as usize
+            } else {
+                0
+            }
+        }
+    };
+    Some((re, first))
+}
+
+pub(crate) use regexp::{direct_split_program, discard_split_matches, literal_split_dependencies};
 
 /// Allocation-free dead-result `String.prototype.split` for a direct ordinary RegExp separator.
 /// The child routine validates every protocol/species/flag dependency before touching state.
@@ -2487,7 +2611,7 @@ pub(crate) fn string_split_discard_fast(
 /// (including full left/right-context copies of the subject) only materialize when one of the
 /// accessors actually reads them (`flush_regexp_legacy`). A pending match for a *different*
 /// realm's constructor flushes first so its statics aren't lost.
-fn update_regexp_legacy_statics(
+pub(crate) fn update_regexp_legacy_statics(
     i: &mut Interp,
     re: &crate::regex::Regex,
     caps: &[Option<(usize, usize)>],
@@ -2509,7 +2633,7 @@ fn update_regexp_legacy_statics(
         .filter(|previous| Rc::ptr_eq(&previous.ctor, &ctor))
     {
         previous.input = input.clone();
-        previous.text = text.clone();
+        previous.text = Some(text.clone());
         previous.caps.clear();
         previous.caps.extend_from_slice(caps);
         previous.ngroups = re.ngroups;
@@ -2519,19 +2643,32 @@ fn update_regexp_legacy_statics(
     i.regexp_last = Some(crate::interpreter::RegexpLastMatch {
         ctor,
         input: input.clone(),
-        text: text.clone(),
+        text: Some(text.clone()),
         caps: caps.to_vec(),
         ngroups: re.ngroups,
         lazy_captures: None,
     });
 }
 
-fn update_regexp_legacy_statics_lazy(
+pub(crate) fn update_regexp_legacy_statics_lazy(
     i: &mut Interp,
     re: &Rc<crate::regex::Regex>,
     whole: (usize, usize),
     search_start: usize,
     text: &Rc<crate::regex::ReText>,
+    input: &crate::lstr::LStr,
+) {
+    publish_legacy_match(i, re, whole, search_start, Some(text.clone()), input)
+}
+
+/// A UTF-16 search already has unit offsets. Preparing another matching
+/// representation can wait until a legacy accessor actually needs slices.
+pub(crate) fn publish_legacy_match(
+    i: &mut Interp,
+    re: &Rc<crate::regex::Regex>,
+    whole: (usize, usize),
+    search_start: usize,
+    text: Option<Rc<crate::regex::ReText>>,
     input: &crate::lstr::LStr,
 ) {
     let ctor = match i.extra_protos.get("%RegExpCtor%") {
@@ -2549,7 +2686,7 @@ fn update_regexp_legacy_statics_lazy(
         .filter(|previous| Rc::ptr_eq(&previous.ctor, &ctor))
     {
         previous.input = input.clone();
-        previous.text = text.clone();
+        previous.text = text;
         previous.caps.clear();
         previous.caps.push(Some(whole));
         previous.ngroups = re.ngroups;
@@ -2559,7 +2696,7 @@ fn update_regexp_legacy_statics_lazy(
     i.regexp_last = Some(crate::interpreter::RegexpLastMatch {
         ctor,
         input: input.clone(),
-        text: text.clone(),
+        text,
         caps: vec![Some(whole)],
         ngroups: re.ngroups,
         lazy_captures: Some((re.clone(), search_start)),
@@ -2572,13 +2709,15 @@ pub(super) fn flush_regexp_legacy(i: &mut Interp) {
     let Some(mut m) = i.regexp_last.take() else {
         return;
     };
+    let text = m.text.unwrap_or_else(|| i.re_text(false, &m.input));
     if let Some((re, start)) = m.lazy_captures.take() {
-        if let Some(captures) = re.exec_text_shared(&m.text, start) {
+        // Replay a previously successful search with identical input and budget.
+        if let Ok(Some(captures)) = re.exec_text_shared(&text, start) {
             m.caps.clear();
             m.caps.extend_from_slice(&captures);
         }
     }
-    let (caps, text, ctor) = (&m.caps, &m.text, &m.ctor);
+    let (caps, ctor) = (&m.caps, &m.ctor);
     let put = |k: &'static str, v: String| {
         ctor.borrow_mut()
             .props
@@ -2779,9 +2918,32 @@ fn make_sparse_array(i: &mut Interp, len: usize) -> Result<Value, Value> {
 }
 
 fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<Value, Value> {
+    array_species_result(i, original, len).map(|(result, _)| result)
+}
+
+// Only the default path guarantees a fresh, unexposed target. A custom
+// species can return a proxy or even the source array itself.
+fn array_species_result(
+    i: &mut Interp,
+    original: &Value,
+    len: usize,
+) -> Result<(Value, bool), Value> {
+    match custom_array_species(i, original, len)? {
+        Some(result) => Ok((result, false)),
+        None => make_sparse_array(i, len).map(|v| (v, true)),
+    }
+}
+
+/// Run every observable species lookup and construction exactly once. None
+/// means ArrayCreate in the current realm, with no user-visible result yet.
+fn custom_array_species(
+    i: &mut Interp,
+    original: &Value,
+    len: usize,
+) -> Result<Option<Value>, Value> {
     // IsArray pierces proxies (a proxy over an array is an array).
     if !json_is_array(i, original)? {
-        return make_sparse_array(i, len);
+        return Ok(None);
     }
     let mut c = ab(i.get_member(original, "constructor"))?;
     // A constructor that is another realm's %Array% counts as the default (its @@species is
@@ -2796,7 +2958,7 @@ fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<
                 )
             });
             if foreign_array {
-                return make_sparse_array(i, len);
+                return Ok(None);
             }
         }
     }
@@ -2809,29 +2971,53 @@ fn array_species_create(i: &mut Interp, original: &Value, len: usize) -> Result<
         }
     }
     if matches!(c, Value::Undefined) {
-        return make_sparse_array(i, len);
+        return Ok(None);
     }
     let array_ctor = i.global.borrow().props.get("Array").map(|p| p.value());
     if let (Value::Obj(s), Some(Value::Obj(ac))) = (&c, &array_ctor) {
         if Rc::ptr_eq(s, ac) {
-            return make_sparse_array(i, len);
+            return Ok(None);
         }
     }
     if !is_constructor_value(&c) {
         return Err(i.make_error("TypeError", "Array @@species is not a constructor"));
     }
-    ab(i.construct(c, &[Value::Num(len as f64)]))
+    ab(i.construct(c, &[Value::Num(len as f64)])).map(Some)
+}
+
+// Validate the entire interval after all observable coercion and species
+// lookups. Holes, accessors and proxies need the ordinary HasProperty/Get
+// sequence. A failed probe has performed no observable operations.
+fn own_array_values(i: &Interp, o: &Gc, start: usize, count: usize) -> Option<Vec<Value>> {
+    if count == 0
+        || count > MAX_ARRAY_OP_LEN
+        || start.checked_add(count)? > u32::MAX as usize
+        || !i.ordinary_get_ptr(Rc::as_ptr(o) as usize)
+    {
+        return None;
+    }
+    let b = o.try_borrow().ok()?;
+    if !b.ic_plain.get() || !matches!(b.exotic, Exotic::Array) {
+        return None;
+    }
+    b.props.dense_range(start, count)
 }
 
 /// Own enumerable string keys in spec [[OwnPropertyKeys]] order (array-index ascending first).
-fn ordered_enum_keys(o: &Gc) -> Vec<Rc<str>> {
+fn ordered_enum_keys(o: &Gc) -> Vec<crate::lstr::LStr> {
     let b = o.borrow();
+    if let Some(named) = b.props.enumerable_named() {
+        return named
+            .map(|(slot, key, _)| b.props.enumeration_string(slot, key))
+            .collect();
+    }
     b.props
         .ordered_keys()
         .into_iter()
         .filter(|k| {
             !Interp::is_sym_key(k) && b.props.get(k).map(|p| p.enumerable()).unwrap_or(false)
         })
+        .map(Into::into)
         .collect()
 }
 
@@ -2999,15 +3185,6 @@ fn get_promise_resolve(i: &mut Interp, ctor: &Value) -> Result<Value, Value> {
     Ok(r)
 }
 
-/// NewPromiseCapability(C): `new C(executor)`, capturing the resolve/reject functions the executor is
-/// called with (and validating they're callable). Returns the result promise built by `C`.
-fn new_promise_capability(i: &mut Interp, ctor: &Value) -> Result<Value, Value> {
-    new_promise_capability_full(i, ctor).map(|(p, _, _)| p)
-}
-
-/// NewPromiseCapability returning `(promise, resolve, reject)`. The resolve/reject are the
-/// constructor's own capability functions, so a combinator that resolves through them works with a
-/// subclass / foreign Promise constructor (not just the native machinery).
 /// PromiseResolveThenableJob: a microtask handler that invokes `then.call(thenable, res, rej)`,
 /// rejecting through `rej` if the call throws.
 pub(crate) fn make_thenable_job(
@@ -3062,13 +3239,46 @@ fn new_promise_capability_full(
     Ok((promise, resolve, reject))
 }
 
-/// `Promise.all` per-element fulfill reaction. `args = [resultPromise, index, value]`.
+// The shared record is internal and its counter is always an own numeric
+// data property. Exposed callbacks may run synchronously during iteration.
+fn promise_all_adjust(state: &Gc, delta: f64) -> f64 {
+    let mut record = state.borrow_mut();
+    let count = record.props.get_mut("__remaining").unwrap();
+    let Value::Num(n) = count.value() else {
+        unreachable!()
+    };
+    count.set_value(Value::Num(n + delta));
+    n + delta
+}
+
+/// Intrinsic reactions run once, so only the exposed callback needs [[AlreadyCalled]].
+pub(crate) fn promise_all_job(
+    i: &mut Interp,
+    state: Value,
+    index: usize,
+    value: Value,
+    fulfilled: bool,
+) {
+    if fulfilled {
+        let _ = promise_all_record(i, state, index, value);
+    } else {
+        let callback = state
+            .as_obj()
+            .unwrap()
+            .borrow()
+            .props
+            .get("__reject")
+            .unwrap()
+            .value();
+        let _ = i.call(callback, Value::Undefined, &[value]);
+    }
+}
+
 fn promise_all_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let state = arg(args, 0);
     let idx = ab(i.to_number(&arg(args, 1)))? as usize;
     let already = arg(args, 2);
-    let resolve_fn = arg(args, 3);
-    let value = arg(args, 4);
+    let value = arg(args, 3);
     // [[AlreadyCalled]]: a second settlement of the same element is a no-op.
     if let Value::Obj(o) = &already {
         if matches!(
@@ -3079,15 +3289,27 @@ fn promise_all_element(i: &mut Interp, _this: Value, args: &[Value]) -> Result<V
         }
         set_internal(o, "__called", Value::Bool(true));
     }
-    let results = ab(i.get_member(&state, "__results"))?;
-    // CreateDataProperty: a direct own data property, so Array.prototype index setters aren't invoked.
-    if let Value::Obj(o) = &results {
-        crate::value::set_data(o, &idx.to_string(), value);
+    promise_all_record(i, state, idx, value)
+}
+
+fn promise_all_record(
+    i: &mut Interp,
+    state: Value,
+    idx: usize,
+    value: Value,
+) -> Result<Value, Value> {
+    let state = state.as_obj().unwrap();
+    let results = state.borrow().props.get("__results").unwrap().value();
+    // CreateDataProperty bypasses inherited setters. Out-of-order sparse
+    // arrivals may need the general insertion path.
+    let mut array = results.as_obj().unwrap().borrow_mut();
+    let prop = Property::plain(value);
+    if let Err(prop) = array.props.try_define_dense_element(idx as u32, prop) {
+        array.props.insert(idx.to_string(), prop);
     }
-    let rem_v = ab(i.get_member(&state, "__remaining"))?;
-    let rem = ab(i.to_number(&rem_v))? - 1.0;
-    ab(i.set_member(&state, "__remaining", Value::Num(rem)))?;
-    if rem == 0.0 {
+    drop(array);
+    if promise_all_adjust(state, -1.0) == 0.0 {
+        let resolve_fn = state.borrow().props.get("__resolve").unwrap().value();
         ab(i.call(resolve_fn, Value::Undefined, &[results]))?;
     }
     Ok(Value::Undefined)
@@ -3668,7 +3890,7 @@ fn install_object(it: &mut Interp) {
             let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
             for k in ordered_enum_keys(&o) {
                 if k.parse::<usize>().is_err() && !TA_META_KEYS.contains(&&*k) {
-                    keys.push(Value::Str(k.into()));
+                    keys.push(Value::Str(k));
                 }
             }
             return Ok(i.make_array(keys));
@@ -3684,7 +3906,7 @@ fn install_object(it: &mut Interp) {
                 }
             }
         }
-        let keys: Vec<Value> = names.into_iter().map(|k| Value::Str(k.into())).collect();
+        let keys: Vec<Value> = names.into_iter().map(Value::Str).collect();
         Ok(i.make_array(keys))
     });
     it.def_method(&ctor, "getOwnPropertyNames", 1, |i, _this, args| {
@@ -4206,66 +4428,106 @@ impl PartialDesc {
     }
 }
 
+/// Collect descriptor fields without a separate prototype walk for each one.
+/// Only plain data reads are safe to reorder. On an accessor or exotic object
+/// restart with ordered HasProperty/Get before invoking any user code.
+fn data_descriptor_fields(i: &Interp, obj: &Gc) -> Option<PartialDesc> {
+    let mut fields = PartialDesc::default();
+    let mut current = Some(obj.clone());
+    for _ in 0..3 {
+        let Some(object) = current else {
+            return Some(fields);
+        };
+        let b = object.borrow();
+        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.props.entry_at(16).is_some()
+        {
+            return None;
+        }
+        for (name, prop) in b.props.iter() {
+            let read = || (!prop.accessor()).then(|| prop.value());
+            match &**name {
+                "enumerable" if fields.enumerable.is_none() => {
+                    fields.enumerable = Some(i.to_boolean(&read()?))
+                }
+                "configurable" if fields.configurable.is_none() => {
+                    fields.configurable = Some(i.to_boolean(&read()?))
+                }
+                "writable" if fields.writable.is_none() => {
+                    fields.writable = Some(i.to_boolean(&read()?))
+                }
+                "value" if fields.value.is_none() => fields.value = Some(read()?),
+                "get" if fields.get.is_none() => fields.get = Some(read()?),
+                "set" if fields.set.is_none() => fields.set = Some(read()?),
+                _ => {}
+            }
+        }
+        current = b.proto.clone();
+    }
+    None
+}
+
 /// Read + validate a descriptor object into a PartialDesc (ToPropertyDescriptor).
 fn build_partial(i: &mut Interp, desc: &Value) -> Result<PartialDesc, Abrupt> {
     let o = match desc {
         Value::Obj(o) => o.clone(),
         _ => return Err(i.throw("TypeError", "Property description must be an object")),
     };
-    // ToPropertyDescriptor reads each field with HasProperty/Get (both trap-aware — the
-    // descriptor may itself be a proxy), in the spec's field order: enumerable, configurable,
-    // value, writable, get, set.
-    let base = Value::Obj(o.clone());
-    let bool_field = |i: &mut Interp, k: &str| -> Result<Option<bool>, Abrupt> {
-        if i.js_has_property(&base, k)? {
-            let v = i.get_member(&base, k)?;
-            Ok(Some(i.to_boolean(&v)))
-        } else {
+    let fields = if let Some(fields) = data_descriptor_fields(i, &o) {
+        fields
+    } else {
+        // ToPropertyDescriptor reads each field with HasProperty/Get (both trap-aware — the
+        // descriptor may itself be a proxy), in the spec's field order: enumerable, configurable,
+        // value, writable, get, set.
+        // A plain data lookup proves both presence and value. Check each field only
+        // when its turn arrives, since a preceding getter can change the prototype.
+        let field = |i: &mut Interp, key: &str| -> Result<Option<Value>, Abrupt> {
+            if let Some(result) = crate::bytecode::array_destructure::plain_lookup(&o, key) {
+                return Ok(result);
+            }
+            if i.js_has_property(desc, key)? {
+                return i.get_member(desc, key).map(Some);
+            }
             Ok(None)
+        };
+        let enumerable = field(i, "enumerable")?.map(|v| i.to_boolean(&v));
+        let configurable = field(i, "configurable")?.map(|v| i.to_boolean(&v));
+        let value = field(i, "value")?;
+        let writable = field(i, "writable")?.map(|v| i.to_boolean(&v));
+        let get = field(i, "get")?;
+        let set = field(i, "set")?;
+        PartialDesc {
+            value,
+            get,
+            set,
+            writable,
+            enumerable,
+            configurable,
         }
     };
-    let enumerable = bool_field(i, "enumerable")?;
-    let configurable = bool_field(i, "configurable")?;
-    let value = if i.js_has_property(&base, "value")? {
-        Some(i.get_member(&base, "value")?)
-    } else {
-        None
-    };
-    let writable = bool_field(i, "writable")?;
-    let get = if i.js_has_property(&base, "get")? {
-        Some(i.get_member(&base, "get")?)
-    } else {
-        None
-    };
-    let set = if i.js_has_property(&base, "set")? {
-        Some(i.get_member(&base, "set")?)
-    } else {
-        None
-    };
+    let PartialDesc {
+        value,
+        get,
+        set,
+        writable,
+        ..
+    } = &fields;
     if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
         return Err(i.throw(
             "TypeError",
             "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
         ));
     }
-    if let Some(g) = &get {
+    if let Some(g) = get {
         if !matches!(g, Value::Undefined) && !g.is_callable() {
             return Err(i.throw("TypeError", "Getter must be a function"));
         }
     }
-    if let Some(s) = &set {
+    if let Some(s) = set {
         if !matches!(s, Value::Undefined) && !s.is_callable() {
             return Err(i.throw("TypeError", "Setter must be a function"));
         }
     }
-    Ok(PartialDesc {
-        value,
-        get,
-        set,
-        writable,
-        enumerable,
-        configurable,
-    })
+    Ok(fields)
 }
 
 /// `Number.prototype.toPrecision(p)`: `p` significant digits, fixed or exponential per the exponent.
@@ -4742,6 +5004,68 @@ fn install_array(it: &mut Interp) {
     it.def_method(&ap, "push", 1, nf_array_push);
     it.def_method(&ap, "pop", 0, nf_array_pop);
     install_array_rest(it, &ap);
+    #[cfg(lumen_jit)]
+    crate::bytecode::array_fold::remember(it, &ap);
+}
+
+/// Join dense own string elements directly. A hole, accessor or value
+/// requiring conversion must return to ordered Get/ToString. Until then no
+/// user code can observe these reads, so restarting at zero is safe.
+fn join_dense_strings(i: &Interp, o: &Gc, len: usize, sep: &str) -> Option<String> {
+    let array = o.borrow();
+    if !matches!(array.exotic, Exotic::Array) || !i.ordinary_get_ptr(Rc::as_ptr(o) as usize) {
+        return None;
+    }
+    let mut out = String::new();
+    for k in 0..len {
+        let prop = array.props.get_index(k as u32)?;
+        if prop.accessor() {
+            return None;
+        }
+        let Value::Str(piece) = prop.value() else {
+            return None;
+        };
+        if out
+            .len()
+            .saturating_add(piece.len())
+            .saturating_add(sep.len())
+            > MAX_STR_LEN
+        {
+            return None;
+        }
+        if k != 0 {
+            out.push_str(sep);
+        }
+        out.push_str(&piece);
+    }
+    Some(out)
+}
+
+pub(crate) fn nf_array_join(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let o = arr_to_object(i, &this)?;
+    let ov = Value::Obj(o.clone());
+    let len = ab(i.checked_array_len(&o))?;
+    let sep = match arg(args, 0) {
+        Value::Undefined => ",".to_string(),
+        v => ab(i.to_string(&v))?.to_string(),
+    };
+    if let Some(out) = join_dense_strings(i, &o, len, &sep) {
+        return Ok(Value::from_string(
+            crate::jstr::canonicalize(&out).unwrap_or(out),
+        ));
+    }
+    let mut parts = Vec::with_capacity(len);
+    for k in 0..len {
+        let v = ab(i.get_member(&ov, &k.to_string()))?;
+        parts.push(match v {
+            Value::Undefined | Value::Null => String::new(),
+            other => ab(i.to_string(&other))?.to_string(),
+        });
+    }
+    let out = parts.join(&sep);
+    Ok(Value::from_string(
+        crate::jstr::canonicalize(&out).unwrap_or(out),
+    ))
 }
 
 pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -4856,6 +5180,7 @@ pub(crate) fn nf_array_pop(i: &mut Interp, this: Value, _args: &[Value]) -> Resu
 /// exact generic builtin path. `Ok(length)` means the argument's ownership moved into the array.
 pub(crate) fn jit_array_push_one(i: &mut Interp, o: &Gc, value: Value) -> Result<Value, Value> {
     if !matches!(o.borrow().exotic, Exotic::Array)
+        || !o.borrow().extensible
         || !i.ordinary_get_ptr(Rc::as_ptr(o) as usize)
         || !i.array_append_unshadowed(o)
     {
@@ -4919,6 +5244,12 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             set_throw(i, &ov, "length", Value::Num(0.0))?;
             return Ok(Value::Undefined);
         }
+        if matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Rc::as_ptr(&o) as usize)
+        {
+            if let Some(first) = o.borrow_mut().props.shift_packed(len) {
+                return Ok(first);
+            }
+        }
         let first = ab(i.get_member(&ov, "0"))?;
         for k in 1..len {
             let from = k.to_string();
@@ -4942,6 +5273,11 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         if n > 0 {
             if len + n > 9007199254740991 {
                 return Err(i.make_error("TypeError", "unshift result is too long"));
+            }
+            if len + n <= MAX_ARRAY_OP_LEN as u64
+                && try_dense_splice(i, &o, len as usize, 0, 0, args)
+            {
+                return Ok(Value::Num((len + n) as f64));
             }
             for k in (0..len).rev() {
                 let from = k.to_string();
@@ -4971,7 +5307,17 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             v => norm_index(ab(i.to_number(&v))?, len),
         };
         let count = (end - start).max(0) as usize;
-        let result = array_species_create(i, &this, count)?;
+        let result = match custom_array_species(i, &this, count)? {
+            Some(result) => result,
+            None => {
+                // Argument coercion and species getters may have changed the
+                // source. Validate live slots only after those calls return.
+                if let Some(values) = own_array_values(i, &o, start as usize, count) {
+                    return Ok(i.make_array(values));
+                }
+                make_sparse_array(i, count)?
+            }
+        };
         let ov = Value::Obj(o.clone());
         let mut k = start;
         let mut to = 0usize;
@@ -5048,8 +5394,12 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             }
         };
         let ov = Value::Obj(o.clone());
+        let direct = direct_search_array(i, &o);
         while k < len {
-            let v = ab(i.get_member(&ov, &k.to_string()))?;
+            let v = match direct.then(|| own_search_element(&o, k as usize)).flatten() {
+                Some(v) => v,
+                None => ab(i.get_member(&ov, &k.to_string()))?,
+            };
             if same_value_zero(&v, &target) {
                 return Ok(Value::Bool(true));
             }
@@ -5057,31 +5407,11 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(Value::Bool(false))
     });
-    it.def_method(&ap, "join", 1, |i, this, args| {
-        let o = arr_to_object(i, &this)?;
-        let ov = Value::Obj(o.clone());
-        let len = ab(i.checked_array_len(&o))?;
-        let sep = match arg(args, 0) {
-            Value::Undefined => ",".to_string(),
-            v => ab(i.to_string(&v))?.to_string(),
-        };
-        let mut parts = Vec::with_capacity(len);
-        for k in 0..len {
-            let v = ab(i.get_member(&ov, &k.to_string()))?;
-            parts.push(match v {
-                Value::Undefined | Value::Null => String::new(),
-                other => ab(i.to_string(&other))?.to_string(),
-            });
-        }
-        let out = parts.join(&sep);
-        Ok(Value::from_string(
-            crate::jstr::canonicalize(&out).unwrap_or(out),
-        ))
-    });
+    it.def_method(&ap, "join", 1, nf_array_join);
     it.def_method(&ap, "concat", 1, |i, this, args| {
         // ToObject(this): a primitive receiver is boxed (and spread/appended as its wrapper).
         let recv = Value::Obj(arr_to_object(i, &this)?);
-        let result = array_species_create(i, &recv, 0)?;
+        let (result, fresh) = array_species_result(i, &recv, 0)?;
         let mut n = 0u64;
         let items: Vec<Value> = std::iter::once(recv).chain(args.iter().cloned()).collect();
         for v in &items {
@@ -5106,6 +5436,17 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 }))? as u64;
                 if n + len > 9007199254740991 {
                     return Err(i.make_error("TypeError", "concat result is too long"));
+                }
+                if fresh && n + len <= MAX_ARRAY_OP_LEN as u64 {
+                    if let Some(values) = own_array_values(i, v.as_obj().unwrap(), 0, len as usize) {
+                        let mut out = result.as_obj().unwrap().borrow_mut();
+                        if matches!(out.props.length_property().map(|p| p.value()), Some(Value::Num(x)) if x == n as f64)
+                            && out.props.extend_packed_array(values).is_some()
+                        {
+                            n += len;
+                            continue;
+                        }
+                    }
                 }
                 for k in 0..len {
                     let key = k.to_string();
@@ -5160,18 +5501,66 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let cb_this = arg(args, 1);
         let ov = Value::Obj(o.clone());
-        let result = array_species_create(i, &this, len)?;
-        for k in 0..len {
-            if !ab(i.js_has_property(&ov, &k.to_string()))? {
-                continue; // holes stay holes in the result
+        let (result, fresh) = array_species_result(i, &this, len)?;
+        let direct = matches!(o.borrow().exotic, Exotic::Array)
+            && i.ordinary_get_ptr(Rc::as_ptr(&o) as usize);
+        let mut dense = fresh;
+        let unary = i.unary_map_arrow(&cb);
+        if !unary && fresh && direct {
+            if let Some(mapped) = crate::bytecode::promise_arrow::map(i, &cb, &o, len, &result) {
+                return ab(mapped);
             }
-            let v = ab(i.get_member(&ov, &k.to_string()))?;
-            let mapped = ab(i.call(
-                cb.clone(),
-                cb_this.clone(),
-                &[v, Value::Num(k as f64), ov.clone()],
-            ))?;
-            json_create_data_prop_or_throw(i, &result, &k.to_string(), mapped)?;
+        }
+        if unary && fresh && direct {
+            if let Some(mapped) = crate::bytecode::map_literal::run(i, &cb, &o, len, &result) {
+                return ab(mapped);
+            }
+        }
+        for k in 0..len {
+            // The callback can change later elements. Read just this own data
+            // slot and release the borrow before running any user code.
+            let own = if direct {
+                o.borrow()
+                    .props
+                    .get_index(k as u32)
+                    .filter(|p| !p.accessor())
+                    .map(Property::value)
+            } else {
+                None
+            };
+            let v = match own {
+                Some(v) => v,
+                None => {
+                    let key = k.to_string();
+                    if !ab(i.js_has_property(&ov, &key))? {
+                        dense = false;
+                        continue;
+                    }
+                    ab(i.get_member(&ov, &key))?
+                }
+            };
+            let mapped = if unary {
+                ab(i.call_unary_map_arrow(&cb, v))?
+            } else {
+                ab(i.call(
+                    cb.clone(),
+                    cb_this.clone(),
+                    &[v, Value::Num(k as f64), ov.clone()],
+                ))?
+            };
+            // Only an unexposed ArrayCreate result with no skipped indices
+            // can append directly. Its final length was installed up front.
+            if dense {
+                let mut out = result.as_obj().unwrap().borrow_mut();
+                if k == 0 {
+                    // Bound speculative storage for sparse or very long inputs.
+                    out.props
+                        .reserve_dense_exact(len.min(4096), matches!(mapped, Value::Num(_)));
+                }
+                out.props.push_dense(Property::plain(mapped));
+            } else {
+                json_create_data_prop_or_throw(i, &result, &k.to_string(), mapped)?;
+            }
         }
         Ok(result)
     });
@@ -5215,6 +5604,10 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 "TypeError",
                 "Array.prototype.reduce callback is not callable",
             ));
+        }
+        #[cfg(lumen_jit)]
+        if let Some(sum) = crate::bytecode::array_fold::dense_sum(i, &o, len, args) {
+            return Ok(Value::Num(sum));
         }
         let ov = Value::Obj(o.clone());
         let mut k = 0;
@@ -5469,6 +5862,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let o = arr_to_object(i, &this)?;
         let len = ab(i.checked_array_len(&o))?;
+        if len <= 1 {
+            return Ok(Value::Obj(o));
+        }
         // SortIndexedProperties: read only the present indices (holes are skipped, not read).
         let mut items = Vec::new();
         for k in 0..len {
@@ -5478,7 +5874,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         let item_count = items.len();
         merge_sort(i, &mut items, &cmp)?;
-        let ov = Value::Obj(o.clone());
+        let ov = Value::Obj(o);
         // Set(O, k, v, true): a failed write (non-writable element) always throws.
         for (k, v) in items.into_iter().enumerate() {
             let ok = ab(i.set_member_recv(&ov, &k.to_string(), v, ov.clone()))?;
@@ -5692,6 +6088,14 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
     it.def_method(&ctor, "isArray", 1, |i, _this, args| {
         // IsArray unwraps Proxies: a proxy of an array is an array (a revoked proxy throws).
+        // Only proxies require walking a target chain. Borrow the common
+        // argument directly, leaving revoked proxies on the throwing path.
+        let Some(Value::Obj(object)) = args.first() else {
+            return Ok(Value::Bool(false));
+        };
+        if object.borrow().ic_plain.get() {
+            return Ok(Value::Bool(matches!(object.borrow().exotic, Exotic::Array)));
+        }
         let mut v = arg(args, 0);
         loop {
             match &v {
@@ -5868,6 +6272,18 @@ pub(crate) fn nf_array_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Res
     Ok(a)
 }
 
+fn direct_search_array(i: &Interp, o: &Gc) -> bool {
+    matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Rc::as_ptr(o) as usize)
+}
+
+fn own_search_element(o: &Gc, k: usize) -> Option<Value> {
+    o.borrow()
+        .props
+        .get_index(u32::try_from(k).ok()?)
+        .filter(|p| !p.accessor())
+        .map(Property::value)
+}
+
 fn array_find(
     i: &mut Interp,
     this: Value,
@@ -5883,14 +6299,34 @@ fn array_find(
         return Err(i.make_error("TypeError", "predicate is not callable"));
     }
     let cb_this = arg(args, 1);
+    let direct = direct_search_array(i, &o);
+    let unary = i.unary_map_arrow(&cb);
+    if direct && unary {
+        if let Some(hit) = crate::bytecode::array_search::search(i, &o, &cb, len, from_last, false)
+        {
+            return Ok(match hit {
+                Some((_, v)) if want_value => v,
+                Some((k, _)) => Value::Num(k as f64),
+                None if want_value => Value::Undefined,
+                None => Value::Num(-1.0),
+            });
+        }
+    }
     for step in 0..len {
         let k = if from_last { len - 1 - step } else { step };
-        let v = ab(i.get_member(&ov, &k.to_string()))?;
-        let r = ab(i.call(
-            cb.clone(),
-            cb_this.clone(),
-            &[v.clone(), Value::Num(k as f64), ov.clone()],
-        ))?;
+        let v = match direct.then(|| own_search_element(&o, k)).flatten() {
+            Some(v) => v,
+            None => ab(i.get_member(&ov, &k.to_string()))?,
+        };
+        let r = if unary {
+            ab(i.call_unary_map_arrow(&cb, v.clone()))?
+        } else {
+            ab(i.call(
+                cb.clone(),
+                cb_this.clone(),
+                &[v.clone(), Value::Num(k as f64), ov.clone()],
+            ))?
+        };
         if i.to_boolean(&r) {
             return Ok(if want_value { v } else { Value::Num(k as f64) });
         }
@@ -5916,16 +6352,33 @@ fn array_some_every(
     }
     let cb_this = arg(args, 1);
     let ov = Value::Obj(o.clone());
-    for k in 0..len {
-        if !ab(i.js_has_property(&ov, &k.to_string()))? {
-            continue; // skip holes
+    let direct = direct_search_array(i, &o);
+    let unary = i.unary_map_arrow(&cb);
+    if direct && unary {
+        if let Some(hit) = crate::bytecode::array_search::search(i, &o, &cb, len, false, every) {
+            return Ok(Value::Bool(hit.is_some() != every));
         }
-        let v = ab(i.get_member(&ov, &k.to_string()))?;
-        let r = ab(i.call(
-            cb.clone(),
-            cb_this.clone(),
-            &[v, Value::Num(k as f64), ov.clone()],
-        ))?;
+    }
+    for k in 0..len {
+        let v = match direct.then(|| own_search_element(&o, k)).flatten() {
+            Some(v) => v,
+            None => {
+                let key = k.to_string();
+                if !ab(i.js_has_property(&ov, &key))? {
+                    continue;
+                }
+                ab(i.get_member(&ov, &key))?
+            }
+        };
+        let r = if unary {
+            ab(i.call_unary_map_arrow(&cb, v))?
+        } else {
+            ab(i.call(
+                cb.clone(),
+                cb_this.clone(),
+                &[v, Value::Num(k as f64), ov.clone()],
+            ))?
+        };
         let b = i.to_boolean(&r);
         if every && !b {
             return Ok(Value::Bool(false));
@@ -5988,6 +6441,33 @@ fn flatten_into(
     Ok(target_index)
 }
 
+fn try_dense_splice(
+    i: &Interp,
+    o: &Gc,
+    len: usize,
+    start: usize,
+    delete_count: usize,
+    items: &[Value],
+) -> bool {
+    if i.ordinary_get_ptr(Rc::as_ptr(o) as usize) && i.array_prototypes_unshadowed() {
+        let mut array = o.borrow_mut();
+        if matches!(array.exotic, Exotic::Array)
+            && array.extensible
+            && array
+                .proto
+                .as_ref()
+                .is_some_and(|p| Rc::ptr_eq(p, &i.array_proto))
+            && array
+                .props
+                .splice_dense(len, start, delete_count, items)
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     let ov = Value::Obj(o.clone());
@@ -6002,11 +6482,7 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
     } else {
         (ab(i.to_number(&arg(args, 1)))? as i64).clamp(0, len - start)
     };
-    let items: Vec<Value> = if args.len() > 2 {
-        args[2..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let items = args.get(2..).unwrap_or_default();
     // A result length past 2^53-1 is a TypeError (before any mutation or species construction).
     if (len - delete_count + items.len() as i64) as u64 > 9007199254740991 {
         return Err(i.make_error("TypeError", "splice result is too long"));
@@ -6021,6 +6497,18 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
         }
     }
     ab(i.set_member(&removed, "length", Value::Num(delete_count as f64)))?;
+    // Species, getters and result setters can all mutate the receiver. Prove
+    // the current layout only after the last potentially observable call.
+    if try_dense_splice(
+        i,
+        &o,
+        len as usize,
+        start as usize,
+        delete_count as usize,
+        items,
+    ) {
+        return Ok(removed);
+    }
     let item_count = items.len() as i64;
     // Shift the trailing elements (preserving holes) to open or close the gap.
     if item_count < delete_count {
@@ -6062,37 +6550,56 @@ fn array_splice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Va
 }
 
 fn merge_sort(i: &mut Interp, items: &mut [Value], cmp: &Value) -> Result<(), Value> {
-    let n = items.len();
-    if n <= 1 {
-        return Ok(());
-    }
-    let mid = n / 2;
-    let mut left = items[..mid].to_vec();
-    let mut right = items[mid..].to_vec();
-    merge_sort(i, &mut left, cmp)?;
-    merge_sort(i, &mut right, cmp)?;
-    let (mut a, mut b, mut k) = (0, 0, 0);
-    while a < left.len() && b < right.len() {
-        if compare_values(i, cmp, &left[a], &right[b])? != Ordering::Greater {
-            items[k] = left[a].clone();
-            a += 1;
-        } else {
-            items[k] = right[b].clone();
-            b += 1;
+    merge_sort_by(items, |a, b| {
+        Ok(compare_values(i, cmp, a, b)? == Ordering::Greater)
+    })
+}
+
+/// Stable sort of a private snapshot. The caller writes back only on success.
+/// Keep the split and comparison order observable by JS comparators.
+fn merge_sort_by(
+    items: &mut [Value],
+    mut greater: impl FnMut(&Value, &Value) -> Result<bool, Value>,
+) -> Result<(), Value> {
+    fn sort(
+        items: &mut [Value],
+        scratch: &mut Vec<Value>,
+        greater: &mut impl FnMut(&Value, &Value) -> Result<bool, Value>,
+    ) -> Result<(), Value> {
+        if items.len() < 2 {
+            return Ok(());
         }
-        k += 1;
+        if let [a, b] = items {
+            if greater(a, b)? {
+                std::mem::swap(a, b);
+            }
+            return Ok(());
+        }
+        let mid = items.len() / 2;
+        let (left, right) = items.split_at_mut(mid);
+        sort(left, scratch, greater)?;
+        sort(right, scratch, greater)?;
+
+        // Moving out the left run opens exactly enough space for the merge.
+        // The write cursor stays behind the unread right run until the left
+        // run is exhausted, when any remaining right elements are in place.
+        scratch.extend(left.iter_mut().map(std::mem::take));
+        let (mut out, mut right) = (0, mid);
+        for value in scratch.drain(..) {
+            while right < items.len() && greater(&value, &items[right])? {
+                items.swap(out, right);
+                out += 1;
+                right += 1;
+            }
+            items[out] = value;
+            out += 1;
+        }
+        Ok(())
     }
-    while a < left.len() {
-        items[k] = left[a].clone();
-        a += 1;
-        k += 1;
-    }
-    while b < right.len() {
-        items[k] = right[b].clone();
-        b += 1;
-        k += 1;
-    }
-    Ok(())
+
+    let capacity = if items.len() > 2 { items.len() / 2 } else { 0 };
+    let mut scratch = Vec::with_capacity(capacity);
+    sort(items, &mut scratch, &mut greater)
 }
 
 fn compare_values(i: &mut Interp, cmp: &Value, a: &Value, b: &Value) -> Result<Ordering, Value> {
@@ -6731,6 +7238,7 @@ fn array_from_async(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, V
             key,
             promise.clone(),
             crate::coroutine::Resume::Next(Value::Undefined),
+            false,
         );
     }
     Ok(promise)
@@ -7862,6 +8370,10 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
 /// Build an Array Iterator over `target`. `kind`: 0 = values, 1 = keys, 2 = [key, value] entries.
 /// State lives in non-enumerable internal slots so `next` can advance it.
 fn make_array_iterator(i: &mut Interp, target: Value, kind: u8) -> Value {
+    make_array_iterator_at(i, target, kind, 0)
+}
+
+pub(crate) fn make_array_iterator_at(i: &Interp, target: Value, kind: u8, index: u32) -> Value {
     let proto = i
         .extra_protos
         .get("%ArrayIteratorPrototype%")
@@ -7869,7 +8381,7 @@ fn make_array_iterator(i: &mut Interp, target: Value, kind: u8) -> Value {
         .or_else(|| i.extra_protos.get("%IteratorPrototype%").cloned());
     let obj = Object::new(proto);
     set_internal(&obj, "__ai_target", target);
-    set_internal(&obj, "__ai_index", Value::Num(0.0));
+    set_internal(&obj, "__ai_index", Value::Num(index as f64));
     set_internal(&obj, "__ai_kind", Value::Num(kind as f64));
     Value::Obj(obj)
 }
@@ -7949,38 +8461,6 @@ fn drive_generator(
         Suspend::Throw(e) => Err(e),
         Suspend::Await(_) => Err(i.make_error("TypeError", "await in a non-async generator")),
     }
-}
-
-/// Microtask reaction: the awaited promise fulfilled with `args[1]`; resume the async coroutine
-/// (whose result promise is `args[0]`, also the coroutine key).
-pub(crate) fn async_react_fulfil(
-    i: &mut Interp,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    if let Value::Obj(o) = arg(args, 0) {
-        i.drive_async(
-            Rc::as_ptr(&o) as usize,
-            arg(args, 0),
-            crate::coroutine::Resume::Next(arg(args, 1)),
-        );
-    }
-    Ok(Value::Undefined)
-}
-/// Microtask reaction: the awaited promise rejected with `args[1]`; throw it at the suspended await.
-pub(crate) fn async_react_reject(
-    i: &mut Interp,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    if let Value::Obj(o) = arg(args, 0) {
-        i.drive_async(
-            Rc::as_ptr(&o) as usize,
-            arg(args, 0),
-            crate::coroutine::Resume::Throw(arg(args, 1)),
-        );
-    }
-    Ok(Value::Undefined)
 }
 
 pub(crate) fn generator_next(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -8345,14 +8825,7 @@ pub(crate) fn nf_char_code_at(
 ) -> Result<Value, Value> {
     let s = this_string(i, &this)?;
     let n = ab(i.to_number(&arg(args, 0)))?;
-    let idx = if n.is_nan() { 0.0 } else { n.trunc() };
-    if idx < 0.0 || !idx.is_finite() {
-        return Ok(Value::Num(f64::NAN));
-    }
-    Ok(match i.unit_at(&s, idx as usize) {
-        Some(u) => Value::Num(u as f64),
-        None => Value::Num(f64::NAN),
-    })
+    Ok(i.char_code_at_number(&s, n))
 }
 
 /// `String.prototype.charAt` (named so the JIT call IC can prove and tag its exact identity).
@@ -8371,6 +8844,44 @@ pub(crate) fn nf_char_at(
         Some(u) => Value::Str(crate::jstr::unit_lstr(u)),
         None => Value::str(""),
     })
+}
+
+pub(crate) fn nf_string_concat(
+    i: &mut Interp,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let mut s = match this {
+        Value::Str(s) => s,
+        _ => this_string(i, &this)?,
+    };
+    for a in args {
+        // Borrow primitive strings or format exact integers on the stack.
+        // Other arguments still undergo observable ToString in order.
+        let mut buf = [0; 11];
+        let converted;
+        let suffix = match a {
+            Value::Str(text) => Some(text.as_str()),
+            Value::Num(n) => crate::jstr::integer_digits(*n, &mut buf),
+            _ => None,
+        };
+        let suffix = match suffix {
+            Some(text) => text,
+            None => {
+                converted = ab(i.to_string(a))?;
+                converted.as_str()
+            }
+        };
+        if crate::jstr::needs_join_fixup(&s, suffix) {
+            s = crate::jstr::concat(&s, suffix).into();
+        } else if !s.append_in_place(suffix) {
+            s = s.concat_grown(suffix);
+        }
+        if s.len() > MAX_STR_LEN {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+    }
+    Ok(Value::Str(s))
 }
 
 fn this_string(i: &mut Interp, this: &Value) -> Result<crate::lstr::LStr, Value> {
@@ -8418,6 +8929,46 @@ fn str_clamp_pos(i: &mut Interp, v: Option<&Value>, len: i64) -> Result<usize, V
     Ok(n.clamp(0, len) as usize)
 }
 
+// With primitive operands and a known ASCII receiver there are no hooks
+// to invoke and byte offsets coincide with UTF-16 indices. An omitted or
+// NaN position starts a reverse search at the end and a forward one at 0.
+fn ascii_search<const REVERSE: bool>(receiver: &Value, args: &[Value]) -> Option<Value> {
+    let (Value::Str(s), Some(Value::Str(needle))) = (receiver, args.first()) else {
+        return None;
+    };
+    if !s.ascii_hint() {
+        return None;
+    }
+    let pos = match args.get(1) {
+        Some(Value::Num(n)) if !n.is_nan() => (*n as usize).min(s.len()),
+        None | Some(Value::Undefined | Value::Num(_)) => {
+            if REVERSE {
+                s.len()
+            } else {
+                0
+            }
+        }
+        _ => return None,
+    };
+    let found = if REVERSE {
+        let prefix = &s[..pos.saturating_add(needle.len()).min(s.len())];
+        if needle.len() == 1 {
+            prefix.rfind(needle.as_bytes()[0] as char)
+        } else {
+            prefix.rfind(&**needle)
+        }
+    } else {
+        let suffix = &s[pos..];
+        let offset = if needle.len() == 1 {
+            suffix.find(needle.as_bytes()[0] as char)
+        } else {
+            suffix.find(&**needle)
+        };
+        offset.map(|n| n + pos)
+    };
+    Some(Value::Num(found.map_or(-1.0, |n| n as f64)))
+}
+
 /// CreateHTML (Annex B): wrap the coerced `this` string in `<tag attr="value">…</tag>`.
 fn create_html(
     i: &mut Interp,
@@ -8445,6 +8996,28 @@ pub(crate) fn nf_string_replace(
             "TypeError",
             "String.prototype.replace called on null or undefined",
         ));
+    }
+    // Two primitive strings require no observable coercions. Check the live
+    // symbol method, flags and exec before committing to the matcher.
+    if let (Value::Str(input), [search @ Value::Obj(obj), Value::Str(replacement), ..]) =
+        (&this, args)
+    {
+        if !i.multi_realm()
+            && i.depth + 3 < crate::interpreter::MAX_EVAL_DEPTH
+            && !replacement.contains('$')
+        {
+            if let Some((re, first)) =
+                direct_replace_target(i, obj).filter(|_| regexp_replace_method_is_canonical(i))
+            {
+                // Preserve the skipped native call's allocation-limit check
+                // before the first observable lastIndex write.
+                ab(i.gc_check_amortized())?;
+                if re.global {
+                    set_throw(i, search, "lastIndex", Value::Num(0.0))?;
+                }
+                return regexp::replace_literal(i, obj, &re, first, input, replacement);
+            }
+        }
     }
     // An object search value with a @@replace method handles the operation.
     let search = arg(args, 0);
@@ -8560,7 +9133,7 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
             let text = i.re_text(re.unicode, &s);
             let mut parts = Vec::new();
             let mut last = 0;
-            'outer: for caps in regex_find_all(&re, &text) {
+            'outer: for caps in regex_find_all(&re, &text).map_err(|_| regexp_exhausted(i))? {
                 let (a, b) = caps[0].unwrap();
                 // Skip a zero-width match at the very start or end of the string.
                 if a == b && (b == 0 || a >= text.len()) {
@@ -8607,6 +9180,46 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
     }
 }
 
+pub(crate) fn nf_string_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = match args.first() {
+        None => Value::str(""),
+        // `String(sym)` stringifies a symbol to its descriptive string; `new String(sym)`
+        // instead throws (via ToString below).
+        Some(Value::Sym(s)) if !i.constructing => Value::from_string(format!(
+            "Symbol({})",
+            s.description.as_deref().unwrap_or("")
+        )),
+        Some(v) => Value::Str(ab(i.to_string(v))?),
+    };
+    maybe_box(i, s)
+}
+
+pub(crate) fn nf_from_char_code(
+    i: &mut Interp,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    // The common single-unit case also shares charAt's ASCII storage.
+    let unit = |n: f64| {
+        if (0.0..65536.0).contains(&n) {
+            n as u16
+        } else {
+            to_uint32(n) as u16
+        }
+    };
+    if let [arg] = args {
+        let n = ab(i.to_number(arg))?;
+        return Ok(Value::Str(crate::jstr::unit_lstr(unit(n))));
+    }
+    let mut units = Vec::with_capacity(args.len());
+    for a in args {
+        units.push(unit(ab(i.to_number(a))?));
+    }
+    // UTF-16 decode: a surrogate pair combines into one code point; a lone half is smuggled
+    // (see `jstr`), so the resulting string round-trips its exact unit sequence.
+    Ok(Value::from_string(crate::jstr::from_units(&units)))
+}
+
 fn install_string(it: &mut Interp) {
     let sp = it.string_proto.clone();
     // String.prototype[@@iterator]: a lazy String Iterator over the receiver, by code point.
@@ -8627,6 +9240,9 @@ fn install_string(it: &mut Interp) {
     it.def_method(&sp, "charAt", 1, nf_char_at);
     it.def_method(&sp, "charCodeAt", 1, nf_char_code_at);
     it.def_method(&sp, "indexOf", 1, |i, this, args| {
+        if let Some(found) = ascii_search::<false>(&this, args) {
+            return Ok(found);
+        }
         let s = this_string(i, &this)?;
         let needle = ab(i.to_string(&arg(args, 0)))?;
         if let crate::interpreter::StrUnits::Ascii = i.units_of(&s) {
@@ -8645,31 +9261,39 @@ fn install_string(it: &mut Interp) {
         Ok(Value::Num(result.map(|r| r as f64).unwrap_or(-1.0)))
     });
     it.def_method(&sp, "lastIndexOf", 1, |i, this, args| {
+        if let Some(found) = ascii_search::<true>(&this, args) {
+            return Ok(found);
+        }
         let s = this_string(i, &this)?;
         let needle = ab(i.to_string(&arg(args, 0)))?;
         // Optional `position`: search for the last occurrence starting at or before it.
-        let chars = i.units_full(&s);
-        let nchars = i.units_full(&needle);
-        let limit = match arg(args, 1) {
-            Value::Undefined => chars.len(),
-            v => {
-                let p = ab(i.to_number(&v))?;
-                if p.is_nan() {
-                    chars.len()
+        let position = ab(i.to_number(&arg(args, 1)))?;
+        // Unlike indexOf, NaN (including an omitted position) means +Infinity.
+        let limit = if position.is_nan() {
+            usize::MAX
+        } else {
+            position as usize
+        };
+        // Position bounds the start of the match, so include the whole needle
+        // in the searchable prefix. ASCII byte offsets are UTF-16 offsets.
+        let found = match i.units_of(&s) {
+            crate::interpreter::StrUnits::Ascii => {
+                let end = limit.saturating_add(needle.len()).min(s.len());
+                s[..end].rfind(&*needle)
+            }
+            crate::interpreter::StrUnits::Units(chars) => {
+                let units = i.units_full(&needle);
+                if units.is_empty() {
+                    Some(limit.min(chars.len()))
                 } else {
-                    (p.max(0.0) as usize).min(chars.len())
+                    let end = limit.saturating_add(units.len()).min(chars.len());
+                    chars[..end]
+                        .windows(units.len())
+                        .rposition(|w| w == &*units)
                 }
             }
         };
-        let mut found = -1.0;
-        let mut start = 0;
-        while start + nchars.len() <= chars.len() && start <= limit {
-            if chars[start..start + nchars.len()] == nchars[..] {
-                found = start as f64;
-            }
-            start += 1;
-        }
-        Ok(Value::Num(found))
+        Ok(Value::Num(found.map_or(-1.0, |n| n as f64)))
     });
     it.def_method(&sp, "toLocaleLowerCase", 0, |i, this, args| {
         let s = this_string(i, &this)?;
@@ -8697,12 +9321,21 @@ fn install_string(it: &mut Interp) {
         let out = crate::unicode_norm_impl::normalize(&cps, &form);
         Ok(Value::from_string(crate::jstr::from_code_points(&out)))
     });
+    // For these three searches an ASCII needle at the default boundary can
+    // use UTF-8 directly even in mixed text. It cannot split a multibyte scalar.
     it.def_method(&sp, "includes", 1, |i, this, args| {
         let s = this_string(i, &this)?;
         if arg_is_regexp(i, &arg(args, 0))? {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.contains(&*needle)));
+        }
+        if s.ascii_hint() {
+            let pos = str_clamp_pos(i, args.get(1), s.len() as i64)?;
+            return Ok(Value::Bool(s[pos..].contains(&*needle)));
+        }
         let chars = i.units_full(&s);
         let len = chars.len() as i64;
         let pos = str_clamp_pos(i, args.get(1), len)?;
@@ -8717,6 +9350,13 @@ fn install_string(it: &mut Interp) {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.starts_with(&*needle)));
+        }
+        if s.ascii_hint() {
+            let pos = str_clamp_pos(i, args.get(1), s.len() as i64)?;
+            return Ok(Value::Bool(s[pos..].starts_with(&*needle)));
+        }
         let chars = i.units_full(&s);
         let len = chars.len() as i64;
         let pos = str_clamp_pos(i, args.get(1), len)?;
@@ -8731,13 +9371,19 @@ fn install_string(it: &mut Interp) {
             return Err(i.make_error("TypeError", "argument must not be a regular expression"));
         }
         let needle = ab(i.to_string(&arg(args, 0)))?;
-        let chars = i.units_full(&s);
-        let len = chars.len() as i64;
+        if needle.ascii_hint() && matches!(args.get(1), None | Some(Value::Undefined)) {
+            return Ok(Value::Bool(s.ends_with(&*needle)));
+        }
+        let len = i.str_len(&s) as i64;
         // endsWith's optional argument is the END position (default = length).
         let end = match args.get(1) {
             Some(v) if !matches!(v, Value::Undefined) => str_clamp_pos(i, Some(v), len)?,
             _ => len as usize,
         };
+        if s.ascii_hint() {
+            return Ok(Value::Bool(s[..end].ends_with(&*needle)));
+        }
+        let chars = i.units_full(&s);
         let nchars = i.units_full(&needle);
         Ok(Value::Bool(
             end >= nchars.len() && chars[end - nchars.len()..end] == nchars[..],
@@ -8871,16 +9517,7 @@ fn install_string(it: &mut Interp) {
     it.def_method(&sp, "toLocaleString", 0, |i, this, _| {
         Ok(Value::Str(this_string(i, &this)?))
     });
-    it.def_method(&sp, "concat", 1, |i, this, args| {
-        let mut s = this_string(i, &this)?.to_string();
-        for a in args {
-            s = crate::jstr::concat(&s, &ab(i.to_string(a))?);
-            if s.len() > MAX_STR_LEN {
-                return Err(i.make_error("RangeError", "Invalid string length"));
-            }
-        }
-        Ok(Value::from_string(s))
-    });
+    it.def_method(&sp, "concat", 1, nf_string_concat);
     it.def_method(&sp, "repeat", 1, |i, this, args| {
         let s = this_string(i, &this)?;
         let n = ab(i.to_number(&arg(args, 0)))?;
@@ -9100,19 +9737,7 @@ fn install_string(it: &mut Interp) {
         Ok(Value::from_string(out))
     });
 
-    let ctor = it.make_native("String", 1, |i, _this, args| {
-        let s = match args.first() {
-            None => Value::str(""),
-            // `String(sym)` stringifies a symbol to its descriptive string; `new String(sym)`
-            // instead throws (via ToString below).
-            Some(Value::Sym(s)) if !i.constructing => Value::from_string(format!(
-                "Symbol({})",
-                s.description.as_deref().unwrap_or("")
-            )),
-            Some(v) => Value::Str(ab(i.to_string(v))?),
-        };
-        maybe_box(i, s)
-    });
+    let ctor = it.make_native("String", 1, nf_string_ctor);
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(sp.clone()), false, false, false),
@@ -9120,21 +9745,7 @@ fn install_string(it: &mut Interp) {
     sp.borrow_mut()
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
-    it.def_method(&ctor, "fromCharCode", 1, |i, _this, args| {
-        let mut units: Vec<u16> = Vec::with_capacity(args.len());
-        for a in args {
-            // Each argument is ToUint16'd (so -1 -> 0xFFFF, 0x10000 -> 0), not truncated.
-            let num = ab(i.to_number(a))?;
-            units.push(if num.is_finite() {
-                num.trunc().rem_euclid(65536.0) as u16
-            } else {
-                0
-            });
-        }
-        // UTF-16 decode: a surrogate pair combines into one code point; a lone half is smuggled
-        // (see `jstr`), so the resulting string round-trips its exact unit sequence.
-        Ok(Value::from_string(crate::jstr::from_units(&units)))
-    });
+    it.def_method(&ctor, "fromCharCode", 1, nf_from_char_code);
     it.def_method(&ctor, "raw", 1, |i, _this, args| {
         let template = arg(args, 0);
         let raw = ab(i.get_member(&template, "raw"))?;
@@ -9183,7 +9794,7 @@ fn install_string(it: &mut Interp) {
 /// Named entry so the bytecode call cache can recognize and specialize ASCII string slicing.
 pub(crate) fn nf_string_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = this_string(i, &this)?;
-    if let crate::interpreter::StrUnits::Ascii = i.units_of(&s) {
+    let crate::interpreter::StrUnits::Units(chars) = i.units_of(&s) else {
         let len = s.len() as i64;
         let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len);
         let end = match arg(args, 1) {
@@ -9195,20 +9806,27 @@ pub(crate) fn nf_string_slice(i: &mut Interp, this: Value, args: &[Value]) -> Re
         } else {
             Value::str("")
         });
-    }
-    let chars = i.units_full(&s);
+    };
     let len = chars.len() as i64;
     let start = norm_index(ab(i.to_number(&arg(args, 0)))?, len);
     let end = match arg(args, 1) {
         Value::Undefined => len,
         v => norm_index(ab(i.to_number(&v))?, len),
     };
-    let out = if start < end {
-        crate::jstr::from_units(&chars[start as usize..end as usize])
-    } else {
-        String::new()
-    };
-    Ok(Value::from_string(out))
+    if start >= end {
+        return Ok(Value::str(""));
+    }
+    // Copy the stored UTF-8 when both boundaries fall between characters; only a boundary inside a
+    // surrogate pair needs the code units. The byte scan walks from the start of the string, so a
+    // short slice deep inside a long string stays on the cached units (`byte_slice_pays`).
+    if crate::jstr::byte_slice_pays(start as usize, end as usize) {
+        if let Some((a, b)) = crate::jstr::unit_range_bytes(&s, start as usize, end as usize) {
+            return Ok(Value::str(&s[a..b]));
+        }
+    }
+    Ok(Value::from_string(crate::jstr::from_units(
+        &chars[start as usize..end as usize],
+    )))
 }
 
 /// Box a Number/String/Boolean primitive into a wrapper object (right prototype + exotic). Other
@@ -9407,7 +10025,7 @@ fn to_uint32(n: f64) -> u32 {
 
 /// A small deterministic PRNG for `Math.random` (lumen has no entropy source; tests only check the
 /// `[0, 1)` range, not distribution).
-fn next_random() -> f64 {
+pub(crate) extern "C" fn next_random() -> f64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static STATE: AtomicU64 = AtomicU64::new(0x2545_F491_4F6C_DD1D);
     let mut x = STATE.load(Ordering::Relaxed);
@@ -9489,4 +10107,32 @@ fn to_exponential(x: f64, f: usize, shortest: bool) -> String {
         format!("{}.{}", &ds[..1], &ds[1..])
     };
     format!("{sign}{m}{}", fmt_exp(exp))
+}
+
+#[test]
+fn array_copy_observes_species_holes_and_accessors() {
+    let mut e = crate::Engine::new();
+    e.eval(r#"
+        var a=[1,2,3], seen=[];
+        var copy=a.slice({valueOf(){a[0]=8;return 0}});
+        if(copy.join()!=="8,2,3")throw 1;
+        a.constructor={get [Symbol.species](){a[1]=7;return undefined}};
+        if(a.slice(1).join()!=="7,3")throw 2;
+        var b=[2,3];
+        Object.defineProperty(b,Symbol.isConcatSpreadable,{get(){a[0]=0;b[1]=9;return true}});
+        if(a.concat(b).join()!=="8,7,3,2,9")throw 3;
+        Object.defineProperty(b,0,{get(){delete b[1];return 4}});
+        var c=[,1].concat(b,[6]);
+        if(0 in c || 3 in c || c.length!==5 || c[2]!==4 || c[4]!==6)throw 4;
+        var target=new Proxy({}, {defineProperty(o,k,d){seen.push(k);return Reflect.defineProperty(o,k,d)}});
+        a.constructor={[Symbol.species]:function(){return target}};
+        if(a.slice()!==target || seen.join()!=="0,1,2,length")throw 5;
+        a.constructor={[Symbol.species]:function(){return a}};
+        if(a.slice(1)!==a || a.join()!=="7,3")throw 6;
+        var keys=[];
+        keys["4294967295"]=1;keys["01"]=2;keys["9999999999"]=3;
+        if(keys.length!==0)throw 7;
+        keys["4294967294"]=4;
+        if(keys.length!==4294967295)throw 8;
+    "#,false).unwrap();
 }

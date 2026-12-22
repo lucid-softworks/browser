@@ -5,9 +5,10 @@
 //! - **Optimization, not source of truth.** [`decode_owned`] can fail (version skew, truncation); the
 //!   caller falls back to re-parsing the original source, so a codec bug can never miscompile —
 //!   at worst it costs a parse. A `MAGIC`+`VERSION` header makes skew a clean decode error.
-//! - **Only parser output is encoded.** `Function`'s `scan`/`hoist`/`calls`/`code` are lazy
+//! - **Ordinary snapshots encode only parser output.** `Function`'s `scan`/`hoist`/`calls`/`code` are lazy
 //!   runtime caches (`Cell`/`OnceCell`); decode initializes them empty, exactly as the parser
-//!   leaves them, so a decoded tree is indistinguishable from a freshly parsed one.
+//!   leaves them. The separate executable image format in `aot` opts into compiled functions
+//!   with its own reader and writer mode.
 //! - Function bodies are validated on load but materialized only when execution or analysis
 //!   needs them. Nested body boundaries share an immutable byte buffer, avoiding repeated scans.
 //!   Immediately called function expressions decode eagerly to avoid an extra validation pass.
@@ -18,6 +19,7 @@
 //! and a trailing table of shared source texts. Function/class source records reference UTF-8
 //! ranges in that table. It is an internal build/runtime contract, never persisted across builds.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
@@ -25,12 +27,14 @@ use crate::ast::*;
 use crate::bigint::JsBigInt;
 use crate::token::{keyword_ref, punctuation_ref};
 
+pub(crate) mod aot;
 mod validate;
 
 struct DecodedSource {
-    bytes: Rc<Vec<u8>>,
+    bytes: Rc<Cow<'static, [u8]>>,
     body_end: usize,
     roots: Vec<SharedSource>,
+    index: &'static [(u32, u32, u8)],
     body_ends: RefCell<crate::fasthash::FastMap<usize, usize>>,
 }
 
@@ -46,6 +50,8 @@ pub(crate) struct DeferredBody {
 impl DeferredBody {
     pub(crate) fn decode(&self) -> Vec<Stmt> {
         let mut reader = Reader {
+            native: None,
+            aot: None,
             buf: &self.source.bytes[..self.source.body_end],
             pos: self.start,
             depth: self.depth,
@@ -65,10 +71,17 @@ const VERSION: u32 = 2;
 // ---- writer / reader --------------------------------------------------------------------------
 
 struct Writer {
+    operands: Option<aot::Operands>,
+    native: Option<aot::Generator>,
+    aot: bool,
+    portable: bool,
+    imports: Vec<String>,
+    requires: Option<Vec<String>>,
     buf: Vec<u8>,
     limit: Option<usize>,
     depth: usize,
     failed: bool,
+    index: Option<Vec<(u32, u32, u8)>>,
     source_ids: crate::fasthash::FastMap<(u8, usize), usize>,
     source_roots: Vec<FunctionSource>,
 }
@@ -76,16 +89,23 @@ struct Writer {
 impl Writer {
     fn new(limit: Option<usize>) -> Self {
         Self {
+            operands: None,
+            native: None,
+            aot: false,
+            portable: false,
+            imports: Vec::new(),
+            requires: None,
             buf: Vec::new(),
             limit,
             depth: 0,
             failed: false,
+            index: None,
             source_ids: Default::default(),
             source_roots: Vec::new(),
         }
     }
     fn bytes(&mut self, bytes: &[u8]) {
-        if self.failed {
+        if self.failed || self.operands.is_some() {
             return;
         }
         if self
@@ -99,6 +119,8 @@ impl Writer {
     }
     fn enter(&mut self) -> bool {
         if self.failed || (self.limit.is_some() && self.depth >= 128) {
+            // A parent must never look up a child that was skipped at the limit.
+            self.native = None;
             self.failed = true;
             return false;
         }
@@ -133,6 +155,8 @@ impl Writer {
 }
 
 struct Reader<'a> {
+    native: Option<&'static [aot::Entry]>,
+    aot: Option<crate::bytecode::Tier>,
     buf: &'a [u8],
     pos: usize,
     depth: usize,
@@ -262,7 +286,35 @@ pub(crate) fn encode_limited(body: &[Stmt], limit: usize) -> Option<Vec<u8>> {
 }
 
 fn encode_with_limit(body: &[Stmt], limit: Option<usize>) -> Option<Vec<u8>> {
-    let mut w = Writer::new(limit);
+    write_script(Writer::new(limit), body).map(|w| w.buf)
+}
+
+/// Generate a Rust constant alongside an embedded snapshot. Only the build
+/// scripts supply this index. Disk caches and ordinary snapshots still validate
+/// every body when loaded. Check the full round trip before publishing offsets.
+pub fn embedded_index(bytes: &[u8]) -> R<String> {
+    let body = decode_owned(bytes.to_vec())?;
+    let mut writer = Writer::new(None);
+    writer.index = Some(Vec::new());
+    let writer = write_script(writer, &body).ok_or("cannot re-encode snapshot")?;
+    if writer.buf != bytes {
+        return Err("embedded snapshot did not round trip".into());
+    }
+    let mut index = writer.index.unwrap();
+    index.sort_unstable_by_key(|entry| entry.0);
+    Ok(format!("({}, &{:?})", fingerprint(bytes), index))
+}
+
+/// Detect stale or mismatched build artifacts. This is not an authentication
+/// check for external inputs.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hash = crate::fasthash::FxHasher::default();
+    hash.write(bytes);
+    hash.finish()
+}
+
+fn write_script(mut w: Writer, body: &[Stmt]) -> Option<Writer> {
     w.uv(MAGIC as u64);
     w.uv(VERSION as u64);
     let offset_position = w.buf.len();
@@ -281,16 +333,18 @@ fn encode_with_limit(body: &[Stmt], limit: Option<usize>) -> Option<Vec<u8>> {
         w.buf[offset_position..offset_position + 8]
             .copy_from_slice(&(table_start as u64).to_le_bytes());
     }
-    (!w.failed).then_some(w.buf)
+    (!w.failed).then_some(w)
 }
 
 /// Load every root before decoding any AST node. Deferred bodies then see an immutable table
 /// regardless of when they are materialized; the AST reader cannot run into the table bytes.
 fn decode_header(
     bytes: &[u8],
-    backing: Option<&Rc<Vec<u8>>>,
+    backing: Option<&Rc<Cow<'static, [u8]>>>,
 ) -> R<(usize, usize, Vec<SharedSource>)> {
     let mut r = Reader {
+        native: None,
+        aot: None,
         buf: bytes,
         pos: 0,
         depth: 0,
@@ -343,15 +397,38 @@ pub fn decode(bytes: &[u8]) -> R<Vec<Stmt>> {
 
 /// Keep the cache reader's allocation alive for deferred bodies and source views.
 pub(crate) fn decode_owned(bytes: Vec<u8>) -> R<Vec<Stmt>> {
+    decode_shared(Cow::Owned(bytes))
+}
+
+/// Embedded snapshots can back deferred bodies and source views for the lifetime
+/// of the process without copying the blob into each realm.
+pub(crate) fn decode_shared(bytes: Cow<'static, [u8]>) -> R<Vec<Stmt>> {
+    decode_indexed(bytes, &[])
+}
+
+/// Trusted Rust metadata generated by `embedded_index` for the matching static blob.
+pub type EmbeddedIndex = (u64, &'static [(u32, u32, u8)]);
+
+pub(crate) fn decode_embedded(bytes: &'static [u8], index: EmbeddedIndex) -> R<Vec<Stmt>> {
+    if fingerprint(bytes) != index.0 {
+        return Err("snapshot: mismatched embedded index".into());
+    }
+    decode_indexed(Cow::Borrowed(bytes), index.1)
+}
+
+fn decode_indexed(bytes: Cow<'static, [u8]>, index: &'static [(u32, u32, u8)]) -> R<Vec<Stmt>> {
     let bytes = Rc::new(bytes);
     let (body_start, body_end, roots) = decode_header(&bytes, Some(&bytes))?;
     let source = Rc::new(DecodedSource {
         bytes,
         body_end,
         roots,
+        index,
         body_ends: RefCell::new(Default::default()),
     });
     decode_reader(Reader {
+        native: None,
+        aot: None,
         buf: &source.bytes[..body_end],
         pos: body_start,
         depth: 0,
@@ -360,11 +437,12 @@ pub(crate) fn decode_owned(bytes: Vec<u8>) -> R<Vec<Stmt>> {
     })
 }
 
-/// Boot snapshots execute immediately; decode directly without an encoded backing copy or
-/// a separate validation pass. Disk-cache loads use `decode_owned` to defer unused dependency bodies.
+/// Non-static callers can release their input immediately after decoding.
 pub(crate) fn decode_eager(bytes: &[u8]) -> R<Vec<Stmt>> {
     let (body_start, body_end, roots) = decode_header(bytes, None)?;
     decode_reader(Reader {
+        native: None,
+        aot: None,
         buf: &bytes[..body_end],
         pos: body_start,
         depth: 0,
@@ -461,7 +539,7 @@ fn dec_opt_rcstr(r: &mut Reader) -> R<Option<Rc<str>>> {
 }
 
 fn enc_opt_source(w: &mut Writer, source: &Option<FunctionSource>) {
-    if w.failed {
+    if w.failed || w.operands.is_some() {
         return;
     }
     if let Some(source) = source {
@@ -505,6 +583,12 @@ fn enc_stmt(w: &mut Writer, s: &Stmt) {
         return;
     }
     enc_stmt_inner(w, s);
+    if let Some(gen) = &mut w.native {
+        gen.stmt(s);
+    }
+    if let Some(nodes) = &mut w.operands {
+        nodes.statements.push(std::ptr::from_ref(s));
+    }
     w.depth -= 1;
 }
 fn enc_stmt_inner(w: &mut Writer, s: &Stmt) {
@@ -897,6 +981,12 @@ fn enc_expr(w: &mut Writer, e: &Expr) {
         return;
     }
     enc_expr_inner(w, e);
+    if let Some(gen) = &mut w.native {
+        gen.expr(e);
+    }
+    if let Some(nodes) = &mut w.operands {
+        nodes.expressions.push(std::ptr::from_ref(e));
+    }
     w.depth -= 1;
 }
 fn enc_expr_inner(w: &mut Writer, e: &Expr) {
@@ -1012,6 +1102,13 @@ fn enc_expr_inner(w: &mut Writer, e: &Expr) {
             args,
             optional,
         } => {
+            if let (Some(specs), Expr::Ident(name), [ArrayElem::Item(Expr::Str(spec))]) =
+                (&mut w.requires, &**callee, &args[..])
+            {
+                if name == "require" {
+                    specs.push(spec.to_string());
+                }
+            }
             w.u8(24);
             enc_expr(w, callee);
             enc_array_elems(w, args);
@@ -1070,6 +1167,11 @@ fn enc_expr_inner(w: &mut Writer, e: &Expr) {
             phase,
             options,
         } => {
+            if w.aot && options.is_none() && !matches!(phase, ImportPhase::Source) {
+                if let Expr::Str(literal) = &**spec {
+                    w.imports.push(literal.to_string());
+                }
+            }
             w.u8(32);
             enc_expr(w, spec);
             w.u8(match phase {
@@ -1518,7 +1620,14 @@ fn enc_function_inner(w: &mut Writer, f: &Function) {
         enc_opt_expr(w, &p.default);
         w.bool(p.rest);
     }
+    let start = w.buf.len();
     enc_stmts(w, &f.body);
+    if let Some(index) = &mut w.index {
+        match (u32::try_from(start), u32::try_from(w.buf.len())) {
+            (Ok(start), Ok(end)) => index.push((start, end, f.scan_flags())),
+            _ => w.failed = true,
+        }
+    }
     // Flags packed into one byte.
     let flags = (f.is_arrow as u8)
         | (f.is_strict as u8) << 1
@@ -1529,6 +1638,14 @@ fn enc_function_inner(w: &mut Writer, f: &Function) {
         | (f.is_fn_expr as u8) << 6;
     w.u8(flags);
     enc_opt_source(w, &f.source);
+    if let Some(gen) = &mut w.native {
+        let id = gen.add_function(f);
+        w.uv(id as u64);
+    } else if w.aot {
+        let image = crate::bytecode::aot::compile(f, w.portable).unwrap_or_default();
+        w.uv(image.len() as u64);
+        w.bytes(&image);
+    }
 }
 fn dec_function(r: &mut Reader) -> R<Function> {
     r.nested(|r| dec_function_inner(r, true))
@@ -1545,9 +1662,23 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
             rest: r.bool()?,
         });
     }
+    let mut scan = 0;
     let body = if let Some(source) = r.source.filter(|_| defer_body) {
         let start = r.pos;
-        let known_end = source.body_ends.borrow().get(&start).copied();
+        let known_end = if source.index.is_empty() {
+            source.body_ends.borrow().get(&start).copied()
+        } else {
+            let i = source
+                .index
+                .binary_search_by_key(&start, |entry| entry.0 as usize)
+                .map_err(|_| "snapshot: missing embedded body")?;
+            let (_, end, flags) = source.index[i];
+            if end as usize <= start || end as usize > r.buf.len() {
+                return Err("snapshot: invalid embedded body".into());
+            }
+            scan = flags;
+            Some(end as usize)
+        };
         if let Some(end) = known_end {
             r.pos = end;
         } else {
@@ -1565,7 +1696,7 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
     };
     let flags = r.u8()?;
     let source = dec_opt_source(r)?;
-    Ok(Function {
+    let mut function = Function {
         name,
         params,
         body,
@@ -1577,14 +1708,29 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
         is_method: flags & 32 != 0,
         is_fn_expr: flags & 64 != 0,
         source,
-        // Lazy runtime caches — start empty, exactly as the parser leaves them.
-        scan: Cell::new(0),
+        // Only the embedded index supplies precomputed activation flags.
+        scan: Cell::new(scan),
         hoist: OnceCell::new(),
         calls: Cell::new(0),
         code: OnceCell::new(),
         code2: OnceCell::new(),
         fn_maps: OnceCell::new(),
-    })
+    };
+    if let Some(table) = r.native {
+        function.body.native = Some(
+            table
+                .get(usize::try_from(r.uv()?).map_err(|_| "invalid native index")?)
+                .ok_or("invalid native function index")?,
+        );
+        let _ = function.code.set(None);
+    } else if let Some(tier) = r.aot {
+        let bytes = r.string_bytes()?;
+        if !bytes.is_empty() && tier != crate::bytecode::Tier::Interp {
+            let chunk = crate::bytecode::aot::load(&function, bytes, tier)?;
+            let _ = function.code.set(Some(chunk));
+        }
+    }
+    Ok(function)
 }
 
 fn enc_class(w: &mut Writer, c: &Class) {
@@ -1596,8 +1742,22 @@ fn enc_class(w: &mut Writer, c: &Class) {
         }
         None => w.u8(0),
     }
-    w.uv(c.members.len() as u64);
-    for m in &c.members {
+    // Materialize implicit constructors during lowering, including the
+    // derived super(...args) call. Runtime class creation needs no new JS body.
+    let implicit = (w.native.is_some()
+        && !c.members.iter().any(|m| m.kind == MemberKind::Constructor))
+    .then(|| ClassMember {
+        key: PropKey::Ident("constructor".into()),
+        kind: MemberKind::Constructor,
+        is_static: false,
+        func: Some(Rc::new(crate::eval::default_constructor(
+            c.superclass.is_some(),
+        ))),
+        value: None,
+        decorators: Vec::new(),
+    });
+    w.uv((c.members.len() + usize::from(implicit.is_some())) as u64);
+    for m in c.members.iter().chain(implicit.iter()) {
         enc_propkey(w, &m.key);
         w.u8(match m.kind {
             MemberKind::Constructor => 0,
@@ -1658,12 +1818,25 @@ fn dec_class(r: &mut Reader) -> R<Class> {
             decorators: dec_exprs(r)?,
         });
     }
+    let decorators = dec_exprs(r)?;
+    let source = dec_opt_source(r)?;
+    if r.native.is_some() {
+        // Install the class's toString source before linking. Cloning an
+        // explicit constructor later would lose the identity of its operands.
+        for member in &mut members {
+            if member.kind == MemberKind::Constructor {
+                if let Some(func) = member.func.as_mut() {
+                    Rc::make_mut(func).source = source.clone();
+                }
+            }
+        }
+    }
     Ok(Class {
         name,
         superclass,
         members,
-        decorators: dec_exprs(r)?,
-        source: dec_opt_source(r)?,
+        decorators,
+        source,
     })
 }
 
@@ -1762,6 +1935,28 @@ fn dec_declkind(r: &mut Reader) -> R<DeclKind> {
 #[cfg(test)]
 mod tests {
     use super::{decode, decode_eager as eager, encode, Expr, Stmt, Writer, MAGIC, VERSION};
+    #[test]
+    fn indexed_bodies_match_eager_scans_and_reject_stale_bytes() {
+        let code = "function outer(n) { return () => this.value + n + arguments.length; }";
+        let bytes = crate::compile_snapshot(code).unwrap();
+        let mut writer = Writer::new(None);
+        writer.index = Some(Vec::new());
+        let writer = super::write_script(writer, &eager(&bytes).unwrap()).unwrap();
+        let mut entries = writer.index.unwrap();
+        entries.sort_unstable_by_key(|entry| entry.0);
+        assert_eq!(entries.len(), 2);
+        let index = (super::fingerprint(&bytes), entries.leak() as &[_]);
+        let body = super::decode_embedded(bytes.leak(), index).unwrap();
+        let Stmt::FuncDecl(outer) = &body[0] else {
+            panic!("outer function");
+        };
+        assert_ne!(outer.scan_flags() & crate::ast::SCAN_THIS, 0);
+        assert_ne!(outer.scan_flags() & crate::ast::SCAN_ARGUMENTS, 0);
+        assert!(!outer.body.is_materialized());
+        assert_eq!(encode(&body), writer.buf);
+        let other = crate::compile_snapshot("function outer() {}").unwrap();
+        assert!(super::decode_embedded(other.leak(), index).is_err());
+    }
 
     #[test]
     fn source_table_stores_one_root_for_nested_functions_and_classes() {

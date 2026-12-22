@@ -1,7 +1,7 @@
 //! Named lookup, slot access, and ordered reflection.
 use super::shapes::index_key;
 use super::{Props, NO_SLOT};
-use crate::value::{canonical_index, Property, Value};
+use crate::value::{canonical_index, Property};
 use std::rc::Rc;
 
 impl Props {
@@ -59,12 +59,13 @@ impl Props {
                     self.elems
                         .0
                         .as_ref()
+                        .filter(|dense| Rc::strong_count(dense) == 1)
                         .map(|dense| dense.index.get_or_init(|| self.make_index()))
                 })
                 .flatten()
         });
         let found = match index {
-            Some(index) => index.get(key).copied(),
+            Some(index) => index.slots.get(key).map(|slot| slot - index.front),
             None => self.entries.iter().position(|(k, _)| &**k == key),
         };
         if let Some(s) = found {
@@ -78,6 +79,15 @@ impl Props {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&Property> {
+        // Without a sidecar every property lives in the entries slice. A
+        // small record needs neither index parsing nor a hash table probe.
+        if self.elems.0.is_none() && self.entries.len() <= 2 && self.eager_storage() {
+            return self
+                .entries
+                .iter()
+                .find(|(k, _)| &**k == key)
+                .map(|(_, p)| p);
+        }
         if let Some(n) = canonical_index(key) {
             if let Some(p) = self.get_index(n) {
                 return Some(p);
@@ -93,10 +103,49 @@ impl Props {
         self.find_entry(key).map(|i| &self.entries[i].1)
     }
 
+    /// A for-in snapshot often follows the live entry positions. Hidden
+    /// properties, reordered indices and deletions can break that alignment.
+    pub(crate) fn contains_enumerated(&self, key: &str, position: usize) -> bool {
+        if let Some(index) = self.elems.index.get() {
+            if self
+                .entry_at(position)
+                .is_some_and(|(name, _)| &**name == key)
+            {
+                index.hint.set(position);
+                return true;
+            }
+        }
+        self.contains(key)
+    }
+
+    /// Computed non-index reads can reuse a recent enumeration position.
+    /// Never cache a value or trust the position after mutation or reentry.
+    #[inline]
+    pub(crate) fn get_keyed(&self, key: &str) -> Option<&Property> {
+        if let Some(index) = self.elems.index.get() {
+            if let Some((name, p)) = self.entry_at(index.hint.get()) {
+                if &**name == key {
+                    return Some(p);
+                }
+            }
+        }
+        self.get(key)
+    }
+
     /// The memoized own `prototype` slot, for guarded constructor fast paths.
     #[inline]
     pub(crate) fn prototype_slot(&self) -> Option<u32> {
         self.find("prototype").map(|slot| slot as u32)
+    }
+
+    /// A reusable one-field object must have no indexed storage, extra keys,
+    /// or prototype dependencies from earlier uses.
+    pub(crate) fn sole_property_mut(&mut self, key: &str) -> Option<&mut Property> {
+        if self.proto_flag.get() || self.elems.0.is_some() || self.entries.len() != 1 {
+            return None;
+        }
+        let (name, property) = self.entry_at_mut(0)?;
+        (&**name == key).then_some(property)
     }
 
     pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Property> {
@@ -105,7 +154,7 @@ impl Props {
                 .elems
                 .packed_ref()
                 .and_then(|p| p.get(n as usize))
-                .is_some_and(|p| !matches!(p.value(), Value::Empty))
+                .is_some_and(|p| !p.is_hole())
             {
                 return self.elems.packed_mut().and_then(|p| p.get_mut(n as usize));
             }
@@ -150,6 +199,54 @@ impl Props {
         self.entries.get_mut(slot)
     }
 
+    /// With no indexed storage or sparse keys, insertion order already is
+    /// string-key order. Borrow descriptors directly, without hashing the
+    /// keys again. Callers must finish the walk before running user code.
+    pub(crate) fn enumerable_named(
+        &self,
+    ) -> Option<impl Iterator<Item = (usize, &Rc<str>, &Property)> + Clone> {
+        if self.has_far.get()
+            || !self.eager_storage()
+            || self.elems.len() != 0
+            || self.elems.packed_is_some()
+        {
+            return None;
+        }
+        Some(
+            self.entries
+                .iter()
+                .enumerate()
+                .map(|(slot, (key, p))| (slot, key, p))
+                .filter(|(_, key, p)| {
+                    p.enumerable()
+                        && !crate::interpreter::Interp::is_sym_key(key)
+                        && !crate::interpreter::Interp::is_private_key(key)
+                }),
+        )
+    }
+
+    /// Convert a named slot to an engine string once. Bound retention for
+    /// large dictionaries and long keys. Recheck visibility separately on
+    /// every walk, since descriptor changes need not change the index.
+    pub(crate) fn enumeration_string(&self, slot: usize, name: &str) -> crate::lstr::LStr {
+        if let Some(index) = self.elems.index.get() {
+            if name.len() <= 64 && self.entries.len() <= 1024 {
+                let strings = index.strings.get_or_init(|| {
+                    (0..self.entries.len())
+                        .map(|_| std::cell::OnceCell::new())
+                        .collect()
+                });
+                if let Some(cell) = strings.get(slot) {
+                    let text = cell.get_or_init(|| name.into());
+                    if &**text == name {
+                        return text.clone();
+                    }
+                }
+            }
+        }
+        name.into()
+    }
+
     /// Keys in insertion order. Private-name slots (`#x`) are never enumerable/observable, so they
     /// are excluded here (and from [`ordered_keys`]); private access reads them via [`get`] directly.
     pub(crate) fn keys(&self) -> Vec<Rc<str>> {
@@ -157,7 +254,7 @@ impl Props {
             .packed_ref()
             .into_iter()
             .flat_map(|p| p.iter().enumerate())
-            .filter(|(_, p)| !matches!(p.value(), Value::Empty))
+            .filter(|(_, p)| !p.is_hole())
             .map(|(n, _)| index_key(n))
             .chain(self.entries.iter().map(|(k, _)| k.clone()))
             .filter(|k| !crate::interpreter::Interp::is_private_key(k))
@@ -175,11 +272,11 @@ impl Props {
                 packed
                     .iter()
                     .enumerate()
-                    .filter(|(_, p)| !matches!(p.value(), Value::Empty))
+                    .filter(|(_, p)| !p.is_hole())
                     .map(|(n, _)| (n as u32, index_key(n))),
             );
         }
-        for (k, _) in &self.entries {
+        for (k, _) in self.entries.iter() {
             if crate::interpreter::Interp::is_private_key(k) {
                 continue; // private-element slot — not an observable own key
             }
@@ -203,14 +300,20 @@ impl Props {
         self.entries.iter().map(|(k, p)| (k, p))
     }
 
-    /// Every live property value, including keyless packed elements (for GC tracing).
-    pub(crate) fn values(&self) -> impl Iterator<Item = &Property> {
-        self.elems
-            .packed_ref()
-            .into_iter()
-            .flat_map(|p| p.iter())
-            .filter(|p| !p.is_empty())
-            .chain(self.entries.iter().map(|(_, p)| p))
+    /// Trace the two stores separately so small named records don't pay
+    /// for the packed-element iterator on every property.
+    #[inline]
+    pub(in crate::value) fn visit_values(&self, mut visit: impl FnMut(&Property)) {
+        if let Some(packed) = self.elems.packed_ref() {
+            for property in packed {
+                if !property.is_empty() {
+                    visit(property);
+                }
+            }
+        }
+        for (_, property) in self.entries.iter() {
+            visit(property);
+        }
     }
 
     pub(crate) fn highest_nonconfig_index_from(&self, from: usize) -> Option<usize> {
@@ -219,9 +322,7 @@ impl Props {
             .packed_ref()
             .into_iter()
             .flat_map(|p| p.iter().enumerate())
-            .filter_map(|(n, p)| {
-                (!matches!(p.value(), Value::Empty) && !p.configurable() && n >= from).then_some(n)
-            });
+            .filter_map(|(n, p)| (!p.is_hole() && !p.configurable() && n >= from).then_some(n));
         let entries = self.entries.iter().filter_map(|(k, p)| {
             (!p.configurable())
                 .then(|| canonical_index(k).map(|n| n as usize))
@@ -237,7 +338,7 @@ impl Props {
             .packed_ref()
             .into_iter()
             .flat_map(|p| p.iter())
-            .filter(|p| !matches!(p.value(), Value::Empty))
+            .filter(|p| !p.is_hole())
             .all(valid)
             && self
                 .entries

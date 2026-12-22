@@ -50,6 +50,14 @@ impl<T> RealmModuleMap<T> {
             .or_default()
             .insert(key, value)
     }
+    fn iter(&self) -> impl Iterator<Item = (&String, &T)> {
+        self.realms.get(&self.active.get()).into_iter().flatten()
+    }
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&String, &mut T) -> bool) {
+        if let Some(map) = self.realms.get_mut(&self.active.get()) {
+            map.retain(keep);
+        }
+    }
     pub(crate) fn values_in(&self, realm: usize) -> impl Iterator<Item = &T> {
         self.realms
             .get(&realm)
@@ -68,6 +76,12 @@ impl<T, Q: AsRef<str> + ?Sized> std::ops::Index<&Q> for RealmModuleMap<T> {
     }
 }
 
+#[cfg(feature = "embed")]
+struct ModuleSourceTransform {
+    matches: fn(&str) -> bool,
+    transform: Value,
+}
+
 /// How a module-namespace property reads its current value.
 #[derive(Clone)]
 pub enum NsBinding {
@@ -80,14 +94,15 @@ pub enum NsBinding {
 /// A parsed + linked module: its body, scope, namespace object, resolved export tables, and
 /// evaluation status. Keyed by canonical specifier in `Interp::module_recs`.
 pub(crate) struct ModuleRec {
-    body: Rc<Vec<Stmt>>,
+    pub(crate) native: Option<crate::snapshot::aot::Body>,
+    pub(crate) body: Rc<Vec<Stmt>>,
     env: Env,
     pub ns: Value,
     meta: Value,
     /// Dependency keys in source order (drives depth-first evaluation).
-    dep_keys: Vec<String>,
+    pub(crate) dep_keys: Vec<String>,
     /// Specifier → resolved canonical key, for this module's own import/export-from clauses.
-    resolved: HashMap<String, String>,
+    pub(crate) resolved: HashMap<String, String>,
     /// `export name → local name` for names declared/defined in this module.
     local_exports: HashMap<String, String>,
     /// Local names that are themselves imports, so a re-export resolves through to the origin
@@ -165,6 +180,60 @@ enum Resolution {
 }
 
 impl Interp {
+    /// The runtime exposes already-installed builtins through synthetic leaf
+    /// modules. Initialize their export bindings before a cyclic dependency
+    /// can call back into the importing module.
+    pub(crate) fn builtin_leaves<'a>(
+        &'a self,
+        graph: &'a [String],
+    ) -> impl Iterator<Item = &'a str> {
+        graph
+            .iter()
+            .filter(|key| {
+                key.starts_with("node:") && self.module_recs[key.as_str()].dep_keys.is_empty()
+            })
+            .map(String::as_str)
+    }
+
+    /// Compile a CommonJS wrapper with a lexical import referrer. Nested functions
+    /// can outlive module evaluation, so a process-wide base path is insufficient.
+    #[cfg(feature = "embed")]
+    pub fn compile_commonjs(&mut self, filename: &str, source: &str) -> Result<Value, Value> {
+        let wrapper = format!(
+            "function anonymous(exports,require,module,__filename,__dirname\n) {{\n{source}\n}}"
+        );
+        let program = self
+            .parse_cached(&wrapper, false)
+            .map_err(|e| self.make_error("SyntaxError", e.message))?;
+        let Some(Stmt::FuncDecl(function)) = program.into_iter().next() else {
+            return Err(self.make_error("SyntaxError", "Invalid CommonJS wrapper"));
+        };
+        let env = new_scope(Some(self.global_env.clone()));
+        crate::eval::bind(&env, "%importmeta%", self.build_import_meta(filename));
+        Ok(self.make_function(function, env))
+    }
+
+    /// Evaluate a synchronous module graph without driving the event loop.
+    #[cfg(feature = "embed")]
+    pub fn require_module(&mut self, key: &str, src: String) -> Result<Value, Value> {
+        use crate::interpreter::abrupt_value;
+        self.parse_and_register(key, Some(src))
+            .map_err(abrupt_value)?;
+        self.link_module(key).map_err(abrupt_value)?;
+        if !self.ready_for_sync(key, &mut Vec::new()) {
+            let error = self.make_error("Error", "Cannot require an asynchronous module graph");
+            self.set_member(
+                &error,
+                "code",
+                Value::from_string("ERR_REQUIRE_ASYNC_MODULE".into()),
+            )
+            .map_err(abrupt_value)?;
+            return Err(error);
+        }
+        self.evaluate_module(key).map_err(abrupt_value)?;
+        Ok(self.module_recs[key].ns.clone())
+    }
+
     /// Load, link, and evaluate the module identified by canonical `key` (with initial `src`),
     /// returning its namespace object.
     pub(crate) fn load_module(&mut self, key: &str, src: &str) -> Result<Value, Abrupt> {
@@ -188,10 +257,15 @@ impl Interp {
         }
         let top = self.module_recs[key].top_promise.clone().unwrap();
         let mut stack = Vec::new();
-        self.inner_module_evaluation_async(key, &mut stack, &mut 0);
+        let mut index = 0;
+        let builtins: Vec<_> = self.builtin_leaves(&graph).map(str::to_owned).collect();
+        for builtin in builtins {
+            self.inner_module_evaluation_async(&builtin, &mut stack, &mut index);
+        }
+        self.inner_module_evaluation_async(key, &mut stack, &mut index);
         self.run_agent_event_loop();
         if let Value::Obj(o) = &top {
-            if let Some(ps) = self.promises.get(&(Rc::as_ptr(o) as usize)) {
+            if let crate::value::Exotic::Promise(ps) = &o.borrow().exotic {
                 if ps.status == 2 {
                     let reason = ps.value.clone();
                     return Err(Abrupt::Throw(reason));
@@ -201,8 +275,20 @@ impl Interp {
         Ok(self.module_recs[key].ns.clone())
     }
 
+    /// Inspect the entry again after the host has driven timers and I/O.
+    #[cfg(feature = "embed")]
+    pub(crate) fn settled_namespace(&self, key: &str) -> Result<Option<Value>, Value> {
+        let Some(rec) = self.module_recs.get(key) else {
+            return Ok(None);
+        };
+        if let Some(error) = &rec.eval_error {
+            return Err(error.clone());
+        }
+        Ok(rec.evaluated.then(|| rec.ns.clone()))
+    }
+
     /// Every module in `key`'s dependency graph (including itself), depth-first.
-    fn collect_graph(&self, key: &str, out: &mut Vec<String>) {
+    pub(crate) fn collect_graph(&self, key: &str, out: &mut Vec<String>) {
         if out.iter().any(|k| k == key) {
             return;
         }
@@ -273,10 +359,46 @@ impl Interp {
 
     // --- Parse phase --------------------------------------------------------------------------
 
+    /// Prepare selected modules before parsing, once per canonical key. The host supplies
+    /// the source transform so the engine need not know about file types or host globals.
+    #[cfg(feature = "embed")]
+    pub fn set_module_source_transform(&mut self, matches: fn(&str) -> bool, transform: Value) {
+        self.host_state
+            .put(ModuleSourceTransform { matches, transform });
+    }
+
+    fn parse_module_source(&mut self, key: &str, source: String) -> Result<Vec<Stmt>, Abrupt> {
+        let parse = |ctx: &mut Self, text: &str| {
+            ctx.parse_cached(text, true)
+                .map_err(|e| ctx.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))
+        };
+        #[cfg(feature = "embed")]
+        if let Some(hook) = self
+            .host_state
+            .get::<ModuleSourceTransform>()
+            .filter(|h| (h.matches)(key))
+        {
+            let result = self.call(
+                hook.transform.clone(),
+                Value::Undefined,
+                &[Value::from_string(source)],
+            )?;
+            let Value::Str(js) = result else {
+                return Err(self.throw("TypeError", "module transform must return source text"));
+            };
+            return parse(self, js.as_str());
+        }
+        parse(self, &source)
+    }
+
     /// Parse `key` and, transitively, every dependency — registering each module's environment,
     /// namespace object, and export tables. No user code runs and no linking happens yet, so a later
     /// ResolveExport can see the whole graph. Idempotent per key.
-    fn parse_and_register(&mut self, key: &str, src: Option<String>) -> Result<(), Abrupt> {
+    pub(crate) fn parse_and_register(
+        &mut self,
+        key: &str,
+        src: Option<String>,
+    ) -> Result<(), Abrupt> {
         if let Some(rec) = self.module_recs.get(key) {
             return match &rec.preparation_error {
                 Some(error) => Err(Abrupt::Throw(error.clone())),
@@ -287,37 +409,13 @@ impl Interp {
             Some(s) => s,
             None => return Err(self.throw("TypeError", format!("module not found: {key}"))),
         };
-        let body = self
-            .parse_cached(&src, true)
-            .map_err(|e| self.throw("SyntaxError", e.message))?;
-        let body = Rc::new(body);
+        let body = Rc::new(self.parse_module_source(key, src)?);
 
         // Resolve every dependency specifier to a canonical key up front (fetching its source), so
         // the export tables can name dependencies by key. Duplicate specifiers resolve once.
         let mut resolved: HashMap<String, String> = HashMap::new();
         let mut dep_keys: Vec<String> = Vec::new();
         let mut dep_srcs: Vec<(String, String)> = Vec::new();
-        // A dependency evaluates lazily only if *every* clause naming it is an `import defer`.
-        let mut defer_specs: HashMap<String, bool> = HashMap::new();
-        for stmt in body.iter() {
-            let (spec, defers) = match stmt {
-                Stmt::Import(decl) => (
-                    decl.source.to_string(),
-                    !decl.specs.is_empty()
-                        && decl
-                            .specs
-                            .iter()
-                            .all(|s| matches!(s, ImportSpec::DeferNamespace(_))),
-                ),
-                Stmt::ExportNamed {
-                    source: Some(src), ..
-                }
-                | Stmt::ExportAll { source: src, .. } => (src.to_string(), false),
-                _ => continue,
-            };
-            let e = defer_specs.entry(spec).or_insert(true);
-            *e = *e && defers;
-        }
         for (spec, attr_type) in module_dependency_specifiers(&body) {
             // The map key carries the attribute: the same specifier imported plainly AND with
             // `with { type: ... }` is two different dependencies.
@@ -348,6 +446,47 @@ impl Interp {
             }
         }
 
+        self.register_body(key, body, resolved, dep_keys);
+        // Recurse: parse each dependency (fetched during specifier resolution above).
+        for (canon, dsrc) in dep_srcs {
+            if let Err(error) = self.parse_and_register(&canon, Some(dsrc)) {
+                if let Abrupt::Throw(reason) = &error {
+                    self.module_recs.get_mut(key).unwrap().preparation_error = Some(reason.clone());
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn register_body(
+        &mut self,
+        key: &str,
+        body: Rc<Vec<Stmt>>,
+        resolved: HashMap<String, String>,
+        dep_keys: Vec<String>,
+    ) {
+        // A dependency evaluates lazily only if *every* clause naming it is an `import defer`.
+        let mut defer_specs: HashMap<String, bool> = HashMap::new();
+        for stmt in body.iter() {
+            let (spec, defers) = match stmt {
+                Stmt::Import(decl) => (
+                    decl.source.to_string(),
+                    !decl.specs.is_empty()
+                        && decl
+                            .specs
+                            .iter()
+                            .all(|s| matches!(s, ImportSpec::DeferNamespace(_))),
+                ),
+                Stmt::ExportNamed {
+                    source: Some(src), ..
+                }
+                | Stmt::ExportAll { source: src, .. } => (src.to_string(), false),
+                _ => continue,
+            };
+            let e = defer_specs.entry(spec).or_insert(true);
+            *e = *e && defers;
+        }
         // Create the scope + namespace object, then build the export tables. This record must exist
         // before we recurse into dependencies so an import cycle resolves back to it.
         let env = new_scope(Some(self.global_env.clone()));
@@ -373,6 +512,7 @@ impl Interp {
         self.module_recs.insert(
             key.to_string(),
             ModuleRec {
+                native: None,
                 body: body.clone(),
                 env: env.clone(),
                 ns,
@@ -401,20 +541,6 @@ impl Interp {
                 cycle_root: None,
             },
         );
-
-        // Recurse: parse each dependency (fetched during specifier resolution above).
-        for (canon, dsrc) in dep_srcs {
-            if let Err(error) = self.parse_and_register(&canon, Some(dsrc)) {
-                // Ancestors are registered before recursion to break cycles. Keep the graph's
-                // failure on them, or a later script can mistake this partial graph for a
-                // completely parsed one and index a dependency that was never registered.
-                if let Abrupt::Throw(reason) = &error {
-                    self.module_recs.get_mut(key).unwrap().preparation_error = Some(reason.clone());
-                }
-                return Err(error);
-            }
-        }
-        Ok(())
     }
 
     // --- Link phase ---------------------------------------------------------------------------
@@ -465,7 +591,14 @@ impl Interp {
             return Ok(());
         }
         self.module_recs.get_mut(key).unwrap().linked = true;
+        let result = self.link_dependencies(key);
+        if result.is_err() {
+            self.module_recs.get_mut(key).unwrap().linked = false;
+        }
+        result
+    }
 
+    fn link_dependencies(&mut self, key: &str) -> Result<(), Abrupt> {
         let (body, env, ns) = {
             let rec = &self.module_recs[key];
             (rec.body.clone(), rec.env.clone(), rec.ns.clone())
@@ -534,7 +667,7 @@ impl Interp {
     /// prototype). For a file-backed module the `url` is a `file://` URL (as Node's is, so
     /// `new URL(rel, import.meta.url)` resolves), and `filename`/`dirname` (Node 20.11+) are the
     /// plain paths.
-    fn build_import_meta(&mut self, key: &str) -> Value {
+    pub(crate) fn build_import_meta(&mut self, key: &str) -> Value {
         let meta = Object::new(None);
         let is_path = key.starts_with('/');
         let url = if is_path {
@@ -645,7 +778,7 @@ impl Interp {
                         mutable: false,
                         strict_immutable: true,
                         initialized: true,
-                        import_ref: Some((src_env, src_local)),
+                        import_ref: Some(Box::new((src_env, src_local.into()))),
                         deletable: false,
                     },
                 );
@@ -702,6 +835,19 @@ impl Interp {
     }
 
     // --- Export resolution (spec ResolveExport / GetExportedNames) -----------------------------
+
+    /// Native builds need a stable module key in place of a realm-local scope handle.
+    #[cfg(feature = "embed")]
+    pub(crate) fn native_binding(&self, key: &str, name: &str) -> Option<(&str, String)> {
+        let Resolution::Local(scope, local) = self.resolve_export(key, name, &mut Vec::new())
+        else {
+            return None;
+        };
+        self.module_recs
+            .iter()
+            .find(|(_, rec)| Rc::ptr_eq(&rec.env, &scope))
+            .map(|(key, _)| (key.as_str(), local))
+    }
 
     /// Resolve `name` exported by module `key` to a concrete binding, following indirect and star
     /// re-exports. `seen` guards against cyclic re-export chains.
@@ -1032,7 +1178,10 @@ impl Interp {
                 self.evaluate_async_subgraph(dep, &mut Vec::new())?;
                 continue;
             }
-            self.evaluate_module(dep)?;
+            if let Err(error) = self.evaluate_module(dep) {
+                self.module_recs.get_mut(key).unwrap().evaluating = false;
+                return Err(error);
+            }
         }
         for dep in &dep_keys {
             if deferred.contains(dep) && !order.contains(dep) {
@@ -1040,15 +1189,20 @@ impl Interp {
             }
         }
 
-        let (body, env, meta) = {
+        let (body, env, meta, native) = {
             let rec = &self.module_recs[key];
-            (rec.body.clone(), rec.env.clone(), rec.meta.clone())
+            (
+                rec.body.clone(),
+                rec.env.clone(),
+                rec.meta.clone(),
+                rec.native,
+            )
         };
         let saved_meta = self.import_meta.take();
         let saved_strict = self.strict;
         self.import_meta = Some(meta);
         self.strict = true;
-        let result = self.run_stmt_list(&body, &env);
+        let result = self.run_list_with_entry(&body, &env, native);
         self.import_meta = saved_meta;
         self.strict = saved_strict;
 
@@ -1323,9 +1477,14 @@ impl Interp {
     /// completion runs the ancestor cascade; a synchronous body runs now.
     fn module_execute_async(&mut self, key: &str) {
         let top = self.module_recs[key].top_promise.clone();
-        let (body, env, meta) = {
+        let (body, env, meta, native) = {
             let rec = &self.module_recs[key];
-            (rec.body.clone(), rec.env.clone(), rec.meta.clone())
+            (
+                rec.body.clone(),
+                rec.env.clone(),
+                rec.meta.clone(),
+                rec.native,
+            )
         };
         if body_has_tla(&body) {
             self.module_recs.get_mut(key).unwrap().evaluating = true;
@@ -1336,7 +1495,7 @@ impl Interp {
                     let saved_strict = i.strict;
                     i.import_meta = Some(meta);
                     i.strict = true;
-                    let result = i.run_stmt_list(&body, &env);
+                    let result = i.run_list_with_entry(&body, &env, native);
                     i.import_meta = saved_meta;
                     i.strict = saved_strict;
                     match result {
@@ -1377,6 +1536,7 @@ impl Interp {
                 top_key,
                 top,
                 crate::coroutine::Resume::Next(Value::Undefined),
+                false,
             );
             return;
         }
@@ -1385,7 +1545,7 @@ impl Interp {
         self.import_meta = Some(meta);
         self.strict = true;
         self.module_recs.get_mut(key).unwrap().evaluating = true;
-        let result = self.run_stmt_list(&body, &env);
+        let result = self.run_list_with_entry(&body, &env, native);
         self.import_meta = saved_meta;
         self.strict = saved_strict;
         self.module_recs.get_mut(key).unwrap().evaluating = false;
@@ -1459,6 +1619,11 @@ impl Interp {
         }
         if let Some(t) = self.module_recs[key].top_promise.clone() {
             self.reject_promise(&t, err.clone());
+            // This internal promise is observed by the module loader. The host receives
+            // the error directly, or through the separate user-facing import() promise.
+            if let Value::Obj(o) = &t {
+                self.unhandled_rejections.remove(&(Rc::as_ptr(o) as usize));
+            }
         }
         for parent in self.module_recs[key].async_parents.clone() {
             self.async_module_rejected(&parent, err.clone());
@@ -1692,7 +1857,7 @@ pub(crate) fn dep_map_key(spec: &str, attr: Option<&str>) -> String {
 }
 
 /// Every module specifier this body imports/re-exports from (with duplicates).
-fn module_dependency_specifiers(body: &[Stmt]) -> Vec<(String, Option<String>)> {
+pub(crate) fn module_dependency_specifiers(body: &[Stmt]) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     for stmt in body {
         match stmt {

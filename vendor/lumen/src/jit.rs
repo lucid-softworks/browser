@@ -12,9 +12,8 @@
 //! signal a throw, which routes through a shared unwind block that consults the try-handler
 //! stack recorded by `PushHandler` templates.
 //!
-//! The mature backend emits ARM64 on desktop operating systems. A correctness-first x86-64
-//! backend emits native control flow on Intel macOS, Linux, and Windows while its hot inline
-//! templates are filled in. Other targets retain the bytecode VM.
+//! Both ARM64 and x86-64 emit native code on macOS, Linux and Windows. Shared
+//! kernels specialize hot loops and calls. Other targets retain the bytecode VM.
 
 #![cfg_attr(
     not(all(
@@ -25,6 +24,8 @@
 )]
 
 pub(crate) mod iterator_entry;
+#[cfg(lumen_jit)]
+pub(crate) mod kernels;
 pub(crate) mod local_slot;
 
 #[cfg(all(
@@ -141,7 +142,7 @@ const PACKED_LOCAL_SLOTS: bool = false;
     any(target_arch = "aarch64", target_arch = "x86_64"),
     target_os = "macos"
 ))]
-mod sys {
+pub(crate) mod sys {
     extern "C" {
         pub fn mmap(
             addr: *mut u8,
@@ -183,7 +184,7 @@ mod sys {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-mod sys {
+pub(crate) mod sys {
     extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
@@ -220,7 +221,7 @@ mod sys {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-mod sys {
+pub(crate) mod sys {
     use core::arch::asm;
 
     extern "C" {
@@ -283,7 +284,7 @@ mod sys {
     any(target_arch = "aarch64", target_arch = "x86_64"),
     target_os = "windows"
 ))]
-mod sys {
+pub(crate) mod sys {
     #[link(name = "kernel32")]
     extern "system" {
         fn VirtualAlloc(addr: *mut u8, len: usize, kind: u32, protect: u32) -> *mut u8;
@@ -323,6 +324,14 @@ mod sys {
     }
 }
 
+// All x64 code images use the same register contract. On Windows the Rust
+// caller of a sysv64 function preserves RSI, RDI and XMM6-15. Helpers in
+// the shared C table still use the platform ABI (including Win64 shadow space).
+#[cfg(target_arch = "x86_64")]
+type Entry = extern "sysv64" fn(*mut JitCtx) -> u64;
+#[cfg(target_arch = "aarch64")]
+type Entry = extern "C" fn(*mut JitCtx) -> u64;
+
 /// A finished JIT compilation: executable code plus the pc→code-offset table the unwinder uses
 /// to land on catch handlers.
 #[repr(C)]
@@ -353,10 +362,38 @@ pub struct JitCode {
         target_arch = "x86_64",
         any(target_os = "macos", target_os = "linux", target_os = "windows")
     ))]
-    _array_guards: Vec<Box<x64::array_loop::Guards>>,
+    _array_guards: x64::array_loop::Pins,
+    #[cfg(lumen_arm64)]
+    _pair_plans: kernels::pair::Pins,
+    #[cfg(lumen_arm64)]
+    _array_plans: kernels::arrays::Pins,
+    /// Alternate receiver shape checked by a scalar effect entry.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "macos", target_os = "linux", target_os = "windows")
+    ))]
+    scalar_shape: std::sync::atomic::AtomicU32,
 }
 
+#[cfg(lumen_arm64)]
+pub(crate) use kernels::arrays::nested::direct as direct_array;
+
 impl JitCode {
+    #[cfg(lumen_arm64)]
+    pub(crate) fn has_direct_array(&self) -> bool {
+        matches!(self._array_plans.first().map(Box::as_ref),
+            Some(kernels::arrays::Guards::Nested(p)) if p.entry.is_some())
+    }
+
+    #[cfg(lumen_x64)]
+    pub(crate) fn has_array_guards(&self) -> bool {
+        !self._array_guards.is_empty()
+    }
+
+    pub(crate) fn machine_code_len(&self) -> usize {
+        self.len
+    }
+
     /// The machine-code entry address (for CallIc fills — the direct-call sequence branches
     /// to it through the swapped ctx).
     pub(crate) fn mem_ptr(&self) -> *const u8 {
@@ -410,8 +447,8 @@ pub struct JitCtx {
     /// [40] `Rc::as_ptr` of the activation env — what the inline LoadName template compares
     /// against the per-site name cache (see `bytecode::NameIc`).
     pub env_raw: *const u8,
-    /// [48] Points at `this_val` below (set after construction): the inline LoadThis template
-    /// copies the 16-byte Value and bumps its refcount from machine code.
+    /// [48] Active receiver. Normally points at `this_val`; a direct x64 call
+    /// borrows its caller's receiver slot or a constant undefined value.
     pub this_raw: *const Value,
     /// [56] The current realm's global `Object` (through the Rc and RefCell): the LoadName
     /// templates' global-mode path validates the cached shape/slot against it.
@@ -450,7 +487,17 @@ pub struct JitCtx {
     /// Binding-array base owned by this activation, valid only while scope generation is zero.
     /// Shared-context callees have no captured locals and leave this field untouched.
     pub captured_base: *mut crate::interpreter::Binding,
+    /// One past the allocation backing the active operand stack. Direct x64
+    /// calls may reuse its unused suffix for locals and their operand stack.
+    #[cfg(target_arch = "x86_64")]
+    pub stack_limit: *mut Value,
+    #[cfg(lumen_jit)]
+    pub(crate) arguments: Option<Box<kernels::arguments::Pending>>,
+    /// Points at `Interp::interrupt_ptr`'s target (`AtomicBool` byte): checked at loop back-edges.
+    pub interrupt_flag: *const u8,
 }
+
+pub(crate) const JIT_CTX_INTERRUPT_OFF: usize = std::mem::offset_of!(JitCtx, interrupt_flag);
 
 impl JitCtx {
     /// Enter a Rust helper that expects ordinary 16-byte `Value` slots. Packed slots expand
@@ -514,6 +561,10 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::collection_insert::map_set as *const () as usize,
         crate::bytecode::collection_insert::set_add as *const () as usize,
         crate::bytecode::inline_closure::check_native as *const () as usize,
+        crate::bytecode::jit_get_elem as *const () as usize,
+        crate::bytecode::jit_probe_outer as *const () as usize,
+        crate::bytecode::array_iterator_step::jit_step as *const () as usize,
+        crate::bytecode::jit_terminate as *const () as usize,
         crate::bytecode::jit_poll as *const () as usize,
     ]
 }
@@ -684,8 +735,14 @@ pub const H_COLLECTION_LOOKUP: usize = 27;
 pub const H_COLLECTION_MAP_SET: usize = 28;
 pub const H_COLLECTION_SET_ADD: usize = 29;
 pub const H_INLINE_CLOSURE: usize = 30;
-pub const H_POLL: usize = 31;
-pub const N_HELPERS: usize = 32;
+#[cfg(target_arch = "x86_64")]
+pub const H_GET_ELEM: usize = 31;
+pub const H_PROBE_OUTER: usize = 32;
+#[cfg(lumen_x64)]
+pub const H_ITER_STEP: usize = 33;
+pub const H_TERMINATE: usize = 34;
+pub const H_POLL: usize = 35;
+pub const N_HELPERS: usize = 36;
 
 /// Mark destinations because comparison fusions can consume a conditional jump.
 /// Entry covers direct native calls, including recursion without a backwards branch.
@@ -1217,6 +1274,11 @@ mod asm {
             let imms = 63 - shift;
             self.emit(0xD340_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd);
         }
+        /// Narrow a byte result before testing it. The caller cannot assume
+        /// the upper bits of a bool or u8 return value are zero.
+        pub fn uxtb(&mut self, rd: u32, rn: u32) {
+            self.emit(0x5300_1c00 | (rn << 5) | rd);
+        }
         /// mov wd, wm (ORR wd, wzr, wm — zero-extends into the x register)
         pub fn mov_w(&mut self, rd: u32, rm: u32) {
             self.emit(0x2A00_03E0 | (rm << 16) | rd);
@@ -1294,7 +1356,11 @@ mod asm {
         }
 
         /// Resolve all label patches. Panics on an unbound label (a compiler bug).
-        pub fn finish(mut self) -> Vec<u32> {
+        pub fn finish(self) -> Vec<u32> {
+            self.finish_with(|_| {})
+        }
+
+        pub fn finish_with(mut self, resolve: impl FnOnce(&[Option<usize>])) -> Vec<u32> {
             // Relax imm19 branches that cannot reach after final layout. Invert the local
             // condition over an imm26 B and update every later label/patch for the inserted word.
             // Iteration matters: one insertion can push another branch just over its limit.
@@ -1348,6 +1414,7 @@ mod asm {
                     }
                 }
             }
+            resolve(&self.labels);
             self.buf
         }
     }
@@ -1498,14 +1565,7 @@ mod asm {
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 fn regexp_exec_loop_exit(ops: &[crate::bytecode::Op], pc: usize) -> Option<usize> {
-    use crate::bytecode::{Op, UpdKind};
-    let [Op::LoadLocal(local0), Op::Const(_), Op::Lt, Op::JumpIfFalse(exit), Op::LoadName(..), Op::GetMethod(..), Op::LoadName(..), Op::LoadLocal(local1), Op::GetElem, Op::CallWithThis(1, _), Op::Pop, Op::UpdateLocal(local2, UpdKind::IncDiscard), Op::Jump(back)] =
-        ops.get(pc..pc + 13)?
-    else {
-        return None;
-    };
-    (*local0 == *local1 && *local0 == *local2 && *back as usize == pc && *exit as usize == pc + 13)
-        .then_some(*exit as usize)
+    crate::bytecode::regexp_loop::exit(ops, pc)
 }
 
 #[cfg(all(
@@ -1602,7 +1662,7 @@ pub fn compile(
         return None; // op index must fit one movz
     }
     // Async bodies suspend; the VM's coroutine runs them.
-    if ops.iter().any(|o| matches!(o, Op::Await)) {
+    if ops.iter().any(|o| matches!(o, Op::Await | Op::Yield)) {
         return None;
     }
     let cfg = crate::jit_ir::Cfg::build(chunk).ok()?;
@@ -1693,6 +1753,7 @@ pub fn compile(
     // miss materializes its snapshot and enters ordinary bytecode here without repeating them.
     let scheduler_plain_dispatch = has_active_null_dispatch.then(|| a.new_label());
     let l_unwind = a.new_label();
+    let l_interrupt = a.new_label();
     let l_ret_ok = a.new_label();
     let l_ret_throw = a.new_label();
     // The direct-call teardown stub (one per chunk, `bl`-reached; emitted after the epilogues).
@@ -1742,6 +1803,15 @@ pub fn compile(
     a.ldr_imm(20, 19, 8); // sp = stack_base
     a.ldr_imm(22, 19, 24); // local slots base
 
+    if crate::bytecode::literal_factory::candidate(ops) {
+        a.mov(0, 19);
+        a.mov_imm64(
+            16,
+            crate::bytecode::literal_factory::enter as *const () as u64,
+        );
+        a.blr(16);
+        a.cbnz(0, true, l_ret_ok);
+    }
     // Branch/catch targets: a fused compare+branch may only swallow a following JumpIfFalse if
     // nothing can land on the branch op itself.
     let mut targeted = vec![false; ops.len() + 1];
@@ -1763,7 +1833,45 @@ pub fn compile(
     // ---- op templates ----
     let mut pc_insn: Vec<u32> = Vec::with_capacity(ops.len());
     let mut skip = 0usize;
+    let mut pair_plans = Vec::new();
+    let mut array_plans = Vec::new();
+    kernels::arrays::nested::prefix(
+        &mut a,
+        &kernels::Source(chunk),
+        &pc_labels,
+        &mut array_plans,
+    );
+    let trace_head = kernels::trace::candidate(ops);
+    // A forwarded load must remain a bytecode boundary even when the
+    // preceding receiver and method form a fusible expression.
+    if let Some(slot) = chunk.virtual_arguments() {
+        for (pc, op) in ops.iter().enumerate() {
+            if matches!(*op, Op::LoadLocal(s) if s == slot) {
+                targeted[pc] = true;
+            }
+        }
+    }
+    let mut retry_labels = pc_labels.clone();
+    let mut latches = vec![None; ops.len()];
+    for (jump, op) in ops.iter().enumerate() {
+        if let Op::Jump(head) = *op {
+            if (head as usize) < jump {
+                latches[head as usize] = Some(jump);
+                if chunk.has_affine_loop(jump) {
+                    targeted[jump] = true;
+                }
+            }
+        }
+    }
     for (pc, op) in ops.iter().enumerate() {
+        if trace_head == Some(pc) && skip == 0 {
+            a.mov(0, 19);
+            a.movz(1, pc as u32, 0);
+            a.mov(2, 20);
+            a.mov_imm64(16, kernels::trace::enter as *const () as u64);
+            a.blr(16);
+            a.cbnz(0, false, l_ret_ok);
+        }
         a.bind(pc_labels[pc]);
         pc_insn.push(a.here() as u32);
         if skip > 0 {
@@ -1775,6 +1883,95 @@ pub fn compile(
         }
         if ilayout.interruptible && (pc == 0 || polls[pc]) {
             emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+        }
+        if matches!(op, Op::LoadName(..)) && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) {
+            if let Some(end) =
+                kernels::math_expr::emit(&mut a, &kernels::Source(chunk), pc, &pc_labels)
+            {
+                targeted[end] = true;
+            }
+        }
+        if matches!(op, Op::MakeRegExp(..)) {
+            // LastUses excludes captured frames and catch edges. A failed
+            // guard resumes at the literal, before any observable operation.
+            let method = match &ops[pc + 1..] {
+                [Op::StoreLocal(x), Op::LoadLocal(y), ..]
+                    if x == y && last_uses.contains(pc + 2) =>
+                {
+                    pc + 3
+                }
+                _ => pc + 1,
+            };
+            if matches!(
+                &ops[method..],
+                [
+                    Op::GetMethod(..),
+                    Op::LoadLocal(_) | Op::Const(_) | Op::LoadName(..),
+                    Op::CallWithThis(1, _),
+                    _,
+                    ..
+                ]
+            ) {
+                targeted[method + 3] = true;
+                let miss = a.new_label();
+                a.mov(0, 19);
+                a.mov_imm64(1, pc as u64);
+                a.mov(2, 20);
+                a.mov_imm64(16, crate::bytecode::jit_literal_test as *const () as u64);
+                a.blr(16);
+                a.uxtb(0, 0);
+                a.cbz(0, false, miss);
+                a.add_imm(20, 20, 16);
+                a.b(pc_labels[method + 3]);
+                a.bind(miss);
+            }
+        }
+        // Probe once on entry. A failed guard must resume the original loop
+        // without retrying on each backedge after partial progress.
+        if let Some(jump) = latches[pc].filter(|_| !ilayout.interruptible) {
+            let source = kernels::Source(chunk);
+            retry_labels[pc] = a.new_label();
+            if !kernels::bigint_loop::emit(&mut a, &source, pc, jump)
+                && !kernels::search::emit(&mut a, &source, pc)
+            {
+                kernels::range_fill::emit(&mut a, &source, pc, jump);
+            }
+            if kernels::arrays::emit(&mut a, &source, &pc_labels, pc, jump, &mut array_plans) {
+                targeted[jump + 1] = true;
+            }
+            a.bind(retry_labels[pc]);
+        }
+        if matches!(op, Op::LoadLocal(_) | Op::Const(_) | Op::Undef) {
+            if let Some(end) = crate::bytecode::field_run::candidate(ops, pc) {
+                targeted[end] = true;
+                a.mov(0, 19);
+                a.movz(1, pc as u32, 0);
+                a.movz(2, ((end - pc) / 2) as u32, 0);
+                a.mov_imm64(16, crate::bytecode::field_run::enter as *const () as u64);
+                a.blr(16);
+                a.cbnz(0, false, pc_labels[end]);
+            }
+        }
+        if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
+            let miss = a.new_label();
+            targeted[end] = true;
+            a.mov(0, 19);
+            a.movz(1, pc as u32, 0);
+            a.mov(2, 20);
+            a.mov_imm64(16, crate::bytecode::region::enter as *const () as u64);
+            a.blr(16);
+            a.cbz(0, false, miss);
+            a.add_imm(20, 20, 16);
+            a.b(pc_labels[end]);
+            a.bind(miss);
+        }
+        let source = kernels::Source(chunk);
+        if !ilayout.interruptible && matches!(op, Op::GetIter) {
+            kernels::pair::emit(&mut a, &source, &pc_labels, pc, &mut pair_plans);
+        }
+        if matches!(op, Op::LoadLocal(s) if Some(*s) == chunk.virtual_arguments()) {
+            kernels::arguments::emit(&mut a, &pc_labels, pc, l_unwind);
+            targeted[pc + 2] = true;
         }
         if !ilayout.interruptible && !chunk.has_inline_closures() {
             mixed_loop::try_emit(
@@ -1799,9 +1996,8 @@ pub fn compile(
         a.bind(write_fallback_labels[pc]);
         // Expressions only publish operands; hidden callees remain in their owning locals.
         numeric_expr::try_emit(&mut a, chunk, &cfg, pc, &pc_labels, &mut targeted, layout);
-        // A web-trace regexp workload is dominated by tiny loops whose body is exactly
-        // `re.exec(strings[i])` with the result discarded. Let one guarded Rust entry process
-        // the dense string range; a declined guard falls through to these untouched templates.
+        // A guarded loop of discarded regexp calls can process a dense string range.
+        // A declined guard falls through to the original templates.
         // This must precede numeric-chain selection, which otherwise consumes the loop's
         // LoadLocal/Const/Lt header.
         if let Some(exit) = regexp_exec_loop_exit(ops, pc).filter(|_| !ilayout.interruptible) {
@@ -2310,7 +2506,24 @@ pub fn compile(
         }
         match op {
             Op::Jump(t) => {
-                a.b(pc_labels[*t as usize]);
+                if (*t as usize) <= pc {
+                    a.ldr_imm(16, 19, JIT_CTX_INTERRUPT_OFF as u32);
+                    a.ldrb_imm(16, 16, 0);
+                    a.cbnz(16, false, l_interrupt);
+                }
+                if (*t as usize) < pc && chunk.has_affine_loop(pc) {
+                    a.mov(0, 19);
+                    a.movz(1, pc as u32, 0);
+                    a.mov_imm64(16, Chunk::jit_affine_loop as *const () as u64);
+                    a.blr(16);
+                    a.uxtb(0, 0);
+                    a.cbnz(0, false, pc_labels[pc + 1]);
+                }
+                a.b(if (*t as usize) < pc {
+                    retry_labels[*t as usize]
+                } else {
+                    pc_labels[*t as usize]
+                });
             }
             Op::JumpIfFalse(t) if fast & 4 != 0 => {
                 let scalar_fast_path = scalar_condition_on
@@ -2360,7 +2573,7 @@ pub fn compile(
                 // The generic executor sets ctx.error and returns null.
                 emit_exec(&mut a, pc as u32, l_unwind);
             }
-            Op::Await => unreachable!("async chunks are rejected above"),
+            Op::Await | Op::Yield => unreachable!("suspending chunks are rejected above"),
             // ---- inline property cache: shape-validated read (`this.x`, proto constants) ----
             Op::GetProp(n, cache) if fast & 256 != 0 && get_method_inlinable(layout) => {
                 let arr_ok = !chunk
@@ -2704,6 +2917,25 @@ pub fn compile(
                 a.ldurb(9, 20, -16);
                 a.cmp_imm_w(9, 6);
                 a.b_cond(C_NE, slow);
+                let width = match &ops[pc + 1..] {
+                    [Op::Add, Op::StoreNameCached(..), _, ..] => 3,
+                    [Op::StoreNameCached(..), _, ..] => 2,
+                    _ => 0,
+                };
+                if width != 0 {
+                    targeted[pc + width] = true;
+                    let miss = a.new_label();
+                    a.mov(0, 19);
+                    a.mov_imm64(1, pc as u64);
+                    a.mov(2, 20);
+                    a.mov_imm64(16, crate::bytecode::jit_append_global as *const () as u64);
+                    a.blr(16);
+                    a.uxtb(0, 0);
+                    a.cbz(0, false, miss);
+                    a.sub_imm(20, 20, width as u32 * 16);
+                    a.b(pc_labels[pc + width]);
+                    a.bind(miss);
+                }
                 emit_op_helper(&mut a, H_ADD_STRINGS, pc as u32, l_unwind);
                 a.b(done);
                 a.bind(slow);
@@ -3654,7 +3886,7 @@ pub fn compile(
             Op::MakeObject(..) => {
                 emit_op_helper(&mut a, H_MAKE_OBJECT, pc as u32, l_unwind);
             }
-            Op::MakeArray(..) => {
+            Op::MakeArray(..) | Op::MakeConstArray(_) => {
                 emit_op_helper(&mut a, H_MAKE_ARRAY, pc as u32, l_unwind);
             }
             Op::New(argc, _) => {
@@ -3688,6 +3920,15 @@ pub fn compile(
     // safe about it).
     emit_helper(&mut a, H_RETURN, 0);
     a.b(l_ret_ok);
+
+    // ---- interrupt: record uncatchable termination and exit immediately ----
+    a.bind(l_interrupt);
+    a.mov(0, 19);
+    a.movz(1, 0, 0);
+    a.mov(2, 20);
+    a.ldr_imm(16, 21, (H_TERMINATE * 8) as u32);
+    a.blr(16);
+    a.b(l_ret_throw);
 
     // ---- unwind: route a throw to the innermost try handler, or out ----
     a.bind(l_unwind);
@@ -3750,7 +3991,15 @@ pub fn compile(
         emit_direct_finish_stub(&mut a, ilayout, rc_ok && layout.rc_strong_off == 0);
     }
 
-    let words = a.finish();
+    let words = a.finish_with(|labels| {
+        for pin in &mut array_plans {
+            if let kernels::arrays::Guards::Nested(plan) = pin.as_mut() {
+                if let Some(label) = plan.entry {
+                    plan.entry = Some(labels[label].expect("bound array kernel") * 4);
+                }
+            }
+        }
+    });
     // Debug: `LUMEN_JIT_CODEDUMP=<substr>` prints the finished code words (hex, one per line)
     // of chunks whose leading slot names contain the substring — round-trip them through
     // `clang -c` + `objdump -d` for a disassembly of exactly what runs. Any value also prints
@@ -3817,6 +4066,8 @@ pub fn compile(
                 .any(|o| matches!(o, Op::LoadName(..) | Op::LoadNameForCall(..))),
             mem,
             len,
+            _pair_plans: pair_plans,
+            _array_plans: array_plans,
             pc_offsets: pc_insn.iter().map(|i| i * 4).collect(),
             max_stack,
         })
@@ -3839,6 +4090,19 @@ pub(crate) fn compile_hot(
     ilayout: &crate::interpreter::InterpLayout,
     _allow_background: bool,
 ) -> Option<Option<JitCode>> {
+    // The tree walker has no bytecode ICs. On a hot transition give
+    // field reads one chance to collect a shape before lowering. Do not
+    // delay forced compilation or a cold function entered for its loop.
+    #[cfg(lumen_x64)]
+    if _allow_background
+        && !chunk.field_warmup.replace(true)
+        && chunk.jit_ops().iter().any(|op| {
+            use crate::bytecode::Op;
+            matches!(op, Op::GetPropThis(..) | Op::GetPropLocal(..))
+        })
+    {
+        return None;
+    }
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "macos", target_os = "linux", target_os = "windows")
@@ -4678,13 +4942,13 @@ fn emit_direct_call(
     let strong = 0i32;
 
     // ---- checks (entry state: x12 = ic0 ptr, x10 = callee stored Rc ptr; NO mutations) ----
-    // direct bits 0 (no force resets) and 2 (recompile settled)
+    // direct bits 0 (no rest parameter) and 2 (recompile settled)
     if attempted_off >= 4096 {
         return false;
     }
     a.ldurb(9, 12, IC_DIRECT);
     let field1b = asm::logical_imm_w(1).unwrap();
-    a.logic_imm_w(0, 11, 9, field1b); // bit 0: no force resets
+    a.logic_imm_w(0, 11, 9, field1b); // bit 0: no rest parameter
     a.cbz(11, false, hit_slow);
     let field8 = asm::logical_imm_w(8).unwrap();
     a.logic_imm_w(0, 11, 9, field8); // bit 3: frame fits FRAME_BUF
@@ -12367,6 +12631,16 @@ fn build_chain(
             }
             Op::SetElemLocalDrop(x) if elem_ok && in_range(*x) && vdepth >= 2 => {
                 (ChainOp::SetElem(*x as u32 * 16, false), 0, 2)
+            }
+            // A generic chain bailout would replay the addition in the VM,
+            // bypassing the string accumulator's ownership checks.
+            Op::Add
+                if matches!(
+                    &ops[pc + 1..],
+                    [Op::StoreNameCached(..), ..] | [Op::Add, Op::StoreNameCached(..), ..]
+                ) =>
+            {
+                break
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div if vdepth >= 2 => {
                 let f = match ops[pc] {
@@ -21954,6 +22228,11 @@ fn emit_loop_chain(
         cond_virgins.clone()
     );
     emit_pass!(0..plan.cond_len, exit_b, all_virgins.clone());
+    let bail_interrupt = a.new_label();
+    // x16/x17 hold resident receiver pointers across emit_loop_chain; use x9 scratch.
+    a.ldr_imm(9, 19, JIT_CTX_INTERRUPT_OFF as u32);
+    a.ldrb_imm(9, 9, 0);
+    a.cbnz(9, false, bail_interrupt);
     a.b(body_l);
 
     // ---- exits and bails -------------------------------------------------------------------
@@ -21994,6 +22273,12 @@ fn emit_loop_chain(
         restore_ext(a);
     }
     a.b(pc_labels[plan.exit_pc]);
+    a.bind(bail_interrupt);
+    emit_flush(a, &all_virgins);
+    if plan.uses_ext {
+        restore_ext(a);
+    }
+    a.b(pc_labels[plan.jump_pc]);
     if plan.uses_ext {
         a.bind(pre_fail);
         restore_ext(a);
@@ -22232,23 +22517,53 @@ pub fn run(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Abrupt> {
+    // Short callbacks entered from the host can reuse the same fixed frame
+    // as compiled callers. A rest parameter, arguments object or captured
+    // local still requires the activation setup below.
+    if args.len() <= 1 && chunk.jit_no_activation() {
+        let mut arg =
+            std::mem::ManuallyDrop::new(args.first().cloned().unwrap_or(Value::Undefined));
+        // SAFETY: the caller retains its slice. Only the independent clone is
+        // moved into the frame (also consumed on throw). For zero arguments
+        // the unused Undefined slot owns nothing. The env outlives this call.
+        return unsafe {
+            run_moved(
+                i,
+                chunk,
+                code,
+                env,
+                this_val,
+                &mut *arg,
+                args.len(),
+                chunk.jit_frame(),
+            )
+        };
+    }
     let params = chunk.prepare_parameters(i, args);
     let args = params.as_ref();
+    let definition_env = env;
     let env = chunk.jit_make_run_env(i, env, &this_val, args);
     let (mut slots, mut stack) = i.vm_pool.pop().unwrap_or_default();
     let (n_params, n_slots) = chunk.jit_frame();
     let seed = n_params.min(args.len());
     slots.extend_from_slice(&args[..seed]);
     slots.resize(n_slots, Value::Undefined);
+    let arguments = chunk
+        .virtual_arguments()
+        .map(|_| kernels::arguments::Pending::new(i, args, &env));
     if let Some(s) = chunk.jit_arguments_slot() {
-        slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
-    }
-    for &s in chunk.jit_var_force_resets() {
-        slots[s as usize] = Value::Undefined;
+        if arguments.is_none() {
+            slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
+        }
     }
     drop(params);
     stack.clear();
-    stack.reserve(code.max_stack);
+    // Leave room for small direct calls in the reusable root stack.
+    stack.reserve(if cfg!(target_arch = "x86_64") {
+        code.max_stack.max(64)
+    } else {
+        code.max_stack
+    });
 
     let stack_base = stack.as_mut_ptr();
     let env_raw = Rc::as_ptr(&env) as *const u8;
@@ -22257,6 +22572,8 @@ pub fn run(
         helpers: i.jit_helpers.as_ptr(),
         stack_base,
         final_sp: stack_base,
+        #[cfg(target_arch = "x86_64")]
+        stack_limit: stack_base.wrapping_add(stack.capacity()),
         env_raw,
         this_raw: std::ptr::null(),
         global_body: jit_global_body(i, code),
@@ -22270,6 +22587,8 @@ pub fn run(
         chunk: Rc::as_ptr(chunk),
         this_val,
         slots: slots.as_mut_ptr(),
+        arguments,
+        interrupt_flag: i.interrupt_ptr as *const u8,
         inline_ic_safe: &i.inline_ic_safe as *const std::cell::Cell<bool> as *const u8,
         n_slots,
         slots_packed: false,
@@ -22284,11 +22603,10 @@ pub fn run(
     if PACKED_LOCAL_SLOTS {
         unsafe { ctx.pack_slots() };
     }
-    let entry: extern "C" fn(*mut JitCtx) -> u64 = unsafe { std::mem::transmute(code.mem) };
+    let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
     unsafe { ctx.unpack_slots() };
-    drop(env); // the env handle must outlive the run (ctx.env_ref aliases it)
-               // Drop any operands left on the raw stack (a throw can leave temporaries).
+    // Drop any operands left on the raw stack (a throw can leave temporaries).
     unsafe {
         let mut p = ctx.stack_base;
         while p < ctx.final_sp {
@@ -22297,6 +22615,9 @@ pub fn run(
         }
     }
     slots.clear();
+    if !Rc::ptr_eq(&env, definition_env) {
+        i.finish_activation(&env);
+    }
     stack.clear();
     if i.vm_pool.len() < 64 {
         i.vm_pool.push((slots, stack));
@@ -22315,6 +22636,9 @@ pub fn run(
 /// JIT fast-call frame carve one fixed raw buffer, so frame setup is a freelist pop + pointer
 /// math instead of `Vec` bookkeeping. Frames that need more fall back to the pooled-`Vec` path.
 pub(crate) const FRAME_BUF: usize = 256;
+
+/// Retain up to 256 KiB of lazily allocated frame storage per interpreter on x64.
+pub(crate) const FRAME_POOL_LIMIT: usize = 64;
 
 /// [`run`] for the JIT→JIT fast call: takes ownership of `argc` argument `Value`s at `args`
 /// (moved off the caller's operand stack — the caller must NOT drop them), seeding parameter
@@ -22406,17 +22730,19 @@ pub(crate) unsafe fn run_moved_shared(
         for k in seed..n_slots {
             *(slots_ptr.add(k) as *mut u8) = 0;
         }
-        for &s in chunk.jit_var_force_resets() {
-            let s = s as usize;
-            if s < seed {
-                std::ptr::drop_in_place(slots_ptr.add(s));
-                slots_ptr.add(s).write(Value::Undefined);
-            }
-        }
     }
 
     // Save the caller activation. The handlers allocation is deliberately shared; the callee's
     // watermark makes an escaping throw stop before it can consume the caller's regions.
+    #[cfg(target_arch = "x86_64")]
+    let old_limit = std::mem::replace(
+        &mut caller.stack_limit,
+        if legacy.is_none() {
+            slots_ptr.wrapping_add(FRAME_BUF)
+        } else {
+            stack_base.wrapping_add(code.max_stack)
+        },
+    );
     let old_stack_base = caller.stack_base;
     let old_final_sp = caller.final_sp;
     let old_slots = caller.slots;
@@ -22430,6 +22756,8 @@ pub(crate) unsafe fn run_moved_shared(
     let old_code_base = caller.code_base;
     let old_pc_offsets = caller.pc_offsets;
     let old_this = std::mem::replace(&mut caller.this_val, this_val);
+    // A constructor can be entered inside a direct call with a borrowed receiver.
+    let old_this_raw = std::mem::replace(&mut caller.this_raw, &caller.this_val);
     let old_error = caller.error.take();
     let old_ret = std::mem::take(&mut caller.ret);
     let handlers_len = caller.handlers.len();
@@ -22450,7 +22778,7 @@ pub(crate) unsafe fn run_moved_shared(
         unsafe { caller.pack_slots() };
     }
 
-    let entry: extern "C" fn(*mut JitCtx) -> u64 = unsafe { std::mem::transmute(code.mem) };
+    let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(caller);
     unsafe { caller.unpack_slots() };
     let callee_final_sp = caller.final_sp;
@@ -22492,7 +22820,7 @@ pub(crate) unsafe fn run_moved_shared(
     match legacy {
         None => {
             let buf = unsafe { std::ptr::NonNull::new_unchecked(slots_ptr) };
-            if i.frame_pool.len() < 64 {
+            if i.frame_pool.len() < FRAME_POOL_LIMIT {
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
@@ -22512,6 +22840,10 @@ pub(crate) unsafe fn run_moved_shared(
     }
 
     caller.handlers.truncate(handlers_len);
+    #[cfg(target_arch = "x86_64")]
+    {
+        caller.stack_limit = old_limit;
+    }
     caller.stack_base = old_stack_base;
     caller.final_sp = old_final_sp;
     caller.slots = old_slots;
@@ -22524,6 +22856,7 @@ pub(crate) unsafe fn run_moved_shared(
     caller.handler_floor = old_handler_floor;
     caller.code_base = old_code_base;
     caller.pc_offsets = old_pc_offsets;
+    caller.this_raw = old_this_raw;
     let callee_this = std::mem::replace(&mut caller.this_val, old_this);
     drop(callee_this);
     caller.error = old_error;
@@ -22556,11 +22889,25 @@ pub(crate) unsafe fn run_moved_env(
     frame: (usize, usize),
 ) -> Result<Value, Abrupt> {
     let args_ref = unsafe { std::slice::from_raw_parts(args, argc) };
+    #[cfg(lumen_jit)]
+    if chunk.virtual_arguments().is_some() {
+        // The borrowed entry clones the list into its own activation.
+        let result = run(
+            i,
+            chunk,
+            code,
+            unsafe { &*definition_env },
+            this_val,
+            args_ref,
+        );
+        unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(args, argc)) };
+        return result;
+    }
     let (activation, materialized) =
         chunk.jit_prepare_moved_entry(i, unsafe { &*definition_env }, &this_val, args_ref);
     // Only owned activation/materialized values survive here; the borrowed actual arguments
     // can now be moved into the frame.
-    unsafe {
+    let result = unsafe {
         run_moved_inner(
             i,
             chunk,
@@ -22572,7 +22919,11 @@ pub(crate) unsafe fn run_moved_env(
             frame,
             materialized,
         )
+    };
+    if !Rc::ptr_eq(&activation, unsafe { &*definition_env }) {
+        i.finish_activation(&activation);
     }
+    result
 }
 
 #[cfg(any(
@@ -22597,7 +22948,6 @@ unsafe fn run_moved_inner(
     materialized: Option<(usize, Value)>,
 ) -> Result<Value, Abrupt> {
     let seed = n_params.min(argc);
-    let materialized_slot = materialized.as_ref().map(|(slot, _)| *slot);
     // Frame memory: one fixed-size raw buffer from the freelist ([slots | operand stack]);
     // oversized frames use the legacy pooled-Vec pair. The buffer is a plain allocation (not a
     // bump arena), so parked coroutines holding frames on other threads can't be aliased.
@@ -22634,13 +22984,6 @@ unsafe fn run_moved_inner(
             }
             slots_ptr.add(slot).write(value);
         }
-        for &s in chunk.jit_var_force_resets() {
-            let s = s as usize;
-            if s < seed || materialized_slot == Some(s) {
-                std::ptr::drop_in_place(slots_ptr.add(s));
-                slots_ptr.add(s).write(Value::Undefined);
-            }
-        }
     }
 
     let env = unsafe { &*env };
@@ -22663,6 +23006,15 @@ unsafe fn run_moved_inner(
         chunk: Rc::as_ptr(chunk),
         this_val,
         slots: slots_ptr,
+        #[cfg(lumen_jit)]
+        arguments: None,
+        interrupt_flag: i.interrupt_ptr as *const u8,
+        #[cfg(target_arch = "x86_64")]
+        stack_limit: if legacy.is_none() {
+            slots_ptr.wrapping_add(FRAME_BUF)
+        } else {
+            stack_base.wrapping_add(code.max_stack)
+        },
         inline_ic_safe: &i.inline_ic_safe as *const std::cell::Cell<bool> as *const u8,
         n_slots,
         slots_packed: false,
@@ -22677,7 +23029,7 @@ unsafe fn run_moved_inner(
     if PACKED_LOCAL_SLOTS {
         unsafe { ctx.pack_slots() };
     }
-    let entry: extern "C" fn(*mut JitCtx) -> u64 = unsafe { std::mem::transmute(code.mem) };
+    let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
     unsafe { ctx.unpack_slots() };
     unsafe {
@@ -22718,7 +23070,7 @@ unsafe fn run_moved_inner(
     match legacy {
         None => {
             let buf = unsafe { std::ptr::NonNull::new_unchecked(slots_ptr) };
-            if i.frame_pool.len() < 64 {
+            if i.frame_pool.len() < FRAME_POOL_LIMIT {
                 i.frame_pool.push(buf);
             } else {
                 unsafe {

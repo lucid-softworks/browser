@@ -1,4 +1,4 @@
-//! Elide a yielded Array Iterator result while retaining the real iterator for close.
+//! Elide array iterator allocations while preserving the original protocol on escape.
 use crate::{
     interpreter::Interp,
     value::{Exotic, Value},
@@ -16,9 +16,137 @@ pub(crate) fn install(i: &mut Interp) {
     }
 }
 
+// GetIterator requires an object. A number in its private slot therefore
+// unambiguously encodes the next index, with the array rooted in the adjacent
+// slot. Only the realm's original values and next can create this state.
+// Neither exposes the iterator to JS until IteratorClose.
+pub(super) fn start(
+    chunk: &super::Chunk,
+    i: &mut Interp,
+    input: Value,
+) -> Result<(Value, Value), crate::interpreter::Abrupt> {
+    // Opt-in iterator feedback observes the native exhaustion call.
+    if chunk.iterator_entry_feedback.is_some() {
+        return i.get_iterator(&input);
+    }
+    start_loop(i, input)
+}
+
+pub(crate) fn start_loop(
+    i: &mut Interp,
+    input: Value,
+) -> Result<(Value, Value), crate::interpreter::Abrupt> {
+    if can_defer(i, &input).is_some() {
+        return Ok((Value::Num(0.0), input));
+    }
+    i.get_iterator(&input)
+}
+
+fn can_defer(i: &Interp, input: &Value) -> Option<()> {
+    use super::array_destructure::{original_values, plain_lookup};
+    let array = input.as_obj()?;
+    if i.depth + 1 >= crate::interpreter::MAX_EVAL_DEPTH
+        || !matches!(array.borrow().exotic, Exotic::Array)
+        || !i.ordinary_get_ptr(Rc::as_ptr(array) as usize)
+    {
+        return None;
+    }
+    let key = crate::builtins::well_known_key(i, "iterator")?;
+    let method = plain_lookup(array, &key)??;
+    if !Rc::ptr_eq(method.as_obj()?, original_values(i)?) {
+        return None;
+    }
+    let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
+    let next = plain_lookup(proto, "next")??;
+    Rc::ptr_eq(next.as_obj()?, i.extra_protos.get(ENABLED_NEXT)?).then_some(())
+}
+
+pub(crate) fn for_close(i: &Interp, slots: &[Value], slot: u16) -> Value {
+    let s = slot as usize;
+    match slots[s] {
+        Value::Num(index) => {
+            crate::builtins::make_array_iterator_at(i, slots[s + 1].clone(), 0, index as u32)
+        }
+        ref iterator => iterator.clone(),
+    }
+}
+
+// Outer None requests the protocol path. Inner None signals exhaustion.
+pub(crate) fn step(i: &Interp, slots: &mut [Value], it: u16, next: u16) -> Option<Option<Value>> {
+    let (s, n) = (it as usize, next as usize);
+    if !matches!(slots[s], Value::Num(_)) {
+        return try_yield(i, &slots[s], &slots[n]).map(Some);
+    }
+    if let Some(result) = deferred_step(slots, it, next) {
+        return Some(result);
+    }
+    // A hole or getter can run arbitrary JS. Resume at this index with
+    // the captured intrinsic, even if the body has replaced prototype.next.
+    slots[s] = for_close(i, slots, it);
+    slots[n] = Value::Obj(i.extra_protos[ENABLED_NEXT].clone());
+    None
+}
+
+/// Dedicated helper for wide JIT frames. On a miss the original opcode
+/// still owns both slots and performs all iterator protocol operations.
+///
+/// # Safety
+/// Same stack and frame requirements as `jit_exec`. IterStepL reserves
+/// two output slots for the value and the continue flag.
+pub(crate) unsafe extern "C" fn jit_step(
+    ctx: *mut crate::jit::JitCtx,
+    pc: u32,
+    sp: *mut Value,
+) -> crate::jit::SpFlag {
+    let frame = unsafe { &mut *ctx };
+    if !frame.slots_packed && !frame.opstat_enabled {
+        let chunk = unsafe { &*frame.chunk };
+        let super::Op::IterStepL(it, next) = chunk.ops[pc as usize] else {
+            unreachable!("expected iterator step")
+        };
+        let slots = unsafe { std::slice::from_raw_parts_mut(frame.slots, frame.n_slots) };
+        if let Some(value) = deferred_step(slots, it, next) {
+            // This path cannot call JS, throw or collect. Preserve inline
+            // frame location tracking just as the generic helper does.
+            unsafe { chunk.record_jit_inline_location(frame, pc as usize) };
+            let more = value.is_some();
+            unsafe {
+                sp.write(value.unwrap_or(Value::Undefined));
+                sp.add(1).write(Value::Bool(more));
+                return crate::jit::SpFlag {
+                    sp: sp.add(2),
+                    flag: 0,
+                };
+            }
+        }
+    }
+    unsafe { super::jit_exec(ctx, pc, sp) }
+}
+
+/// The iterator and array are both rooted in the frame. A miss leaves
+/// both slots untouched for the full protocol, including IteratorClose.
+#[inline(always)]
+fn deferred_step(slots: &mut [Value], it: u16, next: u16) -> Option<Option<Value>> {
+    let (s, n) = (it as usize, next as usize);
+    let Value::Num(index) = slots[s] else {
+        return None;
+    };
+    debug_assert_eq!(s + 1, n);
+    let array = slots[n].as_obj().expect("deferred array");
+    let result = own_array_step(array, index as u32)?;
+    if result.is_some() {
+        slots[s] = Value::Num(index + 1.0);
+        #[cfg(test)]
+        SUCCESSES.with(|n| n.set(n.get() + 1));
+    } else {
+        slots[n] = Value::Undefined;
+    }
+    Some(result)
+}
+
 /// Some is a yielded owned value, including Undefined. None has no visible effects:
 /// execute the original iterator_step. Exhaustion deliberately remains on that path.
-pub(super) fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> Option<Value> {
+fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> Option<Value> {
     let expected = i.extra_protos.get(ENABLED_NEXT)?;
     if !matches!(captured_next, Value::Obj(actual) if Rc::ptr_eq(actual, expected)) {
         return None;
@@ -54,7 +182,7 @@ pub(super) fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> 
         };
         (target, index as u32)
     };
-    let value = own_array_value(&target, index)?;
+    let value = own_array_step(&target, index)??;
     // All preflight is pure; no user code or GC occurred. Recheck on the mutable
     // borrow anyway, and never fall back after replacing this Number with Number.
     {
@@ -73,34 +201,28 @@ pub(super) fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> 
     Some(value)
 }
 
-fn own_array_value(target: &crate::value::Gc, index: u32) -> Option<Value> {
+#[inline(always)]
+fn own_array_step(target: &crate::value::Gc, index: u32) -> Option<Option<Value>> {
     let b = target.borrow();
     if !matches!(b.exotic, Exotic::Array) || !b.ic_plain.get() {
         return None;
     }
-    let length = b.props.get("length")?;
+    // An Array exotic cannot have an own index at or beyond its length.
+    // Probe live storage first, so only misses need to distinguish a hole
+    // (resume the full protocol) from exhaustion. Accessors also resume.
+    if let Some(element) = b.props.get_index(index) {
+        if element.accessor() || element.is_hole() {
+            return None;
+        }
+        return Some(Some(element.value()));
+    }
+    let length = b.props.length_property()?;
     if length.accessor() {
         return None;
     }
-    let Value::Num(length) = length.value() else {
-        return None;
-    };
-    if !length.is_finite()
-        || length.fract() != 0.0
-        || length > u32::MAX as f64
-        || f64::from(index) >= length
-    {
-        return None;
-    }
-    let element = b.props.get_index(index)?;
-    if element.accessor() {
-        return None;
-    }
-    let value = element.value();
-    if matches!(value, Value::Empty) {
-        return None;
-    }
-    Some(value)
+    // Non-number packed tags are NaNs and fail the exact u32 round trip.
+    let length = f64::from_bits(length.packed_bits());
+    (f64::from(length as u32) == length && f64::from(index) >= length).then_some(None)
 }
 
 #[cfg(test)]
@@ -121,9 +243,7 @@ mod tests {
                 Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
                 Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
             }
-            let expected = if tier == Tier::Interp
-                || std::env::var_os("LUMEN_NO_ARRAY_ITERATOR_STEP").is_some()
-            {
+            let expected = if std::env::var_os("LUMEN_NO_ARRAY_ITERATOR_STEP").is_some() {
                 0
             } else {
                 hits
@@ -134,6 +254,72 @@ mod tests {
                 "{tier:?}: yielded successes"
             );
         }
+    }
+
+    #[test]
+    fn deferred_close_exposes_the_correct_position_even_after_nested_loops() {
+        check(
+            r#"
+            var proto=Object.getPrototypeOf([].values()), next=proto.next, log='';
+            function scan(a,b,fail) {
+                outer: for(var x of a) {
+                    for(var y of b) {
+                        proto.return=function(){log+=next.call(this).value;return {};};
+                        if(fail)throw 'body';
+                        break outer;
+                    }
+                }
+            }
+            scan([1,2],[3,4],false);
+            var error;try{scan([5,6],[7,8],true);}catch(e){error=e;}
+            delete proto.return;
+            assert(log==='4286'&&error==='body');
+        "#,
+            4,
+        );
+    }
+
+    #[test]
+    fn close_after_getter_fallback_uses_the_advanced_iterator() {
+        check(
+            r#"
+            var proto=Object.getPrototypeOf([].values()), next=proto.next;
+            var reads=0, closed=0, remaining;
+            function scan(a) {
+                for (const row of a) {
+                    if (row === 1) {
+                        Object.defineProperty(a, 1, {get(){reads++;return 2;}});
+                        proto.next=function(){throw 'replacement';};
+                        proto.return=function(){closed++;remaining=next.call(this).value;return {};};
+                    } else break;
+                }
+            }
+            scan([1,0,3]);
+            proto.next=next;
+            delete proto.return;
+            assert(reads===1 && closed===1 && remaining===3);
+        "#,
+            1,
+        );
+    }
+
+    #[test]
+    fn deferred_getter_resumes_with_the_original_next() {
+        check(
+            r#"
+            var proto=Object.getPrototypeOf([].values()),next=proto.next,reads=0;
+            function scan(a){var sum=0;for(var x of a){
+                sum+=x;
+                if(x===1){
+                    proto.next=function(){throw 'replacement';};
+                    Object.defineProperty(a,1,{get:function(){reads++;return 2;}});
+                }
+            }return sum;}
+            assert(scan([1,0,3])===6&&reads===1);
+            proto.next=next;
+        "#,
+            2,
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "lumen"
-version = "0.1.5"
+version = "0.1.10"
 edition = "2021"
 license = "MIT"
 
@@ -30,6 +30,8 @@ embed = []
 # stability commitment — for measurement only.
 bench = []
 fibers = ["dep:corosensei"]
+# Use the runtime CLI allocator in the standalone Linux x64 shell.
+linux-x64-allocator = ["dep:mimalloc"]
 
 [lints.clippy]
 type_complexity = "allow"
@@ -66,3 +68,4 @@ required-features = ["bench"]
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
 corosensei = { version = "0.3", optional = true }
+mimalloc = { version = "=0.1.52", default-features = false, optional = true }

@@ -242,7 +242,7 @@ mod tests {
         binding.initialized = false;
         assert!(unsafe { checked_binding(&binding) }.is_null());
         binding.initialized = true;
-        binding.import_ref = Some((new_scope(None), "x".into()));
+        binding.import_ref = Some(Box::new((new_scope(None), "x".into())));
         assert!(unsafe { checked_binding(&binding) }.is_null());
         binding.import_ref = None;
         binding.value = Value::Empty;
@@ -273,6 +273,8 @@ mod tests {
         let mem = unsafe { sys::alloc_exec(words.as_ptr().cast(), len) };
         assert!(!mem.is_null());
         JitCode {
+            _pair_plans: Vec::new(),
+            _array_plans: Vec::new(),
             mem,
             len,
             pc_offsets: Vec::new(),
@@ -309,7 +311,7 @@ mod tests {
         assert!(probe().is_null());
         holder.borrow_mut().vars.get_mut("x").unwrap().initialized = true;
         holder.borrow_mut().vars.get_mut("x").unwrap().import_ref =
-            Some((new_scope(None), "y".into()));
+            Some(Box::new((new_scope(None), "y".into())));
         assert!(probe().is_null());
         holder.borrow_mut().vars.get_mut("x").unwrap().import_ref = None;
         assert!(!probe().is_null());

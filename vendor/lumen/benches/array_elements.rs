@@ -30,6 +30,12 @@ fn main() {
     run_case(&mut bench, "packed/store-4096", packed, "packedStore()");
     run_case(&mut bench, "packed/length-10k", packed, "packedLength()");
 
+    let queue = concat!(
+        "function queue(){var q=[];for(var i=0;i<256;i++)q.push(i);var sum=0;",
+        "for(var i=0;i<4096;i++){q.push(i);sum+=q.shift();}return sum;}",
+    );
+    run_case(&mut bench, "packed/push-shift-queue-256", queue, "queue()");
+
     let holey = concat!(
         "var holey=new Array(4096);for(var i=0;i<4096;i+=2)holey[i]=i;",
         "function holeyRead(){var sum=0;for(var i=0;i<holey.length;i++)sum+=holey[i]||0;return sum;}",
@@ -42,11 +48,44 @@ fn main() {
     );
     run_case(&mut bench, "iterator/values-4096", iterator, "iterate()");
 
+    let generator = concat!(
+        "function* range(n){for(var i=0;i<n;i++)yield i;}",
+        "function drainGenerator(){var sum=0;for(var value of range(4096))sum+=value;return sum;}",
+    );
+    run_case(
+        &mut bench,
+        "iterator/generator-4096",
+        generator,
+        "drainGenerator()",
+    );
+
     let typed = concat!(
         "var typed=new Uint32Array(4096);for(var i=0;i<typed.length;i++)typed[i]=i;",
         "function typedRead(){var sum=0;for(var i=0;i<typed.length;i++)sum+=typed[i];return sum;}",
     );
     run_case(&mut bench, "typed/read-4096", typed, "typedRead()");
+
+    // Reuse the unsorted input so each iteration does the same work.
+    let sorting = concat!(
+        "var keys=[];for(var i=0;i<4096;i++)keys.push((i*2654435761+19)%4096);",
+        "var words=keys.map(x=>'key'+(10000+x)), ints=new Int32Array(keys);",
+        "var big=new BigInt64Array(keys.map(x=>BigInt(x)));",
+        "function desc(a,b){return b-a;}",
+    );
+    run_case(
+        &mut bench,
+        "sort/strings-4096",
+        sorting,
+        "words.toSorted()[0]",
+    );
+    run_case(&mut bench, "sort/bigint-4096", sorting, "big.toSorted()[0]");
+    run_case(&mut bench, "sort/int32-4096", sorting, "ints.toSorted()[0]");
+    run_case(
+        &mut bench,
+        "sort/compare-4096",
+        sorting,
+        "keys.toSorted(desc)[0]",
+    );
 
     bench.report();
 }

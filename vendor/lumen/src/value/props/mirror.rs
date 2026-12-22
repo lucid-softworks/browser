@@ -49,17 +49,22 @@ impl Props {
         if self.mirror_flags & MIRROR_OK == 0 {
             return;
         }
-        // Peek the value first: an object-element array (its very first push, typically) must
-        // not pay a buffer allocation just to invalidate it.
-        {
-            let p = &self.entries[slot].1;
-            let ok = matches!(p.value(), Value::Num(f) if f.to_bits() != MIRROR_HOLE)
-                && !p.accessor()
-                && p.writable();
-            if !ok {
-                self.mirror_invalidate();
-                return;
+        // Decode once and append the actual value. Check lockstep before
+        // growing, including on paths that inserted a run of absent slots.
+        let p = &self.entries[slot].1;
+        let value = match p.value() {
+            Value::Num(f)
+                if !p.accessor()
+                    && p.writable()
+                    && f.to_bits() != MIRROR_HOLE
+                    && self.elems.mirror_len() + pads + 1 == self.elems.len() =>
+            {
+                f
             }
+            _ => return self.mirror_invalidate(),
+        };
+        if !f64_exact_i32(value) {
+            self.mirror_flags &= !MIRROR_ALL_I32;
         }
         if pads > 0 {
             self.mirror_flags &= !MIRROR_NO_HOLES;
@@ -67,9 +72,7 @@ impl Props {
             self.elems
                 .mirror_extend(std::iter::repeat_n(f64::from_bits(MIRROR_HOLE), pads));
         }
-        self.elems.mirror_push(0.0);
-        let n = self.elems.mirror_len() - 1;
-        self.mirror_sync(n, slot, false); // freshly appended: never a pre-existing hole
+        self.elems.mirror_push(value);
     }
 
     /// One-load dense element read: `Some(f)` is the element's Num value; `None` means the
@@ -92,11 +95,11 @@ impl Props {
     /// generic path.
     #[inline]
     pub(crate) fn set_index_value(&mut self, n: u32, v: Value) -> Result<(), Value> {
-        if let Some(packed) = self.elems.packed_mut() {
+        if let Some(packed) = self.elems.packed_slice_mut() {
             let Some(p) = packed.get_mut(n as usize) else {
                 return Err(v);
             };
-            if matches!(p.value(), Value::Empty) || p.accessor() || !p.writable() {
+            if p.is_hole() || p.accessor() || !p.writable() {
                 return Err(v);
             }
             p.set_value(v);
@@ -169,10 +172,25 @@ impl Props {
 }
 
 #[cfg(all(
-    target_arch = "x86_64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
 impl Props {
+    /// Borrow the complete hole-free mirror while the owning array is borrowed.
+    pub(crate) fn int_slice(&self) -> Option<&[f64]> {
+        let mask = MIRROR_OK | MIRROR_NO_HOLES | MIRROR_ALL_I32;
+        (self.mirror_flags & mask == mask).then_some(&self.elems.mirror)
+    }
+
+    /// The caller must guard every load from this table. Missing
+    /// elements have a nonnumeric NaN payload in the mirror.
+    pub(crate) fn jit_lookup_range(&mut self, len: usize) -> Option<&[f64]> {
+        if self.mirror_flags & MIRROR_OK == 0 || len == 0 || len > self.elems.mirror_len() {
+            return None;
+        }
+        Some(&self.elems.buffers_mut().mirror[..len])
+    }
+
     /// Borrow a dense interval until the next call or structural mutation.
     /// The generated kernel must update both the mirror and the authoritative
     /// entry for each store. A declined guard may conservatively clear ALL_I32.
@@ -200,4 +218,21 @@ impl Props {
             self.entries.as_mut_ptr().cast(),
         ])
     }
+}
+
+#[test]
+fn overwrite_keeps_small_arrays_inline_and_detaches_literals() {
+    let template = Props::packed_array_from_values([Value::Num(1.0), Value::Num(2.0)].into_iter());
+    let mut left = template.instantiate_array_literal();
+    let right = template.instantiate_array_literal();
+    assert!(left.set_index_value(1, Value::Num(9.0)).is_ok());
+    assert!(left.elems.packed.is_none());
+    assert!(matches!(
+        left.get_index(1).unwrap().value(),
+        Value::Num(9.0)
+    ));
+    assert!(matches!(
+        right.get_index(1).unwrap().value(),
+        Value::Num(2.0)
+    ));
 }

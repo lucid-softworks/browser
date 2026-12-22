@@ -22,10 +22,6 @@ pub(crate) enum CollectionKind {
 }
 
 impl CollectionKind {
-    pub(crate) fn is_weak(self) -> bool {
-        matches!(self, Self::WeakMap | Self::WeakSet)
-    }
-
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Map => "Map",
@@ -83,6 +79,42 @@ impl CollectionData {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &(Value, Value)> {
         self.entries.iter().filter_map(|entry| entry.pair.as_ref())
+    }
+
+    /// Each occupied slot owns both values, even when a Set stores the
+    /// same object twice. The index and tombstones own no references.
+    /// Count these ownership edges even for weak collections during root discovery.
+    pub(crate) fn visit_objects(&self, mut visit: impl FnMut(&crate::value::Gc)) {
+        for (key, value) in self.iter() {
+            if let Value::Obj(object) = key {
+                visit(object);
+            }
+            if let Value::Obj(object) = value {
+                visit(object);
+            }
+        }
+    }
+
+    pub(crate) fn is_weak(&self) -> bool {
+        matches!(self.kind, CollectionKind::WeakMap | CollectionKind::WeakSet)
+    }
+
+    /// The collector still holds its snapshot while removing these entries.
+    /// Symbols are outside the object graph and are retained conservatively.
+    pub(crate) fn sweep_weak_keys(&mut self) {
+        if !self.is_weak() {
+            return;
+        }
+        let dead: Vec<_> = self
+            .iter()
+            .filter_map(|(key, _)| match key {
+                Value::Obj(o) if !o.borrow().gc_marked() => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        for key in dead {
+            self.remove_weak(&key);
+        }
     }
 
     fn find(&self, key: &Value, hash: u64) -> Option<usize> {

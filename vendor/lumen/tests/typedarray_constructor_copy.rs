@@ -52,3 +52,97 @@ fn typedarray_constructor_copies_internal_elements() {
         }
     }
 }
+
+#[test]
+fn fixed_buffer_publication_keeps_brand_aliases_and_transfer() {
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+            function assert(b){if(!b)throw Error("buffer")}
+            class Words extends Uint16Array {}
+            const a=new Words(5);
+            a[2]=79; Object.preventExtensions(a);
+            const b=a.subarray(2);
+            const saved=b.buffer;
+            assert(a.buffer===saved && saved instanceof ArrayBuffer);
+            assert(saved.byteLength===10 && saved.maxByteLength===10 && !saved.resizable);
+            assert(a.buffer!==new Words(5).buffer && b[0]===79);
+            b[0]=81; assert(a[2]===81);
+            const c=saved.transfer();
+            assert(b.length===0 && a.length===0 && a.buffer===saved && saved.detached);
+            assert(new Uint16Array(c)[2]===81);
+            const empty=new Uint8Array(0);
+            assert(empty.buffer.byteLength===0 && empty.buffer===empty.buffer);
+            const r=new ArrayBuffer(4,{maxByteLength:12});
+            const tracking=new Uint8Array(r);
+            assert(!Reflect.preventExtensions(tracking) && tracking.buffer===r);
+            r.resize(9); assert(tracking.length===9);
+            "ok"
+        "#,
+                false,
+            )
+            .unwrap();
+        match result {
+            Completion::Value(v) => assert_eq!(v, "ok", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
+#[test]
+fn array_input_observes_iterator_lookup_and_collects_before_conversion() {
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+            function check(ok, what) { if (!ok) throw Error(what); }
+            const numbers = Array.from({length: 320}, (_, i) => 2 * i - 1);
+            const copy = new Uint8Array(numbers);
+            numbers[0] = 42;
+            check(copy.length === 320 && copy[0] === 255 && copy[319] === 125, "numeric copy");
+
+            let gets = 0;
+            const a = [{valueOf(){ a[1] = 99; return 7; }}, 2];
+            Object.defineProperty(a, Symbol.iterator, {get(){
+                gets++;
+                a[1] = 3;
+                return Array.prototype.values;
+            }});
+            check(new Uint8Array(a).join() === "7,3" && gets === 1 && a[1] === 99, "snapshot");
+
+            const sparse = [1,,3];
+            const proto = Object.create(Array.prototype);
+            Object.defineProperty(proto, "1", {get(){sparse.push(4); return 2;}});
+            Object.setPrototypeOf(sparse, proto);
+            check(new Uint8Array(sparse).join() === "1,2,3,4", "inherited getter");
+            const custom = [5,6];
+            custom[Symbol.iterator] = function*(){yield 8;};
+            check(new Uint8Array(custom).join() === "8", "iterator override");
+
+            const iterProto = Object.getPrototypeOf([].values());
+            const original = iterProto.next;
+            let lookups = 0;
+            Object.defineProperty(iterProto, "next", {configurable:true, get(){
+                lookups++;
+                return function(){return {done:true}};
+            }});
+            check(new Uint8Array([1,2]).length === 0 && lookups === 1, "next getter");
+            Object.defineProperty(iterProto, "next", {value:original, writable:true});
+            "passed"
+        "#,
+                false,
+            )
+            .unwrap();
+        match result {
+            Completion::Value(v) => assert_eq!(v, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}

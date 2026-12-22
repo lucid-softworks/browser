@@ -135,6 +135,7 @@ impl PackedValue {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn pack(value: Value) -> PackedValue {
         let bits = match value {
             Value::Undefined => PACK_UNDEFINED,
@@ -365,8 +366,9 @@ pub struct JitLayout {
     pub obj_is_constructor: usize,
     pub obj_extensible: usize,
     pub props_shape: usize,
+    pub props_len_slot: usize,
     pub props_proto_flag: usize,
-    /// The `entries` `Vec` within `Props`.
+    /// Named entry storage (inline or heap on x64, a Vec elsewhere).
     pub props_entries: usize,
     /// The data-pointer word within a `Vec` (not necessarily offset 0 — RawVec layout is unstable).
     pub vec_ptr_off: usize,
@@ -413,6 +415,9 @@ pub struct JitLayout {
     pub obj_ic_plain: usize,
     /// `Rc::as_ptr(env)` → the scope's `VarMap` generation counter (through the `RefCell`).
     pub scope_gen: usize,
+    /// From the child RefCell to its stored parent Rc, then to the parent generation.
+    pub scope_parent: usize,
+    pub parent_gen: usize,
     /// `value` within a `Binding` (the LoadName template's 16-byte copy source).
     pub binding_value: usize,
     /// `mutable` within a `Binding` (free-name update/store guard).
@@ -501,15 +506,15 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         && vec_len_off.is_some_and(|o| v32words[o / 8] == 1)
         && vec_cap_off.is_some_and(|o| v32words[o / 8] == 3);
 
-    // DenseStorage is deliberately a transparent nullable pointer to boxed buffer headers. The
-    // JIT first follows this pointer and then uses the probed Vec offsets above. Verify the niche
-    // than relying on it silently if a future compiler changes the representation.
-    let thin_some = DenseStorage(Some(Box::new(DenseBuffers::default())));
+    // Probe the Rc header offset as well as the null niche. All native
+    // dense offsets below are relative to the stored Rc allocation base.
+    let thin_some = DenseStorage(Some(Rc::new(DenseBuffers::default())));
     let thin_word = unsafe { *(&thin_some as *const DenseStorage as *const usize) };
     let thin_expected = thin_some.0.as_deref().unwrap() as *const DenseBuffers as usize;
     let thin_none = DenseStorage(None);
     let thin_none_word = unsafe { *(&thin_none as *const DenseStorage as *const usize) };
-    let thin_vec_ok = thin_word == thin_expected && thin_none_word == 0;
+    let dense_base = thin_expected.wrapping_sub(thin_word);
+    let thin_vec_ok = dense_base == gc_data_off && thin_none_word == 0;
 
     // Keyless packed-element sidecar: probe both Option<Box<_>>'s null niche and Vec<Property>'s
     // header words independently. The JIT follows the Box pointer, then uses the same located
@@ -548,7 +553,8 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
 
     // Scope offsets for the inline LoadName template: Rc::as_ptr → RefCell<Scope> value →
     // Scope.vars → VarMap generation. The RefCell value offset is probed on a live scope.
-    let probe_env = crate::interpreter::new_scope(None);
+    let parent = crate::interpreter::new_scope(None);
+    let probe_env = crate::interpreter::new_scope(Some(parent.clone()));
     let scope_addr = {
         let b = probe_env.borrow();
         &*b as *const crate::interpreter::Scope as usize
@@ -557,10 +563,17 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let scope_gen = scope_refcell
         + offset_of!(crate::interpreter::Scope, vars)
         + crate::interpreter::VarMap::generation_offset();
+    let scope_parent = scope_refcell + offset_of!(crate::interpreter::Scope, parent);
+    let stored_parent = unsafe {
+        *(&probe_env.borrow().parent as *const Option<crate::interpreter::Env> as *const usize)
+    };
+    let parent_gen = Rc::as_ptr(&parent) as usize - stored_parent + scope_gen;
     let binding_value = offset_of!(crate::interpreter::Binding, value);
     let binding_mutable = offset_of!(crate::interpreter::Binding, mutable);
     let binding_init = offset_of!(crate::interpreter::Binding, initialized);
 
+    #[cfg(target_arch = "x86_64")]
+    let strong_ok = strong_ok && crate::bigint::JsBigInt::jit_rc_layout(rcbox_data);
     let valid = strong_ok
         && niche_ok
         && vec_ptr_off.is_some()
@@ -579,17 +592,18 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         obj_is_constructor: offset_of!(Object, is_constructor),
         obj_extensible: offset_of!(Object, extensible),
         props_shape: offset_of!(Props, shape),
+        props_len_slot: offset_of!(Props, len_slot),
         props_proto_flag: offset_of!(Props, proto_flag),
         props_entries: offset_of!(Props, entries),
         vec_ptr_off: vec_ptr_off.unwrap_or(0),
         vec_len_off: vec_len_off.unwrap_or(0),
         vec_cap_off: vec_cap_off.unwrap_or(0),
         props_elems: offset_of!(Props, elems),
-        dense_elems: offset_of!(DenseBuffers, elems),
-        dense_mirror: offset_of!(DenseBuffers, mirror),
-        dense_packed: offset_of!(DenseBuffers, packed),
-        dense_inline_len: DenseBuffers::inline_len_offset(),
-        dense_inline_slots: DenseBuffers::inline_slots_offset(),
+        dense_elems: dense_base + offset_of!(DenseBuffers, elems),
+        dense_mirror: dense_base + offset_of!(DenseBuffers, mirror),
+        dense_packed: dense_base + offset_of!(DenseBuffers, packed),
+        dense_inline_len: dense_base + DenseBuffers::inline_len_offset(),
+        dense_inline_slots: dense_base + DenseBuffers::inline_slots_offset(),
         props_mirror_flags: offset_of!(Props, mirror_flags),
         entry_size: std::mem::size_of::<(Rc<str>, Property)>(),
         entry_key: offset_of!((Rc<str>, Property), 0),
@@ -608,6 +622,8 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         exotic_array_tag,
         exotic_strwrap_tag,
         scope_gen,
+        scope_parent,
+        parent_gen,
         binding_value,
         binding_mutable,
         binding_init,
@@ -765,6 +781,14 @@ impl Callable {
     }
 }
 
+/// A proxy owns both references, even when they point to the same object.
+/// Revocation clears the handler while preserving the proxy's identity.
+#[derive(Clone)]
+pub struct ProxySlots {
+    pub(crate) target: Gc,
+    pub(crate) handler: Option<Gc>,
+}
+
 /// Exotic internal data for built-in object kinds (arrays, primitive wrappers). The wrapper
 /// variants are read by the `this_*` coercion helpers but not yet constructed (`new String()` etc.
 /// still return primitives — boxing is the next built-ins milestone).
@@ -772,22 +796,30 @@ impl Callable {
 #[allow(dead_code)]
 pub enum Exotic {
     None,
+    Promise(Box<crate::interpreter::PromiseState>),
     Array,
     BoolWrap(bool),
     NumWrap(f64),
     StrWrap(Box<crate::lstr::LStr>),
     SymWrap(Rc<SymbolData>),
     BigIntWrap(Box<crate::bigint::JsBigInt>),
-    /// An error object. Carries the captured call-stack frames as a preformatted string (the
+    /// An error object. Carries the captured call-stack frames as a list of names (the
     /// `\n    at <fn>` lines, empty when thrown at top level), snapshotted at construction; the
     /// `Error.prototype.stack` getter prepends the live `name: message` head. name/message live as
     /// ordinary properties, and the tag lets `Error.prototype.toString` / the test262 runner
     /// recognise an error cheaply.
-    Error(Box<Rc<str>>),
+    /// `None` means capture was disabled, distinct from a captured stack with zero frames.
+    Error(Box<Option<ErrorFrames>>),
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
+    Proxy(Box<ProxySlots>),
+    // These slots deliberately contribute no strong heap edges to cycle collection.
+    WeakRefObject(std::rc::Weak<RefCell<Object>>),
+    WeakRefSymbol(std::rc::Weak<SymbolData>),
 }
+
+pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
 
 impl Exotic {
     pub(crate) fn str_wrap(value: crate::lstr::LStr) -> Exotic {
@@ -798,36 +830,52 @@ impl Exotic {
         Exotic::BigIntWrap(Box::new(value))
     }
 
-    pub(crate) fn error(stack: Rc<str>) -> Exotic {
+    pub(crate) fn error(stack: Option<ErrorFrames>) -> Exotic {
         Exotic::Error(Box::new(stack))
     }
 }
 
+/// Recomputed by the count pass on every collection. A leaf has no edges to
+/// trace beyond the interpreter's rooted Object.prototype.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GcMark {
+    UnmarkedLeaf,
+    Unmarked,
+    Marked,
+}
+
+// Group the receiver guards and shape at the front of the allocation.
+// The layout probe supplies the offsets to generated code.
+#[cfg_attr(target_arch = "x86_64", repr(C))]
 pub struct Object {
     pub(crate) proto: Option<Gc>,
-    pub(crate) props: Props,
+    /// GC scratch: mark bit and internal-reference count while collection runs. Between
+    /// collections `gc_internal` holds this object's raw-registry slot; the collector restores
+    /// every slot before sweeping can drop an object.
+    pub(crate) gc_internal: Cell<u32>,
+    pub(crate) gc_mark: Cell<GcMark>,
     pub(crate) extensible: bool,
-    pub(crate) call: Callable,
-    pub(crate) exotic: Exotic,
-    /// `false` for objects whose behavior lives in an interpreter side table — proxies, typed
-    /// arrays, module namespaces — which the `exotic` tag can't reveal. The JIT's inline
+    /// The construct-time prototype handed to instances (`F.prototype`), cached for `new`.
+    pub(crate) is_constructor: bool,
+    /// `false` for receivers that require checked access, including proxies, typed
+    /// arrays and module namespaces. The JIT's inline
     /// property/element caches check this byte on the receiver and take the checked helper when
     /// clear, so ONE proxy existing somewhere no longer disables the caches for every plain
     /// object in the program (the old global `inline_ic_safe` latch).
     pub(crate) ic_plain: Cell<bool>,
-    /// The construct-time prototype handed to instances (`F.prototype`), cached for `new`.
-    pub(crate) is_constructor: bool,
-    /// GC scratch: mark bit and internal-reference count while collection runs. Between
-    /// collections `gc_internal` holds this object's raw-registry slot; the collector restores
-    /// every slot before sweeping can drop an object.
-    pub(crate) gc_mark: Cell<bool>,
-    pub(crate) gc_internal: Cell<u32>,
+    pub(crate) exotic: Exotic,
+    pub(crate) props: Props,
+    pub(crate) call: Callable,
     // A coroutine can release the last handle on a different OS thread. Keep the allocating
     // registry alive and remove the slot there, rather than consulting the dropping thread's TLS.
     gc_owner: Rc<GcState>,
 }
 
 impl Object {
+    pub(crate) fn gc_marked(&self) -> bool {
+        self.gc_mark.get() == GcMark::Marked
+    }
+
     pub(crate) fn new(proto: Option<Gc>) -> Gc {
         Self::new_with_capacity(proto, 0)
     }
@@ -836,41 +884,51 @@ impl Object {
     /// chunks derive a conservative straight-line field count, replacing the usual 1 → 2 → 4
     /// growth sequence with one exact allocation. The hint lives on shared code, not instances.
     pub(crate) fn new_with_capacity(proto: Option<Gc>, property_capacity: usize) -> Gc {
-        Self::new_with_parts(proto, Props::with_capacity(property_capacity), Exotic::None)
+        // Keep the empty inline slots uninitialized all the way to the
+        // allocation. Passing a complete map across this boundary copies
+        // the unused payload of every small object.
+        Self::allocate(proto, Props::with_capacity(property_capacity), Exotic::None)
     }
 
     /// Allocate an object around an already-finalized property map. Literal fast paths can build
     /// the map from moved stack values before allocation, avoiding an empty map plus RefCell
     /// replacement on every object.
     pub(crate) fn new_with_parts(proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
-        GC_STATE.with(|current| {
-            let state = current.borrow();
-            state.live.set(state.live.get() + 1);
-            let mut reg = state.registry.borrow_mut();
-            let slot = match reg.free.pop() {
-                Some(slot) => slot,
-                None => {
-                    let slot = reg.entries.len();
-                    reg.entries.push(std::ptr::null());
-                    slot
-                }
-            };
-            let slot_u32: u32 = slot.try_into().expect("object registry exceeded u32 slots");
-            let obj = Rc::new(RefCell::new(Object {
-                proto,
-                props,
-                extensible: true,
-                call: Callable::None,
-                exotic,
-                ic_plain: Cell::new(true),
-                is_constructor: false,
-                gc_mark: Cell::new(false),
-                gc_internal: Cell::new(slot_u32),
-                gc_owner: state.clone(),
-            }));
-            reg.entries[slot] = Rc::as_ptr(&obj);
-            obj
-        })
+        Self::allocate(proto, props, exotic)
+    }
+
+    #[inline(always)]
+    fn allocate(proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
+        GC_STATE.with(|current| Self::allocate_in(&current.borrow(), proto, props, exotic))
+    }
+
+    #[inline(always)]
+    fn allocate_in(state: &Rc<GcState>, proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
+        state.live.set(state.live.get() + 1);
+        let mut reg = state.registry.borrow_mut();
+        let slot = match reg.free.pop() {
+            Some(slot) => slot,
+            None => {
+                let slot = reg.entries.len();
+                reg.entries.push(std::ptr::null());
+                slot
+            }
+        };
+        let slot_u32: u32 = slot.try_into().expect("object registry exceeded u32 slots");
+        let obj = Rc::new(RefCell::new(Object {
+            proto,
+            props,
+            extensible: true,
+            call: Callable::None,
+            exotic,
+            ic_plain: Cell::new(true),
+            is_constructor: false,
+            gc_mark: Cell::new(GcMark::Unmarked),
+            gc_internal: Cell::new(slot_u32),
+            gc_owner: state.clone(),
+        }));
+        reg.entries[slot] = Rc::as_ptr(&obj);
+        obj
     }
 }
 
@@ -887,6 +945,41 @@ impl Drop for Object {
         reg.free.push(slot);
         drop(reg);
         state.live.set(state.live.get() - 1);
+        // An abandoned pending chain can own its entire tail through reactions.
+        // Drain those owners iteratively, without holding a borrow across drop.
+        if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
+        {
+            let promise = std::mem::replace(&mut self.exotic, Exotic::None);
+            if let Some(queue) = state.dropping_promises.borrow_mut().as_mut() {
+                queue.push(promise);
+                return;
+            }
+            state.dropping_promises.replace(Some(Vec::new()));
+            drop(promise);
+            loop {
+                let next = state.dropping_promises.borrow_mut().as_mut().unwrap().pop();
+                let Some(next) = next else { break };
+                drop(next);
+            }
+            state.dropping_promises.take();
+        }
+        // A deeply nested acyclic object/array graph can own its entire chain through `props`.
+        // Drain those owners iteratively so dropping deep trees never overflows the native stack.
+        if self.props.has_drop_children() {
+            let props = std::mem::take(&mut self.props);
+            if let Some(queue) = state.dropping_props.borrow_mut().as_mut() {
+                queue.push(props);
+                return;
+            }
+            state.dropping_props.replace(Some(Vec::new()));
+            drop(props);
+            loop {
+                let next = state.dropping_props.borrow_mut().as_mut().unwrap().pop();
+                let Some(next) = next else { break };
+                drop(next);
+            }
+            state.dropping_props.take();
+        }
     }
 }
 
@@ -901,6 +994,8 @@ struct GcRegistry {
 
 struct GcState {
     registry: RefCell<GcRegistry>,
+    dropping_promises: RefCell<Option<Vec<Exotic>>>,
+    dropping_props: RefCell<Option<Vec<Props>>>,
     live: Cell<i64>,
     scopes: RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>,
     iterator_result: std::cell::OnceCell<Props>,
@@ -913,6 +1008,8 @@ thread_local! {
             free: Vec::new(),
         }),
         live: Cell::new(0),
+        dropping_promises: RefCell::new(None),
+        dropping_props: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));
@@ -927,6 +1024,13 @@ pub(crate) fn gc_context() -> GcContext {
 }
 
 impl GcContext {
+    /// Allocate within a synchronous batch without consulting TLS for each
+    /// record. No registry borrow survives the allocation or spans a GC poll.
+    #[inline]
+    pub(crate) fn plain_object(&self, proto: &Gc, props: Props) -> Gc {
+        Object::allocate_in(&self.0, Some(proto.clone()), props, Exotic::None)
+    }
+
     pub(crate) fn enter(self) -> GcContextGuard {
         GC_STATE.with(|current| GcContextGuard(Some(current.replace(self.0))))
     }
@@ -968,49 +1072,39 @@ pub(crate) fn live_objects_ptr() -> *const i64 {
 #[allow(dead_code)]
 pub fn gc_snapshot() -> Vec<Gc> {
     let mut live = Vec::new();
-    gc_snapshot_into(&mut live);
+    gc_snapshot_into::<false>(&mut live);
     live
 }
 
-/// Fill a reusable buffer with strong handles to every currently-live heap object.
-pub(crate) fn gc_snapshot_into(live: &mut Vec<Gc>) {
+/// A collecting snapshot keeps the live handles in exact registry order. The
+/// root pass can then recover the slot from the snapshot index, without a
+/// separate pass over all objects. Diagnostic snapshots leave slots intact.
+pub(crate) fn gc_snapshot_into<const COLLECT: bool>(live: &mut Vec<Gc>) {
     live.clear();
     GC_STATE.with(|current| {
         let state = current.borrow();
-        let reg = state.registry.borrow();
-        live.reserve(reg.entries.len().saturating_sub(reg.free.len()));
-        for &ptr in &reg.entries {
-            if ptr.is_null() {
-                continue;
-            }
-            unsafe {
-                Rc::increment_strong_count(ptr);
-                live.push(Rc::from_raw(ptr));
-            }
-        }
-    })
-}
-
-/// Restore `gc_internal` from scratch reference counts to registry-slot ids. Collection calls
-/// this after marking and before sweeping side tables/properties can release the final owner of
-/// any object, so `Object::drop` always sees its stable slot.
-pub(crate) fn gc_restore_registry_slots() {
-    GC_STATE.with(|current| {
-        let state = current.borrow();
         let mut reg = state.registry.borrow_mut();
-        // Slots are already invalid while marking. Repack sparse registries before
-        // restoring the indices so subsequent snapshots visit only live objects.
-        if reg.free.len() > reg.entries.len() / 4 {
+        live.reserve(reg.entries.len() - reg.free.len());
+        if COLLECT && !reg.free.is_empty() {
             reg.entries.retain(|ptr| !ptr.is_null());
             reg.free.clear();
         }
-        for (slot, &ptr) in reg.entries.iter().enumerate() {
-            if !ptr.is_null() {
-                let slot: u32 = slot.try_into().expect("object registry exceeded u32 slots");
-                unsafe { (*ptr).borrow().gc_internal.set(slot) };
+        for &ptr in &reg.entries {
+            if !COLLECT && ptr.is_null() {
+                continue;
             }
+            // As in gc_snapshot, the owning thread has exclusive access to
+            // the heap. Pin every object until after its slot is restored.
+            let object = unsafe {
+                Rc::increment_strong_count(ptr);
+                Rc::from_raw(ptr)
+            };
+            if COLLECT {
+                object.borrow().gc_internal.set(0);
+            }
+            live.push(object);
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -1113,7 +1207,15 @@ impl TaKind {
     }
     /// Encode a Number into a fixed-size scratch buffer without allocating.
     pub(crate) fn write_into(self, n: f64, out: &mut [u8; 8]) -> usize {
-        let int = |n: f64| if n.is_finite() { n.trunc() as i64 } else { 0 };
+        // Float-to-integer casts already truncate. Outside the signed range they
+        // saturate, so use JS modulo conversion there before narrowing.
+        let int = |n: f64| {
+            if (i64::MIN as f64..-(i64::MIN as f64)).contains(&n) {
+                n as i64
+            } else {
+                crate::eval::to_int32(n) as i64
+            }
+        };
         match self {
             TaKind::I8 => {
                 out[0] = int(n) as i8 as u8;
@@ -1173,7 +1275,7 @@ impl TaKind {
                 8
             }
             TaKind::I64 | TaKind::U64 => {
-                self.write_bigint_into(int(n) as i128, out);
+                self.write_bigint_into(if n.is_finite() { n as i64 as i128 } else { 0 }, out);
                 8
             }
         }
@@ -1291,6 +1393,7 @@ impl Drop for Property {
 }
 
 impl Property {
+    #[inline]
     pub(crate) fn data(
         value: Value,
         writable: bool,
@@ -1374,8 +1477,58 @@ impl Property {
         self.take_value()
     }
     #[inline]
+    pub(crate) fn is_hole(&self) -> bool {
+        self.packed.tag() == PACK_EMPTY
+    }
+
+    #[inline]
+    pub(crate) fn holds_string(&self, input: &crate::lstr::LStr) -> bool {
+        self.packed.0 == (PACK_STR | input.as_ptr() as u64)
+    }
+
+    #[inline]
+    pub(crate) fn is_string(&self) -> bool {
+        self.packed.tag() == PACK_STR
+    }
+
+    /// Compare a data property without creating a temporary string owner.
+    #[inline]
+    #[cfg(lumen_jit)]
+    pub(crate) fn string_equals(&self, other: &crate::lstr::LStr) -> bool {
+        if !self.is_string() {
+            return false;
+        }
+        // The tag proves this is an LStr word. The borrowed property owns
+        // it throughout the comparison, so this view must never drop it.
+        let text =
+            std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<crate::lstr::LStr>() });
+        *text == *other
+    }
+
+    #[inline]
+    #[cfg(lumen_jit)]
+    pub(crate) fn object_identity(&self) -> Option<usize> {
+        if self.packed.tag() != PACK_OBJ {
+            return None;
+        }
+        let obj = std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<Gc>() });
+        Some(Rc::as_ptr(&obj) as usize)
+    }
+    #[inline]
+    pub(crate) fn packed_bits(&self) -> u64 {
+        self.packed.0
+    }
+    #[inline]
     pub(crate) fn value(&self) -> Value {
         self.packed.unpack()
+    }
+    #[inline]
+    #[cfg(lumen_jit)]
+    pub(crate) fn set_mirrored_int(&mut self, value: i32) {
+        // The dense numeric mirror proves that the old value has no
+        // owned payload, and every i32 has a non-tagged f64 encoding.
+        debug_assert!(matches!(self.value(), Value::Num(_)));
+        self.packed.0 = f64::from(value).to_bits();
     }
     #[inline]
     pub(crate) fn set_value(&mut self, value: Value) {
@@ -1443,11 +1596,15 @@ impl Property {
 pub(crate) mod gc_edges;
 mod props;
 pub use props::Props;
+#[cfg(lumen_jit)]
+pub(crate) use props::RecordGraph;
 pub(crate) use props::{
     bump_proto_epoch, fn_key, index_key, proto_epoch, proto_epoch_ptr, MIRROR_ALL_I32,
     MIRROR_NO_HOLES, MIRROR_OK,
 };
 use props::{DenseBuffers, DenseStorage};
+#[cfg(any(target_arch = "x86_64", lumen_arm64))]
+pub(crate) use props::{Literal, LiteralObject};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).
 #[inline(always)]
@@ -1462,15 +1619,25 @@ pub(crate) fn canonical_index(k: &str) -> Option<u32> {
     if first == b'0' {
         return (bytes.len() == 1).then_some(0);
     }
-    if !bytes[1..].iter().all(u8::is_ascii_digit) {
+    // The first digit is already validated. Parse the remaining bytes
+    // once, widening to cover the largest possible ten-digit candidate.
+    if bytes.len() > 10 {
         return None;
     }
-    k.parse::<u32>().ok().filter(|&n| n != u32::MAX)
+    let mut index = u64::from(first - b'0');
+    for &b in &bytes[1..] {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        index = index * 10 + u64::from(digit);
+    }
+    (index < u64::from(u32::MAX)).then_some(index as u32)
 }
 
 /// Convenience: define a plain own data property by key/value.
 pub fn set_data(obj: &Gc, key: &str, value: Value) {
-    obj.borrow_mut().props.insert(key, Property::plain(value));
+    obj.borrow_mut().props.insert_data(key, value);
 }
 
 /// Convenience: define a non-enumerable builtin property by key/value.

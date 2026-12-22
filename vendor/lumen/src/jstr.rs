@@ -37,17 +37,89 @@ pub fn units(s: &str) -> Vec<u16> {
     if s.is_ascii() {
         return s.as_bytes().iter().map(|&b| b as u16).collect();
     }
+    wide_units(s)
+}
+
+/// Widen ASCII runs in bulk, decoding scalars at the boundaries. A regex
+/// subject can request u32 slots directly without staging a second vector.
+pub(crate) fn wide_units<T: From<u16> + Copy>(mut s: &str) -> Vec<T> {
     let mut out = Vec::with_capacity(s.len());
-    for c in s.chars() {
-        match smuggled(c) {
-            Some(u) => out.push(u),
-            None => {
-                let mut buf = [0u16; 2];
-                out.extend_from_slice(c.encode_utf16(&mut buf));
+    while !s.is_empty() {
+        if s.len() >= 16 && s.as_bytes()[0].is_ascii() && s.as_bytes()[..16].is_ascii() {
+            out.extend(s.as_bytes()[..16].iter().map(|&b| T::from(b as u16)));
+            s = &s[16..];
+            continue;
+        }
+        let c = s.chars().next().unwrap();
+        s = &s[c.len_utf8()..];
+        if let Some(u) = smuggled(c) {
+            out.push(T::from(u));
+        } else {
+            let mut buf = [0u16; 2];
+            for &u in c.encode_utf16(&mut buf).iter() {
+                out.push(T::from(u));
             }
         }
     }
     out
+}
+
+/// Byte offsets in `s` of the UTF-16 unit indices `start <= end`, so a code-unit slice can copy the
+/// stored UTF-8 directly instead of round-tripping through code units. `None` when either index
+/// falls inside a surrogate pair (the slice would split a supplementary character into lone
+/// surrogates) or lies past the end; callers then take the code-unit path. A smuggled scalar is one
+/// unit, so slicing between a smuggled high and low keeps both halves in canonical form.
+pub fn unit_range_bytes(s: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    debug_assert!(start <= end);
+    let bytes = s.as_bytes();
+    let (mut units, mut at) = (0usize, 0usize);
+    let mut lo = None;
+    loop {
+        if lo.is_none() && units == start {
+            lo = Some(at);
+        }
+        if units == end {
+            return Some((lo?, at));
+        }
+        let target = if lo.is_none() { start } else { end };
+        let b = *bytes.get(at)?;
+        if b < 0x80 {
+            // Every ASCII byte is one unit: skip the run toward the next boundary in 64-byte windows
+            // (std's `is_ascii` checks a word at a time), then finish byte by byte.
+            let window = &bytes[at..at + (target - units).min(bytes.len() - at)];
+            let mut run = 0;
+            for chunk in window.chunks_exact(64) {
+                if !chunk.is_ascii() {
+                    break;
+                }
+                run += 64;
+            }
+            run += window[run..].iter().take_while(|b| b.is_ascii()).count();
+            at += run;
+            units += run;
+            continue;
+        }
+        let c = s[at..].chars().next()?;
+        let width = if smuggled(c).is_some() {
+            1
+        } else {
+            c.len_utf16()
+        };
+        if units + width > target {
+            return None;
+        }
+        units += width;
+        at += c.len_utf8();
+    }
+}
+
+/// Whether [`unit_range_bytes`] beats re-encoding cached code units for the slice `start..end`.
+/// The byte scan walks O(end) bytes, mostly 16 at a time; the unit path re-encodes O(end - start)
+/// units at several times the per-byte cost. Prefer bytes while the slice is at least 1/32 of the
+/// scanned prefix, so a short slice deep inside a long string still uses the cached units.
+#[inline]
+pub fn byte_slice_pays(start: usize, end: usize) -> bool {
+    (end - start).saturating_mul(32) >= end
 }
 
 /// The UTF-16 length of `s` without materializing the units.
@@ -74,33 +146,56 @@ pub fn from_units(units: &[u16]) -> String {
         let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
         return String::from_utf8(bytes).unwrap();
     }
-    let mut out = String::with_capacity(units.len());
+    // Leave room for occasional multibyte characters without doubling
+    // and copying an almost complete, predominantly ASCII buffer.
+    let mut out = String::with_capacity(units.len() + units.len() / 8);
+    append_units(&mut out, units);
+    out
+}
+
+/// Non-Unicode RegExp subjects store UTF-16 units in u32 slots. Consume
+/// either representation directly, including spans that split a pair.
+pub(crate) fn append_units<T: Copy + Into<u32>>(out: &mut String, units: &[T]) {
     let mut i = 0;
+    let mut next_probe = 0;
     while i < units.len() {
-        let u = units[i] as u32;
+        // A failed probe covers this whole block. Decode scalars through
+        // its end before trying again, even on densely non-ASCII input.
+        if i >= next_probe && units.len() - i >= 16 {
+            next_probe = i + 16;
+            let chunk: &[T; 16] = units[i..i + 16].try_into().unwrap();
+            let wide = chunk.map(Into::<u32>::into);
+            if wide.iter().fold(0, |bits, &u| bits | u) < 128 {
+                let bytes = wide.map(|u| u as u8);
+                out.push_str(std::str::from_utf8(&bytes).unwrap());
+                i += 16;
+                continue;
+            }
+        }
+        let u: u32 = units[i].into();
         if (0xD800..0xDC00).contains(&u)
             && i + 1 < units.len()
-            && (0xDC00..0xE000).contains(&(units[i + 1] as u32))
+            && (0xDC00..0xE000).contains(&units[i + 1].into())
         {
-            let c = 0x10000 + ((u - 0xD800) << 10) + (units[i + 1] as u32 - 0xDC00);
+            let low: u32 = units[i + 1].into();
+            let c = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00);
             if c < SMUGGLE_BASE {
                 out.push(char::from_u32(c).unwrap());
             } else {
                 // A real character in the smuggle range is stored as its smuggled pair.
-                out.push(smuggle(units[i]));
-                out.push(smuggle(units[i + 1]));
+                out.push(smuggle(u as u16));
+                out.push(smuggle(low as u16));
             }
             i += 2;
             continue;
         }
         if (0xD800..0xE000).contains(&u) {
-            out.push(smuggle(units[i]));
+            out.push(smuggle(u as u16));
         } else {
             out.push(char::from_u32(u).unwrap());
         }
         i += 1;
     }
-    out
 }
 
 /// The single-unit string for one code unit.
@@ -224,6 +319,31 @@ fn smuggled_low(c: char) -> Option<u16> {
     smuggled(c).filter(|u| (0xDC00..0xE000).contains(&(*u as u32)))
 }
 
+/// Format exact i32 operands without allocating an intermediate JS string.
+/// The round-trip guard also accepts -0, whose string representation is "0".
+pub(crate) fn integer_digits(n: f64, buf: &mut [u8; 11]) -> Option<&str> {
+    let integer = n as i32;
+    if integer as f64 != n {
+        return None;
+    }
+    let mut magnitude = integer.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if integer < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // Every byte written above is an ASCII digit or a leading minus.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) })
+}
+
 /// String concatenation with the canonical-form fix-up: a smuggled high surrogate at the end of
 /// `a` followed by a smuggled low surrogate at the start of `b` combines into the astral scalar,
 /// so `"\uD834" + "\uDF06"` equals the literal `"𝌆"`.
@@ -250,7 +370,13 @@ pub fn concat(a: &str, b: &str) -> String {
 /// Whether joining `a + b` needs the smuggled-surrogate canonicalization fix-up (a smuggled
 /// high surrogate ending `a` meeting a smuggled low starting `b` — see [`concat`]). Callers
 /// building the result allocation directly must take the slow [`concat`] path when this holds.
+#[inline]
 pub fn needs_join_fixup(a: &str, b: &str) -> bool {
+    // A smuggled low surrogate always begins with this UTF-8 lead byte.
+    // Most joins can skip decoding both boundary characters.
+    if b.as_bytes().first() != Some(&0xF4) {
+        return false;
+    }
     match (a.chars().next_back(), b.chars().next()) {
         (Some(last), Some(first)) => smuggled_high(last).is_some() && smuggled_low(first).is_some(),
         _ => false,
@@ -260,6 +386,10 @@ pub fn needs_join_fixup(a: &str, b: &str) -> bool {
 /// Canonicalize any adjacent smuggled high+low surrogate pairs inside `s` (needed after building
 /// a string from independently produced pieces, e.g. `join` or `repeat`).
 pub fn canonicalize(s: &str) -> Option<String> {
+    // Every smuggled surrogate starts with the UTF-8 lead byte 0xF4.
+    if !s.as_bytes().contains(&0xF4) {
+        return None;
+    }
     let mut prev_high = false;
     for c in s.chars() {
         if prev_high && smuggled_low(c).is_some() {
@@ -313,6 +443,59 @@ pub fn from_code_points(cps: &[u32]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unit_range_bytes_maps_code_unit_boundaries_to_utf8_offsets() {
+        use super::unit_range_bytes as r;
+        let ascii = "x".repeat(150);
+        assert_eq!(r(&ascii, 3, 140), Some((3, 140)));
+        assert_eq!(r(&ascii, 150, 150), Some((150, 150)));
+        assert_eq!(r(&ascii, 0, 151), None);
+        // é is 2 bytes and 1 unit; 😀 is 4 bytes and 2 units.
+        let mixed = format!("{}é{}😀z", "a".repeat(70), "b".repeat(64));
+        assert_eq!(r(&mixed, 70, 71), Some((70, 72)));
+        assert_eq!(r(&mixed, 71, 135), Some((72, 136)));
+        assert_eq!(r(&mixed, 135, 137), Some((136, 140)));
+        assert_eq!(r(&mixed, 137, 138), Some((140, 141)));
+        // A boundary inside the surrogate pair falls back to code units.
+        assert_eq!(r(&mixed, 136, 138), None);
+        assert_eq!(r(&mixed, 0, 136), None);
+        // A smuggled lone surrogate is one unit; slicing between a smuggled high and low is allowed.
+        let lone = format!("q{}{}r", super::smuggle(0xd83d), super::smuggle(0xde00));
+        assert_eq!(r(&lone, 1, 2), Some((1, 5)));
+        assert_eq!(r(&lone, 2, 4), Some((5, 10)));
+    }
+
+    #[test]
+    fn join_fixup_only_combines_adjacent_high_and_low_surrogates() {
+        let high = super::unit_str(0xd83d);
+        let low = super::unit_str(0xde80);
+        assert!(super::needs_join_fixup(&high, &low));
+        assert_eq!(super::concat(&high, &low), "🚀");
+        for right in ["", "ascii", "🚀", "\u{100000}", &high] {
+            assert!(!super::needs_join_fixup(&high, right));
+        }
+        assert!(!super::needs_join_fixup(&low, &low));
+    }
+
+    #[test]
+    fn mixed_unit_blocks_preserve_surrogate_boundaries() {
+        for prefix in 0..=32 {
+            let mut units = vec![b'x' as u16; prefix];
+            units.extend([0xd801, 0x61, 0xde80, 0xd83d, 0xde80, 0x20ac, 0xdbff, 0xdfff]);
+            units.extend([0x7f; 33]);
+            let text = super::from_units(&units);
+            assert_eq!(super::units(&text), units);
+            let wide = super::wide_units::<u32>(&text);
+            assert!(wide
+                .iter()
+                .copied()
+                .eq(units.iter().copied().map(u32::from)));
+            let mut joined = String::new();
+            super::append_units(&mut joined, &wide);
+            assert_eq!(joined, text);
+        }
+    }
+
     #[test]
     fn single_unit_strings_preserve_every_utf16_code_unit() {
         for unit in 0..=u16::MAX {

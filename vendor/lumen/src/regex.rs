@@ -1,24 +1,30 @@
 //! A from-scratch regular-expression engine (no dependencies).
 //!
 //! Pipeline: [`parse`] turns a pattern string into a [`Node`] AST, `compile` lowers it to a flat
-//! [`Inst`] program, and [`Regex::exec_at`] runs a recursive backtracking matcher over it. Supports
+//! [`Inst`] program, and [`Regex::exec_text_shared`] runs an iterative backtracking matcher over it. Supports
 //! the commonly-used syntax: literals, `.`, character classes (`[...]`, `\d\w\s` and negations),
 //! anchors (`^ $ \b \B`), quantifiers (`* + ? {n} {n,} {n,m}`, greedy + lazy), groups (capturing,
 //! `(?:)`), alternation, backreferences, and lookahead (`(?= )` / `(?! )`), with the `g i m s y`
-//! flags. Backtracking is bounded by a step budget so pathological patterns fail instead of hanging.
+//! flags. Backtracking is bounded by a step budget so pathological patterns can report exhaustion.
 
 use std::rc::Rc;
 
 const MAX_REPEAT: usize = 1000;
-const STEP_LIMIT: u64 = 2_000_000;
+const STEP_LIMIT: u64 = 20_000_000;
+
+/// Execution stopped before the matcher could prove either answer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Exhausted;
+pub(crate) type Search<T> = Result<Option<T>, Exhausted>;
 const INLINE_CAPTURES: usize = 4;
 
+#[derive(Clone)]
 pub(crate) enum Captures {
     Inline {
         len: u8,
         spans: [Option<(usize, usize)>; INLINE_CAPTURES],
     },
-    Heap(Box<[Option<(usize, usize)>]>),
+    Heap(Rc<[Option<(usize, usize)>]>),
 }
 
 impl Captures {
@@ -44,7 +50,7 @@ impl Captures {
                     _ => None,
                 });
             }
-            Captures::Heap(spans.into_boxed_slice())
+            Captures::Heap(spans.into())
         }
     }
 
@@ -72,6 +78,7 @@ impl AsRef<[Option<(usize, usize)>]> for Captures {
 }
 
 struct AsciiLiteral {
+    ignore_case: bool,
     bytes: Box<[u8]>,
     start: bool,
     end: bool,
@@ -88,7 +95,9 @@ pub struct Regex {
     /// Exact leading ASCII byte, when the first-set proof has only one case-sensitive literal.
     /// The byte input scans for this byte in blocks before entering the backtracker.
     first_byte: Option<u8>,
-    /// Capture-free, case-sensitive ASCII literal program. Searching it directly is equivalent
+    /// Required ASCII bytes after the first byte, before any branch or modifier.
+    prefix_tail: Box<[u8]>,
+    /// Capture-free ASCII literal program, used only on ASCII subjects. Searching it directly is equivalent
     /// to executing the literal and any non-multiline boundary assertions in the VM.
     literal_ascii: Option<AsciiLiteral>,
     /// [`FirstFilter::Atoms`] baked into a byte-indexed table (elements < 256): the scan loop
@@ -134,7 +143,7 @@ enum Inst {
         prog: Rc<Vec<Inst>>,
     },
     /// A repeated single-character matcher (`a*`, `\w+`, `.{2,5}`, `\p{L}+`). Consumed iteratively so
-    /// a long run doesn't recurse once per character (which overflows the backtracking depth limit).
+    /// a long run needs only one retry record.
     Many {
         rep: Rep,
         min: usize,
@@ -174,9 +183,10 @@ enum FirstFilter {
 }
 
 /// Compute the [`FirstFilter`] by ε-walking the program from its entry: through saves, jumps,
-/// splits, capture clears and marks, collecting the first thing each path does. Anything not
-/// modelled (assertions other than a uniform leading `^`, backrefs, lookarounds, inline flags,
-/// or an ε-reachable `Match` — an empty-matchable pattern) disables the filter.
+/// splits, capture clears and marks. A successful assertion consumes no input, so the
+/// following atom is still required at the same position. The matcher checks the assertion
+/// and any captures at each candidate. Backreferences, inline flags and paths reaching
+/// Match without consuming input disable the filter.
 fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
     let mut atoms: Vec<Rep> = Vec::new();
     let mut asserts = 0usize;
@@ -188,7 +198,13 @@ fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
         }
         seen[pc] = true;
         match &prog[pc] {
-            Inst::Save(_) | Inst::ClearCaps(..) | Inst::SetMark(_) => stack.push(pc + 1),
+            Inst::Save(_)
+            | Inst::ClearCaps(..)
+            | Inst::SetMark(_)
+            | Inst::WordBoundary(_)
+            | Inst::Look { .. }
+            | Inst::LookBehind { .. }
+            | Inst::AssertEnd => stack.push(pc + 1),
             Inst::Jmp(t) => stack.push(*t),
             Inst::Split(a, b) => {
                 stack.push(*a);
@@ -222,6 +238,8 @@ fn first_filter(prog: &[Inst], multiline: bool) -> FirstFilter {
 
 #[derive(Default, Clone)]
 struct CharClass {
+    // Filled when lowering to matcher instructions. One bit per ASCII character.
+    ascii: [u64; 2],
     negate: bool,
     ranges: Vec<(u32, u32)>,
     /// Builtin sub-classes by letter: 'd','w','s' (and uppercase negated forms expanded inline).
@@ -231,7 +249,49 @@ struct CharClass {
 }
 
 impl CharClass {
+    // Ranges are inclusive. Construct the bitmap in O(number of class atoms)
+    // without enumerating large Unicode ranges or testing every ASCII value.
+    fn ascii_mask(&self) -> [u64; 2] {
+        const fn range(lo: u32, hi: u32) -> u128 {
+            (u128::MAX << lo) & (u128::MAX >> (127 - hi))
+        }
+        const DIGIT: u128 = range(b'0' as u32, b'9' as u32);
+        const WORD: u128 =
+            DIGIT | range(b'A' as u32, b'Z' as u32) | (1 << b'_') | range(b'a' as u32, b'z' as u32);
+        const SPACE: u128 = range(9, 13) | (1 << b' ');
+        let mut bits = 0;
+        for &(lo, hi) in &self.ranges {
+            if lo < 128 {
+                bits |= range(lo, hi.min(127));
+            }
+        }
+        for b in &self.builtins {
+            bits |= match b {
+                'd' => DIGIT,
+                'D' => !DIGIT,
+                'w' => WORD,
+                'W' => !WORD,
+                's' => SPACE,
+                'S' => !SPACE,
+                _ => unreachable!(),
+            };
+        }
+        if self.negate {
+            bits = !bits;
+        }
+        [bits as u64, (bits >> 64) as u64]
+    }
+
+    #[inline]
     fn matches(&self, u: u32, icase: bool, unicode: bool) -> bool {
+        // Scoped modifiers can switch case folding on and off at run time.
+        if u < 128 && !icase && self.props.is_empty() {
+            return self.ascii[(u >> 6) as usize] & (1 << (u & 63)) != 0;
+        }
+        self.matches_slow(u, icase, unicode)
+    }
+
+    fn matches_slow(&self, u: u32, icase: bool, unicode: bool) -> bool {
         let mut hit = self.matches_raw2(u, icase, unicode);
         let c = char::from_u32(u);
         if !hit && icase {
@@ -464,6 +524,8 @@ enum Node {
 }
 
 struct Parser {
+    nesting: usize,
+    stack_base: usize,
     chars: Vec<char>,
     /// Total capturing groups in the whole pattern (prescanned): Annex B decides decimal escapes
     /// (backreference vs legacy octal) against this count.
@@ -477,6 +539,8 @@ struct Parser {
     /// contains a named group (`(?<name>…)`). Otherwise `\k` is the literal character `k` (Annex B).
     /// The `v` flag: classes are ClassSetExpressions (nested classes, `&&`, `--`, `\q{}`).
     unicode_sets: bool,
+    /// The active i flag, including inline modifiers, for v-mode set arithmetic.
+    ignore_case: bool,
     named_mode: bool,
     /// `\k<name>` references collected during parsing, validated against `names` afterwards.
     name_refs: Vec<String>,
@@ -527,9 +591,9 @@ fn elem_of_cp(cp: u32) -> char {
 /// unicode mode for BMP-only subjects); otherwise `unit_of.len() == elems.len() + 1` with the last
 /// entry the total unit length. JS-visible indices (lastIndex, match.index) are unit offsets.
 pub struct ReText {
-    // One start-of-input search per prepared immutable subject. A weak
+    // Cache the first search and its immediate continuation per immutable subject. A weak
     // token prevents address reuse without retaining the compiled program.
-    // Only the span is cached. lastIndex, legacy statics and any observable
+    // Only immutable data is cached. lastIndex, legacy statics and any observable
     // method lookups remain the responsibility of the caller on each use.
     first_match: std::cell::RefCell<Option<FirstMatch>>,
     /// Wide elements — EMPTY for an ASCII subject, which matches over `ascii_src`'s bytes
@@ -542,9 +606,40 @@ pub struct ReText {
     /// The source string when it is pure ASCII (element index == byte index): matching runs
     /// over its bytes and `slice` copies straight out of it.
     ascii_src: Option<crate::lstr::LStr>,
+    wide_src: Option<ShortUtf16>,
+}
+
+// Outside the non-ASCII region the byte offset is either the unit
+// offset or that offset plus a constant. Keep just those two runs inline.
+// Interior boundaries, including surrogate halves, use the unit encoder.
+struct ShortUtf16 {
+    src: crate::lstr::LStr,
+    prefix: u8,
+    suffix_start: u8,
+    extra: u8,
+}
+
+impl ShortUtf16 {
+    fn slice(&self, a: usize, b: usize) -> Option<&str> {
+        let byte = |unit: usize| {
+            if unit <= self.prefix as usize {
+                Some(unit)
+            } else if unit >= self.suffix_start as usize {
+                Some(unit + self.extra as usize)
+            } else {
+                None
+            }
+        };
+        Some(&self.src[byte(a)?..byte(b)?])
+    }
 }
 
 struct FirstMatch {
+    // Present only for a successful full exec with subgroups. A missing
+    // span represents a cached failure even when no groups were requested.
+    groups: Option<Box<Captures>>,
+    replacement: Option<(crate::lstr::LStr, crate::lstr::LStr)>,
+    continuation: Option<Option<(usize, usize)>>,
     program: std::rc::Weak<()>,
     span: Option<(usize, usize)>,
 }
@@ -559,6 +654,7 @@ impl ReText {
         if s.ascii_hint() {
             return ReText {
                 first_match: Default::default(),
+                wide_src: None,
                 elems: Vec::new(),
                 unit_of: None,
                 n_elems: s.len(),
@@ -576,6 +672,7 @@ impl ReText {
         if s.is_ascii() {
             return ReText {
                 first_match: Default::default(),
+                wide_src: None,
                 elems: Vec::new(),
                 unit_of: None,
                 n_elems: s.len(),
@@ -589,6 +686,7 @@ impl ReText {
                 // BMP-only: one unit per element.
                 return ReText {
                     first_match: Default::default(),
+                    wide_src: None,
                     n_elems: cps.len(),
                     elems: cps,
                     unit_of: None,
@@ -605,6 +703,7 @@ impl ReText {
             unit_of.push(u);
             ReText {
                 first_match: Default::default(),
+                wide_src: None,
                 n_elems: cps.len(),
                 elems: cps,
                 unit_of: Some(unit_of),
@@ -612,11 +711,43 @@ impl ReText {
                 ascii_src: None,
             }
         } else {
-            let units = crate::jstr::units(s);
+            // Smuggled surrogate pairs can require canonicalization, so
+            // leave strings containing their lead byte on the general path.
+            if s.len() <= 64 && !s.as_bytes().contains(&0xf4) {
+                let mut elems = Vec::with_capacity(s.len());
+                let mut prefix = None;
+                let mut suffix_start = 0;
+                for c in s.chars() {
+                    if c.is_ascii() {
+                        elems.push(c as u32);
+                    } else {
+                        prefix.get_or_insert(elems.len() as u8);
+                        elems.extend(c.encode_utf16(&mut [0; 2]).iter().map(|&u| u as u32));
+                        suffix_start = elems.len() as u8;
+                    }
+                }
+                let extra = (s.len() - elems.len()) as u8;
+                return ReText {
+                    first_match: Default::default(),
+                    n_elems: elems.len(),
+                    elems,
+                    unit_of: None,
+                    unicode,
+                    ascii_src: None,
+                    wide_src: Some(ShortUtf16 {
+                        src: src.unwrap_or_else(|| s.into()),
+                        prefix: prefix.expect("non-ASCII input"),
+                        suffix_start,
+                        extra,
+                    }),
+                };
+            }
+            let elems = crate::jstr::wide_units(s);
             ReText {
                 first_match: Default::default(),
-                n_elems: units.len(),
-                elems: units.iter().map(|&u| u as u32).collect(),
+                wide_src: None,
+                n_elems: elems.len(),
+                elems,
                 unit_of: None,
                 unicode,
                 ascii_src: None,
@@ -648,11 +779,21 @@ impl ReText {
         self.n_elems
     }
 
+    pub(crate) fn capture_string(&self, a: usize, b: usize) -> crate::lstr::LStr {
+        match &self.ascii_src {
+            Some(src) => crate::lstr::LStr::from(&src[a..b]),
+            None => self.slice(a, b).into(),
+        }
+    }
+
     /// The canonical string for elements `a..b` (surrogate halves recombine).
     pub fn slice(&self, a: usize, b: usize) -> String {
         // ASCII subject: element index == byte index — copy straight from the source.
         if let Some(src) = &self.ascii_src {
             return src[a..b].to_string();
+        }
+        if let Some(piece) = self.wide_src.as_ref().and_then(|src| src.slice(a, b)) {
+            return piece.to_owned();
         }
         let elems = &self.elems[a..b];
         // ASCII fast path: elements are the bytes.
@@ -663,8 +804,22 @@ impl ReText {
         if self.unicode {
             crate::jstr::from_code_points(elems)
         } else {
-            let units: Vec<u16> = elems.iter().map(|&e| e as u16).collect();
-            crate::jstr::from_units(&units)
+            let mut out = String::with_capacity(elems.len() + 4);
+            crate::jstr::append_units(&mut out, elems);
+            out
+        }
+    }
+
+    /// Copy ASCII and UTF-16 spans directly into an existing output.
+    pub(crate) fn append_slice(&self, out: &mut String, a: usize, b: usize) {
+        if let Some(src) = &self.ascii_src {
+            out.push_str(&src[a..b]);
+        } else if let Some(piece) = self.wide_src.as_ref().and_then(|src| src.slice(a, b)) {
+            out.push_str(piece);
+        } else if self.unicode {
+            out.push_str(&self.slice(a, b));
+        } else {
+            crate::jstr::append_units(out, &self.elems[a..b]);
         }
     }
 }
@@ -746,6 +901,8 @@ impl Regex {
         let elems = pattern_elements(unicode, pattern);
         let total_groups = count_capture_groups(&elems);
         let mut p = Parser {
+            nesting: 0,
+            stack_base: stack_position(),
             chars: elems,
             pos: 0,
             total_groups,
@@ -753,6 +910,7 @@ impl Regex {
             names: Vec::new(),
             unicode,
             unicode_sets,
+            ignore_case: flags.contains('i'),
             named_mode,
             name_refs: Vec::new(),
         };
@@ -781,8 +939,9 @@ impl Regex {
         resolve_named_backrefs(&mut ast, &p.names);
         // Wrap the whole match in group-0 saves.
         let mut prog = vec![Inst::Save(0)];
-        let mut nmarks = 0usize;
-        compile(&ast, &mut prog, &mut nmarks)?;
+        let mut lowering = Lowering::default();
+        compile(&ast, &mut prog, &mut lowering)?;
+        let nmarks = lowering.marks;
         prog.push(Inst::Save(1));
         prog.push(Inst::Match);
         Ok(CompiledPattern {
@@ -816,7 +975,7 @@ impl Regex {
         } else {
             None
         };
-        let literal_ascii = if !flags.contains('i') && ngroups == 0 {
+        let literal_ascii = if ngroups == 0 {
             let mut start = false;
             let mut end = false;
             let chars = if prog.len() >= 4
@@ -846,6 +1005,7 @@ impl Regex {
             }
             .filter(|literal| !literal.is_empty());
             chars.map(|v| AsciiLiteral {
+                ignore_case: flags.contains('i'),
                 bytes: v.into_boxed_slice(),
                 start,
                 end,
@@ -853,12 +1013,25 @@ impl Regex {
         } else {
             None
         };
+        // A straight-line literal prefix can reject candidates before setting up
+        // captures or checking assertions. Stop at all control flow and flag changes.
+        let mut prefix = Vec::new();
+        if first_byte.is_some() && literal_ascii.is_none() {
+            for inst in &prog {
+                match inst {
+                    Inst::Save(_) | Inst::WordBoundary(_) => continue,
+                    Inst::Char(c) if *c < 128 => prefix.push(*c as u8),
+                    _ => break,
+                }
+            }
+        }
         let mut re = Regex {
             identity: Rc::new(()),
             unicode,
             nmarks,
             first,
             first_byte,
+            prefix_tail: prefix.get(1..).unwrap_or_default().into(),
             literal_ascii,
             first_lut: None,
             prog,
@@ -890,8 +1063,7 @@ impl Regex {
     }
 
     /// Whether a match could begin with element `c` — the [`FirstFilter::Atoms`] predicate.
-    /// Deliberately a superset of what the matcher accepts (e.g. `Any` only excludes `\n`), so a
-    /// pass costs a wasted attempt at worst; only a reject skips work.
+    /// Only a rejection skips work. Every candidate still runs the full matcher.
     fn first_matches(&self, atoms: &[Rep], c: u32) -> bool {
         let unicode = self.unicode || self.flags.contains('v');
         atoms.iter().any(|rep| match rep {
@@ -910,18 +1082,34 @@ impl Regex {
                         }
                     })
             }
-            Rep::Any => self.dotall || c != '\n' as u32,
+            Rep::Any => self.dotall || !is_line_terminator_u32(c),
             Rep::Class(cc) => cc.matches(c, self.ignore_case, unicode),
         })
     }
 
+    /// Anchored ASCII literals can reject a subject before preparing its element
+    /// representation. Success still goes through the normal capture/state path.
+    #[inline]
+    pub(crate) fn rejects_start(&self, input: &crate::lstr::LStr) -> bool {
+        self.literal_ascii.as_ref().is_some_and(|literal| {
+            literal.start && !literal.ignore_case && !input.as_bytes().starts_with(&literal.bytes)
+        })
+    }
+
+    pub(crate) fn cacheable_global_search(&self) -> bool {
+        // Only cache inline spans. Literal searches already bypass the backtracker.
+        self.global && self.ngroups < INLINE_CAPTURES && self.literal_ascii.is_none()
+    }
+
     /// Match a prepared subject and return shared capture spans.
-    pub fn exec_text_shared(&self, text: &ReText, start: usize) -> Option<Captures> {
+    pub fn exec_text_shared(&self, text: &ReText, start: usize) -> Search<Captures> {
         match &text.ascii_src {
             Some(s) => {
                 if let Some(literal) = &self.literal_ascii {
-                    let span = find_ascii_literal(s.as_bytes(), start, literal, self.sticky)?;
-                    Some(Captures::one(span))
+                    Ok(
+                        find_ascii_literal(s.as_bytes(), start, literal, self.sticky)
+                            .map(Captures::one),
+                    )
                 } else {
                     self.exec_impl(s.as_bytes(), start)
                 }
@@ -930,37 +1118,114 @@ impl Regex {
         }
     }
 
-    /// Match for a caller that only observes matcher side effects.
-    pub fn exec_text_discard_shared(&self, text: &ReText, start: usize) -> Option<Captures> {
-        self.exec_text_shared(text, start)
-    }
-
-    /// Whole-match-only search for operations whose JavaScript result is dead. Capture groups
-    /// can be recovered lazily if a legacy RegExp static is subsequently observed.
-    pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Option<(usize, usize)> {
-        let search = || {
-            self.exec_text_shared(text, start)
-                .and_then(|captures| captures[0])
-        };
-        if start != 0 || self.literal_ascii.is_some() {
-            return search();
+    /// Share immutable capture offsets with whole-match queries. Only use
+    /// this for the initial search on a prepared subject. Avoid retaining
+    /// unbounded group vectors. Array creation, lastIndex and legacy statics
+    /// still run for every JS call, including on a hit.
+    pub(crate) fn initial_captures(&self, text: &ReText) -> Search<Captures> {
+        if self.literal_ascii.is_some() || self.ngroups > 32 {
+            return self.exec_text_shared(text, 0);
         }
         if let Some(hit) = text.first_match.borrow().as_ref() {
             if hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
-                return hit.span;
+                let Some(span) = hit.span else {
+                    return Ok(None);
+                };
+                if self.ngroups == 0 {
+                    return Ok(Some(Captures::one(span)));
+                }
+                if let Some(groups) = &hit.groups {
+                    return Ok(Some((**groups).clone()));
+                }
             }
         }
-        let span = search();
+        let result = self.exec_text_shared(text, 0)?;
         text.first_match.replace(Some(FirstMatch {
+            groups: result
+                .as_ref()
+                .filter(|_| self.ngroups != 0)
+                .map(|c| Box::new(c.clone())),
+            replacement: None,
+            continuation: None,
+            program: Rc::downgrade(&self.identity),
+            span: result.as_ref().and_then(|c| c[0]),
+        }));
+        Ok(result)
+    }
+
+    /// A complete global search from zero with exactly one match has a
+    /// stable literal substitution. Keep at most one short pair alongside
+    /// its span. The caller still runs both searches and updates statics.
+    pub(crate) fn single_substitution(
+        &self,
+        text: &ReText,
+        replacement: &crate::lstr::LStr,
+        output: Option<&crate::lstr::LStr>,
+    ) -> Option<crate::lstr::LStr> {
+        let mut entry = text.first_match.borrow_mut();
+        let hit = entry.as_mut()?;
+        if hit.program.as_ptr() != Rc::as_ptr(&self.identity) || hit.continuation != Some(None) {
+            return None;
+        }
+        if let Some(result) = output {
+            if result.len() <= 64 {
+                hit.replacement = Some((replacement.clone(), result.clone()));
+            }
+            return None;
+        }
+        let (key, result) = hit.replacement.as_ref()?;
+        (key == replacement).then(|| result.clone())
+    }
+
+    /// Whole-match search for callers that do not need individual captures. Capture groups
+    /// can be recovered lazily if a legacy RegExp static is subsequently observed.
+    pub(crate) fn find_text_shared(&self, text: &ReText, start: usize) -> Search<(usize, usize)> {
+        let search = || {
+            self.exec_text_shared(text, start)
+                .map(|found| found.and_then(|captures| captures[0]))
+        };
+        if let (Some(literal), Some(subject)) = (&self.literal_ascii, &text.ascii_src) {
+            return Ok(find_ascii_literal(
+                subject.as_bytes(),
+                start,
+                literal,
+                self.sticky,
+            ));
+        }
+        if let Some(hit) = text.first_match.borrow_mut().as_mut() {
+            if hit.program.as_ptr() == Rc::as_ptr(&self.identity) {
+                if start == 0 {
+                    return Ok(hit.span);
+                }
+                // A global search resumes at the previous end, advancing past
+                // empty matches. Other offsets must never reuse this answer.
+                if let Some((a, b)) = hit.span {
+                    if start == b + usize::from(a == b) {
+                        if hit.continuation.is_none() {
+                            hit.continuation = Some(search()?);
+                        }
+                        return Ok(hit.continuation.unwrap());
+                    }
+                }
+            }
+        }
+        if start != 0 {
+            return search();
+        }
+        let span = search()?;
+        text.first_match.replace(Some(FirstMatch {
+            groups: None,
+            replacement: None,
+            continuation: None,
             program: Rc::downgrade(&self.identity),
             span,
         }));
-        span
+        Ok(span)
     }
 
-    fn exec_impl<I: ReInput>(&self, input: I, start: usize) -> Option<Captures> {
+    fn exec_impl<I: ReInput>(&self, input: I, start: usize) -> Search<Captures> {
         if start > input.len() {
-            return None;
+            return Ok(None);
         }
         // One matcher for the whole scan, its working buffers recycled across `exec` calls via a
         // thread-local (the engine is single-threaded per Interp).
@@ -980,10 +1245,10 @@ impl Regex {
             caps: scratch.caps,
             marks: scratch.marks,
             steps: 0,
-            depth: 0,
+            stack: scratch.stack,
             back: false,
             flags: scratch.flags,
-            unicode: self.flags.contains('u') || self.flags.contains('v'),
+            unicode: self.unicode,
         };
         let mut from = start;
         let result = 'scan: loop {
@@ -998,6 +1263,12 @@ impl Regex {
                         break 'scan None;
                     };
                     from = found;
+                    if !self.prefix_tail.is_empty()
+                        && !input.matches_bytes(from + 1, &self.prefix_tail)
+                    {
+                        from += 1;
+                        continue;
+                    }
                 } else {
                     match &self.first {
                         FirstFilter::Anchored => {
@@ -1030,12 +1301,17 @@ impl Regex {
                     }
                 }
             }
-            m.caps.fill(None);
-            m.marks.fill(None);
-            m.flags.truncate(1);
-            m.steps = 0;
-            m.depth = 0;
-            if m.run(&self.prog, 0, from) {
+            // The first attempt already has freshly initialized scratch.
+            if m.steps != 0 {
+                m.caps.fill(None);
+                m.marks.fill(None);
+                m.flags.truncate(1);
+            }
+            let matched = m.run(&self.prog, 0, from);
+            if m.steps > STEP_LIMIT {
+                break 'scan None;
+            }
+            if matched {
                 break 'scan Some(Captures::from_slots(&m.caps, self.ngroups));
             }
             if self.sticky {
@@ -1045,18 +1321,30 @@ impl Regex {
         };
         MATCH_SCRATCH.with(|s| {
             *s.borrow_mut() = Some(MatchScratch {
+                // Reuse small stacks without retaining a pathological high-water mark.
+                stack: if m.stack.capacity() <= 4096 {
+                    m.stack.clear();
+                    m.stack
+                } else {
+                    Vec::new()
+                },
                 caps: m.caps,
                 marks: m.marks,
                 flags: m.flags,
             });
         });
-        result
+        if m.steps > STEP_LIMIT {
+            Err(Exhausted)
+        } else {
+            Ok(result)
+        }
     }
 }
 
-/// Recycled matcher working buffers (see `Regex::exec_at`).
+/// Recycled matcher working buffers (see `Regex::exec_text_shared`).
 #[derive(Default)]
 struct MatchScratch {
+    stack: Vec<Frame>,
     caps: Vec<Option<usize>>,
     marks: Vec<Option<usize>>,
     flags: Vec<(bool, bool, bool)>,
@@ -1071,7 +1359,23 @@ thread_local! {
 // Parser
 // ---------------------------------------------------------------------------------------------
 
+#[inline(never)]
+fn stack_position() -> usize {
+    let marker = 0u8;
+    std::ptr::addr_of!(marker) as usize
+}
+
 impl Parser {
+    // Keep a depth limit even on platforms where stack addresses are unreliable.
+    // Debug builds have larger frames and can hit the byte limit first.
+    fn enter(&mut self) -> Result<(), String> {
+        if self.nesting >= 500 || self.stack_base.abs_diff(stack_position()) > 1024 * 1024 {
+            return Err("regular expression nested too deeply".into());
+        }
+        self.nesting += 1;
+        Ok(())
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -1084,6 +1388,13 @@ impl Parser {
     }
 
     fn parse_alt(&mut self) -> Result<Node, String> {
+        self.enter()?;
+        let result = self.parse_alt_inner();
+        self.nesting -= 1;
+        result
+    }
+
+    fn parse_alt_inner(&mut self) -> Result<Node, String> {
         let mut branches = vec![self.parse_concat()?];
         while self.peek() == Some('|') {
             self.bump();
@@ -1141,9 +1452,11 @@ impl Parser {
             },
             _ => return Ok(atom),
         };
-        // A lookbehind can never be quantified; a lookahead only outside Unicode mode
-        // (the Annex B QuantifiableAssertion carve-out).
-        if matches!(atom, Node::LookBehind(..)) || (self.unicode && matches!(atom, Node::Look(..)))
+        // Annex B allows only lookaheads to be quantified, and only outside Unicode mode.
+        if matches!(
+            atom,
+            Node::Start | Node::End | Node::WordB(_) | Node::LookBehind(..)
+        ) || (self.unicode && matches!(atom, Node::Look(..)))
         {
             return Err("quantifier on an assertion".into());
         }
@@ -1178,7 +1491,8 @@ impl Parser {
             self.pos = save;
             return Ok(None);
         }
-        let min: usize = digits.parse().unwrap_or(0);
+        // Both bounds contain only digits. On overflow, saturate above any possible input length.
+        let min = digits.parse().unwrap_or(usize::MAX);
         let max = if self.peek() == Some(',') {
             self.bump();
             let mut d2 = String::new();
@@ -1193,7 +1507,7 @@ impl Parser {
             if d2.is_empty() {
                 None
             } else {
-                Some(d2.parse().unwrap_or(min))
+                Some(d2.parse().unwrap_or(usize::MAX))
             }
         } else {
             Some(min)
@@ -1328,7 +1642,10 @@ impl Parser {
         if (add.0 && remove.0) || (add.1 && remove.1) || (add.2 && remove.2) {
             return Err("inline modifier flag added and removed".into());
         }
+        let outer = self.ignore_case;
+        self.ignore_case = (outer || add.0) && !remove.0;
         let inner = self.parse_alt()?;
+        self.ignore_case = outer;
         self.expect(')')?;
         Ok(Node::Modifier {
             add,
@@ -1349,12 +1666,19 @@ impl Parser {
         let mut set = self.parse_class_set_expression()?;
         self.expect(']')?;
         if negate {
-            set = set.complement()?;
+            set = set.folded(self.ignore_case).complement()?;
         }
         Ok(class_set_to_node(set))
     }
 
     fn parse_class_set_expression(&mut self) -> Result<ClassSet, String> {
+        self.enter()?;
+        let result = self.parse_class_set_expression_inner();
+        self.nesting -= 1;
+        result
+    }
+
+    fn parse_class_set_expression_inner(&mut self) -> Result<ClassSet, String> {
         // Empty class.
         if self.peek() == Some(']') {
             return Ok(ClassSet::default());
@@ -1362,24 +1686,24 @@ impl Parser {
         let first = self.parse_class_set_operand()?;
         // Decide the expression kind from the following operator.
         if self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
-            let mut acc = first;
+            let mut acc = first.folded(self.ignore_case);
             while self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
                 self.bump();
                 self.bump();
                 if self.peek() == Some('&') {
                     return Err("unexpected '&&&' in class set".into());
                 }
-                let rhs = self.parse_class_set_operand()?;
+                let rhs = self.parse_class_set_operand()?.folded(self.ignore_case);
                 acc = acc.intersect(rhs);
             }
             return Ok(acc);
         }
         if self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
-            let mut acc = first;
+            let mut acc = first.folded(self.ignore_case);
             while self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
                 self.bump();
                 self.bump();
-                let rhs = self.parse_class_set_operand()?;
+                let rhs = self.parse_class_set_operand()?.folded(self.ignore_case);
                 acc = acc.subtract(rhs);
             }
             return Ok(acc);
@@ -1443,7 +1767,7 @@ impl Parser {
                 let mut set = self.parse_class_set_expression()?;
                 self.expect(']')?;
                 if negate {
-                    set = set.complement()?;
+                    set = set.folded(self.ignore_case).complement()?;
                 }
                 Ok(set)
             }
@@ -1456,7 +1780,7 @@ impl Parser {
                             return Err("expected '{' after \\q".into());
                         }
                         let mut set = ClassSet::default();
-                        let mut cur: Vec<char> = Vec::new();
+                        let mut cur: Vec<u32> = Vec::new();
                         loop {
                             match self.peek() {
                                 None => return Err("unterminated \\q{...}".into()),
@@ -1472,11 +1796,11 @@ impl Parser {
                                 Some('\\') => {
                                     self.bump();
                                     let v = self.class_set_escape_char()?;
-                                    cur.push(char::from_u32(v).unwrap_or('\u{FFFD}'));
+                                    cur.push(v);
                                 }
                                 Some(c) => {
                                     self.bump();
-                                    cur.push(c);
+                                    cur.push(cp_of_elem(c));
                                 }
                             }
                         }
@@ -1485,7 +1809,7 @@ impl Parser {
                     }
                     Some(b @ ('d' | 'D' | 'w' | 'W' | 's' | 'S')) => {
                         self.bump();
-                        Ok(builtin_class_set(b))
+                        Ok(builtin_class_set(b, self.ignore_case))
                     }
                     Some(pc @ ('p' | 'P')) => {
                         self.bump();
@@ -1566,8 +1890,9 @@ impl Parser {
                     ranges: ranges.to_vec(),
                     strings: Vec::new(),
                 };
-                if negate != complement {
-                    set.complement()
+                let set = if complement { set.complement()? } else { set };
+                if negate {
+                    set.folded(self.ignore_case).complement()
                 } else {
                     Ok(set)
                 }
@@ -1806,7 +2131,9 @@ impl Parser {
                 let mut num = c.to_digit(10).unwrap() as usize;
                 while let Some(d) = self.peek() {
                     if d.is_ascii_digit() {
-                        num = num.saturating_mul(10) + d.to_digit(10).unwrap() as usize;
+                        num = num
+                            .saturating_mul(10)
+                            .saturating_add(d.to_digit(10).unwrap() as usize);
                         self.bump();
                     } else {
                         break;
@@ -2119,12 +2446,23 @@ fn push_class_atom(cc: &mut CharClass, a: ClassAtom) {
 // Compiler
 // ---------------------------------------------------------------------------------------------
 
-fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), String> {
+#[derive(Default)]
+struct Lowering {
+    marks: usize,
+    nodes: usize,
+}
+
+fn compile(node: &Node, prog: &mut Vec<Inst>, lowering: &mut Lowering) -> Result<(), String> {
+    // Count each unrolled copy, including work inside assertion subprograms.
+    lowering.nodes += 1;
+    if lowering.nodes > 500_000 {
+        return Err("regular expression too large".into());
+    }
     match node {
         Node::Empty => {}
         Node::Char(c) => prog.push(Inst::Char(*c)),
         Node::Any => prog.push(Inst::Any),
-        Node::Class(cc) => prog.push(Inst::Class(Rc::new(clone_class(cc)))),
+        Node::Class(cc) => prog.push(Inst::Class(Rc::new(compile_class(cc)))),
         Node::Start => prog.push(Inst::AssertStart),
         Node::End => prog.push(Inst::AssertEnd),
         Node::WordB(b) => prog.push(Inst::WordBoundary(*b)),
@@ -2147,12 +2485,12 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
                 opt(add.1, remove.1),
                 opt(add.2, remove.2),
             ));
-            compile(inner, prog, nmarks)?;
+            compile(inner, prog, lowering)?;
             prog.push(Inst::PopFlags);
         }
         Node::Concat(v) => {
             for n in v {
-                compile(n, prog, nmarks)?;
+                compile(n, prog, lowering)?;
             }
         }
         Node::Alt(v) => {
@@ -2162,13 +2500,13 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
                     let sp = prog.len();
                     prog.push(Inst::Split(0, 0));
                     let a_start = prog.len();
-                    compile(alt, prog, nmarks)?;
+                    compile(alt, prog, lowering)?;
                     jmp_ends.push(prog.len());
                     prog.push(Inst::Jmp(0));
                     let next = prog.len();
                     prog[sp] = Inst::Split(a_start, next);
                 } else {
-                    compile(alt, prog, nmarks)?;
+                    compile(alt, prog, lowering)?;
                 }
             }
             let end = prog.len();
@@ -2180,14 +2518,14 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
             if let Some(i) = idx {
                 prog.push(Inst::Save(2 * i));
             }
-            compile(inner, prog, nmarks)?;
+            compile(inner, prog, lowering)?;
             if let Some(i) = idx {
                 prog.push(Inst::Save(2 * i + 1));
             }
         }
         Node::Look(negate, inner) => {
             let mut sub = Vec::new();
-            compile(inner, &mut sub, nmarks)?;
+            compile(inner, &mut sub, lowering)?;
             sub.push(Inst::Match);
             prog.push(Inst::Look {
                 negate: *negate,
@@ -2197,7 +2535,7 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
         Node::LookBehind(negate, inner) => {
             // The body is compiled from the REVERSED AST and executed right-to-left.
             let mut sub = Vec::new();
-            compile(&reverse_node(inner), &mut sub, nmarks)?;
+            compile(&reverse_node(inner), &mut sub, lowering)?;
             sub.push(Inst::Match);
             prog.push(Inst::LookBehind {
                 negate: *negate,
@@ -2205,7 +2543,7 @@ fn compile(node: &Node, prog: &mut Vec<Inst>, nmarks: &mut usize) -> Result<(), 
             });
         }
         Node::Repeat(inner, min, max, greedy) => {
-            compile_repeat(inner, *min, *max, *greedy, prog, nmarks)?
+            compile_repeat(inner, *min, *max, *greedy, prog, lowering)?
         }
     }
     Ok(())
@@ -2217,7 +2555,7 @@ fn compile_repeat(
     max: Option<usize>,
     greedy: bool,
     prog: &mut Vec<Inst>,
-    nmarks: &mut usize,
+    lowering: &mut Lowering,
 ) -> Result<(), String> {
     // Fast path: a repeated single-character atom consumes iteratively (no per-character
     // recursion), so arbitrarily large counts (up to 2^53-1) cost nothing to compile.
@@ -2236,33 +2574,33 @@ fn compile_repeat(
     }
     // RepeatMatcher clears the captures inside the atom at the start of every iteration.
     let span = cap_span(inner);
-    let body_with_clear = |prog: &mut Vec<Inst>, nmarks: &mut usize| -> Result<(), String> {
+    let body_with_clear = |prog: &mut Vec<Inst>, lowering: &mut Lowering| -> Result<(), String> {
         if let Some((lo, hi)) = span {
             prog.push(Inst::ClearCaps(lo, hi));
         }
-        compile(inner, prog, nmarks)
+        compile(inner, prog, lowering)
     };
     for _ in 0..min {
-        body_with_clear(prog, nmarks)?;
+        body_with_clear(prog, lowering)?;
     }
     // Optional iterations enforce the RepeatMatcher empty-iteration rule: an iteration that
     // consumes nothing fails, backtracking into the body's other alternatives or out of the loop.
     // Mark ids are globally unique across the whole pattern (nested sub-programs included).
-    fn next_mark(nmarks: &mut usize) -> usize {
-        let id = *nmarks;
-        *nmarks += 1;
+    fn next_mark(lowering: &mut Lowering) -> usize {
+        let id = lowering.marks;
+        lowering.marks += 1;
         id
     }
     match max {
         None => {
             // Greedy: L1: Split(body, end); body; Jmp(L1); end.
-            let id = next_mark(nmarks);
+            let id = next_mark(lowering);
             let l1 = prog.len();
             let sp = prog.len();
             prog.push(Inst::Split(0, 0));
             let body = prog.len();
             prog.push(Inst::SetMark(id));
-            body_with_clear(prog, nmarks)?;
+            body_with_clear(prog, lowering)?;
             prog.push(Inst::CheckProgress(id));
             prog.push(Inst::Jmp(l1));
             let end = prog.len();
@@ -2273,17 +2611,32 @@ fn compile_repeat(
             };
         }
         Some(m) => {
+            // A consuming prefix proves progress on success. Omitting the
+            // mark also exposes literal choices to the matcher.
+            fn consumes(node: &Node) -> bool {
+                match node {
+                    Node::Char(_) | Node::Class(_) | Node::Any => true,
+                    Node::Group(_, inner) => consumes(inner),
+                    Node::Concat(nodes) => nodes.first().is_some_and(consumes),
+                    _ => false,
+                }
+            }
+            let needs_mark = !consumes(inner);
             let extra = m.saturating_sub(min);
             let mut splits = Vec::new();
             for _ in 0..extra {
-                let id = next_mark(nmarks);
+                let id = needs_mark.then(|| next_mark(lowering));
                 let sp = prog.len();
                 prog.push(Inst::Split(0, 0));
                 let body = prog.len();
                 splits.push((sp, body));
-                prog.push(Inst::SetMark(id));
-                body_with_clear(prog, nmarks)?;
-                prog.push(Inst::CheckProgress(id));
+                if let Some(id) = id {
+                    prog.push(Inst::SetMark(id));
+                }
+                body_with_clear(prog, lowering)?;
+                if let Some(id) = id {
+                    prog.push(Inst::CheckProgress(id));
+                }
             }
             let end = prog.len();
             for (sp, body) in splits {
@@ -2436,13 +2789,14 @@ fn single_char_rep(node: &Node) -> Option<Rep> {
     match node {
         Node::Char(c) => Some(Rep::Char(*c)),
         Node::Any => Some(Rep::Any),
-        Node::Class(cc) => Some(Rep::Class(Rc::new(clone_class(cc)))),
+        Node::Class(cc) => Some(Rep::Class(Rc::new(compile_class(cc)))),
         _ => None,
     }
 }
 
-fn clone_class(cc: &CharClass) -> CharClass {
+fn compile_class(cc: &CharClass) -> CharClass {
     CharClass {
+        ascii: cc.ascii_mask(),
         negate: cc.negate,
         ranges: cc.ranges.clone(),
         builtins: cc.builtins.clone(),
@@ -2454,10 +2808,8 @@ fn clone_class(cc: &CharClass) -> CharClass {
 // Backtracking matcher
 // ---------------------------------------------------------------------------------------------
 
-/// Recursion-depth ceiling for the backtracking matcher (separate from the step budget): a long
-/// input against a greedy quantifier recurses once per consumed char, which would overflow the
-/// native stack on big inputs.
-const MAX_MATCH_DEPTH: u32 = 3000;
+mod backtrack;
+use backtrack::Frame;
 
 fn find_ascii_literal(
     subject: &[u8],
@@ -2472,23 +2824,36 @@ fn find_ascii_literal(
     if pattern.start && start != 0 {
         return None;
     }
+    // Both operands are ASCII, so legacy and Unicode folding agree.
+    let matches_at = |at: usize| {
+        let candidate = &subject[at..at + literal.len()];
+        if pattern.ignore_case {
+            candidate.eq_ignore_ascii_case(literal)
+        } else {
+            candidate == &**literal
+        }
+    };
     if pattern.end {
         let at = subject.len() - literal.len();
-        return ((!sticky && !pattern.start || at == start) && subject.ends_with(literal))
+        return ((!sticky && !pattern.start || at == start) && matches_at(at))
             .then_some((at, subject.len()));
     }
     if sticky || pattern.start {
-        return subject[start..]
-            .starts_with(literal)
-            .then_some((start, start + literal.len()));
+        return matches_at(start).then_some((start, start + literal.len()));
     }
     let mut from = start;
     while from + literal.len() <= subject.len() {
-        let found = subject.find_byte(from, literal[0])?;
+        let found = if pattern.ignore_case && literal[0].is_ascii_alphabetic() {
+            from + subject[from..]
+                .iter()
+                .position(|b| b.eq_ignore_ascii_case(&literal[0]))?
+        } else {
+            subject.find_byte(from, literal[0])?
+        };
         if found + literal.len() > subject.len() {
             return None;
         }
-        if subject[found..].starts_with(literal) {
+        if matches_at(found) {
             return Some((found, found + literal.len()));
         }
         from = found + 1;
@@ -2504,6 +2869,15 @@ pub trait ReInput: Copy {
     fn at(&self, i: usize) -> u32;
 
     #[inline]
+    fn matches_bytes(&self, from: usize, bytes: &[u8]) -> bool {
+        bytes.len() <= self.len() - from
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(k, &b)| self.at(from + k) == u32::from(b))
+    }
+
+    #[inline]
     fn find_byte(&self, mut from: usize, byte: u8) -> Option<usize> {
         while from < self.len() {
             if self.at(from) == byte as u32 {
@@ -2516,6 +2890,10 @@ pub trait ReInput: Copy {
 }
 
 impl ReInput for &[u8] {
+    #[inline]
+    fn matches_bytes(&self, from: usize, bytes: &[u8]) -> bool {
+        self[from..].starts_with(bytes)
+    }
     #[inline(always)]
     fn len(&self) -> usize {
         <[u8]>::len(self)
@@ -2585,7 +2963,7 @@ struct Matcher<I: ReInput> {
     caps: Vec<Option<usize>>,
     marks: Vec<Option<usize>>,
     steps: u64,
-    depth: u32,
+    stack: Vec<Frame>,
     /// Matching direction: a lookbehind body (compiled from the reversed AST) consumes leftward.
     back: bool,
     /// `(icase, multiline, dotall)` stack — the base flags, plus an entry per active `(?ims-ims:…)`
@@ -2649,7 +3027,7 @@ impl<I: ReInput> Matcher<I> {
     fn rep_matches(&self, rep: &Rep, c: u32) -> bool {
         match rep {
             Rep::Char(ch) => self.eqc_uu(c, *ch),
-            Rep::Any => self.dotall() || c != '\n' as u32,
+            Rep::Any => self.dotall() || !is_line_terminator_u32(c),
             Rep::Class(cc) => cc.matches(c, self.icase(), self.unicode),
         }
     }
@@ -2706,7 +3084,9 @@ impl<I: ReInput> Matcher<I> {
                     }
                     match (self.caps[2 * group], self.caps[2 * group + 1]) {
                         (Some(a), Some(b)) if a != b => {
-                            let first = self.input.at(a.min(b));
+                            let first =
+                                self.input
+                                    .at(if self.back { a.max(b) - 1 } else { a.min(b) });
                             return Some(
                                 self.step(pos)
                                     .is_some_and(|(found, _)| self.eqc_uu(found, first)),
@@ -2732,7 +3112,7 @@ impl<I: ReInput> Matcher<I> {
                     });
                     match captured {
                         Some((a, b)) if a != b => {
-                            let first = self.input.at(a);
+                            let first = self.input.at(if self.back { b - 1 } else { a });
                             return Some(
                                 self.step(pos)
                                     .is_some_and(|(found, _)| self.eqc_uu(found, first)),
@@ -2810,334 +3190,6 @@ impl<I: ReInput> Matcher<I> {
         }
         None
     }
-
-    fn run(&mut self, prog: &[Inst], pc: usize, pos: usize) -> bool {
-        if self.depth > MAX_MATCH_DEPTH {
-            return false;
-        }
-        self.depth += 1;
-        let r = self.run_inner(prog, pc, pos);
-        self.depth -= 1;
-        r
-    }
-
-    fn run_inner(&mut self, prog: &[Inst], mut pc: usize, mut pos: usize) -> bool {
-        // Straight-line regexp bytecode is overwhelmingly common. Execute it iteratively and
-        // reserve Rust recursion for genuine backtracking points and state that needs rollback.
-        // Besides avoiding a host call per character, this keeps the semantic step budget exact.
-        loop {
-            self.steps += 1;
-            if self.steps > STEP_LIMIT {
-                return false;
-            }
-            match &prog[pc] {
-                Inst::Match => return true,
-                Inst::Char(c) => match self.step(pos) {
-                    Some((e, next)) if self.eqc_uu(e, *c) => {
-                        pc += 1;
-                        pos = next;
-                        continue;
-                    }
-                    _ => return false,
-                },
-                Inst::Any => match self.step(pos) {
-                    Some((e, next)) if self.dotall() || !is_line_terminator_u32(e) => {
-                        pc += 1;
-                        pos = next;
-                        continue;
-                    }
-                    _ => return false,
-                },
-                Inst::Class(cc) => match self.step(pos) {
-                    Some((e, next)) if cc.matches(e, self.icase(), self.unicode) => {
-                        pc += 1;
-                        pos = next;
-                        continue;
-                    }
-                    _ => return false,
-                },
-                Inst::Save(slot) => {
-                    let slot = *slot;
-                    let old = self.caps[slot];
-                    self.caps[slot] = Some(pos);
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.caps[slot] = old;
-                        false
-                    };
-                }
-                Inst::Split(a, b) => {
-                    let (a, b) = (*a, *b);
-                    return self.run(prog, a, pos) || self.run(prog, b, pos);
-                }
-                Inst::SetMark(id) => {
-                    let id = *id;
-                    let old = self.marks[id];
-                    self.marks[id] = Some(pos);
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.marks[id] = old;
-                        false
-                    };
-                }
-                Inst::CheckProgress(id) => {
-                    if self.marks[*id] == Some(pos) {
-                        return false;
-                    } else {
-                        pc += 1;
-                        continue;
-                    }
-                }
-                Inst::Many {
-                    rep,
-                    min,
-                    max,
-                    greedy,
-                } => {
-                    let (min, max, greedy) = (*min, *max, *greedy);
-                    // Consume as many as the input allows (up to `max`), iteratively.
-                    let cap = max.unwrap_or(usize::MAX);
-                    let room = if self.back {
-                        pos
-                    } else {
-                        self.input.len() - pos
-                    };
-                    let idx = |k: usize| if self.back { pos - 1 - k } else { pos + k };
-                    let mut avail = 0;
-                    while avail < cap
-                        && avail < room
-                        && self.rep_matches(rep, self.input.at(idx(avail)))
-                    {
-                        avail += 1;
-                    }
-                    if avail < min {
-                        return false;
-                    }
-                    // Backtrack the count (greedy: high→min; lazy: min→high), recursing only on the
-                    // continuation, so a run of N characters costs O(N) here plus one match per attempt.
-                    let cont = |m: &mut Self, n: usize| {
-                        let p = if m.back { pos - n } else { pos + n };
-                        m.run(prog, pc + 1, p)
-                    };
-                    if greedy {
-                        let mut n = avail;
-                        loop {
-                            if cont(self, n) {
-                                return true;
-                            }
-                            if n == min {
-                                return false;
-                            }
-                            n -= 1;
-                        }
-                    } else {
-                        let mut n = min;
-                        loop {
-                            let candidate = if self.back { pos - n } else { pos + n };
-                            if self.continuation_viable(prog, pc + 1, candidate, 16, 0)
-                                != Some(false)
-                                && cont(self, n)
-                            {
-                                return true;
-                            }
-                            if n == avail {
-                                return false;
-                            }
-                            n += 1;
-                        }
-                    }
-                }
-                Inst::PushFlags(i, m, s) => {
-                    let cur = *self.flags.last().unwrap();
-                    let new = (i.unwrap_or(cur.0), m.unwrap_or(cur.1), s.unwrap_or(cur.2));
-                    self.flags.push(new);
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.flags.pop();
-                        false
-                    };
-                }
-                Inst::PopFlags => {
-                    let popped = self.flags.pop().unwrap();
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.flags.push(popped);
-                        false
-                    };
-                }
-                Inst::Jmp(t) => {
-                    pc = *t;
-                    continue;
-                }
-                Inst::AssertStart => {
-                    let ok = pos == 0
-                        || (self.multiline() && is_line_terminator_u32(self.input.at(pos - 1)));
-                    if !ok {
-                        return false;
-                    }
-                    pc += 1;
-                    continue;
-                }
-                Inst::AssertEnd => {
-                    let ok = pos == self.input.len()
-                        || (self.multiline() && is_line_terminator_u32(self.input.at(pos)));
-                    if !ok {
-                        return false;
-                    }
-                    pc += 1;
-                    continue;
-                }
-                Inst::WordBoundary(want) => {
-                    let (icase, unicode) = (self.icase(), self.unicode);
-                    let before = pos > 0 && is_word_ic(self.input.at(pos - 1), icase, unicode);
-                    let after =
-                        pos < self.input.len() && is_word_ic(self.input.at(pos), icase, unicode);
-                    let boundary = before != after;
-                    if boundary != *want {
-                        return false;
-                    }
-                    pc += 1;
-                    continue;
-                }
-                Inst::Backref(g) => {
-                    let g = *g;
-                    if g == 0 || 2 * g + 1 >= self.caps.len() {
-                        pc += 1; // invalid group: matches empty
-                        continue;
-                    }
-                    match (self.caps[2 * g], self.caps[2 * g + 1]) {
-                        (Some(a), Some(b)) => {
-                            let (a, b) = (a.min(b), a.max(b));
-                            let n = b - a;
-                            let start = if self.back {
-                                if pos < n {
-                                    return false;
-                                }
-                                pos - n
-                            } else {
-                                if pos + n > self.input.len() {
-                                    return false;
-                                }
-                                pos
-                            };
-                            if !(0..n).all(|index| {
-                                self.eqc_uu(self.input.at(start + index), self.input.at(a + index))
-                            }) {
-                                return false;
-                            }
-                            pos = if self.back { pos - n } else { pos + n };
-                            pc += 1;
-                            continue;
-                        }
-                        _ => {
-                            pc += 1; // unset group matches empty
-                            continue;
-                        }
-                    }
-                }
-                Inst::BackrefAlt(idxs) => {
-                    // At most one same-named group can have captured; match through that one.
-                    let g = idxs.iter().copied().find(|&g| {
-                        2 * g + 1 < self.caps.len()
-                            && self.caps[2 * g].is_some()
-                            && self.caps[2 * g + 1].is_some()
-                    });
-                    match g {
-                        None => {
-                            pc += 1; // no group captured: matches empty
-                            continue;
-                        }
-                        Some(g) => {
-                            let (a, b) = (self.caps[2 * g].unwrap(), self.caps[2 * g + 1].unwrap());
-                            let (a, b) = (a.min(b), a.max(b));
-                            let n = b - a;
-                            let start = if self.back {
-                                if pos < n {
-                                    return false;
-                                }
-                                pos - n
-                            } else {
-                                if pos + n > self.input.len() {
-                                    return false;
-                                }
-                                pos
-                            };
-                            if !(0..n).all(|index| {
-                                self.eqc_uu(self.input.at(start + index), self.input.at(a + index))
-                            }) {
-                                return false;
-                            }
-                            pos = if self.back { pos - n } else { pos + n };
-                            pc += 1;
-                            continue;
-                        }
-                    }
-                }
-                Inst::ClearCaps(lo, hi) => {
-                    let (lo, hi) = (*lo, *hi);
-                    let saved: Vec<Option<usize>> = self.caps[2 * lo..2 * hi + 2].to_vec();
-                    for slot in &mut self.caps[2 * lo..2 * hi + 2] {
-                        *slot = None;
-                    }
-                    return if self.run(prog, pc + 1, pos) {
-                        true
-                    } else {
-                        self.caps[2 * lo..2 * hi + 2].copy_from_slice(&saved);
-                        false
-                    };
-                }
-                Inst::Look { negate, prog: sub } => {
-                    let negate = *negate;
-                    let sub = sub.clone();
-                    let saved = self.caps.clone();
-                    // A nested lookahead always matches forward, even inside a lookbehind body.
-                    let saved_back = std::mem::replace(&mut self.back, false);
-                    let matched = self.run(&sub, 0, pos);
-                    self.back = saved_back;
-                    return if negate {
-                        self.caps = saved;
-                        if matched {
-                            false
-                        } else {
-                            self.run(prog, pc + 1, pos)
-                        }
-                    } else if matched {
-                        self.run(prog, pc + 1, pos)
-                    } else {
-                        self.caps = saved;
-                        false
-                    };
-                }
-                Inst::LookBehind { negate, prog: sub } => {
-                    let negate = *negate;
-                    let sub = sub.clone();
-                    let saved = self.caps.clone();
-                    // The body (compiled from the reversed AST) matches RIGHT-TO-LEFT from `pos`, so
-                    // alternative order, greed, and captures follow the spec's backwards semantics.
-                    let saved_back = std::mem::replace(&mut self.back, true);
-                    let matched = self.run(&sub, 0, pos);
-                    self.back = saved_back;
-                    return if negate {
-                        self.caps = saved;
-                        if matched {
-                            false
-                        } else {
-                            self.run(prog, pc + 1, pos)
-                        }
-                    } else if matched {
-                        self.run(prog, pc + 1, pos)
-                    } else {
-                        self.caps = saved;
-                        false
-                    };
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3149,7 +3201,8 @@ impl<I: ReInput> Matcher<I> {
 #[derive(Default, Clone)]
 struct ClassSet {
     ranges: Vec<(u32, u32)>,
-    strings: Vec<Vec<char>>,
+    // JavaScript strings can include isolated surrogates, which Rust char excludes.
+    strings: Vec<Vec<u32>>,
 }
 
 impl ClassSet {
@@ -3168,6 +3221,33 @@ impl ClassSet {
         self.ranges = out;
         self.strings.sort();
         self.strings.dedup();
+    }
+
+    /// Close character ranges under the matcher's case equivalence *before*
+    /// complement, intersection or subtraction. Only the table's nontrivial
+    /// orbits need checking, even for a range spanning all of Unicode.
+    /// String alternatives use one representative per element for set comparisons.
+    fn folded(mut self, ignore_case: bool) -> Self {
+        if !ignore_case {
+            return self;
+        }
+        let original = self.ranges.len();
+        for orbit in crate::regex_fold::FOLD_ORBITS.chunk_by(|a, b| a.0 == b.0) {
+            let contains = |&(_, point): &(u32, u32)| {
+                let ranges = &self.ranges[..original];
+                let k = ranges.partition_point(|&(_, hi)| hi < point);
+                ranges.get(k).is_some_and(|&(lo, _)| lo <= point)
+            };
+            if orbit.iter().any(contains) && !orbit.iter().all(contains) {
+                self.ranges
+                    .extend(orbit.iter().map(|&(_, point)| (point, point)));
+            }
+        }
+        for point in self.strings.iter_mut().flatten() {
+            *point = fold_canon(*point);
+        }
+        self.normalize();
+        self
     }
 
     fn union(mut self, other: ClassSet) -> ClassSet {
@@ -3248,7 +3328,7 @@ impl ClassSet {
 }
 
 /// The concrete ranges of a `\d`/`\w`/`\s` class escape (for `v`-mode set arithmetic).
-fn builtin_class_set(b: char) -> ClassSet {
+fn builtin_class_set(b: char, ignore_case: bool) -> ClassSet {
     let base = match b.to_ascii_lowercase() {
         'd' => vec![(0x30, 0x39)],
         'w' => vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)],
@@ -3276,7 +3356,7 @@ fn builtin_class_set(b: char) -> ClassSet {
         strings: Vec::new(),
     };
     if b.is_ascii_uppercase() {
-        set = set.complement().unwrap();
+        set = set.folded(ignore_case).complement().unwrap();
     }
     set
 }
@@ -3304,9 +3384,7 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             let mut strings = Vec::new();
             for &(lo, hi) in &text_only.ranges {
                 for u in lo..=hi {
-                    if let Some(c) = char::from_u32(u) {
-                        strings.push(vec![c, '\u{FE0F}']);
-                    }
+                    strings.push(vec![u, 0xFE0F]);
                 }
             }
             let mut set = ep;
@@ -3317,7 +3395,7 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
         "Emoji_Keycap_Sequence" => {
             let mut strings = Vec::new();
             for c in "#*0123456789".chars() {
-                strings.push(vec![c, '\u{FE0F}', '\u{20E3}']);
+                strings.push(vec![c as u32, 0xFE0F, 0x20E3]);
             }
             Some(ClassSet {
                 ranges: Vec::new(),
@@ -3329,10 +3407,8 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             let mut strings = Vec::new();
             for &(lo, hi) in &bases {
                 for u in lo..=hi {
-                    if let Some(c) = char::from_u32(u) {
-                        for m in 0x1F3FB..=0x1F3FF {
-                            strings.push(vec![c, char::from_u32(m).unwrap()]);
-                        }
+                    for m in 0x1F3FB..=0x1F3FF {
+                        strings.push(vec![u, m]);
                     }
                 }
             }
@@ -3345,14 +3421,14 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
             ranges: Vec::new(),
             strings: crate::regex_emoji::RGI_FLAG_SEQUENCES
                 .iter()
-                .map(|s| s.chars().collect())
+                .map(|s| s.chars().map(u32::from).collect())
                 .collect(),
         }),
         "RGI_Emoji_ZWJ_Sequence" => Some(ClassSet {
             ranges: Vec::new(),
             strings: crate::regex_emoji::RGI_ZWJ_SEQUENCES
                 .iter()
-                .map(|s| s.chars().collect())
+                .map(|s| s.chars().map(u32::from).collect())
                 .collect(),
         }),
         "RGI_Emoji" => {
@@ -3362,9 +3438,9 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
                 strings: Vec::new(),
             };
             for s in crate::regex_emoji::RGI_EMOJI_ALL {
-                let cs: Vec<char> = s.chars().collect();
+                let cs: Vec<u32> = s.chars().map(u32::from).collect();
                 if cs.len() == 1 {
-                    set.ranges.push((cs[0] as u32, cs[0] as u32));
+                    set.ranges.push((cs[0], cs[0]));
                 } else {
                     set.strings.push(cs);
                 }
@@ -3375,11 +3451,11 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
         "RGI_Emoji_Tag_Sequence" => {
             // The three RGI tag sequences: england, scotland, wales.
             let mk = |tags: &str| {
-                let mut v = vec!['\u{1F3F4}'];
+                let mut v = vec![0x1F3F4];
                 for c in tags.chars() {
-                    v.push(char::from_u32(0xE0000 + c as u32).unwrap());
+                    v.push(0xE0000 + c as u32);
                 }
-                v.push('\u{E007F}');
+                v.push(0xE007F);
                 v
             };
             Some(ClassSet {
@@ -3392,36 +3468,23 @@ fn property_of_strings(name: &str) -> Option<ClassSet> {
 }
 
 /// A `\q{...}` alternative: a single char joins the ranges; longer sequences join the strings.
-fn push_q_alternative(set: &mut ClassSet, alt: Vec<char>) {
+fn push_q_alternative(set: &mut ClassSet, alt: Vec<u32>) {
     match alt.len() {
         0 => set.strings.push(Vec::new()),
-        1 => set.ranges.push((alt[0] as u32, alt[0] as u32)),
+        1 => set.ranges.push((alt[0], alt[0])),
         _ => set.strings.push(alt),
     }
 }
 
 /// Compile a computed class set: an alternation of its strings (longest first, so the greedy
-/// match prefers the longest sequence) plus a plain range class. Lone-surrogate ranges are
-/// dropped (input is scalar values).
+/// match prefers the longest sequence) plus a plain range class. Both operate on the same u32
+/// code points as ReText, including unmatched UTF-16 surrogates.
 fn class_set_to_node(mut set: ClassSet) -> Node {
     set.normalize();
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for &(lo, hi) in &set.ranges {
-        let mut push = |a: u32, b: u32| {
-            if a <= b {
-                ranges.push((a, b));
-            }
-        };
-        if lo <= 0xD7FF && hi >= 0xE000 {
-            push(lo, 0xD7FF);
-            push(0xE000, hi);
-        } else if !(0xD800..=0xDFFF).contains(&lo) || !(0xD800..=0xDFFF).contains(&hi) {
-            push(lo.clamp(0, 0x10FFFF), hi.min(0x10FFFF));
-        }
-    }
     let class = Node::Class(CharClass {
+        ascii: [0; 2],
         negate: false,
-        ranges,
+        ranges: set.ranges,
         builtins: Vec::new(),
         props: Vec::new(),
     });
@@ -3436,7 +3499,7 @@ fn class_set_to_node(mut set: ClassSet) -> Node {
             if cs.is_empty() {
                 Node::Empty
             } else {
-                Node::Concat(cs.into_iter().map(|c| Node::Char(c as u32)).collect())
+                Node::Concat(cs.into_iter().map(Node::Char).collect())
             }
         })
         .collect();
@@ -3496,12 +3559,165 @@ mod internal_engine_diagnostics {
     }
 
     #[test]
+    fn ascii_class_masks_agree_with_general_membership() {
+        for pattern in [
+            r"[]",
+            r"[^]",
+            r"[\x00-\x7f]",
+            r"[^@-~]",
+            r"[?-@]",
+            r"[a-Ω]",
+            r"[\d._]",
+            r"[^\D]",
+            r"\w",
+            r"\W",
+            r"\s",
+            r"\S",
+            r"[\p{Letter}0-9]",
+        ] {
+            let re = super::Regex::new(pattern, "u").unwrap();
+            let super::Inst::Class(class) = &re.prog[1] else {
+                panic!("expected character class for {pattern}");
+            };
+            for c in 0..=255 {
+                assert_eq!(
+                    class.matches(c, false, true),
+                    class.matches_slow(c, false, true),
+                    "{pattern} on {c}"
+                );
+            }
+        }
+        let re = super::Regex::new(r"^(?i:[a-z]+)(?-i:[a-z]+)$", "u").unwrap();
+        for (s, expected) in [("KZz", true), ("KZZ", false)] {
+            let text = super::ReText::new_rc(true, &s.into());
+            assert_eq!(re.exec_text_shared(&text, 0).unwrap().is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn regexp_mixed_subject_byte_boundaries_preserve_surrogate_halves() {
+        for len in [0, 54, 55, 56] {
+            let s = format!("{}é中🚀", "x".repeat(len));
+            let units = crate::jstr::units(&s);
+            let text = super::ReText::new_rc(false, &s.as_str().into());
+            assert_eq!(text.wide_src.is_some(), s.len() <= 64);
+            for a in 0..=units.len() {
+                for b in a..=units.len() {
+                    let expected = crate::jstr::from_units(&units[a..b]);
+                    assert_eq!(text.slice(a, b), expected);
+                    let mut buf = String::new();
+                    text.append_slice(&mut buf, a, b);
+                    assert_eq!(buf, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regexp_append_preserves_every_utf16_slice_boundary() {
+        let units = [
+            0x61, 0xd83d, 0xde80, 0xd800, 0x61, 0xdfff, 0xdbff, 0xdfff, 0x4e2d,
+        ];
+        let input = crate::jstr::from_units(&units).into();
+        let text = super::ReText::new_rc(false, &input);
+        for start in 0..=units.len() {
+            for end in start..=units.len() {
+                let mut output = String::from("prefix");
+                text.append_slice(&mut output, start, end);
+                assert_eq!(crate::jstr::units(&output[6..]), units[start..end]);
+                assert_eq!(&output[6..], text.slice(start, end));
+            }
+        }
+    }
+
+    #[test]
+    fn assertions_filter_search_starts_but_still_check_each_candidate() {
+        let input = crate::lstr::LStr::from("xaa xab ab");
+        let text = super::ReText::new_rc(false, &input);
+        for (pattern, span) in [
+            (r"\bab", Some((8, 10))),
+            (r"\Bab", Some((5, 7))),
+            (r"(?<=x)ab", Some((5, 7))),
+            (r"(?<!x)ab", Some((8, 10))),
+            (r"(?=ab)aa", None),
+            (r"(?!aa)a", Some((2, 3))),
+            (r"\b(?:ab|)", Some((0, 0))),
+            (r"(?=x)|ab", Some((0, 0))),
+        ] {
+            let re = super::Regex::new(pattern, "").unwrap();
+            assert_eq!(
+                re.exec_text_shared(&text, 0).unwrap().and_then(|m| m[0]),
+                span,
+                "{pattern}"
+            );
+        }
+        let re = super::Regex::new(r"(?=(ab))a", "y").unwrap();
+        assert!(re.exec_text_shared(&text, 4).unwrap().is_none());
+        let caps = re.exec_text_shared(&text, 5).unwrap().unwrap();
+        assert_eq!(caps[0], Some((5, 6)));
+        assert_eq!(caps[1], Some((5, 7)));
+    }
+
+    #[test]
+    fn repeated_dot_respects_all_line_terminators_and_scoped_flags() {
+        for separator in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            let input = crate::lstr::LStr::from(format!("a{separator}b").as_str());
+            let text = super::ReText::new_rc(false, &input);
+            for pattern in [r"^.+$", r"^.*?b$", r"^.{3}$", r"(?=.{2})a", r"(?<=.{2})b"] {
+                for (flags, matches) in [("", false), ("s", true)] {
+                    let re = super::Regex::new(pattern, flags).unwrap();
+                    assert_eq!(
+                        re.exec_text_shared(&text, 0).unwrap().is_some(),
+                        matches,
+                        "{pattern}"
+                    );
+                }
+            }
+            for (pattern, flags, matches) in [(r"^(?s:.*)b", "", true), (r"^(?-s:.*)b", "s", false)]
+            {
+                let re = super::Regex::new(pattern, flags).unwrap();
+                assert_eq!(re.exec_text_shared(&text, 0).unwrap().is_some(), matches);
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_repeat_bounds_and_reverse_backreferences() {
+        let input = crate::lstr::LStr::from("ab12abX");
+        let text = super::ReText::new_rc(false, &input);
+        for pattern in [
+            r"(?<=\1.*?(ab))X",
+            r"(?<=\1.{1,2}?(ab))X",
+            r"(?<=\k<t>.*?(?:(?<t>ab)|(?<t>cd)))X",
+        ] {
+            let re = super::Regex::new(pattern, "").unwrap();
+            let m = re.exec_text_shared(&text, 0).unwrap().unwrap();
+            assert_eq!(m[0], Some((6, 7)));
+            assert_eq!(m[1], Some((4, 6)));
+        }
+        for (pattern, span) in [
+            (r"^a.*?b", Some((0, 2))),
+            (r"^a.{1,3}?b", None),
+            (r"^a.{1,4}?b", Some((0, 6))),
+            (r"^a.{0,0}?b", Some((0, 2))),
+            (r"^a\d*?X", None),
+        ] {
+            let re = super::Regex::new(pattern, "").unwrap();
+            assert_eq!(
+                re.exec_text_shared(&text, 0).unwrap().and_then(|m| m[0]),
+                span,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
     fn guaranteed_ascii_backreference_matches() {
         let re =
             super::Regex::new(r#"^(\[) *@?([\w-]+) *([!*$^~=]*) *('?"?)(.*?)\4 *\]"#, "").unwrap();
         let input = crate::lstr::LStr::from("[glcr=fhozvg]");
         let text = super::ReText::new_rc(false, &input);
-        let caps = re.exec_text_shared(&text, 0).unwrap();
+        let caps = re.exec_text_shared(&text, 0).unwrap().unwrap();
         assert_eq!(caps[0], Some((0, 13)));
     }
 
@@ -3510,7 +3726,10 @@ mod internal_engine_diagnostics {
         let re = super::Regex::new("HF(?=;)", "i").unwrap();
         let input = crate::lstr::LStr::from("xhf;y");
         let text = super::ReText::new_rc(false, &input);
-        assert_eq!(re.exec_text_shared(&text, 0).unwrap()[0], Some((1, 3)));
+        assert_eq!(
+            re.exec_text_shared(&text, 0).unwrap().unwrap()[0],
+            Some((1, 3))
+        );
     }
 
     #[test]
@@ -3518,7 +3737,7 @@ mod internal_engine_diagnostics {
         let re = super::Regex::new(r"Qngr\((-?[0-9]+)\)", "").unwrap();
         let input = crate::lstr::LStr::from("‰Qngr(-12)");
         let text = super::ReText::new_rc(false, &input);
-        let caps = re.exec_text_shared(&text, 0).unwrap();
+        let caps = re.exec_text_shared(&text, 0).unwrap().unwrap();
         assert_eq!(caps[0], Some((1, 10)));
         assert_eq!(caps[1], Some((6, 9)));
     }
@@ -3529,15 +3748,36 @@ mod internal_engine_diagnostics {
         let text = super::ReText::new_rc(false, &input);
         let search = super::Regex::new("needle", "").unwrap();
         assert_eq!(
-            search.exec_text_shared(&text, 3).unwrap()[0],
+            search.exec_text_shared(&text, 3).unwrap().unwrap()[0],
             Some((10, 16))
         );
 
         let sticky = super::Regex::new("needle", "y").unwrap();
-        assert!(sticky.exec_text_shared(&text, 3).is_none());
+        assert!(sticky.exec_text_shared(&text, 3).unwrap().is_none());
         assert_eq!(
-            sticky.exec_text_shared(&text, 10).unwrap()[0],
+            sticky.exec_text_shared(&text, 10).unwrap().unwrap()[0],
             Some((10, 16))
         );
     }
+
+    #[test]
+    fn compilation_limits_cover_groups_sets_and_unrolled_assertions() {
+        for (open, close, flags) in [("(", ")", ""), ("(?=", ")", ""), ("[", "]", "v")] {
+            let nested = |n| format!("{}a{}", open.repeat(n), close.repeat(n));
+            assert!(super::Regex::new(&nested(12), flags).is_ok());
+            let pattern = nested(100_000);
+            assert!(super::Regex::validate(&pattern, flags)
+                .unwrap_err()
+                .contains("nested too deeply"));
+            assert!(super::Regex::new(&pattern, flags).is_err());
+        }
+        let large = "(?:(?=(?:ab){1000})){1000}";
+        assert_eq!(
+            super::Regex::validate(large, "").unwrap_err(),
+            "regular expression too large"
+        );
+        assert!(super::Regex::new("(?:ab){1000}", "").is_ok());
+    }
 }
+
+pub(crate) mod units;

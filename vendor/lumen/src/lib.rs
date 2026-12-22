@@ -48,6 +48,9 @@ mod jstr;
 mod lexer;
 mod lstr;
 mod modules;
+#[cfg(feature = "embed")]
+#[doc(hidden)]
+pub mod native;
 #[cfg(feature = "intl")]
 mod numbering;
 mod parser;
@@ -55,6 +58,7 @@ mod regex;
 mod regex_emoji;
 mod regex_fold;
 mod snapshot;
+pub use snapshot::{embedded_index, EmbeddedIndex};
 mod temporal;
 mod token;
 mod tz;
@@ -62,15 +66,8 @@ mod tz;
 mod tzdata;
 #[rustfmt::skip]
 mod umalqura;
-#[rustfmt::skip]
 #[cfg(feature = "intl")]
-mod cldr_likely;
-#[rustfmt::skip]
-#[cfg(feature = "intl")]
-mod cldr_dates;
-#[rustfmt::skip]
-#[cfg(feature = "intl")]
-mod cldr_units;
+mod cldr;
 #[rustfmt::skip]
 mod units;
 mod unicode_norm;
@@ -160,6 +157,7 @@ impl Default for Engine {
 impl Engine {
     pub fn new() -> Engine {
         interpreter::sym_for_reset();
+        value::Props::reserve_builtin_shapes();
         Engine {
             interp: Box::new(Interp::new()),
         }
@@ -204,7 +202,9 @@ impl Engine {
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
         // Run queued promise reactions (the microtask checkpoint after the script).
-        self.interp.run_agent_event_loop();
+        if !self.interp.is_interrupted() {
+            self.interp.finish_agent_turn();
+        }
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -218,7 +218,38 @@ impl Engine {
     /// original source; the resulting AST is otherwise identical to a parsed one, so execution
     /// is byte-for-byte the same.
     pub fn eval_snapshot(&mut self, bytes: &[u8], strict: bool) -> Result<Completion, ParseError> {
-        let body = snapshot::decode_eager(bytes).map_err(|message| ParseError {
+        self.run_snapshot(snapshot::decode_eager(bytes), strict)
+    }
+
+    /// Execute embedded glue with the same validation and script semantics as
+    /// [`Self::eval_snapshot`]. Unused functions keep views into the static blob
+    /// until their bodies are needed by execution or analysis.
+    pub fn eval_static_snapshot(
+        &mut self,
+        bytes: &'static [u8],
+        strict: bool,
+    ) -> Result<Completion, ParseError> {
+        let decoded = snapshot::decode_shared(std::borrow::Cow::Borrowed(bytes));
+        self.run_snapshot(decoded, strict)
+    }
+
+    /// Run trusted, compiled-in glue with the Rust index produced by [`embedded_index`].
+    /// Never supply metadata derived from an external cache or an untrusted script.
+    pub fn eval_embedded_snapshot(
+        &mut self,
+        bytes: &'static [u8],
+        index: EmbeddedIndex,
+        strict: bool,
+    ) -> Result<Completion, ParseError> {
+        self.run_snapshot(snapshot::decode_embedded(bytes, index), strict)
+    }
+
+    fn run_snapshot(
+        &mut self,
+        decoded: Result<Vec<ast::Stmt>, String>,
+        strict: bool,
+    ) -> Result<Completion, ParseError> {
+        let body = decoded.map_err(|message| ParseError {
             message,
             line: 0,
             at_eof: false,
@@ -229,7 +260,7 @@ impl Engine {
         );
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
-        self.interp.run_agent_event_loop();
+        self.interp.finish_agent_turn();
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -286,7 +317,9 @@ impl Engine {
     ) -> Result<Completion, ParseError> {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
         let result = self.interp.load_module(key, src);
-        self.interp.run_agent_event_loop();
+        if !self.interp.is_interrupted() {
+            self.interp.finish_agent_turn();
+        }
         Ok(match result {
             Ok(_) => Completion::Value(String::new()),
             Err(a) => self.describe_throw(interpreter::abrupt_value(a)),
@@ -353,7 +386,7 @@ pub mod embed {
     /// audited embedder-safe methods are `pub`; the rest of the interpreter is `pub(crate)`.
     pub use crate::interpreter::Interp as Ctx;
     /// Decode the engine's internal string representation into JavaScript UTF-16 units.
-    pub use crate::jstr::units as string_utf16_units;
+    pub use crate::jstr::{from_units as string_from_utf16, units as string_utf16_units};
     /// JS values. Matching/constructing the primitive variants is supported API; object
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with
@@ -366,6 +399,22 @@ pub mod embed {
 /// `&mut Ctx` argument.
 #[cfg(feature = "embed")]
 impl Engine {
+    /// The live namespace after evaluation, None for a missing or pending module,
+    /// or the rejection reason if top-level await failed.
+    pub fn module_namespace(&self, key: &str) -> Result<Option<embed::Value>, embed::Value> {
+        self.interp.settled_namespace(key)
+    }
+
+    /// Attach a shared cooperative interrupt flag (e.g. from `Worker.terminate()`).
+    pub fn set_interrupt_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.interp.set_interrupt_flag(flag);
+    }
+
+    /// Whether the engine's interrupt flag has been triggered.
+    pub fn is_interrupted(&self) -> bool {
+        self.interp.is_interrupted()
+    }
+
     /// Direct access to the native-function context (also where [`embed::OpState`] lives, via
     /// [`embed::Ctx::op_state`]).
     pub fn ctx(&mut self) -> &mut embed::Ctx {
@@ -439,6 +488,7 @@ impl Engine {
     /// Drain the microtask (promise-reaction) queue to quiescence.
     pub fn run_microtasks(&mut self) {
         self.interp.drain_microtasks();
+        self.interp.kept_targets.borrow_mut().clear();
     }
 
     /// Drain and return the reasons of promises rejected without a handler (after a microtask
@@ -472,7 +522,7 @@ impl Engine {
     pub fn run_one_job(&mut self) -> bool {
         match self.interp.microtasks.pop_front() {
             Some(job) => {
-                self.interp.run_job(job);
+                self.interp.run_job(job, false);
                 true
             }
             None => false,

@@ -75,10 +75,14 @@ impl Interp {
         // splicing its own hot monomorphic callees (see `bytecode::plan_inlines`).
         {
             let chunk_ref = unsafe { &**ic.chunk };
-            let runs = chunk_ref.jit_runs.get().wrapping_add(1);
-            chunk_ref.jit_runs.set(runs);
-            if runs == crate::bytecode::inline_recompile_at() {
-                self.try_inline_recompile(ic.func, chunk_ref, ic.env);
+            if chunk_ref.should_inline(crate::bytecode::inline_recompile_at()) {
+                self.try_inline_recompile(
+                    ic.func,
+                    chunk_ref,
+                    ic.env,
+                    unsafe { &*this_slot },
+                    unsafe { std::slice::from_raw_parts(args, argc) },
+                );
             }
         }
         Some(unsafe { self.call_jit_committed(ic, this_slot, args, argc) })
