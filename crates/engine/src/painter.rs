@@ -679,7 +679,17 @@ pub(crate) fn paint_box_opacity(
                 if run_w > 0.0 {
                     let thickness = (fs / 14.0).clamp(1.0, 2.0).round().max(1.0) as i32;
                     if b.style.underline {
-                        let uy = (baseline + 1.0).round() as i32;
+                        let line = b.style.underline_style;
+                        let uy = (baseline + line.offset.map_or(1., |v| v * scale)).round() as i32;
+                        let thickness = line
+                            .thickness
+                            .map_or(thickness, |v| (v * scale).round().max(1.) as i32);
+                        let color = line.color.map_or(color, |c| Color {
+                            r: c.r,
+                            g: c.g,
+                            b: c.b,
+                            a: scale_alpha(c.a, opacity),
+                        });
                         fb.fill_rect(
                             Rect {
                                 x: x.round() as i32,

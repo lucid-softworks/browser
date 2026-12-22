@@ -299,6 +299,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_legend: false,
         is_iframe: false,
         underline: cs.underline,
+        underline_style: cs.underline_style,
         line_through: cs.line_through,
         overline: cs.overline,
         vertical_align: cs.vertical_align,

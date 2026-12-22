@@ -1434,6 +1434,14 @@ pub(crate) fn apply_declaration(
         | "-webkit-text-emphasis-color" => {
             let is_current = val.trim().eq_ignore_ascii_case("currentcolor");
             match prop {
+                "text-decoration-color" => {
+                    if is_current {
+                        style.underline_style.color = None;
+                    } else if let Some(color) = parse_rgba_ctx(val, current_color, inherited_color)
+                    {
+                        style.underline_style.color = Some(color);
+                    }
+                }
                 "fill" => style.svg_fill_current = is_current,
                 "stroke" => style.svg_stroke_current = is_current,
                 _ => {}
@@ -2284,6 +2292,28 @@ pub(crate) fn apply_declaration(
             }
         }
 
+        "text-underline-offset" | "text-decoration-thickness" => {
+            let thickness = prop == "text-decoration-thickness";
+            let target = if thickness {
+                &mut style.underline_style.thickness
+            } else {
+                &mut style.underline_style.offset
+            };
+            let v = val.trim();
+            if v.eq_ignore_ascii_case("auto") || (thickness && v.eq_ignore_ascii_case("from-font"))
+            {
+                *target = None;
+            } else if let Some(length) = v
+                .strip_suffix('%')
+                .and_then(|pct| pct.parse::<f32>().ok())
+                .map(|n| n * style.font_size / 100.)
+                .or_else(|| parse_length_fs(v, style.font_size))
+            {
+                if length.is_finite() && (!thickness || length >= 0.) {
+                    *target = Some(length);
+                }
+            }
+        }
         // --- text-decoration (underline / line-through) ---
         "text-decoration" | "text-decoration-line" => {
             apply_text_decoration(style, val);

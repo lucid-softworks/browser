@@ -297,6 +297,14 @@ impl WritingMode {
     }
 }
 
+/// Authored underline geometry in CSS pixels. None keeps the automatic value.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UnderlineStyle {
+    pub offset: Option<f32>,
+    pub thickness: Option<f32>,
+    pub color: Option<Rgba>,
+}
+
 /// The computed style for a single element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
@@ -529,6 +537,7 @@ pub struct ComputedStyle {
     // --- Paint extras ---
     /// `text-decoration` underline flag. Inherits.
     pub underline: bool,
+    pub underline_style: UnderlineStyle,
     /// `text-decoration` line-through flag. Inherits.
     pub line_through: bool,
     /// `text-decoration` overline flag (line above the text). Inherits.

@@ -2302,6 +2302,22 @@ mod tests {
     }
 
     #[test]
+    fn authored_underline_geometry_and_color() {
+        if SystemFont::load().is_none() {
+            return;
+        }
+        let rows = |offset: i32| {
+            let e=load_rendered(&format!("<body style='margin:0;background:white'><a style='color:black;font-size:20px;line-height:40px;text-decoration:underline;text-decoration-color:red;text-decoration-thickness:2px;text-underline-offset:{offset}px'><span>Test</span></a></body>"),"browser_underline_geometry.html",120,80);
+            (0..80)
+                .filter(|&y| px_at(&e, 4, y) == (255, 0, 0))
+                .collect::<Vec<_>>()
+        };
+        let first = rows(1);
+        assert_eq!(first.len(), 2);
+        assert_eq!(rows(6), [first[0] + 5, first[1] + 5]);
+    }
+
+    #[test]
     fn linear_gradient_left_dark_right_light() {
         // A full-width div with a left-to-right black→white gradient: left edge ≈ black, right ≈
         // white.
