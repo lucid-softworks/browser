@@ -1693,6 +1693,58 @@ mod tests {
     }
 
     #[test]
+    fn element_members_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body><div id=a><p id=b></p></div></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+                    var a = document.getElementById("a"), b = document.getElementById("b");
+                    ["classList", "dataset", "scrollTop", "getBoundingClientRect", "onclick",
+                     "addEventListener", "ownerDocument"].forEach(function (k) {
+                        r.push(!own(a, k) && k in a);
+                    });
+                    // Listener state is per element, and handlers still run in tree order.
+                    var log = [];
+                    a.addEventListener("click", function () { log.push("a"); });
+                    b.onclick = function () { log.push("b"); };
+                    r.push(a.onclick === null && HTMLElement.prototype.hasOwnProperty("onclick"));
+                    b.click();
+                    r.push(log.join("") === "ba");
+                    // Per-element objects keep their identity and don't leak between elements.
+                    a.classList.add("x"); a.dataset.k = "v"; a.style.color = "red";
+                    r.push(a.classList === a.classList && b.className === "" && b.dataset.k === undefined);
+                    r.push(a.dataset === a.dataset && a.style === a.style && b.style.color === "");
+                    // Members only exist where the interface has them.
+                    var text = document.createTextNode("t");
+                    r.push(!("classList" in text) && !("onclick" in text) && "addEventListener" in text);
+                    r.push(!("submit" in a) && "submit" in document.createElement("form"));
+                    r.push(!("play" in a) && "play" in document.createElement("video"));
+                    // Patching the interface reaches every element, as analytics scripts expect.
+                    var click = Element.prototype.click;
+                    Element.prototype.click = function () { log.push("patched"); return click.call(this); };
+                    b.click(); Element.prototype.click = click;
+                    r.push(log.join() === "b,a,patched,b,a");
+                    try { EventTarget.prototype.addEventListener.call({}, "x", function () {}); r.push(false); }
+                    catch (e) { r.push(e instanceof TypeError); }
+                    try { Element.prototype.classList; r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    return r.indexOf(false) + "/" + r.length;
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1/17"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn custom_element_class_can_define_a_reflected_attribute() {
         let doc = html::parse("<html><body></body></html>");
         let (_d, out) = run_with_dom(

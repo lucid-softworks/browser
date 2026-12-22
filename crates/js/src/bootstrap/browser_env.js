@@ -935,17 +935,32 @@
   function __handlerPropForEventType(type) {
     return __eventTypeToHandlerProp[type] || ("on" + type);
   }
+  // The listener registry ("__listeners") or handler map ("__eventHandlers") of an event target.
+  // Nodes get theirs on first use, since most never have a listener; installEvents creates them up
+  // front for every other target.
+  function __eventState(target, key) {
+    var state = target == null ? null : target[key];
+    if (!state) {
+      __reflNode(target);
+      state = Object.create(null);
+      def(target, key, state);
+    }
+    return state;
+  }
   var __eventHandlerDescriptors = __eventHandlerProps.map(function (prop) {
     return {
-      get: function () { return this.__eventHandlers[prop] || null; },
-      set: function (value) { this.__eventHandlers[prop] = (typeof value === "function") ? value : null; },
+      get: function () {
+        // Read by every dispatch, so don't create the map here.
+        var handlers = this.__eventHandlers;
+        if (!handlers) { __reflNode(this); return null; }
+        return handlers[prop] || null;
+      },
+      set: function (value) { __eventState(this, "__eventHandlers")[prop] = (typeof value === "function") ? value : null; },
       enumerable: true,
       configurable: true
     };
   });
   function __installEventHandlerProps(target) {
-    var handlers = target.__eventHandlers;
-    if (!handlers) { handlers = Object.create(null); def(target, "__eventHandlers", handlers); }
     for (var i = 0; i < __eventHandlerProps.length; i++) {
       var prop = __eventHandlerProps[i];
       if (!Object.prototype.hasOwnProperty.call(target, prop)) {
@@ -953,13 +968,20 @@
       }
     }
   }
+  // Give a target that is not a node its own event methods. Nodes inherit them instead.
   function installEvents(target) {
     if (!target || typeof target !== "object") { return; }
     if (target.__listeners) { return; } // already installed
-    var registry = Object.create(null); // type -> [ {cb, capture, once} ]
-    def(target, "__listeners", registry);
+    def(target, "__listeners", Object.create(null));
+    if (!target.__eventHandlers) { def(target, "__eventHandlers", Object.create(null)); }
     __installEventHandlerProps(target);
-    def(target, "addEventListener", function (type, cb, options) {
+    __installEventMethods(target, target);
+  }
+  // Define the EventTarget methods on `holder`. They act on `bound`, or on their receiver when no
+  // target is bound (EventTarget.prototype).
+  function __installEventMethods(holder, bound) {
+    def(holder, "addEventListener", function (type, cb, options) {
+      var registry = __eventState(bound || this, "__listeners"); // type -> [ {cb, capture, once} ]
       if (cb == null) { return; }
       if (typeof cb !== "function" && typeof cb !== "object") { throw new TypeError("Event listener must be an object"); }
       type = String(type);
@@ -980,14 +1002,17 @@
         });
       }
     });
-    def(target, "removeEventListener", function (type, cb, options) {
+    def(holder, "removeEventListener", function (type, cb, options) {
+      var registry = __eventState(bound || this, "__listeners");
       type = String(type);
       var capture = __captureFlag(options);
       var list = registry[type];
       if (!list) { return; }
       for (var i = 0; i < list.length; i++) { if (list[i].cb === cb && list[i].capture === capture) { list.splice(i, 1); return; } }
     });
-    def(target, "dispatchEvent", function (ev) {
+    def(holder, "dispatchEvent", function (ev) {
+      var target = bound || this;
+      __eventState(target, "__listeners");
       if (!isEvent(ev) || !ev.__ev) {
         throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
       }
@@ -6072,25 +6097,6 @@
       try { applyNodePrototype(el, node); } catch (e) {}
     }
     if (typeof node === "number") {
-      // `style` lives on the prototype chain (ElementCSSInlineStyle mixin) so it passes
-      // assert_idl_attribute (own-property check). We stash the per-node CSSStyleDeclaration as a
-      // hidden own property; the prototype accessor returns it ([SameObject], [PutForwards=cssText]).
-      Object.defineProperty(el, "__styleObj", {
-        get: function () { var value = makeStyle(node); def(this, "__styleObj", value); return value; },
-        configurable: true
-      });
-      // classList is [SameObject, PutForwards=value]: a per-element cached DOMTokenList whose
-      // getter always returns the same object, and assigning `el.classList = x` forwards to
-      // `el.classList.value = x` (so it never replaces the object and never throws in strict mode).
-      (function () {
-        var __cl;
-        function classList() { return __cl || (__cl = makeClassList(node)); }
-        Object.defineProperty(el, "classList", {
-          get: classList,
-          set: function (v) { classList().value = v; },
-          enumerable: true, configurable: true
-        });
-      })();
       // Other DOMTokenList-reflecting attributes (HTML). Each is a [SameObject, PutForwards=value]
       // token list that exists only on the supporting element(s); on other elements the property is
       // absent (=== undefined). relList is also defined on the SVG `a` element.
@@ -6117,11 +6123,6 @@
         if (ns === HTML && ln === "iframe") { install("sandbox", "sandbox"); }
         if (ns === HTML && ln === "link") { install("sizes", "sizes"); }
       })();
-      Object.defineProperty(el, "dataset", {
-        get: function () { var value = makeDataset(node); def(this, "dataset", value); return value; },
-        set: function (value) { def(this, "dataset", value); },
-        configurable: true
-      });
       if (el.localName === "script") {
         Object.defineProperty(el, "text", {
           get: function () { return el.textContent; },
@@ -6495,6 +6496,113 @@
       def(el, "__sheetHost", true);
     }
 
+    // Everything else an arena-backed node has is inherited from its interface prototype. Facades
+    // that inherit from none get their own copies.
+    if (typeof node !== "number") { installNodeMembers(el); installElementMembers(el); installEvents(el); }
+    // A popover starts hidden; the Popover API methods show it.
+    if (el.hasAttribute && el.hasAttribute("popover") && el.__popoverOpen === undefined) {
+      def(el, "__popoverOpen", false);
+      def(el, "__popoverDisplay", el.style ? el.style.display : "");
+      try { el.style.display = "none"; } catch (e) {}
+    }
+    // SVG DOM: animated-attribute reflection (SVGAnimatedLength baseVal/animVal), the SMIL timeline
+    // controls on the <svg> root, and the animation-element API. Implemented in <svg> bootstrap;
+    // acts only on SVG-namespace elements, leaving HTML elements untouched.
+    try {
+      if (typeof globalThis.__svgEnrich === "function") { globalThis.__svgEnrich(el); }
+    } catch (e) {}
+    // <canvas>: a REAL 2D context that records a display list of resolved drawing commands.
+    // The JS side maintains drawing state (styles + a 2D affine transform + path) and pushes
+    // already-transformed, color-resolved commands into the canvas's display list; the Rust engine
+    // pulls these via `__canvasLists()`, rasterizes them into a bitmap, and composites it like an
+    // <img>. 'webgl'/'webgl2' return null so callers fall back gracefully.
+    try {
+      var __cvTag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : "";
+      if (__cvTag === "canvas" && typeof el.getContext !== "function") {
+        // width/height reflect the canvas's content attributes (the bitmap size), defaulting to
+        // the spec 300x150. Setting them updates the attribute and resets the drawing surface.
+        (function () {
+          // width/height are `unsigned long` reflections (default 300 / 150): parse via the rules
+          // for parsing non-negative integers, range [0, 2147483647], else the default.
+          function rd(attr, dflt) {
+            var v = (typeof el.getAttribute === "function") ? el.getAttribute(attr) : null;
+            if (v == null) { return dflt; }
+            var p = __reflParseNonneg(v);
+            if (p === false || p < 0 || p > 2147483647) { return dflt; }
+            return p;
+          }
+          function wr(attr, v) {
+            // ToUint32; out-of-[0,maxInt] becomes the default.
+            var n = Number(v); if (!isFinite(n)) { n = 0; }
+            n = (n < 0 ? Math.ceil(n) : Math.floor(n)) % 4294967296; if (n < 0) { n += 4294967296; }
+            n = n >>> 0; if (n > 2147483647) { n = (attr === "width") ? 300 : 150; }
+            try { if (typeof el.setAttribute === "function") { el.setAttribute(attr, String(n)); } } catch (e) {}
+            // Resetting width/height clears the canvas (per spec). Drop the recorded display list.
+            try { if (el.__ctx2d && el.__ctx2d.__list) { el.__ctx2d.__list.length = 0; } } catch (e2) {}
+          }
+          Object.defineProperty(el, "width", { get: function () { return rd("width", 300); }, set: function (v) { wr("width", v); }, configurable: true, enumerable: true });
+          Object.defineProperty(el, "height", { get: function () { return rd("height", 150); }, set: function (v) { wr("height", v); }, configurable: true, enumerable: true });
+        })();
+        def(el, "getContext", function (type) {
+          if (type !== "2d") { return null; }
+          if (el.__ctx2d) { return el.__ctx2d; }
+          var ctx = __makeCanvas2D(el);
+          def(el, "__ctx2d", ctx);
+          try {
+            globalThis.__canvases = globalThis.__canvases || [];
+            globalThis.__canvases.push(ctx);
+          } catch (e) {}
+          return ctx;
+        });
+        if (typeof el.toDataURL !== "function") { def(el, "toDataURL", function () { return "data:,"; }); }
+        if (typeof el.toBlob !== "function") { def(el, "toBlob", function (cb) { if (typeof cb === "function") { cb(null); } }); }
+        // transferControlToOffscreen(): hand this <canvas>'s rendering to an OffscreenCanvas whose 2D
+        // context composites back onto this element (via the placeholder node id) — the engine pulls
+        // it through __canvasLists like any other canvas. Throws if a context was already obtained.
+        if (typeof el.transferControlToOffscreen !== "function") {
+          def(el, "transferControlToOffscreen", function () {
+            if (el.__ctx2d || el.__transferred) {
+              throw new globalThis.DOMException("Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas that has a rendering context.", "InvalidStateError");
+            }
+            if (typeof globalThis.OffscreenCanvas !== "function") { return null; }
+            def(el, "__transferred", true);
+            var oc = new globalThis.OffscreenCanvas(el.width | 0 || 300, el.height | 0 || 150);
+            oc.__placeholderNode = (typeof el.__node === "number") ? el.__node : -1;
+            return oc;
+          });
+        }
+      }
+    } catch (e) {}
+    return el;
+  }
+  // The members below use only their receiver, so one copy on Element.prototype serves every element.
+  // `el` is that prototype, or else a facade that inherits from none (see enrichElement).
+  function installElementMembers(el) {
+    var isProto = el === globalThis.Element.prototype;
+    if (isProto) {
+      // The per-node CSSStyleDeclaration behind the `style` accessor ([SameObject]).
+      Object.defineProperty(el, "__styleObj", {
+        get: function () { var value = makeStyle(__reflNode(this)); def(this, "__styleObj", value); return value; },
+        configurable: true
+      });
+      // classList is [SameObject, PutForwards=value]: a per-element cached DOMTokenList whose
+      // getter always returns the same object, and assigning `el.classList = x` forwards to
+      // `el.classList.value = x` (so it never replaces the object and never throws in strict mode).
+      Object.defineProperty(el, "classList", {
+        get: function () {
+          var node = __reflNode(this);
+          if (!this.__classListObj) { def(this, "__classListObj", makeClassList(node)); }
+          return this.__classListObj;
+        },
+        set: function (v) { this.classList.value = v; },
+        enumerable: true, configurable: true
+      });
+      Object.defineProperty(el, "dataset", {
+        get: function () { var value = makeDataset(__reflNode(this)); def(this, "dataset", value); return value; },
+        set: function (value) { def(this, "dataset", value); },
+        configurable: true
+      });
+    }
     // getBoundingClientRect / getClientRects: read the engine-pushed rect for this node
     // (viewport-relative CSS px). Detached / not-laid-out nodes get __rect()===null, so fall back
     // to the zero-rect (so they don't throw). toJSON returns the plain rect (DOMRect semantics).
@@ -6529,9 +6637,8 @@
       r.toJSON = function () { return this; };
       return [r];
     });
-    // Live element-metric getters backed by __elemMetrics(this.__node) (0 when null). Only install
-    // on real element wrappers (numeric node id) and don't clobber a page-defined accessor.
-    if (typeof node === "number") {
+    // Live element-metric getters backed by the engine's pushed box (0 when there is none).
+    if (isProto) {
       // offsetTop/offsetLeft are synchronous CSSOM reads, while the native engine applies element
       // scroll offsets between script turns. Resolve sticky positioning here as well so a scroll
       // assignment followed immediately by an offset read observes the new sticky position.
@@ -6617,12 +6724,9 @@
       };
       for (var __mk in __metricProps) {
         (function (prop, field) {
-          var __md = null;
-          try { __md = Object.getOwnPropertyDescriptor(el, prop); } catch (eM) {}
-          if (__md && (__md.get || __md.set)) { return; } // page already defined an accessor
           Object.defineProperty(el, prop, {
             get: function () {
-              var m = __elemMetrics(this.__node);
+              var m = __elemMetrics(__reflNode(this));
               var v = m ? m[field] : 0;
               if (field === "ot" || field === "ol") { v = __stickyOffset(this, field, v); }
               // The document root (<html>) often has no pushed box, so its width/height metrics read
@@ -6642,14 +6746,10 @@
         })(__mk, __metricProps[__mk]);
       }
       // offsetParent: simple stand-in — document.body for laid-out elements, null when detached.
-      var __opd = null;
-      try { __opd = Object.getOwnPropertyDescriptor(el, "offsetParent"); } catch (eO) {}
-      if (!(__opd && (__opd.get || __opd.set))) {
-        Object.defineProperty(el, "offsetParent", {
-          get: function () { return __elemMetrics(this.__node) ? document.body : null; },
-          configurable: true, enumerable: true
-        });
-      }
+      Object.defineProperty(el, "offsetParent", {
+        get: function () { return __elemMetrics(__reflNode(this)) ? document.body : null; },
+        configurable: true, enumerable: true
+      });
     }
     if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", function () { try { __scrollIntoView(this.__node); } catch (e) {} }); }
     if (typeof el.focus !== "function") { def(el, "focus", fn); }
@@ -6661,7 +6761,6 @@
         this.dispatchEvent(ev);
       });
     }
-    if (typeof el.cloneNode !== "function") { def(el, "cloneNode", function () { return this; }); }
     // Web Animations: minimal `Element.animate()` returning an Animation whose `finished`/`ready`
     // promises settle (after the effect's delay+duration). We don't composite animations, so styles
     // aren't actually interpolated — but this unblocks the very common pattern of awaiting a throwaway
@@ -6669,15 +6768,9 @@
     // [0,1]},{duration:1}).finished`). Running animations are tracked for getAnimations().
     if (typeof el.animate !== "function") { def(el, "animate", function (keyframes, options) { return globalThis.__makeAnimation(keyframes, options, this); }); }
     if (typeof el.getAnimations !== "function") { def(el, "getAnimations", function () {
-      return (globalThis.__activeAnimations || []).filter(function (a) { return a.__target === el; });
+      var target = this;
+      return (globalThis.__activeAnimations || []).filter(function (a) { return a.__target === target; });
     }); }
-    if (typeof el.isEqualNode !== "function") { def(el, "isEqualNode", function (other) { return globalThis.__nodesEqual(this, other); }); }
-    // getRootNode walks to the topmost ancestor (the document for a connected node; no shadow trees,
-    // so the `composed` option is a no-op). isSameNode is identity (compare by node id, since one node
-    // can have several wrappers). moveBefore is an atomic move — we model it as insertBefore.
-    if (typeof el.getRootNode !== "function") { def(el, "getRootNode", function () { var n = this; while (n && n.parentNode) { n = n.parentNode; } return n; }); }
-    if (typeof el.isSameNode !== "function") { def(el, "isSameNode", function (other) { if (this === other) { return true; } try { return other != null && this.__node != null && this.__node === other.__node; } catch (e) { return false; } }); }
-    if (typeof el.moveBefore !== "function") { def(el, "moveBefore", function (node, ref) { return this.insertBefore(node, ref); }); }
     // CSSOM View element scrolling. The accessors below clamp against the laid-out scrolling area;
     // the engine reads the private values before paint and translates the clipped subtree.
     if (typeof el.scroll !== "function") {
@@ -6723,11 +6816,6 @@
       if (!self.hasAttribute || !self.hasAttribute("popover")) {
         throw new DOMException("The element is not a popover.", "NotSupportedError");
       }
-    }
-    if (el.hasAttribute && el.hasAttribute("popover") && el.__popoverOpen === undefined) {
-      def(el, "__popoverOpen", false);
-      def(el, "__popoverDisplay", el.style ? el.style.display : "");
-      try { el.style.display = "none"; } catch (e) {}
     }
     if (typeof el.showPopover !== "function") {
       def(el, "showPopover", function () {
@@ -6807,63 +6895,17 @@
     if (typeof el.before !== "function") { def(el, "before", function () { var p = this.parentNode; if (!p) { return; } for (var i = 0; i < arguments.length; i++) { p.insertBefore(__toNode(arguments[i]), this); } }); }
     if (typeof el.after !== "function") { def(el, "after", function () { var p = this.parentNode; if (!p) { return; } var ref = this.nextSibling; for (var i = 0; i < arguments.length; i++) { p.insertBefore(__toNode(arguments[i]), ref); } }); }
     if (typeof el.replaceWith !== "function") { def(el, "replaceWith", function () { var p = this.parentNode; if (!p) { return; } var ref = this.nextSibling; for (var i = 0; i < arguments.length; i++) { p.insertBefore(__toNode(arguments[i]), ref); } p.removeChild(this); }); }
-    // Form-control methods. stepUp/stepDown adjust a numeric <input> by its step; setSelectionRange/
-    // select track a text field's selection; submit/requestSubmit support GET navigation.
-    // These exist on every element here but are only called on the
-    // right ones in practice.
-    if (typeof el.stepUp !== "function") { def(el, "stepUp", function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v + s * (n == null ? 1 : n)); }); }
-    if (typeof el.stepDown !== "function") { def(el, "stepDown", function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v - s * (n == null ? 1 : n)); }); }
-    if (typeof el.setSelectionRange !== "function") { def(el, "setSelectionRange", function (start, end, dir) { def(this, "selectionStart", start | 0); def(this, "selectionEnd", end | 0); def(this, "selectionDirection", dir || "none"); }); }
-    if (typeof el.select !== "function") { def(el, "select", function () { var v = this.value == null ? "" : String(this.value); def(this, "selectionStart", 0); def(this, "selectionEnd", v.length); }); }
-    if (typeof el.submit !== "function") { def(el, "submit", function () {
-      if (__activationTag(this) === "form") { __submitForm(this, null, false); }
-    }); }
-    if (typeof el.requestSubmit !== "function") { def(el, "requestSubmit", function (submitter) {
-      if (__activationTag(this) === "form") { __submitForm(this, submitter || null, true); }
-    }); }
-    if (typeof el.requestClose !== "function") { def(el, "requestClose", function () { try { this.open = false; this.removeAttribute("open"); } catch (e) {} }); }
-    // <audio>/<video>: no media pipeline, so playback methods are accepted (play resolves immediately).
-    if (typeof el.play !== "function") { def(el, "play", function () { return Promise.resolve(); }); }
-    if (typeof el.pause !== "function") { def(el, "pause", fn); }
-    if (typeof el.load !== "function") { def(el, "load", fn); }
-    if (typeof el.canPlayType !== "function") { def(el, "canPlayType", function () { return ""; }); }
-    if (typeof el.addTextTrack !== "function") { def(el, "addTextTrack", function (kind) { return { kind: kind || "", mode: "disabled", cues: [], activeCues: [], addCue: fn, removeCue: fn, addEventListener: fn, removeEventListener: fn }; }); }
-    // SVGSVGElement / SVGAnimationElement timeline controls are provided on the SVG interface
-    // prototypes by svg.js; only install inert fallbacks on non-SVG elements (never as own props that
-    // would shadow the prototype methods).
-    if (el.namespaceURI !== "http://www.w3.org/2000/svg") {
-      if (typeof el.pauseAnimations !== "function") { def(el, "pauseAnimations", fn); }
-      if (typeof el.unpauseAnimations !== "function") { def(el, "unpauseAnimations", fn); }
-      if (typeof el.setCurrentTime !== "function") { def(el, "setCurrentTime", fn); }
-      if (typeof el.getCurrentTime !== "function") { def(el, "getCurrentTime", function () { return 0; }); }
-    }
     // Declarative partial-update methods (WICG): {append,prepend,before,after,replaceWith}HTML[Unsafe].
     globalThis.__addPartialMethods(el);
-    if (typeof el.hasChildNodes !== "function") { def(el, "hasChildNodes", function () { try { return (this.childNodes || []).length > 0; } catch (e) { return false; } }); }
-    if (!("nodeType" in el)) { def(el, "nodeType", 1); }
-    if (!("ownerDocument" in el)) {
-      // Dynamic: a node inside a <template>'s content belongs to that template's contents document,
-      // and a node inside an <iframe>'s content document belongs to that document. Resolved by
-      // walking the arena ancestry (so moving a node between documents updates its ownerDocument).
-      Object.defineProperty(el, "ownerDocument", {
-        get: function () {
-          return (typeof globalThis.__ownerDocumentOf === "function") ? globalThis.__ownerDocumentOf(this) : document;
-        },
-        configurable: true, enumerable: true
-      });
-    }
     // scrollLeft/scrollTop are accessors that clamp the assigned offset to the element's scroll
     // range [0, scrollWidth-clientWidth] / [0, scrollHeight-clientHeight] (per CSSOM-View): a write
     // past the maximum scrollable distance settles at the maximum (and a non-scrollable box stays
     // at 0). The backing value lives on a private own-property; the getter re-clamps to the current
     // range so a later layout change can't leave a stale out-of-range offset.
-    if (typeof node === "number") {
+    if (isProto) {
       [["scrollLeft", "sw", "cw", "__scrollLeftVal"], ["scrollTop", "sh", "ch", "__scrollTopVal"]]
         .forEach(function (spec) {
           var prop = spec[0], sizeF = spec[1], clientF = spec[2], backing = spec[3];
-          var __sd = null;
-          try { __sd = Object.getOwnPropertyDescriptor(el, prop); } catch (eS) {}
-          if (__sd && (__sd.get || __sd.set)) { return; } // page already defined an accessor
           var clamp = function (self, v) {
             v = Number(v); if (!isFinite(v)) { v = 0; }
             try {
@@ -6880,11 +6922,12 @@
             return v;
           };
           Object.defineProperty(el, prop, {
-            get: function () { return clamp(this, this[backing] || 0); },
+            get: function () { __reflNode(this); return clamp(this, this[backing] || 0); },
             set: function (v) {
+              var node = __reflNode(this);
               Object.defineProperty(this, backing,
                 { value: clamp(this, v), writable: true, configurable: true, enumerable: false });
-              scrolledElementIds.add(this.__node);
+              scrolledElementIds.add(node);
             },
             configurable: true, enumerable: true
           });
@@ -6893,95 +6936,90 @@
       if (!("scrollTop" in el)) { el.scrollTop = 0; }
       if (!("scrollLeft" in el)) { el.scrollLeft = 0; }
     }
-    // Called by the engine between layout and paint. Include zero-valued entries once an element
-    // has been scrolled so resetting scrollTop/Left translates its subtree back to the origin.
-    if (typeof globalThis.__elementScrollOffsets !== "function") {
-      globalThis.__elementScrollOffsets = function () {
-        var out = [];
-        scrolledElementIds.forEach(function (id) {
-          var n = globalThis.__cachedNode(id);
-          if (!n) { scrolledElementIds.delete(id); return; }
-          if (!n.isConnected) { return; }
-          out.push(String(id) + ":" + String(Number(n.scrollLeft) || 0) + ":" + String(Number(n.scrollTop) || 0));
-        });
-        return out.join(";");
-      };
-    }
+    if (isProto) { return; }
     if (!("offsetWidth" in el)) { el.offsetWidth = 0; }
     if (!("offsetHeight" in el)) { el.offsetHeight = 0; }
     if (!("clientWidth" in el)) { el.clientWidth = 0; }
     if (!("clientHeight" in el)) { el.clientHeight = 0; }
-    // SVG DOM: animated-attribute reflection (SVGAnimatedLength baseVal/animVal), the SMIL timeline
-    // controls on the <svg> root, and the animation-element API. Implemented in <svg> bootstrap;
-    // acts only on SVG-namespace elements, leaving HTML elements untouched.
-    try {
-      if (typeof globalThis.__svgEnrich === "function") { globalThis.__svgEnrich(el); }
-    } catch (e) {}
-    // <canvas>: a REAL 2D context that records a display list of resolved drawing commands.
-    // The JS side maintains drawing state (styles + a 2D affine transform + path) and pushes
-    // already-transformed, color-resolved commands into the canvas's display list; the Rust engine
-    // pulls these via `__canvasLists()`, rasterizes them into a bitmap, and composites it like an
-    // <img>. 'webgl'/'webgl2' return null so callers fall back gracefully.
-    try {
-      var __cvTag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : "";
-      if (__cvTag === "canvas" && typeof el.getContext !== "function") {
-        // width/height reflect the canvas's content attributes (the bitmap size), defaulting to
-        // the spec 300x150. Setting them updates the attribute and resets the drawing surface.
-        (function () {
-          // width/height are `unsigned long` reflections (default 300 / 150): parse via the rules
-          // for parsing non-negative integers, range [0, 2147483647], else the default.
-          function rd(attr, dflt) {
-            var v = (typeof el.getAttribute === "function") ? el.getAttribute(attr) : null;
-            if (v == null) { return dflt; }
-            var p = __reflParseNonneg(v);
-            if (p === false || p < 0 || p > 2147483647) { return dflt; }
-            return p;
-          }
-          function wr(attr, v) {
-            // ToUint32; out-of-[0,maxInt] becomes the default.
-            var n = Number(v); if (!isFinite(n)) { n = 0; }
-            n = (n < 0 ? Math.ceil(n) : Math.floor(n)) % 4294967296; if (n < 0) { n += 4294967296; }
-            n = n >>> 0; if (n > 2147483647) { n = (attr === "width") ? 300 : 150; }
-            try { if (typeof el.setAttribute === "function") { el.setAttribute(attr, String(n)); } } catch (e) {}
-            // Resetting width/height clears the canvas (per spec). Drop the recorded display list.
-            try { if (el.__ctx2d && el.__ctx2d.__list) { el.__ctx2d.__list.length = 0; } } catch (e2) {}
-          }
-          Object.defineProperty(el, "width", { get: function () { return rd("width", 300); }, set: function (v) { wr("width", v); }, configurable: true, enumerable: true });
-          Object.defineProperty(el, "height", { get: function () { return rd("height", 150); }, set: function (v) { wr("height", v); }, configurable: true, enumerable: true });
-        })();
-        def(el, "getContext", function (type) {
-          if (type !== "2d") { return null; }
-          if (el.__ctx2d) { return el.__ctx2d; }
-          var ctx = __makeCanvas2D(el);
-          def(el, "__ctx2d", ctx);
-          try {
-            globalThis.__canvases = globalThis.__canvases || [];
-            globalThis.__canvases.push(ctx);
-          } catch (e) {}
-          return ctx;
-        });
-        if (typeof el.toDataURL !== "function") { def(el, "toDataURL", function () { return "data:,"; }); }
-        if (typeof el.toBlob !== "function") { def(el, "toBlob", function (cb) { if (typeof cb === "function") { cb(null); } }); }
-        // transferControlToOffscreen(): hand this <canvas>'s rendering to an OffscreenCanvas whose 2D
-        // context composites back onto this element (via the placeholder node id) — the engine pulls
-        // it through __canvasLists like any other canvas. Throws if a context was already obtained.
-        if (typeof el.transferControlToOffscreen !== "function") {
-          def(el, "transferControlToOffscreen", function () {
-            if (el.__ctx2d || el.__transferred) {
-              throw new globalThis.DOMException("Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Cannot transfer control from a canvas that has a rendering context.", "InvalidStateError");
-            }
-            if (typeof globalThis.OffscreenCanvas !== "function") { return null; }
-            def(el, "__transferred", true);
-            var oc = new globalThis.OffscreenCanvas(el.width | 0 || 300, el.height | 0 || 150);
-            oc.__placeholderNode = (typeof el.__node === "number") ? el.__node : -1;
-            return oc;
-          });
-        }
-      }
-    } catch (e) {}
-    installEvents(el);
-    return el;
   }
+  // Members every node has, on Node.prototype or a facade.
+  function installNodeMembers(el) {
+    var isProto = el === globalThis.Node.prototype;
+    if (!isProto && typeof el.cloneNode !== "function") { def(el, "cloneNode", function () { return this; }); }
+    if (typeof el.isEqualNode !== "function") { def(el, "isEqualNode", function (other) { return globalThis.__nodesEqual(this, other); }); }
+    // getRootNode walks to the topmost ancestor (the document for a connected node; no shadow trees,
+    // so the `composed` option is a no-op). isSameNode is identity (compare by node id, since one node
+    // can have several wrappers). moveBefore is an atomic move — we model it as insertBefore.
+    if (typeof el.getRootNode !== "function") { def(el, "getRootNode", function () { var n = this; while (n && n.parentNode) { n = n.parentNode; } return n; }); }
+    if (typeof el.isSameNode !== "function") { def(el, "isSameNode", function (other) { if (this === other) { return true; } try { return other != null && this.__node != null && this.__node === other.__node; } catch (e) { return false; } }); }
+    if (typeof el.moveBefore !== "function") { def(el, "moveBefore", function (node, ref) { return this.insertBefore(node, ref); }); }
+    if (typeof el.hasChildNodes !== "function") { def(el, "hasChildNodes", function () { try { return (this.childNodes || []).length > 0; } catch (e) { return false; } }); }
+    if (!isProto && !("nodeType" in el)) { def(el, "nodeType", 1); }
+    if (!("ownerDocument" in el)) {
+      // Dynamic: a node inside a <template>'s content belongs to that template's contents document,
+      // and a node inside an <iframe>'s content document belongs to that document. Resolved by
+      // walking the arena ancestry (so moving a node between documents updates its ownerDocument).
+      Object.defineProperty(el, "ownerDocument", {
+        get: function () {
+          return (typeof globalThis.__ownerDocumentOf === "function") ? globalThis.__ownerDocumentOf(this) : document;
+        },
+        configurable: true, enumerable: true
+      });
+    }
+  }
+  // Members that belong to a single kind of element. Form-control methods: stepUp/stepDown adjust a
+  // numeric <input> by its step; setSelectionRange/select track a text field's selection;
+  // submit/requestSubmit support GET navigation. <audio>/<video>: no media pipeline, so playback
+  // methods are accepted (play resolves immediately).
+  function installFormAndMediaMembers() {
+    function install(interfaces, members) {
+      interfaces.forEach(function (name) {
+        for (var k in members) { def(globalThis[name].prototype, k, members[k]); }
+      });
+    }
+    install(["HTMLInputElement"], {
+      stepUp: function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v + s * (n == null ? 1 : n)); },
+      stepDown: function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v - s * (n == null ? 1 : n)); }
+    });
+    install(["HTMLInputElement", "HTMLTextAreaElement"], {
+      setSelectionRange: function (start, end, dir) { def(this, "selectionStart", start | 0); def(this, "selectionEnd", end | 0); def(this, "selectionDirection", dir || "none"); },
+      select: function () { var v = this.value == null ? "" : String(this.value); def(this, "selectionStart", 0); def(this, "selectionEnd", v.length); }
+    });
+    install(["HTMLFormElement"], {
+      submit: function () { __submitForm(this, null, false); },
+      requestSubmit: function (submitter) { __submitForm(this, submitter || null, true); }
+    });
+    install(["HTMLDialogElement"], {
+      requestClose: function () { try { this.open = false; this.removeAttribute("open"); } catch (e) {} }
+    });
+    // SVGSVGElement / SVGAnimationElement timeline controls are provided on the SVG interface
+    // prototypes by svg.js; HTML elements get inert fallbacks.
+    install(["HTMLElement"], {
+      pauseAnimations: fn,
+      unpauseAnimations: fn,
+      setCurrentTime: fn,
+      getCurrentTime: function () { return 0; }
+    });
+    install(["HTMLMediaElement", "HTMLAudioElement", "HTMLVideoElement"], {
+      play: function () { return Promise.resolve(); },
+      pause: fn,
+      load: fn,
+      canPlayType: function () { return ""; },
+      addTextTrack: function (kind) { return { kind: kind || "", mode: "disabled", cues: [], activeCues: [], addCue: fn, removeCue: fn, addEventListener: fn, removeEventListener: fn }; }
+    });
+  }
+  // Called by the engine between layout and paint. Include zero-valued entries once an element
+  // has been scrolled so resetting scrollTop/Left translates its subtree back to the origin.
+  globalThis.__elementScrollOffsets = function () {
+    var out = [];
+    scrolledElementIds.forEach(function (id) {
+      var n = globalThis.__cachedNode(id);
+      if (!n) { scrolledElementIds.delete(id); return; }
+      if (!n.isConnected) { return; }
+      out.push(String(id) + ":" + String(Number(n.scrollLeft) || 0) + ":" + String(Number(n.scrollTop) || 0));
+    });
+    return out.join(";");
+  };
   // Expose so element-returning native accessors (parentNode, etc.) can be enriched lazily by
   // anything that needs it. (Kept non-enumerable.)
   def(globalThis, "__enrichElement", enrichElement);
@@ -8466,7 +8504,14 @@
     var XML_NS = "http://www.w3.org/XML/1998/namespace";
     var XMLNS_NS = "http://www.w3.org/2000/xmlns/";
 
-    function XNode(type, doc) { this.nodeType = type; this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
+    // Defined, not assigned: XDocument inherits from Document.prototype (see __rewireXDocProto), whose
+    // read-only accessors of the same names would swallow an assignment.
+    function XNode(type, doc) {
+      var fields = { nodeType: type, ownerDocument: doc, childNodes: [], parentNode: null };
+      for (var k in fields) {
+        Object.defineProperty(this, k, { value: fields[k], enumerable: true, configurable: true, writable: true });
+      }
+    }
     XNode.prototype.appendChild = function (c) { if (c.parentNode) { c.parentNode.removeChild(c); } c.parentNode = this; this.childNodes.push(c); return c; };
     XNode.prototype.insertBefore = function (c, ref) { if (ref == null) { return this.appendChild(c); } if (c.parentNode) { c.parentNode.removeChild(c); } var i = this.childNodes.indexOf(ref); if (i < 0) { return this.appendChild(c); } c.parentNode = this; this.childNodes.splice(i, 0, c); return c; };
     XNode.prototype.removeChild = function (c) { var i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; } return c; };
@@ -9189,12 +9234,7 @@
   })(NodeCtor.prototype);
   def(globalThis, "EventTarget", function EventTarget() { installEvents(this); });
   var EventTargetCtor = defClass("EventTarget");
-  ["addEventListener", "removeEventListener", "dispatchEvent"].forEach(function (method) {
-    def(EventTargetCtor.prototype, method, function () {
-      if (!this || !this.__listeners) { throw new TypeError("Illegal invocation"); }
-      return Object.getOwnPropertyDescriptor(this, method).value.apply(this, arguments);
-    });
-  });
+  __installEventMethods(EventTargetCtor.prototype, null);
   Object.setPrototypeOf(NodeCtor.prototype, EventTargetCtor.prototype);
   Object.setPrototypeOf(NodeCtor, EventTargetCtor);
   defClass("CharacterData", NodeCtor);
@@ -9270,7 +9310,17 @@
   // for simplicity except a couple that pages explicitly chain.
   for (var hi = 0; hi < htmlSubclasses.length; hi++) { defClass(htmlSubclasses[hi], HTMLElementCtor); }
 
+  installNodeMembers(NodeCtor.prototype);
+  installElementMembers(ElementCtor.prototype);
+  installFormAndMediaMembers();
   installReflection();
+  ["CharacterData", "DocumentType", "DocumentFragment"].forEach(function (name) {
+    globalThis.__addPartialMethods(globalThis[name].prototype);
+  });
+  // GlobalEventHandlers.
+  [HTMLElementCtor, globalThis.SVGElement, globalThis.MathMLElement].forEach(function (ctor) {
+    __installEventHandlerProps(ctor.prototype);
+  });
 
   // Parsing can populate the wrapper cache before the interface constructors above are installed.
   __cachedNodeIds().forEach(function (cachedNode) {
@@ -11144,6 +11194,9 @@
       if (entry && entry.ctor === ctor) {
         if (entry.used) { throw new TypeError("Custom element already constructed"); }
         entry.used = true;
+        // Only a constructor that reaches HTMLElement gives the element its class, per spec, so a
+        // failed upgrade leaves the element with its built-in members.
+        Object.setPrototypeOf(entry.element, ctor.prototype);
         return entry.element;
       }
       var name = null;
@@ -11167,7 +11220,6 @@
       var ctor = __ceReg[__ceName(el)];
       if (!ctor) { return; }
       def(el, "__ceUpgraded", true);
-      try { if (ctor.prototype) { Object.setPrototypeOf(el, ctor.prototype); } } catch (e) {}
       var entry = { ctor: ctor, element: el, used: false };
       __ceConstruction.push(entry);
       try {
