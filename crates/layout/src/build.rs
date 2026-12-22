@@ -297,6 +297,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         border_collapse: cs.border_collapse,
         is_table_cell: cs.display == style::Display::TableCell,
         is_legend: false,
+        is_button: false,
         is_iframe: false,
         underline: cs.underline,
         line_through: cs.line_through,
@@ -966,6 +967,7 @@ pub(crate) fn build_box(
             };
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
+            ps.is_button = el.tag.eq_ignore_ascii_case("button");
             ps.is_legend = el.tag.eq_ignore_ascii_case("legend");
             let mut bx = LayoutBox::new(content, ps, Some(id));
             bx.dimensions.margin = edges_of(cs.margin);

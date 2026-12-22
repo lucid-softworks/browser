@@ -80,6 +80,20 @@ impl Engine {
         None
     }
 
+    // Text fragments retain their DOM node for selection. Mouse events
+    // over a painted label target its enclosing element, just like elementFromPoint.
+    fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
+        let root = &self.layout_cache.as_ref()?.root;
+        let mut id = deepest_node_at(root, x, y + self.scroll_y)?;
+        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+            return None;
+        };
+        while !matches!(doc.get(id).data, dom::NodeData::Element(_)) {
+            id = doc.get(id).parent?;
+        }
+        Some(id)
+    }
+
     /// Dispatch a synthetic `click` (device pixel coords, viewport-relative) into the live page
     /// JS: hit-tests the cached layout for the deepest node, fires the page's `click` handlers
     /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated
@@ -88,12 +102,8 @@ impl Engine {
     /// "contextmenu") to the node under `(x, y)` (device px), with bubbling — no focus/toggle/submit
     /// side effects (those are `dispatch_click`'s job). Returns whether a re-render is warranted.
     pub fn dispatch_mouse(&mut self, kind: &str, x: f32, y: f32) -> bool {
-        let node = match self.layout_cache.as_ref() {
-            Some(cache) => match deepest_node_at(&cache.root, x, y + self.scroll_y) {
-                Some(n) => n,
-                None => return false,
-            },
-            None => return false,
+        let Some(node) = self.mouse_target(x, y) else {
+            return false;
         };
         let session = match &self.session {
             Some(s) => s,
@@ -119,12 +129,8 @@ impl Engine {
     pub fn dispatch_click(&mut self, x: f32, y: f32) -> bool {
         let _host = self.js_context.enter();
         // Hit-test in layout (document) coordinates: header_h = 0, left = 0, so add scroll_y.
-        let node = match self.layout_cache.as_ref() {
-            Some(cache) => match deepest_node_at(&cache.root, x, y + self.scroll_y) {
-                Some(n) => n,
-                None => return false,
-            },
-            None => return false,
+        let Some(node) = self.mouse_target(x, y) else {
+            return false;
         };
         let session = match &self.session {
             Some(s) => s,

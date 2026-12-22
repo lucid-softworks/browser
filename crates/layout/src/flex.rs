@@ -335,7 +335,11 @@ fn layout_flex_with_height(
                 // so fall back to the actually laid-out margin-box width.
                 child.dimensions.margin_box().width.max(meta.cross)
             };
-            actual_cross[mi] = cross_extent;
+            actual_cross[mi] = if main_horizontal {
+                row_cross_size(child, styles, cross_extent, definite_height)
+            } else {
+                cross_extent
+            };
 
             // Record the item's baseline if it participates in baseline alignment. Only meaningful
             // when the item's baseline is parallel to the cross axis — for a ROW container that's the
@@ -401,6 +405,12 @@ fn layout_flex_with_height(
             };
             let this_cross = actual_cross[mi];
             let item_cross_outer = match align {
+                style::AlignSelf::Stretch if main_horizontal => row_cross_size(
+                    &boxx.children[meta.idx],
+                    styles,
+                    line_cross,
+                    definite_height,
+                ),
                 style::AlignSelf::Stretch => line_cross,
                 _ => this_cross,
             };
@@ -491,7 +501,8 @@ fn layout_flex_with_height(
             // Re-lay out contents at the final position so descendant boxes are correctly placed.
             // A definite flex main size, or stretch into a definite cross size, becomes the
             // nested flex container's available height. Do not replace it with intrinsic content.
-            let child_height = if (!main_horizontal && main_avail.is_finite())
+            let child_height = if (main_horizontal && explicit_height(child, styles).is_some())
+                || (!main_horizontal && main_avail.is_finite())
                 || (main_horizontal
                     && matches!(align, style::AlignSelf::Stretch)
                     && cross_container.is_some())
@@ -891,6 +902,28 @@ pub(crate) fn align_items_to_self(a: style::AlignItems) -> style::AlignSelf {
         style::AlignItems::Baseline => style::AlignSelf::Baseline,
         style::AlignItems::LastBaseline => style::AlignSelf::LastBaseline,
     }
+}
+
+/// Clamp a row item's outer height in its specified box-sizing coordinate system.
+fn row_cross_size(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    outer: f32,
+    basis: Option<f32>,
+) -> f32 {
+    let Some(cs) = style_of(child, styles) else {
+        return outer;
+    };
+    let d = &child.dimensions;
+    let margins = d.margin.top + d.margin.bottom;
+    let edges = d.padding.top + d.padding.bottom + d.border.top + d.border.bottom;
+    let outside = if cs.box_sizing == style::BoxSizing::BorderBox {
+        margins
+    } else {
+        margins + edges
+    };
+    let height = cs.height.unwrap_or(outer - outside);
+    (clamp_height(child, height, basis.unwrap_or(0.), styles) + outside).max(margins + edges)
 }
 
 /// An intrinsic cross-axis height estimate for a flex item (single line of text or explicit).
