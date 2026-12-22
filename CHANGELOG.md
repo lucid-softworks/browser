@@ -4,6 +4,40 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.2](https://github.com/lucid-softworks/browser/compare/v0.1.1...v0.1.2) - 2026-12-22
+
+### Added
+
+- *(desktop)* add collapsible vertical tabs and compact navigation ([#394](https://github.com/lucid-softworks/browser/pull/394))
+
+### Fixed
+
+- *(engine)* preserve CSS font weights and render variable web fonts ([#421](https://github.com/lucid-softworks/browser/pull/421))
+- *(paint)* honor underline color, thickness and offset ([#409](https://github.com/lucid-softworks/browser/pull/409))
+- *(engine)* select web font subsets by unicode range ([#408](https://github.com/lucid-softworks/browser/pull/408))
+- *(paint)* clip descendants at rounded overflow corners ([#416](https://github.com/lucid-softworks/browser/pull/416))
+- *(paint)* preserve translucent border colors and rounded outlines ([#407](https://github.com/lucid-softworks/browser/pull/407))
+- *(paint)* split line leading around text baselines ([#412](https://github.com/lucid-softworks/browser/pull/412))
+- *(layout)* honor row flex heights and center button contents ([#405](https://github.com/lucid-softworks/browser/pull/405))
+- *(layout)* center nested flex and grid controls within their tracks ([#417](https://github.com/lucid-softworks/browser/pull/417))
+- *(paint)* apply gradient masks to painted subtrees ([#396](https://github.com/lucid-softworks/browser/pull/396))
+- *(selectors)* decode escapes in class and ID selectors ([#380](https://github.com/lucid-softworks/browser/pull/380))
+- *(css)* distinguish empty custom properties from initial values ([#381](https://github.com/lucid-softworks/browser/pull/381))
+- *(layout)* avoid painting ancestor effects twice on text runs ([#413](https://github.com/lucid-softworks/browser/pull/413))
+- *(layout)* wrap pre-wrap text after preserved space runs ([#406](https://github.com/lucid-softworks/browser/pull/406))
+- *(layout)* sum in-flow item widths and gaps for nested flex rows ([#389](https://github.com/lucid-softworks/browser/pull/389))
+- *(layout)* resolve logical auto margins and padding math ([#388](https://github.com/lucid-softworks/browser/pull/388))
+- *(layout)* size text and replaced items in flex containers ([#390](https://github.com/lucid-softworks/browser/pull/390))
+- *(layout)* resolve absolute layers against stretched container heights ([#391](https://github.com/lucid-softworks/browser/pull/391))
+- *(style)* resolve em letter spacing against the computed font size ([#420](https://github.com/lucid-softworks/browser/pull/420))
+- *(css)* inherit unitless line heights as ratios ([#404](https://github.com/lucid-softworks/browser/pull/404))
+- *(css)* evaluate viewport ranges in media queries ([#382](https://github.com/lucid-softworks/browser/pull/382))
+- *(css)* reset omitted background colors on valid shorthands ([#383](https://github.com/lucid-softworks/browser/pull/383))
+
+### Maintenance
+
+- *(desktop)* retire the legacy Swift app shell ([#395](https://github.com/lucid-softworks/browser/pull/395))
+
 ## [0.1.1](https://github.com/lucid-softworks/browser/compare/v0.1.0...v0.1.1) - 2026-12-22
 
 ### Added
