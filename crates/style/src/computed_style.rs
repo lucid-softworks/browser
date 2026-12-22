@@ -125,6 +125,7 @@ impl Default for ComputedStyle {
             transform: None,
             transform_origin: (0.5, 0.5),
             mask_image: None,
+            mask_gradient: None,
             content: None,
             before: None,
             after: None,

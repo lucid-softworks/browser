@@ -1555,7 +1555,12 @@ pub(crate) fn apply_declaration(
             let v = val.trim();
             if v.eq_ignore_ascii_case("none") {
                 style.mask_image = None;
+                style.mask_gradient = None;
+            } else if let Some(gradient) = parse_gradient(v, current_color, inherited_color) {
+                style.mask_image = None;
+                style.mask_gradient = Some(Box::new(gradient));
             } else if let Some(mut m) = parse_mask(v) {
+                style.mask_gradient = None;
                 // Resolve the (post-`var()`) relative `url(...)` against the *stylesheet's* own base
                 // URL (per CSS), so it's absolute by the time the engine fetches it. `data:` URLs
                 // and already-absolute URLs pass through unchanged; with no base the engine resolves

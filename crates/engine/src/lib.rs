@@ -436,6 +436,22 @@ mod tests {
     }
 
     #[test]
+    fn gradient_masks_composite_nested_descendants() {
+        let path = std::env::temp_dir().join("browser_gradient_masks.html");
+        std::fs::write(&path,"<body style='margin:0;background:white'><div style='width:100px;mask-image:linear-gradient(90deg,#0000 20%,#000 80%)'><div style='height:100px;background:red;-webkit-mask-image:linear-gradient(#0000 20%,#000 80%)'></div></div></body>").unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(100, 100, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        let fb = e.render();
+        let green = |x: usize, y: usize| fb.pixels[y * fb.stride as usize + x * 4 + 1];
+        assert_eq!(green(5, 95), 255);
+        assert_eq!(green(95, 5), 255);
+        assert_eq!(green(95, 95), 0);
+        assert!((180..200).contains(&green(50, 50)));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn mask_image_clips_background_to_shape() {
         // A 40x40 red box with a circle mask: the centre must be red, the corners must show the page
         // background (white) — proving the background is composited only through the mask's opaque
