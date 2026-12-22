@@ -1080,7 +1080,23 @@ pub(crate) fn nearest_element_style(
     // The text node itself has no style entry; climb parents.
     while let Some(parent) = doc.get(id).parent {
         if let Some(cs) = styles.get(&parent) {
-            return paint_style_of(cs);
+            let mut run = paint_style_of(cs);
+            // Ordinary inline ancestors are flattened into their runs, so a
+            // span's background must stay. Block and atomic boxes paint their
+            // own effects once, independently of the number of text runs.
+            if cs.display != style::Display::Inline
+                || cs.display_block
+                || matches!(
+                    cs.position,
+                    style::Position::Absolute | style::Position::Fixed
+                )
+            {
+                run.background_color = None;
+                run.extras = None;
+                run.opacity = 1.;
+                run.clips_overflow = false;
+            }
+            return run;
         }
         id = parent;
     }
