@@ -1482,33 +1482,27 @@ pub(crate) fn apply_declaration(
             }
         }
         "background-color" | "background" => {
-            // First try a gradient (works for the `background` shorthand and `background-image`).
-            if let Some(g) = parse_gradient(val, current_color, inherited_color) {
-                style.background_gradient = Some(g);
+            let shorthand_color;
+            let color = if prop == "background" {
+                let Some(bg) = parse_background_shorthand(val, current_color, inherited_color)
+                else {
+                    return;
+                };
+                style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
+                style.background_gradient = bg.gradient;
+                style.background_repeat = bg.repeat;
+                style.background_size = bg.size;
+                style.background_position = bg.position;
+                shorthand_color = bg.color;
+                shorthand_color.as_deref().unwrap_or("transparent")
             } else {
-                // The `background` shorthand can carry an image url + position/size/repeat alongside a
-                // color. Pull the image layer out first, then interpret the rest as a solid color.
-                if prop == "background" {
-                    let bg = parse_background_shorthand(val);
-                    if let Some(u) = bg.url {
-                        style.background_image_url = Some(resolve_css_url(&u, base));
-                        style.background_gradient = None;
-                        style.background_repeat = bg.repeat;
-                        style.background_size = bg.size;
-                        style.background_position = bg.position;
-                    }
-                }
-                if let Some(c) = parse_color_ctx(val, current_color, inherited_color) {
-                    // Solid color interpretation; `transparent`/`none` leave it unchanged.
-                    let alpha = crate::colors::parse_rgba_ctx(val, current_color, inherited_color)
-                        .map_or(255, |rgba| rgba.a);
-                    // A fully transparent color (e.g. `rgba(0,0,0,0)`) paints nothing — treat it as
-                    // no background. Partial alpha is carried separately into the painter.
-                    style.background_color = if alpha == 0 { None } else { Some(c) };
-                    style.bg_is_system = has_system_color(val);
-                    style.bg_is_currentcolor = val.trim().eq_ignore_ascii_case("currentcolor");
-                    style.background_alpha = alpha;
-                }
+                val
+            };
+            if let Some(rgba) = parse_rgba_ctx(color, current_color, inherited_color) {
+                style.background_color = (rgba.a != 0).then_some((rgba.r, rgba.g, rgba.b));
+                style.background_alpha = rgba.a;
+                style.bg_is_system = has_system_color(color);
+                style.bg_is_currentcolor = color.trim().eq_ignore_ascii_case("currentcolor");
             }
         }
         "box-sizing" => {

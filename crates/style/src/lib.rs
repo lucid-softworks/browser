@@ -332,6 +332,33 @@ mod tests {
     }
 
     #[test]
+    fn background_shorthand_resets_only_after_successful_parse() {
+        let doc = html::parse("<button>Menu</button><div></div><p></p><span></span><i></i>");
+        let sheet = css::parse(
+            "button { background: 0 0 }
+            div, p, span, i { background-color: red }
+            div { background: center no-repeat }
+            p { background: 0 0 invalid; background: left right; background: blue green; background: 0 0 / -1px; background: red, blue }
+            span { background: url(icon.png) 0 0/cover no-repeat repeat, #00ff0080 }
+            i { background: transparent }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let style = |tag: &str| &map[&elem(&doc, |e| e.tag == tag)];
+        for tag in ["button", "div", "i"] {
+            assert_eq!(style(tag).background_color, None);
+            assert_eq!(style(tag).background_alpha, 0);
+        }
+        assert_eq!(style("p").background_color, Some((255, 0, 0)));
+        assert_eq!(style("span").background_color, Some((0, 255, 0)));
+        assert_eq!(style("span").background_alpha, 128);
+        assert_eq!(style("span").background_repeat, BgRepeat::RepeatY);
+        assert_eq!(
+            style("span").background_image_url.as_deref(),
+            Some("icon.png")
+        );
+    }
+
+    #[test]
     fn background_shorthand_with_image_url() {
         let doc = html::parse(
             r#"<html><body><div style="background: url(bg.png) no-repeat center / cover">x</div></body></html>"#,
