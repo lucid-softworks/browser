@@ -144,6 +144,7 @@ impl<'a> Fonts<'a> {
                     return RunFont {
                         fallback: face,
                         web: Some(face),
+                        coords: Default::default(),
                         weight,
                     };
                 }
@@ -152,6 +153,7 @@ impl<'a> Fonts<'a> {
         RunFont {
             fallback: self.system,
             web: None,
+            coords: Default::default(),
             weight,
         }
     }
@@ -231,6 +233,7 @@ impl GlyphRasterizer for SystemFont {
 pub(crate) struct RunFont<'a> {
     fallback: &'a dyn GlyphRasterizer,
     web: Option<&'a SystemFont>,
+    coords: variable::Coordinates,
     weight: f32,
 }
 
@@ -248,14 +251,14 @@ impl RunFont<'_> {
 impl GlyphRasterizer for RunFont<'_> {
     fn advance(&self, ch: char, px: f32) -> f32 {
         if let Some((font, id)) = self.variable_glyph(ch) {
-            return font.advance(id, px, self.weight);
+            return font.advance(id, px, self.weight, &self.coords);
         }
         self.fallback.advance(ch, px)
     }
 
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
         if let Some((font, id)) = self.variable_glyph(ch) {
-            return font.rasterize(id, px, self.weight);
+            return font.rasterize(id, px, self.weight, &self.coords);
         }
         self.fallback.rasterize(ch, px)
     }

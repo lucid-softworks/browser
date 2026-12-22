@@ -12,6 +12,14 @@ pub(super) struct VariableFont {
     offset: u32,
 }
 
+/// Cache only the last face in this run. A different Unicode subset can
+/// have a different axis order or normalization for the same CSS weight.
+#[derive(Default)]
+pub(super) struct Coordinates {
+    key: std::cell::Cell<Option<CacheKey>>,
+    values: std::cell::RefCell<Vec<i16>>,
+}
+
 impl VariableFont {
     pub(super) fn new(bytes: Vec<u8>) -> Option<Self> {
         let font = FontRef::from_index(&bytes, 0)?;
@@ -28,32 +36,47 @@ impl VariableFont {
         })
     }
 
-    fn instance(&self, weight: f32) -> (FontRef<'_>, Vec<i16>) {
+    fn instance<'a>(
+        &'a self,
+        weight: f32,
+        cache: &'a Coordinates,
+    ) -> (FontRef<'a>, std::cell::Ref<'a, Vec<i16>>) {
         let font = FontRef {
             data: &self.bytes,
             key: self.key,
             offset: self.offset,
         };
-        let coords = font
-            .variations()
-            .normalized_coords([("wght", weight)])
-            .collect();
-        (font, coords)
+        if cache.key.get() != Some(self.key) {
+            let mut coords = cache.values.borrow_mut();
+            coords.clear();
+            coords.extend(font.variations().normalized_coords([("wght", weight)]));
+            cache.key.set(Some(self.key));
+        }
+        (font, cache.values.borrow())
     }
 
-    pub(super) fn advance(&self, id: u16, px: f32, weight: f32) -> f32 {
-        let (font, coords) = self.instance(weight);
+    pub(super) fn advance(&self, id: u16, px: f32, weight: f32, cache: &Coordinates) -> f32 {
+        let (font, coords) = self.instance(weight, cache);
         font.glyph_metrics(&coords).scale(px).advance_width(id)
     }
 
-    pub(super) fn rasterize(&self, id: u16, px: f32, weight: f32) -> Option<GlyphBitmap> {
-        thread_local! {static CONTEXT:std::cell::RefCell<ScaleContext>=std::cell::RefCell::new(ScaleContext::new());}
-        let (font, coords) = self.instance(weight);
+    pub(super) fn rasterize(
+        &self,
+        id: u16,
+        px: f32,
+        weight: f32,
+        cache: &Coordinates,
+    ) -> Option<GlyphBitmap> {
+        thread_local! {
+            static CONTEXT: std::cell::RefCell<ScaleContext> =
+                std::cell::RefCell::new(ScaleContext::new());
+        }
+        let (font, coords) = self.instance(weight, cache);
         let image = CONTEXT.with_borrow_mut(|ctx| {
             let mut scaler = ctx
                 .builder(font)
                 .size(px)
-                .normalized_coords(&coords)
+                .normalized_coords(coords.iter())
                 .build();
             Render::new(&[Source::Outline]).render(&mut scaler, id)
         })?;
