@@ -301,6 +301,10 @@ mod forced_layout;
 mod host_context;
 mod iframe;
 pub use iframe::{FramePixels, FrameSnapshot};
+/// Optional allocator for binaries hosting allocation-heavy JS workloads.
+/// Libraries leave the process-wide choice to the executable.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
 mod modules;
 mod primitives;
 mod runtime;
@@ -5285,6 +5289,60 @@ mod tests {
     }
 
     #[test]
+    fn nth_child_queries_select_distinct_descendants_after_replacement() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+                var list = document.createElement("ul");
+                document.body.appendChild(list);
+                var selected = [];
+                for (var i = 1; i <= 3; i++) {
+                    list.innerHTML = 'text<li><input id="a"></li><!--skip--><li><input id="b"></li><li><input id="c"></li>';
+                    selected.push(document.querySelector("li:nth-child(" + i + ") input").id);
+                }
+                selected.push(list.querySelectorAll("li:nth-child(2n + 1) input").length);
+                selected.push(list.querySelector("li:nth-child(even) input").id);
+                selected.push(list.querySelector("li:nth-child(0) input") === null);
+                selected.join("|")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("a|b|c|2|b|true"));
+    }
+
+    #[test]
+    fn live_tag_collection_preserves_identity_across_cleanup_and_replacement() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+                var host = document.createElement("div");
+                host.innerHTML = '<span></span><span id="old" name="named">before</span>';
+                var all = host.getElementsByTagName("*");
+                var before = all.length;
+                var first = all[0], held = all.item(1);
+                var checks = [before === 2, held.nodeType === 1, held.missing === undefined,
+                    held instanceof HTMLSpanElement, held === host.lastChild,
+                    held === Object.getOwnPropertyDescriptor(all, "1").value,
+                    held === Array.from(all)[1], held === all.namedItem("named"), held === all.old];
+                held.marker = 42;
+                var calls = 0;
+                function listener() { calls++; }
+                held.addEventListener("probe", listener);
+                host.lastChild.dispatchEvent(new Event("probe"));
+                all[1].removeEventListener("probe", listener);
+                host.innerHTML = '<span id="new"></span>';
+                held.dispatchEvent(new Event("probe"));
+                checks.push(calls === 1, held.marker === 42, held.textContent === "before",
+                    held.parentNode === null, all.length === 1, all.item(1) === null,
+                    all.old === undefined, all.new === host.firstChild, all[0] !== first);
+                checks.join("|")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value, Some(["true"; 18].join("|")));
+    }
+
+    #[test]
     fn html_collection_item_converts_nonnumeric_index_for_parsed_elements() {
         let doc = html::parse(
             r#"<!doctype html><html><head></head><body><div id="host"><img><img id="foo"></div></body></html>"#,
@@ -8221,8 +8279,12 @@ mod tests {
             (function () {
                 for (var i = 0; i < 300; i++) {
                     var parent = document.createElement('div');
-                    parent.innerHTML = '<span></span>';
+                    parent.innerHTML = '<span></span><span></span>';
                     parent.firstChild.parentExpando = parent;
+                    // Also leave a collection wrapper uninitialized. Its identity
+                    // cache entry must not keep a detached tree alive.
+                    var spans = parent.getElementsByTagName("span");
+                    if (spans[1].nodeType !== 1) { throw new Error("missing span"); }
                     document.body.appendChild(parent);
                     parent.remove();
                 }

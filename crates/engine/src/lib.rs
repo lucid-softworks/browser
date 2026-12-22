@@ -259,6 +259,8 @@ mod scripting;
 mod text_helpers;
 mod traversal;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use js::ScriptAllocator;
 pub(crate) use painter::*;
 pub use resources::*;
 pub use scripting::*;
