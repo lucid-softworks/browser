@@ -586,8 +586,7 @@ impl Engine {
             },
         ) = (self.font.as_ref(), &self.state)
         {
-            // The page always uses the full framebuffer height; the console now lives in the
-            // Swift devtools panel, not painted by the engine.
+            // The shell draws the console outside the page framebuffer.
             let _ = console;
             let page_max_y = dh as f32;
             // Lay out against the LOGICAL (CSS-px) viewport, not the device framebuffer: a real
@@ -1111,8 +1110,6 @@ impl Engine {
                     url, doc, images, ..
                 } => {
                     let left = 0.0;
-                    // The page fills the full framebuffer height; the console panel is rendered by
-                    // the Swift devtools, not the engine.
                     let page_max_y = dh as f32;
                     let viewport_height = (page_max_y - header_h).max(1.0);
 

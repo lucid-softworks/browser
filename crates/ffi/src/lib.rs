@@ -1,4 +1,4 @@
-//! C ABI for the browser engine. This is the only crate the Swift shell links against.
+//! C ABI for the browser engine.
 //!
 //! Ownership: `browser_engine_new` returns an owning handle that must be released with
 //! `browser_engine_free`. The pixel pointer in the `Framebuffer` returned by

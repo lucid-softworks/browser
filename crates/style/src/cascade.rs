@@ -115,6 +115,7 @@ fn force_style_colors(
         s.color = text_color;
     }
     if !s.border_is_system {
+        s.border_colors = None;
         s.border_color = (0, 0, 0); // CanvasText
     }
     if (s.background_color.is_some() || paint_bg) && !s.bg_is_system {
@@ -881,6 +882,7 @@ pub(crate) fn compute_element_style<'a>(
         margin_auto: [false; 4],
         padding: Edges::default(),
         border: Edges::default(),
+        border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
         // border-collapse / border-spacing inherit (set on the table, read by cells).
@@ -951,6 +953,7 @@ pub(crate) fn compute_element_style<'a>(
         transform_origin: (0.5, 0.5),
         // `mask-image` is not inherited; each box starts unmasked.
         mask_image: None,
+        mask_gradient: None,
         // `content` only applies to generated pseudo-elements; ordinary elements never carry one.
         content: None,
         before: None,
@@ -1154,10 +1157,9 @@ pub(crate) fn compute_element_style<'a>(
         let mut declared_here: std::collections::HashSet<String> = std::collections::HashSet::new();
         for m in &matches {
             for (prop, val) in m.decls {
-                if let Some(name) = prop.strip_prefix("--") {
-                    let key = format!("--{name}");
-                    declared_here.insert(key.clone());
-                    vars.insert(key, val.clone());
+                if prop.starts_with("--") {
+                    declared_here.insert(prop.clone());
+                    set_custom_property(&mut vars, prop, val);
                 }
             }
         }
