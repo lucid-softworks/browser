@@ -1382,6 +1382,38 @@ mod tests {
     }
 
     #[test]
+    fn nested_flex_row_counts_in_flow_siblings_and_gaps() {
+        let mut doc = dom::Document::new();
+        let header = doc.append_element(doc.root(), "header");
+        let nav = doc.append_element(header, "nav");
+        let first = doc.append_element(nav, "div");
+        let overlay = doc.append_element(nav, "div");
+        let last = doc.append_element(nav, "div");
+        set_attr(&mut doc, header, "style", "display:flex");
+        set_attr(
+            &mut doc,
+            nav,
+            "style",
+            "display:flex;gap:20px;padding:0 5px",
+        );
+        set_attr(&mut doc, first, "style", "width:60px;margin-right:4px");
+        set_attr(&mut doc, overlay, "style", "position:absolute;width:500px");
+        set_attr(&mut doc, last, "style", "width:80px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        let rect = |id| {
+            find_box(&tree, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!(rect(nav).width, 164.);
+        assert_eq!(rect(first).width, 60.);
+        assert_eq!(rect(last).x, 89.);
+        assert_eq!(rect(last).width, 80.);
+    }
+
+    #[test]
     fn flex_row_space_between_anchors_first_and_last() {
         let mut doc = dom::Document::new();
         let root = doc.root();
