@@ -1376,6 +1376,24 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_initial_custom_properties_select_one_fallback() {
+        let sheet = css::parse(
+            ":root { --light: initial; --dark: ; --bg: var(--light,#fffbf4)var(--dark,#100f12) }
+             section { --light:; --dark: INITIAL }
+             div, p { background-color: var(--bg) }
+             section { --bg: var(--light,#fffbf4)var(--dark,#100f12) }",
+        );
+        let doc = html::parse("<html><body><div></div><section><p></p></section></body></html>");
+        let map = cascade(&doc, &[sheet]);
+        let light = &map[&elem(&doc, |e| e.tag == "div")];
+        let dark = &map[&elem(&doc, |e| e.tag == "p")];
+        assert_eq!(light.background_color, Some((255, 251, 244)));
+        assert_eq!(dark.background_color, Some((16, 15, 18)));
+        assert!(!dark.custom_props.contains_key("--dark"));
+        assert_eq!(dark.custom_props["--light"], "");
+    }
+
+    #[test]
     fn var_fallback_used_when_undefined() {
         let sheet = css::parse("p { color: var(--missing, #00ff00) }");
         let doc = html::parse(r#"<html><body><p>t</p></body></html>"#);

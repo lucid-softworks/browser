@@ -1019,7 +1019,8 @@ pub fn parse_declarations(s: &str) -> Vec<(String, String)> {
                 raw.to_ascii_lowercase()
             };
             let val = chunk[idx + 1..].trim().to_string();
-            if !prop.is_empty() && !val.is_empty() {
+            // An empty custom property is defined and suppresses var() fallbacks.
+            if !prop.is_empty() && (!val.is_empty() || prop.starts_with("--")) {
                 out.push((prop, val));
             }
         }
