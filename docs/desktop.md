@@ -136,7 +136,7 @@ JavaScript execution has a 20-second deadline, including timer and promise
 callbacks. Closing a tab interrupts its running JavaScript without blocking the desktop UI.
 After a deadline, reload the page to resume scripting; the last rendered document remains
 visible. Native host operations use their own timeouts, and JavaScript heap-byte limits
-are not yet available. See the [engine memory model](../README.md#memory-model).
+are not yet available. See the [engine memory model](development.md#memory-model).
 
 Engine-only builds can omit the desktop toolkit and its system libraries:
 
