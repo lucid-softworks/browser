@@ -102,6 +102,7 @@ impl Default for ComputedStyle {
             grid_column: None,
             grid_row: None,
             line_height: None,
+            line_height_ratio: None,
             line_clamp: None,
             text_transform: TextTransform::None,
             letter_spacing: 0.0,

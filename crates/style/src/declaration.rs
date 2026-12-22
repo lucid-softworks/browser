@@ -445,6 +445,7 @@ fn is_font_prefix_keyword(t: &str) -> bool {
 struct FontShorthand {
     size: f32,
     line_height: Option<f32>,
+    line_height_ratio: Option<f32>,
     family: String,
     bold: bool,
     italic: bool,
@@ -540,6 +541,7 @@ fn parse_font_shorthand(
         },
     };
     let mut line_height = None;
+    let mut line_height_ratio = None;
     if let Some(rest) = after_slash {
         let lh = if rest.is_empty() {
             // The value is its own token; a trailing slash with nothing after it is invalid.
@@ -553,6 +555,7 @@ fn parse_font_shorthand(
         if lh.starts_with('-') {
             return None;
         }
+        line_height_ratio = lh.parse().ok();
         line_height = parse_line_height(lh, used_size.unwrap_or(size));
         if line_height.is_some_and(|n| !n.is_finite() || n < 0.0) {
             return None;
@@ -569,6 +572,7 @@ fn parse_font_shorthand(
     Some(FontShorthand {
         size,
         line_height,
+        line_height_ratio,
         family: serialize_font_family(family)?,
         bold,
         italic,
@@ -610,7 +614,11 @@ fn apply_font_shorthand_with_size(
         style.font_family = parent.font_family.clone();
         style.bold = parent.bold;
         style.italic = parent.italic;
-        style.line_height = parent.line_height;
+        style.line_height_ratio = parent.line_height_ratio;
+        style.line_height = parent
+            .line_height_ratio
+            .map(|r| r * used_size.unwrap_or(parent.font_size))
+            .or(parent.line_height);
         return;
     }
     // System fonts are whatever the platform reports, which we can't query; the UA default is the
@@ -626,6 +634,7 @@ fn apply_font_shorthand_with_size(
         style.bold = false;
         style.italic = false;
         style.line_height = None;
+        style.line_height_ratio = None;
         return;
     }
 
@@ -635,6 +644,7 @@ fn apply_font_shorthand_with_size(
         style.bold = f.bold;
         style.italic = f.italic;
         style.line_height = f.line_height;
+        style.line_height_ratio = f.line_height_ratio;
     }
 }
 
@@ -2309,11 +2319,27 @@ pub(crate) fn apply_declaration(
         "padding-inline-end" => set_edge(&mut style.padding, EdgeSide::Right, val, style.font_size),
 
         // --- Typography extras ---
-        "line-height" => {
-            if let Some(px) = parse_line_height(val, style.font_size) {
-                style.line_height = Some(px);
+        "line-height" => match val.trim().to_ascii_lowercase().as_str() {
+            "normal" | "initial" => {
+                style.line_height = None;
+                style.line_height_ratio = None;
             }
-        }
+            "inherit" | "unset" => {
+                style.line_height_ratio = parent.line_height_ratio;
+                style.line_height = parent
+                    .line_height_ratio
+                    .map(|r| r * style.font_size)
+                    .or(parent.line_height);
+            }
+            v => {
+                if let Some(px) =
+                    parse_line_height(v, style.font_size).filter(|n| n.is_finite() && *n >= 0.)
+                {
+                    style.line_height = Some(px);
+                    style.line_height_ratio = v.parse().ok();
+                }
+            }
+        },
         "-webkit-line-clamp" | "line-clamp" => {
             // `<integer>` (≥1) clamps to that many lines; `none` (or anything else) clears it.
             style.line_clamp = val.trim().parse::<u32>().ok().filter(|&n| n > 0);

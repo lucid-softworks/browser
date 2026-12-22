@@ -511,6 +511,8 @@ pub struct ComputedStyle {
     // --- Text / typography extras ---
     /// Resolved `line-height` in px (`None` = use the font metric default). Inherits.
     pub line_height: Option<f32>,
+    /// Unitless values inherit as a ratio, even through a zero-sized font.
+    pub line_height_ratio: Option<f32>,
     /// `-webkit-line-clamp` line count (`None` = unset). Truncates the box to N lines; here used so a
     /// clamped box's *last* baseline comes from its Nth line rather than its true final line.
     pub line_clamp: Option<u32>,

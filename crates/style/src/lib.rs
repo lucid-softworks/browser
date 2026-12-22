@@ -1711,14 +1711,33 @@ mod tests {
     }
 
     #[test]
-    fn line_height_inherits_resolved_px() {
+    fn line_height_recomputes_only_unitless_values() {
+        let doc = html::parse("<div><span>label</span></div>");
+        for (declaration, expected) in [
+            ("font: 20px/1.5 sans-serif", 15.),
+            ("font-size:20px;line-height:1.5", 15.),
+            ("font-size:20px;line-height:150%", 30.),
+            ("font-size:20px;line-height:30px", 30.),
+        ] {
+            let sheet = css::parse(&format!("div {{ {declaration} }} span {{font-size:10px}}"));
+            let map = cascade(&doc, &[sheet]);
+            assert_eq!(
+                map[&elem(&doc, |e| e.tag == "span")].line_height,
+                Some(expected),
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_height_inherits_at_same_font_size() {
         let sheet = css::parse("#wrap { font-size: 20px; line-height: 1.5 }");
         let doc = html::parse(r#"<html><body><div id="wrap"><span>t</span></div></body></html>"#);
         let map = cascade(&doc, &[sheet]);
         let wrap = elem(&doc, |e| e.id() == Some("wrap"));
         let span = elem(&doc, |e| e.tag == "span");
         assert_eq!(map[&wrap].line_height, Some(30.0)); // 1.5 × 20
-        assert_eq!(map[&span].line_height, Some(30.0)); // inherited resolved px
+        assert_eq!(map[&span].line_height, Some(30.0)); // inherited ratio at the same size
     }
 
     #[test]

@@ -925,6 +925,7 @@ pub(crate) fn compute_element_style<'a>(
         grid_row: None,
         // Typography extras inherit.
         line_height: parent.line_height,
+        line_height_ratio: parent.line_height_ratio,
         line_clamp: None, // not inherited
         text_transform: parent.text_transform,
         letter_spacing: parent.letter_spacing,
@@ -1219,6 +1220,9 @@ pub(crate) fn compute_element_style<'a>(
                 }
             }
         }
+    }
+    if let Some(ratio) = style.line_height_ratio {
+        style.line_height = Some(ratio * style.font_size);
     }
     // Normal (non-important) declarations, in ascending cascade order (later wins).
     for m in &matches {
