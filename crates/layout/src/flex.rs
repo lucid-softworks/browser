@@ -466,7 +466,17 @@ fn layout_flex_with_height(
             } else {
                 None
             };
-            layout_item_contents_with_height(child, ctx, styles, measurer, child_height);
+            // A stretched row item uses the final line height for its own
+            // alignment even when the outer row was intrinsically sized.
+            let final_height = if main_horizontal
+                && (align == style::AlignSelf::Stretch
+                    || style_of(child, styles).is_some_and(|s| s.min_height.is_some()))
+            {
+                Some(ch)
+            } else {
+                child_height
+            };
+            layout_item_contents_with_height(child, ctx, styles, measurer, final_height);
 
             if main_horizontal {
                 pos += item_main + main_gap + between_extra;
