@@ -435,6 +435,8 @@ pub struct ComputedStyle {
     pub border: Edges,
     /// Border color (r, g, b).
     pub border_color: (u8, u8, u8),
+    /// Overrides for transparent and independently colored edges in TRBL order.
+    pub border_colors: Option<[Rgba; 4]>,
     /// Whether `overflow` (x or y) is anything other than `visible` (i.e. `hidden`/`scroll`/`auto`/
     /// `clip`). Such a box is a *scroll container* / scrollport — the containing block against which a
     /// `position: sticky` descendant's inset percentages resolve (CSSOM resolved value). Not inherited.

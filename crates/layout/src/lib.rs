@@ -323,6 +323,31 @@ mod tests {
         assert_eq!(br.y - ar.y, 40.0);
     }
     #[test]
+    fn text_runs_only_keep_flattened_inline_effects() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        doc.append_child(body, dom::NodeData::Text("body".into()));
+        let span = doc.append_element(body, "span");
+        doc.append_child(span, dom::NodeData::Text("span".into()));
+        let mut styles = HashMap::new();
+        for (id, block) in [(body, true), (span, false)] {
+            let mut cs = block_style(block);
+            cs.background_color = Some((20, 30, 40));
+            cs.border_radius = 5.;
+            cs.opacity = 0.5;
+            styles.insert(id, cs);
+        }
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&root);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].style.background_color.is_none());
+        assert!(runs[0].style.extras.is_none());
+        assert_eq!(runs[0].style.opacity, 1.);
+        assert_eq!(runs[1].style.background_color, Some((20, 30, 40)));
+        assert_eq!(runs[1].style.opacity, 0.5);
+    }
+
+    #[test]
     fn br_splits_text_onto_two_lines() {
         // body > p > "first" <br> "second"
         let mut doc = dom::Document::new();
@@ -358,6 +383,37 @@ mod tests {
         );
         // And both start at the same x (left edge), confirming it's a line break, not a wrap mid-line.
         assert_eq!(first.dimensions.content.x, second.dimensions.content.x);
+    }
+
+    #[test]
+    fn pre_wrap_breaks_after_preserved_spaces_across_spans() {
+        let mut doc = dom::Document::new();
+        let pre = doc.append_element(doc.root(), "pre");
+        let span = doc.append_element(pre, "span");
+        doc.append_child(span, dom::NodeData::Text("curl".into()));
+        doc.append_child(pre, dom::NodeData::Text("  abc def".into()));
+        for (mode, lines) in [("pre-wrap", 2), ("pre", 1)] {
+            set_attr(
+                &mut doc,
+                pre,
+                "style",
+                &format!("white-space:{mode};font-size:10px;line-height:12px;width:55px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            let runs = collect_text_box_list(&tree);
+            assert_eq!(
+                runs.iter().map(|b| tb_text(b)).collect::<String>(),
+                "curl  abc def"
+            );
+            assert_eq!(
+                runs.last().unwrap().dimensions.content.y - runs[0].dimensions.content.y,
+                12. * (lines - 1) as f32
+            );
+            if mode == "pre-wrap" {
+                assert_eq!(tb_text(runs.last().unwrap()), "def");
+            }
+        }
     }
 
     #[test]
@@ -1458,6 +1514,37 @@ mod tests {
         assert!(
             (last_right - cont_right).abs() < 0.01,
             "last_right={last_right} cont_right={cont_right}"
+        );
+    }
+
+    #[test]
+    fn flex_row_respects_button_minimum_and_border_box_height() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let button = doc.append_element(row, "button");
+        doc.append_child(button, dom::NodeData::Text("Install".into()));
+        let link = doc.append_element(row, "a");
+        set_attr(&mut doc, row, "style", "display:flex;align-items:center");
+        set_attr(
+            &mut doc,
+            button,
+            "style",
+            "min-height:44px;border:0;padding:0;line-height:20px",
+        );
+        set_attr(
+            &mut doc,
+            link,
+            "style",
+            "box-sizing:border-box;height:52px;border:1px solid; padding:3px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        let get = |id| find_box(&tree, &|b| b.node == Some(id)).unwrap();
+        assert_eq!(get(link).dimensions.border_box().height, 52.);
+        assert_eq!(get(button).dimensions.content.height, 44.);
+        assert_eq!(
+            collect_text_box_list(get(button))[0].dimensions.content.y,
+            16.
         );
     }
 

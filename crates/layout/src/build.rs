@@ -293,10 +293,12 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         italic: cs.italic,
         background_color: cs.background_color,
         background_alpha: cs.background_alpha,
+        border_colors: cs.border_colors,
         border_color: cs.border_color,
         border_collapse: cs.border_collapse,
         is_table_cell: cs.display == style::Display::TableCell,
         is_legend: false,
+        is_button: false,
         is_iframe: false,
         underline: cs.underline,
         line_through: cs.line_through,
@@ -966,6 +968,7 @@ pub(crate) fn build_box(
             };
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
+            ps.is_button = el.tag.eq_ignore_ascii_case("button");
             ps.is_legend = el.tag.eq_ignore_ascii_case("legend");
             let mut bx = LayoutBox::new(content, ps, Some(id));
             bx.dimensions.margin = edges_of(cs.margin);
@@ -1077,7 +1080,23 @@ pub(crate) fn nearest_element_style(
     // The text node itself has no style entry; climb parents.
     while let Some(parent) = doc.get(id).parent {
         if let Some(cs) = styles.get(&parent) {
-            return paint_style_of(cs);
+            let mut run = paint_style_of(cs);
+            // Ordinary inline ancestors are flattened into their runs, so a
+            // span's background must stay. Block and atomic boxes paint their
+            // own effects once, independently of the number of text runs.
+            if cs.display != style::Display::Inline
+                || cs.display_block
+                || matches!(
+                    cs.position,
+                    style::Position::Absolute | style::Position::Fixed
+                )
+            {
+                run.background_color = None;
+                run.extras = None;
+                run.opacity = 1.;
+                run.clips_overflow = false;
+            }
+            return run;
         }
         id = parent;
     }
