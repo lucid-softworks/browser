@@ -323,6 +323,31 @@ mod tests {
         assert_eq!(br.y - ar.y, 40.0);
     }
     #[test]
+    fn text_runs_only_keep_flattened_inline_effects() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        doc.append_child(body, dom::NodeData::Text("body".into()));
+        let span = doc.append_element(body, "span");
+        doc.append_child(span, dom::NodeData::Text("span".into()));
+        let mut styles = HashMap::new();
+        for (id, block) in [(body, true), (span, false)] {
+            let mut cs = block_style(block);
+            cs.background_color = Some((20, 30, 40));
+            cs.border_radius = 5.;
+            cs.opacity = 0.5;
+            styles.insert(id, cs);
+        }
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&root);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].style.background_color.is_none());
+        assert!(runs[0].style.extras.is_none());
+        assert_eq!(runs[0].style.opacity, 1.);
+        assert_eq!(runs[1].style.background_color, Some((20, 30, 40)));
+        assert_eq!(runs[1].style.opacity, 0.5);
+    }
+
+    #[test]
     fn br_splits_text_onto_two_lines() {
         // body > p > "first" <br> "second"
         let mut doc = dom::Document::new();
@@ -358,6 +383,37 @@ mod tests {
         );
         // And both start at the same x (left edge), confirming it's a line break, not a wrap mid-line.
         assert_eq!(first.dimensions.content.x, second.dimensions.content.x);
+    }
+
+    #[test]
+    fn pre_wrap_breaks_after_preserved_spaces_across_spans() {
+        let mut doc = dom::Document::new();
+        let pre = doc.append_element(doc.root(), "pre");
+        let span = doc.append_element(pre, "span");
+        doc.append_child(span, dom::NodeData::Text("curl".into()));
+        doc.append_child(pre, dom::NodeData::Text("  abc def".into()));
+        for (mode, lines) in [("pre-wrap", 2), ("pre", 1)] {
+            set_attr(
+                &mut doc,
+                pre,
+                "style",
+                &format!("white-space:{mode};font-size:10px;line-height:12px;width:55px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            let runs = collect_text_box_list(&tree);
+            assert_eq!(
+                runs.iter().map(|b| tb_text(b)).collect::<String>(),
+                "curl  abc def"
+            );
+            assert_eq!(
+                runs.last().unwrap().dimensions.content.y - runs[0].dimensions.content.y,
+                12. * (lines - 1) as f32
+            );
+            if mode == "pre-wrap" {
+                assert_eq!(tb_text(runs.last().unwrap()), "def");
+            }
+        }
     }
 
     #[test]

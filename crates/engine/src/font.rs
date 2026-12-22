@@ -120,6 +120,8 @@ impl Face {
 #[derive(Clone)]
 pub struct SystemFont {
     font: std::sync::Arc<Face>,
+    ranges: Vec<(u32, u32)>,
+    subsets: Vec<Self>,
 }
 
 /// The set of fonts available while measuring/painting a page: the system fallback face plus any
@@ -168,6 +170,8 @@ impl SystemFont {
             };
             if let Some(font) = Face::load(bytes) {
                 return Some(Self {
+                    ranges: vec![],
+                    subsets: vec![],
                     font: std::sync::Arc::new(font),
                 });
             }
@@ -186,16 +190,47 @@ impl SystemFont {
             bytes
         };
         Face::load(bytes).map(|font| Self {
+            ranges: vec![],
+            subsets: vec![],
             font: std::sync::Arc::new(font),
         })
+    }
+
+    pub(crate) fn has_subset(&self, ranges: &[(u32, u32)]) -> bool {
+        self.ranges == ranges || self.subsets.iter().any(|face| face.ranges == ranges)
+    }
+
+    pub(crate) fn with_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
+        self.ranges = ranges;
+        self
+    }
+
+    pub(crate) fn add_subset(&mut self, other: Self) {
+        self.subsets.push(other);
+    }
+
+    fn matching_face(&self, ch: char) -> Option<&Self> {
+        // Later overlapping ranges take precedence, provided the face actually has the glyph.
+        self.subsets
+            .iter()
+            .rev()
+            .chain(std::iter::once(self))
+            .find(|face| {
+                (face.ranges.is_empty()
+                    || face
+                        .ranges
+                        .iter()
+                        .any(|&(a, b)| (a..=b).contains(&(ch as u32))))
+                    && face.font.lookup_glyph_index(ch) != 0
+            })
     }
 
     /// Pick the font to draw `ch` with: this face if it has the glyph, otherwise the first fallback
     /// font that does (so non-Latin text falls back to a broad-coverage face). Falls back to this
     /// face when nothing has the glyph (it then renders `.notdef`).
     fn font_for(&self, ch: char) -> &Face {
-        if self.font.lookup_glyph_index(ch) != 0 {
-            return &self.font;
+        if let Some(face) = self.matching_face(ch) {
+            return &face.font;
         }
         for f in fallback_fonts() {
             if f.lookup_glyph_index(ch) != 0 {
@@ -262,4 +297,19 @@ impl GlyphRasterizer for RunFont<'_> {
         }
         self.fallback.rasterize(ch, px)
     }
+}
+
+#[test]
+fn font_subsets_constrain_glyph_selection() {
+    let Some(font) = SystemFont::load() else {
+        return;
+    };
+    let mut family = font.clone().with_ranges(vec![(0x400, 0x4ff)]);
+    assert!(family.matching_face('A').is_none());
+    family.add_subset(font.with_ranges(vec![(0, 255)]));
+    assert!(family.has_subset(&[(0, 255)]));
+    assert!(std::ptr::eq(
+        family.matching_face('A').unwrap(),
+        &family.subsets[0]
+    ));
 }

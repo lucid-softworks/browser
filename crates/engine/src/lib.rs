@@ -2388,6 +2388,16 @@ mod tests {
     }
 
     #[test]
+    fn rounded_overflow_clips_child_background() {
+        let e=load_rendered("<body style='margin:0;background:white'><div style='width:40px;height:20px;border-radius:10px;overflow:hidden'><div style='height:40px;background:red'></div></div></body>","browser_rounded_overflow.html",80,80);
+        for (x, y) in [(0, 0), (39, 0), (39, 19), (0, 19), (20, 20)] {
+            assert_eq!(px_at(&e, x, y), (255, 255, 255));
+        }
+        assert_eq!(px_at(&e, 20, 0), (255, 0, 0));
+        assert_eq!(px_at(&e, 2, 10), (255, 0, 0));
+    }
+
+    #[test]
     fn box_shadow_paints_outside_the_box() {
         // A small box offset from the top-left with a box-shadow toward the bottom-right. Pixels
         // just outside the box's lower-right should be non-background (shadow), while the far

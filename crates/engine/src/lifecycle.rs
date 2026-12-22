@@ -400,7 +400,9 @@ impl Engine {
 
                 // Pick up any @font-face declared in runtime-injected stylesheets (most are already
                 // loaded by `load_web_fonts_early` before scripts; this catches script-added ones).
-                self.load_web_fonts(&styles, &base);
+                if let Some(d) = &doc {
+                    self.load_web_fonts(&styles, &base, d);
+                }
                 // Fetch + decode the site favicon (best-effort; the page is already painted via the
                 // streaming/final frame, so this only gates the shell's icon update).
                 self.favicon = favicon_url.and_then(|u| fetch_favicon(&u, self.font.as_ref()));
@@ -452,7 +454,7 @@ impl Engine {
     pub(crate) fn install_partial(&mut self, doc: dom::Document, url: &str) {
         let base = base_url(&doc, url);
         let styles = collect_inline_stylesheets(&doc, &base);
-        self.load_web_fonts(&styles, &base);
+        self.load_web_fonts(&styles, &base, &doc);
         self.state = LoadState::Loaded {
             url: url.to_string(),
             doc: Some(doc),
@@ -481,19 +483,49 @@ impl Engine {
             return;
         }
         let (styles, _console) = collect_stylesheets(doc, base);
-        self.load_web_fonts(&styles, base);
+        self.load_web_fonts(&styles, base, doc);
     }
 
     /// Fetch and register every `@font-face` declared in `styles`, so text whose `font-family` names
     /// a declared face is measured/painted with that font. Relative `src` URLs resolve against the
-    /// stylesheet's own base (else `doc_base`). Already-loaded families and unfetchable/undecodable
-    /// sources (e.g. `woff2`, which fontdue can't parse) are skipped. Best-effort: any failure just
+    /// stylesheet's own base (else `doc_base`). Already-loaded subsets and unfetchable or undecodable
+    /// sources are skipped. Best-effort: any failure just
     /// leaves the system font in use for that family. Called BEFORE the page's scripts run so the
     /// first (script-visible) layout already reflects web-font metrics.
-    pub(crate) fn load_web_fonts(&mut self, styles: &[css::Stylesheet], doc_base: &str) {
+    pub(crate) fn load_web_fonts(
+        &mut self,
+        styles: &[css::Stylesheet],
+        doc_base: &str,
+        doc: &dom::Document,
+    ) {
+        // Avoid fetching every script subset on pages that use only one alphabet.
+        let codepoints = std::cell::OnceCell::new();
+        let document_chars = || {
+            let mut chars = std::collections::BTreeSet::new();
+            for i in 0..doc.len() {
+                let node = doc.get(dom::NodeId(i));
+                if let dom::NodeData::Text(text) = &node.data {
+                    if node.parent.is_some_and(|p|matches!(&doc.get(p).data,dom::NodeData::Element(e) if matches!(e.tag.as_str(),"script"|"style"))){continue;}
+                    chars.extend(text.chars().map(u32::from));
+                }
+            }
+            chars
+        };
         for ff in styles.iter().flat_map(|s| s.font_face_rules.iter()) {
             let key = ff.family.to_ascii_lowercase();
-            if self.font_faces.contains_key(&key) {
+            if self
+                .font_faces
+                .get(&key)
+                .is_some_and(|f| f.has_subset(&ff.unicode_ranges))
+                || (!ff.unicode_ranges.is_empty()
+                    && !ff.unicode_ranges.iter().any(|&(a, b)| {
+                        codepoints
+                            .get_or_init(document_chars)
+                            .range(a..=b)
+                            .next()
+                            .is_some()
+                    }))
+            {
                 continue;
             }
             let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
@@ -503,7 +535,12 @@ impl Engine {
                 };
                 if let Ok(resp) = net::fetch(&abs) {
                     if let Some(face) = SystemFont::from_bytes(resp.body) {
-                        self.font_faces.insert(key.clone(), face);
+                        let face = face.with_ranges(ff.unicode_ranges.clone());
+                        if let Some(family) = self.font_faces.get_mut(&key) {
+                            family.add_subset(face);
+                        } else {
+                            self.font_faces.insert(key.clone(), face);
+                        }
                         break;
                     }
                 }
