@@ -2081,9 +2081,31 @@ pub(crate) fn apply_declaration(
             set_edge(&mut style.border, EdgeSide::Bottom, val, style.font_size)
         }
         "border-left-width" => set_edge(&mut style.border, EdgeSide::Left, val, style.font_size),
-        "border-color" => {
-            if let Some(c) = parse_color_ctx(val, current_color, inherited_color) {
-                style.border_color = c;
+        "border-block-width" => {
+            if let Some(px) = parse_length_fs(val, style.font_size) {
+                style.border.top = px;
+                style.border.bottom = px;
+            }
+        }
+        "border-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "border-block-color" => {
+            if let Some(c) = parse_border_color(val, current_color, inherited_color) {
+                let side = match prop {
+                    "border-top-color" => EdgeSide::Top,
+                    "border-right-color" => EdgeSide::Right,
+                    "border-bottom-color" => EdgeSide::Bottom,
+                    "border-left-color" => EdgeSide::Left,
+                    "border-block-color" => {
+                        set_border_color(style, EdgeSide::Top, c);
+                        EdgeSide::Bottom
+                    }
+                    _ => EdgeSide::All,
+                };
+                set_border_color(style, side, c);
                 style.border_is_system = has_system_color(val);
             }
         }

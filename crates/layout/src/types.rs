@@ -70,6 +70,7 @@ pub struct PaintStyle {
     /// Background alpha is independent of the opacity of the whole element.
     pub background_alpha: u8,
     pub border_color: (u8, u8, u8),
+    pub border_colors: Option<[style::Rgba; 4]>,
     /// `border-collapse` (inherited from the table). On a collapsed table the painter draws cell
     /// borders as single shared 1px lines (top+left of each cell, plus the table's right/bottom
     /// rim) instead of per-box 4-edge fills, so adjacent cells don't double up. Read by the painter.
@@ -158,6 +159,7 @@ impl Default for PaintStyle {
             italic: false,
             background_color: None,
             background_alpha: 255,
+            border_colors: None,
             border_color: (0, 0, 0),
             border_collapse: style::BorderCollapse::Separate,
             is_table_cell: false,
