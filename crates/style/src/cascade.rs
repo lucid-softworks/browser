@@ -115,6 +115,7 @@ fn force_style_colors(
         s.color = text_color;
     }
     if !s.border_is_system {
+        s.border_colors = None;
         s.border_color = (0, 0, 0); // CanvasText
     }
     if (s.background_color.is_some() || paint_bg) && !s.bg_is_system {
@@ -881,6 +882,7 @@ pub(crate) fn compute_element_style<'a>(
         margin_auto: [false; 4],
         padding: Edges::default(),
         border: Edges::default(),
+        border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
         // border-collapse / border-spacing inherit (set on the table, read by cells).
