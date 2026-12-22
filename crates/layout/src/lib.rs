@@ -322,6 +322,31 @@ mod tests {
         assert_eq!(br.y - ar.y, 40.0);
     }
     #[test]
+    fn text_runs_only_keep_flattened_inline_effects() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        doc.append_child(body, dom::NodeData::Text("body".into()));
+        let span = doc.append_element(body, "span");
+        doc.append_child(span, dom::NodeData::Text("span".into()));
+        let mut styles = HashMap::new();
+        for (id, block) in [(body, true), (span, false)] {
+            let mut cs = block_style(block);
+            cs.background_color = Some((20, 30, 40));
+            cs.border_radius = 5.;
+            cs.opacity = 0.5;
+            styles.insert(id, cs);
+        }
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&root);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].style.background_color.is_none());
+        assert!(runs[0].style.extras.is_none());
+        assert_eq!(runs[0].style.opacity, 1.);
+        assert_eq!(runs[1].style.background_color, Some((20, 30, 40)));
+        assert_eq!(runs[1].style.opacity, 0.5);
+    }
+
+    #[test]
     fn br_splits_text_onto_two_lines() {
         // body > p > "first" <br> "second"
         let mut doc = dom::Document::new();
