@@ -154,7 +154,7 @@ pub struct Engine {
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
-    /// Whether the effective OS appearance is Dark. Pushed by the host (Swift) on launch and on
+    /// Whether the effective OS appearance is Dark. Pushed by the host on launch and on
     /// every Light/Dark toggle; surfaced to page JS (`matchMedia('(prefers-color-scheme: dark)')`)
     /// and the CSS cascade (`@media (prefers-color-scheme)`).
     is_dark: bool,
@@ -433,6 +433,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gradient_masks_composite_nested_descendants() {
+        let path = std::env::temp_dir().join("browser_gradient_masks.html");
+        std::fs::write(&path,"<body style='margin:0;background:white'><div style='width:100px;mask-image:linear-gradient(90deg,#0000 20%,#000 80%)'><div style='height:100px;background:red;-webkit-mask-image:linear-gradient(#0000 20%,#000 80%)'></div></div></body>").unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(100, 100, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        let fb = e.render();
+        let green = |x: usize, y: usize| fb.pixels[y * fb.stride as usize + x * 4 + 1];
+        assert_eq!(green(5, 95), 255);
+        assert_eq!(green(95, 5), 255);
+        assert_eq!(green(95, 95), 0);
+        assert!((180..200).contains(&green(50, 50)));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -2367,6 +2383,16 @@ mod tests {
     }
 
     #[test]
+    fn rounded_alpha_borders_preserve_corners_and_side_colors() {
+        let e = load_rendered("<body style='margin:0;background:white'><div style='width:36px;height:16px;border:2px solid red;border-radius:10px;border-color:color-mix(in srgb,red 24%,transparent)'></div><div style='width:36px;height:16px;border:2px solid #0000;border-left-color:blue'></div></body>", "browser_border_edges.html",80,80);
+        assert_eq!(px_at(&e, 0, 0), (255, 255, 255));
+        assert_eq!(px_at(&e, 20, 0), (255, 194, 194));
+        assert_eq!(px_at(&e, 20, 5), (255, 255, 255));
+        assert_eq!(px_at(&e, 20, 20), (255, 255, 255));
+        assert_eq!(px_at(&e, 0, 30), (0, 0, 255));
+    }
+
+    #[test]
     fn percentage_border_radius_resolves_from_box_size() {
         let fb = render_html(
             r#"<html><body style="margin:0"><div style="width:100px;height:40px;background:#ff0000;border-radius:50%"></div></body></html>"#,
@@ -2508,6 +2534,21 @@ mod tests {
             over_y < strike_y,
             "overline ({over_y}) should be above line-through ({strike_y})"
         );
+    }
+
+    #[test]
+    fn line_height_splits_leading_around_glyphs() {
+        if SystemFont::load().is_none() {
+            return;
+        }
+        let first_ink = |height: u32| {
+            let html=format!("<body style='margin:0;background:white;color:black;font-size:16px;line-height:{height}px'>Hello</body>");
+            let e = load_rendered(&html, "browser_line_leading.html", 100, 60);
+            (0..60)
+                .find(|&y| (0..100).any(|x| px_at(&e, x, y).0 < 128))
+                .unwrap()
+        };
+        assert_eq!(first_ink(36), first_ink(16) + 10);
     }
 
     #[test]
@@ -3213,6 +3254,17 @@ mod tests {
             !(outside[0] > 200 && outside[1] < 60 && outside[2] < 60),
             "outside must not be red, got {outside:?}"
         );
+    }
+
+    #[test]
+    fn centered_grid_and_stretched_nested_flex_align_children() {
+        let html="<body style='margin:0;background:white'><div style='display:grid;place-items:center;width:44px;height:44px'><div style='width:20px;height:20px;background:red'></div></div><div style='display:flex'><div style='display:flex;width:44px;align-items:center'><div style='width:20px;height:20px;background:blue'></div></div><div style='height:44px;width:20px'></div></div></body>";
+        let e = load_rendered(html, "browser_nested_center.html", 100, 100);
+        assert_eq!(px_at(&e, 12, 12), (255, 0, 0));
+        assert_eq!(px_at(&e, 11, 12), (255, 255, 255));
+        assert_eq!(px_at(&e, 12, 11), (255, 255, 255));
+        assert_eq!(px_at(&e, 4, 55), (255, 255, 255));
+        assert_eq!(px_at(&e, 4, 56), (0, 0, 255));
     }
 
     #[test]

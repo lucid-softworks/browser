@@ -715,7 +715,7 @@ pub struct Fixup {
 }
 
 /// Turn user-typed address-bar text into a URL, the way a browser's "URL fixup" does — shared by
-/// every shell (Swift app, WebDriver, …) so address handling is identical across platforms:
+/// every shell (desktop app, WebDriver, …) so address handling is identical across platforms:
 ///   * schemeless input ("example.com", "localhost:8080/x") becomes `https://…`, recorded in
 ///     `https_defaulted` so the caller can fall back to http on a *connection* failure;
 ///   * input that already carries a scheme passes through untouched — including the authority-less
@@ -2263,6 +2263,12 @@ mod tests {
                 socket.read().unwrap(),
                 tungstenite::Message::Close(_)
             ));
+            // Reading Close queues the reply. Dropping the stream before flushing it
+            // can let the client observe TCP EOF without a WebSocket close frame.
+            assert!(matches!(
+                socket.flush(),
+                Err(tungstenite::Error::ConnectionClosed)
+            ));
         });
         let (events, incoming) = channel();
         let (outgoing, commands) = channel();
@@ -2276,7 +2282,8 @@ mod tests {
         outgoing.send((1, payload.clone())).unwrap();
         assert_eq!(receive(), (42, 2, payload));
         outgoing.send((2, String::new())).unwrap();
-        assert_eq!(receive().1, 3);
+        let closed = receive();
+        assert_eq!(closed.1, 3, "expected a close event, got {closed:?}");
         client.join().unwrap();
         server.join().unwrap();
     }

@@ -24,12 +24,22 @@ pub enum EdgeSide {
 /// Returns `None` for plain lengths that contain no math function — callers should only reach for
 /// this when a `(`/math token is present, then fall back to their own parser.
 pub(crate) fn eval_length(value: &str, font_size_px: f32) -> Option<f32> {
+    eval_with_container_height(value, font_size_px, None)
+}
+
+/// Resolve a length once the nearest size container's content height is known.
+pub fn eval_with_container_height(
+    value: &str,
+    font_size_px: f32,
+    container_height: Option<f32>,
+) -> Option<f32> {
     let lower = value.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
         chars: &chars,
         pos: 0,
         font_size: font_size_px,
+        container_height,
     };
     p.skip_ws();
     let v = p.parse_expr()?;
@@ -51,6 +61,7 @@ pub(crate) struct MathParser<'a> {
     chars: &'a [char],
     pos: usize,
     font_size: f32,
+    container_height: Option<f32>,
 }
 
 impl<'a> MathParser<'a> {
@@ -224,6 +235,7 @@ impl<'a> MathParser<'a> {
             "em" => Some(num * self.font_size),
             "pt" => Some(num * 4.0 / 3.0),
             "vw" => Some(num * assumed_viewport_width() / 100.0),
+            "cqh" => Some(num * self.container_height? / 100.0),
             "vh" => Some(num * assumed_viewport_height() / 100.0),
             "vmin" => Some(num * assumed_viewport_width().min(assumed_viewport_height()) / 100.0),
             "vmax" => Some(num * assumed_viewport_width().max(assumed_viewport_height()) / 100.0),
@@ -506,9 +518,10 @@ pub(crate) fn apply_border_shorthand(
     inherited_color: (u8, u8, u8),
 ) {
     let mut width: Option<f32> = None;
-    let mut color: Option<(u8, u8, u8)> = None;
+    let mut color = None;
     let mut saw_none = false;
-    for tok in val.split_whitespace() {
+    for token in tokenize_paren_aware(val) {
+        let tok = token.as_str();
         let lower = tok.to_ascii_lowercase();
         if lower == "none" || lower == "hidden" {
             saw_none = true;
@@ -528,7 +541,7 @@ pub(crate) fn apply_border_shorthand(
             }
         }
         if color.is_none() {
-            if let Some(c) = parse_color_ctx(tok, current_color, inherited_color) {
+            if let Some(c) = parse_border_color(tok, current_color, inherited_color) {
                 color = Some(c);
             }
         }
@@ -548,8 +561,54 @@ pub(crate) fn apply_border_shorthand(
         }
     }
     if let Some(c) = color {
-        style.border_color = c;
+        set_border_color(style, side, c);
     }
+}
+
+/// The common sRGB tint form mixes a color with transparent. Premultiplication
+/// leaves the RGB channels intact and scales only coverage.
+pub(crate) fn parse_border_color(
+    token: &str,
+    current: (u8, u8, u8),
+    inherited: (u8, u8, u8),
+) -> Option<Rgba> {
+    if let Some(c) = parse_rgba_ctx(token, current, inherited) {
+        return Some(c);
+    }
+    let lower = token.trim().to_ascii_lowercase();
+    let args = split_top_commas(lower.strip_prefix("color-mix(")?.strip_suffix(')')?);
+    let [space, tint, clear] = args.as_slice() else {
+        return None;
+    };
+    if space != "in srgb" || clear != "transparent" {
+        return None;
+    }
+    let (color, pct) = tint.rsplit_once(' ')?;
+    let amount = pct.strip_suffix('%')?.parse::<f32>().ok()?;
+    if !(0.0..=100.0).contains(&amount) {
+        return None;
+    }
+    let mut c = parse_rgba_ctx(color, current, inherited)?;
+    c.a = (c.a as f32 * amount / 100.).round() as u8;
+    Some(c)
+}
+
+pub(crate) fn set_border_color(style: &mut ComputedStyle, side: EdgeSide, c: Rgba) {
+    let i = match side {
+        EdgeSide::All => {
+            style.border_color = (c.r, c.g, c.b);
+            style.border_colors = (c.a != 255).then_some([c; 4]);
+            return;
+        }
+        EdgeSide::Top => 0,
+        EdgeSide::Right => 1,
+        EdgeSide::Bottom => 2,
+        EdgeSide::Left => 3,
+    };
+    let (r, g, b) = style.border_color;
+    style
+        .border_colors
+        .get_or_insert([Rgba { r, g, b, a: 255 }; 4])[i] = c;
 }
 
 /// Parse a `font-weight` value: `bold` / `bolder` / numeric `>= 600` → true; `normal` /
