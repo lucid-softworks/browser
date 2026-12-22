@@ -32,6 +32,11 @@ env:
 
 jobs:
   run:
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     name: WPT smoke (${{ matrix.engine }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -123,7 +128,7 @@ jobs:
   compare:
     name: WPT regression gate
     needs: run
-    if: always()
+    if: always() && needs.run.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

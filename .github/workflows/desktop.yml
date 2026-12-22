@@ -26,6 +26,11 @@ jobs:
   # Run tests and packaging independently. The single desktop binary is compiled
   # in test and production configurations, covering the former cargo check pass.
   test:
+    if: &run-desktop >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     name: Desktop (${{ matrix.platform }})
     strategy: &platforms
       fail-fast: false
@@ -96,6 +101,7 @@ jobs:
           label: desktop-test-${{ matrix.platform }}
 
   package:
+    if: *run-desktop
     name: Package desktop (${{ matrix.platform }})
     strategy: *platforms
     runs-on: ${{ matrix.os }}

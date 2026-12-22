@@ -140,7 +140,7 @@ Note the model/tooling on your PR.
 - **PRs only.** `main` is protected; every change lands through a pull request.
 - **Conventional Commits.** The PR title must be `feat(...)`, `fix(...)`, `ci: …`, etc. CI enforces
   it, and `release-plz` uses it to bump versions and write the changelog.
-- **CI on every PR:** `cargo test` on macOS / Linux / Windows, `fmt` + `clippy`, and the **WPT
+- **CI on non-release PRs:** `cargo test` on macOS / Linux / Windows, `fmt` + `clippy`, and the **WPT
   conformance suite** (via the real `wpt run` harness over WebDriver) — it writes a pass-rate
   summary to the run.
 - **Releases.** The release-plz PR updates the shared workspace version and root changelog.
@@ -152,8 +152,9 @@ Note the model/tooling on your PR.
 
 Install the release GitHub App with write access to contents and pull requests. Set the Actions
 variable `RELEASE_APP_CLIENT_ID` and secret `RELEASE_APP_PRIVATE_KEY` (PEM). The app opens and
-updates release PRs so normal CI runs. The workflow uses `GITHUB_TOKEN` to create the tag and
-dispatch Release at that tag. To retry, rerun Release on the same tag.
+updates release PRs. Only same-repository PRs from `lumen-releases[bot]` targeting `main` from
+a `release-plz-*` branch skip PR checks. After merge, the workflow uses `GITHUB_TOKEN` to create
+the tag and dispatch Release at that tag. To retry, rerun Release on the same tag.
 
 For the Swift ZIP, configure `DEVELOPER_ID_P12_BASE64`, `DEVELOPER_ID_P12_PASSWORD`,
 `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID`, and `NOTARY_PASSWORD` as Actions secrets.
