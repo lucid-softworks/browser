@@ -7162,8 +7162,7 @@ mod tests {
 
     #[test]
     fn performance_timeorigin_now_and_crossoriginisolated() {
-        // hr-time: performance.now() is a positive number, timeOrigin is a real epoch close to
-        // Date.now(), toJSON().timeOrigin matches, and crossOriginIsolated is a boolean.
+        // timeOrigin + now() should track wall time even if session startup takes seconds.
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();
         let mut modules = std::collections::HashMap::new();
@@ -7171,8 +7170,12 @@ mod tests {
             entry.clone(),
             r#"
                 var b = document.body;
-                b.setAttribute('data-now-pos', String(performance.now() > 0));
-                b.setAttribute('data-origin-close', String(Math.abs(Date.now() - performance.timeOrigin) < 1000));
+                var before = Date.now();
+                var elapsed = performance.now();
+                var epoch = performance.timeOrigin + elapsed;
+                var after = Date.now();
+                b.setAttribute('data-now-pos', String(elapsed > 0));
+                b.setAttribute('data-origin-close', String(epoch > before - 1000 && epoch < after + 1000));
                 b.setAttribute('data-tojson', String(performance.toJSON().timeOrigin === performance.timeOrigin));
                 b.setAttribute('data-coi', typeof self.crossOriginIsolated);
                 var n1 = performance.now(), n2 = performance.now();
@@ -7215,7 +7218,7 @@ mod tests {
         assert_eq!(
             attr("data-origin-close").as_deref(),
             Some("true"),
-            "timeOrigin close to Date.now()"
+            "timeOrigin + now() should track Date.now()"
         );
         assert_eq!(
             attr("data-tojson").as_deref(),
