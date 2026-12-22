@@ -160,15 +160,16 @@ pub(crate) fn parse_pair(val: &str) -> Option<(Option<f32>, Option<f32>)> {
     }
 }
 
-/// Like [`parse_pair`] but for padding/margin edges (`auto`/`none` → 0), returning concrete f32.
-pub(crate) fn parse_edge_pair(val: &str) -> Option<(f32, f32)> {
-    let parts: Vec<f32> = val
-        .split_whitespace()
-        .map(|t| parse_edge_length(t, 16.0).unwrap_or(0.0))
-        .collect();
-    match parts.len() {
-        1 => Some((parts[0], parts[0])),
-        n if n >= 2 => Some((parts[0], parts[1])),
+/// A logical padding pair may contain whitespace inside either length.
+pub(crate) fn parse_padding_pair(val: &str, font_size: f32) -> Option<(f32, f32)> {
+    let parts = tokenize_paren_aware(val);
+    let length = |v: &str| parse_length_fs(v, font_size).filter(|n| *n >= 0.);
+    match parts.as_slice() {
+        [a] => {
+            let px = length(a)?;
+            Some((px, px))
+        }
+        [a, b] => Some((length(a)?, length(b)?)),
         _ => None,
     }
 }

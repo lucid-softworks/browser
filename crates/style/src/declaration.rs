@@ -2179,13 +2179,13 @@ pub(crate) fn apply_declaration(
 
         // --- Logical padding / margin ---
         "padding-block" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
+            if let Some((a, b)) = parse_padding_pair(val, style.font_size) {
                 style.padding.top = a;
                 style.padding.bottom = b;
             }
         }
         "padding-inline" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
+            if let Some((a, b)) = parse_padding_pair(val, style.font_size) {
                 style.padding.left = a;
                 style.padding.right = b;
             }
