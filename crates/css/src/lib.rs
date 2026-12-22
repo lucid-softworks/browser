@@ -1048,6 +1048,10 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
             i += 1;
             continue;
         }
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
         match c {
             '"' | '\'' => quote = Some(c),
             '(' | '[' => depth += 1,

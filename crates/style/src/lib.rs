@@ -2376,6 +2376,26 @@ mod tests {
     }
 
     #[test]
+    fn escaped_identifiers_in_author_rules() {
+        let sheet = css::parse(
+            r".row:not(#\#):not(#\#) { display: flex }
+            .row { display: block }
+            .a\:b.\31 23.x\+y.c\,d { color: red }",
+        );
+        let doc =
+            html::parse(r##"<div class="row a:b 123 x+y c,d"></div><p class="row" id="#"></p>"##);
+        let styles = cascade(&doc, &[sheet]);
+        let row = &styles[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(row.display, Display::Flex);
+        assert_eq!(row.color, (255, 0, 0));
+        assert_eq!(
+            styles[&elem(&doc, |e| e.tag == "p")].display,
+            Display::Block
+        );
+        assert!(compile_selector(".bad\\").is_none());
+    }
+
+    #[test]
     fn functional_not_is_where() {
         let sheet = css::parse(
             "div:not(.x) { color: red }
