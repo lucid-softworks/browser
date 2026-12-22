@@ -14,8 +14,9 @@ quick, actionable contract; see `README.md` for architecture and the PR template
     `chore`, `revert`.
   - **Scope** is optional but preferred; use the crate name (`engine`, `dom`, `css`, `url`, …).
   - Keep one PR to one logical change so the squashed title describes it honestly.
-- Note which model/tooling produced the PR (this project is **LLM-first** — prefer changes authored
-  by a capable coding model and reviewed by a human).
+- LLMs must generate the change, including all code and tests. Have a human review the result.
+  Under `## Disclosure`, check the template’s authorship confirmation and list every model on
+  one `**Model used:**` line, including versions when available.
 
 ## Before you open a PR
 

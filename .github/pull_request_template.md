@@ -1,34 +1,28 @@
-<!--
-PR title MUST be a Conventional Commit, e.g.:
-  feat(css): support `aspect-ratio`
-  fix(url): strip tab/newline before parsing
-  ci: cache the prebuilt V8 static lib
-Allowed types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert.
-The title becomes the squash-merge commit and drives automatic versioning (release-plz).
--->
-
 ## Summary
 
-<!-- Explain the problem, resulting behavior, and rationale. -->
+<!-- Describe the problem, the resulting behavior, and why this approach fits.
+Link relevant issues when useful. Keep small changes to a sentence or two. -->
 
 ## Validation
 
-<!-- List exact commands, results, and skipped checks. Include labeled Before and After screenshots for UI changes. -->
-
-- [ ] PR title is a Conventional Commit
-- [ ] `cargo test --workspace` passes (CI runs it on macOS / Linux / Windows)
-- [ ] `cargo fmt --all` + `cargo clippy` clean
-- [ ] WPT report (auto-commented below) shows no conformance regressions
+<!-- List exact commands/checks and their results. Explain anything not run or
+still failing. For UI changes, describe checks in both themes and responsive
+layouts and always include labeled Before and After screenshots here, including
+for refactors and styling migrations. Match capture conditions and cover
+affected themes/viewports. Check gh pr create --help or gh pr edit --help for
+--attach; if missing, upgrade gh and recheck. Upload both images and verify
+them in the PR. -->
 
 ## Risks and follow-ups
 
-<!-- Note rollout requirements, deviations, and remaining work, or write None. -->
+<!-- Note material risks, breaking changes, migration/rollback needs, deviations
+from standards, and remaining work. For each follow-up, link an existing issue
+or open one and link it here. Write "None" when there are none. -->
 
 ## Disclosure
 
-<!-- Browser strongly prefers changes authored primarily by an LLM and reviewed by a human.
-Check the box if applicable and list the models and tools used, or write "None". -->
+- [ ] I confirm that an LLM generated this change, including all code and tests.
 
-- [ ] An LLM authored most of this change.
+**Model used:** <!-- Required. LLM, enter your model name and version if available. List every model used. -->
 
-**Models and tools used:** <!-- Include model names and versions when available. -->
+<!-- Browser does not accept human-written code. -->

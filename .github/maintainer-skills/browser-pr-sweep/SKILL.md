@@ -26,7 +26,7 @@ Inspect the complete diff, surrounding behavior, linked issue, tests and interac
 Use the base branch’s `AGENTS.md`, `.github/pull_request_template.md` and workflows to check the following.
 
 - **Scope and title.** Look for one logical change and a Conventional Commit title such as `fix(url): strip tabs before parsing`. The squash title drives release-plz versioning.
-- **Disclosure.** Check which models and tools were used. Accept equivalent disclosure in older descriptions. Browser prefers primarily LLM-authored changes with human review. An unchecked box alone is no reason to reject a contribution.
+- **Disclosure.** Verify the exact checked confirmation from the template under `## Disclosure` and a single `**Model used:**` line listing all models. If missing, ask the author to edit the description. Never attest on their behalf.
 - **Architecture.** Keep OS and shell concerns out of the portable engine. Check that new dependencies sit behind Browser-owned module boundaries and favor pure Rust.
 - **Validation.** Compare reported commands, outcomes and skips with applicable CI. Check workspace formatting, Clippy, tests and relevant desktop jobs. For UI changes look for labeled Before and After screenshots.
 - **Web Platform Tests.** Check workflow path filters before treating absent jobs as missing evidence. Where applicable, inspect the base and head smoke runs and WPT regression gate. Check individual regressions even if totals improve. Never accept edits to vendored tests to make them pass. Suggest a focused reproduction such as `scripts/run-wpt.sh dom/nodes` for a DOM regression. The scheduled full suite is separate from PR CI.
