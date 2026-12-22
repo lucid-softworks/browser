@@ -36,6 +36,7 @@ jobs:
           toolchain: '1.99.1'
           components: rustfmt, clippy
       - run: cargo fmt --all --check
+      - run: bash scripts/release-notes.test.sh
       - name: Cache Rust compilations
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:

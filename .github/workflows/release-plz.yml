@@ -1,17 +1,15 @@
 name: release-plz
 
-# On every push to main, release-plz:
-#   * opens/updates a "release" PR that bumps crate versions + writes CHANGELOGs from the
-#     Conventional Commits since the last release, and
-#   * once that PR is merged, creates the version tag — which triggers .github/workflows/release.yml
-#     to build, sign, notarize, and publish the macOS app.
+# The combined action runs release-pr before release. For Git-only releases, the
+# new tag must exist before release-plz can calculate the next changelog.
 on:
   push:
     branches: [main]
 
 permissions:
   contents: write
-  pull-requests: write
+  pull-requests: read
+  actions: write   # dispatch release.yml for the tag it creates
 
 concurrency:
   group: release-plz
@@ -21,10 +19,48 @@ jobs:
   release-plz:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: release-plz/action@v0.5
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Tag the merged release
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
+        id: release-plz
+        with:
+          command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Use the app only for PRs so CI starts automatically. Keep tag creation
+      # on GITHUB_TOKEN to avoid triggering the release build twice.
+      - name: Prepare release PR configuration
+        if: steps.release-plz.outputs.releases_created == 'false'
+        run: bash scripts/release-pr-config.sh > "$RUNNER_TEMP/release-pr.toml"
+      - name: Create release PR token
+        if: steps.release-plz.outputs.releases_created == 'false'
+        id: release-app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or update the release PR
+        if: steps.release-plz.outputs.releases_created == 'false'
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
+        with:
+          command: release-pr
+          config: ${{ runner.temp }}/release-pr.toml
+        env:
+          GITHUB_TOKEN: ${{ steps.release-app.outputs.token }}
+      # Tags created above use GITHUB_TOKEN, whose events never start `push`-triggered workflows
+      # (recursive-trigger protection) — so kick the Release build via workflow_dispatch, which is
+      # exempt from that rule.
+      - name: Trigger the Release workflow for the new tag
+        if: steps.release-plz.outputs.releases_created == 'true'
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="$(jq -er 'map(.tag) | unique | select(length == 1) | .[0]' <<< "$RELEASES")"
+          gh workflow run release.yml --ref "$tag"

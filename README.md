@@ -139,12 +139,24 @@ Note the model/tooling on your PR.
 
 - **PRs only.** `main` is protected; every change lands through a pull request.
 - **Conventional Commits.** The PR title must be `feat(...)`, `fix(...)`, `ci: …`, etc. CI enforces
-  it, and `release-plz` uses it to bump versions and write CHANGELOGs.
+  it, and `release-plz` uses it to bump versions and write the changelog.
 - **CI on every PR:** `cargo test` on macOS / Linux / Windows, `fmt` + `clippy`, and the **WPT
   conformance suite** (via the real `wpt run` harness over WebDriver) — it writes a pass-rate
   summary to the run.
-- **Releases:** merging the release-plz version PR tags `vX.Y.Z`, which builds + signs + notarizes
-  the macOS app and publishes it as a GitHub release.
+- **Releases.** The release-plz PR updates the shared workspace version and root changelog.
+  Merging it tags `vX.Y.Z` and runs the desktop tests and packaging jobs. The GitHub release
+  includes a Linux tarball, a Windows ZIP, and ad-hoc signed macOS DMGs for Apple silicon and
+  Intel. The optional Swift app ships separately as a signed, notarized ZIP when configured.
+
+### Release setup
+
+Install the release GitHub App with write access to contents and pull requests. Set the Actions
+variable `RELEASE_APP_CLIENT_ID` and secret `RELEASE_APP_PRIVATE_KEY` (PEM). The app opens and
+updates release PRs so normal CI runs. The workflow uses `GITHUB_TOKEN` to create the tag and
+dispatch Release at that tag. To retry, rerun Release on the same tag.
+
+For the Swift ZIP, configure `DEVELOPER_ID_P12_BASE64`, `DEVELOPER_ID_P12_PASSWORD`,
+`NOTARY_APPLE_ID`, `NOTARY_TEAM_ID`, and `NOTARY_PASSWORD` as Actions secrets.
 
 ### Where to start
 
