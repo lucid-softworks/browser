@@ -2305,10 +2305,14 @@ pub(crate) fn apply_declaration(
         },
         "letter-spacing" => {
             let v = val.trim().to_ascii_lowercase();
-            if v == "normal" {
-                style.letter_spacing = 0.0;
-            } else if let Some(px) = parse_length(val) {
-                style.letter_spacing = px;
+            match v.as_str() {
+                "normal" | "initial" => style.letter_spacing = 0.,
+                "inherit" | "unset" => style.letter_spacing = parent.letter_spacing,
+                _ => {
+                    if let Some(px) = parse_length_fs(val, style.font_size) {
+                        style.letter_spacing = px;
+                    }
+                }
             }
         }
         // `text-indent`: length applied to the first line of a block container. Percentages

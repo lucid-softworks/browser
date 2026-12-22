@@ -558,6 +558,22 @@ mod tests {
     }
 
     #[test]
+    fn em_letter_spacing_uses_computed_size_and_inherits_as_a_length() {
+        let css = "div{letter-spacing:-.0625em;font-size:64px}span{font-size:12px}";
+        for tag in ["div", "span"] {
+            let s = cs_of("<div><span>x</span></div>", css, |e| e.tag == tag);
+            assert_eq!(s.letter_spacing, -4.);
+            assert_eq!(s.get_property("letter-spacing"), "-4px");
+        }
+        let reset = cs_of(
+            "<div><span>x</span></div>",
+            &format!("{css}span{{letter-spacing:initial}}"),
+            |e| e.tag == "span",
+        );
+        assert_eq!(reset.letter_spacing, 0.);
+    }
+
+    #[test]
     fn font_family_serializes_with_canonical_quoting() {
         // Generic families/CSS-wide keywords stay quoted; valid ident sequences unquote.
         assert_eq!(
