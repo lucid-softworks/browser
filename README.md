@@ -39,4 +39,6 @@ and include `Closes #123` with the relevant issue number.
 
 See the [development guide](docs/development.md) for the engine architecture, checks and benchmarks.
 
+> **Browser has no official coin or token.** Lucid Softworks has not authorised anyone to launch one on the project’s behalf.
+
 [MIT license](LICENSE)
