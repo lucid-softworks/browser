@@ -910,10 +910,16 @@ pub(crate) fn paint_box_opacity(
     // what hides `overflow:hidden` content — including the `width:1px;overflow:hidden` "screen
     // reader only" idiom whose text would otherwise leak and disrupt layout.
     let saved_clip = fb.clip;
+    let mut corners = Vec::new();
     if b.style.clips_overflow && xf.is_axis_aligned() {
         let pb = b.dimensions.padding_box();
         let r = xf_rect(xf, pb.x, pb.y, pb.width, pb.height);
         fb.clip = Some(intersect_clip(saved_clip, r));
+        if radius > 0. && !b.children.is_empty() {
+            let edges = b.dimensions.border;
+            let inset = edges.top.max(edges.bottom).max(edges.left).max(edges.right);
+            corners = save_rounded_corners(fb, r, (radius - inset) * xf.a.abs());
+        }
     }
     for child in &b.children {
         paint_box_opacity(
@@ -935,6 +941,13 @@ pub(crate) fn paint_box_opacity(
             line_x,
             sel_styles,
         );
+    }
+    // Restore the part of the parent outside the curve. Saving just the
+    // affected corner pixels keeps this independent of the panel's length.
+    for (i, before, coverage) in corners {
+        for (channel, old) in fb.pixels[i..i + 4].iter_mut().zip(before) {
+            *channel = (old as f32 + (*channel as f32 - old as f32) * coverage).round() as u8;
+        }
     }
     fb.clip = outer_clip;
     // Interpolate with the backdrop once, after all children have painted.
@@ -1005,6 +1018,50 @@ impl<'a> MaskBackdrop<'a> {
             }
         }
     }
+}
+
+fn save_rounded_corners(fb: &Framebuffer, r: Rect, radius: f32) -> Vec<(usize, [u8; 4], f32)> {
+    let radius = radius.min(r.w.min(r.h) as f32 * 0.5);
+    let mut saved = Vec::new();
+    if radius <= 0. {
+        return saved;
+    }
+    let visible = intersect_clip(
+        fb.clip,
+        Rect {
+            x: 0,
+            y: 0,
+            w: fb.width as i32,
+            h: fb.height as i32,
+        },
+    );
+    let right = r.x.saturating_add(r.w);
+    let bottom = r.y.saturating_add(r.h);
+    let size = radius.ceil() as i32;
+    let mid_x = r.x + r.w / 2;
+    let mid_y = r.y + r.h / 2;
+    for (y0, y1) in [
+        (r.y, (r.y + size).min(mid_y)),
+        ((bottom - size).max(mid_y), bottom),
+    ] {
+        for y in y0.max(visible.y)..y1.min(visible.y + visible.h) {
+            let dy = (radius - (y - r.y).min(bottom - y - 1) as f32 - 0.5).max(0.);
+            for (x0, x1) in [
+                (r.x, (r.x + size).min(mid_x)),
+                ((right - size).max(mid_x), right),
+            ] {
+                for x in x0.max(visible.x)..x1.min(visible.x + visible.w) {
+                    let dx = (radius - (x - r.x).min(right - x - 1) as f32 - 0.5).max(0.);
+                    let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
+                    if coverage < 1. {
+                        let i = y as usize * fb.stride as usize + x as usize * 4;
+                        saved.push((i, fb.pixels[i..i + 4].try_into().unwrap(), coverage));
+                    }
+                }
+            }
+        }
+    }
+    saved
 }
 
 /// Intersect an optional existing clip rect with `r` (both device px) for nested overflow clipping.
