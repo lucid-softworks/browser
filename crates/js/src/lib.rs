@@ -4,8 +4,6 @@ use lumen::{
     embed::{Ctx, Value},
     Engine,
 };
-mod audio;
-pub use audio::AudioTap;
 mod content_scripts;
 pub use content_scripts::{
     ContentPlan, ContentScript, ContentWorld, ExtensionBridge, FrameScripts, RunAt,
@@ -370,9 +368,6 @@ pub(crate) use selector::*;
 pub use session::*;
 pub(crate) use style_query::*;
 pub use worker::*;
-
-#[cfg(feature = "desktop-audio")]
-pub use audio::enable_audio_output;
 
 #[cfg(test)]
 mod tests {

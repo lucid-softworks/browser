@@ -392,8 +392,6 @@ impl Engine {
                         &mut final_doc,
                     );
                     let policy = extensions::network::current();
-                    self.js_context
-                        .set_site_muted(policy.blocked("sound", None));
                     self.js_context.set_do_not_track(policy.do_not_track());
                     if policy.blocked("javascript", None) {
                         Some(final_doc)

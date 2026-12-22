@@ -274,9 +274,6 @@ pub use scripting::*;
 pub(crate) use text_helpers::*;
 pub(crate) use traversal::*;
 
-#[cfg(feature = "desktop-audio")]
-pub use js::enable_audio_output;
-
 #[cfg(test)]
 mod tests {
     use super::*;

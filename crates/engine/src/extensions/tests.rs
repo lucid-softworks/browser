@@ -854,9 +854,7 @@ fn redirects_upgrades_and_header_edits_obey_host_grants_and_blocking() {
     {"id":1,"action":{"type":"upgradeScheme"},"condition":{"urlFilter":"|http://a.test/"}},
     {"id":2,"action":{"type":"redirect","redirect":{"url":"https://b.test/b"}},"condition":{"urlFilter":"/redir"}},
     {"id":3,"action":{"type":"block"},"condition":{"requestDomains":["b.test"]}},
-    {"id":5,"action":{"type":"redirect","redirect":{"regexSubstitution":"https://a.test/docs/\\1"}},"condition":{"regexFilter":"^https://a[.]test/post/([0-9]+)$"}},
     {"id":6,"action":{"type":"redirect","redirect":{"transform":{"path":"/clean","query":""}}},"condition":{"urlFilter":"/tracking","initiatorDomains":["parent.test"],"tabIds":[0]}},
-    {"id":7,"action":{"type":"redirect","redirect":{"regexSubstitution":"file:///tmp/data"}},"condition":{"regexFilter":"^https://a[.]test/unsafe$"}},
     {"id":4,"action":{"type":"modifyHeaders","requestHeaders":[{"header":"Accept-Language","operation":"set","value":"fr"}],"responseHeaders":[{"header":"expires","operation":"remove"}]},"condition":{}}
     ]"#,
         )],
@@ -865,11 +863,6 @@ fn redirects_upgrades_and_header_edits_obey_host_grants_and_blocking() {
     let _scope = network::enter(std::slice::from_ref(&ext));
     let policy = network::current();
     assert!(policy.route("http://a.test/redir", "script").is_err());
-    assert_eq!(
-        policy.route("https://a.test/post/34", "script").unwrap(),
-        "https://a.test/docs/34"
-    );
-    assert!(policy.route("https://a.test/unsafe", "script").is_err());
     let tracker = "https://a.test/tracking?id=5";
     assert_eq!(policy.route(tracker, "script").unwrap(), tracker);
     ext.broker
@@ -1160,7 +1153,7 @@ fn offscreen_document_round_trips_dom_and_closes() {
                 "worker.js",
                 r#"
     (async()=>{
-        await chrome.offscreen.createDocument({url:"hidden.html",reasons:["DOM_PARSER",chrome.offscreen.Reason.AUDIO_PLAYBACK,chrome.offscreen.Reason.BLOBS,chrome.offscreen.Reason.WORKERS],justification:"Read a heading"});
+        await chrome.offscreen.createDocument({url:"hidden.html",reasons:["DOM_PARSER",chrome.offscreen.Reason.BLOBS,chrome.offscreen.Reason.WORKERS],justification:"Read a heading"});
         const contexts=await chrome.runtime.getContexts({contextTypes:["OFFSCREEN_DOCUMENT"]});
         const context=contexts[0];
         if(!context.documentId || context.documentOrigin!==chrome.runtime.getURL("").slice(0,-1))throw Error("Invalid origin");
@@ -1897,7 +1890,7 @@ fn pac_and_socks_routes_reject_invalid_decisions() {
         if(!isInNet("localhost","127.0.0.0","255.0.0.0")||!isResolvable("localhost")||
            !isInNetEx(dnsResolveEx("::1"),"::1/128")||isInNetEx("::2","::1/128"))return "BAD";
         if(isPlainHostName(host)||shExpMatch(host,"*.local.test"))return "DIRECT";
-        if(url==="https://site.test/")return "SOCKS5 localhost:1080";
+        if(url==="https://site.test/")return "PROXY localhost:1080";
         return "UNKNOWN";
     }"#}}),
     );
@@ -1930,10 +1923,8 @@ fn pac_and_socks_routes_reject_invalid_decisions() {
         assert!(profile.route(u).unwrap().is_some(), "{u}");
     }
     for scheme in ["socks4", "socks5"] {
-        set(
-            serde_json::json!({"mode":"fixed_servers","rules":{"singleProxy":{"scheme":scheme,"host":"127.0.0.1"}}}),
-        );
-        assert!(profile.route("http://site.test").unwrap().is_some());
+        let reply=bridge(&serde_json::json!({"op":"proxy","args":{"method":"set","value":{"mode":"fixed_servers","rules":{"singleProxy":{"scheme":scheme,"host":"localhost"}}}}}).to_string());
+        assert!(serde_json::from_str::<serde_json::Value>(&reply).unwrap()["error"].is_string());
     }
     fs::remove_dir_all(root).unwrap();
 }
@@ -2285,7 +2276,7 @@ fn packaged_filters_compare_sites_redirect_resources_and_filter_before_cookie_st
             (
                 "rules.json",
                 r#"[
-        {"id":1,"action":{"type":"block"},"condition":{"domainType":"thirdParty","urlFilter":"/ads"}},
+        {"id":1,"action":{"type":"block"},"condition":{"requestDomains":["other.co.uk"],"urlFilter":"/ads"}},
         {"id":2,"action":{"type":"redirect","redirect":{"transform":{"queryTransform":{"removeParams":["tracking"]}}}},"condition":{"urlFilter":"/clean"}},
         {"id":3,"action":{"type":"redirect","redirect":{"extensionPath":"/noop.js"}},"condition":{"urlFilter":"/public"}},
         {"id":4,"action":{"type":"redirect","redirect":{"extensionPath":"/private.js"}},"condition":{"urlFilter":"/private"}},
@@ -2632,7 +2623,7 @@ fn tab_video_requires_a_gesture_and_stops_when_hidden() {
             const stream=await chrome.tabCapture.capture({video:true,videoConstraints:{mandatory:{maxWidth:32,maxHeight:24}}});
             const track=stream.getVideoTracks()[0];
             track.onended=()=>chrome.action.setTitle({title:"ended"});
-            if(!MediaRecorder.isTypeSupported("audio/webm") || !MediaRecorder.isTypeSupported("video/webm")) throw Error("Unsupported recorder");
+            if(MediaRecorder.isTypeSupported("audio/webm") || !MediaRecorder.isTypeSupported("video/webm")) throw Error("Unsupported recorder");
             await track.applyConstraints({width:{max:32},height:{max:24},frameRate:{max:8}});
             if(track.getSettings().displaySurface!=="browser" || track.getSettings().frameRate!==8 || track.getCapabilities().width.max!==640)throw Error("Wrong capture constraints");
             const recorder = new MediaRecorder(stream, {mimeType:"video/webm"});
@@ -2790,7 +2781,11 @@ fn cookie_events_observe_network_and_page_changes_only_in_granted_domains() {
     };
     assert!(set(url, ".test")["error"].is_string());
     assert!(set("https://restricted.another.test/", ".another.test")["error"].is_string());
-    assert_eq!(set(url, ".watch-cookie.test")["value"]["hostOnly"], false);
+    assert!(set(url, ".watch-cookie.test")["error"].is_string());
+    assert!(net::set_cookie_from_http(
+        url,
+        "watch=first; Domain=watch-cookie.test; Path=/; Secure"
+    ));
     assert!(net::cookies_for_request("https://sibling.watch-cookie.test/").contains("watch=first"));
     assert!(net::set_cookie_from_http(
         url,
@@ -3257,173 +3252,6 @@ fn package_directory_is_read_only_and_scoped_to_privileged_contexts() {
 }
 
 #[test]
-fn language_detection_is_local_and_tab_access_is_checked() {
-    let root = runtime_fixture(
-        "language",
-        r#"{"name":"Language","version":"1","manifest_version":3,"host_permissions":["https://allowed.test/*"],"background":{"service_worker":"worker.js"},"action":{}}"#,
-        &[(
-            "worker.js",
-            r#"
-    chrome.action.onClicked.addListener(async()=>{
-      const {languages}=await chrome.i18n.detectLanguage("This is an example of a sentence written in the English language. The quick brown fox jumped over the lazy dog.");
-      chrome.tabs.detectLanguage(1,code=>chrome.action.setTitle({title:languages[0].language+"/"+code}));
-    });
-    "#,
-        )],
-    );
-    let ext = Extension::load(&root).unwrap();
-    for (id, url) in [(1, "https://allowed.test/"), (2, "https://private.test/")] {
-        let mut doc=html::parse("<body>Bonjour, cette page est entièrement écrite en français. Nous sommes très heureux de vous accueillir dans notre maison et de vous présenter notre nouvelle collection de livres pour les enfants.</body>");
-        prepare(id, std::slice::from_ref(&ext), url, &mut doc);
-    }
-    ext.broker.action(1, false);
-    wait_for_worker(&ext, "en/fr");
-    let popup = ext.broker.endpoint(Role::Popup(1));
-    assert!(popup(r#"{"op":"tabLanguage","args":{"tabId":2}}"#).contains("error"));
-    assert!(popup(r#"{"op":"detectLanguage","args":{"text":""}}"#).contains(r#""languages":[]"#));
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn tab_audio_produces_opus_and_independent_tracks() {
-    use base64::Engine as _;
-    use std::io::{BufRead, BufReader, Write};
-    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/", server.local_addr().unwrap());
-    let thread = std::thread::spawn(move || {
-        let (mut socket, _) = server.accept().unwrap();
-        for line in BufReader::new(&socket).lines() {
-            if line.unwrap().is_empty() {
-                break;
-            }
-        }
-        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><head><link rel=icon href='data:,'></head><body style='background:green'>live<script>const ctx=new AudioContext(),osc=ctx.createOscillator(),amp=ctx.createGain();osc.frequency.value=440;amp.gain.value=.5;osc.connect(amp).connect(ctx.destination);osc.start();</script></body></html>").unwrap();
-    });
-    let root = runtime_fixture(
-        "audio-tab",
-        r#"{"name":"Tone","version":"1","manifest_version":3,"permissions":["tabCapture","storage"],"action":{},"background":{"service_worker":"bg.js"}}"#,
-        &[(
-            "bg.js",
-            r#"
-    let mixed=false;
-    chrome.action.onClicked.addListener(async()=>{
-      try{
-        let stream;
-        if(mixed){
-          stream=await chrome.tabCapture.capture({audio:true,video:true,videoConstraints:{mandatory:{maxWidth:32,maxHeight:24}}});
-        }else{
-          const key=await chrome.tabCapture.getMediaStreamId();
-          stream=await navigator.mediaDevices.getUserMedia({audio:{mandatory:{chromeMediaSource:"tab",chromeMediaSourceId:key}}});
-        }
-        const original=stream;
-        stream=original.clone();
-        const track=stream.getAudioTracks()[0];
-        const filtered=new MediaStream([track,track]);
-        if(filtered.getTracks().length!==1 || original.getAudioTracks()[0].id===track.id)throw Error("Invalid clone");
-        filtered.removeTrack(track);
-        for(const parent of original.getTracks())parent.stop();
-        if(filtered.active||original.active||!stream.active)throw Error("Track ownership error");
-        if(track.getSettings().sampleRate!==48000 || stream.getTracks().length!==(mixed?2:1)) throw Error("Missing audio");
-        const recorder=new MediaRecorder(stream);
-        const recording=new Promise((resolve,reject)=>{
-          recorder.ondataavailable=e=>resolve(e.data);
-          recorder.onerror=e=>reject(e.error);
-        });
-        const secondary=new MediaRecorder(new MediaStream([track]));
-        const soundOnly=new Promise((resolve,reject)=>{
-          secondary.ondataavailable=e=>resolve(e.data);
-          secondary.onerror=e=>reject(e.error);
-        });
-        recorder.start();secondary.start();
-        const reader=new MediaStreamTrackProcessor({track}).readable.getReader();
-        let peak=0,frames=0;
-        for(let i=0;i<25&&frames<11520;i++){
-          const block=(await reader.read()).value;
-          const data=new Float32Array(block.numberOfFrames);
-          block.copyTo(data,{format:"f32-planar",planeIndex:0});
-          for(let j=0;j<data.length;j+=16)peak=Math.max(peak,Math.abs(data[j]));
-          frames+=block.numberOfFrames;
-          block.close();
-        }
-        if(!(peak>.4&&peak<.6))throw Error("Bad peak "+peak);
-        recorder.stop();secondary.stop();
-        if(!(await soundOnly).size)throw Error("Missing second recording");
-        const blob=await recording;
-        const bytes=new Uint8Array(await blob.arrayBuffer());
-        if(!bytes.length)throw Error("No recorded bytes");
-        let raw="";
-        for(let i=0;i<bytes.length;i+=4096)raw+=String.fromCharCode(...bytes.subarray(i,i+4096));
-        await chrome.storage.local.set({media:btoa(raw)});
-        track.stop();
-        if(stream.active!==mixed)throw Error("Wrong remaining tracks");
-        if(mixed)stream.getVideoTracks()[0].stop();
-        chrome.action.setTitle({title:mixed?"combined":"audio"});
-        mixed=true;
-      }catch(e){chrome.action.setTitle({title:String(e)});}
-    });
-    "#,
-        )],
-    );
-    let ext = Extension::load(&root).unwrap();
-    let mut engine = crate::Engine::with_font(None);
-    engine.bind_extension_tab(45);
-    assert!(engine.ensure_default_font(include_bytes!("../../../desktop/assets/Inter-Regular.ttf")));
-    engine.set_viewport(160, 120, 1.);
-    engine.add_extension(ext.clone());
-    assert_eq!(engine.load_url(&url), 0);
-    thread.join().unwrap();
-    let popup = ext.broker.endpoint(Role::Popup(45));
-    assert!(
-        !popup(r#"{"op":"tabUpdate","args":{"tabId":45,"muted":true,"token":42}}"#)
-            .contains("error")
-    );
-    let request = engine.take_extension_requests().pop().unwrap();
-    let TabOperation::Update {
-        mute: Some(change), ..
-    } = &request.operation
-    else {
-        panic!("Expected mute command")
-    };
-    engine.set_extension_mute(change.clone());
-    request.complete(Ok(Some((45, true))));
-    assert!(popup("").contains("mutedInfo"));
-    // Capture must still receive the source signal while the speaker output is muted.
-    for (old, new) in [("Tone", "audio"), ("audio", "combined")] {
-        ext.broker.action(45, false);
-        for _ in 0..500 {
-            engine.tick_extension_captures(true);
-            if ext.broker.label() != old {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(ext.broker.label(), new);
-        assert!(!engine.extension_recording());
-        let reply: serde_json::Value =
-            serde_json::from_str(&popup(r#"{"op":"get","args":{"area":"local"}}"#)).unwrap();
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(reply["value"]["media"].as_str().unwrap())
-            .unwrap();
-        let tabs: serde_json::Value = serde_json::from_str(&popup(
-            r#"{"op":"query","args":{"muted":true,"audible":true}}"#,
-        ))
-        .unwrap();
-        assert_eq!(tabs["value"][0]["id"], 45, "{tabs}");
-        assert_eq!(tabs["value"][0]["mutedInfo"]["reason"], "extension");
-        assert!(data.windows(8).any(|w| w == b"OpusHead"));
-        assert_eq!(data.windows(5).any(|w| w == b"V_AV1"), new == "combined");
-        if let Some(folder) = std::env::var_os("TEST_AUDIO_OUTPUT") {
-            fs::write(
-                std::path::Path::new(&folder).join(format!("{new}.webm")),
-                data,
-            )
-            .unwrap();
-        }
-    }
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn isolated_network_replies_and_user_world_connection_policy() {
     use std::io::{BufRead, BufReader, Write};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3569,81 +3397,6 @@ fn reading_list_and_top_sites_share_profile_without_history_events() {
     assert!(view("").contains("onEntryRemoved"));
     assert_eq!(call("query", json!({}))["value"], json!([]));
     fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn rtc_document_peers_negotiate_and_exchange_text_and_binary() {
-    let root = runtime_fixture(
-        "rtc",
-        r#"{"name":"Peers","manifest_version":3,"version":"1","action":{"default_popup":"popup.html"}}"#,
-        &[
-            (
-                "popup.html",
-                "<body><script src='popup.js'></script></body>",
-            ),
-            (
-                "popup.js",
-                r#"
-        const a=new RTCPeerConnection(), b=new RTCPeerConnection();
-        const ch=a.createDataChannel("notes",{protocol:"plain"});
-        let got="";
-        b.ondatachannel=e=>{
-          const remote=e.channel;
-          remote.onmessage=e=>{
-            if(typeof e.data==="string")got=e.data;
-            else remote.send(remote.label+"/"+remote.protocol+"/"+got+"/"+new Uint8Array(e.data).join());
-          };
-        };
-        ch.onopen=()=>{ch.send("hello");ch.send(new Uint8Array([0,255,3]));};
-        ch.onmessage=async e=>{
-          const stats=Array.from((await a.getStats()).values())[0];
-          document.body.id=e.data+"/"+stats.messagesReceived;
-          a.close();b.close();
-        };
-        (async()=>{
-          try{await a.addIceCandidate({candidate:"candidate:1 1 udp 2122260223 192.0.2.1 12345 typ host"});throw Error("Allowed unrelated peer");}
-          catch(e){if(!String(e).includes("active extension peer"))throw e;}
-          const offer=await a.createOffer();
-          if((await a.createOffer()).sdp!==offer.sdp)throw Error("Repeated offer changed");
-          await a.setLocalDescription(offer);await b.setRemoteDescription(offer);
-          if(a.pendingLocalDescription.sdp!==b.pendingRemoteDescription.sdp||a.currentLocalDescription)throw Error("Pending SDP");
-          const answer=await b.createAnswer();
-          await b.setLocalDescription(answer);await a.setRemoteDescription(answer);
-          if(a.currentRemoteDescription.sdp!==b.currentLocalDescription.sdp||b.pendingRemoteDescription)throw Error("Current SDP");
-        })().catch(e=>document.body.id=String(e));
-        "#,
-            ),
-        ],
-    );
-    let mut engine = crate::Engine::with_font(None);
-    engine.add_extension(Extension::load(&root).unwrap());
-    let mut popup = engine.extension_action(0).unwrap();
-    let start = std::time::Instant::now();
-    let result = loop {
-        popup.tick();
-        let status = popup.console_eval("document.body.id");
-        if !status.is_empty() || start.elapsed() > std::time::Duration::from_secs(10) {
-            break status;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
-    };
-    assert_eq!(result,"notes/plain/hello/0,255,3/1","{:?} {}",popup.console_lines(),popup.console_eval("[a.connectionState,b.connectionState,a.iceConnectionState,b.iceConnectionState,ch.readyState].join()"));
-    assert_eq!(popup.console_eval("ch.readyState"), "closed");
-    let untrusted = engine.extensions[0].broker.endpoint(Role::Content(1, 0));
-    assert!(untrusted(r#"{"op":"rtc","args":{"method":"new","peer":9}}"#).contains("error"));
-    assert_eq!(
-        popup.console_eval("const abandoned=new RTCPeerConnection();abandoned.connectionState"),
-        "new"
-    );
-    drop(popup);
-    for _ in 0..100 {
-        if engine.extensions[0].broker.active_peers() == 0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(engine.extensions[0].broker.active_peers(), 0);
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -3803,259 +3556,7 @@ fn proxy_auth_is_challenge_scoped_and_never_follows_redirects() {
 }
 
 #[test]
-fn rtc_stun_and_external_peers_require_grants_and_verify_transactions() {
-    run_stun(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
-}
-#[test]
-fn rtc_ipv6_stun_and_external_peers() {
-    match std::net::UdpSocket::bind("[::1]:0") {
-        Ok(socket) => run_stun(socket),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
-            ) => {}
-        Err(e) => panic!("Cannot bind IPv6 loopback: {e}"),
-    }
-}
-fn run_stun(socket: std::net::UdpSocket) {
-    use std::time::Duration;
-    socket
-        .set_read_timeout(Some(Duration::from_secs(6)))
-        .unwrap();
-    let addr = socket.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let mut buf = vec![0u8; if addr.is_ipv6() { 44 } else { 32 }];
-            let (n, source) = socket.recv_from(&mut buf).unwrap();
-            assert_eq!(n, 20);
-            assert_eq!(buf[..8], [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
-            buf[0] = 1;
-            buf[26..28].copy_from_slice(&(source.port() ^ 0x2112).to_be_bytes());
-            if addr.is_ipv6() {
-                buf[3] = 24;
-                buf[20..26].copy_from_slice(&[0, 32, 0, 20, 0, 2]);
-                buf.copy_within(4..20, 28);
-                buf[43] ^= 1;
-            } else {
-                buf[3] = 12;
-                buf[20..26].copy_from_slice(&[0, 32, 0, 8, 0, 1]);
-                buf[28..].copy_from_slice(&(0x7f000001u32 ^ 0x2112a442).to_be_bytes());
-            }
-            buf[8] ^= 1;
-            socket.send_to(&buf, source).unwrap();
-            buf[8] ^= 1;
-            socket.send_to(&buf, source).unwrap();
-        }
-    });
-    exchange_external_data(
-        serde_json::json!({"iceServers":[{"urls":format!("stun:{addr}")}]}),
-        false,
-    );
-    server.join().unwrap();
-}
-
-#[test]
-#[ignore = "requires an isolated loopback TURN server and TEST_TURN_PORT"]
-fn rtc_turn_relay_only() {
-    let port = std::env::var("TEST_TURN_PORT")
-        .unwrap()
-        .parse::<u16>()
-        .unwrap();
-    exchange_external_data(
-        serde_json::json!({"iceTransportPolicy":"relay","iceServers":[{"urls":format!("turn:127.0.0.1:{port}?transport=udp"),"username":"fixture","credential":"local-only"}]}),
-        true,
-    );
-}
-
-fn exchange_external_data(config: serde_json::Value, relay: bool) {
-    use std::time::Duration;
-    let mut browser = crate::Engine::with_font(None);
-    let roots=["first-peer","second-peer"].map(|name|{
-        let root=runtime_fixture(name,r#"{"name":"Peer","version":"1","manifest_version":3,"host_permissions":["https://127.0.0.1/*","https://[::1]/*"],"action":{"default_popup":"index.html"}}"#,
-            &[("index.html","<body><script src='peer.js'></script>"),("peer.js",&format!("globalThis.pc=new RTCPeerConnection({config});globalThis.result='';pc.onicecandidateerror=e=>globalThis.result=e.errorText;"))]);
-        browser.add_extension(Extension::load(&root).unwrap());
-        root
-    });
-    let mut a = browser.extension_action(0).unwrap();
-    let mut b = browser.extension_action(1).unwrap();
-    let wait = |page: &mut crate::Engine| {
-        for _ in 0..400 {
-            page.tick();
-            let s = page.console_eval("globalThis.result");
-            if !s.is_empty() {
-                return s;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("no RTC result: {:?}", page.console_lines())
-    };
-    assert_eq!(a.console_eval("try{new RTCPeerConnection({iceServers:[{urls:'stun:not-granted.invalid'}]});'allowed'}catch(e){'denied'}"),"denied");
-    a.console_eval("const ch=pc.createDataChannel('external');ch.onopen=()=>ch.send('from another extension');pc.setLocalDescription().then(()=>result=JSON.stringify(pc.localDescription)).catch(e=>result=String(e))");
-    let offer = wait(&mut a);
-    assert!(offer.contains("candidate:"), "{offer}");
-    if config.to_string().contains("[::1]") {
-        assert!(offer.contains(" ::1 "), "{offer}");
-    }
-    b.console_eval(&format!("pc.ondatachannel=e=>e.channel.onmessage=e=>result=e.data;pc.setRemoteDescription({offer}).then(()=>pc.setLocalDescription()).then(()=>result=JSON.stringify(pc.localDescription)).catch(e=>result=String(e))"));
-    let answer = wait(&mut b);
-    assert!(answer.contains("candidate:"), "{answer}");
-    if relay {
-        for s in [&offer, &answer] {
-            assert!(
-                s.contains("typ relay") && !s.contains("typ host") && !s.contains("typ srflx"),
-                "{s}"
-            );
-        }
-    }
-    b.console_eval("result=''");
-    a.console_eval(&format!("pc.setRemoteDescription({answer})"));
-    for _ in 0..400 {
-        a.tick();
-        b.tick();
-        if !b.console_eval("result").is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        b.console_eval("result"),
-        "from another extension",
-        "{} / {}",
-        a.console_eval("pc.connectionState"),
-        b.console_eval("pc.connectionState")
-    );
-    for root in roots {
-        fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[test]
-fn rtc_audio_round_trips_through_opus_and_remote_track_processor() {
-    let root = runtime_fixture(
-        "rtc-audio",
-        r#"{"manifest_version":3,"name":"Audio","version":"1","action":{"default_popup":"index.html"}}"#,
-        &[
-            ("index.html", "<body><script src='audio.js'></script>"),
-            (
-                "audio.js",
-                r#"
-          const a=new RTCPeerConnection(), b=new RTCPeerConnection();
-          const output=s=>document.body.id=String(s);
-          a.onerror=b.onerror=e=>output(e.error);
-          const track=new MediaStreamTrackGenerator({kind:"audio"});
-          const writer=track.writable.getWriter();
-          const sender=a.addTrack(track);
-          b.ontrack=async e=>{
-            try{
-              if(e.track!==b.getReceivers()[0].track||e.streams[0].getAudioTracks()[0]!==e.track)throw Error("wrong remote track");
-              const reader=new MediaStreamTrackProcessor({track:e.track}).readable.getReader();
-              let peak=0,changes=0,previous=0;
-              for(let i=0;i<8;i++){
-                const {value}=await reader.read();
-                const samples=new Int16Array(value.numberOfFrames);value.copyTo(samples);value.close();
-                for(const s of samples){if(s>0&&previous<=0)changes++;peak=Math.max(peak,Math.abs(s));previous=s;}
-              }
-              if(peak<3000||changes<45||changes>100)throw Error("invalid tone "+peak+"/"+changes);
-              a.removeTrack(sender);a.close();b.close();
-              output(e.track.readyState);
-            }catch(e){output(e);}
-          };
-          (async()=>{
-            await a.setLocalDescription();await b.setRemoteDescription(a.localDescription);
-            await b.setLocalDescription();await a.setRemoteDescription(b.localDescription);
-            for(let i=0;i<16;i++){
-              const data=new Int16Array(960);
-              for(let j=0;j<960;j++)data[j]=Math.round(14000*Math.sin((i*960+j)*2*Math.PI*440/48000));
-              await writer.write(new AudioData({format:"s16",sampleRate:48000,numberOfChannels:1,numberOfFrames:960,timestamp:i*20000,data}));
-            }
-          })().catch(output);
-        "#,
-            ),
-        ],
-    );
-    let mut browser = crate::Engine::with_font(None);
-    browser.add_extension(Extension::load(&root).unwrap());
-    let mut page = browser.extension_action(0).unwrap();
-    for _ in 0..600 {
-        page.tick();
-        if !page.console_eval("document.body.id").is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(
-        page.console_eval("document.body.id"),
-        "ended",
-        "{:?} {}",
-        page.console_lines(),
-        page.console_eval(
-            "[a.connectionState,b.connectionState,b.getReceivers().length,track.readyState].join()"
-        )
-    );
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn rtc_video_round_trips_av1_pixels() {
-    let root = runtime_fixture(
-        "rtc-video",
-        r#"{"manifest_version":3,"name":"Camera","version":"1","action":{"default_popup":"index.html"}}"#,
-        &[
-            ("index.html", "<body><script src='video.js'></script>"),
-            (
-                "video.js",
-                r#"
-        const a=new RTCPeerConnection(),b=new RTCPeerConnection();
-        const report=s=>document.body.id=String(s);
-        a.onerror=b.onerror=e=>report(e.error);
-        const track=new MediaStreamTrackGenerator({kind:"video"}),writer=track.writable.getWriter();
-        a.ontrack=async e=>{
-          try{
-            const reader=new MediaStreamTrackProcessor({track:e.track}).readable.getReader();
-            const {value}=await reader.read(), bytes=new Uint8Array(value.allocationSize());
-            await value.copyTo(bytes);
-            if(value.codedWidth!==32||value.codedHeight!==24||bytes[0]>30||bytes[1]<215||bytes[2]>30||bytes[3]!==255)throw Error("Wrong pixels "+bytes.slice(0,4));
-            value.close();a.close();b.close();report("received");
-          }catch(e){report(e);}
-        };
-        (async()=>{
-          await a.setLocalDescription(await a.createOffer({offerToReceiveVideo:true}));
-          await b.setRemoteDescription(a.localDescription);
-          b.addTrack(track);
-          await b.setLocalDescription();await a.setRemoteDescription(b.localDescription);
-          const data=new Uint8Array(32*24*4);
-          for(let i=0;i<data.length;i+=4){data[i+1]=255;data[i+3]=255;}
-          for(let i=0;i<3;i++)await writer.write(new VideoFrame(data,{format:"RGBA",codedWidth:32,codedHeight:24,timestamp:100000*i}));
-        })().catch(report);
-        "#,
-            ),
-        ],
-    );
-    let mut browser = crate::Engine::with_font(None);
-    browser.add_extension(Extension::load(&root).unwrap());
-    let mut page = browser.extension_action(0).unwrap();
-    for _ in 0..600 {
-        page.tick();
-        if !page.console_eval("document.body.id").is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(
-        page.console_eval("document.body.id"),
-        "received",
-        "{:?} {}",
-        page.console_lines(),
-        page.console_eval(
-            "[a.connectionState,b.connectionState,b.getReceivers().length,track.readyState].join()"
-        )
-    );
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn privacy_settings_control_page_headers_and_external_udp_by_profile() {
+fn privacy_settings_control_page_headers_by_profile() {
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4087,7 +3588,7 @@ fn privacy_settings_control_page_headers_and_external_udp_by_profile() {
           }
           await websites.doNotTrackEnabled.set({value:true});
           await websites.referrersEnabled.set({value:false});
-          await network.webRTCIPHandlingPolicy.set({value:"disable_non_proxied_udp"});
+          if((await network.webRTCIPHandlingPolicy.get({})).levelOfControl!=="not_controllable") throw Error("Unexpected WebRTC control");
           const state=await websites.doNotTrackEnabled.get({});
           chrome.action.setTitle({title:state.levelOfControl+"/"+await changed});
         })().catch(e=>chrome.action.setTitle({title:String(e)}));
@@ -4106,11 +3607,6 @@ fn privacy_settings_control_page_headers_and_external_udp_by_profile() {
     let call = |op: &str, args: Value| {
         serde_json::from_str::<Value>(&bridge(&json!({"op":op,"args":args}).to_string())).unwrap()
     };
-    assert!(call(
-        "rtc",
-        json!({"method":"new","peer":1,"servers":["stun:127.0.0.1:30000"]})
-    )["error"]
-        .is_string());
     let _scope = network::enter(std::slice::from_ref(&ext));
     let policy = network::current();
     let mut headers = vec![

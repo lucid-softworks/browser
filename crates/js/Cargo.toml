@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-desktop-audio = ["web-audio-api/cpal"]
 # Compatibility flag for callers selecting the former experimental backend.
 default = ["backend-lumen"]
 backend-lumen = []
@@ -38,8 +37,6 @@ html = { path = "../html" }
 paint = { path = "../paint" }
 # Our from-scratch WHATWG URL parser (no external url/idna dependency).
 wurl = { path = "../wurl" }
-web-audio-api = { version = "1.8.0", default-features = false, features = ["wav", "mp3", "flac", "ogg"] }
-base64 = "0.22"
 
 [lints]
 workspace = true

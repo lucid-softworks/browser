@@ -11,7 +11,7 @@ fn element(id: u32, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(data);
     out
 }
-fn header(w: usize, h: usize, codec: &[u8], audio: bool) -> Vec<u8> {
+fn header(w: usize, h: usize, codec: &[u8]) -> Vec<u8> {
     let mut out = element(
         0x1a45dfa3,
         &[
@@ -51,30 +51,7 @@ fn header(w: usize, h: usize, codec: &[u8], audio: bool) -> Vec<u8> {
         element(0xe0, &video),
     ]
     .concat();
-    let mut tracks = Vec::new();
-    if !codec.is_empty() {
-        tracks.extend(element(0xae, &track));
-    }
-    if audio {
-        let mut private = b"OpusHead".to_vec();
-        private.extend([1, 1]);
-        private.extend(312u16.to_le_bytes());
-        private.extend(48_000u32.to_le_bytes());
-        private.extend([0, 0, 0]);
-        let settings = [element(0xb5, &48000f64.to_be_bytes()), element(0x9f, &[1])].concat();
-        let track = [
-            element(0xd7, &[2]),
-            element(0x73c5, &[2]),
-            element(0x83, &[2]),
-            element(0x86, b"A_OPUS"),
-            element(0x63a2, &private),
-            element(0x56aa, &6_500_000u32.to_be_bytes()),
-            element(0x56bb, &80_000_000u32.to_be_bytes()),
-            element(0xe1, &settings),
-        ]
-        .concat();
-        tracks.extend(element(0xae, &track));
-    }
+    let tracks = element(0xae, &track);
     out.extend(element(0x1654ae6b, &tracks));
     out
 }
@@ -86,7 +63,7 @@ fn dimension(value: &Value, limit: usize) -> Result<usize, String> {
         .filter(|n| (1..=limit).contains(n))
         .ok_or_else(|| "Invalid video dimensions".into())
 }
-pub(super) fn av1(a: &Value) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn av1(a: &Value) -> Result<(Vec<u8>, Vec<u8>), String> {
     let width = dimension(&a["width"], 640)?;
     let height = dimension(&a["height"], 360)?;
     let w = dimension(&a["outputWidth"], 640)?.max(16);
@@ -135,12 +112,7 @@ pub(super) fn av1(a: &Value) -> Result<(Vec<u8>, Vec<u8>), String> {
         }
     }
     let out = if a["first"] == true {
-        header(
-            w,
-            h,
-            &encoder.container_sequence_header(),
-            a["audio"] == true,
-        )
+        header(w, h, &encoder.container_sequence_header())
     } else {
         vec![]
     };
@@ -159,54 +131,4 @@ pub(super) fn encode(a: &Value) -> Result<Value, String> {
         &[element(0xe7, &time.to_be_bytes()), element(0xa3, &block)].concat(),
     ));
     Ok(json!(STANDARD.encode(out)))
-}
-
-/// Encoder history belongs to the consuming stream and is discarded on stop.
-pub(super) struct AudioEncoder(opus_pure::OpusEncoder);
-impl AudioEncoder {
-    pub(super) fn new() -> Result<Self, String> {
-        opus_pure::OpusEncoder::new(48000, 1, opus_pure::Application::Audio)
-            .map(Self)
-            .map_err(|err| err.to_string())
-    }
-    pub(super) fn encode(&mut self, a: &Value) -> Result<Value, String> {
-        let raw = a["pcm"]
-            .as_str()
-            .filter(|v| v.len() <= 25600)
-            .ok_or("Invalid audio frame")?;
-        let bytes = STANDARD.decode(raw).map_err(|_| "Invalid audio encoding")?;
-        if bytes.is_empty() || bytes.len() % 1920 != 0 {
-            return Err("Expected 20 ms audio packets".into());
-        }
-        let mut out = if a["first"] == true && a["audioOnly"] == true {
-            header(0, 0, &[], true)
-        } else {
-            vec![]
-        };
-        let mut time = a["time"]
-            .as_u64()
-            .filter(|v| *v < i64::MAX as u64)
-            .ok_or("Invalid audio timestamp")?;
-        for packet in bytes.as_chunks::<1920>().0 {
-            let samples = packet
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| i16::from_le_bytes(*b))
-                .collect::<Vec<_>>();
-            let mut encoded = [0u8; 1275];
-            let size = self
-                .0
-                .encode_s16(&samples, 960, &mut encoded)
-                .map_err(|e| e.to_string())?;
-            let mut block = vec![0x82, 0, 0, 0x80];
-            block.extend_from_slice(&encoded[..size]);
-            out.extend(element(
-                0x1f43b675,
-                &[element(0xe7, &time.to_be_bytes()), element(0xa3, &block)].concat(),
-            ));
-            time += 20;
-        }
-        Ok(json!(STANDARD.encode(out)))
-    }
 }

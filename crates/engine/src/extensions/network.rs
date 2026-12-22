@@ -42,8 +42,6 @@ struct Action {
 #[serde(deny_unknown_fields)]
 struct Redirect {
     url: Option<String>,
-    #[serde(rename = "regexSubstitution")]
-    substitution: Option<String>,
     #[serde(rename = "extensionPath")]
     extension_path: Option<String>,
     transform: Option<std::collections::BTreeMap<String, Value>>,
@@ -149,10 +147,9 @@ impl Redirect {
         }
         Ok(dest.href())
     }
-    fn validate(&self, condition: &Condition) -> Result<(), String> {
+    fn validate(&self) -> Result<(), String> {
         if let Some(path) = &self.extension_path {
             if self.url.is_some()
-                || self.substitution.is_some()
                 || self.transform.is_some()
                 || !path.starts_with('/')
                 || path.contains("..")
@@ -162,21 +159,11 @@ impl Redirect {
             }
             return Ok(());
         }
-        match (&self.url, &self.substitution, &self.transform) {
-            (Some(url), None, None) => {
+        match (&self.url, &self.transform) {
+            (Some(url), None) => {
                 Self::checked(url)?;
             }
-            (None, Some(replace), None)
-                if condition.regex_filter.is_some() && replace.len() <= 2048 =>
-            {
-                let mut chars = replace.chars();
-                while let Some(c) = chars.next() {
-                    if c == '\\' && !matches!(chars.next(), Some('0'..='9' | '\\')) {
-                        return Err("Invalid substitution".into());
-                    }
-                }
-            }
-            (None, None, Some(fields)) if !fields.is_empty() => {
+            (None, Some(fields)) if !fields.is_empty() => {
                 for (key, value) in fields {
                     if key == "queryTransform" {
                         if fields.contains_key("query") {
@@ -210,41 +197,11 @@ impl Redirect {
         }
         Ok(())
     }
-    fn apply(&self, input: &wurl::Url, condition: &Condition) -> Result<String, String> {
+    fn apply(&self, input: &wurl::Url) -> Result<String, String> {
         if let Some(url) = &self.url {
             return Self::checked(url);
         }
         let original = input.href();
-        if let Some(template) = &self.substitution {
-            let caps = condition
-                .compiled
-                .as_ref()
-                .and_then(|re| re.captures(&original))
-                .ok_or("Missing redirect match")?;
-            let matched = caps.get(0).unwrap();
-            let mut dest = original[..matched.start()].to_string();
-            let mut chars = template.chars();
-            while let Some(c) = chars.next() {
-                if c != '\\' {
-                    dest.push(c);
-                    continue;
-                }
-                match chars.next() {
-                    Some('\\') => dest.push('\\'),
-                    Some(n @ '0'..='9') => {
-                        if let Some(group) = caps.get(n as usize - '0' as usize) {
-                            dest.push_str(group.as_str())
-                        }
-                    }
-                    _ => return Err("Invalid substitution".into()),
-                }
-                if dest.len() > 65536 {
-                    return Err("Redirect URL too long".into());
-                }
-            }
-            dest.push_str(&original[matched.end()..]);
-            return Self::checked(&dest);
-        }
         let mut url = wurl::Url::parse(&original).map_err(|_| "Invalid redirect URL")?;
         let fields = self.transform.as_ref().ok_or("Missing transform")?;
         for (name, prop) in [
@@ -337,11 +294,7 @@ enum Kind {
 struct Condition {
     response_headers: Vec<HeaderCondition>,
     excluded_response_headers: Vec<HeaderCondition>,
-    domain_type: Option<Party>,
     url_filter: Option<String>,
-    regex_filter: Option<String>,
-    #[serde(skip)]
-    compiled: Option<regex::Regex>,
     request_methods: Vec<String>,
     excluded_request_methods: Vec<String>,
     is_url_filter_case_sensitive: bool,
@@ -357,12 +310,6 @@ struct Condition {
     excluded_resource_types: Vec<String>,
 }
 
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-enum Party {
-    FirstParty,
-    ThirdParty,
-}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HeaderCondition {
@@ -383,13 +330,6 @@ impl HeaderCondition {
             (self.values.is_empty() || self.values.iter().any(matches))
                 && !self.excluded_values.iter().any(matches)
         })
-    }
-}
-fn site(host: &str) -> &str {
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        host
-    } else {
-        psl::domain_str(host).unwrap_or(host)
     }
 }
 impl Condition {
@@ -519,7 +459,6 @@ impl Rulesets {
 
 fn validate(entries: &mut [Rule]) -> Result<(), String> {
     let mut ids = std::collections::HashSet::new();
-    let mut regex_count = 0;
     for rule in entries {
         if !ids.insert(rule.id) {
             return Err("Duplicate rule ID".into());
@@ -527,7 +466,7 @@ fn validate(entries: &mut [Rule]) -> Result<(), String> {
         let action = &mut rule.action;
         if action.kind == Kind::Redirect {
             let redirect = action.redirect.as_mut().ok_or("Missing redirect URL")?;
-            redirect.validate(&rule.condition)?;
+            redirect.validate()?;
         }
         if action.kind == Kind::ModifyHeaders {
             if action.request.is_empty() && action.response.is_empty() {
@@ -553,26 +492,6 @@ fn validate(entries: &mut [Rule]) -> Result<(), String> {
                 .is_some_and(|p| p.is_empty() || !p.is_ascii() || p.len() > 2048)
         {
             return Err(format!("Invalid network rule {}", rule.id));
-        }
-        if let Some(pattern) = &c.regex_filter {
-            regex_count += 1;
-            if regex_count > 1000
-                || c.url_filter.is_some()
-                || pattern.is_empty()
-                || pattern.len() > 2048
-                || !pattern.is_ascii()
-            {
-                return Err(format!("Invalid regex filter for rule {}", rule.id));
-            }
-            c.compiled = Some(
-                regex::RegexBuilder::new(pattern)
-                    .unicode(false)
-                    .case_insensitive(!c.is_url_filter_case_sensitive)
-                    .size_limit(128 * 1024)
-                    .dfa_size_limit(128 * 1024)
-                    .build()
-                    .map_err(|e| e.to_string())?,
-            );
         }
         if !c.is_url_filter_case_sensitive {
             if let Some(p) = &mut c.url_filter {
@@ -749,12 +668,6 @@ impl Condition {
             return false;
         }
         let host = url.hostname();
-        if let Some(party) = &self.domain_type {
-            let first = initiator.is_some_and(|other| site(other) == site(&host));
-            if first != (*party == Party::FirstParty) {
-                return false;
-            }
-        }
         let has = |set: &[String]| set.iter().any(|d| domain(&host, &d.to_ascii_lowercase()));
         if (!self.request_domains.is_empty() && !has(&self.request_domains))
             || has(&self.excluded_request_domains)
@@ -770,9 +683,6 @@ impl Condition {
             }
         {
             return false;
-        }
-        if let Some(re) = &self.compiled {
-            return re.is_match(&url.href());
         }
         let Some(filter) = self.url_filter.as_deref() else {
             return true;
@@ -1337,7 +1247,7 @@ impl Policy {
                                 let broker = source.broker.upgrade().ok_or("Extension closed")?;
                                 format!("chrome-extension://{}{path}", broker.package.id)
                             } else {
-                                redirect.apply(&parsed, &rule.condition)?
+                                redirect.apply(&parsed)?
                             };
                             if dest != parsed.href() {
                                 next = Some(dest);
@@ -1545,8 +1455,8 @@ mod tests {
         assert!(policy.check("https://ads.test/socket", "script").is_ok());
     }
     #[test]
-    fn regex_and_method_constraints() {
-        let rules=Changes::parse(&json!([{"id":1,"action":{"type":"block"},"condition":{"regexFilter":"^https://ads[0-9]+[.]test/","requestMethods":["post"]}}])).unwrap();
+    fn url_and_method_constraints() {
+        let rules=Changes::parse(&json!([{"id":1,"action":{"type":"block"},"condition":{"urlFilter":"|https://ads12.test/","requestMethods":["post"]}}])).unwrap();
         let policy = Policy(
             vec![Source {
                 rules: rules.into(),
@@ -1569,7 +1479,7 @@ mod tests {
             .check_method("https://ads.test/x", "xmlhttprequest", "POST")
             .is_ok());
         assert!(Changes::parse(
-            &json!([{"id":1,"action":{"type":"allow"},"condition":{"regexFilter":"("}}])
+            &json!([{"id":1,"action":{"type":"allow"},"condition":{"regexFilter":"valid"}}])
         )
         .is_err());
     }

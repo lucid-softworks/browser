@@ -243,20 +243,20 @@ pub(super) fn search(text: &str, p: &Value) -> Result<Value, String> {
         .as_str()
         .filter(|q| q.len() <= 4096)
         .ok_or("Missing or oversized query")?;
-    let pattern = if p["isRegex"] == true {
-        query.to_owned()
-    } else {
-        regex::escape(query)
-    };
-    let matcher = regex::RegexBuilder::new(&pattern)
-        .case_insensitive(p["caseSensitive"] != true)
-        .size_limit(256 * 1024)
-        .build()
-        .map_err(|e| e.to_string())?;
+    if p["isRegex"] == true {
+        return Err("Regex search is unsupported".into());
+    }
+    let insensitive = p["caseSensitive"] != true;
+    let folded = query.to_lowercase();
     let mut hits = vec![];
     let mut bytes = 0;
     for (line_number, line) in text.lines().enumerate() {
-        if matcher.is_match(line) {
+        let matches = if insensitive {
+            line.to_lowercase().contains(&folded)
+        } else {
+            line.contains(query)
+        };
+        if matches {
             bytes += line.len();
             if hits.len() >= 4096 || bytes > 1024 * 1024 {
                 return Err("Search result too large".into());

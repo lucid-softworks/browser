@@ -226,7 +226,6 @@ impl Broker {
 }
 impl crate::Engine {
     pub fn set_extension_mute(&self, change: (bool, String)) {
-        self.js_context.set_audio_muted(change.0);
         let tab = self.extension_tab;
         for ext in &self.extensions {
             let broker = &ext.broker;
@@ -240,20 +239,10 @@ impl crate::Engine {
     }
     pub fn tick_extension_captures(&mut self, visible: bool) {
         self.tick_video(visible);
-        let audible = self
-            .session
-            .as_ref()
-            .and_then(js::Session::last_audible)
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
         let tab = self.extension_tab;
         for i in 0..self.extensions.len() {
             let broker = &self.extensions[i].broker;
             let mut s = broker.state.lock().unwrap();
-            let audio = s.audio.entry(tab).or_default();
-            if audible != audio.audible {
-                audio.audible = audible;
-                s.broadcast(Role::Background,json!({"type":"updated","tab":broker.tab(&s,tab),"changes":{"audible":audible}}));
-            }
             if s.capture.as_ref().is_none_or(|job| job.tab != tab) {
                 continue;
             }

@@ -149,8 +149,6 @@ impl Broker {
                             r.as_str(),
                             Some(
                                 "USER_MEDIA"
-                                    | "WEB_RTC"
-                                    | "AUDIO_PLAYBACK"
                                     | "DISPLAY_MEDIA"
                                     | "BLOBS"
                                     | "WORKERS"
@@ -174,9 +172,6 @@ impl Broker {
         let broker = self.clone();
         let owner = self.owner.clone();
         let address = url.clone();
-        let playback_only = args["reasons"]
-            .as_array()
-            .is_some_and(|v| v.iter().all(|r| r == "AUDIO_PLAYBACK"));
         std::thread::Builder::new()
             .name("offscreen-document".into())
             .spawn(move || {
@@ -196,18 +191,11 @@ impl Broker {
                     return;
                 }
                 reply(&queue, &token, None);
-                let opened = std::time::Instant::now();
                 let closing = loop {
                     match rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(pair) => break Some(pair),
                         Err(mpsc::RecvTimeoutError::Timeout) if owner.strong_count() > 0 => {
                             session.tick();
-                            if playback_only
-                                && session.last_audible().unwrap_or(opened).elapsed()
-                                    >= Duration::from_secs(30)
-                            {
-                                break None;
-                            }
                         }
                         _ => break None,
                     }

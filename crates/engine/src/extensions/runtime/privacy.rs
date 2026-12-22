@@ -13,15 +13,11 @@ fn default_value(key: &str) -> Result<Value, String> {
     match key {
         "doNotTrackEnabled" => Ok(json!(false)),
         "referrersEnabled" => Ok(json!(true)),
-        "webRTCIPHandlingPolicy" => Ok(json!("default")),
         _ => Err("Unsupported privacy setting".into()),
     }
 }
 fn valid(key: &str, v: &Value) -> bool {
     match key {
-        "webRTCIPHandlingPolicy" => {
-            matches!(v.as_str(), Some("default" | "disable_non_proxied_udp"))
-        }
         "doNotTrackEnabled" | "referrersEnabled" => v.is_boolean(),
         _ => false,
     }
@@ -52,10 +48,6 @@ impl Profile {
     pub fn dnt(&self) -> bool {
         self.current("doNotTrackEnabled")
             .is_some_and(|(_, v)| *v == true)
-    }
-    pub fn external_udp(&self) -> bool {
-        self.current("webRTCIPHandlingPolicy")
-            .is_none_or(|(_, v)| *v != "disable_non_proxied_udp")
     }
     pub fn filter(&self, headers: &mut Vec<(String, String)>) {
         if self.dnt() {
@@ -129,6 +121,13 @@ impl Broker {
                 Some("get") => Ok(json!({"value":false,"levelOfControl":"not_controllable"})),
                 Some("clear") => Ok(Value::Null),
                 _ => Err("This privacy setting is not controllable".into()),
+            };
+        }
+        if key == "webRTCIPHandlingPolicy" {
+            return match a["method"].as_str() {
+                Some("get") => Ok(json!({"value":"default","levelOfControl":"not_controllable"})),
+                Some("clear") => Ok(Value::Null),
+                _ => Err("WebRTC is unavailable".into()),
             };
         }
         default_value(key)?;

@@ -111,7 +111,7 @@ impl Broker {
     pub(super) fn content_setting(&self, s: &mut State, a: &Value) -> Result<Value, String> {
         let kind = a["kind"]
             .as_str()
-            .filter(|k| matches!(*k, "javascript" | "images" | "sound"))
+            .filter(|k| matches!(*k, "javascript" | "images"))
             .ok_or("Unsupported content setting")?;
         let d = &a["details"];
         if d["incognito"] == true

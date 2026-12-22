@@ -225,8 +225,6 @@ pub(crate) fn bind(ctx: &mut Ctx, endpoint: ExtensionBridge) {
         ctx,
         concat!(
             "(function(){",
-            include_str!("bootstrap/rtc.js"),
-            "\n",
             include_str!("bootstrap/extensions.js"),
             "\n})();"
         ),

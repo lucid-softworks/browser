@@ -72,26 +72,12 @@ impl Broker {
             if name.contains('=') || name.trim() != name {
                 return Err("Invalid cookie name".into());
             }
-            let host_only = a.get("domain").is_none();
-            let domain = if host_only {
-                u.hostname()
-            } else {
-                let d = clean(a["domain"].as_str().ok_or("Expected cookie domain")?)?
-                    .trim_start_matches('.')
-                    .to_ascii_lowercase();
-                if !d
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-                    || d.ends_with('.')
-                    || d.contains("..")
-                    || d.parse::<std::net::IpAddr>().is_ok()
-                    || psl::domain_str(&d).is_none()
-                    || !(u.hostname() == d || u.hostname().ends_with(&format!(".{d}")))
-                {
-                    return Err("Invalid or public cookie domain".into());
-                }
-                d
-            };
+            // Without a public suffix list we cannot safely widen a cookie's scope.
+            if a.get("domain").is_some() {
+                return Err("Only host-only cookie writes are supported".into());
+            }
+            let host_only = true;
+            let domain = u.hostname();
             let value = clean(a["value"].as_str().unwrap_or_default())?;
             let path = clean(a["path"].as_str().unwrap_or("/"))?;
             if !path.starts_with('/')

@@ -83,7 +83,6 @@ pub(crate) enum SessionCmd {
 /// running JS on this tab's thread — a CPU proxy, since the thread is otherwise blocked on `recv`.
 #[derive(Default)]
 pub struct TabStats {
-    audio: audio::Output,
     pub heap_bytes: AtomicU64,
     pub cpu_ns: AtomicU64,
 }
@@ -118,12 +117,6 @@ impl Drop for Inspector {
     }
 }
 impl Session {
-    pub fn last_audible(&self) -> Option<std::time::Instant> {
-        self.stats.audio.last_audible()
-    }
-    pub fn capture_audio(&self) -> AudioTap {
-        self.stats.audio.subscribe()
-    }
     pub fn set_frame_pixels(&self, updates: Vec<crate::FramePixels>) {
         let _ = self.tx.send(SessionCmd::FramePixels { updates });
     }
@@ -777,7 +770,6 @@ pub(crate) fn session_thread_main(
         .as_ref()
         .is_some_and(|(_, context)| !matches!(context, ExtensionContext::Document));
     let worlds;
-    let _audio;
     {
         let scope = engine.ctx();
         // Share one fetcher between the module loader and the JS `fetch()` primitive (as run_modules).
@@ -793,7 +785,6 @@ pub(crate) fn session_thread_main(
         );
         install_host_state(scope, state);
         install_browser_environment(scope, &url);
-        _audio = (!background).then(|| audio::install(scope, stats.audio.clone()));
 
         // Register the page context NOW (before the initial scripts run), so a worker created during
         // page load can immediately deliver `postMessage` back into the page.
@@ -1166,54 +1157,6 @@ mod cancellation_tests {
             None,
         )
         .0
-    }
-    #[test]
-    fn html_audio_plays_decoded_samples() {
-        let page = session();
-        let tap = page.capture_audio();
-        let result=page.repl_eval(r#"const sound=new Audio("data:audio/wav;base64,UklGRiQBAABXQVZFZm10IBAAAAABAAEAgLsAAAB3AQACABAAZGF0YQABAAAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABA");sound.loop=true;sound.volume=.5;var statusText="pending";sound.play().then(()=>statusText="playing",e=>statusText=String(e));sound.tagName"#);
-        assert_eq!(result.0, "AUDIO");
-        page.tick();
-        assert_eq!(page.repl_eval("statusText").0, "playing");
-        let mut peak = 0;
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            peak = tap.read().into_iter().max().unwrap();
-            if peak > 0 {
-                break;
-            }
-        }
-        assert!((8100..=8300).contains(&peak), "{peak}");
-        assert_eq!(page.repl_eval("sound.pause();sound.paused").0, "true");
-    }
-    #[test]
-    fn document_audio_is_isolated_and_renders_real_samples() {
-        let page = session();
-        let other = session();
-        let tap = page.capture_audio();
-        let quiet = other.capture_audio();
-        let (result,_,_)=page.repl_eval("const ctx=new AudioContext(),osc=ctx.createOscillator(),gain=ctx.createGain();gain.gain.value=.25;osc.frequency.setValueAtTime(1000,0);osc.connect(gain).connect(ctx.destination);osc.start();ctx.state");
-        assert_eq!(result, "suspended");
-        assert_eq!(page.repl_eval("ctx.state").0, "running");
-        let mut peak = 0;
-        for _ in 0..30 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            let block = tap.read();
-            peak = block.iter().map(|v| v.unsigned_abs()).max().unwrap();
-            if peak > 7000 {
-                assert!(block.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count() <= 22);
-                break;
-            }
-        }
-        assert!((7000..=8300).contains(&peak), "peak {peak}");
-        assert!(page.last_audible().is_some());
-        assert!(other.last_audible().is_none());
-        assert!(quiet.read().iter().all(|v| *v == 0));
-        assert_eq!(
-            page.repl_eval("osc.stop();ctx.close();ctx.state").0,
-            "running"
-        );
-        assert_eq!(page.repl_eval("ctx.state").0, "closed");
     }
 
     #[test]

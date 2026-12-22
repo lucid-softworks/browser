@@ -20,59 +20,12 @@ pub(super) struct Stream {
     started: Instant,
     last: Option<Instant>,
     pending: Option<Value>,
-    audio_allowed: bool,
-    video_enabled: bool,
     fps: u64,
     width: usize,
     height: usize,
-    audio: Option<Audio>,
-}
-#[derive(Default)]
-struct Audio {
-    tap: Option<js::AudioTap>,
-    pending: Option<Value>,
-    start: Option<Instant>,
-    sent: u64,
-    encoders: HashMap<u64, Box<recording::AudioEncoder>>,
-}
-impl Audio {
-    fn tick(&mut self, session: Option<&js::Session>) -> Option<Value> {
-        if self.start.is_none() {
-            self.start = Some(Instant::now());
-            self.tap = session.map(js::Session::capture_audio);
-        }
-        let elapsed = self.start?.elapsed().as_millis() as u64 / 20;
-        if elapsed <= self.sent {
-            return None;
-        }
-        // The device and tab timer run on separate clocks. Allow up to 100 ms
-        // of scheduling jitter before filling missing packets with silence.
-        let ready = self.tap.as_ref().map_or(0, js::AudioTap::ready_packets) as u64;
-        let due = elapsed.min((self.sent + ready).max(elapsed.saturating_sub(5)));
-        if due <= self.sent {
-            return None;
-        }
-        let token = self.pending.take()?;
-        self.sent = self.sent.max(due.saturating_sub(10));
-        let timestamp = self.sent * 20_000;
-        let mut pcm = Vec::with_capacity(19200);
-        while self.sent < due {
-            let samples = self.tap.as_ref().map_or([0i16; 960], js::AudioTap::read);
-            pcm.extend(samples.into_iter().flat_map(i16::to_le_bytes));
-            self.sent += 1;
-        }
-        Some(
-            json!({"type":"response","token":token,"value":{"timestamp":timestamp,"pcm":STANDARD.encode(pcm)}}),
-        )
-    }
 }
 impl State {
-    fn reserve_video(
-        &mut self,
-        tab: u64,
-        source: Option<DesktopSource>,
-        audio_allowed: bool,
-    ) -> Result<Value, String> {
+    fn reserve_video(&mut self, tab: u64, source: Option<DesktopSource>) -> Result<Value, String> {
         let mut bytes = [0; 24];
         SystemRandom::new()
             .fill(&mut bytes)
@@ -86,9 +39,6 @@ impl State {
             started: Instant::now(),
             last: None,
             pending: None,
-            audio_allowed,
-            video_enabled: true,
-            audio: None,
             fps: 10,
             width: 320,
             height: 180,
@@ -123,10 +73,7 @@ impl State {
                 .and_then(|id| self.clients.get(&id))
                 .and_then(|c| c.queue.upgrade())
             {
-                for token in [v.pending, v.audio.and_then(|a| a.pending)]
-                    .into_iter()
-                    .flatten()
-                {
+                if let Some(token) = v.pending {
                     let _ =
                         q.push(json!({"type":"response","token":token,"error":"Capture ended"}));
                 }
@@ -180,7 +127,7 @@ impl State {
             {
                 return Err("Tab capture unavailable".into());
             }
-            return self.reserve_video(tab, None, true);
+            return self.reserve_video(tab, None);
         }
         let v = self
             .video
@@ -191,19 +138,10 @@ impl State {
         let start =
             op == "consume" && v.consumer.is_none() && v.started.elapsed() < Duration::from_secs(5);
         if op == "canAudio" {
-            return Ok(json!(v.audio_allowed));
+            return Ok(json!(false));
         }
-        if start {
-            if a["audio"] == true {
-                if !v.audio_allowed {
-                    return Err("Audio was not approved for this source".into());
-                }
-                v.audio = Some(Audio::default());
-            }
-            v.video_enabled = a["video"] != false;
-            if !v.video_enabled && v.audio.is_none() {
-                return Err("Expected audio or video".into());
-            }
+        if start && (a["audio"] == true || a["video"] == false) {
+            return Err("Only video capture is available".into());
         }
         if start || (op == "constraints" && v.consumer == Some(id)) {
             v.width = a["width"].as_u64().unwrap_or(320).clamp(1, 640) as usize;
@@ -225,57 +163,8 @@ impl State {
             return Err("Invalid stream consumer".into());
         }
         match op {
-            "audio" => {
-                let audio = v.audio.as_mut().ok_or("No audio track")?;
-                if audio.pending.is_some() {
-                    return Err("Outstanding audio request".into());
-                }
-                audio.pending = Some(a["token"].clone());
-            }
-            "encodeAudio" | "releaseAudio" => {
-                let audio = v.audio.as_mut().ok_or("No audio track")?;
-                let recorder = a["recorder"].as_u64().ok_or("Missing recorder ID")?;
-                if op == "releaseAudio" {
-                    audio.encoders.remove(&recorder);
-                    return Ok(Value::Null);
-                }
-                if a["first"] == true {
-                    if audio.encoders.len() >= 4 {
-                        return Err("Too many audio recorders".into());
-                    }
-                    audio
-                        .encoders
-                        .insert(recorder, Box::new(recording::AudioEncoder::new()?));
-                }
-                return audio
-                    .encoders
-                    .get_mut(&recorder)
-                    .ok_or("Recorder not started")?
-                    .encode(a);
-            }
-            "frame" if v.video_enabled && v.pending.is_none() => {
-                v.pending = Some(a["token"].clone())
-            }
-            "stopTrack" => {
-                let pending = match a["kind"].as_str() {
-                    Some("audio") => v.audio.take().and_then(|audio| audio.pending),
-                    Some("video") => {
-                        v.video_enabled = false;
-                        v.pending.take()
-                    }
-                    _ => return Err("Invalid track kind".into()),
-                };
-                let ended = v.audio.is_none() && !v.video_enabled;
-                if let Some(token) = pending {
-                    if let Some(q) = self.clients.get(&id).and_then(|c| c.queue.upgrade()) {
-                        let _ =
-                            q.push(json!({"type":"response","token":token,"error":"Track ended"}));
-                    }
-                }
-                if ended {
-                    self.stop_video(tab)
-                }
-            }
+            "frame" if v.pending.is_none() => v.pending = Some(a["token"].clone()),
+            "stopTrack" if a["kind"] == "video" => self.stop_video(tab),
             "stop" => self.stop_video(tab),
             _ => return Err("Invalid or outstanding video request".into()),
         }
@@ -322,17 +211,6 @@ impl crate::Engine {
                 continue;
             }
             let Some(owner) = v.consumer else { continue };
-            if let Some(event) = s
-                .video
-                .as_mut()
-                .and_then(|v| v.audio.as_mut())
-                .and_then(|a| a.tick(self.session.as_ref()))
-            {
-                if let Some(q) = s.clients.get(&owner).and_then(|c| c.queue.upgrade()) {
-                    let _ = q.push(event);
-                }
-            }
-            let v = s.video.as_ref().unwrap();
             if v.last
                 .is_some_and(|last| last.elapsed() < Duration::from_secs_f64(1.0 / v.fps as f64))
             {
@@ -409,7 +287,6 @@ impl crate::Engine {
 }
 
 pub(super) struct Chooser {
-    audio: bool,
     sources: Vec<&'static str>,
     owner: u64,
     request: u64,
@@ -464,16 +341,9 @@ impl Broker {
         {
             return Err("Tab sharing unavailable".into());
         }
-        let audio = args["sources"]
-            .as_array()
-            .is_some_and(|list| list.iter().any(|v| v == "audio"));
         let lines = vec![
-            if audio {
-                "Tab sharing includes tab audio. Window and screen share video only."
-            } else {
-                "Choose what to share. Sharing ends on tab switch, navigation or Stop sharing."
-            }
-            .to_string(),
+            "Choose a video source. Sharing ends on tab switch, navigation or Stop sharing."
+                .to_string(),
             format!("Extension ID  {}", self.package.id),
             format!(
                 "Tab  {}",
@@ -495,7 +365,6 @@ impl Broker {
             ),
         ];
         let chooser = Arc::new(Chooser {
-            audio,
             sources,
             owner: id,
             request,
@@ -543,8 +412,7 @@ impl State {
         {
             return Ok(json!(""));
         }
-        let audio = chooser.audio && source.is_none();
-        self.reserve_video(chooser.tab, source, audio)
+        self.reserve_video(chooser.tab, source)
     }
 }
 impl TabRequest {

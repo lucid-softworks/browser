@@ -15,7 +15,6 @@ mod fetch;
 mod history;
 mod menus;
 mod reading_list;
-mod rtc;
 pub use menus::MenuItem;
 mod native;
 mod offscreen;
@@ -82,7 +81,6 @@ impl Queue {
 }
 
 struct Client {
-    peers: rtc::Peers,
     last_active: Instant,
     sleeping: bool,
     context_id: u64,
@@ -126,7 +124,6 @@ struct Pending {
 }
 #[derive(Default)]
 struct Tab {
-    language: &'static str,
     document: u64,
     style: action::Style,
     disabled: Option<bool>,
@@ -139,7 +136,6 @@ struct Tab {
 }
 #[derive(Default)]
 struct TabAudio {
-    audible: bool,
     mute: Option<(bool, String)>,
 }
 #[derive(Default)]
@@ -302,7 +298,6 @@ pub(super) struct Broker {
     pub history: Option<Arc<Mutex<history::History>>>,
     pub privacy: Arc<privacy::Profile>,
     pub proxy: Arc<proxy::Profile>,
-    peer_addresses: rtc::Addresses,
     content_settings: RwLock<content_settings::Settings>,
     pub package: Package,
     owner: Weak<()>,
@@ -457,7 +452,6 @@ impl Broker {
             .then(|| history::History::open(profile))
             .transpose()?;
         let broker = Arc::new(Self {
-            peer_addresses: Default::default(),
             content_settings: RwLock::new(content_settings::Settings::load(&data)?),
             feedback: Mutex::default(),
             world_ids: Mutex::default(),
@@ -492,10 +486,6 @@ impl Broker {
         Ok(broker)
     }
 
-    #[cfg(test)]
-    pub(super) fn active_peers(&self) -> usize {
-        self.peer_addresses.lock().unwrap().len()
-    }
     pub fn has_network_rules(&self) -> bool {
         self.has("declarativeNetRequest") || self.has("declarativeNetRequestWithHostAccess")
     }
@@ -871,16 +861,7 @@ impl Broker {
             .ok()
             .map(|u| u.hostname())
     }
-    #[cfg(test)]
-    pub fn navigate(&self, id: u64, url: &wurl::Url) -> bool {
-        self.navigate_with_language(id, url, "und")
-    }
-    pub(super) fn navigate_with_language(
-        &self,
-        id: u64,
-        url: &wurl::Url,
-        language: &'static str,
-    ) -> bool {
+    pub(super) fn navigate(&self, id: u64, url: &wurl::Url) -> bool {
         let mut s = self.state.lock().unwrap();
         let host = self.permits(url);
         if s.active == 0 {
@@ -894,7 +875,6 @@ impl Broker {
         s.tabs.insert(
             id,
             Tab {
-                language,
                 document,
                 url: url.href(),
                 granted: false,
@@ -919,7 +899,7 @@ impl Broker {
             .index(id)
             .unwrap_or_else(|| s.tabs.keys().filter(|&&other| other < id).count());
         let mut obj = json!({"groupId":s.membership.get(&id).map_or(-1,|i|*i as i64),"id":id,"index":index,"active":s.windows.active(window,s.active)==id,"windowId":window,"status":"complete","incognito":false,"pinned":false});
-        obj["audible"] = json!(s.audio.get(&id).is_some_and(|a| a.audible));
+        obj["audible"] = json!(false);
         obj["mutedInfo"] = mute_info(s.audio.get(&id).and_then(|a| a.mute.as_ref()));
         if let Some(p) = s.presentation.get(&id) {
             obj["pinned"] = json!(p.pinned)
@@ -975,7 +955,6 @@ impl Broker {
                     cookies: broker.cookie_listener(role),
                     parent_frame,
                     frame_url,
-                    peers: Default::default(),
                     tools: Default::default(),
                     external: HashMap::new(),
                     requests: HashMap::new(),
@@ -1078,13 +1057,6 @@ impl Broker {
                 return Err("User script messaging disabled".into());
             }
         }
-        let rtc = matches!(
-            role,
-            Role::Devtools(_) | Role::Panel(_) | Role::Side(_) | Role::Popup(_) | Role::Offscreen
-        );
-        if rtc && op == "rtc" {
-            return rtc::call(s.clients.get_mut(&id).unwrap(), self, args);
-        }
         if privileged && op == "systemMetric" {
             drop(s);
             return self.metric(id, &args);
@@ -1134,28 +1106,6 @@ impl Broker {
             let reply = s.clients[&id].queue.clone();
             drop(s);
             return self.external(id, reply, &args, op == "externalConnect");
-        }
-        if op == "detectLanguage" {
-            drop(s);
-            return Ok(super::language::detect(
-                args["text"].as_str().ok_or("Expected text")?,
-            ));
-        }
-        if privileged && op == "tabLanguage" {
-            let id = args
-                .get("tabId")
-                .map(|v| v.as_u64().ok_or("Invalid tab ID"))
-                .transpose()?
-                .unwrap_or(s.active);
-            let tab = s.tabs.get(&id).ok_or("Unknown tab")?;
-            if !tab.host && !tab.granted && !self.has("tabs") {
-                return Err("Missing tab permission".into());
-            }
-            return Ok(json!(if tab.language.is_empty() {
-                "und"
-            } else {
-                tab.language
-            }));
         }
         if privileged && op == "packageDirectory" {
             drop(s);
@@ -1368,7 +1318,7 @@ impl Broker {
                 };
                 return Ok(json!({
                     "id":self.package.id, "manifest":self.manifest,"native":self.has("nativeMessaging"),
-                    "rtc":rtc,"platform":{"os":os,"arch":arch},"metrics":self.metrics(),
+                    "platform":{"os":os,"arch":arch},"metrics":self.metrics(),
                     "inspectedTab":match role{Role::Devtools(tab)|Role::Panel(tab)=>Some(tab),_=>None},
                     "messages":self.messages, "privileged":privileged,"video":capture,"tabCapture":privileged && self.has("tabCapture"),"desktopCapture":privileged && self.has("desktopCapture"),
                     "navigation":self.has("webNavigation"),

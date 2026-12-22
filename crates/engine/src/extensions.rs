@@ -1,6 +1,5 @@
 //! Chrome packages, per-extension background sessions and tab bindings.
 pub(crate) mod archive;
-mod language;
 pub(crate) mod network;
 mod package;
 mod runtime;
@@ -516,20 +515,10 @@ fn matching_scripts(
     let origin = format!("{}/", url.origin());
     let host = url.hostname();
     let path = url.path_str() + &url.query_str();
-    let mut language = None;
 
     for (id, extension) in extensions.iter().enumerate() {
         let can_inject = if frame_id == 0 {
-            let lang = if extension.broker.has("tabs")
-                || extension.broker.has("activeTab")
-                || extension.broker.permits(&url)
-            {
-                *language.get_or_insert_with(|| language::page(doc))
-            } else {
-                "und"
-            };
-            extension.broker.navigate_with_language(tab_id, &url, lang)
-                || extension.broker.has("webNavigation")
+            extension.broker.navigate(tab_id, &url) || extension.broker.has("webNavigation")
         } else {
             (extension.broker.has("scripting") || extension.broker.has("userScripts"))
                 && extension.broker.permits(&url)

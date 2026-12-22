@@ -74,7 +74,6 @@ impl Jobs {
         ];
         let options = query.as_object().ok_or("Expected a download query")?;
         let mut filters = vec![];
-        let mut regexes = vec![];
         let mut order = vec![];
         let mut terms = vec![];
         let mut limit = 100;
@@ -110,17 +109,6 @@ impl Jobs {
                         order.push((name, field.starts_with('-')));
                     }
                 }
-                "filenameRegex" | "urlRegex" | "finalUrlRegex" => {
-                    let pattern = value
-                        .as_str()
-                        .filter(|v| v.len() <= 4096)
-                        .ok_or("Invalid download regex")?;
-                    let re = regex::RegexBuilder::new(pattern)
-                        .size_limit(1024 * 1024)
-                        .build()
-                        .map_err(|e| e.to_string())?;
-                    regexes.push((key.trim_end_matches("Regex"), re));
-                }
                 field if FIELDS.contains(&field) => filters.push((field, value)),
                 _ => return Err(format!("Unsupported download filter {key}")),
             }
@@ -133,9 +121,6 @@ impl Jobs {
                 size > min
                     && size < max
                     && filters.iter().all(|&(key, v)| item[key] == *v)
-                    && regexes
-                        .iter()
-                        .all(|(k, re)| item[*k].as_str().is_some_and(|text| re.is_match(text)))
                     && terms.iter().all(|(exclude, term)| {
                         ["filename", "url", "finalUrl"].iter().any(|k| {
                             item[*k]
@@ -479,7 +464,7 @@ fn download_filters_sort_limit_and_reject_unknown_erase_conditions() {
             json!({"id":id,"filename":name,"totalBytes":size,"url":"https://example.test/"}),
         );
     }
-    let hits=jobs.search(&json!({"filenameRegex":"[.]txt$","query":["EXAMPLE","-skip"],"totalBytesGreater":10,"orderBy":["-totalBytes"],"limit":1})).unwrap();
+    let hits=jobs.search(&json!({"query":["EXAMPLE","-skip"],"totalBytesGreater":10,"orderBy":["-totalBytes"],"limit":1})).unwrap();
     assert_eq!(hits[0]["id"], 2);
     assert_eq!(hits.len(), 1);
     assert!(jobs.search(&json!({"urlRegex":"("})).is_err());

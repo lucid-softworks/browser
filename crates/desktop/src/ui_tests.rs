@@ -952,6 +952,10 @@ fn extension_sharing_requires_a_native_choice_and_can_be_stopped() {
                 && state.tab().unwrap().snapshot.recording == (expected == "live")
         });
         assert_eq!(ext.action_label().as_deref(), Some(expected));
+        assert_eq!(
+            app.state.tab().unwrap().snapshot.recording,
+            expected == "live"
+        );
         settle(&mut app);
     }
     assert!(app.find("stop-recording").is_none());

@@ -6865,7 +6865,7 @@
       if (__activationTag(this) === "form") { __submitForm(this, submitter || null, true); }
     }); }
     if (typeof el.requestClose !== "function") { def(el, "requestClose", function () { try { this.open = false; this.removeAttribute("open"); } catch (e) {} }); }
-    if (el.tagName === "AUDIO" && globalThis.__installAudioElement) globalThis.__installAudioElement(el);
+    // <audio>/<video>: no media pipeline, so playback methods are accepted (play resolves immediately).
     if (typeof el.play !== "function") { def(el, "play", function () { return Promise.resolve(); }); }
     if (typeof el.pause !== "function") { def(el, "pause", fn); }
     if (typeof el.load !== "function") { def(el, "load", fn); }

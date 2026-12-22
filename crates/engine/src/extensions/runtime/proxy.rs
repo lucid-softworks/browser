@@ -185,10 +185,6 @@ impl Profile {
         all.insert(dir.into(), Arc::downgrade(&profile));
         profile
     }
-    pub(super) fn requires_proxy(&self) -> bool {
-        self.current()
-            .is_some_and(|(_, v)| v.pac.is_some() || !v.routes.is_empty())
-    }
     fn current(&self) -> Option<(String, Arc<Settings>)> {
         self.active
             .lock()

@@ -13,10 +13,7 @@ use std::{
 pub struct HostContext(Arc<Mutex<HostData>>);
 
 struct HostData {
-    muted: Arc<std::sync::atomic::AtomicBool>,
     do_not_track: bool,
-    site_muted: bool,
-    tab_muted: bool,
     execution: crate::ExecutionControl,
     shutdown: bool,
     metrics: (u32, u32, f32),
@@ -37,10 +34,7 @@ impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
             execution: crate::ExecutionControl::default(),
-            muted: Default::default(),
             do_not_track: false,
-            site_muted: false,
-            tab_muted: false,
             shutdown: false,
             metrics: (1200, 780, 2.0),
             dark: false,
@@ -70,27 +64,8 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
-    pub fn set_audio_muted(&self, muted: bool) {
-        let mut state = self.0.lock().unwrap();
-        state.tab_muted = muted;
-        state.muted.store(
-            muted || state.site_muted,
-            std::sync::atomic::Ordering::Relaxed,
-        )
-    }
     pub fn set_do_not_track(&self, enabled: bool) {
         self.0.lock().unwrap().do_not_track = enabled;
-    }
-    pub fn set_site_muted(&self, muted: bool) {
-        let mut state = self.0.lock().unwrap();
-        state.site_muted = muted;
-        state.muted.store(
-            muted || state.tab_muted,
-            std::sync::atomic::Ordering::Relaxed,
-        )
-    }
-    pub(crate) fn audio_mute_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.0.lock().unwrap().muted.clone()
     }
     /// A child document shares browser settings and cancellation, but owns its viewport and outputs.
     pub(crate) fn child_viewport(&self, width: u32, height: u32) -> Self {

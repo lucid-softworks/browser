@@ -14,7 +14,6 @@ struct Server {
     manual: ureq::Agent,
     host: String,
     port: u16,
-    http: bool,
 }
 pub(super) struct Active {
     pub agent: ureq::Agent,
@@ -27,7 +26,7 @@ impl Active {
     pub fn authenticate(&mut self, tunnel: bool, realm: &str) -> Result<(), String> {
         use base64::Engine as _;
         let denied = || "Proxy authentication failed".to_owned();
-        if self.challenged || !self.server.http {
+        if self.challenged {
             return Err(denied());
         }
         self.challenged = true;
@@ -75,7 +74,7 @@ impl Drop for Restore {
 }
 impl ProxyRoute {
     pub fn new(scheme: &str, host: &str, port: u16) -> Result<Self, String> {
-        if !matches!(scheme, "http" | "socks4" | "socks5")
+        if scheme != "http"
             || port == 0
             || host.is_empty()
             || !host
@@ -98,7 +97,6 @@ impl ProxyRoute {
                 manual: builder().redirects(0).build(),
                 host: host.into(),
                 port,
-                http: scheme == "http",
             })],
             auth: None,
         })

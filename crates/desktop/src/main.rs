@@ -12,7 +12,6 @@ mod ui;
 mod worker;
 
 fn main() {
-    engine::enable_audio_output();
     #[cfg(target_os = "linux")]
     system::register();
     rune::set_app_id("com.lucidsoftworks.browser");

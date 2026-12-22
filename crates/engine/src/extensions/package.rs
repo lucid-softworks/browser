@@ -1,10 +1,11 @@
 //! Directory and archive boundary. ZIP members are never extracted to disk.
+mod archive;
+use archive::Archive;
 use ring::{digest, signature};
 use std::{
     fs,
-    io::{Cursor, Read},
+    io::Read,
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
 
 const LIMIT: u64 = 32 * 1024 * 1024;
@@ -13,7 +14,7 @@ pub(super) struct Package {
     pub id: String,
     pub signed: bool,
     root: PathBuf,
-    archive: Option<zip::ZipArchive<Cursor<Arc<[u8]>>>>,
+    archive: Option<Archive>,
 }
 
 fn hash(data: &[u8]) -> [u8; 16] {
@@ -55,12 +56,7 @@ impl Package {
                 }
                 &bytes[..]
             };
-            let reader = zip::ZipArchive::new(Cursor::new(Arc::<[u8]>::from(zip)))
-                .map_err(|e| e.to_string())?;
-            if reader.len() > 16384 {
-                return Err("too many package entries".into());
-            }
-            archive = Some(reader);
+            archive = Some(Archive::parse(zip).ok_or("Invalid or unsupported ZIP archive")?);
         }
         let id = key
             .iter()
@@ -88,7 +84,7 @@ impl Package {
             if locale != default
                 && !self.archive.as_ref().map_or_else(
                     || self.root.join(&name).is_file(),
-                    |zip| zip.index_for_name(&name).is_some(),
+                    |zip| zip.contains(&name),
                 )
             {
                 continue;
@@ -182,17 +178,8 @@ impl Package {
         {
             return Err(format!("invalid extension path: {name}"));
         }
-        let mut text = Vec::new();
-        let mut read = |reader: &mut dyn Read| {
-            reader
-                .take(*remaining + 1)
-                .read_to_end(&mut text)
-                .map_err(|e| format!("{name}: {e}"))
-        };
-        if let Some(archive) = &self.archive {
-            let mut archive = archive.clone();
-            let mut entry = archive.by_name(name).map_err(|e| format!("{name}: {e}"))?;
-            read(&mut entry)?;
+        let text = if let Some(archive) = &self.archive {
+            archive.read(name, *remaining)?
         } else {
             let path = self
                 .root
@@ -202,8 +189,12 @@ impl Package {
             if !path.starts_with(&self.root) || !path.is_file() {
                 return Err(format!("not a file inside the extension: {name}"));
             }
-            read(&mut fs::File::open(path).map_err(|e| e.to_string())?)?;
-        }
+            let mut data = Vec::new();
+            fs::File::open(path)
+                .and_then(|file| file.take(*remaining + 1).read_to_end(&mut data))
+                .map_err(|e| e.to_string())?;
+            data
+        };
         *remaining = remaining
             .checked_sub(text.len() as u64)
             .ok_or("extension sources exceed 32 MiB")?;
@@ -342,14 +333,58 @@ mod tests {
     }
 
     fn archive(version: &str) -> Vec<u8> {
-        let mut builder = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        builder.start_file("manifest.json", opts).unwrap();
-        builder.write_all(r#"{"name":"Archive","version":"VERSION","manifest_version":3,"content_scripts":[{"matches":["<all_urls>"],"js":["dir/a.js"]}]}"#.replace("VERSION",version).as_bytes()).unwrap();
-        builder.start_file("dir/a.js", opts).unwrap();
-        builder.write_all(b"document.title='Loaded'").unwrap();
-        builder.finish().unwrap().into_inner()
+        let manifest = format!(
+            r#"{{"name":"Archive","version":"{version}","manifest_version":3,"content_scripts":[{{"matches":["<all_urls>"],"js":["dir/a.js"]}}]}}"#
+        );
+        let mut files = Vec::new();
+        let mut directory = Vec::new();
+        for (name, source) in [
+            ("manifest.json", manifest.as_bytes()),
+            ("dir/a.js", b"document.title='Loaded'".as_slice()),
+        ] {
+            let mut compressor =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            compressor.write_all(source).unwrap();
+            let data = compressor.finish().unwrap();
+            let mut common = [0u8; 26];
+            common[0] = 20;
+            common[4] = 8;
+            common[10..14].copy_from_slice(&crc32fast::hash(source).to_le_bytes());
+            common[14..18].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            common[18..22].copy_from_slice(&(source.len() as u32).to_le_bytes());
+            common[22] = name.len() as u8;
+            directory.extend_from_slice(b"PK\x01\x02\x14\0");
+            directory.extend(common);
+            directory.extend([0; 10]);
+            directory.extend((files.len() as u32).to_le_bytes());
+            directory.extend(name.as_bytes());
+            files.extend_from_slice(b"PK\x03\x04");
+            files.extend(common);
+            files.extend(name.as_bytes());
+            files.extend(data);
+        }
+        let offset = files.len() as u32;
+        files.extend_from_slice(&directory);
+        files.extend_from_slice(b"PK\x05\x06\0\0\0\0\x02\0\x02\0");
+        files.extend((directory.len() as u32).to_le_bytes());
+        files.extend(offset.to_le_bytes());
+        files.extend([0; 2]);
+        files
+    }
+
+    #[test]
+    fn archive_rejects_truncation_corruption_and_oversized_reads() {
+        let mut bytes = archive("1");
+        for end in 0..bytes.len() {
+            assert!(Archive::parse(&bytes[..end]).is_none());
+        }
+        let zip = Archive::parse(&bytes).unwrap();
+        assert!(zip.read("manifest.json", 10).is_err());
+        bytes[30 + "manifest.json".len()] ^= 0xff;
+        assert!(Archive::parse(&bytes)
+            .unwrap()
+            .read("manifest.json", 1024)
+            .is_err());
     }
 
     #[test]

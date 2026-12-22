@@ -81,7 +81,6 @@
   const locale = navigator.language;
   chrome.i18n = {
     getUILanguage: () => locale,
-    detectLanguage:(text,cb)=>api("detectLanguage",{text},cb),
     getMessage(name, substitutions = []) {
       if (name === "@@extension_id") return runtime.id;
       if (name === "@@ui_locale") return locale.replace("-", "_");
@@ -217,7 +216,7 @@
     const token = ++next;
     return result(new Promise((resolve, reject) => {
       call(op, {...args, token});
-      pending.set(token, {resolve, reject,peer:op==="rtc"?args.peer:undefined});
+      pending.set(token, {resolve, reject});
     }), cb);
   }
   runtime.getPlatformInfo = cb => result(Promise.resolve({...config.platform}), cb);
@@ -264,9 +263,7 @@
     }
   }
   const statusChanged = event();
-  const peerMedia={};
-  const handlePeer=config.rtc?installPeers(call,send,peerMedia):null;
-  if (config.video || config.rtc) {
+  if (config.video) {
     const streams = new Map();
     class VideoFrame {
       constructor(frame,init) {
@@ -482,12 +479,6 @@
         });
       }
     }
-    peerMedia.pull=pullFrame;
-    peerMedia.remote=kind=>{
-      const track=new MediaStreamTrack("remote-"+(++serial),{frameRate:10},{},kind);
-      track.label="Remote "+kind;
-      return {track,stream:new MediaStream([track]),source:frameSource(track)};
-    };
     class MediaStreamTrackProcessor {
       constructor({track}) {
         if (!(track instanceof MediaStreamTrack)) throw TypeError("Expected a capture track");
@@ -513,25 +504,21 @@
     }
     class MediaRecorder extends EventTarget {
       static isTypeSupported(type) {
-        return type==="" || /^(?:audio\/webm(?:\s*;\s*codecs\s*=\s*"?opus"?)?|video\/webm(?:\s*;\s*codecs\s*=\s*"?av1(?:,\s*opus)?"?)?)$/i.test(type);
+        return type==="" || /^video\/webm(?:\s*;\s*codecs\s*=\s*"?av1"?)?$/i.test(type);
       }
       constructor(stream,options={}) {
         super();
         if(!(stream instanceof MediaStream))throw TypeError("Expected a capture stream");
-        this.video=stream.getVideoTracks()[0];this.audio=stream.getAudioTracks()[0];
-        const mime=options.mimeType||"";
-        if(!MediaRecorder.isTypeSupported(mime)||(mime&&/^video/i.test(mime)!==!!this.video)||
-           (/opus/i.test(mime)&&!this.audio))throw new DOMException("Incompatible WebM format","NotSupportedError");
+        this.video=stream.getVideoTracks()[0];
+        if(!MediaRecorder.isTypeSupported(options.mimeType||"")||!this.video||stream.getAudioTracks().length)
+          throw new DOMException("Only AV1 video recording is supported","NotSupportedError");
         this.stream=stream;
-        this.mimeType=this.video?"video/webm;codecs=av1"+(this.audio?",opus":""):"audio/webm;codecs=opus";
-        this.state="inactive";this.audioBitsPerSecond=this.audio?64000:0;
+        this.mimeType="video/webm;codecs=av1";
+        this.state="inactive";this.audioBitsPerSecond=0;
         this.onstart=this.onstop=this.ondataavailable=this.onpause=this.onresume=this.onerror=null;
         for(const track of stream.getTracks()){
           const check=()=>{
             if(!stream.active)this.stop();
-            else if(track===this.video&&this.state==="recording"&&this.run.first&&this.audio?.readyState==="live"){
-              this.captureAudio(this.run);
-            }
           };
           track.addEventListener("ended",check);
           track.addEventListener("inactive",check);
@@ -547,7 +534,6 @@
       }
       begin(run){
         if(this.video?.readyState==="live")this.capture(run);
-        if(this.audio?.readyState==="live"&&(this.video?.readyState!=="live"||!run.first))this.captureAudio(run);
       }
       append(run,encoded){
         const raw=atob(encoded),bytes=new Uint8Array(raw.length);
@@ -555,23 +541,6 @@
         run.parts.push(bytes);
         run.bytes+=bytes.length;
         if(run.time-run.offset>=run.slice||run.bytes>=4*1024*1024)this.requestData();
-      }
-      async captureAudio(run){
-        try{
-          while(this.run===run&&this.state==="recording"&&this.audio.readyState==="live"){
-            const frame=await pullFrame(this.audio);
-            if(this.run!==run||this.state!=="recording"||this.audio.readyState!=="live")return;
-            if(run.audioStart===undefined)run.audioStart=frame.timestamp;
-            const time=Math.max(0,Math.round((frame.timestamp-run.audioStart-run.pausedUs)/1000));
-            const encoded=call("video",{method:"encodeAudio",recorder:run.id,streamId:this.audio.key,pcm:frame.pcm,
-              first:!run.hasAudio,audioOnly:run.first,time});
-            run.hasAudio=true;run.time=Math.max(time,run.time);
-            this.append(run,encoded);
-          }
-        }catch(error){
-          if(this.run!==run||this.audio.readyState==="ended")return;
-          this.dispatchEvent(Object.assign(new Event("error"),{error}));this.stop();
-        }
       }
       async capture(run) {
         const track = this.video;
@@ -585,12 +554,10 @@
               run.start = frame.timestamp;
             }
             run.time = Math.max(run.time, Math.round((frame.timestamp - run.start - run.pausedUs)/1000));
-            const encoded = call("encodeVideo", {...frame, first:run.first, time:run.time,audio:!!this.audio,
+            const encoded = call("encodeVideo", {...frame, first:run.first, time:run.time,
               outputWidth:run.width, outputHeight:run.height});
-            const startAudio=run.first && this.audio;
             run.first = false;
             this.append(run,encoded);
-            if(startAudio)this.captureAudio(run);
           }
         } catch (error) {
           if (this.run !== run || track.readyState==="ended") return;
@@ -613,7 +580,7 @@
         if (this.state === "recording") return;
         this.state = "recording";
         const run = this.run = {...this.run};
-        if (!run.first || run.hasAudio) run.pausedUs += Math.max(0, Date.now()-run.pausedAt)*1000;
+        if (!run.first) run.pausedUs += Math.max(0, Date.now()-run.pausedAt)*1000;
         Promise.resolve().then(() => this.dispatchEvent(new Event("resume")));
         this.begin(run);
       }
@@ -631,9 +598,6 @@
       stop() {
         if (this.state === "inactive") return;
         this.requestData();
-        if(this.run.hasAudio){
-          try{call("video",{method:"releaseAudio",recorder:this.run.id,streamId:this.audio.key});}catch(_){}
-        }
         this.state = "inactive";
         this.run = null;
         Promise.resolve().then(() => this.dispatchEvent(new Event("stop")));
@@ -690,11 +654,9 @@
         const surface = options.video?.displaySurface;
         const sources = surface === "monitor" ? ["screen"] : surface === "window" ? ["window"]
           : surface === "browser" ? ["tab"] : ["tab","window","screen"];
-        if(options.audio)sources.push("audio");
         const key = await send("chooseMedia", {request:++chooser, sources});
         if (!key) throw new DOMException("Sharing cancelled", "NotAllowedError");
-        return consume(key, typeof options.video === "object" ? options.video : {},
-          !!options.audio && call("video",{method:"canAudio",streamId:key}));
+        return consume(key,typeof options.video==="object"?options.video:{});
       };
     }
     if(config.tabCapture)chrome.tabCapture={
@@ -702,7 +664,7 @@
       getCapturedTabs:cb=>api("video",{method:"list"},cb),
       getMediaStreamId:(options,cb)=>typeof options==="function"?api("video",{method:"reserve"},options):api("video",{...options,method:"reserve"},cb),
       capture:(options,cb)=>result((async()=>{
-        if(!options.video&&!options.audio)throw Error("Request audio or video");
+        if(!options.video||options.audio)throw Error("Only video capture is supported");
         const key=await api("video",{method:"reserve"});
         return consume(key,options.videoConstraints?.mandatory,!!options.audio,!!options.video);
       })(),cb)
@@ -812,7 +774,7 @@
     }
     if(has("contentSettings")){
       chrome.contentSettings={};
-      for(const kind of ["javascript","images","sound"]){
+      for(const kind of ["javascript","images"]){
         const area=chrome.contentSettings[kind]={};
         for(const method of ["get","set","clear"])
           area[method]=(details,cb)=>api("contentSetting",{kind,method,details},cb);
@@ -867,7 +829,7 @@
     }
     if (has("offscreen")) {
       chrome.offscreen = {
-        Reason: {WEB_RTC:"WEB_RTC",AUDIO_PLAYBACK:"AUDIO_PLAYBACK",USER_MEDIA:"USER_MEDIA",DISPLAY_MEDIA:"DISPLAY_MEDIA",BLOBS:"BLOBS",WORKERS:"WORKERS",DOM_PARSER:"DOM_PARSER", DOM_SCRAPING:"DOM_SCRAPING", LOCAL_STORAGE:"LOCAL_STORAGE", TESTING:"TESTING"},
+        Reason: {USER_MEDIA:"USER_MEDIA",DISPLAY_MEDIA:"DISPLAY_MEDIA",BLOBS:"BLOBS",WORKERS:"WORKERS",DOM_PARSER:"DOM_PARSER", DOM_SCRAPING:"DOM_SCRAPING", LOCAL_STORAGE:"LOCAL_STORAGE", TESTING:"TESTING"},
         createDocument: options => send("offscreen", {...options, method:"createDocument"}),
         hasDocument: () => api("offscreen", {method:"hasDocument"}),
         closeDocument: () => send("offscreen", {method:"closeDocument"})
@@ -1156,7 +1118,6 @@
       };
     }
     chrome.tabs = {
-      detectLanguage:(tabId,cb)=>typeof tabId==="function"?api("tabLanguage",{},tabId):api("tabLanguage",{tabId},cb),
       group: (args,cb)=>send("tabGroup",{...args,tabIds:Array.isArray(args.tabIds)?args.tabIds:[args.tabIds]},cb),
       ungroup: (ids,cb)=>send("tabUngroup",{tabIds:Array.isArray(ids)?ids:[ids]},cb),
       onZoomChange:event(),
@@ -1326,13 +1287,6 @@
   globalThis.__extensionEvent = function (json) {
     const e = JSON.parse(json);
     switch (e.type) {
-      case "rtc":
-        if(e.data.kind==="failed"){
-          for(const [token,item] of pending)if(item.peer===e.peer){
-            pending.delete(token);item.reject(Error(e.data.error||"Peer failed"));
-          }
-        }
-        return handlePeer(e);
       case "connect": {
         const port = makePort(e.request, e.name, e.sender);
         const listener = e.userScript ? runtime.onUserScriptConnect : e.external ? runtime.onConnectExternal : runtime.onConnect;

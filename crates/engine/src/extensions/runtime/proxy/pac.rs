@@ -199,8 +199,6 @@ impl Script {
         let (kind, server) = first.split_once(' ').ok_or("Invalid PAC response")?;
         let scheme = match kind.to_ascii_uppercase().as_str() {
             "PROXY" | "HTTP" => "http",
-            "SOCKS" | "SOCKS4" => "socks4",
-            "SOCKS5" => "socks5",
             _ => return Err("Unsupported PAC route".into()),
         };
         let (host, port) = server.trim().rsplit_once(':').ok_or("Missing proxy port")?;

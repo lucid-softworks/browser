@@ -468,6 +468,9 @@ impl Tab {
                 Ok(Message::Command(Command::Close))
                 | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Message::Barrier(reply)) => {
+                    // A headless barrier resets the regular tick deadline. Service captures
+                    // here too so repeated synchronization cannot starve a pending frame.
+                    self.engine.tick_extension_captures(self.active);
                     self.engine.tick();
                     self.follow_page_navigation();
                     self.publish(true);
