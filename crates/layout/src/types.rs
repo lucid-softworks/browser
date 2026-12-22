@@ -86,6 +86,7 @@ pub struct PaintStyle {
     pub is_iframe: bool,
     /// Draw an underline under text runs (`text-decoration: underline`).
     pub underline: bool,
+    pub underline_style: style::UnderlineStyle,
     /// Draw a strike-through line over text runs (`text-decoration: line-through`).
     pub line_through: bool,
     /// Draw an overline above text runs (`text-decoration: overline`).
@@ -169,6 +170,7 @@ impl Default for PaintStyle {
             is_button: false,
             is_iframe: false,
             underline: false,
+            underline_style: Default::default(),
             line_through: false,
             overline: false,
             vertical_align: style::VerticalAlign::Baseline,

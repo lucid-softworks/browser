@@ -935,6 +935,14 @@ pub(crate) fn compute_element_style<'a>(
         visibility: parent.visibility,
         list_style_type: parent.list_style_type,
         underline: parent.underline,
+        underline_style: if parent.underline {
+            parent.underline_style
+        } else {
+            UnderlineStyle {
+                offset: parent.underline_style.offset,
+                ..Default::default()
+            }
+        },
         line_through: parent.line_through,
         overline: parent.overline,
         // `vertical-align` is not inherited; each box starts at the baseline.

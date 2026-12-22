@@ -112,6 +112,7 @@ impl Default for ComputedStyle {
             visibility: Visibility::Visible,
             list_style_type: ListStyleType::Disc,
             underline: false,
+            underline_style: Default::default(),
             line_through: false,
             overline: false,
             vertical_align: VerticalAlign::Baseline,
