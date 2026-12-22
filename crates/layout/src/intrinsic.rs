@@ -20,6 +20,9 @@ pub(crate) fn intrinsic_width(
             return cs.contain_intrinsic_width.unwrap_or(0.0) + p.left + p.right + b.left + b.right;
         }
     }
+    if matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+        return boxx.dimensions.border_box().width;
+    }
     if let Some(w) = explicit_width(boxx, styles) {
         let p = boxx.dimensions.padding;
         let b = boxx.dimensions.border;

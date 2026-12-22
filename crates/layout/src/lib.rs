@@ -1510,6 +1510,36 @@ mod tests {
     }
 
     #[test]
+    fn flex_button_centers_text_and_intrinsic_icon_as_separate_items() {
+        let mut doc = dom::Document::new();
+        let link = doc.append_element(doc.root(), "a");
+        set_attr(&mut doc,link,"style","display:flex;width:120px;height:40px;justify-content:center;align-items:center;gap:10px;font-size:10px");
+        doc.append_child(link, dom::NodeData::Text(" ".into()));
+        let icon = doc.append_element(link, "svg");
+        doc.append_child(link, dom::NodeData::Text("Quickstart".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(
+            &doc,
+            &styles,
+            400.,
+            300.,
+            &Stub,
+            &HashMap::from([(icon, (20., 20.))]),
+            None,
+        );
+        let link = find_box(&tree, &|b| b.node == Some(link)).unwrap();
+        assert_eq!(link.children.len(), 2);
+        let image = link.children[0].dimensions.content;
+        assert_eq!(
+            (image.x, image.y, image.width, image.height),
+            (15., 10., 20., 20.)
+        );
+        let label = collect_text_box_list(link)[0].dimensions.content;
+        assert!((label.x - 45.).abs() < 0.01);
+        assert!((label.width - 60.).abs() < 0.01);
+    }
+
+    #[test]
     fn flex_align_items_center_centers_cross_axis() {
         let mut doc = dom::Document::new();
         let root = doc.root();
