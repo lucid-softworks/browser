@@ -101,7 +101,22 @@ pub(crate) fn layout_inline_children(
         } else {
             avail
         };
-        if !cur.is_empty() && cursor_x + space_w + w > line_avail {
+        // Preserved spaces hang at the end of a pre-wrap line. Only
+        // break after the space run, even across inline element boundaries.
+        let can_wrap = match &item {
+            InlineItem::Word { text, style, .. }
+                if style.white_space == style::WhiteSpace::PreWrap =>
+            {
+                !text.starts_with([' ', '\t'])
+                    && match cur.last() {
+                        Some((InlineItem::Word { text, .. }, _)) => text.ends_with([' ', '\t']),
+                        _ => true,
+                    }
+            }
+            InlineItem::Word { style, .. } => style.white_space != style::WhiteSpace::Pre,
+            _ => true,
+        };
+        if can_wrap && !cur.is_empty() && cursor_x + space_w + w > line_avail {
             lines.push(PlacedLine {
                 items: std::mem::take(&mut cur),
                 width: cursor_x,
@@ -515,8 +530,25 @@ pub(crate) fn collect_inline_items(
                 // Carry the source text box's DOM node onto each word so emitted line `Text`
                 // boxes can be traced back to their element for hit-testing.
                 let node = child.node;
-                if child.style.white_space.preserves_spaces() {
-                    // `white-space: pre`/`pre-wrap`: the run is atomic — spaces are PRESERVED (no
+                if child.style.white_space == style::WhiteSpace::PreWrap {
+                    // Keep whitespace as real text for painting and selection.
+                    // Newlines are already explicit breaks from the box builder.
+                    let mut rest = text.as_str();
+                    while !rest.is_empty() {
+                        let space = rest.starts_with([' ', '\t']);
+                        let end = rest
+                            .find(|c| matches!(c, ' ' | '\t') != space)
+                            .unwrap_or(rest.len());
+                        out.push(InlineItem::Word {
+                            text: rest[..end].to_owned(),
+                            style: child.style.clone(),
+                            node,
+                            leads_space: false,
+                        });
+                        rest = &rest[end..];
+                    }
+                } else if child.style.white_space.preserves_spaces() {
+                    // `white-space: pre`: the run is atomic — spaces are PRESERVED (no
                     // split) and no inter-word space precedes it (its spaces are inside `text`).
                     // Newlines were already split into separate runs + `LineBreak`s at build time.
                     if !text.is_empty() {

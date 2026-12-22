@@ -360,6 +360,37 @@ mod tests {
     }
 
     #[test]
+    fn pre_wrap_breaks_after_preserved_spaces_across_spans() {
+        let mut doc = dom::Document::new();
+        let pre = doc.append_element(doc.root(), "pre");
+        let span = doc.append_element(pre, "span");
+        doc.append_child(span, dom::NodeData::Text("curl".into()));
+        doc.append_child(pre, dom::NodeData::Text("  abc def".into()));
+        for (mode, lines) in [("pre-wrap", 2), ("pre", 1)] {
+            set_attr(
+                &mut doc,
+                pre,
+                "style",
+                &format!("white-space:{mode};font-size:10px;line-height:12px;width:55px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            let runs = collect_text_box_list(&tree);
+            assert_eq!(
+                runs.iter().map(|b| tb_text(b)).collect::<String>(),
+                "curl  abc def"
+            );
+            assert_eq!(
+                runs.last().unwrap().dimensions.content.y - runs[0].dimensions.content.y,
+                12. * (lines - 1) as f32
+            );
+            if mode == "pre-wrap" {
+                assert_eq!(tb_text(runs.last().unwrap()), "def");
+            }
+        }
+    }
+
+    #[test]
     fn pre_preserves_spaces_and_newline() {
         // body > pre  with text "a   b\nc": 3 spaces preserved, newline → two lines.
         let mut doc = dom::Document::new();
