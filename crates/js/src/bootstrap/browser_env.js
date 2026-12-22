@@ -9177,61 +9177,7 @@
       if (proto) { try { def(proto, k, consts[k]); } catch (e) {} }
     }
   })(NodeCtor.prototype);
-  // hasChildNodes() on the shared Node prototype, so non-element nodes (document, text, comment,
-  // doctype, …) answer it too. Element wrappers install their own faster override in enrichElement.
   def(NodeCtor.prototype, "hasChildNodes", function () { var c = this.childNodes; return !!(c && c.length); });
-  ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode"].forEach(function (name) {
-    Object.defineProperty(NodeCtor.prototype, name, {
-      get: function () {
-        if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this))) {
-          throw new TypeError("Illegal invocation");
-        }
-        var descriptor = Object.getOwnPropertyDescriptor(this, name);
-        return descriptor && descriptor.get ? descriptor.get.call(this) : null;
-      }, configurable: true, enumerable: true
-    });
-  });
-  (function (proto) {
-    function nodeArg(value, method) {
-      if (!value || typeof value.nodeType !== "number") {
-        throw new TypeError("Failed to execute '" + method + "': parameter is not of type 'Node'.");
-      }
-    }
-    function own(self, name, args, fallback) {
-      var descriptor = Object.getOwnPropertyDescriptor(self, name);
-      if (descriptor && typeof descriptor.value === "function" && descriptor.value !== proto[name]) {
-        return descriptor.value.apply(self, args);
-      }
-      return fallback();
-    }
-    def(proto, "insertBefore", function (node, child) {
-      if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertBefore': 2 arguments required."); }
-      nodeArg(node, "insertBefore");
-      if (child !== null && child !== undefined) { nodeArg(child, "insertBefore"); }
-      var self = this, args = arguments;
-      return own(self, "insertBefore", args, function () {
-        throw new globalThis.DOMException("This node type cannot contain children.", "HierarchyRequestError");
-      });
-    });
-    def(proto, "appendChild", function (node) {
-      nodeArg(node, "appendChild"); var self = this, args = arguments;
-      return own(self, "appendChild", args, function () {
-        throw new globalThis.DOMException("This node type cannot contain children.", "HierarchyRequestError");
-      });
-    });
-    def(proto, "replaceChild", function (node, child) {
-      nodeArg(node, "replaceChild"); nodeArg(child, "replaceChild"); var self = this, args = arguments;
-      return own(self, "replaceChild", args, function () {
-        throw new globalThis.DOMException("This node type cannot contain children.", "HierarchyRequestError");
-      });
-    });
-    def(proto, "removeChild", function (child) {
-      nodeArg(child, "removeChild"); var self = this, args = arguments;
-      return own(self, "removeChild", args, function () {
-        throw new globalThis.DOMException("The node is not a child of this node.", "NotFoundError");
-      });
-    });
-  })(NodeCtor.prototype);
   def(globalThis, "EventTarget", function EventTarget() { installEvents(this); });
   var EventTargetCtor = defClass("EventTarget");
   __installEventMethods(EventTargetCtor.prototype, null);
@@ -9278,7 +9224,15 @@
   } catch (e) {}
   defClass("ShadowRoot", globalThis.DocumentFragment);
   defClass("DocumentType", NodeCtor);
-  defClass("Attr", NodeCtor);
+  var AttrCtor = defClass("Attr", NodeCtor);
+  // An Attr lives outside the arena and has no place in the tree.
+  ["parentNode", "parentElement", "firstChild", "lastChild", "previousSibling", "nextSibling"].forEach(function (name) {
+    Object.defineProperty(AttrCtor.prototype, name, { get: function () { return null; }, enumerable: true, configurable: true });
+  });
+  def(AttrCtor.prototype, "cloneNode", function () { return globalThis.__cloneAttr(this); });
+  Object.defineProperty(AttrCtor.prototype, "childNodes", {
+    get: function () { return globalThis.__makeNodeList(function () { return []; }, true); }, enumerable: true, configurable: true
+  });
   var ElementCtor = defClass("Element", NodeCtor);
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
   defClass("SVGElement", ElementCtor);
@@ -9418,6 +9372,18 @@
       def(DocumentCtor.prototype, "lookupPrefix", function () { return null; });
       def(DocumentCtor.prototype, "isDefaultNamespace", function (ns) { return ns == null || ns === ""; });
       def(DocumentCtor.prototype, "createRange", function () { return createRangeForDocument(this); });
+      // It also has no arena node for Node's accessors to read. (Every other kind of document defines
+      // the ones that vary itself.)
+      var __bareDocument = { nodeType: 9, nodeName: "#document", nodeValue: null, textContent: null,
+        parentElement: null, isConnected: true, baseURI: "about:blank" };
+      Object.keys(__bareDocument).forEach(function (name) {
+        Object.defineProperty(DocumentCtor.prototype, name, {
+          get: function () { return __bareDocument[name]; }, enumerable: true, configurable: true
+        });
+      });
+      Object.defineProperty(DocumentCtor.prototype, "childNodes", {
+        get: function () { return globalThis.__makeNodeList(function () { return []; }, true); }, enumerable: true, configurable: true
+      });
       // A bare `new Document()` is an XML document, so it supports the CharacterData factories
       // (including createCDATASection, which an HTML document refuses). Nodes are real arena nodes so
       // they can be inserted into a live tree and traversed.
@@ -11446,7 +11412,9 @@
           var tpl = this, tplNode = tpl.__node;
           var nodeAt = function (cid) { return globalThis.__elFor(cid); };
           var frag = {
-            nodeType: 11,
+            nodeType: 11, nodeName: "#document-fragment", nodeValue: null, isConnected: false,
+            parentNode: null, parentElement: null, previousSibling: null, nextSibling: null,
+            get baseURI() { return document.baseURI; },
             host: tpl,
             get ownerDocument() { return __templateDocFor(tpl); },
             appendChild: function (child) { try { __appendChild(tplNode, child.__node); } catch (e) {} return child; },
@@ -11460,6 +11428,7 @@
             get children() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { a.push(nodeAt(k[i])); } } return a; },
             get firstChild() { var k = __children(tplNode); return k.length ? nodeAt(k[0]) : null; },
             get firstElementChild() { var k = __children(tplNode); for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { return nodeAt(k[i]); } } return null; },
+            get lastElementChild() { var c = this.children; return c.length ? c[c.length - 1] : null; },
             get childElementCount() { var k = __children(tplNode), n = 0; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { n++; } } return n; },
             querySelector: function (s) { try { return tpl.querySelector(s); } catch (e) { return null; } },
             querySelectorAll: function (s) { try { return tpl.querySelectorAll(s); } catch (e) { return []; } },

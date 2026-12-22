@@ -1745,6 +1745,67 @@ mod tests {
     }
 
     #[test]
+    fn node_members_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body><div id=a>x<p id=b></p></div></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var a = document.getElementById("a"), b = document.getElementById("b"), text = a.firstChild;
+                    // A wrapper has nothing of its own for script to see.
+                    r.push(Object.keys(a).length === 0 && Object.keys(text).length === 0);
+                    r.push("getAttribute" in Element.prototype && !("getAttribute" in text));
+                    r.push("data" in CharacterData.prototype && !("data" in a) && "splitText" in Text.prototype);
+                    r.push("querySelector" in DocumentFragment.prototype && !("querySelector" in text));
+                    // Attribute nodes, namespaced attributes and collections stay per element.
+                    a.setAttributeNS("urn:x", "x:k", "1"); a.setAttribute("k", "2");
+                    r.push(a.getAttributeNS("urn:x", "k") === "1" && a.getAttribute("x:k") === "1" && a.getAttribute("k") === "2");
+                    r.push(!b.hasAttribute("k") && b.attributes.length === 1 && a.attributes === a.attributes);
+                    r.push(a.getAttributeNode("k") === a.attributes.k && a.attributes.k.ownerElement === a);
+                    r.push(a.childNodes === a.childNodes && a.childNodes !== b.childNodes && a.children[0] === b);
+                    // Interface methods work on any receiver, and reject what isn't a node.
+                    Node.prototype.appendChild.call(b, document.createTextNode("y"));
+                    r.push(b.textContent === "y" && a.lastChild === b && text.nextSibling === b);
+                    [function () { Node.prototype.nodeType; },
+                     function () { Element.prototype.getAttribute.call({}, "id"); },
+                     function () { Node.prototype.appendChild.call({}, b); },
+                     function () { a.appendChild({}); }].forEach(function (f) {
+                        try { f(); r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    });
+                    // An override on the interface is used, as is one in a custom element class.
+                    var original = Element.prototype.setAttribute;
+                    Element.prototype.setAttribute = function (n, v) { return original.call(this, n, v + "!"); };
+                    b.setAttribute("q", "1"); Element.prototype.setAttribute = original;
+                    r.push(b.getAttribute("q") === "1!");
+                    customElements.define("x-list", class extends HTMLElement { append(v) { this.last = v; } });
+                    var list = document.createElement("x-list"); list.append("item");
+                    r.push(list.last === "item" && list.childNodes.length === 0);
+                    // Nodes outside the arena answer too.
+                    var bare = new Document(), attr = a.getAttributeNode("k");
+                    r.push(bare.nodeType === 9 && bare.childNodes.length === 0);
+                    r.push(attr.parentNode === null && attr.childNodes.length === 0);
+                    var copy = document.importNode(attr);
+                    r.push(copy !== attr && copy.name === "k" && copy.value === "2" && copy.ownerElement === null);
+                    var pi = document.createProcessingInstruction("t", 'a="1"');
+                    r.push(typeof pi.getAttribute === "function" && !("attributes" in pi));
+                    b.setAttributeNS("urn:x", "toString", "1");
+                    r.push(typeof b.attributes.toString === "function");
+                    return r.indexOf(false) + "/" + r.length;
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1/20"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn custom_element_class_can_define_a_reflected_attribute() {
         let doc = html::parse("<html><body></body></html>");
         let (_d, out) = run_with_dom(
