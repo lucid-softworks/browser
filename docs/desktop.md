@@ -109,8 +109,9 @@ Omit this flag during ordinary interactive browsing so the UI never waits for a 
 ## Validation and scope
 
 `.github/workflows/desktop.yml` checks, tests, and builds the desktop package on Windows,
-Linux, Apple Silicon macOS, and Intel macOS. It runs on PRs, every push to `main`, version tags,
-and manual dispatch. Workspace tests and release packaging run in parallel on each platform.
+Linux, Apple Silicon macOS, and Intel macOS. It runs on PRs that change workspace or packaging inputs,
+every push to `main`, version tags and manual dispatch.
+Workspace tests and release packaging run in parallel on each platform.
 Check both jobs before using a build, since an artifact can be uploaded while tests are still
 running. macOS jobs create and verify an app bundle and a drag-to-Applications
 DMG. Windows and Linux jobs upload portable executables.
