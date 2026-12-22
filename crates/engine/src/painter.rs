@@ -565,7 +565,7 @@ pub(crate) fn paint_box_opacity(
             // Draw the run in the same face layout measured it with: the first `font-family` that
             // names a loaded `@font-face`, else the system font. Drawing in the system font instead
             // would mis-render any web-font text (e.g. a fallback face whose 'F' glyph spells PASS).
-            let font = fonts.pick(b.style.font_family.as_deref());
+            let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
             let (dx, dy) = xf.apply(content.x, content.y);
             if dy < clip_bottom {
                 // Scale font size by the affine's average linear magnitude so scale() enlarges text.
@@ -659,13 +659,13 @@ pub(crate) fn paint_box_opacity(
                 }
                 let end_x = draw_run(
                     fb,
-                    font,
+                    &font,
                     s,
                     x,
                     baseline,
                     fs,
                     color,
-                    b.style.bold,
+                    font.synthetic_bold(),
                     b.style.letter_spacing * scale,
                 );
                 let run_w = (end_x - x).max(0.0);
@@ -749,15 +749,16 @@ pub(crate) fn paint_box_opacity(
                     a: ta,
                 };
                 let baseline = dy + fs * 0.8;
+                let font = fonts.pick(b.style.font_family.as_deref(), b.style.font_weight);
                 draw_run(
                     fb,
-                    fonts.pick(b.style.font_family.as_deref()),
+                    &font,
                     s,
                     dx,
                     baseline,
                     fs,
                     color,
-                    b.style.bold,
+                    font.synthetic_bold(),
                     b.style.letter_spacing * scale,
                 );
             }

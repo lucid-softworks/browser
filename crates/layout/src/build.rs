@@ -289,7 +289,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
     PaintStyle {
         color: cs.color,
         font_size: cs.font_size,
-        bold: cs.bold,
+        font_weight: cs.font_weight,
         italic: cs.italic,
         background_color: cs.background_color,
         background_alpha: cs.background_alpha,

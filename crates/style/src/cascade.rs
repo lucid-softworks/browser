@@ -840,7 +840,7 @@ pub(crate) fn compute_element_style<'a>(
         visited_link: false,   // not inherited; set by the forced-colors pass
         font_size: parent.font_size,
         font_family: parent.font_family.clone(),
-        bold: parent.bold,
+        font_weight: parent.font_weight,
         italic: parent.italic,
         text_align: parent.text_align,
         display_none: false, // not inherited

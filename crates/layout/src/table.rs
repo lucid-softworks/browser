@@ -217,7 +217,7 @@ pub(crate) fn cell_min_content_width(boxx: &LayoutBox, measurer: &dyn TextMeasur
                 measurer,
                 token,
                 w.style.font_size,
-                w.style.bold,
+                w.style.font_weight,
                 w.style.letter_spacing,
                 w.style.font_family.as_deref(),
             );

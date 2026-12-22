@@ -1,8 +1,8 @@
-//! A [`paint::GlyphRasterizer`] backed by `fontdue` plus a system TTF.
-//!
-//! `fontdue` is a reused crate (pure-Rust TrueType rasterization). It sits behind the
-//! `GlyphRasterizer` trait so the eventual hand-written rasterizer is a drop-in swap —
-//! nothing outside this file knows fontdue exists.
+//! Font matching, metrics and rasterization. Keep both font libraries behind
+//! the same GlyphRasterizer boundary so layout and painting agree on advances.
+
+mod variable;
+use variable::VariableFont;
 
 use paint::{GlyphBitmap, GlyphRasterizer};
 
@@ -86,23 +86,40 @@ const FALLBACK_CANDIDATES: &[&str] = &[];
 
 /// The shared, lazily-loaded fallback font chain (parsed once for the whole process). Web-font
 /// faces and the system font both consult it for glyphs they lack.
-fn fallback_fonts() -> &'static [fontdue::Font] {
+fn fallback_fonts() -> &'static [Face] {
     use std::sync::OnceLock;
-    static FONTS: OnceLock<Vec<fontdue::Font>> = OnceLock::new();
+    static FONTS: OnceLock<Vec<Face>> = OnceLock::new();
     FONTS.get_or_init(|| {
         FALLBACK_CANDIDATES
             .iter()
             .filter_map(|path| std::fs::read(path).ok())
-            .filter_map(|bytes| {
-                fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
-            })
+            .filter_map(Face::load)
             .collect()
     })
 }
 
+struct Face {
+    base: fontdue::Font,
+    variable: Option<VariableFont>,
+}
+
+impl Face {
+    fn load(bytes: Vec<u8>) -> Option<Self> {
+        let base =
+            fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default()).ok()?;
+        Some(Self {
+            base,
+            variable: VariableFont::new(bytes),
+        })
+    }
+    fn lookup_glyph_index(&self, ch: char) -> u16 {
+        self.base.lookup_glyph_index(ch)
+    }
+}
+
 #[derive(Clone)]
 pub struct SystemFont {
-    font: std::sync::Arc<fontdue::Font>,
+    font: std::sync::Arc<Face>,
 }
 
 /// The set of fonts available while measuring/painting a page: the system fallback face plus any
@@ -119,16 +136,24 @@ pub(crate) struct Fonts<'a> {
 impl<'a> Fonts<'a> {
     /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
     /// names a loaded `@font-face` web font, else the system font.
-    pub(crate) fn pick(&self, family: Option<&str>) -> &'a dyn GlyphRasterizer {
+    pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
         if let Some(list) = family {
             for fam in list.split(',') {
                 let name = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
                 if let Some(face) = self.faces.get(&name) {
-                    return face;
+                    return RunFont {
+                        fallback: face,
+                        web: Some(face),
+                        weight,
+                    };
                 }
             }
         }
-        self.system
+        RunFont {
+            fallback: self.system,
+            web: None,
+            weight,
+        }
     }
 }
 
@@ -139,7 +164,7 @@ impl SystemFont {
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
-            if let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+            if let Some(font) = Face::load(bytes) {
                 return Some(Self {
                     font: std::sync::Arc::new(font),
                 });
@@ -158,17 +183,15 @@ impl SystemFont {
         } else {
             bytes
         };
-        fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
-            .ok()
-            .map(|font| Self {
-                font: std::sync::Arc::new(font),
-            })
+        Face::load(bytes).map(|font| Self {
+            font: std::sync::Arc::new(font),
+        })
     }
 
     /// Pick the font to draw `ch` with: this face if it has the glyph, otherwise the first fallback
     /// font that does (so non-Latin text falls back to a broad-coverage face). Falls back to this
     /// face when nothing has the glyph (it then renders `.notdef`).
-    fn font_for(&self, ch: char) -> &fontdue::Font {
+    fn font_for(&self, ch: char) -> &Face {
         if self.font.lookup_glyph_index(ch) != 0 {
             return &self.font;
         }
@@ -183,7 +206,7 @@ impl SystemFont {
 
 impl GlyphRasterizer for SystemFont {
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
-        let (m, coverage) = self.font_for(ch).rasterize(ch, px);
+        let (m, coverage) = self.font_for(ch).base.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
             return None;
         }
@@ -200,6 +223,40 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn advance(&self, ch: char, px: f32) -> f32 {
-        self.font_for(ch).metrics(ch, px).advance_width
+        self.font_for(ch).base.metrics(ch, px).advance_width
+    }
+}
+
+/// A run borrows its font family. Weight never mutates shared font state.
+pub(crate) struct RunFont<'a> {
+    fallback: &'a dyn GlyphRasterizer,
+    web: Option<&'a SystemFont>,
+    weight: f32,
+}
+
+impl RunFont<'_> {
+    pub(crate) fn synthetic_bold(&self) -> bool {
+        self.weight >= 600. && !self.web.is_some_and(|f| f.font.variable.is_some())
+    }
+
+    fn variable_glyph(&self, ch: char) -> Option<(&VariableFont, u16)> {
+        let face = self.web?.font_for(ch);
+        Some((face.variable.as_ref()?, face.lookup_glyph_index(ch)))
+    }
+}
+
+impl GlyphRasterizer for RunFont<'_> {
+    fn advance(&self, ch: char, px: f32) -> f32 {
+        if let Some((font, id)) = self.variable_glyph(ch) {
+            return font.advance(id, px, self.weight);
+        }
+        self.fallback.advance(ch, px)
+    }
+
+    fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+        if let Some((font, id)) = self.variable_glyph(ch) {
+            return font.rasterize(id, px, self.weight);
+        }
+        self.fallback.rasterize(ch, px)
     }
 }

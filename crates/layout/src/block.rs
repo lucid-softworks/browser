@@ -40,7 +40,7 @@ pub(crate) fn place_marker(
             16.0
         };
         let fam = mb.style.font_family.as_deref();
-        let mw = measurer.text_width(text, fs, mb.style.bold, fam);
+        let mw = measurer.text_width(text, fs, mb.style.font_weight, fam);
         let gap = (fs * 0.5).max(4.0);
         let lh = mb
             .style

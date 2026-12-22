@@ -461,7 +461,7 @@ mod tests {
         let h1 = elem(&doc, |e| e.tag == "h1");
         let s = &map[&h1];
         assert_eq!(s.font_size, 32.0);
-        assert!(s.bold);
+        assert!(s.is_bold());
         assert!(s.display_block);
     }
 
@@ -748,6 +748,46 @@ mod tests {
     }
 
     #[test]
+    fn numeric_and_relative_font_weights() {
+        for (specified, expected) in [
+            ("1", "1"),
+            ("150.25", "150.25"),
+            ("1000", "1000"),
+            ("calc(0)", "1"),
+            ("calc(900 + 300)", "1000"),
+            ("calc(100 + (sign(20cqw - 10px) * 5))", "95"),
+            ("lighter", "400"),
+            ("bolder", "900"),
+            ("inherit", "550"),
+            ("initial", "400"),
+            ("0", "550"),
+            ("1001", "550"),
+            ("calc(500px)", "550"),
+        ] {
+            let s = cs_of(
+                "<div><p>x</p></div>",
+                &format!("div {{width:10px;font-weight:550}} p{{font-weight:{specified}}}"),
+                |e| e.tag == "p",
+            );
+            assert_eq!(s.get_property("font-weight"), expected, "{specified}");
+        }
+        for (parent, lighter, bolder) in [
+            (1., 1., 400.),
+            (349., 100., 400.),
+            (350., 100., 700.),
+            (549., 100., 700.),
+            (550., 400., 900.),
+            (750., 700., 900.),
+            (950., 700., 950.),
+        ] {
+            assert_eq!(parse_font_weight("lighter", parent), Some(lighter));
+            assert_eq!(parse_font_weight("bolder", parent), Some(bolder));
+        }
+        let s = cs_of("<p>x</p>", "p{font: 542.5 20px serif}", |e| e.tag == "p");
+        assert_eq!(s.font_weight, 542.5);
+    }
+
+    #[test]
     fn font_shorthand_prefix_categories_and_math() {
         for prefix in ["bold normal", "normal bold", "normal normal bold normal"] {
             let cs = cs_of(
@@ -755,7 +795,7 @@ mod tests {
                 &format!("div {{ font:{prefix} calc(10px + 2px)/calc(1em + 2px) serif }}"),
                 |e| e.tag == "div",
             );
-            assert!(cs.bold, "{prefix}");
+            assert!(cs.is_bold(), "{prefix}");
             assert_eq!(cs.font_size, 12.0);
             assert_eq!(cs.line_height, Some(14.0));
         }
@@ -783,7 +823,7 @@ mod tests {
                 |e| e.tag == "div",
             );
             assert_eq!(
-                (cs.font_size, cs.line_height, cs.bold, cs.italic),
+                (cs.font_size, cs.line_height, cs.is_bold(), cs.italic),
                 (18.0, Some(36.0), true, true),
                 "{value}"
             );
@@ -816,19 +856,19 @@ mod tests {
         let map = cascade(&doc, &[sheet]);
 
         let a = &map[&elem(&doc, |e| e.id() == Some("a"))];
-        assert_eq!((a.font_size, a.bold, a.italic), (12.0, true, true));
+        assert_eq!((a.font_size, a.is_bold(), a.italic), (12.0, true, true));
 
         // Prefixes in any order, a numeric weight, an unmodelled stretch keyword, `em` size and a
         // percentage line-height all in one; the quoted family keeps its case.
         let b = &map[&elem(&doc, |e| e.id() == Some("b"))];
         assert_eq!(b.font_size, 32.0);
-        assert!(b.bold);
+        assert!(b.is_bold());
         assert_eq!(b.font_family.as_deref(), Some("Some Font, sans-serif"));
         assert_eq!(b.line_height, Some(48.0));
 
         // No prefixes and no line-height: both must come out at their initial values.
         let c = &map[&elem(&doc, |e| e.id() == Some("c"))];
-        assert_eq!((c.bold, c.italic, c.line_height), (false, false, None));
+        assert_eq!((c.is_bold(), c.italic, c.line_height), (false, false, None));
     }
 
     #[test]
@@ -841,7 +881,7 @@ mod tests {
         let doc = html::parse("<html><body><p>t</p></body></html>");
         let map = cascade(&doc, &[sheet]);
         let p = &map[&elem(&doc, |e| e.tag == "p")];
-        assert!(!p.bold, "font shorthand should reset font-weight");
+        assert!(!p.is_bold(), "font shorthand should reset font-weight");
         assert!(!p.italic, "font shorthand should reset font-style");
         assert_eq!(
             p.line_height, None,
@@ -851,7 +891,7 @@ mod tests {
         // A longhand after the shorthand still wins.
         let sheet = css::parse("p { font: 20px serif; font-weight: bold }");
         let map = cascade(&doc, &[sheet]);
-        assert!(map[&elem(&doc, |e| e.tag == "p")].bold);
+        assert!(map[&elem(&doc, |e| e.tag == "p")].is_bold());
     }
 
     #[test]
@@ -873,7 +913,7 @@ mod tests {
             let map = cascade(&doc, &[sheet]);
             let p = &map[&elem(&doc, |e| e.tag == "p")];
             assert_eq!(p.font_size, 30.0, "{bad:?} should not change font-size");
-            assert!(p.bold, "{bad:?} should not reset font-weight");
+            assert!(p.is_bold(), "{bad:?} should not reset font-weight");
         }
     }
 
@@ -1043,7 +1083,7 @@ mod tests {
         assert_eq!(d("col"), Display::TableColumn);
         // <th> defaults: bold + centered + 1px padding (the cells get a little padding).
         let th = map[&elem(&doc, |e| e.tag == "th")].clone();
-        assert!(th.bold, "th should be bold");
+        assert!(th.is_bold(), "th should be bold");
         assert_eq!(th.text_align, TextAlign::Center);
         assert_eq!(th.padding, Edges::all(1.0));
         // getComputedStyle reports the table display string.
@@ -2178,7 +2218,7 @@ mod tests {
         let hero = elem(&doc, |e| e.id() == Some("hero"));
         assert_eq!(map[&hero].color, (10, 11, 12));
         assert_eq!(map[&hero].font_size, 21.0);
-        assert!(map[&hero].bold);
+        assert!(map[&hero].is_bold());
         // <div class="foo">: div.foo doesn't match (needs tag div — it does), wait it's a div
         // so div.foo matches → #0a0b0c too.
         // <span class="bar">: only `*` and `.foo.bar` (no, needs foo) — none color it, so it
@@ -2190,7 +2230,7 @@ mod tests {
 
     fn span_is_bold(map: &HashMap<dom::NodeId, ComputedStyle>, doc: &dom::Document) -> bool {
         let span = elem(doc, |e| e.tag == "span");
-        map[&span].bold
+        map[&span].is_bold()
     }
 
     // ====================================================================================
@@ -2306,7 +2346,7 @@ mod tests {
         let li2 = elem_nth(&doc, 1, |e| e.tag == "li");
         let li3 = elem_nth(&doc, 2, |e| e.tag == "li");
         assert_eq!(map[&li2].color, red()); // nth-child(2)
-        assert!(map[&li1].bold); // first-child
+        assert!(map[&li1].is_bold()); // first-child
         assert!(map[&li3].italic); // last-child
         assert_eq!(map[&li1].letter_spacing, 3.0); // odd → 1
         assert_eq!(map[&li3].letter_spacing, 3.0); // odd → 3
@@ -2333,8 +2373,8 @@ mod tests {
         assert_ne!(map[&paired].color, red());
         let s1 = elem_nth(&doc, 0, |e| e.tag == "span");
         let s2 = elem_nth(&doc, 1, |e| e.tag == "span");
-        assert!(map[&s1].bold);
-        assert!(!map[&s2].bold);
+        assert!(map[&s1].is_bold());
+        assert!(!map[&s2].is_bold());
     }
 
     #[test]
@@ -2360,7 +2400,7 @@ mod tests {
         let dx = elem_nth(&doc, 0, |e| e.attrs.contains_key("data-x"));
         assert_eq!(map[&dx].color, red());
         let inp = elem_nth(&doc, 0, |e| e.tag == "input");
-        assert!(map[&inp].bold);
+        assert!(map[&inp].is_bold());
         let a_https = elem_nth(&doc, 0, |e| e.tag == "a");
         let a_http = elem_nth(&doc, 1, |e| e.tag == "a");
         assert!(map[&a_https].italic);
@@ -2394,7 +2434,7 @@ mod tests {
         assert_ne!(map[&unchecked].color, red());
         assert!(map[&unchecked].italic); // :enabled (no disabled attr)
         let btn = elem_nth(&doc, 0, |e| e.tag == "button");
-        assert!(map[&btn].bold);
+        assert!(map[&btn].is_bold());
     }
 
     #[test]
@@ -2421,13 +2461,13 @@ mod tests {
         // Focus the field.
         set_interaction_state(None, Some(field.0));
         let map = cascade(&doc, std::slice::from_ref(&sheet));
-        assert!(map[&field].bold);
+        assert!(map[&field].is_bold());
 
         // Clear state: neither matches.
         set_interaction_state(None, None);
         let map = cascade(&doc, &[sheet]);
         assert_ne!(map[&btn].color, red());
-        assert!(!map[&field].bold);
+        assert!(!map[&field].is_bold());
     }
 
     #[test]
@@ -2472,7 +2512,7 @@ mod tests {
         let wherec = elem(&doc, |e| e.classes().any(|c| c == "c"));
         assert_eq!(map[&plain].color, red()); // :not(.x) matches a plain div
         assert_ne!(map[&excluded].color, red()); // .x excluded
-        assert!(map[&isa].bold); // :is(.a, .b)
+        assert!(map[&isa].is_bold()); // :is(.a, .b)
         assert!(map[&wherec].italic); // :where(.c)
     }
 

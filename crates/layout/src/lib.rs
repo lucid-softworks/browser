@@ -105,7 +105,7 @@ mod tests {
     /// A stub measurer: each char is `0.6 * px` wide; line height is `1.3 * px`.
     struct Stub;
     impl TextMeasurer for Stub {
-        fn text_width(&self, text: &str, px: f32, _bold: bool, _family: Option<&str>) -> f32 {
+        fn text_width(&self, text: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
             text.chars().count() as f32 * px * 0.6
         }
         fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
@@ -397,7 +397,7 @@ mod tests {
             "newline should drop 'c' to a new line"
         );
         // The first run's width reflects the preserved spaces: "a   b" = 5 chars at 0.6*16.
-        let expected = Stub.text_width("a   b", 16.0, false, None);
+        let expected = Stub.text_width("a   b", 16.0, 400., None);
         assert!(
             (l1.dimensions.content.width - expected).abs() < 0.01,
             "width {} != {}",
@@ -4116,7 +4116,7 @@ mod tests {
             let cell = doc.append_element(tr, cell_tag);
             let mut cs = disp(style::Display::TableCell);
             if cell_tag == "th" {
-                cs.bold = true;
+                cs.font_weight = 700.;
                 cs.text_align = style::TextAlign::Center;
             }
             styles.insert(cell, cs);
@@ -4310,7 +4310,7 @@ mod tests {
         .unwrap();
         // The cell's text run is bold.
         let text = find_box(cell, &|x| matches!(x.content, BoxContent::Text(_))).unwrap();
-        assert!(text.style.bold, "th text should be bold");
+        assert!(text.style.font_weight >= 600., "th text should be bold");
         // Centered: the text run is horizontally centered within the cell content box.
         let cell_box = cell.dimensions.content;
         let tr = text.dimensions.content;
@@ -4343,7 +4343,7 @@ mod tests {
         styles.insert(tr2, disp(style::Display::TableRow));
         let wide = doc.append_element(tr2, "td");
         let mut wcs = disp(style::Display::TableCell);
-        wcs.bold = false;
+        wcs.font_weight = 400.;
         styles.insert(wide, wcs);
         if let dom::NodeData::Element(el) = &mut doc.get_mut(wide).data {
             el.attrs.insert("colspan".into(), "2".into());
