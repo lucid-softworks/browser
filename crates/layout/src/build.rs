@@ -320,6 +320,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.border_radius != 0.0
             || cs.border_radius_pct.is_some()
             || cs.mask_image.is_some()
+            || cs.mask_gradient.is_some()
             || cs.background_image_url.is_some()
         {
             Some(Box::new(PaintExtras {
@@ -330,6 +331,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,
                 mask_image: cs.mask_image.clone(),
+                mask_gradient: cs.mask_gradient.clone(),
                 background_image: cs.background_image_url.as_ref().map(|url| style::BgImage {
                     url: url.clone(),
                     size: cs.background_size,
@@ -378,6 +380,42 @@ pub(crate) fn build_children(
             continue;
         }
         build_box(doc, child, bx, &mut flat);
+    }
+
+    // Each element is a flex item, including inline and replaced elements.
+    // Only consecutive text runs need an anonymous item for line layout.
+    if matches!(
+        styles.get(&parent_id).map(|s| s.display),
+        Some(style::Display::Flex | style::Display::InlineFlex)
+    ) {
+        let mut items = Vec::new();
+        let mut run = Vec::new();
+        let flush = |items: &mut Vec<LayoutBox>, run: &mut Vec<LayoutBox>| {
+            if run.iter().any(|b| match &b.content {
+                BoxContent::Text(t) => {
+                    b.style.white_space.preserves_spaces()
+                        || !t.bytes().all(|c| c.is_ascii_whitespace())
+                }
+                _ => true,
+            }) {
+                let mut item = make_anonymous(std::mem::take(run));
+                item.style.font_size = item.children[0].style.font_size;
+                item.style.line_height = item.children[0].style.line_height;
+                items.push(item);
+            } else {
+                run.clear();
+            }
+        };
+        for child in flat {
+            if matches!(child.content, BoxContent::Text(_) | BoxContent::LineBreak) {
+                run.push(child);
+            } else {
+                flush(&mut items, &mut run);
+                items.push(child);
+            }
+        }
+        flush(&mut items, &mut run);
+        return items;
     }
 
     // Classify each box as block-level for flow purposes. A block-level Image counts as a block;

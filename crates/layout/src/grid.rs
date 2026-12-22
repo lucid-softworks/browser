@@ -221,7 +221,11 @@ pub(crate) fn layout_grid(
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
         let cw = ccs.width.unwrap_or((w - edges_h).max(0.0));
         child.dimensions.content.width = cw;
-        let laid = layout_flex_item_contents(child, ctx, styles, measurer);
+        let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+            child.dimensions.content.height
+        } else {
+            layout_flex_item_contents(child, ctx, styles, measurer)
+        };
         measured_h[p.idx] = laid;
         let mb_top = child.dimensions.margin_box().y;
         first_bl[p.idx] = crate::flex::nth_line_baseline(child, 1, styles).map(|x| x - mb_top);
@@ -234,7 +238,7 @@ pub(crate) fn layout_grid(
     // set, else the tallest measured item (margin-box) in that row.
     let container_h = explicit_height(boxx, styles);
     let placed_rows: Vec<(usize, usize)> = placed.iter().map(|p| (p.row, p.idx)).collect();
-    let row_heights = resolve_row_heights(
+    let mut row_heights = resolve_row_heights(
         &row_tmpl,
         container_h,
         cs.row_gap,
@@ -246,6 +250,26 @@ pub(crate) fn layout_grid(
         &measured_h,
     );
 
+    // Under normal alignment, auto tracks share any remaining block space.
+    if let Some(height) =
+        container_h.filter(|_| matches!(cs.align_content_css.as_str(), "normal" | "stretch"))
+    {
+        let auto = row_tmpl
+            .iter()
+            .filter(|t| matches!(t, style::TrackSize::Auto))
+            .count();
+        if auto > 0 {
+            let spare = (height
+                - row_heights.iter().sum::<f32>()
+                - cs.row_gap * used_rows.saturating_sub(1) as f32)
+                .max(0.);
+            for (track, size) in row_tmpl.iter().zip(row_heights.iter_mut()) {
+                if matches!(track, style::TrackSize::Auto) {
+                    *size += spare / auto as f32;
+                }
+            }
+        }
+    }
     let mut row_y = vec![0.0f32; used_rows + 1];
     for r in 0..used_rows {
         row_y[r + 1] = row_y[r] + row_heights[r] + if r + 1 < used_rows { cs.row_gap } else { 0.0 };
@@ -327,7 +351,16 @@ pub(crate) fn layout_grid(
         let pad = child.dimensions.padding;
         let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
-        let cw = ccs.width.unwrap_or((w - edges_h).max(0.0));
+        let available = (w - edges_h).max(0.);
+        let center = cs.justify_items == "center";
+        let cw = ccs.width.unwrap_or_else(|| {
+            if center {
+                intrinsic_width(child, styles, measurer).min(available)
+            } else {
+                available
+            }
+        });
+        let inline_off = if center { (available - cw) * 0.5 } else { 0. };
         let r = p.row.min(used_rows);
         // Cross-axis size + offset (margin-box top within the cell) per `align-items`/`align-self`.
         // Stretch fills the row; everything else uses the content height and is positioned.
@@ -350,7 +383,7 @@ pub(crate) fn layout_grid(
                 (item_ch, off)
             }
         };
-        let cx = cell_x + m.left + b.left + pad.left;
+        let cx = cell_x + inline_off + m.left + b.left + pad.left;
         let cy = cell_y + cross_off + m.top + b.top + pad.top;
         child.dimensions.content = Rect {
             x: cx,

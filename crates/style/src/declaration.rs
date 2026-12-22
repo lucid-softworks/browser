@@ -1218,6 +1218,21 @@ pub(crate) fn apply_declaration(
         "max-block-size" => "max-height",
         other => other,
     };
+    // Preserve size-dependent expressions until out-of-flow layout has
+    // established the query container. A later ordinary declaration wins.
+    if matches!(
+        prop,
+        "width" | "height" | "left" | "right" | "top" | "bottom"
+    ) {
+        if val.to_ascii_lowercase().contains("cqh") {
+            if eval_with_container_height(val, style.font_size, Some(100.0)).is_none() {
+                return;
+            }
+            style.extra_properties.insert(prop.into(), val.into());
+        } else {
+            style.extra_properties.remove(prop);
+        }
+    }
     const CSS_TEXT_PROPERTIES: &[&str] = &[
         "hanging-punctuation",
         "hyphenate-character",
@@ -1394,6 +1409,12 @@ pub(crate) fn apply_declaration(
                 }
             }
         }
+        "container-type" => {
+            let lower = val.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "size" | "inline-size" | "normal") {
+                style.extra_properties.insert(prop.into(), lower);
+            }
+        }
         "contain" => {
             let lower = val.to_ascii_lowercase();
             let tokens: Vec<&str> = lower.split_whitespace().collect();
@@ -1549,7 +1570,12 @@ pub(crate) fn apply_declaration(
             let v = val.trim();
             if v.eq_ignore_ascii_case("none") {
                 style.mask_image = None;
+                style.mask_gradient = None;
+            } else if let Some(gradient) = parse_gradient(v, current_color, inherited_color) {
+                style.mask_image = None;
+                style.mask_gradient = Some(Box::new(gradient));
             } else if let Some(mut m) = parse_mask(v) {
+                style.mask_gradient = None;
                 // Resolve the (post-`var()`) relative `url(...)` against the *stylesheet's* own base
                 // URL (per CSS), so it's absolute by the time the engine fetches it. `data:` URLs
                 // and already-absolute URLs pass through unchanged; with no base the engine resolves
@@ -1790,6 +1816,41 @@ pub(crate) fn apply_declaration(
                     style.justify_content = j;
                 }
                 style.justify_content_css = computed;
+            }
+        }
+        "place-items" => {
+            // Recognize a single shared position or two independent positions.
+            let v = val.trim();
+            let valid = |a: &str, j: &str| {
+                parse_items_value(a, false, false, false).is_some()
+                    && parse_items_value(j, true, false, true).is_some()
+            };
+            let pair = if valid(v, v) {
+                Some((v, v))
+            } else {
+                v.match_indices(char::is_whitespace)
+                    .map(|(i, _)| (&v[..i], v[i..].trim()))
+                    .find(|(a, j)| valid(a, j))
+            };
+            if let Some((align, justify)) = pair {
+                apply_declaration(
+                    style,
+                    "align-items",
+                    align,
+                    parent,
+                    current_color,
+                    inherited_color,
+                    base,
+                );
+                apply_declaration(
+                    style,
+                    "justify-items",
+                    justify,
+                    parent,
+                    current_color,
+                    inherited_color,
+                    base,
+                );
             }
         }
         "align-items" => {
@@ -2152,6 +2213,13 @@ pub(crate) fn apply_declaration(
         // --- Logical / shorthand insets ---
         "inset" => {
             if let Some(e) = parse_optional_edges_shorthand(val) {
+                for side in ["left", "right", "top", "bottom"] {
+                    style.extra_properties.remove(side);
+                }
+                style.left_spec = InsetValue::Auto;
+                style.right_spec = InsetValue::Auto;
+                style.top_spec = InsetValue::Auto;
+                style.bottom_spec = InsetValue::Auto;
                 style.top = e.top;
                 style.right = e.right;
                 style.bottom = e.bottom;
@@ -2173,27 +2241,35 @@ pub(crate) fn apply_declaration(
 
         // --- Logical padding / margin ---
         "padding-block" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
+            if let Some((a, b)) = parse_padding_pair(val, style.font_size) {
                 style.padding.top = a;
                 style.padding.bottom = b;
             }
         }
         "padding-inline" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
+            if let Some((a, b)) = parse_padding_pair(val, style.font_size) {
                 style.padding.left = a;
                 style.padding.right = b;
             }
         }
-        "margin-block" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
-                style.margin.top = a;
-                style.margin.bottom = b;
+        "margin-block" | "margin-inline" => {
+            let parts = tokenize_paren_aware(val);
+            let (start, end) = match parts.as_slice() {
+                [a] => (a, a),
+                [a, b] => (a, b),
+                _ => return,
+            };
+            if !parts.iter().all(|v| {
+                v.eq_ignore_ascii_case("auto") || parse_length_fs(v, style.font_size).is_some()
+            }) {
+                return;
             }
-        }
-        "margin-inline" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
-                style.margin.left = a;
-                style.margin.right = b;
+            if prop == "margin-inline" {
+                set_margin_side(style, EdgeSide::Left, 3, start);
+                set_margin_side(style, EdgeSide::Right, 1, end);
+            } else {
+                set_margin_side(style, EdgeSide::Top, 0, start);
+                set_margin_side(style, EdgeSide::Bottom, 2, end);
             }
         }
         // Logical margin/padding longhands → physical sides, assuming LTR horizontal-tb (the same

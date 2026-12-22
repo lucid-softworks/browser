@@ -154,7 +154,7 @@ pub struct Engine {
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
-    /// Whether the effective OS appearance is Dark. Pushed by the host (Swift) on launch and on
+    /// Whether the effective OS appearance is Dark. Pushed by the host on launch and on
     /// every Light/Dark toggle; surfaced to page JS (`matchMedia('(prefers-color-scheme: dark)')`)
     /// and the CSS cascade (`@media (prefers-color-scheme)`).
     is_dark: bool,
@@ -433,6 +433,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gradient_masks_composite_nested_descendants() {
+        let path = std::env::temp_dir().join("browser_gradient_masks.html");
+        std::fs::write(&path,"<body style='margin:0;background:white'><div style='width:100px;mask-image:linear-gradient(90deg,#0000 20%,#000 80%)'><div style='height:100px;background:red;-webkit-mask-image:linear-gradient(#0000 20%,#000 80%)'></div></div></body>").unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(100, 100, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        let fb = e.render();
+        let green = |x: usize, y: usize| fb.pixels[y * fb.stride as usize + x * 4 + 1];
+        assert_eq!(green(5, 95), 255);
+        assert_eq!(green(95, 5), 255);
+        assert_eq!(green(95, 95), 0);
+        assert!((180..200).contains(&green(50, 50)));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -3207,6 +3223,17 @@ mod tests {
             !(outside[0] > 200 && outside[1] < 60 && outside[2] < 60),
             "outside must not be red, got {outside:?}"
         );
+    }
+
+    #[test]
+    fn centered_grid_and_stretched_nested_flex_align_children() {
+        let html="<body style='margin:0;background:white'><div style='display:grid;place-items:center;width:44px;height:44px'><div style='width:20px;height:20px;background:red'></div></div><div style='display:flex'><div style='display:flex;width:44px;align-items:center'><div style='width:20px;height:20px;background:blue'></div></div><div style='height:44px;width:20px'></div></div></body>";
+        let e = load_rendered(html, "browser_nested_center.html", 100, 100);
+        assert_eq!(px_at(&e, 12, 12), (255, 0, 0));
+        assert_eq!(px_at(&e, 11, 12), (255, 255, 255));
+        assert_eq!(px_at(&e, 12, 11), (255, 255, 255));
+        assert_eq!(px_at(&e, 4, 55), (255, 255, 255));
+        assert_eq!(px_at(&e, 4, 56), (0, 0, 255));
     }
 
     #[test]

@@ -316,6 +316,13 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
         };
     while i < n {
         let c = chars[i];
+        // Keep escaped combinators and hex terminators inside the compound.
+        if c == '\\' {
+            let start = i;
+            consume_escape(&chars, &mut i)?;
+            cur.extend(&chars[start..i]);
+            continue;
+        }
         if let Some(q) = quote {
             cur.push(c);
             if c == q {
@@ -504,31 +511,28 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
 
     while i < n {
         match chars[i] {
-            '.' => {
+            '.' | '#' => {
+                let is_id = chars[i] == '#';
                 i += 1;
-                let start = i;
+                let mut name = String::new();
                 while i < n && is_name_char(chars[i]) {
-                    i += 1;
+                    if chars[i] == '\\' {
+                        name.push(consume_escape(&chars, &mut i)?);
+                    } else {
+                        name.push(chars[i]);
+                        i += 1;
+                    }
                 }
-                let name: String = chars[start..i].iter().collect();
                 if name.is_empty() {
                     return None;
                 }
-                compound.classes.push(name);
-                spec.b += 1;
-            }
-            '#' => {
-                i += 1;
-                let start = i;
-                while i < n && is_name_char(chars[i]) {
-                    i += 1;
+                if is_id {
+                    compound.ids.push(name);
+                    spec.a += 1;
+                } else {
+                    compound.classes.push(name);
+                    spec.b += 1;
                 }
-                let name: String = chars[start..i].iter().collect();
-                if name.is_empty() {
-                    return None;
-                }
-                compound.ids.push(name);
-                spec.a += 1;
             }
             '[' => {
                 // Read up to the matching ']' (no nested brackets in attribute selectors).
@@ -578,6 +582,10 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     let mut depth = 1i32;
                     let mut k = astart;
                     while k < n && depth > 0 {
+                        if chars[k] == '\\' {
+                            consume_escape(&chars, &mut k)?;
+                            continue;
+                        }
                         match chars[k] {
                             '(' => depth += 1,
                             ')' => {
@@ -645,6 +653,10 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     let mut j = astart;
                     let mut quote: Option<char> = None;
                     while j < n && depth > 0 {
+                        if chars[j] == '\\' {
+                            consume_escape(&chars, &mut j)?;
+                            continue;
+                        }
                         let c = chars[j];
                         if let Some(q) = quote {
                             if c == q {
@@ -764,6 +776,38 @@ pub(crate) fn is_css_ident(s: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
 }
 
+/// Consume one escape, including the optional whitespace terminating a hex escape.
+fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
+    *i += 1;
+    let first = *chars.get(*i)?;
+    if !first.is_ascii_hexdigit() {
+        *i += 1;
+        return match first {
+            '\n' | '\r' | '\x0c' => None,
+            '\0' => Some(char::REPLACEMENT_CHARACTER),
+            c => Some(c),
+        };
+    }
+    let mut code = 0;
+    for _ in 0..6 {
+        let Some(digit) = chars.get(*i).and_then(|c| c.to_digit(16)) else {
+            break;
+        };
+        code = code * 16 + digit;
+        *i += 1;
+    }
+    if chars.get(*i..*i + 2) == Some(&['\r', '\n']) {
+        *i += 2;
+    } else if chars.get(*i).is_some_and(char::is_ascii_whitespace) {
+        *i += 1;
+    }
+    Some(
+        char::from_u32(code)
+            .filter(|&c| c != '\0')
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+    )
+}
+
 /// Decode a CSS identifier that may contain escapes (`\61`, `\ `, …). Returns `None` if the input
 /// isn't a valid identifier (contains a raw delimiter, etc.). Used to normalize pseudo-element
 /// names and functional arguments coming from `getComputedStyle`'s string argument.
@@ -774,30 +818,7 @@ pub(crate) fn decode_css_ident(s: &str) -> Option<String> {
     while i < chars.len() {
         let c = chars[i];
         if c == '\\' {
-            // CSS escape: either a hex sequence (1-6 hex digits, optional trailing whitespace) or
-            // a literal escaped character.
-            if i + 1 >= chars.len() {
-                return None; // trailing backslash
-            }
-            let next = chars[i + 1];
-            if next.is_ascii_hexdigit() {
-                let mut hex = String::new();
-                let mut k = i + 1;
-                while k < chars.len() && hex.len() < 6 && chars[k].is_ascii_hexdigit() {
-                    hex.push(chars[k]);
-                    k += 1;
-                }
-                // One optional whitespace terminates the hex escape.
-                if k < chars.len() && chars[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                let cp = u32::from_str_radix(&hex, 16).ok()?;
-                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                i = k;
-            } else {
-                out.push(next);
-                i += 2;
-            }
+            out.push(consume_escape(&chars, &mut i)?);
         } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
             out.push(c);
             i += 1;
@@ -1086,7 +1107,13 @@ pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
     let mut brk = 0i32;
     let mut par = 0i32;
     let mut quote: Option<char> = None;
-    for c in s.chars() {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            cur.push(c);
+            cur.extend(chars.next());
+            continue;
+        }
         if let Some(q) = quote {
             cur.push(c);
             if c == q {

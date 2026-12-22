@@ -88,6 +88,7 @@ pub fn layout_document(
     // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
     let ctx = Ctx {
         positioned: viewport,
+        query_height: viewport.height,
         viewport,
         scrollport: None,
     };
@@ -1381,6 +1382,38 @@ mod tests {
     }
 
     #[test]
+    fn nested_flex_row_counts_in_flow_siblings_and_gaps() {
+        let mut doc = dom::Document::new();
+        let header = doc.append_element(doc.root(), "header");
+        let nav = doc.append_element(header, "nav");
+        let first = doc.append_element(nav, "div");
+        let overlay = doc.append_element(nav, "div");
+        let last = doc.append_element(nav, "div");
+        set_attr(&mut doc, header, "style", "display:flex");
+        set_attr(
+            &mut doc,
+            nav,
+            "style",
+            "display:flex;gap:20px;padding:0 5px",
+        );
+        set_attr(&mut doc, first, "style", "width:60px;margin-right:4px");
+        set_attr(&mut doc, overlay, "style", "position:absolute;width:500px");
+        set_attr(&mut doc, last, "style", "width:80px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        let rect = |id| {
+            find_box(&tree, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!(rect(nav).width, 164.);
+        assert_eq!(rect(first).width, 60.);
+        assert_eq!(rect(last).x, 89.);
+        assert_eq!(rect(last).width, 80.);
+    }
+
+    #[test]
     fn flex_row_space_between_anchors_first_and_last() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -1479,6 +1512,40 @@ mod tests {
     }
 
     #[test]
+    fn logical_auto_margins_center_in_blocks_and_columns() {
+        for display in ["block", "flex"] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let child = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("display:{display};flex-direction:column;width:400px"),
+            );
+            for (margin, x) in [
+                ("auto", 100.),
+                ("auto 20px", 180.),
+                ("auto; margin-inline:12px", 12.),
+            ] {
+                set_attr(
+                    &mut doc,
+                    child,
+                    "style",
+                    &format!("width:50%;margin-inline:{margin}"),
+                );
+                let styles = style::cascade(&doc, &[]);
+                let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+                let rect = find_box(&tree, &|b| b.node == Some(child))
+                    .unwrap()
+                    .dimensions
+                    .content;
+                assert_eq!((rect.x, rect.width), (x, 200.), "{display} {margin}");
+            }
+        }
+    }
+
+    #[test]
     fn flex_column_stacks_vertically() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -1506,6 +1573,36 @@ mod tests {
         assert!(bbox.dimensions.content.y > abox.dimensions.content.y);
         // b stacks directly below a (a height 30).
         assert!((bbox.dimensions.content.y - (abox.dimensions.content.y + 30.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_button_centers_text_and_intrinsic_icon_as_separate_items() {
+        let mut doc = dom::Document::new();
+        let link = doc.append_element(doc.root(), "a");
+        set_attr(&mut doc,link,"style","display:flex;width:120px;height:40px;justify-content:center;align-items:center;gap:10px;font-size:10px");
+        doc.append_child(link, dom::NodeData::Text(" ".into()));
+        let icon = doc.append_element(link, "svg");
+        doc.append_child(link, dom::NodeData::Text("Quickstart".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(
+            &doc,
+            &styles,
+            400.,
+            300.,
+            &Stub,
+            &HashMap::from([(icon, (20., 20.))]),
+            None,
+        );
+        let link = find_box(&tree, &|b| b.node == Some(link)).unwrap();
+        assert_eq!(link.children.len(), 2);
+        let image = link.children[0].dimensions.content;
+        assert_eq!(
+            (image.x, image.y, image.width, image.height),
+            (15., 10., 20., 20.)
+        );
+        let label = collect_text_box_list(link)[0].dimensions.content;
+        assert!((label.x - 45.).abs() < 0.01);
+        assert!((label.width - 60.).abs() < 0.01);
     }
 
     #[test]
@@ -2305,6 +2402,40 @@ mod tests {
             bb.y,
             pad.y
         );
+    }
+
+    #[test]
+    fn absolute_layer_stretches_and_supplies_container_height() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "section");
+        let layer = doc.append_element(parent, "div");
+        let art = doc.append_element(layer, "div");
+        set_attr(
+            &mut doc,
+            layer,
+            "style",
+            "position:absolute;inset:0;container-type:size",
+        );
+        set_attr(&mut doc,art,"style","position:absolute;height:100%;width:max(100px,150cqh);right:min(0px,100px - 50cqh);bottom:0");
+        for h in [300., 120.] {
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("position:relative;height:{h}px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = |id| {
+                find_box(&tree, &|b| b.node == Some(id))
+                    .unwrap()
+                    .dimensions
+                    .content
+            };
+            assert_eq!(rect(layer).height, h);
+            assert_eq!((rect(art).width, rect(art).height), (h * 1.5, h));
+            assert_eq!(rect(art).x, 800. - h * 1.5 - (100. - 0.5 * h).min(0.));
+        }
     }
 
     #[test]

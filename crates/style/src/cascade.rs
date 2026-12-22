@@ -950,6 +950,7 @@ pub(crate) fn compute_element_style<'a>(
         transform_origin: (0.5, 0.5),
         // `mask-image` is not inherited; each box starts unmasked.
         mask_image: None,
+        mask_gradient: None,
         // `content` only applies to generated pseudo-elements; ordinary elements never carry one.
         content: None,
         before: None,
@@ -1153,10 +1154,9 @@ pub(crate) fn compute_element_style<'a>(
         let mut declared_here: std::collections::HashSet<String> = std::collections::HashSet::new();
         for m in &matches {
             for (prop, val) in m.decls {
-                if let Some(name) = prop.strip_prefix("--") {
-                    let key = format!("--{name}");
-                    declared_here.insert(key.clone());
-                    vars.insert(key, val.clone());
+                if prop.starts_with("--") {
+                    declared_here.insert(prop.clone());
+                    set_custom_property(&mut vars, prop, val);
                 }
             }
         }

@@ -5,8 +5,7 @@ A web browser written from scratch.
 - **Rust** is "the inners": the actual engine — networking, parsing, DOM, style,
   layout, and paint. The engine is **platform-agnostic** and produces an RGBA framebuffer.
 - The **desktop app** (window, URL bar, tabs, event loop) is a shared **Rust / Rune** shell
-  for **Windows, Linux, and macOS**. The original **Swift / AppKit** shell remains available
-  on macOS. Both use the same Rust engine and Lumen JavaScript runtime. The shared desktop
+  for **Windows, Linux, and macOS**. It uses the Rust engine and Lumen JavaScript runtime. The
   app bundles Inter so page text works without a standard system-font installation.
 
 ## Guiding constraint
@@ -68,33 +67,17 @@ Launch `target/release/browser` (`browser.exe` on Windows), or use
 windowing and UI; page content is rendered by our own engine. See
 [desktop setup, headless tooling, and platform details](docs/desktop.md).
 
-### Optional Swift/AppKit shell (macOS)
-
-Run from the repo root:
-
-```sh
-bash scripts/build.sh              # debug: Rust lib + the Swift app
-./swift/.build/debug/Browser       # launch
-
-bash scripts/build.sh release      # optimized, bare executable
-./swift/.build/release/Browser     # launch
-
-bash scripts/build.sh release-app  # optimized + packaged + signed dist/Browser.app
-open dist/Browser.app              # launch
-```
-
 ## Architecture
 
 ```
 URL ─▶ net ─▶ HTML / DOM ─▶ style ─▶ layout ─▶ paint ─▶ RGBA
                                                        ├─▶ desktop (Rune: Windows / Linux / macOS)
-                                                       └─▶ ffi (C ABI) ─▶ Swift / AppKit (macOS)
+                                                       └─▶ ffi (C ABI)
 
 ```
 
 Rust paints an RGBA framebuffer. The shared desktop shell presents it through Rune; its
-page worker owns the engine while the UI remains responsive. The optional Swift shell
-uploads the same framebuffer to an `NSView` via the C ABI. OS and toolkit code stays outside
+page worker owns the engine while the UI remains responsive. OS and toolkit code stays outside
 the platform-agnostic engine.
 
 ### Rust workspace (`crates/`)
@@ -111,10 +94,6 @@ the platform-agnostic engine.
 - `engine` — orchestrates the pipeline; produces the framebuffer
 - `ffi` — C ABI (`staticlib`); `cbindgen` generates `include/browser.h`
 - `desktop` — shared Rune desktop UI and page-worker boundary (`browser-desktop` package)
-
-### Swift app (`swift/`)
-- `CBrowser` — system-library target wrapping `include/browser.h`
-- `Browser` — AppKit app linking `libbrowser_ffi.a`
 
 ## Memory model
 
@@ -184,12 +163,9 @@ Then open a PR that says `Closes #<n>` so it auto-closes on merge.
 
 The app fetches a URL (`http(s)://` or `file://`) through the Rust engine, parses the HTML
 into a DOM with our hand-written tokenizer/tree-builder, runs the page's inline `<script>`
-tags through the embedded JS runtime (capturing `console` output), and paints the page's
-visible text plus a console panel into the framebuffer the AppKit shell blits.
-
-The shell is a **tabbed** browser: a translucent toolbar with SF Symbol back/forward/reload,
-a pill address bar, per-tab engine instances + history, a tab bar with new/close, and
-shortcuts (⌘T/⌘W/⌘1–9, ⌘L, ⌘R, ⌘[ / ⌘]).
+tags through the embedded JS runtime (capturing `console` output), and paints the
+page into an RGBA framebuffer. Rune presents the page and draws the browser controls.
+Each tab has its own engine, history, and console. Press F12 to toggle the console.
 
 Page scripts run with real **DOM bindings** (`document.getElementById`, `textContent`,
 `createElement`/`appendChild`, `document.title`) and browser globals (`window`/`self`/
