@@ -1119,6 +1119,7 @@ dependencies = [
  "net",
  "paint",
  "style",
+ "swash",
  "wurl",
 ]
 

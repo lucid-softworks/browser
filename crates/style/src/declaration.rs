@@ -438,7 +438,7 @@ fn is_font_prefix_keyword(t: &str) -> bool {
             | "expanded"
             | "extra-expanded"
             | "ultra-expanded"
-    ) || t.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n))
+    ) || parse_font_weight(t, 400.).is_some()
 }
 
 /// The longhand values a valid `font` shorthand resolves to.
@@ -447,7 +447,7 @@ struct FontShorthand {
     line_height: Option<f32>,
     line_height_ratio: Option<f32>,
     family: String,
-    bold: bool,
+    weight: f32,
     italic: bool,
 }
 
@@ -462,12 +462,13 @@ fn parse_font_shorthand(
     trimmed: &str,
     lower: &str,
     parent_px: f32,
+    parent_weight: f32,
     used_size: Option<f32>,
 ) -> Option<FontShorthand> {
     let toks = tokens_with_offsets(lower);
     let mut i = 0;
     let mut italic = false;
-    let mut bold = false;
+    let mut weight = 400.;
     // `normal` can fill any unused category; it must not reset an explicit weight/style.
     let mut categories = [false; 4];
     let mut normals = 0;
@@ -484,8 +485,8 @@ fn parse_font_shorthand(
                     0
                 }
                 "small-caps" => 1,
-                _ if parse_font_weight(t).is_some() => {
-                    bold = parse_font_weight(t)?;
+                _ if parse_font_weight(t, parent_weight).is_some() => {
+                    weight = parse_font_weight(t, parent_weight)?;
                     2
                 }
                 _ => 3,
@@ -574,7 +575,7 @@ fn parse_font_shorthand(
         line_height,
         line_height_ratio,
         family: serialize_font_family(family)?,
-        bold,
+        weight,
         italic,
     })
 }
@@ -612,7 +613,7 @@ fn apply_font_shorthand_with_size(
     if lower == "inherit" || lower == "unset" {
         style.font_size = parent.font_size;
         style.font_family = parent.font_family.clone();
-        style.bold = parent.bold;
+        style.font_weight = parent.font_weight;
         style.italic = parent.italic;
         style.line_height_ratio = parent.line_height_ratio;
         style.line_height = parent
@@ -631,17 +632,23 @@ fn apply_font_shorthand_with_size(
     {
         style.font_size = ComputedStyle::default().font_size;
         style.font_family = None;
-        style.bold = false;
+        style.font_weight = 400.;
         style.italic = false;
         style.line_height = None;
         style.line_height_ratio = None;
         return;
     }
 
-    if let Some(f) = parse_font_shorthand(trimmed, &lower, parent.font_size, used_size) {
+    if let Some(f) = parse_font_shorthand(
+        trimmed,
+        &lower,
+        parent.font_size,
+        parent.font_weight,
+        used_size,
+    ) {
         style.font_size = f.size;
         style.font_family = Some(f.family);
-        style.bold = f.bold;
+        style.font_weight = f.weight;
         style.italic = f.italic;
         style.line_height = f.line_height;
         style.line_height_ratio = f.line_height_ratio;
@@ -1648,8 +1655,17 @@ pub(crate) fn apply_declaration(
             }
         }
         "font-weight" => {
-            if let Some(b) = parse_font_weight(val) {
-                style.bold = b
+            let v = resolve_sign_cqw(
+                &val.trim().to_ascii_lowercase(),
+                parent.width,
+                style.font_size,
+            );
+            if let Some(weight) = match v.as_str() {
+                "initial" => Some(400.),
+                "inherit" | "unset" => Some(parent.font_weight),
+                _ => parse_font_weight(&v, parent.font_weight),
+            } {
+                style.font_weight = weight;
             }
         }
         "font-style" => match val.trim().to_ascii_lowercase().as_str() {

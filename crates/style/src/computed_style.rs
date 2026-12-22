@@ -27,7 +27,7 @@ impl Default for ComputedStyle {
             border_is_system: false,
             font_size: 16.0,
             font_family: None,
-            bold: false,
+            font_weight: 400.,
             italic: false,
             text_align: TextAlign::Left,
             display_none: false,
@@ -201,6 +201,11 @@ pub(crate) fn rgba_str((r, g, b): (u8, u8, u8), a: u8) -> String {
 }
 
 impl ComputedStyle {
+    /// Binary fallback for renderers without a variable font.
+    pub fn is_bold(&self) -> bool {
+        self.font_weight >= 600.
+    }
+
     /// Return the *computed* value of CSS property `name` (kebab-case) as the string
     /// [`getComputedStyle`](https://developer.mozilla.org/en-US/docs/Web/API/Window/getComputedStyle)
     /// would return for it, for every field this `ComputedStyle` tracks. Properties this struct does
@@ -515,7 +520,7 @@ impl ComputedStyle {
             // --- typography ---
             "font-family" => self.font_family.clone().unwrap_or_default(),
             "font-size" => px(self.font_size),
-            "font-weight" => if self.bold { "700" } else { "400" }.to_string(),
+            "font-weight" => self.font_weight.to_string(),
             "font-style" => if self.italic { "italic" } else { "normal" }.to_string(),
             // `unicode-bidi` is not modeled beyond its initial value; report the initial keyword.
             "unicode-bidi" => "normal".to_string(),

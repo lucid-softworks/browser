@@ -364,7 +364,8 @@ pub struct ComputedStyle {
     /// The specified `font-family` list, serialized to CSSOM canonical form (quoting normalized).
     /// `None` = the UA/initial default (reported as the empty string). Inherited.
     pub font_family: Option<String>,
-    pub bold: bool,
+    /// Computed CSS weight, independent of the weights installed for the selected family.
+    pub font_weight: f32,
     pub italic: bool,
     pub text_align: TextAlign,
     /// `display: none` hides the element and its subtree. Derived from [`display`](Self::display).

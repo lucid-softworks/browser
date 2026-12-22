@@ -64,7 +64,7 @@ pub struct GridGeometry {
 pub struct PaintStyle {
     pub color: (u8, u8, u8),
     pub font_size: f32,
-    pub bold: bool,
+    pub font_weight: f32,
     pub italic: bool,
     pub background_color: Option<(u8, u8, u8)>,
     /// Background alpha is independent of the opacity of the whole element.
@@ -158,7 +158,7 @@ impl Default for PaintStyle {
         PaintStyle {
             color: (0, 0, 0),
             font_size: 0.0,
-            bold: false,
+            font_weight: 400.,
             italic: false,
             background_color: None,
             background_alpha: 255,
@@ -295,10 +295,10 @@ impl LayoutBox {
 /// How the layout engine measures text. Implemented by the engine over its font so layout
 /// stays decoupled from font rasterization.
 pub trait TextMeasurer {
-    /// Advance width (px) of `text` rendered at `px` size (with optional faux-bold). `family` is the
+    /// Advance width (px) of `text` rendered at `px` size and CSS weight. `family` is the
     /// computed `font-family` list (e.g. `"Ahem"`, `"Arial, sans-serif"`); the measurer selects the
     /// first matching loaded face, falling back to the system font when `None` / unmatched.
-    fn text_width(&self, text: &str, px: f32, bold: bool, family: Option<&str>) -> f32;
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32;
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;
 }

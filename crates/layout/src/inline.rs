@@ -89,10 +89,18 @@ pub(crate) fn layout_inline_children(
             continue;
         }
         let (w, fs, h, leads_space) = item.metrics(measurer);
-        let space_w = if cur.is_empty() || !leads_space {
-            0.0
-        } else {
-            measurer.text_width(" ", fs, false, item.family())
+        // A collapsed space advances the same amount whether the following
+        // word continues this paint run or starts a differently colored span.
+        let space_w = match &item {
+            InlineItem::Word { style, .. } if !cur.is_empty() && leads_space => run_width(
+                measurer,
+                " ",
+                fs,
+                style.font_weight,
+                style.letter_spacing,
+                style.font_family.as_deref(),
+            ),
+            _ => 0.,
         };
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
@@ -282,7 +290,7 @@ pub(crate) fn layout_inline_children(
                     measurer,
                     &tb_text(&tb),
                     measure_fs,
-                    false,
+                    tb.style.font_weight,
                     ls,
                     fam.as_deref(),
                 );
@@ -369,11 +377,11 @@ pub(crate) fn run_width(
     measurer: &dyn TextMeasurer,
     text: &str,
     px: f32,
-    bold: bool,
+    weight: f32,
     letter_spacing: f32,
     family: Option<&str>,
 ) -> f32 {
-    let base = measurer.text_width(text, px, bold, family);
+    let base = measurer.text_width(text, px, weight, family);
     if letter_spacing != 0.0 {
         base + letter_spacing * text.chars().count() as f32
     } else {
@@ -424,14 +432,6 @@ pub(crate) enum InlineItem {
 }
 
 impl InlineItem {
-    /// The computed `font-family` of this item's text (for web-font selection), if it has any.
-    fn family(&self) -> Option<&str> {
-        match self {
-            InlineItem::Word { style, .. } => style.font_family.as_deref(),
-            _ => None,
-        }
-    }
-
     /// Returns (advance_width, font_size, height, leads_with_space). `height` is the item's
     /// preferred line advance: the element's computed `line-height` if set, else the font metric.
     fn metrics(&self, measurer: &dyn TextMeasurer) -> (f32, f32, f32, bool) {
@@ -446,7 +446,7 @@ impl InlineItem {
                     measurer,
                     text,
                     style.font_size,
-                    style.bold,
+                    style.font_weight,
                     style.letter_spacing,
                     style.font_family.as_deref(),
                 );

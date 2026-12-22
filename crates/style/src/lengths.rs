@@ -33,12 +33,17 @@ pub fn eval_with_container_height(
     font_size_px: f32,
     container_height: Option<f32>,
 ) -> Option<f32> {
+    eval_math(value, Some(font_size_px), container_height)
+}
+
+/// A missing font size selects number-only math and rejects dimension tokens.
+fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>) -> Option<f32> {
     let lower = value.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
         chars: &chars,
         pos: 0,
-        font_size: font_size_px,
+        font_size,
         container_height,
     };
     p.skip_ws();
@@ -60,7 +65,7 @@ pub fn eval_with_container_height(
 pub(crate) struct MathParser<'a> {
     chars: &'a [char],
     pos: usize,
-    font_size: f32,
+    font_size: Option<f32>,
     container_height: Option<f32>,
 }
 
@@ -228,11 +233,14 @@ impl<'a> MathParser<'a> {
             self.pos += 1;
         }
         let unit: String = self.chars[unit_start..self.pos].iter().collect();
+        if self.font_size.is_none() && !unit.is_empty() {
+            return None;
+        }
         match unit.as_str() {
             "" => Some(num), // unitless number (multiplier / line-height factor)
             "px" => Some(num),
             "rem" => Some(num * crate::cascade::root_em()),
-            "em" => Some(num * self.font_size),
+            "em" => Some(num * self.font_size?),
             "pt" => Some(num * 4.0 / 3.0),
             "vw" => Some(num * assumed_viewport_width() / 100.0),
             "cqh" => Some(num * self.container_height? / 100.0),
@@ -611,15 +619,24 @@ pub(crate) fn set_border_color(style: &mut ComputedStyle, side: EdgeSide, c: Rgb
         .get_or_insert([Rgba { r, g, b, a: 255 }; 4])[i] = c;
 }
 
-/// Parse a `font-weight` value: `bold` / `bolder` / numeric `>= 600` → true; `normal` /
-/// `lighter` / numeric `< 600` → false; unknown → `None` (leave inherited).
-pub(crate) fn parse_font_weight(val: &str) -> Option<bool> {
-    let v = val.trim().to_ascii_lowercase();
-    match v.as_str() {
-        "bold" | "bolder" => Some(true),
-        "normal" | "lighter" => Some(false),
-        other => other.parse::<u32>().ok().map(|n| n >= 600),
-    }
+/// Resolve CSS Fonts relative weights against the computed parent, before face matching.
+pub(crate) fn parse_font_weight(val: &str, parent: f32) -> Option<f32> {
+    let lower = val.trim().to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "normal" => 400.,
+        "bold" => 700.,
+        "bolder" if parent < 350. => 400.,
+        "bolder" if parent < 550. => 700.,
+        "bolder" => parent.max(900.),
+        "lighter" if parent < 550. => parent.min(100.),
+        "lighter" if parent < 750. => 400.,
+        "lighter" => 700.,
+        v if has_math_func(v) => eval_math(v, None, None)?.clamp(1., 1000.),
+        v => v
+            .parse::<f32>()
+            .ok()
+            .filter(|n| (1.0..=1000.).contains(n))?,
+    })
 }
 
 /// The `<absolute-size>` keywords, on the scale browsers converged on with `medium` = 16px.

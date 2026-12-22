@@ -2088,11 +2088,11 @@ mod tests {
         // #x (id) beats h1 (type): red, 24px overrides the UA h1 size.
         assert_eq!(computed[&h1].color, (255, 0, 0));
         assert_eq!(computed[&h1].font_size, 24.0);
-        assert!(computed[&h1].bold); // UA h1 is bold
+        assert!(computed[&h1].is_bold()); // UA h1 is bold
 
         // Inline style on <p>: green + bold.
         assert_eq!(computed[&p].color, (0, 128, 0));
-        assert!(computed[&p].bold);
+        assert!(computed[&p].is_bold());
         assert!(computed[&p].display_block);
     }
 
@@ -2103,9 +2103,9 @@ mod tests {
         // implemented in parallel; we only assert the layout+paint path runs without panicking.
         struct TestMeasurer;
         impl layout::TextMeasurer for TestMeasurer {
-            fn text_width(&self, text: &str, px: f32, bold: bool, _family: Option<&str>) -> f32 {
+            fn text_width(&self, text: &str, px: f32, weight: f32, _family: Option<&str>) -> f32 {
                 let mut w = text.chars().count() as f32 * px * 0.5;
-                if bold {
+                if weight >= 600. {
                     w += text.chars().count() as f32;
                 }
                 w
@@ -2175,7 +2175,7 @@ mod tests {
         // half-opacity pixel is between the gradient and full white.
         struct M;
         impl layout::TextMeasurer for M {
-            fn text_width(&self, t: &str, px: f32, _b: bool, _family: Option<&str>) -> f32 {
+            fn text_width(&self, t: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
                 t.chars().count() as f32 * px * 0.5
             }
             fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
@@ -2253,7 +2253,7 @@ mod tests {
     // A no-op text measurer/font used by the paint render tests below.
     struct TM;
     impl layout::TextMeasurer for TM {
-        fn text_width(&self, t: &str, px: f32, _b: bool, _family: Option<&str>) -> f32 {
+        fn text_width(&self, t: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
             t.chars().count() as f32 * px * 0.5
         }
         fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
@@ -2627,8 +2627,8 @@ mod tests {
                 font: &font,
                 faces: &faces,
             };
-            let plain = m.text_width("abc", 16.0, false, None);
-            let bold = m.text_width("abc", 16.0, true, None);
+            let plain = m.text_width("abc", 16.0, 400., None);
+            let bold = m.text_width("abc", 16.0, 700., None);
             assert!(bold > plain, "bold {bold} should exceed plain {plain}");
             assert_eq!(m.line_height(10.0, None), 13.0);
         }
@@ -2689,7 +2689,7 @@ mod tests {
 
         struct M;
         impl layout::TextMeasurer for M {
-            fn text_width(&self, t: &str, px: f32, _b: bool, _family: Option<&str>) -> f32 {
+            fn text_width(&self, t: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
                 t.chars().count() as f32 * px * 0.5
             }
             fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
