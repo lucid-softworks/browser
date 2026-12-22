@@ -1621,6 +1621,103 @@ mod tests {
     }
 
     #[test]
+    fn reflected_attributes_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+                    var div = document.createElement("div"), td = document.createElement("td");
+                    // Declared once, by the interface that owns them.
+                    r.push(!own(div, "title") && own(HTMLElement.prototype, "title"));
+                    r.push(!own(div, "ariaLabel") && own(Element.prototype, "ariaLabel"));
+                    r.push(!own(td, "colSpan") && own(HTMLTableCellElement.prototype, "colSpan"));
+                    r.push(!("colSpan" in div));
+                    // Each element still reads and writes its own attributes.
+                    var other = document.createElement("td");
+                    td.colSpan = 3; other.title = "t";
+                    r.push(td.getAttribute("colspan") === "3" && other.colSpan === 1 && td.title === "");
+                    // Attributes with their own behaviour keep it.
+                    var input = document.createElement("input");
+                    input.value = "typed"; input.name = "n";
+                    r.push(input.value === "typed" && input.getAttribute("name") === "n");
+                    // The namespace, not the tag name, decides which attributes an element has.
+                    var svgA = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                    r.push(!("title" in svgA) && "tabIndex" in svgA && "ariaLabel" in svgA);
+                    var feFuncR = document.createElementNS("http://www.w3.org/2000/svg", "feFuncR");
+                    r.push(feFuncR instanceof SVGElement && "ariaLabel" in feFuncR);
+                    r.push(!("ariaLabel" in document.createTextNode("x")));
+                    // An attribute has no meaning without an element.
+                    try { HTMLElement.prototype.title; r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    return r.join(",");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true,true,true,true,true,true,true,true,true,true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn image_constructor_returns_an_insertable_img_element() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var img = new Image(3, 4);
+                img.alt = "a"; img.src = "x.png";
+                document.body.appendChild(img);
+                [img.tagName, img instanceof HTMLImageElement, Image.prototype === HTMLImageElement.prototype,
+                 img.width, img.height, img.src, new Image().complete, img.complete,
+                 document.body.innerHTML].join("|");
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                "IMG|true|true|3|4|https://example.com/x.png|true|false|\
+                 <img width=\"3\" height=\"4\" alt=\"a\" src=\"x.png\">"
+            ),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn custom_element_class_can_define_a_reflected_attribute() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                customElements.define("x-card", class extends HTMLElement {
+                    get title() { return "card:" + (this.getAttribute("title") || ""); }
+                    set title(v) { this.setAttribute("title", v + "!"); }
+                });
+                var card = document.createElement("x-card");
+                card.title = "a";
+                card.title + "|" + card.getAttribute("title");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("card:a!|a!"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn aria_element_reflection_single_and_array() {
         // ARIA element reflection: ariaActiveDescendantElement (single Element) and the
         // FrozenArray<Element> family. Covers content-attribute fallback, IDL set emptying the

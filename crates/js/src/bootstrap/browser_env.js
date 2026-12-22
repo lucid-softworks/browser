@@ -4960,10 +4960,6 @@
   // wrapper keeps all its own (native) accessors/methods; we only graft the interface prototype
   // onto its chain via Object.setPrototypeOf, then re-install its own data/accessor props (they
   // are own properties on the wrapper, so the chain swap doesn't lose them).
-  var svgTags = { svg: 1, path: 1, g: 1, rect: 1, circle: 1, ellipse: 1, line: 1, polyline: 1,
-    polygon: 1, text: 1, tspan: 1, defs: 1, use: 1, symbol: 1, marker: 1, "clippath": 1,
-    mask: 1, pattern: 1, image: 1, "lineargradient": 1, "radialgradient": 1, stop: 1, filter: 1,
-    foreignobject: 1 };
   var tagIface = {
     div: "HTMLDivElement", span: "HTMLSpanElement", p: "HTMLParagraphElement", a: "HTMLAnchorElement",
     img: "HTMLImageElement", input: "HTMLInputElement", button: "HTMLButtonElement",
@@ -4978,12 +4974,24 @@
     body: "HTMLBodyElement", frameset: "HTMLFrameSetElement",
     html: "HTMLHtmlElement", head: "HTMLHeadElement",
     script: "HTMLScriptElement", style: "HTMLStyleElement", link: "HTMLLinkElement",
-    meta: "HTMLMetaElement", title: "HTMLTitleElement"
+    meta: "HTMLMetaElement", title: "HTMLTitleElement",
+    area: "HTMLAreaElement", base: "HTMLBaseElement", blockquote: "HTMLQuoteElement",
+    br: "HTMLBRElement", caption: "HTMLTableCaptionElement", col: "HTMLTableColElement",
+    colgroup: "HTMLTableColElement", data: "HTMLDataElement", datalist: "HTMLDataListElement",
+    del: "HTMLModElement", details: "HTMLDetailsElement", dialog: "HTMLDialogElement",
+    dir: "HTMLDirectoryElement", dl: "HTMLDListElement", fieldset: "HTMLFieldSetElement",
+    font: "HTMLFontElement", frame: "HTMLFrameElement", hr: "HTMLHRElement", ins: "HTMLModElement",
+    legend: "HTMLLegendElement", map: "HTMLMapElement", marquee: "HTMLMarqueeElement",
+    menu: "HTMLMenuElement", meter: "HTMLMeterElement", optgroup: "HTMLOptGroupElement",
+    output: "HTMLOutputElement", param: "HTMLParamElement", picture: "HTMLPictureElement",
+    pre: "HTMLPreElement", progress: "HTMLProgressElement", q: "HTMLQuoteElement",
+    slot: "HTMLSlotElement", source: "HTMLSourceElement", tbody: "HTMLTableSectionElement",
+    tfoot: "HTMLTableSectionElement", thead: "HTMLTableSectionElement", time: "HTMLTimeElement",
+    track: "HTMLTrackElement"
   };
-  function ifaceProtoForTag(tag) {
-    tag = String(tag || "").toLowerCase();
-    if (svgTags[tag]) { return (globalThis.SVGElement && globalThis.SVGElement.prototype) || null; }
-    var name = tagIface[tag];
+  function ifaceProtoForTag(localName) {
+    // Case-sensitive: createElementNS can make an HTML-namespace "SPAN", which is an unknown element.
+    var name = tagIface[localName];
     var ctor = name && globalThis[name];
     if (typeof ctor === "function" && ctor.prototype) { return ctor.prototype; }
     return (globalThis.HTMLElement && globalThis.HTMLElement.prototype) || null;
@@ -4992,7 +5000,17 @@
     if (!wrapper || typeof node !== "number") { return; }
     var type = __nodeType(node);
     var proto = null;
-    if (type === 1) { proto = ifaceProtoForTag(wrapper.tagName); }
+    if (type === 1) {
+      // The namespace picks the interface family: an SVG or XML element named like an HTML one must
+      // not inherit HTML attributes. svg.js then refines SVG elements to their own interface.
+      var ns = wrapper.namespaceURI;
+      if (ns === "http://www.w3.org/1999/xhtml") { proto = ifaceProtoForTag(wrapper.localName); }
+      else {
+        var family = ns === "http://www.w3.org/2000/svg" ? globalThis.SVGElement
+          : ns === "http://www.w3.org/1998/Math/MathML" ? globalThis.MathMLElement : globalThis.Element;
+        proto = family && family.prototype;
+      }
+    }
     else if (type === 3) { proto = globalThis.Text && globalThis.Text.prototype; }
     else if (type === 4) { proto = globalThis.CDATASection && globalThis.CDATASection.prototype; }
     else if (type === 7) { proto = globalThis.ProcessingInstruction && globalThis.ProcessingInstruction.prototype; }
@@ -5530,19 +5548,24 @@
     "Pressed", "ReadOnly", "Relevant", "Required", "RoleDescription", "RowCount", "RowIndex",
     "RowIndexText", "RowSpan", "Selected", "SetSize", "Sort", "ValueMax", "ValueMin", "ValueNow",
     "ValueText"].map(function (nm) {
-      // Built once: applyReflection walks this list for every element, so lowercasing the names
-      // there costs one regex replacement per ARIA attribute per element.
-      return { idl: "aria" + nm, key: "aria:" + nm,
-        data: { type: "nullable string", domAttrName: "aria-" + __asciiLower(nm) } };
+      return { idl: "aria" + nm, data: { type: "nullable string", domAttrName: "aria-" + __asciiLower(nm) } };
     });
 
-  // Define one reflected accessor on `el` for (idlName, data) backed by content attribute on `node`.
-  var __reflectionDescriptors = Object.create(null);
-  function defineReflected(el, node, idlName, data, cacheKey) {
-    var existing = Object.getOwnPropertyDescriptor(el, idlName);
-    if (existing && (existing.get || existing.set)) { return; }
-    var shared = __reflectionDescriptors[cacheKey];
-    if (shared) { Object.defineProperty(el, idlName, shared); return; }
+  // The node behind a reflected accessor's receiver. Calling one on anything but an element, such as
+  // reading `HTMLElement.prototype.title`, is a TypeError per WebIDL. So is another realm's element
+  // here: its id names a different node in this realm's arena.
+  var __nodeRealm = globalThis.__nodeRealmToken;
+  function __reflNode(receiver) {
+    var node = receiver == null ? undefined : receiver.__node;
+    if (typeof node !== "number" || (receiver.__nodeRealmToken || __nodeRealm) !== __nodeRealm) {
+      throw new TypeError("Illegal invocation");
+    }
+    return node;
+  }
+  // Define one reflected accessor on an interface prototype. The attribute adapter is built on
+  // access, so nothing is retained per element.
+  function defineReflected(proto, idlName, data) {
+    if (Object.prototype.hasOwnProperty.call(proto, idlName)) { return; }
     if (typeof data === "string") { data = { type: data }; }
     var type = data.type;
     if (__refl.skip[type]) { return; }
@@ -5552,52 +5575,35 @@
     // have a bespoke getter in the spec we don't fully model, but the conformance harness only
     // checks their *type* and their setter behaviour (it skips the get/default asserts). The plain
     // factory getter is the right JS TYPE, so installing it lets those typeof/setter subtests pass.
-    // Don't clobber an accessor the wrapper already defines correctly (value/checked/href/src/etc.).
     // The content attribute name is the explicit domAttrName, else the ASCII-lowercased idlName
     // (HTML attributes are stored lowercased; e.g. maxLength <-> maxlength, colSpan <-> colspan).
     var contentAttr = data.domAttrName || __asciiLower(idlName);
-    // Reflection functions are shared across nodes. Build the small attribute adapter only on
-    // access; eagerly retaining six closures per reflected attribute overwhelms large DOMs.
-    shared = {
-      get: function () { return factory(__refl.mk(this.__node, contentAttr), data).get(); },
-      set: function (value) { factory(__refl.mk(this.__node, contentAttr), data).set(value); },
+    Object.defineProperty(proto, idlName, {
+      get: function () { return factory(__refl.mk(__reflNode(this), contentAttr), data).get(); },
+      set: function (value) { factory(__refl.mk(__reflNode(this), contentAttr), data).set(value); },
       enumerable: true, configurable: true
-    };
-    __reflectionDescriptors[cacheKey] = shared;
-    try {
-      Object.defineProperty(el, idlName, shared);
-    } catch (e) {}
+    });
   }
 
-  // Apply all reflection accessors for the element `el` (node id `node`, lowercase tag `tag`).
-  function applyReflection(el, node, tag) {
-    // Global attributes. The HTMLElement ones apply only to HTML elements; SVG/MathML elements get
-    // just the HTMLOrSVGElement subset (nonce/autofocus/tabIndex) — title/lang/dir/etc. are not on them.
-    var __htmlOrSvgGlobal = { nonce: 1, autofocus: 1, tabIndex: 1 };
-    var __isHtmlEl = el.namespaceURI === "http://www.w3.org/1999/xhtml";
-    for (var gk in __reflGlobals) {
-      if (!Object.prototype.hasOwnProperty.call(__reflGlobals, gk)) { continue; }
-      if (!__isHtmlEl && !__htmlOrSvgGlobal[gk]) { continue; }
-      defineReflected(el, node, gk, __reflGlobals[gk], "global:" + gk);
-    }
-    // ARIA nullable-string reflection (HTMLElement + Element).
-    defineReflected(el, node, "role", { type: "nullable string", domAttrName: "role" }, "role");
-    for (var ai = 0; ai < __reflAria.length; ai++) {
-      var aria = __reflAria[ai];
-      defineReflected(el, node, aria.idl, aria.data, aria.key);
-    }
-    // ARIA element reflection (aria*Element / aria*Elements) — Element / FrozenArray<Element>.
-    applyAomElementReflection(el, node);
-    // Per-element attributes — only for HTML-namespace elements. (A same-named foreign element, e.g.
-    // SVG <a>, has its own IDL reflected on its interface prototype by svg.js, not as own props here.)
-    var tbl = __reflTables[tag];
-    if (tbl && el.namespaceURI === "http://www.w3.org/1999/xhtml") {
-      for (var k in tbl) {
-        if (Object.prototype.hasOwnProperty.call(tbl, k)) { defineReflected(el, node, k, tbl[k], tag + ":" + k); }
-      }
+  // Install every reflected attribute on the interface that declares it, once per realm. Elements
+  // inherit them, the same way svg.js exposes SVG reflection. enrichElement's bespoke accessors
+  // (form control values, URLs, image sizes, dialog.open) are own properties, so they still win.
+  function installReflection() {
+    var html = globalThis.HTMLElement.prototype, element = globalThis.Element.prototype;
+    for (var gk in __reflGlobals) { defineReflected(html, gk, __reflGlobals[gk]); }
+    // SVG and MathML elements get only the HTMLOrSVGElement/HTMLOrForeignElement subset.
+    [globalThis.SVGElement, globalThis.MathMLElement].forEach(function (ctor) {
+      ["nonce", "autofocus", "tabIndex"].forEach(function (name) { defineReflected(ctor.prototype, name, __reflGlobals[name]); });
+    });
+    // ARIAMixin: nullable strings, then element references.
+    defineReflected(element, "role", { type: "nullable string", domAttrName: "role" });
+    __reflAria.forEach(function (aria) { defineReflected(element, aria.idl, aria.data); });
+    installAomElementReflection(element);
+    for (var tag in __reflTables) {
+      var ctor = globalThis[tagIface[tag]], tbl = __reflTables[tag];
+      for (var k in tbl) { defineReflected(ctor.prototype, k, tbl[k]); }
     }
   }
-  def(globalThis, "__applyReflection", applyReflection);
 
   // ============================================================================================
   // ARIA element reflection (aria*Element / aria*Elements).
@@ -5711,16 +5717,19 @@
     if (el.__aomCache) { delete el.__aomCache[info.idl]; }
   });
 
-  function applyAomElementReflection(el, node) {
-    if (typeof node !== "number") { return; }
-    if (!el.__aomRefs) { def(el, "__aomRefs", Object.create(null)); }
-    if (!el.__aomCache) { def(el, "__aomCache", Object.create(null)); }
+  // The explicitly-set references and the cached arrays are per element, created on first use.
+  function __aomSlots(el, name) {
+    if (!el[name]) { def(el, name, Object.create(null)); }
+    return el[name];
+  }
+  function installAomElementReflection(proto) {
     for (var ei = 0; ei < __aomElemAttrs.length; ei++) {
       (function (info) {
-        var idl = info.idl, attr = info.attr, refs = el.__aomRefs, cache = el.__aomCache;
+        var idl = info.idl, attr = info.attr;
         if (info.multi) {
-          Object.defineProperty(el, idl, {
+          Object.defineProperty(proto, idl, {
             get: function () {
+              var node = __reflNode(this), refs = __aomSlots(this, "__aomRefs"), cache = __aomSlots(this, "__aomCache");
               var ids;
               if (Object.prototype.hasOwnProperty.call(refs, idl)) {
                 // Explicitly set: expose only the members that are currently in a valid scope.
@@ -5759,6 +5768,7 @@
               return frozen;
             },
             set: function (value) {
+              var node = __reflNode(this), refs = __aomSlots(this, "__aomRefs"), cache = __aomSlots(this, "__aomCache");
               if (value === null || value === undefined) {
                 delete refs[idl]; delete cache[idl];
                 __removeAttr(node, attr);
@@ -5772,8 +5782,9 @@
             enumerable: true, configurable: true
           });
         } else {
-          Object.defineProperty(el, idl, {
+          Object.defineProperty(proto, idl, {
             get: function () {
+              var node = __reflNode(this), refs = __aomSlots(this, "__aomRefs");
               if (Object.prototype.hasOwnProperty.call(refs, idl)) {
                 var cand = refs[idl];
                 var cid = cand && cand.__node;
@@ -5786,6 +5797,7 @@
               return fid >= 0 ? globalThis.__nodeFor(fid) : null;
             },
             set: function (value) {
+              var node = __reflNode(this), refs = __aomSlots(this, "__aomRefs"), cache = __aomSlots(this, "__aomCache");
               if (value === null || value === undefined) {
                 delete refs[idl]; delete cache[idl];
                 __removeAttr(node, attr);
@@ -6431,11 +6443,6 @@
           }
           if (!("returnValue" in el)) { el.returnValue = ""; }
         }
-        // Generic HTML IDL attribute reflection: install all reflected accessors for this element
-        // (global attributes + ARIA + per-element table). Runs AFTER the bespoke form-control / URL
-        // / img / dialog accessors above so those take precedence (defineReflected won't clobber an
-        // accessor that already exists).
-        try { applyReflection(el, node, __formTag); } catch (eRf) {}
       } catch (e10) {}
     } else {
       // Detached/foreign object: fall back to inert stubs so access doesn't throw.
@@ -9257,11 +9264,13 @@
     "HTMLMenuElement", "HTMLMapElement", "HTMLAreaElement", "HTMLDListElement",
     "HTMLDataElement", "HTMLTimeElement", "HTMLOutputElement", "HTMLProgressElement",
     "HTMLMeterElement", "HTMLModElement", "HTMLFontElement", "HTMLDirectoryElement",
-    "HTMLMarqueeElement"
+    "HTMLMarqueeElement", "HTMLBaseElement", "HTMLParamElement", "HTMLFrameElement"
   ];
   // HTMLMediaElement should sit under HTMLElement; audio/video under it. Keep flat-under-HTMLElement
   // for simplicity except a couple that pages explicitly chain.
   for (var hi = 0; hi < htmlSubclasses.length; hi++) { defClass(htmlSubclasses[hi], HTMLElementCtor); }
+
+  installReflection();
 
   // Parsing can populate the wrapper cache before the interface constructors above are installed.
   __cachedNodeIds().forEach(function (cachedNode) {
@@ -11447,22 +11456,22 @@
 
   // --- Image / Audio / media element constructors ------------------------------------------
   if (typeof globalThis.Image !== "function") {
-    var imageElementProto = globalThis.HTMLImageElement && globalThis.HTMLImageElement.prototype;
-    def(globalThis, "Image", function (w, h) {
-      this.width = w || 0; this.height = h || 0; this.naturalWidth = 0; this.naturalHeight = 0;
-      this.complete = false; this.src = ""; this.alt = ""; this.crossOrigin = null; this.decoding = "auto";
-      this.onload = null; this.onerror = null;
-      this.setAttribute = fn; this.getAttribute = function () { return null; };
-      this.addEventListener = fn; this.removeEventListener = fn; this.dispatchEvent = function () { return false; };
-      this.decode = function () { return Promise.resolve(); };
-      try { def(this, "style", { setProperty: fn, getPropertyValue: function () { return ""; }, removeProperty: function () { return ""; }, cssText: "" }); } catch (e) {}
+    // new Image(w, h) is a real <img>, so it can be inserted and shares every <img> member.
+    def(globalThis, "Image", function Image(width, height) {
+      var img = document.createElement("img");
+      if (width !== undefined) { img.width = width; }
+      if (height !== undefined) { img.height = height; }
+      return img;
     });
-    if (imageElementProto) {
-      try { Object.setPrototypeOf(globalThis.Image.prototype, imageElementProto); } catch (e) {}
-    }
-    def(globalThis, "HTMLImageElement", globalThis.Image);
-  }
-  if (typeof globalThis.Audio !== "function") {
+    (function (proto) {
+      globalThis.Image.prototype = proto;
+      // Complete once there is nothing to load or the engine has decoded the image.
+      Object.defineProperty(proto, "complete", {
+        get: function () { return !__getAttr(__reflNode(this), "src") || this.naturalWidth > 0; },
+        enumerable: true, configurable: true
+      });
+      def(proto, "decode", function () { return Promise.resolve(); });
+    })(globalThis.HTMLImageElement.prototype);
     def(globalThis, "Audio", function (src) {
       this.src = src || ""; this.currentTime = 0; this.paused = true; this.volume = 1;
       this.play = function () { return Promise.resolve(); }; this.pause = fn; this.load = fn;

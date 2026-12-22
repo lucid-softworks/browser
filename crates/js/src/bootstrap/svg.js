@@ -666,7 +666,10 @@
       for (var key in cs) { if (cs.hasOwnProperty(key)) { ctor[key] = cs[key]; ctor.prototype[key] = cs[key]; } }
     }
     // Constructors for the fe* light/func and other interfaces referenced by name in tests.
-    ["SVGComponentTransferFunctionElement", "SVGFEFuncRElement", "SVGFEFuncGElement", "SVGFEFuncBElement", "SVGFEFuncAElement", "SVGFEPointLightElement", "SVGFESpotLightElement", "SVGFEDistantLightElement", "SVGFEMergeNodeElement", "SVGFETileElement", "SVGFEFloodElement", "SVGFEDropShadowElement"].forEach(function (n) { if (typeof globalThis[n] !== "function") { globalThis[n] = new Function("return function " + n + "(){}")(); } });
+    ["SVGComponentTransferFunctionElement", "SVGFEPointLightElement", "SVGFESpotLightElement",
+      "SVGFEDistantLightElement", "SVGFEMergeNodeElement", "SVGFETileElement", "SVGFEFloodElement",
+      "SVGFEDropShadowElement"].forEach(function (n) { subClass(n, "SVGElement"); });
+    ["R", "G", "B", "A"].forEach(function (c) { subClass("SVGFEFunc" + c + "Element", "SVGComponentTransferFunctionElement"); });
     // The component-transfer constants live on SVGComponentTransferFunctionElement (created above).
     (function () { var c = globalThis.SVGComponentTransferFunctionElement, cs = ENUM_CONSTS.SVGComponentTransferFunctionElement; if (c && cs) { for (var k in cs) { if (cs.hasOwnProperty(k)) { c[k] = cs[k]; c.prototype[k] = cs[k]; } } } })();
   })();
