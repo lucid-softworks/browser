@@ -27,6 +27,8 @@ pub struct Stylesheet {
 pub struct FontFaceRule {
     /// The `font-family` descriptor, with surrounding quotes stripped (e.g. `Ahem`).
     pub family: String,
+    /// Inclusive unicode-range intervals. Empty means unrestricted coverage.
+    pub unicode_ranges: Vec<(u32, u32)>,
     /// The `src` URLs in declared order (each `url(...)` token; `local(...)` and `format(...)` are
     /// dropped). The engine tries them in turn and uses the first it can fetch and parse.
     pub src: Vec<String>,
@@ -183,14 +185,54 @@ fn extract_top_level_at_rules(
     (props, namespaces, font_faces)
 }
 
+fn unicode_range(value: &str) -> Option<(u32, u32)> {
+    let s = value
+        .trim()
+        .strip_prefix("U+")
+        .or_else(|| value.trim().strip_prefix("u+"))?;
+    let hex = |v: &str| {
+        if v.len() > 6 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(v, 16).ok()
+    };
+    let (lo, hi) = if let Some((a, b)) = s.split_once('-') {
+        (hex(a)?, hex(b)?)
+    } else {
+        let prefix = s.trim_end_matches('?');
+        if prefix.contains('?') || s.len() > 6 {
+            return None;
+        }
+        (hex(&s.replace('?', "0"))?, hex(&s.replace('?', "f"))?)
+    };
+    (lo <= hi && hi <= 0x10ffff).then_some((lo, hi))
+}
+
+#[test]
+fn font_face_unicode_intervals() {
+    let f =
+        parse_font_face_body("font-family:test;src:url(a);unicode-range:U+??, u+2000-206F,U+FFFD")
+            .unwrap();
+    assert_eq!(f.unicode_ranges, [(0, 255), (8192, 8303), (65533, 65533)]);
+    for bad in ["U+?1", "U+110000", "U+bb-aa", "U+", "U+1234567"] {
+        assert_eq!(unicode_range(bad), None);
+    }
+}
+
 /// Parse an `@font-face` descriptor body into a [`FontFaceRule`]. Requires a `font-family` and at
 /// least one `url(...)` in `src`; returns `None` otherwise. `local(...)` and `format(...)` parts of
 /// `src` are ignored — only the fetchable `url(...)` sources are kept, in declared order.
 fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
     let mut family: Option<String> = None;
+    let mut unicode_ranges = Vec::new();
     let mut src: Vec<String> = Vec::new();
     for (k, v) in parse_declarations(body) {
         match k.as_str() {
+            "unicode-range" => {
+                if let Some(ranges) = v.split(',').map(unicode_range).collect::<Option<Vec<_>>>() {
+                    unicode_ranges = ranges;
+                }
+            }
             "font-family" => {
                 // Strip one layer of surrounding quotes; keep the raw family name otherwise.
                 let t = v.trim();
@@ -227,6 +269,7 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
         return None;
     }
     Some(FontFaceRule {
+        unicode_ranges,
         family,
         src,
         base_url: None,
