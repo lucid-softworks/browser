@@ -69,7 +69,6 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
     let parent_state = host_state(scope);
     let (_, _, parent_ratio) = crate::host_context::device_metrics();
     let parent_dark = crate::host_context::color_scheme_dark();
-    crate::forced_layout::ensure_layout_fresh(&parent_state);
     let frames = with_frames(scope, |registry, scope| {
         registry
             .borrow()
@@ -78,6 +77,12 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             .map(|f| (f.node_id, f.generation, f.context.clone(), f.host.clone()))
             .collect::<Vec<_>>()
     });
+    // Only a parent with live child frames needs geometry here. Leaf frames
+    // are laid out by the renderer when their snapshot is painted.
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    crate::forced_layout::ensure_layout_fresh(&parent_state);
     let mut snapshots = Vec::new();
     for (node, generation, realm, host) in frames {
         let id = dom::NodeId(node as usize);

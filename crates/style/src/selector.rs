@@ -126,19 +126,20 @@ pub(crate) enum Pseudo {
 
 /// An `An+B` argument for `:nth-*`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct NthArg {
+pub struct NthArg {
     a: i32,
     b: i32,
 }
 
 impl NthArg {
     /// Does a 1-based index `n` satisfy `An+B`? i.e. exists k>=0 with n == a*k + b.
-    fn matches(&self, n: i32) -> bool {
+    pub fn matches(&self, n: i32) -> bool {
         if self.a == 0 {
             return n == self.b;
         }
-        let diff = n - self.b;
-        diff % self.a == 0 && diff / self.a >= 0
+        let diff = i64::from(n) - i64::from(self.b);
+        let a = i64::from(self.a);
+        diff % a == 0 && diff / a >= 0
     }
 }
 
@@ -1153,7 +1154,7 @@ pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
 }
 
 /// Parse an `An+B` micro-syntax (`odd`, `even`, `3`, `2n`, `2n+1`, `-n+3`, `n`).
-pub(crate) fn parse_nth(arg: &str) -> Option<NthArg> {
+pub fn parse_nth(arg: &str) -> Option<NthArg> {
     let s: String = arg
         .trim()
         .to_ascii_lowercase()
