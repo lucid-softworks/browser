@@ -593,7 +593,13 @@ pub(crate) fn paint_box_opacity(
                     a: ta,
                 };
                 let x = dx;
-                let baseline = dy + fs * 0.8;
+                // Split the extra space above and below the em box. The line may
+                // also be shorter than the font, giving negative half-leading.
+                let half_leading = b
+                    .style
+                    .line_height
+                    .map_or(0., |lh| (lh - b.style.font_size) * 0.5);
+                let baseline = dy + half_leading * scale + fs * 0.8;
                 // Selection highlight: if this run (identified by its DFS index) has a selected
                 // character sub-range, fill a rect behind those glyphs BEFORE drawing the text so the
                 // glyphs stay legible on top. Advance widths use the SAME scaled font size +
