@@ -27,7 +27,12 @@ jobs:
   # Fast lint pass (one OS): formatting + clippy. Fails the PR on warnings. PRs + main only — the
   # tags use the cross-platform desktop workflow, so skip lint here.
   lint:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    if: &run-ci >-
+      !startsWith(github.ref, 'refs/tags/') &&
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -57,7 +62,7 @@ jobs:
   # gate so test regressions surface before merge. Desktop builds also run on Windows and macOS
   # in desktop.yml; the optional Swift/AppKit shell has a separate release workflow.
   test:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    if: *run-ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

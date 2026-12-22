@@ -31,8 +31,8 @@ jobs:
           command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # Use the app only for PRs so CI starts automatically. Keep tag creation
-      # on GITHUB_TOKEN to avoid triggering the release build twice.
+      # The app identifies automated release PRs so PR jobs can skip them.
+      # Keep tag creation on GITHUB_TOKEN to avoid duplicate release builds.
       - name: Prepare release PR configuration
         if: steps.release-plz.outputs.releases_created == 'false'
         run: bash scripts/release-pr-config.sh > "$RUNNER_TEMP/release-pr.toml"
