@@ -2263,6 +2263,12 @@ mod tests {
                 socket.read().unwrap(),
                 tungstenite::Message::Close(_)
             ));
+            // Reading Close queues the reply. Dropping the stream before flushing it
+            // can let the client observe TCP EOF without a WebSocket close frame.
+            assert!(matches!(
+                socket.flush(),
+                Err(tungstenite::Error::ConnectionClosed)
+            ));
         });
         let (events, incoming) = channel();
         let (outgoing, commands) = channel();
@@ -2276,7 +2282,8 @@ mod tests {
         outgoing.send((1, payload.clone())).unwrap();
         assert_eq!(receive(), (42, 2, payload));
         outgoing.send((2, String::new())).unwrap();
-        assert_eq!(receive().1, 3);
+        let closed = receive();
+        assert_eq!(closed.1, 3, "expected a close event, got {closed:?}");
         client.join().unwrap();
         server.join().unwrap();
     }
