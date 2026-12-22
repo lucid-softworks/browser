@@ -49,8 +49,8 @@ cargo clippy --workspace
 cargo test --workspace
 ```
 
-For a browser compatibility fix, run the relevant [Web Platform Tests](running-wpt.md)
-through WebDriver. For example, use `scripts/run-wpt.sh dom/nodes` for DOM node changes.
+CI runs Web Platform Tests (WPT) smoke checks on relevant PRs. Local runs and reports are optional.
+For help reproducing a failure locally, see [Running WPT](running-wpt.md).
 Fix the engine and leave the vendored tests unchanged.
 
 Use the [site compatibility runner](site-compatibility.md) to exercise live pages and
