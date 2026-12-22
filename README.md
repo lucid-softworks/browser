@@ -52,7 +52,8 @@ cargo test --workspace --exclude browser-desktop
 ```
 
 Page scripts, DOM bindings, modules, workers, and iframe realms use our
-[Lumen JavaScript engine](https://github.com/lucid-softworks/lumen), vendored with [browser patches](vendor/lumen/README.browser.md).
+[Lumen JavaScript engine](https://github.com/lucid-softworks/lumen).
+Cargo builds Lumen from the release tag in [the JS crate](crates/js/Cargo.toml) with the `embed` feature.
 No V8 library is needed. Run the browser binding tests with `cargo test -p js --locked`.
 
 ### Desktop app (Windows, Linux, macOS)
@@ -118,15 +119,15 @@ the platform-agnostic engine.
 ## Memory model
 
 Each tab owns a Lumen engine on its JavaScript thread within the browser process.
-The browser's vendored Lumen patches enforce a 20-second execution deadline, including
-timer and promise callbacks, and allow tab closure to cancel running JavaScript. Cancellation
-is sticky until reload; the last rendered document is retained. Hot functions use Lumen's native JIT by default on
+The browser uses Lumen's execution controls to enforce a 20-second deadline for scripts,
+including timer and promise callbacks. Closing a tab cancels running JavaScript.
+After a timeout, the last rendered document stays visible and scripting stops until reload.
+Hot functions use Lumen's native JIT by default on
 supported x86-64 and ARM64 desktops. Compiled code checks for interruption on entry
 and at loop headers. Set `LUMEN_TIER=bytecode` to disable native compilation. Synchronous
 host I/O still relies on its own timeouts. Retired iframe and worker realms are collected
 when no live JavaScript references retain them.
 Heap-byte accounting and heap limits remain unavailable; heap telemetry reports 0.
-See [the patch provenance](vendor/lumen/README.browser.md).
 The DOM arena uses `usize`; the network body backstop is 16 GiB.
 
 ## Contributing

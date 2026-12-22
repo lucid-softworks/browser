@@ -2226,7 +2226,8 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.1.5"
+version = "0.1.11"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.11#57e868a7a9569007cf92c8a7348677ece6b3a781"
 
 [[package]]
 name = "maybe-rayon"
