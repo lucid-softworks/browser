@@ -80,6 +80,7 @@ pub struct PaintStyle {
     /// True for a `<legend>` element. Its fieldset parent lays it out inside the block-start border
     /// (rather than as a normal in-flow child) and offsets the following content by the legend height.
     pub is_legend: bool,
+    pub is_button: bool,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
     /// Draw an underline under text runs (`text-decoration: underline`).
@@ -162,6 +163,7 @@ impl Default for PaintStyle {
             border_collapse: style::BorderCollapse::Separate,
             is_table_cell: false,
             is_legend: false,
+            is_button: false,
             is_iframe: false,
             underline: false,
             line_through: false,
