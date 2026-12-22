@@ -950,6 +950,7 @@ pub(crate) fn compute_element_style<'a>(
         transform_origin: (0.5, 0.5),
         // `mask-image` is not inherited; each box starts unmasked.
         mask_image: None,
+        mask_gradient: None,
         // `content` only applies to generated pseudo-elements; ordinary elements never carry one.
         content: None,
         before: None,
