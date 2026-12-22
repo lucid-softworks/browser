@@ -1818,6 +1818,41 @@ pub(crate) fn apply_declaration(
                 style.justify_content_css = computed;
             }
         }
+        "place-items" => {
+            // Recognize a single shared position or two independent positions.
+            let v = val.trim();
+            let valid = |a: &str, j: &str| {
+                parse_items_value(a, false, false, false).is_some()
+                    && parse_items_value(j, true, false, true).is_some()
+            };
+            let pair = if valid(v, v) {
+                Some((v, v))
+            } else {
+                v.match_indices(char::is_whitespace)
+                    .map(|(i, _)| (&v[..i], v[i..].trim()))
+                    .find(|(a, j)| valid(a, j))
+            };
+            if let Some((align, justify)) = pair {
+                apply_declaration(
+                    style,
+                    "align-items",
+                    align,
+                    parent,
+                    current_color,
+                    inherited_color,
+                    base,
+                );
+                apply_declaration(
+                    style,
+                    "justify-items",
+                    justify,
+                    parent,
+                    current_color,
+                    inherited_color,
+                    base,
+                );
+            }
+        }
         "align-items" => {
             let lower = val.trim().to_ascii_lowercase();
             let computed = match lower.as_str() {

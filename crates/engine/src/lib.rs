@@ -3216,6 +3216,17 @@ mod tests {
     }
 
     #[test]
+    fn centered_grid_and_stretched_nested_flex_align_children() {
+        let html="<body style='margin:0;background:white'><div style='display:grid;place-items:center;width:44px;height:44px'><div style='width:20px;height:20px;background:red'></div></div><div style='display:flex'><div style='display:flex;width:44px;align-items:center'><div style='width:20px;height:20px;background:blue'></div></div><div style='height:44px;width:20px'></div></div></body>";
+        let e = load_rendered(html, "browser_nested_center.html", 100, 100);
+        assert_eq!(px_at(&e, 12, 12), (255, 0, 0));
+        assert_eq!(px_at(&e, 11, 12), (255, 255, 255));
+        assert_eq!(px_at(&e, 12, 11), (255, 255, 255));
+        assert_eq!(px_at(&e, 4, 55), (255, 255, 255));
+        assert_eq!(px_at(&e, 4, 56), (0, 0, 255));
+    }
+
+    #[test]
     fn canvas_fill_text_paints_some_pixels() {
         let html = "<html><body style='margin:0'><canvas id='c' width='200' height='80'></canvas>\
             <script>var x=document.getElementById('c').getContext('2d');\
