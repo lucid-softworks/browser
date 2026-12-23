@@ -289,6 +289,30 @@ mod tests {
     }
 
     #[test]
+    fn forced_layout_uses_the_engine_face_without_web_fonts() {
+        use layout::TextMeasurer;
+        let face = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let expected = FontMeasurer {
+            font: &face,
+            faces: &HashMap::new(),
+        }
+        .text_width("Wide WWW", 20., 400., None);
+        let mut e = Engine::with_font(Some(face));
+        assert_eq!(e.load_url("about:blank"), 0);
+        e.render();
+        let width = e.console_eval(
+            "document.body.innerHTML='<span style=\"display:inline-block;font-size:20px\">Wide WWW</span>';document.body.firstElementChild.getBoundingClientRect().width",
+        );
+        assert!(
+            (width.parse::<f32>().unwrap() - expected).abs() < 0.1,
+            "{width} vs {expected}"
+        );
+    }
+
+    #[test]
     fn forced_layout_uses_the_painted_web_font() {
         let dir = std::env::temp_dir().join(format!("browser_web_font_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

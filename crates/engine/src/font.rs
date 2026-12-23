@@ -64,13 +64,57 @@ const FALLBACK_CANDIDATES: &[&str] = &[
 
 #[cfg(target_os = "linux")]
 const FALLBACK_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "truetype/noto/NotoSans-Regular.ttf",
+    "noto/NotoSans-Regular.ttf",
+    "opentype/noto/NotoSansCJK-Regular.ttc",
+    "truetype/noto/NotoSansCJK-Regular.ttc",
+    "opentype/noto-cjk/NotoSansCJK-VF.otf.ttc",
+    "noto-cjk/NotoSansCJK-Regular.ttc",
+    "NotoSansCJK-Regular.ttc",
+    "NotoSansCJK-VF.otf.ttc",
+    "truetype/dejavu/DejaVuSans.ttf",
+    "TTF/DejaVuSans.ttf",
 ];
+
+#[cfg(target_os = "linux")]
+fn fallback_paths() -> Vec<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    let home = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")));
+    let dirs = env::var_os("XDG_DATA_DIRS").unwrap_or_default();
+    linux_fallback_paths(home.into_iter().chain(env::split_paths(&dirs)).chain([
+        PathBuf::from("/usr/local/share"),
+        PathBuf::from("/usr/share"),
+    ]))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fallback_paths(
+    roots: impl Iterator<Item = std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for root in roots.filter(|p| p.is_absolute()) {
+        for name in FALLBACK_CANDIDATES {
+            let path = root.join("fonts").join(name);
+            if let Ok(path) = path.canonicalize() {
+                if path.is_file() && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fallback_paths() -> Vec<std::path::PathBuf> {
+    FALLBACK_CANDIDATES
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+}
 
 #[cfg(target_os = "windows")]
 const FALLBACK_CANDIDATES: &[&str] = &[
@@ -90,8 +134,8 @@ fn fallback_fonts() -> &'static [Face] {
     use std::sync::OnceLock;
     static FONTS: OnceLock<Vec<Face>> = OnceLock::new();
     FONTS.get_or_init(|| {
-        FALLBACK_CANDIDATES
-            .iter()
+        fallback_paths()
+            .into_iter()
             .filter_map(|path| std::fs::read(path).ok())
             .filter_map(Face::load)
             .collect()
@@ -243,7 +287,12 @@ impl SystemFont {
 
 impl GlyphRasterizer for SystemFont {
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
-        let (m, coverage) = self.font_for(ch).base.rasterize(ch, px);
+        let face = self.font_for(ch);
+        // Variable CFF2 collections can have valid cmap entries but no static outlines.
+        if let Some(font) = &face.variable {
+            return font.rasterize(face.lookup_glyph_index(ch), px, 400., &Default::default());
+        }
+        let (m, coverage) = face.base.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
             return None;
         }
@@ -260,7 +309,11 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn advance(&self, ch: char, px: f32) -> f32 {
-        self.font_for(ch).base.metrics(ch, px).advance_width
+        let face = self.font_for(ch);
+        if let Some(font) = &face.variable {
+            return font.advance(face.lookup_glyph_index(ch), px, 400., &Default::default());
+        }
+        face.base.metrics(ch, px).advance_width
     }
 }
 
@@ -312,4 +365,51 @@ fn font_subsets_constrain_glyph_selection() {
         family.matching_face('A').unwrap(),
         &family.subsets[0]
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fallback_search_preserves_data_directory_order_and_deduplicates_files() {
+    let root = std::env::temp_dir().join(format!("browser-fallback-{}", std::process::id()));
+    let user = root.join("user");
+    let system = root.join("system");
+    let first = user.join("fonts/NotoSansCJK-Regular.ttc");
+    let second = system.join("fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc");
+    for file in [&first, &second] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, []).unwrap();
+    }
+    let paths = linux_fallback_paths([user.clone(), system, user].into_iter());
+    assert_eq!(
+        paths,
+        [
+            first.canonicalize().unwrap(),
+            second.canonicalize().unwrap()
+        ]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn noto_cjk_collection_supplies_distinct_measurable_glyphs() {
+    // Distribution fonts are optional. Exercise the real CFF2 collection when installed.
+    let installed = std::env::var_os("XDG_DATA_DIRS").is_some_and(|dirs| {
+        std::env::split_paths(&dirs).any(|dir| {
+            dir.join("fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc")
+                .is_file()
+        })
+    });
+    if !installed {
+        return;
+    }
+    let font =
+        SystemFont::from_bytes(include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec())
+            .unwrap();
+    let first = font.rasterize('文', 20.).unwrap();
+    let second = font.rasterize('档', 20.).unwrap();
+    assert_ne!(first.coverage, second.coverage);
+    assert!(first.coverage.iter().any(|&alpha| alpha > 0));
+    assert_eq!(first.advance, font.advance('文', 20.));
+    assert_eq!(first.advance, 20.);
 }

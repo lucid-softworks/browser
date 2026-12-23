@@ -215,10 +215,9 @@ impl Engine {
 
     pub fn load_url(&mut self, url: &str) -> i32 {
         let _host = self.js_context.enter();
-        if !self.font_faces.is_empty() {
-            self.font_faces.clear();
-            self.js_context.set_page_measurer(None);
-        }
+        self.font_faces.clear();
+        // Forced layout needs the same system fallback chain even before any web fonts load.
+        self.sync_page_measurer();
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
         self.layout_cache = None; // invalidate cached layout for the previous page
