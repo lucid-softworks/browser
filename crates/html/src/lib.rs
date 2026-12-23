@@ -160,11 +160,9 @@ enum InsertMode {
 
 /// Parse an HTML string into a [`dom::Document`].
 pub fn parse(html: &str) -> Document {
-    // Single source of truth: delegate to the streaming parser. Feeding the whole input then
-    // finishing is equivalent to a one-shot parse of the full string.
-    let mut p = StreamParser::new();
-    p.feed(html.as_bytes());
-    p.finish()
+    // The input is already validated UTF-8. Streaming callers use the same parser
+    // after assembling and decoding their chunks.
+    Parser::new(html).run()
 }
 
 /// Incremental HTML parser: feed bytes as they arrive, snapshot the partial DOM at any time, and
@@ -287,10 +285,10 @@ impl<'a> Parser<'a> {
     }
 
     /// The lowercased tag name of an open element (empty for non-elements).
-    fn tag_of(&self, id: NodeId) -> String {
+    fn tag_of(&self, id: NodeId) -> &str {
         match &self.doc.get(id).data {
-            NodeData::Element(e) => e.tag.to_ascii_lowercase(),
-            _ => String::new(),
+            NodeData::Element(e) => &e.tag,
+            _ => "",
         }
     }
 
@@ -306,7 +304,7 @@ impl<'a> Parser<'a> {
                 self.open.truncate(i);
                 return;
             }
-            if STOP.contains(&name.as_str()) {
+            if STOP.contains(&name) {
                 return;
             }
         }
@@ -316,11 +314,11 @@ impl<'a> Parser<'a> {
     fn close_to(&mut self, targets: &[&str], stops: &[&str]) {
         for i in (0..self.open.len()).rev() {
             let name = self.tag_of(self.open[i]);
-            if targets.contains(&name.as_str()) {
+            if targets.contains(&name) {
                 self.open.truncate(i);
                 return;
             }
-            if stops.contains(&name.as_str()) {
+            if stops.contains(&name) {
                 return;
             }
         }
@@ -525,19 +523,11 @@ impl<'a> Parser<'a> {
             if c == b'&' {
                 self.consume_entity_into_text();
             } else {
-                // Copy one UTF-8 scalar. We operate on bytes but the input came from a
-                // &str, so byte boundaries that are not '<'/'&' are safe to copy verbatim.
+                // Both delimiters are ASCII, so a complete run ends on a UTF-8 boundary.
                 let start = self.pos;
-                self.pos += 1;
-                // Extend over continuation bytes of a multi-byte UTF-8 sequence.
-                while let Some(b) = self.peek_at(0) {
-                    if b & 0b1100_0000 == 0b1000_0000 {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
+                while self.pos < self.input.len() && !matches!(self.input[self.pos], b'<' | b'&') {
+                    self.pos += 1;
                 }
-                // Safe: bytes [start, self.pos) form complete UTF-8 from the original &str.
                 let s = std::str::from_utf8(&self.input[start..self.pos]).unwrap_or("");
                 self.text_buf.push_str(s);
             }
@@ -775,7 +765,8 @@ impl<'a> Parser<'a> {
         // Decide the destination based on the current mode and whether this is metadata.
         // Children of <template> are its inert contents, so keep inserting under the template
         // instead of letting a flow child implicitly close <head> and open <body>.
-        let in_template = self.open.iter().any(|&id| self.tag_of(id) == "template");
+        let in_template = self.mode != InsertMode::InBody
+            && self.open.iter().any(|&id| self.tag_of(id) == "template");
         if !in_template {
             match self.mode {
                 InsertMode::Initial | InsertMode::BeforeHtml | InsertMode::BeforeHead => {
@@ -798,17 +789,17 @@ impl<'a> Parser<'a> {
 
         // "In body" auto-closing: certain start tags implicitly close an open `<p>`, list item, or
         // heading before being inserted (so e.g. `<p>a<p>b` and `<li>a<li>b` become siblings).
-        let lt = tag.to_ascii_lowercase();
-        match lt.as_str() {
+        let lt = tag.as_str();
+        match lt {
             "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
             | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header"
             | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "section" | "summary" | "ul"
             | "pre" | "listing" | "hr" | "table" | "xmp" | "plaintext" | "h1" | "h2" | "h3"
             | "h4" | "h5" | "h6" => {
                 self.close_p_in_button_scope();
-                if matches!(lt.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                if matches!(lt, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
                     && matches!(
-                        self.open.last().map(|&n| self.tag_of(n)).as_deref(),
+                        self.open.last().map(|&n| self.tag_of(n)),
                         Some("h1") | Some("h2") | Some("h3") | Some("h4") | Some("h5") | Some("h6")
                     )
                 {
@@ -833,11 +824,10 @@ impl<'a> Parser<'a> {
                 self.close_p_in_button_scope();
             }
             "option" | "optgroup" => {
-                if self.open.last().map(|&n| self.tag_of(n)).as_deref() == Some("option") {
+                if self.open.last().map(|&n| self.tag_of(n)) == Some("option") {
                     self.open.pop();
                 }
-                if lt == "optgroup"
-                    && self.open.last().map(|&n| self.tag_of(n)).as_deref() == Some("optgroup")
+                if lt == "optgroup" && self.open.last().map(|&n| self.tag_of(n)) == Some("optgroup")
                 {
                     self.open.pop();
                 }
@@ -1116,13 +1106,11 @@ impl<'a> Parser<'a> {
                 out.push_str(&self.read_entity());
             } else {
                 let start = self.pos;
-                self.pos += 1;
-                while let Some(b) = self.peek_at(0) {
-                    if b & 0b1100_0000 == 0b1000_0000 {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
+                while self.pos < self.input.len()
+                    && self.input[self.pos] != b'&'
+                    && !stop(self.input[self.pos])
+                {
+                    self.pos += 1;
                 }
                 out.push_str(std::str::from_utf8(&self.input[start..self.pos]).unwrap_or(""));
             }

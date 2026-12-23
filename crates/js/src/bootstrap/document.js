@@ -15,14 +15,31 @@
     return resolver();
   }
   function arrayIndex(prop) {
-    if (typeof prop !== "string" || !/^(0|[1-9][0-9]*)$/.test(prop)) { return -1; }
-    var n = Number(prop);
-    return n >= 0 && n < 4294967295 ? n : -1;
+    if (typeof prop !== "string") { return -1; }
+    var n = prop >>> 0;
+    return n !== 4294967295 && String(n) === prop ? n : -1;
+  }
+  // A collection can keep arena IDs until an element is actually requested. Other
+  // resolvers (including static NodeLists) already return canonical wrappers.
+  function collectionItem(items, index) {
+    var value = items[index];
+    return typeof value === "number" ? collectionElement(value) : value;
   }
   function collectionNamedItems(items) {
     var names = Object.create(null);
     for (var i = 0; i < items.length; i++) {
       var item = items[i];
+      // Name discovery needs only content attributes. Avoid initializing
+      // every anonymous element during a single named lookup.
+      if (typeof item === "number") {
+        var nodeId = __getAttr(item, "id");
+        var nodeName = __getAttr(item, "name");
+        if (nodeId && !(nodeId in names)) { names[nodeId] = collectionItem(items, i); }
+        if (nodeName && !(nodeName in names) && elNamespace(item) === HTML_NS) {
+          names[nodeName] = collectionItem(items, i);
+        }
+        continue;
+      }
       if (!item) { continue; }
       var id = item.id == null ? "" : String(item.id);
       if (id && !(id in names)) { names[id] = item; }
@@ -49,7 +66,7 @@
     var proxy = new Proxy(target, {
       get: function (obj, prop, receiver) {
         var index = arrayIndex(prop);
-        if (index >= 0) { return resolve()[index]; }
+        if (index >= 0) { return collectionItem(resolve(), index); }
         if (Ctor === HTMLCollection && typeof prop === "string" && !(prop in obj)) {
           var named = collectionNamedItems(resolve());
           if (prop in named) { return named[prop]; }
@@ -81,7 +98,7 @@
       getOwnPropertyDescriptor: function (obj, prop) {
         var index = arrayIndex(prop), items = resolve();
         if (index >= 0 && index < items.length) {
-          return { value: items[index], writable: false, enumerable: true, configurable: true };
+          return { value: collectionItem(items, index), writable: false, enumerable: true, configurable: true };
         }
         if (Ctor === HTMLCollection && typeof prop === "string") {
           var named = collectionNamedItems(items);
@@ -110,7 +127,7 @@
     get: function () { return collectionItems(this).length; }, enumerable: true, configurable: true
   });
   def(NodeList.prototype, "item", function (index) {
-    var item = collectionItems(this)[Number(index) >>> 0];
+    var item = collectionItem(collectionItems(this), Number(index) >>> 0);
     return item === undefined ? null : item;
   });
   def(HTMLCollection.prototype, "item", NodeList.prototype.item);
@@ -130,7 +147,7 @@
       var iterator = { next: function () {
         var items = collectionItems(collection);
         if (index >= items.length) { return { value: undefined, done: true }; }
-        var value = kind === "keys" ? index : (kind === "entries" ? [index, items[index]] : items[index]);
+        var value = kind === "keys" ? index : (kind === "entries" ? [index, collectionItem(items, index)] : collectionItem(items, index));
         index++;
         return { value: value, done: false };
       } };
@@ -306,15 +323,22 @@
   }
   // Collect element-node descendants of `rootId` (excluding root) in tree order, matched by `pred`.
   function collectDescendants(rootId, pred) {
+    return descendantIds(rootId, pred).map(wrap);
+  }
+  function descendantIds(rootId, pred) {
     var out = [];
     function visit(nid, isRoot) {
       if (!isRoot && globalThis.__shadowRootIds && globalThis.__shadowRootIds[nid]) { return; }
-      if (!isRoot && __nodeType(nid) === 1 && pred(nid)) { out.push(wrap(nid)); }
+      if (!isRoot && __nodeType(nid) === 1 && pred(nid)) { out.push(nid); }
       var kids = __children(nid);
       for (var i = 0; i < kids.length; i++) { visit(kids[i], false); }
     }
     visit(rootId, true);
     return out;
+  }
+  function tagIds(rootId, qn) {
+    if (qn === "*") { return treeScoped(__getElementsByTagNameWithin(rootId, "*"), rootId); }
+    return descendantIds(rootId, function (eid) { return matchesTagName(eid, qn); });
   }
   function findElementByIdWithin(rootId, idStr) {
     var target = String(idStr);
@@ -455,8 +479,20 @@
     }
     if (ids.length === 1) { return ids[0]; }
     var frag = __createDocumentFragment();
-    for (var j = 0; j < ids.length; j++) { __appendChild(frag, ids[j]); }
+    for (var j = 0; j < ids.length; j++) {
+      if (__nodeType(ids[j]) === 11) {
+        var children = __children(fragmentSource(ids[j])).slice();
+        for (var k = 0; k < children.length; k++) { __appendChild(frag, children[k]); }
+      } else { __appendChild(frag, ids[j]); }
+    }
     return frag;
+  }
+
+  // Template contents share the template's child list. Resolve it only for fragments,
+  // keeping the host itself out of the list of nodes to move.
+  function fragmentSource(id) {
+    var frag = __cachedNode(id);
+    return frag && typeof frag.__templateSource === "number" ? frag.__templateSource : id;
   }
 
   // True if `ancestorId` is an inclusive ancestor of `nodeId` (would create a cycle on insert).
@@ -473,13 +509,14 @@
     if (pt !== 1 && pt !== 9 && pt !== 11) {
       hierarchyRequestError("Cannot insert into a node that is not a Document, DocumentFragment, or Element.");
     }
-    if (nodeId >= 0 && isInclusiveAncestor(nodeId, parentId)) {
+    var nt = nodeId >= 0 ? __nodeType(nodeId) : -1;
+    var source = nt === 11 ? fragmentSource(nodeId) : nodeId;
+    if (nodeId >= 0 && isInclusiveAncestor(source, parentId)) {
       hierarchyRequestError("The new child element contains the parent.");
     }
     if (refId >= 0 && __parent(refId) !== parentId) {
       notFoundError("The reference child is not a child of this node.");
     }
-    var nt = nodeId >= 0 ? __nodeType(nodeId) : -1;
     if (nt === 9) { hierarchyRequestError("Nodes of type Document may not be inserted."); }
     // A DocumentType may only live in a Document; a Text node may not be a child of a Document.
     if (nt === 10 && pt !== 9) { hierarchyRequestError("Only a Document may contain a DocumentType."); }
@@ -493,7 +530,7 @@
       });
       var insertion = refId < 0 ? sequence.length : sequence.indexOf(refId);
       if (insertion < 0) { insertion = sequence.length; }
-      var incoming = nt === 11 ? __children(nodeId).slice() : [nodeId];
+      var incoming = nt === 11 ? __children(source).slice() : [nodeId];
       sequence.splice.apply(sequence, [insertion, 0].concat(incoming));
       var elements = 0, doctypes = 0, elementIndex = -1, doctypeIndex = -1;
       for (var si = 0; si < sequence.length; si++) {
@@ -515,7 +552,7 @@
     if (nodeId < 0) { return nodeId; }
     if (nodeId === refId) { return nodeId; }
     if (__nodeType(nodeId) === 11) {
-      var moving = __children(nodeId).slice();
+      var moving = __children(fragmentSource(nodeId)).slice();
       for (var i = 0; i < moving.length; i++) { __insertBefore(parentId, moving[i], refId); }
       if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
       if (globalThis.__ceOnInsert) { for (var k = 0; k < moving.length; k++) { try { globalThis.__ceOnInsert(moving[k]); } catch (e) {} } }
@@ -598,7 +635,7 @@
     }
     for (var i = 0; i < args.length; i++) {
       var n = nodeIdOf(args[i]);
-      if (n >= 0 && isInclusiveAncestor(n, parentId)) {
+      if (n >= 0 && isInclusiveAncestor(__nodeType(n) === 11 ? fragmentSource(n) : n, parentId)) {
         hierarchyRequestError("The new child element contains the parent.");
       }
     }
@@ -1598,7 +1635,7 @@
       var id = nodeOf(this, ELEMENT);
       var qn = String(tag);
       return globalThis.__makeHTMLCollection(function () {
-        return collectDescendants(id, function (eid) { return matchesTagName(eid, qn); });
+        return tagIds(id, qn);
       });
     });
     def(elementProto, "getElementsByTagNameNS", function (ns, localName) {
@@ -1606,7 +1643,7 @@
       var n = ns === "*" ? "*" : (ns == null || ns === "" ? null : String(ns));
       var ln = (localName === "*" || localName == null) ? "*" : String(localName);
       return globalThis.__makeHTMLCollection(function () {
-        return collectDescendants(id, function (eid) { return matchesTagNameNS(eid, n, ln); });
+        return descendantIds(id, function (eid) { return matchesTagNameNS(eid, n, ln); });
       });
     });
     def(elementProto, "getElementsByClassName", function (cls) {
@@ -1732,6 +1769,62 @@
   }
   def(globalThis, "__nodeStateOf", stateOf);
 
+  // Collection scans often inspect nodeType and look for expandos on thousands of
+  // otherwise untouched elements. Learn the interface's own keys once per HTML
+  // tag. Keep only the keys and prototype, never a reference to the sample node.
+  var collectionHandlers = Object.create(null);
+  var pendingWrapper = Symbol("pending wrapper");
+  function collectionElement(id) {
+    var tag = __collectionEntry(id);
+    if (typeof tag !== "string") { return tag || wrap(id); }
+    if (!globalThis.__enrichElement || __nsMeta[id]) { return wrap(id); }
+    var entry = collectionHandlers[tag];
+    if (!entry) {
+      var sample = wrap(id);
+      collectionHandlers[tag] = deferredHandler(Object.getOwnPropertyNames(sample), Object.getPrototypeOf(sample));
+      return sample;
+    }
+    var target = { __node: id, __nodeRealmToken: __nodeRealmToken, [pendingWrapper]: true };
+    var proxy = new Proxy(target, entry);
+    __cacheNode(id, proxy);
+    return proxy;
+  }
+  function deferredHandler(keys, proto) {
+    var names = Object.create(null);
+    for (var i = 0; i < keys.length; i++) { names[keys[i]] = true; }
+    function ready(obj) {
+      if (obj[pendingWrapper]) {
+        var proxy = __cachedNode(obj[NODE]);
+        delete obj[pendingWrapper];
+        Object.setPrototypeOf(obj, proto);
+        initializeNode(obj, obj[NODE], proxy);
+        globalThis.__enrichElement(proxy);
+      }
+      return obj;
+    }
+    return {
+      get: function (obj, key, receiver) {
+        if (obj[pendingWrapper]) {
+          if (key === "nodeType") { return 1; }
+          if (key === NODE || key === "__nodeRealmToken") { return obj[key]; }
+          if (typeof key === "string" && !names[key] && !(key in proto) &&
+              !key.startsWith("on") && !key.startsWith("__")) { return undefined; }
+          ready(obj);
+        }
+        return Reflect.get(obj, key, receiver);
+      },
+      set: function (obj, key, value, receiver) { return Reflect.set(ready(obj), key, value, receiver); },
+      has: function (obj, key) { return key in ready(obj); },
+      ownKeys: function (obj) { return Reflect.ownKeys(ready(obj)); },
+      getOwnPropertyDescriptor: function (obj, key) { return Reflect.getOwnPropertyDescriptor(ready(obj), key); },
+      defineProperty: function (obj, key, desc) { return Reflect.defineProperty(ready(obj), key, desc); },
+      deleteProperty: function (obj, key) { return Reflect.deleteProperty(ready(obj), key); },
+      getPrototypeOf: function (obj) { return obj[pendingWrapper] ? proto : Reflect.getPrototypeOf(obj); },
+      setPrototypeOf: function (obj, next) { return Reflect.setPrototypeOf(ready(obj), next); },
+      preventExtensions: function (obj) { return Reflect.preventExtensions(ready(obj)); }
+    };
+  }
+
   function wrap(id) {
     if (typeof id !== "number" || id < 0) { return null; }
     // Reuse a live wrapper: node identity depends on it.
@@ -1764,7 +1857,7 @@
   def(document, "getElementsByTagName", function (tag) {
     var qn = String(tag);
     return globalThis.__makeHTMLCollection(function () {
-      return collectDescendants(0, function (eid) { return matchesTagName(eid, qn); });
+      return tagIds(0, qn);
     });
   });
   def(document, "getElementsByClassName", function (cls) {
@@ -1996,7 +2089,7 @@
     var ns = namespace === "*" ? "*" : (namespace == null || namespace === "" ? null : String(namespace));
     var ln = (localName === "*" || localName == null) ? "*" : String(localName);
     return globalThis.__makeHTMLCollection(function () {
-      return collectDescendants(0, function (eid) { return matchesTagNameNS(eid, ns, ln); });
+      return descendantIds(0, function (eid) { return matchesTagNameNS(eid, ns, ln); });
     });
   });
   // adoptNode(node): change `node`'s owner document to this document, first removing it from its

@@ -8,28 +8,19 @@ pub(crate) struct FontMeasurer<'a> {
     pub(crate) faces: &'a std::collections::HashMap<String, SystemFont>,
 }
 
-impl<'a> FontMeasurer<'a> {
-    /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
-    /// names a loaded `@font-face` web font, else the system font. Delegates to [`Fonts::pick`] so
-    /// layout MEASURES a run with the exact face the painter later DRAWS it with.
-    pub(crate) fn pick(&self, family: Option<&str>) -> &'a dyn paint::GlyphRasterizer {
-        Fonts {
+impl layout::TextMeasurer for FontMeasurer<'_> {
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        let font = Fonts {
             system: self.font,
             faces: self.faces,
         }
-        .pick(family)
-    }
-}
-
-impl layout::TextMeasurer for FontMeasurer<'_> {
-    fn text_width(&self, text: &str, px: f32, bold: bool, family: Option<&str>) -> f32 {
-        let font = self.pick(family);
-        let mut w: f32 = text.chars().map(|ch| font.advance(ch, px)).sum();
-        if bold {
-            // Faux-bold draws each glyph twice with a 1px offset, widening the run by ~1px/glyph.
-            w += text.chars().count() as f32;
+        .pick(family, weight);
+        let width: f32 = text.chars().map(|ch| font.advance(ch, px)).sum();
+        if font.synthetic_bold() {
+            width + text.chars().count() as f32
+        } else {
+            width
         }
-        w
     }
 
     fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {

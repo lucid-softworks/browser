@@ -301,6 +301,10 @@ mod forced_layout;
 mod host_context;
 mod iframe;
 pub use iframe::{FramePixels, FrameSnapshot};
+/// Optional allocator for binaries hosting allocation-heavy JS workloads.
+/// Libraries leave the process-wide choice to the executable.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
 mod modules;
 mod primitives;
 mod runtime;
@@ -617,6 +621,73 @@ mod tests {
             out[0].value.as_deref(),
             Some("connected|attr:data-x:null:1|attr:data-x:1:2|attr:data-x:2:null|disconnected")
         );
+    }
+
+    #[test]
+    fn nested_templates_share_an_inert_document_with_node_factories() {
+        let doc = html::parse("<body></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const t = document.createElement("template");
+            t.innerHTML = '<div><template is="x-wrapper"></template></div>';
+            const nested = t.content.firstChild.firstChild;
+            const owner = nested.ownerDocument;
+            let constructed = 0;
+            customElements.define("x-wrapper", class extends HTMLElement {
+                constructor() { super(); constructed++; }
+            });
+            const wrapper = owner.createElement(nested.getAttribute("is"));
+            const inert = constructed === 0 && wrapper.ownerDocument === owner;
+            nested.parentNode.replaceChild(wrapper, nested);
+            wrapper.appendChild(nested);
+            const other = document.createElement("template");
+            const foreign = document.implementation.createHTMLDocument().createElement("template");
+            [inert, owner !== document, owner.defaultView === null, owner.documentElement === null,
+             owner === t.content.ownerDocument, owner === nested.content.ownerDocument,
+             owner === other.content.ownerDocument, owner !== foreign.content.ownerDocument,
+             wrapper.localName, wrapper.firstChild === nested].join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true|true|true|true|x-wrapper|true")
+        );
+    }
+
+    #[test]
+    fn live_template_content_moves_children_on_insertion() {
+        let doc = html::parse("<html><head></head><body></body></html>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const t = document.createElement('template');
+            t.innerHTML = '<style>body { color: blue }</style><!--end-->';
+            const f = t.content, first = f.firstChild, last = f.lastChild;
+            function check(ok, message) { if (!ok) throw new Error(message); }
+            check(document.head.appendChild(f) === f, 'return value');
+            check(t.content === f && !f.childNodes.length, 'empty live fragment');
+            check(document.head.lastChild === last && last.previousSibling === first, 'order');
+            check(first.ownerDocument === document, 'adoption');
+            t.innerHTML = '<b>new</b>';
+            const b = f.firstChild;
+            let error;
+            try { b.appendChild(f); } catch (e) { error = e.name; }
+            check(error === 'HierarchyRequestError' && f.firstChild === b, 'cycle');
+            check(document.head.insertBefore(f, first) === f && first.previousSibling === b, 'ref');
+            t.innerHTML = '<i>middle</i>';
+            document.body.append('before', f, 'after');
+            check(document.body.textContent === 'beforemiddleafter' && !f.childNodes.length, 'append');
+            true
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
     }
 
     #[test]
@@ -5844,6 +5915,60 @@ mod tests {
     }
 
     #[test]
+    fn nth_child_queries_select_distinct_descendants_after_replacement() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+                var list = document.createElement("ul");
+                document.body.appendChild(list);
+                var selected = [];
+                for (var i = 1; i <= 3; i++) {
+                    list.innerHTML = 'text<li><input id="a"></li><!--skip--><li><input id="b"></li><li><input id="c"></li>';
+                    selected.push(document.querySelector("li:nth-child(" + i + ") input").id);
+                }
+                selected.push(list.querySelectorAll("li:nth-child(2n + 1) input").length);
+                selected.push(list.querySelector("li:nth-child(even) input").id);
+                selected.push(list.querySelector("li:nth-child(0) input") === null);
+                selected.join("|")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("a|b|c|2|b|true"));
+    }
+
+    #[test]
+    fn live_tag_collection_preserves_identity_across_cleanup_and_replacement() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+                var host = document.createElement("div");
+                host.innerHTML = '<span></span><span id="old" name="named">before</span>';
+                var all = host.getElementsByTagName("*");
+                var before = all.length;
+                var first = all[0], held = all.item(1);
+                var checks = [before === 2, held.nodeType === 1, held.missing === undefined,
+                    held instanceof HTMLSpanElement, held === host.lastChild,
+                    held === Object.getOwnPropertyDescriptor(all, "1").value,
+                    held === Array.from(all)[1], held === all.namedItem("named"), held === all.old];
+                held.marker = 42;
+                var calls = 0;
+                function listener() { calls++; }
+                held.addEventListener("probe", listener);
+                host.lastChild.dispatchEvent(new Event("probe"));
+                all[1].removeEventListener("probe", listener);
+                host.innerHTML = '<span id="new"></span>';
+                held.dispatchEvent(new Event("probe"));
+                checks.push(calls === 1, held.marker === 42, held.textContent === "before",
+                    held.parentNode === null, all.length === 1, all.item(1) === null,
+                    all.old === undefined, all.new === host.firstChild, all[0] !== first);
+                checks.join("|")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value, Some(["true"; 18].join("|")));
+    }
+
+    #[test]
     fn html_collection_item_converts_nonnumeric_index_for_parsed_elements() {
         let doc = html::parse(
             r#"<!doctype html><html><head></head><body><div id="host"><img><img id="foo"></div></body></html>"#,
@@ -7663,8 +7788,7 @@ mod tests {
 
     #[test]
     fn performance_timeorigin_now_and_crossoriginisolated() {
-        // hr-time: performance.now() is a positive number, timeOrigin is a real epoch close to
-        // Date.now(), toJSON().timeOrigin matches, and crossOriginIsolated is a boolean.
+        // timeOrigin + now() should track wall time even if session startup takes seconds.
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();
         let mut modules = std::collections::HashMap::new();
@@ -7672,8 +7796,12 @@ mod tests {
             entry.clone(),
             r#"
                 var b = document.body;
-                b.setAttribute('data-now-pos', String(performance.now() > 0));
-                b.setAttribute('data-origin-close', String(Math.abs(Date.now() - performance.timeOrigin) < 1000));
+                var before = Date.now();
+                var elapsed = performance.now();
+                var epoch = performance.timeOrigin + elapsed;
+                var after = Date.now();
+                b.setAttribute('data-now-pos', String(elapsed > 0));
+                b.setAttribute('data-origin-close', String(epoch > before - 1000 && epoch < after + 1000));
                 b.setAttribute('data-tojson', String(performance.toJSON().timeOrigin === performance.timeOrigin));
                 b.setAttribute('data-coi', typeof self.crossOriginIsolated);
                 var n1 = performance.now(), n2 = performance.now();
@@ -7716,7 +7844,7 @@ mod tests {
         assert_eq!(
             attr("data-origin-close").as_deref(),
             Some("true"),
-            "timeOrigin close to Date.now()"
+            "timeOrigin + now() should track Date.now()"
         );
         assert_eq!(
             attr("data-tojson").as_deref(),
@@ -8780,8 +8908,12 @@ mod tests {
             (function () {
                 for (var i = 0; i < 300; i++) {
                     var parent = document.createElement('div');
-                    parent.innerHTML = '<span></span>';
+                    parent.innerHTML = '<span></span><span></span>';
                     parent.firstChild.parentExpando = parent;
+                    // Also leave a collection wrapper uninitialized. Its identity
+                    // cache entry must not keep a detached tree alive.
+                    var spans = parent.getElementsByTagName("span");
+                    if (spans[1].nodeType !== 1) { throw new Error("missing span"); }
                     document.body.appendChild(parent);
                     parent.remove();
                 }

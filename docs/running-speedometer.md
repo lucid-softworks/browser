@@ -86,9 +86,9 @@ paint without exposing their document through the parent DOM APIs.
 Eight pixel regression tests cover those paths, live mutations, percentage widths,
 element scroll reset/detachment, and painting between successive tasks. Scroll-offset
 collection tracks only scrolled elements, avoiding wrapper allocation for untouched
-static content. All 901 workspace tests pass (one ignored),
-and formatting and workspace Clippy checks pass; the vendored Lumen dependency
-continues to emit its 13 existing compiler warnings.
+static content. In this run, 901 workspace tests passed and one was ignored.
+Formatting and workspace Clippy checks passed. The Lumen version used for this run
+emitted 13 compiler warnings.
 The WebDriver navigation regression also verifies that assigning the current hash
 does not reload the page or erase application state.
 
@@ -114,9 +114,9 @@ collection and reuse, input value semantics, missing DOM APIs, and geometry used
 responsive charts and virtualized editors. Nested flex scroll containers now retain
 their assigned height, rather than expanding to the editor's entire document.
 
-Validation: 893 workspace tests passed, one ignored; formatting passed; Clippy reported
-no workspace warnings (the vendored Lumen dependency still emits its 13 existing compiler
-warnings). The real WebDriver WPT smoke run matched main: 282/359 passing subtests across
+In this run, 893 workspace tests passed and one was ignored. Formatting passed and
+Clippy reported no workspace warnings. Lumen emitted 13 compiler warnings.
+The real WebDriver WPT smoke run matched main: 282/359 passing subtests across
 20 files, with zero regressions. This does not imply full WPT conformance.
 
 The [recorded results](benchmarks/speedometer-3.1-2026-11-21.json) include the measured

@@ -20,6 +20,9 @@ pub(crate) fn intrinsic_width(
             return cs.contain_intrinsic_width.unwrap_or(0.0) + p.left + p.right + b.left + b.right;
         }
     }
+    if matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+        return boxx.dimensions.border_box().width;
+    }
     if let Some(w) = explicit_width(boxx, styles) {
         let p = boxx.dimensions.padding;
         let b = boxx.dimensions.border;
@@ -40,6 +43,51 @@ pub(crate) fn intrinsic_width(
         return edges + vertical_block_size(boxx, measurer);
     }
 
+    // A row flex container's unwrapped width includes every in-flow
+    // item's outer contribution, even when the items are block-level.
+    if let Some(cs) = style_of(boxx, styles) {
+        if matches!(
+            cs.display,
+            style::Display::Flex | style::Display::InlineFlex
+        ) && matches!(
+            cs.flex_direction,
+            style::FlexDirection::Row | style::FlexDirection::RowReverse
+        ) {
+            let mut width = edges;
+            let mut first = true;
+            for item in &boxx.children {
+                if is_out_of_flow(item, styles) {
+                    continue;
+                }
+                let contribution = match &item.content {
+                    BoxContent::Text(text) => {
+                        let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let s = &item.style;
+                        run_width(
+                            measurer,
+                            text,
+                            s.font_size,
+                            s.font_weight,
+                            s.letter_spacing,
+                            s.font_family.as_deref(),
+                        )
+                    }
+                    _ => intrinsic_width(item, styles, measurer),
+                };
+                if !first {
+                    width += cs.column_gap;
+                }
+                first = false;
+                let margin = item.dimensions.margin;
+                width += contribution + margin.left + margin.right;
+            }
+            return width;
+        }
+    }
+
     // Gather all words in the subtree; the intrinsic (max-content) inline width is the sum of
     // word widths on a single unwrapped line for the longest text run. We approximate with the
     // widest single contiguous run of text.
@@ -54,14 +102,21 @@ pub(crate) fn intrinsic_width(
                 measurer,
                 &w.text,
                 w.style.font_size,
-                w.style.bold,
+                w.style.font_weight,
                 w.style.letter_spacing,
                 fam,
             );
             let sp = if i == 0 {
                 0.0
             } else {
-                measurer.text_width(" ", w.style.font_size, w.style.bold, fam)
+                run_width(
+                    measurer,
+                    " ",
+                    w.style.font_size,
+                    w.style.font_weight,
+                    w.style.letter_spacing,
+                    fam,
+                )
             };
             line_w += ww + sp;
         }

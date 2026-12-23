@@ -27,7 +27,7 @@ impl Default for ComputedStyle {
             border_is_system: false,
             font_size: 16.0,
             font_family: None,
-            bold: false,
+            font_weight: 400.,
             italic: false,
             text_align: TextAlign::Left,
             display_none: false,
@@ -67,6 +67,7 @@ impl Default for ComputedStyle {
             margin_auto: [false; 4],
             padding: Edges::default(),
             border: Edges::default(),
+            border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
             overflow_scrollport: false,
             border_collapse: BorderCollapse::Separate,
@@ -101,6 +102,7 @@ impl Default for ComputedStyle {
             grid_column: None,
             grid_row: None,
             line_height: None,
+            line_height_ratio: None,
             line_clamp: None,
             text_transform: TextTransform::None,
             letter_spacing: 0.0,
@@ -110,6 +112,7 @@ impl Default for ComputedStyle {
             visibility: Visibility::Visible,
             list_style_type: ListStyleType::Disc,
             underline: false,
+            underline_style: Default::default(),
             line_through: false,
             overline: false,
             vertical_align: VerticalAlign::Baseline,
@@ -125,6 +128,7 @@ impl Default for ComputedStyle {
             transform: None,
             transform_origin: (0.5, 0.5),
             mask_image: None,
+            mask_gradient: None,
             content: None,
             before: None,
             after: None,
@@ -197,6 +201,11 @@ pub(crate) fn rgba_str((r, g, b): (u8, u8, u8), a: u8) -> String {
 }
 
 impl ComputedStyle {
+    /// Binary fallback for renderers without a variable font.
+    pub fn is_bold(&self) -> bool {
+        self.font_weight >= 600.
+    }
+
     /// Return the *computed* value of CSS property `name` (kebab-case) as the string
     /// [`getComputedStyle`](https://developer.mozilla.org/en-US/docs/Web/API/Window/getComputedStyle)
     /// would return for it, for every field this `ComputedStyle` tracks. Properties this struct does
@@ -463,7 +472,18 @@ impl ComputedStyle {
             // Logical border colors resolve (in the default horizontal-tb / ltr writing mode) to the
             // same physical border color.
             | "border-block-start-color" | "border-block-end-color"
-            | "border-inline-start-color" | "border-inline-end-color" => rgb_str(self.border_color),
+            | "border-inline-start-color" | "border-inline-end-color" => {
+                let side = match name.as_str() {
+                    "border-right-color" | "border-inline-end-color" => 1,
+                    "border-bottom-color" | "border-block-end-color" => 2,
+                    "border-left-color" | "border-inline-start-color" => 3,
+                    _ => 0,
+                };
+                if let Some(colors) = self.border_colors {
+                    let c = colors[side];
+                    rgba_str((c.r,c.g,c.b),c.a)
+                } else {rgb_str(self.border_color)}
+            },
             // caret-color (auto) and outline-color (currentColor) resolve to the used color value.
             "caret-color" | "outline-color" => rgb_str(self.color),
             "color-scheme" => match self.color_scheme {
@@ -500,7 +520,7 @@ impl ComputedStyle {
             // --- typography ---
             "font-family" => self.font_family.clone().unwrap_or_default(),
             "font-size" => px(self.font_size),
-            "font-weight" => if self.bold { "700" } else { "400" }.to_string(),
+            "font-weight" => self.font_weight.to_string(),
             "font-style" => if self.italic { "italic" } else { "normal" }.to_string(),
             // `unicode-bidi` is not modeled beyond its initial value; report the initial keyword.
             "unicode-bidi" => "normal".to_string(),

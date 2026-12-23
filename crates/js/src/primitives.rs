@@ -34,6 +34,9 @@ pub(crate) fn arg_node(scope: &mut Ctx, args: &NativeArgs, i: i32) -> Option<dom
 // U+10F800..U+10FFFF. Real scalars in that range are represented as two encoded units.
 // Decode at the Rust boundary exactly as UTF-16 lossy conversion did for the old VM.
 fn decode_lumen_string(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
     if !s
         .chars()
         .any(|c| (0x10f800..=0x10ffff).contains(&(c as u32)))
@@ -53,6 +56,9 @@ fn decode_lumen_string(s: &str) -> String {
 }
 
 fn encode_lumen_string(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
     let mut encoded = String::with_capacity(s.len());
     for c in s.chars() {
         if (0x10f800..=0x10ffff).contains(&(c as u32)) {
@@ -71,19 +77,10 @@ pub(crate) fn js_str(_scope: &mut Ctx, s: &str) -> Value {
     Value::from_string(encode_lumen_string(s))
 }
 
-/// Construct arrays through the realm's captured intrinsic constructor, never page replacements.
+/// Allocate a packed array in the active realm without consulting page code
+/// or converting every index into a property name.
 fn js_array(scope: &mut Ctx, elements: Vec<Value>) -> Value {
-    let global = scope.global_this();
-    let ctor = scope
-        .realm_value_for_host(&global, "browser.array")
-        .expect("Array intrinsic");
-    let array = scope
-        .construct_value(ctor, &[Value::Num(elements.len() as f64)])
-        .unwrap_or_else(|_| panic!("Array construction"));
-    for (i, value) in elements.into_iter().enumerate() {
-        let _ = scope.member_set(&array, &i.to_string(), value);
-    }
-    array
+    scope.make_array(elements)
 }
 
 pub(crate) fn js_id_array(scope: &mut Ctx, ids: &[dom::NodeId]) -> Value {
@@ -2128,6 +2125,30 @@ fn prim_dom_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     rv.set(Value::Num(host_state(scope).dom_version.get() as f64));
 }
 
+// A collection lookup needs either the existing wrapper or the interface
+// for a new one. Avoid crossing the JS boundary again for namespace and tag.
+fn prim_collection_entry(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
+    let Some(id) = arg_node(scope, &args, 0) else {
+        return;
+    };
+    let state = host_state(scope);
+    if let Some(wrapper) = state
+        .node_wrappers
+        .borrow()
+        .get(&id)
+        .and_then(|w| w.upgrade())
+    {
+        rv.set(wrapper);
+        return;
+    }
+    let doc = state.doc.borrow();
+    if let dom::NodeData::Element(el) = &doc.get(id).data {
+        if el.namespace.is_none() && !el.tag.contains('-') {
+            rv.set(js_str(scope, &el.tag));
+        }
+    }
+}
+
 fn prim_cached_node(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     if let Some(node) = arg_node(scope, &args, 0) {
         if let Some(value) = host_state(scope)
@@ -2185,6 +2206,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         }),
     );
     set_fn(scope, global, "__cachedNode", prim_cached_node);
+    set_fn(scope, global, "__collectionEntry", prim_collection_entry);
     set_fn(scope, global, "__cacheNode", prim_cache_node);
     set_fn(scope, global, "__cachedNodeIds", prim_cached_node_ids);
     set_fn(scope, global, "__monotonicNow", prim_monotonic_now);
@@ -2192,12 +2214,9 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__inputValue", prim_input_value);
     set_fn(scope, global, "__setInputValue", prim_set_input_value);
     if scope
-        .realm_value_for_host(global, "browser.array")
+        .realm_value_for_host(global, "browser.detach")
         .is_none()
     {
-        let array = scope
-            .member_get(global, "Array")
-            .unwrap_or_else(|_| panic!("Array intrinsic"));
         let harness = scope
             .member_get(global, "$262")
             .unwrap_or_else(|_| panic!("Lumen host intrinsic"));
@@ -2222,7 +2241,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         let array_buffer_byte_length = scope
             .member_get(&desc, "get")
             .unwrap_or_else(|_| panic!("ArrayBuffer getter"));
-        scope.set_realm_value_for_host(global, "browser.array", array);
         scope.set_realm_value_for_host(global, "browser.detach", detach);
         scope.set_realm_value_for_host(
             global,
