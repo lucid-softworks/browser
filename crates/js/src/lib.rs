@@ -5205,6 +5205,35 @@ mod tests {
     }
 
     #[test]
+    fn subtree_queries_are_borrowable_and_preserve_static_results() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc, vec![r#"
+            const template = document.createElement('template');
+            for (const root of [document.createElement('div'), document.createDocumentFragment(), template.content]) {
+                const proto = root.nodeType === 1 ? Element.prototype : DocumentFragment.prototype;
+                const all = proto.querySelectorAll;
+                const span = document.createElement('span');
+                root.appendChild(span);
+                const snapshot = all.call(root, '*');
+                if (proto.querySelector.call(root, 'span') !== span || snapshot[0] !== span) throw Error('identity');
+                root.appendChild(document.createElement('i'));
+                if (snapshot.length !== 1 || all.call(root, '*').length !== 2) throw Error('snapshot');
+                try {
+                    proto.querySelectorAll = function(sel) { return all.call(this, 'span'); };
+                    if (root.querySelectorAll('*').length !== 1) throw Error('override');
+                } finally { proto.querySelectorAll = all; }
+                for (const method of [all, proto.querySelector]) {
+                    try { method.call(root); throw Error('missing selector'); }
+                    catch (e) { if (!(e instanceof TypeError)) throw e; }
+                }
+            }
+            true
+        "#.into()], "https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn query_selector_all_returns_multiple() {
         let mut doc = dom::Document::new();
         let root = doc.root();
