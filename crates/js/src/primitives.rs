@@ -906,11 +906,11 @@ fn prim_node_at_point(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
     rv.set_int32(node.map_or(-1, |id| id.0 as i32));
 }
 
-/// `__rect(id) -> { x, y, width, height, top, left, right, bottom } | null`
+/// `__rect(id[, scrollX, scrollY]) -> { x, y, width, height, top, left, right, bottom } | null`
 ///
 /// Looks `id` up in the engine-pushed `layout_rects`. The stored rect is document-absolute
-/// (top-origin, CSS px); this returns it **viewport-relative** by subtracting `viewport_scroll_y`
-/// vertically (there is no horizontal scroll, so `left == x_abs`). Returns `null` when the node has
+/// (top-origin, CSS px). Optional ancestor scroll totals replace the translations in the
+/// snapshot before converting to viewport coordinates. Returns `null` when the node has
 /// no laid-out box (detached / display:none / before the first push), so the JS wrapper can fall
 /// back to a zero-rect rather than throw.
 pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
@@ -927,9 +927,26 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
         }
     };
     let scroll_y = state.viewport_scroll_y.get();
-    // Viewport-relative: subtract scroll (vertical only; no horizontal scroll tracked).
-    let left = ax;
-    let top = ay - scroll_y;
+    let mut left = ax;
+    let mut top = ay - scroll_y;
+    if args.length() >= 3 {
+        left -= args.get(1).number_value(scope).unwrap_or_default() as f32;
+        top -= args.get(2).number_value(scope).unwrap_or_default() as f32;
+        // A forced layout clears applied_scroll, whereas a painted snapshot
+        // already includes translations from each scrolled ancestor.
+        let applied = state.applied_scroll.borrow();
+        if !applied.is_empty() {
+            let doc = state.doc.borrow();
+            let mut parent = node.and_then(|n| doc.get(n).parent);
+            while let Some(p) = parent {
+                if let Some(&(x, y)) = applied.get(&p.0) {
+                    left += x;
+                    top += y;
+                }
+                parent = doc.get(p).parent;
+            }
+        }
+    }
     let obj = Value::Obj(scope.new_object());
     let mut put = |k: &str, v: f32| {
         let key = k;

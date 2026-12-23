@@ -724,6 +724,12 @@ mod tests {
             )),
             "140,0,0"
         );
+        assert_eq!(
+            e.console_eval(&format!(
+                "target.scrollIntoView({{block:'nearest',container:'nearest'}});{offsets}"
+            )),
+            "140,0,0"
+        );
         e.render();
         assert_eq!(
             e.console_eval(&format!("target.scrollIntoView(false);{offsets}")),
@@ -844,9 +850,12 @@ mod tests {
         let measure = "[target.offsetLeft,target.offsetTop,target.getBoundingClientRect().left,target.getBoundingClientRect().top].join()";
         assert_eq!(e.console_eval(measure), "0,100,2,102");
         e.console_eval("outer.scrollTo(5,10);panel.scrollTo(10,20);inner.scrollTo(20,30)");
+        assert_eq!(e.console_eval(measure), "0,100,-33,42");
+        assert_eq!(e.console_eval("target.getClientRects()[0].top"), "42");
         e.render();
         assert_eq!(e.console_eval(measure), "0,100,-33,42");
         e.console_eval("outer.scrollTo(0,0);panel.scrollTo(0,0);inner.scrollTo(0,0)");
+        assert_eq!(e.console_eval(measure), "0,100,2,102");
         e.render();
         assert_eq!(e.console_eval(measure), "0,100,2,102");
     }
