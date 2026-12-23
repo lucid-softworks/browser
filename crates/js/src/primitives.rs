@@ -1783,7 +1783,9 @@ pub(crate) fn prim_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRetur
 pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let method = arg_str(scope, &args, 0);
     let raw = arg_str(scope, &args, 1);
-    let body = arg_str(scope, &args, 2);
+    let body = scope
+        .typed_array_bytes(&args.get(2))
+        .unwrap_or_else(|| arg_str(scope, &args, 2).into_bytes());
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
@@ -1822,7 +1824,9 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
 pub(crate) fn prim_start_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let method = arg_str(scope, &args, 0);
     let raw = arg_str(scope, &args, 1);
-    let body = arg_str(scope, &args, 2);
+    let body = scope
+        .typed_array_bytes(&args.get(2))
+        .unwrap_or_else(|| arg_str(scope, &args, 2).into_bytes());
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
