@@ -596,7 +596,8 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::PageDown => "PageDown",
         _ => return false,
     };
-    if !state.tab().is_some_and(|t| t.snapshot.text_focus) {
+    // Enter also activates a focused button. The engine ignores it without a target.
+    if !matches!(event.key, Key::Enter) && !state.tab().is_some_and(|t| t.snapshot.text_focus) {
         let dy = match event.key {
             Key::Down => 40.0,
             Key::Up => -40.0,
