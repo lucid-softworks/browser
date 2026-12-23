@@ -948,24 +948,6 @@
         : false;
     });
 
-    Object.defineProperty(el, "textContent", {
-      // Per spec: null for Document (9) and DocumentType (10); for everything else (Element,
-      // DocumentFragment, Text, Comment, PI) the concatenation / data computed natively.
-      get: function () { var t = __nodeType(id); return (t === 9 || t === 10) ? null : __textContent(id); },
-      // Setter is a no-op on Document/DocumentType (textContent is null there).
-      set: function (v) {
-        var t = __nodeType(id); if (t === 9 || t === 10) { return; }
-        var s = v == null ? "" : String(v);
-        // On a CharacterData node this is "replace data" over the whole node (adjusts live ranges);
-        // on an Element it replaces children, which the native handles.
-        if (t === 3 || t === 4 || t === 7 || t === 8) {
-          var old = __textContent(id).length;
-          __setTextContent(id, s);
-          if (globalThis.__rangesReplaceData) { globalThis.__rangesReplaceData(id, 0, old, s.length); }
-        } else { __setTextContent(id, s); }
-      },
-      enumerable: true, configurable: true
-    });
     // `data` mirrors textContent — used by Vue when patching text/comment anchors. This is a
     // CharacterData property, so only install it on Text/Comment/ProcessingInstruction nodes; on
     // element nodes `data` is a reflected content attribute (e.g. <object>.data is a URL), so leave

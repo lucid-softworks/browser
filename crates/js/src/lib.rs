@@ -9259,6 +9259,43 @@ mod tests {
     }
 
     #[test]
+    fn node_text_content_accessor_uses_the_receiver() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const {get, set} = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+            class Label extends HTMLElement {
+                set textContent(s) { set.call(this, 'label=' + s); }
+            }
+            customElements.define('x-label', Label);
+            const el = document.createElement('x-label');
+            el.textContent = 'hello';
+            const results = [get.call(el)];
+            const text = el.firstChild;
+            const range = document.createRange();
+            range.setStart(text, 3);
+            set.call(text, 'abc');
+            results.push(get.call(el), range.startOffset);
+            set.call(el, null);
+            results.push(el.childNodes.length);
+            const t = document.createElement('template');
+            set.call(t.content, 'fragment');
+            results.push(t.content.textContent, get.call(document) === null);
+            try { get.call({}); } catch (e) { results.push(e.name); }
+            results.join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("label=hello|abc|0|0|fragment|true|TypeError")
+        );
+    }
+
+    #[test]
     fn text_content_get_and_set() {
         let out = env_eval(
             "https://example.com/",

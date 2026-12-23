@@ -9112,6 +9112,32 @@
   // WebIDL accessor functions must be named "get <attr>" / "set <attr>" (idlharness checks .name).
   function __named(n, f) { try { Object.defineProperty(f, "name", { value: n, writable: false, enumerable: false, configurable: true }); } catch (e) {} return f; }
   var NodeCtor = defClass("Node");
+  // Use the receiver rather than a wrapper closure: DOM libraries capture
+  // these accessors and call them on other nodes after patching prototypes.
+  function textContentId(node) {
+    if (!isTreeNode(node)) { throw new TypeError("Illegal invocation"); }
+    return node.__templateSource === undefined ? node.__node : node.__templateSource;
+  }
+  Object.defineProperty(NodeCtor.prototype, "textContent", {
+    get: __named("get textContent", function () {
+      var id = textContentId(this);
+      if (this.nodeType === 2) { return this.value; }
+      if (this.nodeType === 9 || this.nodeType === 10) { return null; }
+      return __textContent(id);
+    }),
+    set: __named("set textContent", function (value) {
+      var id = textContentId(this), type = this.nodeType;
+      if (type === 9 || type === 10) { return; }
+      var text = value == null ? "" : String(value);
+      if (type === 2) { this.value = text; return; }
+      if (type === 3 || type === 4 || type === 7 || type === 8) {
+        var oldLength = __textContent(id).length;
+        __setTextContent(id, text);
+        if (globalThis.__rangesReplaceData) { globalThis.__rangesReplaceData(id, 0, oldLength, text.length); }
+      } else { __setTextContent(id, text); }
+    }),
+    enumerable: true, configurable: true
+  });
   // Walk the native tree so libraries can capture these methods before patching
   // parentNode. The arena keeps shadow roots and template contents under their hosts.
   function treeParent(id, composed) {
@@ -11512,7 +11538,6 @@
             append: function () { for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; this.appendChild(typeof c === "string" ? document.createTextNode(c) : c); } },
             prepend: function () { var r = this.firstChild; for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; this.insertBefore(typeof c === "string" ? document.createTextNode(c) : c, r); } },
             get lastChild() { var k = __children(tplNode); return k.length ? nodeAt(k[k.length - 1]) : null; },
-            get textContent() { var k = __children(tplNode), s = ""; for (var i = 0; i < k.length; i++) { var nd = nodeAt(k[i]); s += (nd && nd.textContent != null ? nd.textContent : ""); } return s; },
             get childNodes() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { a.push(nodeAt(k[i])); } return a; },
             get children() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { a.push(nodeAt(k[i])); } } return a; },
             get firstChild() { var k = __children(tplNode); return k.length ? nodeAt(k[0]) : null; },
