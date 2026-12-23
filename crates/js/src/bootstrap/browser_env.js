@@ -6844,10 +6844,7 @@
               if (!ov || ov === "visible" || ov === "clip") { return 0; }
             } catch (e) {}
             var m = __elemMetrics(self.__node);
-            // The engine pushes visually translated descendant rects after a scroll. Add the
-            // already-applied offset back when deriving the invariant scroll range.
-            var current = Number(self[backing]) || 0;
-            var max = m ? Math.max(0, (m[sizeF] || 0) - (m[clientF] || 0) + current) : 0;
+            var max = m ? Math.max(0, (m[sizeF] || 0) - (m[clientF] || 0)) : 0;
             if (v < 0) { v = 0; } else if (v > max) { v = max; }
             return v;
           };

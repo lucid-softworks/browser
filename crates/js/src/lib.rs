@@ -161,6 +161,7 @@ struct HostState {
     /// `getBoundingClientRect` / `offsetWidth` / `scrollHeight` etc. The engine recomputes layout;
     /// the worker only serves what was pushed (it cannot reach the engine's layout from here).
     layout_rects: RefCell<HashMap<usize, (f32, f32, f32, f32)>>,
+    applied_scroll: RefCell<HashMap<usize, (f32, f32)>>,
     /// The `dom_version` at which `layout_rects` were last valid — either pushed by the engine
     /// (`SessionCmd::SetRects`) or recomputed in-Session ([`forced_layout::ensure_layout_fresh`]).
     /// A geometry read whose `dom_version` is ahead of this re-lays-out the dirty DOM in-Session, so
@@ -284,6 +285,7 @@ impl HostState {
             computed_cache: RefCell::new(None),
             hit_regions: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
+            applied_scroll: RefCell::default(),
             rects_dom_version: Cell::new(0),
             style_context_revision: Cell::new(0),
             used_insets: RefCell::new(HashMap::new()),
