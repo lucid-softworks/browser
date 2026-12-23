@@ -3175,6 +3175,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_html_rgb_and_link_hints_yield_to_css() {
+        let html = "<body text='00FF00' bgcolor='000000' link=' 11Aa33 '><div><a href='/'>go</a><font color='ff8800'>more</font></div>";
+        let body = cs_of(html, "", |e| e.tag == "body");
+        assert_eq!(body.color, (0, 255, 0));
+        assert_eq!(body.background_color, Some((0, 0, 0)));
+        assert_eq!(cs_of(html, "", |e| e.tag == "a").color, (17, 170, 51));
+        assert_eq!(cs_of(html, "", |e| e.tag == "font").color, (255, 136, 0));
+        assert_eq!(
+            cs_of(html, "a {color: red}", |e| e.tag == "a").color,
+            (255, 0, 0)
+        );
+        assert_eq!(
+            cs_of("<body link='red'><a>anchor</a>", "", |e| e.tag == "a").color,
+            cs_of("<body><a>anchor</a>", "", |e| e.tag == "a").color
+        );
+    }
+
+    #[test]
     fn pres_bgcolor_named_and_hex() {
         let red = cs_of(
             r#"<html><body><table><tr><td bgcolor="red">x</td></tr></table></body></html>"#,
