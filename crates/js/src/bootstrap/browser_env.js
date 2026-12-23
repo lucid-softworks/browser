@@ -6431,14 +6431,14 @@
     if (typeof node !== "number") {
     // Element-returning native methods hand back un-enriched wrappers; wrap them so the result
     // is enriched (gets style/classList/dataset) before page code touches it.
-    var elemMethods = ["querySelector", "closest"];
+    var elemMethods = ["closest"];
     for (var mi = 0; mi < elemMethods.length; mi++) {
       (function (mn) {
         var orig = el[mn];
         if (typeof orig === "function") { def(el, mn, function () { return canon(orig.apply(this, arguments)); }); }
       })(elemMethods[mi]);
     }
-    var listMethods = ["querySelectorAll", "getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"];
+    var listMethods = ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"];
     for (var li = 0; li < listMethods.length; li++) {
       (function (mn) {
         var orig = el[mn];
@@ -9270,6 +9270,9 @@
   var ElementCtor = defClass("Element", NodeCtor);
   globalThis.__installAttributeMethods(ElementCtor.prototype);
   delete globalThis.__installAttributeMethods;
+  globalThis.__installSubtreeQueries(ElementCtor.prototype, 1);
+  globalThis.__installSubtreeQueries(DocumentFragmentCtor.prototype, 11);
+  delete globalThis.__installSubtreeQueries;
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
   defClass("SVGElement", ElementCtor);
   defClass("SVGSVGElement", globalThis.SVGElement);
@@ -11443,8 +11446,6 @@
             get firstChild() { var k = __children(tplNode); return k.length ? nodeAt(k[0]) : null; },
             get firstElementChild() { var k = __children(tplNode); for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { return nodeAt(k[i]); } } return null; },
             get childElementCount() { var k = __children(tplNode), n = 0; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { n++; } } return n; },
-            querySelector: function (s) { try { return tpl.querySelector(s); } catch (e) { return null; } },
-            querySelectorAll: function (s) { try { return tpl.querySelectorAll(s); } catch (e) { return []; } },
             getElementById: function (gid) { var found = globalThis.__findElementByIdWithin(tplNode, String(gid)); return found >= 0 ? nodeAt(found) : null; },
             cloneNode: function (deep) {
               var copy = document.createDocumentFragment();

@@ -1598,11 +1598,6 @@
       return __cmpDocPos(id, other.__node);
     });
 
-    def(el, "querySelector", function (sel) { var r = treeScoped(__querySelectorAllWithin(id, String(sel)), id); return r.length ? wrap(r[0]) : null; });
-    def(el, "querySelectorAll", function (sel) {
-      var ids = treeScoped(__querySelectorAllWithin(id, String(sel)), id);
-      return globalThis.__makeNodeList(function () { return ids.map(wrap); }, false);
-    });
     def(el, "getElementsByTagName", function (tag) {
       var qn = String(tag);
       return globalThis.__makeHTMLCollection(function () {
@@ -1720,6 +1715,25 @@
   def(document, "getElementsByClassName", function (cls) {
     var classNames = String(cls);
     return globalThis.__makeHTMLCollection(function () { return treeScoped(__getElementsByClassName(classNames), 0).map(wrap); });
+  });
+  def(globalThis, "__installSubtreeQueries", function (proto, type) {
+    function query(root, args) {
+      if (!root || typeof root.__node !== "number" || __nodeType(root.__node) !== type) {
+        throw new TypeError("Illegal invocation");
+      }
+      if (!args.length) { throw new TypeError("Missing required selector argument"); }
+      // Template contents have a fragment identity but store children on the template.
+      var id = type === 11 && typeof root.__templateSource === "number" ? root.__templateSource : root.__node;
+      return treeScoped(__querySelectorAllWithin(id, String(args[0])), id);
+    }
+    def(proto, "querySelector", function querySelector(sel) {
+      var ids = query(this, arguments);
+      return ids.length ? wrap(ids[0]) : null;
+    });
+    def(proto, "querySelectorAll", function querySelectorAll(sel) {
+      var ids = query(this, arguments);
+      return globalThis.__makeNodeList(function () { return ids.map(wrap); }, false);
+    });
   });
   // Shadow roots share the layout arena, but DOM queries stop at their boundary.
   function treeScoped(ids, scope) {
