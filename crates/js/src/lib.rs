@@ -8099,6 +8099,31 @@ mod tests {
     }
 
     #[test]
+    fn request_copies_and_fetch_ignore_shadowed_request_properties() {
+        let (doc, _) = doc_with_body("");
+        let (_,out)=run_with_dom(doc,vec![r#"
+            const sent = [];
+            globalThis.__startFetch = function(method, url, body, headers) {
+                sent.push([method, url, body, JSON.parse(headers)["x-test"]].join("|"));
+                return sent.length;
+            };
+            const r = new Request("/real",{method:"POST",body:"original"});
+            r.headers.set("X-Test","live");
+            let reads = 0;
+            for (const key of ["url","method","body","mode","credentials","headers","signal","cache","redirect","referrer"]) {
+                Object.defineProperty(r,key,{get(){reads++;throw new Error(key);}});
+            }
+            const copy = new Request(r);
+            const clone = r.clone();
+            fetch(r);
+            fetch(r,{method:"PUT",body:"changed"});
+            [reads,copy.url,clone.body,clone.headers.get("x-test"),...sent].join("|")
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(),Some("0|https://example.com/real|original|live|POST|https://example.com/real|original|live|PUT|https://example.com/real|changed|live"));
+    }
+
+    #[test]
     fn fetch_inherits_request_options_before_applying_overrides() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
