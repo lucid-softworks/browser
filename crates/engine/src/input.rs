@@ -41,27 +41,38 @@ impl Engine {
     /// Coordinate mapping mirrors `render`/`paint_box`: page content is painted at
     /// `(left, header_h - scroll_y)`, so we invert that to get layout coordinates. Returns `None`
     /// when there's no cached layout, no DOM, no box hit, no enclosing link, or the href can't be
-    /// resolved to a fetchable absolute URL (in-page `#frag` / `javascript:` are rejected by
-    /// `resolve_url`).
+    /// resolved to a fetchable URL or an external mail link.
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
         // SAME constants as render/paint_box (no engine inset).
         let left = 0.0;
         let header_h = 0.0;
 
         let cache = self.layout_cache.as_ref()?;
-        let (doc, page_url) = match &self.state {
-            LoadState::Loaded {
-                doc: Some(d), url, ..
-            } => (d, url),
-            _ => return None,
-        };
-
         // Device pixels -> layout coordinates.
         let lx = x - left;
         let ly = y - (header_h - self.scroll_y);
 
         // Find the deepest box containing the point that carries a DOM node.
-        let node = deepest_node_at(&cache.root, lx, ly)?;
+        self.link_for_node(deepest_node_at(&cache.root, lx, ly)?)
+    }
+
+    /// The link eligible for activation by pressing Enter.
+    pub fn focused_link(&self) -> Option<String> {
+        self.link_for_node(dom::NodeId(self.js_context.focus_id()?))
+    }
+
+    fn link_for_node(&self, node: dom::NodeId) -> Option<String> {
+        let LoadState::Loaded {
+            doc: Some(doc),
+            url: page_url,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        if node.0 >= doc.len() {
+            return None;
+        }
 
         // Walk up the DOM to the nearest ancestor-or-self <a> with a non-empty href.
         let mut cur = Some(node);
@@ -70,6 +81,15 @@ impl Engine {
                 if el.tag.eq_ignore_ascii_case("a") {
                     if let Some(href) = el.attrs.get("href") {
                         if !href.trim().is_empty() {
+                            if href
+                                .trim()
+                                .get(..7)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+                            {
+                                return wurl::Url::parse(href.trim())
+                                    .ok()
+                                    .map(|url| url.href().to_owned());
+                            }
                             return resolve_url(page_url, href);
                         }
                     }
