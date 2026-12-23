@@ -9316,6 +9316,48 @@ mod tests {
     }
 
     #[test]
+    fn session_keyboard_activates_buttons_unless_cancelled() {
+        let doc = html::parse(r#"<body><button id="action" type="button">Option</button></body>"#);
+        let (session, snapshot, outputs) = Session::new(
+            doc,
+            vec![r#"
+            var action = document.getElementById("action"), events = [], cancel = "";
+            for (const type of ["keydown", "keyup", "click"]) {
+                action.addEventListener(type, e => {
+                    events.push(type);
+                    if (type === cancel) e.preventDefault();
+                });
+            }
+        "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert_eq!(outputs[0].error, None, "{outputs:?}");
+        let id = find_by_id(&snapshot, snapshot.root(), "action").unwrap().0;
+        let press = |key: &str, code: &str, setup: &str| {
+            session.repl_eval(&format!("events=[];{setup}"));
+            session.dispatch_key(id, key, code);
+            session.repl_eval("events.join()").0
+        };
+        assert_eq!(press("Enter", "Enter", ""), "keydown,click,keyup");
+        assert_eq!(press(" ", "Space", ""), "keydown,keyup,click");
+        assert_eq!(press("Enter", "Enter", "cancel='keydown'"), "keydown,keyup");
+        assert_eq!(press(" ", "Space", "cancel='keyup'"), "keydown,keyup");
+        assert_eq!(
+            press("Enter", "Enter", "cancel='';action.disabled=true"),
+            "keydown,keyup"
+        );
+    }
+
+    #[test]
     fn session_key_input_appends_and_fires_input_handler() {
         let doc = html::parse("<html><body><input id=f></body></html>");
         let (session, snapshot, outputs) = Session::new(

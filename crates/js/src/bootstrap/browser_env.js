@@ -15795,8 +15795,16 @@
   });
 
   // --- key input handler (driven from Rust on physical key presses) -------------------------
-  // Fire keydown, mutate the focused text field's value (firing input), then keyup. Returns
-  // nothing; the caller reads back the updated DOM snapshot. Text-like <input>/<textarea> only.
+  // Reuse mouse activation so click cancellation and form defaults follow the
+  // same path as pointer input. A handler may disable or remove the button.
+  function activateKeyButton(el, nodeId) {
+    var tag = __activationTag(el);
+    if (tag !== "button" && !(tag === "input" && /^(button|submit|reset|image)$/.test(__activationType(el)))) { return; }
+    if (el.isConnected && !el.hasAttribute("disabled")) {
+      __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
+    }
+  }
+  // The host passes cancellation forward between each phase of the key press.
   var textInputTypes = { text: 1, search: 1, email: 1, url: 1, tel: 1, password: 1, number: 1, "": 1 };
   def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed) {
     var el = null;
@@ -15826,6 +15834,7 @@
     if (phase === "keypress") { return allowMutation; }
 
     if ((!phase || phase === "default") && allowMutation) {
+      if (key === "Enter") { activateKeyButton(el, nodeId); }
       var tag = "";
       try { tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : ""; } catch (e2) {}
       var isTextarea = tag === "textarea";
@@ -15877,8 +15886,11 @@
       }
     }
 
-    // keyup always fires.
-    if (!phase || phase === "keyup") { __dispatchSyntheticEvent(nodeId, "keyup", keyProps); }
+    // Space activates on release, after keyup handlers have had a chance to cancel.
+    if (!phase || phase === "keyup") {
+      var released = __dispatchSyntheticEvent(nodeId, "keyup", keyProps);
+      if (key === " " && released && allowMutation) { activateKeyButton(el, nodeId); }
+    }
     return allowMutation;
   });
 
