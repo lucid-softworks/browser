@@ -435,6 +435,10 @@ pub struct ComputedStyle {
     pub max_height: Option<SizeConstraint>,
     /// Margin thicknesses (px). Not inherited. `auto` margins resolve to 0 here; see `margin_auto`.
     pub margin: Edges,
+    /// A UA top margin eligible for suppression at the start of a quirks body.
+    pub quirky_margin_top: bool,
+    /// A default paragraph margin that can be discarded at a quirks cell's end.
+    pub quirky_margin_bottom: bool,
     /// Which margins were specified as `auto` ([top, right, bottom, left]) — needed for the layout to
     /// resolve them (centering / over-constrained boxes) and for `getComputedStyle`'s used value.
     pub margin_auto: [bool; 4],
@@ -688,14 +692,16 @@ pub enum BorderCollapse {
     Collapse,
 }
 
-/// `vertical-align` for inline-level content. Only the `sub`/`super` keywords (subscript /
-/// superscript) are modeled; everything else is treated as `Baseline`.
+/// Vertical alignment for inline runs and table cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerticalAlign {
     #[default]
     Baseline,
     Sub,
     Super,
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// An RGBA color used by gradients and shadows (where alpha is significant, unlike the opaque

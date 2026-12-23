@@ -20,6 +20,7 @@ pub enum Command {
     Wheel { x: f32, y: f32, dy: f32 },
     Scroll(f32),
     Key { key: String, code: String },
+    Tab { backward: bool },
     Text(String),
     SelectionStart { x: f32, y: f32 },
     SelectionExtend { x: f32, y: f32 },
@@ -54,6 +55,8 @@ pub struct Snapshot {
 }
 
 pub enum Event {
+    OpenMail(String),
+    LeavePage,
     Clipboard(String),
     Select(engine::SelectHit),
     Console { document_id: u64, line: String },
@@ -313,9 +316,18 @@ impl Tab {
         self.publish(true);
     }
 
-    fn follow_page_navigation(&mut self) {
+    fn follow_page_navigation(&mut self, activated_mail: Option<&str>) {
         // One request per event-loop turn keeps a redirecting page from starving commands.
         if let Some((url, replace)) = self.engine.take_navigation_request() {
+            if url
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+            {
+                if self.active && activated_mail == Some(url.as_str()) {
+                    self.event(Event::OpenMail(url));
+                }
+                return;
+            }
             if engine::Engine::is_fragment_navigation(&self.snapshot.url, &url) {
                 if replace {
                     self.history.replace(url.clone());
@@ -358,7 +370,7 @@ impl Tab {
                 | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Message::Barrier(reply)) => {
                     self.engine.tick();
-                    self.follow_page_navigation();
+                    self.follow_page_navigation(None);
                     self.publish(true);
                     last_tick = Instant::now();
                     let _ = reply.send(());
@@ -385,7 +397,17 @@ impl Tab {
                             }
                         }
                     }
+                    // Bind the handoff to the actual link before page handlers
+                    // run. Never carry activation across timers or other commands.
+                    let link = match &command {
+                        Command::Click { x, y } => self.engine.link_at(*x, *y),
+                        Command::Key { key, .. } if key == "Enter" => self.engine.focused_link(),
+                        _ => None,
+                    };
                     self.handle(command);
+                    if let Some(mail) = link.filter(|url| url.starts_with("mailto:")) {
+                        self.follow_page_navigation(Some(&mail));
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -396,7 +418,7 @@ impl Tab {
                 }
                 last_tick = Instant::now();
             }
-            self.follow_page_navigation();
+            self.follow_page_navigation(None);
         }
     }
 
@@ -467,6 +489,12 @@ impl Tab {
                 true
             }
             Command::Key { key, code } => self.engine.dispatch_key(&key, &code),
+            Command::Tab { backward } => {
+                if !self.engine.dispatch_tab(backward) {
+                    self.event(Event::LeavePage);
+                }
+                true
+            }
             Command::Text(text) => {
                 let mut dirty = false;
                 for ch in text.chars() {
@@ -630,6 +658,54 @@ mod tests {
             .drain_events()
             .iter()
             .any(|event| matches!(event, Event::Console { line, .. } if line == "before barrier")));
+    }
+
+    #[test]
+    fn mail_handoff_requires_matching_uncancelled_user_activation() {
+        // Observe shell events without starting an external application.
+        let path = std::env::temp_dir().join(format!("browser-mail-{}.html", std::process::id()));
+        std::fs::write(&path, "<a href='mailto:test@example.test' style='display:block;width:200px;height:40px'>Email</a>").unwrap();
+        let absolute = path
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
+        let url = format!("file:///{}", absolute.trim_start_matches('/'));
+        let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+        assert!(worker.send(Command::Navigate(url.clone())));
+        wait_for(&worker, |s| !s.loading && s.url == url);
+        let mails = |command| {
+            assert!(worker.send(command));
+            assert!(worker.synchronize(Duration::from_secs(15)));
+            worker
+                .drain_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::OpenMail(url) => Some(url),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = || Command::Click { x: 20., y: 17. };
+        assert!(mails(Command::Eval("document.querySelector('a').click()".into())).is_empty());
+        assert!(mails(Command::Tab { backward: false }).is_empty());
+        assert_eq!(
+            mails(Command::Key {
+                key: "Enter".into(),
+                code: "Enter".into()
+            }),
+            ["mailto:test@example.test"]
+        );
+        assert_eq!(mails(click()), ["mailto:test@example.test"]);
+        mails(Command::Eval(
+            "document.querySelector('a').onclick=e=>e.preventDefault()".into(),
+        ));
+        assert!(mails(click()).is_empty());
+        mails(Command::Eval("document.querySelector('a').onclick=e=>{e.preventDefault();location.href='mailto:other@example.test'}".into()));
+        assert!(mails(click()).is_empty());
+        drop(worker);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

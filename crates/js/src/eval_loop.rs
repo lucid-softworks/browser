@@ -254,13 +254,27 @@ pub(crate) fn drain_event_loop(
         // Then run one due timer/microtask from the JS event loop, and advance any dedicated
         // workers' loops (their queued message deliveries / fetches / timers run in their own
         // contexts). pump_workers reports whether it did work and the worker in-flight tally.
-        let ran = run_due_timers(scope);
+        let ran = if render_turn {
+            eval_to_bool(scope, "__runDueTimers('task')")
+        } else {
+            run_due_timers(scope)
+        };
         let (wran, wif) = pump_realms(scope);
         worker_in_flight = wif;
         iterations += 1;
         if render_turn {
             did_work |= ran || wran;
             scope.drain_microtasks_for_host();
+            // A backlog of timeouts must not postpone rendering callbacks.
+            // Checkpoint between callbacks so cancellation remains observable.
+            while iterations < EVENT_LOOP_CAP
+                && start.elapsed() < budget
+                && eval_to_bool(scope, "__runDueTimers('frame')")
+            {
+                iterations += 1;
+                did_work = true;
+                scope.drain_microtasks_for_host();
+            }
             break;
         }
         if ran || wran {

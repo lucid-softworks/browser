@@ -243,7 +243,15 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
         }
         for event in events {
             match event {
+                Event::LeavePage if index == state.active && tx.focused() == Some("page") => {
+                    tx.focus("address", true);
+                }
                 Event::Clipboard(value) => tx.copy(value),
+                Event::OpenMail(url) if index == state.active => {
+                    if let Err(error) = tx.open_url(&url) {
+                        tab.record_console(tab.snapshot.document_id, error.to_string());
+                    }
+                }
                 Event::Select(hit) if index == state.active => state.select = Some(hit),
                 Event::Console { document_id, line } => tab.record_console(document_id, line),
                 _ => {}
@@ -567,6 +575,12 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts(state, event, tx) {
         return true;
     }
+    if matches!(event.key, Key::Tab) && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt {
+        state.send(Command::Tab {
+            backward: event.mods.shift,
+        });
+        return true;
+    }
     if event.is_command('c') {
         state.send(Command::CopySelection);
         return true;
@@ -596,7 +610,8 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::PageDown => "PageDown",
         _ => return false,
     };
-    if !state.tab().is_some_and(|t| t.snapshot.text_focus) {
+    // Enter also activates a focused button. The engine ignores it without a target.
+    if !matches!(event.key, Key::Enter) && !state.tab().is_some_and(|t| t.snapshot.text_focus) {
         let dy = match event.key {
             Key::Down => 40.0,
             Key::Up => -40.0,

@@ -57,7 +57,14 @@ Fedora uses `libxkbcommon-devel` and `wayland-devel`; Arch uses `libxkbcommon` a
 Run the window from an X11 or Wayland desktop session. Rune presents through Vulkan, so
 install the Vulkan driver appropriate to your GPU, or Mesa's software Vulkan driver.
 The desktop app bundles Inter as its default page font. Installed fonts still provide
-fallback glyphs; DejaVu Sans also supports the standalone engine test suite.
+fallback glyphs. DejaVu Sans also supports the standalone engine test suite.
+
+For Chinese, Japanese and Korean text, install Noto Sans CJK (Debian/Ubuntu
+`fonts-noto-cjk`). Browser also looks for `NotoSansCJK-Regular.ttc` and
+`NotoSansCJK-VF.otf.ttc` under `$XDG_DATA_HOME/fonts` (default `~/.local/share/fonts`).
+For a Nix package containing `share/fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc`,
+include its `share` directory in `XDG_DATA_DIRS` when launching Browser.
+Restart Browser after adding fonts.
 
 A missing `DISPLAY` and `WAYLAND_DISPLAY` means there is no desktop for a window. SSH,
 containers, and CI can still run the headless tools below when a Vulkan adapter is available.

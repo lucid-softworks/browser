@@ -18,12 +18,12 @@
   // use this rather than `Date.now()`, which would diverge under the load-time fast-forward.
   Object.defineProperty(globalThis, "__loopNow", { value: currentTime, enumerable: false, configurable: true, writable: true });
 
-  function schedule(fn, delay, args, repeat) {
+  function schedule(fn, delay, args, repeat, frame) {
     if (typeof fn !== "function") { return 0; }
     var d = Number(delay) || 0;
     if (d < 0 || d !== d) { d = 0; }
     var id = loop.nextId++;
-    loop.timers.push({ id: id, fn: fn, delay: d, args: args, when: currentTime() + d, repeat: repeat });
+    loop.timers.push({ id: id, fn: fn, delay: d, args: args, when: currentTime() + d, repeat: repeat, frame: !!frame });
     return id;
   }
 
@@ -60,24 +60,32 @@
     });
   });
 
+  var frameTime, frameDeadline;
   define("requestAnimationFrame", function (fn) {
     // No real frames; schedule ~16ms out (one 60fps frame) so rAF runs after 0ms timers. The
     // callback receives a DOMHighResTimeStamp read at FIRE time — performance.now() (the frame time),
     // matching document.timeline.currentTime so animation-timeline tests line up.
     return schedule(function () {
-      var ts = (globalThis.performance && typeof globalThis.performance.now === "function")
-        ? globalThis.performance.now() : currentTime();
+      var ts = frameTime;
+      if (ts == null) {
+        ts = (globalThis.performance && typeof globalThis.performance.now === "function")
+          ? globalThis.performance.now() : currentTime();
+        if (frameDeadline != null) { frameTime = ts; }
+      }
       // Freeze the frame time so document.timeline.currentTime reads the SAME value as the rAF
       // timestamp during this frame (callbacks + their sync continuations).
       globalThis.__frameTime = ts;
       fn(ts);
-    }, 16, [], false);
+    }, 16, [], false, true);
   });
   define("cancelAnimationFrame", globalThis.clearTimeout);
 
   // Reset the per-drain "already fired" set (Rust calls at each drain start) so an interval can't
   // spin within a single realtime tick.
-  define("__beginDrain", function () { loop.firedThisDrain = Object.create(null); });
+  define("__beginDrain", function () {
+    loop.firedThisDrain = Object.create(null);
+    frameTime = frameDeadline = null;
+  });
   // Switch from the load-time virtual clock to the real wall clock (Rust calls once the page is
   // live); re-arm surviving repeating timers to fire `delay` ms from now (real time).
   define("__enterRealtime", function () {
@@ -89,15 +97,20 @@
 
   // Driver called from Rust. Returns true if it ran a task (microtask or timer), false if nothing
   // is currently runnable. One throwing task does not kill the loop: errors are collected.
-  define("__runDueTimers", function () {
+  define("__runDueTimers", function (phase) {
     // The host checkpoints microtasks first. Pick the smallest-`when` timer
     // (skipping a repeat already fired this realtime tick).
     if (loop.timers.length === 0) { return false; }
     // A repeating timer fires at most once per drain (load OR tick) so an interval can't spin to
     // the cap — its callback runs once at load, then once per real-time tick thereafter.
+    // Live rendering gets a separate frame phase. Freeze eligibility before
+    // the first callback so a slow callback cannot pull in its own next frame.
+    if (phase === "frame" && frameDeadline == null) { frameDeadline = currentTime(); }
     var bestIdx = -1, best = null;
     for (var i = 0; i < loop.timers.length; i++) {
       var t = loop.timers[i];
+      if (phase === "task" && t.frame) { continue; }
+      if (phase === "frame" && (!t.frame || t.when > frameDeadline)) { continue; }
       if (t.repeat && loop.firedThisDrain[t.id]) { continue; }
       if (bestIdx < 0 || t.when < best.when || (t.when === best.when && t.id < best.id)) { bestIdx = i; best = t; }
     }

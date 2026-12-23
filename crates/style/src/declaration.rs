@@ -987,6 +987,14 @@ fn set_grid_end(slot: &mut Option<GridPlacement>, val: &str) {
     normalize_grid_placement(slot);
 }
 
+// Hashless RRGGBB is common in HTML attributes but is not a CSS color token.
+fn legacy_color(mut value: String) -> String {
+    if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        value.insert(0, '#');
+    }
+    value
+}
+
 /// Map legacy HTML presentational attributes to CSS declarations ("presentational hints", per the
 /// HTML spec). The returned declarations are injected into the cascade at the very end of the UA
 /// origin — above the UA stylesheet, below all author CSS — so author rules always win while these
@@ -1000,11 +1008,12 @@ fn set_grid_end(slot: &mut Option<GridPlacement>, val: &str) {
 /// - `bgcolor` on `table`/`tr`/`td`/`th`/`body` → `background-color` (named, `#rgb`, `#rrggbb`).
 /// - `align=left|center|right` on `td`/`th`/`tr` → `text-align`. On `table`/`img` it is skipped
 ///   (float/box alignment isn't modeled) — documented as a gap.
-/// - `valign` on `td`/`th`/`tr` → `vertical-align` (the value is mapped; layout only honors `top`).
+/// - `valign` on `td`/`th`/`tr` → `vertical-align`.
 /// - `width`/`height` (`N` px or `N%`) on `table`/`td`/`th` → `width`/`height` (px only; `%` is
 ///   mapped to a `%` string which the length parser drops — a documented gap for table/cell `%`).
 ///   `<img>` width/height are handled in the replaced-element path, so they are NOT emitted here.
-/// - `<font color>` → `color`; `<font size>` is skipped (the legacy 1–7 scale is awkward) — gap.
+/// - `<font color>` → `color`; `<font size>` → absolute CSS font-size keyword;
+///   `<font face>` → `font-family`.
 pub(crate) fn presentational_hints(
     doc: &dom::Document,
     node_id: dom::NodeId,
@@ -1012,6 +1021,11 @@ pub(crate) fn presentational_hints(
 ) -> Vec<(String, String)> {
     let tag = el.tag.to_ascii_lowercase();
     let mut out: Vec<(String, String)> = Vec::new();
+    if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
+        if let Some(value) = el.attrs.get("pointer-events") {
+            out.push(("pointer-events".into(), value.clone()));
+        }
+    }
     let attr = |name: &str| el.attrs.get(name).map(|s| s.trim().to_string());
 
     // A length attribute value: bare number → px; `N%` → percent string (length parser ignores %).
@@ -1046,7 +1060,7 @@ pub(crate) fn presentational_hints(
                     out.push(("border-spacing".into(), format!("{n}px")));
                 }
             }
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(w) = attr("width") {
@@ -1080,7 +1094,7 @@ pub(crate) fn presentational_hints(
             if let Some(v) = attr("valign").map(|v| v.to_ascii_lowercase()) {
                 out.push(("vertical-align".into(), v));
             }
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(w) = attr("width") {
@@ -1098,7 +1112,7 @@ pub(crate) fn presentational_hints(
             }
         }
         "tr" => {
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(a) = attr("align").map(|a| a.to_ascii_lowercase()) {
@@ -1110,23 +1124,69 @@ pub(crate) fn presentational_hints(
                 out.push(("vertical-align".into(), v));
             }
         }
+        "a" if el.attrs.contains_key("href") => {
+            let mut parent = doc.get(node_id).parent;
+            while let Some(id) = parent {
+                let node = doc.get(id);
+                if let dom::NodeData::Element(body) = &node.data {
+                    if body.tag == "body" {
+                        if let Some(color) = body.attrs.get("link") {
+                            out.push(("color".into(), legacy_color(color.trim().to_string())));
+                        }
+                        break;
+                    }
+                }
+                parent = node.parent;
+            }
+        }
         "body" => {
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
-            if let Some(c) = attr("text") {
+            if let Some(c) = attr("text").map(legacy_color) {
                 out.push(("color".into(), c));
             }
         }
         "font" => {
-            if let Some(c) = attr("color") {
+            if let Some(family) = attr("face").filter(|value| !value.is_empty()) {
+                out.push(("font-family".into(), family));
+            }
+            if let Some(c) = attr("color").map(legacy_color) {
                 out.push(("color".into(), c));
+            }
+            if let Some(size) = attr("size").as_deref().and_then(legacy_font_size) {
+                out.push(("font-size".into(), size.into()));
             }
             // `size` (the legacy 1..7 / relative scale) is intentionally skipped.
         }
         _ => {}
     }
     out
+}
+
+/// Signed HTML font sizes are offsets from size 3, independent of the parent.
+fn legacy_font_size(value: &str) -> Option<&'static str> {
+    let (base, sign, digits) = match value.as_bytes().first()? {
+        b'+' => (3, 1, &value[1..]),
+        b'-' => (3, -1, &value[1..]),
+        _ => (0, 1, value),
+    };
+    let mut digits = digits.bytes().take_while(u8::is_ascii_digit).peekable();
+    digits.peek()?;
+    // Once at the upper bound further digits cannot change the clamped result.
+    let number = digits.fold(0, |n, digit| (10 * n + i32::from(digit - b'0')).min(7));
+    let index = (base + sign * number).clamp(1, 7) - 1;
+    Some(
+        [
+            "x-small",
+            "small",
+            "medium",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+        ][index as usize],
+    )
 }
 
 /// Walk up from `node_id` to the nearest ancestor `<table>` element, returning its element data
@@ -1528,6 +1588,33 @@ pub(crate) fn apply_declaration(
             }
         }
         "background-color" | "background" => {
+            let val = val.trim();
+            let val = if val
+                .get(..11)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("light-dark("))
+            {
+                let Some(args) = val[11..].strip_suffix(')') else {
+                    return;
+                };
+                let (light, Some(dark)) = split_first_comma(args) else {
+                    return;
+                };
+                // Validate both branches before allowing the shorthand to reset other layers.
+                if split_first_comma(dark).1.is_some()
+                    || [light, dark]
+                        .iter()
+                        .any(|c| parse_rgba_ctx(c, current_color, inherited_color).is_none())
+                {
+                    return;
+                }
+                if style.color_scheme.resolves_dark(color_scheme_dark()) {
+                    dark.trim()
+                } else {
+                    light.trim()
+                }
+            } else {
+                val
+            };
             let shorthand_color;
             let color = if prop == "background" {
                 let Some(bg) = parse_background_shorthand(val, current_color, inherited_color)
@@ -1680,6 +1767,9 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "vertical-align" => match val.trim().to_ascii_lowercase().as_str() {
+            "top" => style.vertical_align = VerticalAlign::Top,
+            "middle" => style.vertical_align = VerticalAlign::Middle,
+            "bottom" => style.vertical_align = VerticalAlign::Bottom,
             "sub" => style.vertical_align = VerticalAlign::Sub,
             "super" => style.vertical_align = VerticalAlign::Super,
             "baseline" => style.vertical_align = VerticalAlign::Baseline,
@@ -1701,6 +1791,7 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "display" => match val.trim().to_ascii_lowercase().as_str() {
+            "inherit" => style.display = parent.display,
             "none" => style.display = Display::None,
             "block" => style.display = Display::Block,
             "inline" => style.display = Display::Inline,
@@ -2411,6 +2502,22 @@ pub(crate) fn apply_declaration(
             // `break-word` is a deprecated alias whose effect belongs to `overflow-wrap`, and
             // `auto-phrase` needs phrase analysis we don't have — both fall back to `normal`, which
             // is the closest defined behaviour.
+            _ => {}
+        },
+        "pointer-events" => match val.trim().to_ascii_lowercase().as_str() {
+            "none" => {
+                style.extra_properties.insert(prop.into(), "none".into());
+            }
+            "initial" | "auto" => {
+                style.extra_properties.remove(prop);
+            }
+            "inherit" | "unset" => {
+                if let Some(value) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), value.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+            }
             _ => {}
         },
         "visibility" => match val.trim().to_ascii_lowercase().as_str() {

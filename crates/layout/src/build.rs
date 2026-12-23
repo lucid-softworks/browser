@@ -9,7 +9,7 @@ use std::collections::HashMap;
 pub(crate) fn is_non_rendered_tag(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),
-        "script" | "style" | "head" | "title" | "noscript" | "template" | "meta" | "link"
+        "script" | "head" | "noscript" | "template" | "meta" | "link"
     )
 }
 
@@ -298,6 +298,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         border_collapse: cs.border_collapse,
         is_table_cell: cs.display == style::Display::TableCell,
         is_legend: false,
+        quirks_body: false,
         is_button: false,
         is_iframe: false,
         underline: cs.underline,
@@ -309,6 +310,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         word_break: cs.word_break,
         opacity: cs.opacity,
         visible: cs.visibility == style::Visibility::Visible,
+        pointer_events_none: cs
+            .extra_properties
+            .get("pointer-events")
+            .is_some_and(|v| v == "none"),
         visited_link: cs.visited_link,
         display_block: cs.display_block,
         clips_overflow: cs.overflow_scrollport,
@@ -981,18 +986,24 @@ pub(crate) fn build_box(
             // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
             // propagated overflow again at a short root/body would cut off overlays
             // and exclude them from pointer hit testing.
-            if ps.clips_overflow {
+            if ps.clips_overflow || doc.quirks_mode {
                 let at_root = node.parent == Some(doc.root());
-                let propagated_body = el.tag.eq_ignore_ascii_case("body")
+                let primary_body = el.tag.eq_ignore_ascii_case("body")
                     && node.parent.is_some_and(|parent| {
                         let root = doc.get(parent);
                         root.parent == Some(doc.root())
                             && matches!(&root.data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("html"))
-                            && styles.get(&parent).is_some_and(|s| s.get_property("overflow") == "visible")
                             && root.children.iter().find(|&&child| {
                                 matches!(&doc.get(child).data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("body"))
                             }) == Some(&id)
                     });
+                ps.quirks_body = doc.quirks_mode && primary_body;
+                let propagated_body = primary_body
+                    && ps.clips_overflow
+                    && node
+                        .parent
+                        .and_then(|id| styles.get(&id))
+                        .is_some_and(|s| s.get_property("overflow") == "visible");
                 if at_root || propagated_body {
                     ps.clips_overflow = false;
                 }
@@ -1004,6 +1015,37 @@ pub(crate) fn build_box(
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
             bx.children = children;
+            if doc.quirks_mode && cs.display == style::Display::TableCell {
+                // Inline wrappers containing blocks (e.g. legacy <font>) are
+                // blockified above. Look through them, but stop at real blocks.
+                let mut container = &mut bx;
+                while let Some(last) = container.children.iter_mut().rev().find(|child| {
+                    !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+                }) {
+                    let Some(s) = style_of(last, styles) else {
+                        break;
+                    };
+                    if s.quirky_margin_bottom && s.display == style::Display::Block {
+                        last.dimensions.margin.bottom = 0.;
+                        break;
+                    }
+                    if s.display != style::Display::Inline
+                        || !matches!(last.content, BoxContent::Block)
+                    {
+                        break;
+                    }
+                    container = last;
+                }
+            }
+            if !doc.quirks_mode
+                && node.parent.is_some_and(|parent| {
+                    styles
+                        .get(&parent)
+                        .is_some_and(|s| s.display == style::Display::Block)
+                })
+            {
+                collapse_block_edges(&mut bx, cs, styles);
+            }
             out.push(bx);
         }
         _ => {

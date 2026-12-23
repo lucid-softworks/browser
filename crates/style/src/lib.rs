@@ -342,6 +342,24 @@ mod tests {
     }
 
     #[test]
+    fn light_dark_background_uses_the_cascaded_scheme() {
+        let doc = html::parse("<div><p></p><span></span><i></i></div>");
+        let sheet = css::parse(
+            "div { background: light-dark(#eee, #222); color-scheme:dark }
+             p { background-color: LIGHT-DARK(red, rgba(1,2,3,0.5)) }
+             span { color-scheme:light !important; background:light-dark(#eee,#222); color-scheme:dark }
+             i { background:blue; background:light-dark(bogus,red); background:light-dark(red,green,blue) }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let style = |tag: &str| &map[&elem(&doc, |e| e.tag == tag)];
+        assert_eq!(style("div").background_color, Some((34, 34, 34)));
+        assert_eq!(style("p").background_color, Some((1, 2, 3)));
+        assert_eq!(style("p").background_alpha, 128);
+        assert_eq!(style("span").background_color, Some((238, 238, 238)));
+        assert_eq!(style("i").background_color, Some((0, 0, 255)));
+    }
+
+    #[test]
     fn background_shorthand_resets_only_after_successful_parse() {
         let doc = html::parse("<button>Menu</button><div></div><p></p><span></span><i></i>");
         let sheet = css::parse(
@@ -477,6 +495,24 @@ mod tests {
         assert_eq!(s.margin.left, 0.0);
         // getComputedStyle string form.
         assert_eq!(s.get_property("margin-top"), "16px");
+    }
+
+    #[test]
+    fn ua_heading_sizes_follow_the_parent_font_size() {
+        for size in [16., 20.] {
+            let doc = html::parse(&format!(
+                "<div style='font-size:{size}px'><h1>A</h1><h2>B</h2><h3>C</h3><h4>D</h4><h5>E</h5><h6>F</h6></div>"
+            ));
+            let map = cascade(&doc, &[]);
+            for (level, scale) in [2., 1.5, 1.17, 1., 0.83, 0.67].into_iter().enumerate() {
+                let tag = format!("h{}", level + 1);
+                let id = elem(&doc, |e| e.tag == tag);
+                assert!(
+                    (map[&id].font_size - size * scale).abs() < 0.01,
+                    "{tag} at {size}px"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3139,6 +3175,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_html_rgb_and_link_hints_yield_to_css() {
+        let html = "<body text='00FF00' bgcolor='000000' link=' 11Aa33 '><div><a href='/'>go</a><font color='ff8800'>more</font></div>";
+        let body = cs_of(html, "", |e| e.tag == "body");
+        assert_eq!(body.color, (0, 255, 0));
+        assert_eq!(body.background_color, Some((0, 0, 0)));
+        assert_eq!(cs_of(html, "", |e| e.tag == "a").color, (17, 170, 51));
+        assert_eq!(cs_of(html, "", |e| e.tag == "font").color, (255, 136, 0));
+        assert_eq!(
+            cs_of(html, "a {color: red}", |e| e.tag == "a").color,
+            (255, 0, 0)
+        );
+        assert_eq!(
+            cs_of("<body link='red'><a>anchor</a>", "", |e| e.tag == "a").color,
+            cs_of("<body><a>anchor</a>", "", |e| e.tag == "a").color
+        );
+    }
+
+    #[test]
     fn pres_bgcolor_named_and_hex() {
         let red = cs_of(
             r#"<html><body><table><tr><td bgcolor="red">x</td></tr></table></body></html>"#,
@@ -3152,6 +3206,57 @@ mod tests {
             |e| e.tag == "table",
         );
         assert_eq!(hex.background_color, Some((0, 255, 0)));
+    }
+
+    #[test]
+    fn legacy_face_is_an_inherited_font_family_hint() {
+        let markup = "<font face='Courier New,Courier'><span>text</span></font>";
+        assert_eq!(
+            cs_of(markup, "", |e| e.tag == "span").get_property("font-family"),
+            "Courier New, Courier"
+        );
+        assert_eq!(
+            cs_of(markup, "font { font-family: serif }", |e| e.tag == "span")
+                .get_property("font-family"),
+            "serif"
+        );
+        assert_eq!(
+            cs_of(
+                "<div style='font-family:serif'><font face='  '>text</font></div>",
+                "",
+                |e| e.tag == "font"
+            )
+            .get_property("font-family"),
+            "serif"
+        );
+    }
+
+    #[test]
+    fn legacy_font_size_uses_a_clamped_absolute_scale() {
+        for (value, px) in [
+            ("1", 10.),
+            ("2", 13.),
+            ("3", 16.),
+            ("4", 18.),
+            ("+2", 24.),
+            ("6", 32.),
+            ("7", 48.),
+            ("-1", 13.),
+            ("-999", 10.),
+            ("99999999999999", 48.),
+            ("invalid", 31.),
+        ] {
+            let html = format!("<div style='font-size:31px'><font size='{value}'>x</font></div>");
+            assert_eq!(
+                cs_of(&html, "", |e| e.tag == "font").font_size,
+                px,
+                "{value}"
+            );
+            assert_eq!(
+                cs_of(&html, "font {font-size:15px}", |e| e.tag == "font").font_size,
+                15.
+            );
+        }
     }
 
     #[test]

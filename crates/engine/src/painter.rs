@@ -2082,20 +2082,32 @@ pub(crate) fn draw_text_spaced(
     color: Color,
     letter_spacing: f32,
 ) -> f32 {
+    let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
+        for row in 0..g.height {
+            for col in 0..g.width {
+                let cov = g.coverage[row * g.width + col];
+                if cov == 0 {
+                    continue;
+                }
+                let dx = pen as i32 + g.left + col as i32;
+                let dy = baseline_y as i32 + g.top + row as i32;
+                fb.blend_coverage(dx, dy, cov, color);
+            }
+        }
+    };
+    if let Some(width) = font.shape_run(
+        text,
+        px,
+        400.,
+        letter_spacing,
+        Some(&mut |dx, dy, g| draw(x + dx, baseline_y + dy, &g)),
+    ) {
+        return x + width;
+    }
     let mut pen = x;
     for ch in text.chars() {
         if let Some(g) = font.rasterize(ch, px) {
-            for row in 0..g.height {
-                for col in 0..g.width {
-                    let cov = g.coverage[row * g.width + col];
-                    if cov == 0 {
-                        continue;
-                    }
-                    let dx = pen as i32 + g.left + col as i32;
-                    let dy = baseline_y as i32 + g.top + row as i32;
-                    fb.blend_coverage(dx, dy, cov, color);
-                }
-            }
+            draw(pen, baseline_y, &g);
             pen += g.advance;
         } else {
             pen += font.advance(ch, px);

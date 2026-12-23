@@ -81,6 +81,8 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
+    /// Last viewport offset sent to the script worker for these document rects, in CSS px.
+    script_scroll_y: f32,
     dw: u32,
     dh: u32,
     root: layout::LayoutBox,
@@ -286,6 +288,192 @@ mod tests {
         // An existing face must survive a subsequent fallback request without reloading.
         assert!(engine.ensure_default_font(b"invalid"));
         assert!(engine.framebuffer().is_some());
+    }
+
+    #[test]
+    fn forced_layout_uses_the_engine_face_without_web_fonts() {
+        use layout::TextMeasurer;
+        let face = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let expected = FontMeasurer {
+            font: &face,
+            faces: &HashMap::new(),
+        }
+        .text_width("Wide WWW", 20., 400., None);
+        let mut e = Engine::with_font(Some(face));
+        assert_eq!(e.load_url("about:blank"), 0);
+        e.render();
+        let width = e.console_eval(
+            "document.body.innerHTML='<span style=\"display:inline-block;font-size:20px\">Wide WWW</span>';document.body.firstElementChild.getBoundingClientRect().width",
+        );
+        assert!(
+            (width.parse::<f32>().unwrap() - expected).abs() < 0.1,
+            "{width} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn forced_layout_uses_the_painted_web_font() {
+        let dir = std::env::temp_dir().join(format!("browser_web_font_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(
+            dir.join("face.ttf"),
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf"),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            r#"<style>
+          @font-face { font-family: TestFace; src: url('face.ttf') }
+          #label { display:inline-block; font-family: TestFace; font-size:20px; font-weight:700 }
+          </style><body><span id="label">YouTube settings and controls</span></body>"#,
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(800, 600, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        assert!(e.font_faces.contains_key("testface"));
+        e.render();
+        let forced = e.console_eval(
+            "label.textContent='Privacy settings and controls';label.getBoundingClientRect().width",
+        );
+        e.render();
+        let painted = e.console_eval("label.getBoundingClientRect().width");
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(painted.parse::<f32>().unwrap() > 0.);
+        assert_eq!(forced, painted);
+        assert_eq!(e.load_url("about:blank"), 0);
+        assert!(e.font_faces.is_empty());
+    }
+
+    #[test]
+    fn table_inner_text_trims_cell_edges_and_keeps_quirks_paragraph_breaks() {
+        for (doctype, expected) in [
+            ("", "before\n\n\t\t\nA\tB C\tD\n\nafter"),
+            ("<!doctype html>", "before\n\n\t\t\nA\tB C\tD\nafter"),
+        ] {
+            let markup = format!("{doctype}before<p><table><tr><td> <img> </td><td> </td><td> <img> </td></tr><tr><td> A </td><td> B  C </td><td> D </td></tr></table></p>after");
+            let mut e = load_rendered(&markup, "cell-inner-text.html", 400, 200);
+            assert_eq!(
+                e.console_eval("document.body.innerText"),
+                expected,
+                "{doctype}"
+            );
+        }
+    }
+
+    #[test]
+    fn title_inside_body_is_metadata_by_default() {
+        let mut e = load_rendered(
+            "<body><header><title>Page name</title></header><h1>Visible</h1></body>",
+            "browser_title_in_header.html",
+            390,
+            844,
+        );
+        assert_eq!(e.console_eval("document.body.innerText"), "Visible");
+        assert_eq!(e.console_eval("document.title"), "Page name");
+        assert_eq!(
+            e.console_eval("document.body.textContent"),
+            "Page nameVisible"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('title')).display"),
+            "none"
+        );
+        e.console_eval("document.querySelector('title').style.display = 'block'");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.body.innerText"),
+            "Page name\nVisible"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('title').offsetHeight > 0"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn body_style_source_is_hidden_until_displayed() {
+        let mut e = load_rendered(
+            "<body><style id='rules'>p{color:red}</style><p>Visible</p></body>",
+            "browser_body_style_text.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("document.body.innerText"), "Visible");
+        assert_eq!(e.console_eval("rules.innerText"), "p{color:red}");
+        assert_eq!(
+            e.console_eval("document.body.textContent"),
+            "p{color:red}Visible"
+        );
+        assert_eq!(e.console_eval("getComputedStyle(rules).display"), "none");
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('p')).color"),
+            "rgb(255, 0, 0)"
+        );
+        e.console_eval("rules.style.display = 'block'");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.body.innerText"),
+            "p{color:red}\n\nVisible"
+        );
+        assert_eq!(
+            e.console_eval("rules.getBoundingClientRect().height > 0"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn animation_frames_progress_despite_a_live_timer_backlog() {
+        let mut e = load_rendered(
+            "<body><script>window.eventsSeen = []</script></body>",
+            "browser_live_frame_backlog.html",
+            320,
+            200,
+        );
+        e.console_eval(
+            r#"
+            let now = Date.now();
+            Date.now = () => now;
+            for (let i = 0; i < 120; i++) setTimeout(() => eventsSeen.push("timer"), 0);
+            requestAnimationFrame(t => {
+                eventsSeen.push("first");
+                window.firstTime = t;
+                queueMicrotask(() => cancelAnimationFrame(window.cancelMe));
+                requestAnimationFrame(() => eventsSeen.push("next"));
+            });
+            window.cancelMe = requestAnimationFrame(() => eventsSeen.push("cancelled"));
+            requestAnimationFrame(t => eventsSeen.push(t === firstTime ? "same" : "different"));
+            now += 40;
+        "#,
+        );
+        // Each console evaluation returns its value before draining one live turn.
+        assert_eq!(
+            e.console_eval("now += 40; eventsSeen.join()"),
+            "timer,first,same"
+        );
+        assert_eq!(
+            e.console_eval("eventsSeen.join()"),
+            "timer,first,same,timer,next"
+        );
+    }
+
+    #[test]
+    fn location_reload_requests_current_url_without_appending_history() {
+        let mut e = load_rendered(
+            "<body><script>window.ready = true</script></body>",
+            "browser_location_reload.html",
+            320,
+            200,
+        );
+        let url = e.console_eval("location.href");
+        assert_eq!(e.take_navigation_request(), None);
+        assert_eq!(e.console_eval("location.reload(); location.href"), url);
+        assert_eq!(e.take_navigation_request(), Some((url, true)));
+        assert_eq!(e.take_navigation_request(), None);
     }
 
     #[test]
@@ -634,6 +822,82 @@ mod tests {
     }
 
     #[test]
+    fn explicit_display_inherit_keeps_nested_flex_items_in_a_row() {
+        let mut e = load_rendered(
+            r#"<body><div id="row" style="display:flex">
+                <div id="optionBox" style="display:inherit;width:200px">
+                    <span id="icon" style="display:inline-flex;width:20px;height:20px;margin-right:14px"></span>
+                    <div id="labelBox" style="display:flex;flex-direction:column">Result</div>
+                </div>
+            </div></body>"#,
+            "browser_display_inherit_flex.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(optionBox).display"),
+            "flex"
+        );
+        assert_eq!(
+            e.console_eval(
+                "labelBox.getBoundingClientRect().left - icon.getBoundingClientRect().left"
+            ),
+            "34"
+        );
+        assert_eq!(
+            e.console_eval(
+                "labelBox.getBoundingClientRect().top === icon.getBoundingClientRect().top"
+            ),
+            "true"
+        );
+        e.console_eval("row.style.display='block'");
+        assert_eq!(
+            e.console_eval("getComputedStyle(optionBox).display"),
+            "block"
+        );
+    }
+
+    #[test]
+    fn auto_margins_center_constrained_blocks_and_replaced_children() {
+        let mut e = load_rendered(
+            r#"<body style="margin:auto;max-width:416px;padding:0 32px">
+            <svg width="44" height="44" style="display:block;margin:0 auto"></svg>
+            <img width="40" height="20" style="display:block;margin-left:auto;margin-right:10px">
+            </body>"#,
+            "browser_constrained_auto_margins.html",
+            1280,
+            800,
+        );
+        let lefts = "Array.from(document.querySelectorAll('body,svg,img'), n=>n.getBoundingClientRect().left).join()";
+        assert_eq!(e.console_eval(lefts), "400,618,798");
+        e.set_viewport(390, 844, 1.0);
+        e.render();
+        assert_eq!(e.console_eval(lefts), "0,173,308");
+    }
+
+    #[test]
+    fn flex_auto_basis_resolves_percentage_widths_and_box_sizing() {
+        let mut e = load_rendered(
+            r#"<body><div id="row" style="display:flex;width:600px;padding:10px">
+                <div id="wrapper" style="width:50%;padding:4px;box-sizing:border-box;margin-right:10px">Search</div>
+                <div id="control" style="width:40px;box-sizing:border-box;padding:8px"></div>
+                <div id="content" style="width:25%;padding:5px;box-sizing:content-box"></div>
+                <div id="rest" style="flex:1"></div>
+            </div></body>"#,
+            "browser_flex_auto_basis_width.html",
+            900,
+            200,
+        );
+        let widths =
+            "[wrapper,control,content,rest].map(n=>n.getBoundingClientRect().width).join()";
+        assert_eq!(e.console_eval(widths), "300,40,160,90");
+        e.console_eval("row.style.width='400px'");
+        assert_eq!(e.console_eval(widths), "200,40,110,40");
+        e.console_eval("content.style.flexBasis='50px'");
+        assert_eq!(e.console_eval("content.offsetWidth"), "60");
+    }
+
+    #[test]
     fn bounding_client_rect_and_metrics_report_real_geometry() {
         // A div with an explicit 200x80 box. After load+layout the engine pushes the laid-out rects
         // to the JS session, so getBoundingClientRect / offsetWidth / offsetHeight read real values
@@ -667,6 +931,109 @@ mod tests {
     }
 
     #[test]
+    fn scroll_into_view_reveals_target_through_nested_scrollports() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+          <div id="outer" style="width:140px;height:100px;overflow:auto">
+            <div style="height:120px"></div>
+            <div id="inner" style="width:120px;height:60px;overflow:auto">
+              <div style="height:180px"></div>
+              <div id="target" style="height:20px;width:200px"></div>
+              <div style="height:80px"></div>
+            </div>
+          </div></body>"#,
+            "browser_nested_reveal.html",
+            300,
+            200,
+        );
+        let offsets = "[inner.scrollTop,outer.scrollTop,inner.scrollLeft].join()";
+        assert_eq!(
+            e.console_eval(&format!(
+                "target.scrollIntoView({{block:'nearest',container:'nearest'}});{offsets}"
+            )),
+            "140,0,0"
+        );
+        assert_eq!(
+            e.console_eval(&format!(
+                "target.scrollIntoView({{block:'nearest',container:'nearest'}});{offsets}"
+            )),
+            "140,0,0"
+        );
+        e.render();
+        assert_eq!(
+            e.console_eval(&format!("target.scrollIntoView(false);{offsets}")),
+            "140,80,0"
+        );
+        e.render();
+        assert_eq!(
+            e.console_eval("target.getBoundingClientRect().bottom"),
+            "100"
+        );
+        assert_eq!(e.console_eval(&format!("target.scrollIntoView({{block:'center',inline:'end',container:'nearest'}});{offsets}")), "160,80,80");
+        e.render();
+        assert_eq!(
+            e.console_eval("target.scrollIntoView();inner.scrollTop"),
+            "180"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_stops_at_fixed_dialog_and_skips_visible_target() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+          <div style="height:1000px"></div>
+          <div style="position:fixed;top:40px;left:0;width:140px">
+            <div id="panel" style="height:60px;overflow:auto">
+              <div style="height:180px"></div>
+              <div id="action" style="height:20px"></div>
+            </div>
+          </div></body>"#,
+            "browser_fixed_reveal.html",
+            300,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("action.scrollIntoView();panel.scrollTop"),
+            "140"
+        );
+        e.render();
+        assert_eq!(e.scroll_y, 0.);
+        assert_eq!(
+            e.console_eval("action.scrollIntoView({block:'nearest'});panel.scrollTop"),
+            "140"
+        );
+    }
+
+    #[test]
+    fn viewport_scroll_updates_script_geometry_on_cached_paints() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0"><div style="height:400px"></div>
+            <a id="learn" href="https://example.org/" style="display:block;height:40px">Learn more</a></body>"#,
+            "browser_cached_scroll_rects.html",
+            300,
+            200,
+        );
+        for scale in [1., 2.] {
+            e.set_viewport(300, 200, scale);
+            e.render();
+            e.scroll_at(10., 20., 2000.);
+            e.render();
+            assert_eq!(e.console_eval("[scrollY,pageYOffset,learn.getBoundingClientRect().top,document.elementFromPoint(10,170).id].join()"), "240,240,160,learn");
+            e.render();
+            e.scroll_by(-40. * scale);
+            e.render();
+            assert_eq!(
+                e.console_eval("[scrollY,learn.getBoundingClientRect().top].join()"),
+                "200,200"
+            );
+            e.render();
+            e.scroll_by(-2000.);
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "0");
+        }
+    }
+
+    #[test]
     fn wheel_scroll_chains_at_container_limits() {
         let mut e = load_rendered(
             r#"<html><body style="margin:0">
@@ -692,6 +1059,63 @@ mod tests {
         assert_eq!(e.body_attr("data-scrolled").as_deref(), Some("70"));
         e.scroll_at(200., 20., 20.);
         assert_eq!(e.scroll_y, 30.);
+    }
+
+    #[test]
+    fn element_scroll_ranges_survive_repeated_writes_and_paint() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+          <div id="box" style="width:100px;height:50px;overflow:auto">
+            <div id="child" style="width:180px;height:150px"></div>
+          </div></body>"#,
+            "browser_scroll_ranges.html",
+            300,
+            200,
+        );
+        let metrics = "[box.scrollLeft,box.scrollTop,box.scrollWidth,box.scrollHeight].join()";
+        assert_eq!(
+            e.console_eval(&format!(
+                "box.scrollTo(999,999);box.scrollTo(999,999);{metrics}"
+            )),
+            "80,100,180,150"
+        );
+        e.render();
+        assert_eq!(e.console_eval(metrics), "80,100,180,150");
+        assert_eq!(
+            e.console_eval(&format!("child.style.height='70px';{metrics}")),
+            "80,20,180,70"
+        );
+        e.render();
+        assert_eq!(e.console_eval(metrics), "80,20,180,70");
+    }
+
+    #[test]
+    fn element_offsets_ignore_scroll_translations_up_to_the_positioned_parent() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+          <div id="outer" style="overflow:auto;width:120px;height:80px">
+            <div id="panel" style="position:relative;overflow:auto;width:200px;height:120px;border:2px solid">
+              <div id="inner" style="overflow:auto;width:300px;height:200px">
+                <div style="height:100px;width:500px"></div>
+                <div id="target" style="height:300px"></div>
+              </div>
+            </div>
+          </div></body>"#,
+            "browser_scroll_position.html",
+            400,
+            300,
+        );
+        let measure = "[target.offsetLeft,target.offsetTop,target.getBoundingClientRect().left,target.getBoundingClientRect().top].join()";
+        assert_eq!(e.console_eval(measure), "0,100,2,102");
+        e.console_eval("outer.scrollTo(5,10);panel.scrollTo(10,20);inner.scrollTo(20,30)");
+        assert_eq!(e.console_eval(measure), "0,100,-33,42");
+        assert_eq!(e.console_eval("target.getClientRects()[0].top"), "42");
+        e.render();
+        assert_eq!(e.console_eval(measure), "0,100,-33,42");
+        e.console_eval("outer.scrollTo(0,0);panel.scrollTo(0,0);inner.scrollTo(0,0)");
+        assert_eq!(e.console_eval(measure), "0,100,2,102");
+        e.render();
+        assert_eq!(e.console_eval(measure), "0,100,2,102");
     }
 
     #[test]
@@ -812,6 +1236,63 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+            <div id="under" style="width:200px;height:80px"></div>
+            <div style="position:fixed;left:0;top:0;width:200px;height:80px;visibility:hidden">
+              <div id="scrim" style="width:200px;height:40px"></div>
+              <div id="shown" style="width:40px;height:40px;margin-left:100px;visibility:visible"></div>
+            </div>
+            <div id="overlay" style="position:fixed;left:0;top:0;width:200px;height:80px;opacity:0;pointer-events:none">
+              <div id="child" style="width:100px;height:40px"></div>
+              <div id="active" style="width:100px;height:40px;pointer-events:auto"></div>
+            </div>
+            <script>document.addEventListener('click', e => document.body.dataset.hit = e.target.id)</script>
+            </body>"#,
+            "browser_pointer_events_overlay.html",
+            300,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(10,10).id"),
+            "under"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(child).pointerEvents"),
+            "none"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(10,60).id"),
+            "active"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(110,60).id"),
+            "shown"
+        );
+        for (x, y, expected) in [
+            (10., 10., "under"),
+            (10., 60., "active"),
+            (110., 60., "shown"),
+            (160., 70., "under"),
+        ] {
+            e.render();
+            assert!(e.dispatch_click(x, y));
+            assert_eq!(e.body_attr("data-hit").as_deref(), Some(expected));
+        }
+        // Opacity alone must not disable a transparent overlay when reopened.
+        assert_eq!(
+            e.console_eval(
+                "overlay.style.pointerEvents='auto'; document.elementFromPoint(10,10).id"
+            ),
+            "child"
+        );
+        e.render();
+        assert!(e.dispatch_click(10., 10.));
+        assert_eq!(e.body_attr("data-hit").as_deref(), Some("child"));
     }
 
     #[test]
@@ -985,7 +1466,7 @@ mod tests {
         // had never re-run. `#half` resolves against the viewport, so its rect only reads 320 if it
         // was laid out at the new 640px width before dispatch — it reads 500, the pre-resize value,
         // if the stale rect table is still in place.
-        let html = "<html><body><div id=half style='width:50%;height:10px'></div><script>\
+        let html = "<html><body style='margin:0'><div id=half style='width:50%;height:10px'></div><script>\
                     window.__seen = [];\
                     addEventListener('resize', function () {\
                       window.__seen.push(innerWidth + 'x' + innerHeight\
@@ -1096,6 +1577,13 @@ mod tests {
     }
 
     #[test]
+    fn light_dark_background_paints_the_root_canvas() {
+        let html = "<style>html {color-scheme:light dark;background:light-dark(#eee,#222)}</style>";
+        assert_eq!(canvas_top_left(html, false), (238, 238, 238));
+        assert_eq!(canvas_top_left(html, true), (34, 34, 34));
+    }
+
+    #[test]
     fn color_scheme_light_dark_follows_os() {
         // `light dark` (both supported) → follow the OS appearance.
         let html = "<html style=\"color-scheme: light dark\"><body>hi</body></html>";
@@ -1161,6 +1649,123 @@ mod tests {
     }
 
     #[test]
+    fn script_focus_reveals_controls_and_routes_keyboard_input() {
+        let mut e = load_rendered(
+            r#"<body>
+          <div id="panel" style="height:60px;overflow:auto">
+            <div style="height:180px"></div><button id="action">Option</button>
+          </div>
+          <input id="field"><button disabled id="blocked">Disabled</button>
+          <script>
+            var log = [];
+            for (const type of ['focus','focusin','blur','focusout']) {
+                action.addEventListener(type, e => log.push(type));
+            }
+          </script></body>"#,
+            "browser_script_focus.html",
+            300,
+            200,
+        );
+        assert_eq!(e.console_eval("action.focus({preventScroll:true});action.focus();blocked.focus();[document.activeElement.id,panel.scrollTop,log].join()"), "action,0,focus,focusin");
+        assert_eq!(
+            e.console_eval("action.blur();[document.activeElement===document.body,log].join()"),
+            "true,focus,focusin,blur,focusout"
+        );
+        assert_eq!(e.console_eval("action.focus();panel.scrollTop>0"), "true");
+        e.console_eval("field.focus()");
+        assert!(e.has_text_focus());
+        assert!(e.dispatch_key("a", "KeyA"));
+        assert_eq!(e.console_eval("field.value"), "a");
+        e.console_eval("field.blur()");
+        assert!(!e.has_text_focus());
+        assert!(!e.dispatch_key("b", "KeyB"));
+    }
+
+    #[test]
+    fn tab_order_cancellation_and_reverse_traversal() {
+        let mut e = load_rendered(
+            r#"<body><a href="/" id="last">Last</a><input tabindex="-1">
+            <button id="second" tabindex="2">Second</button>
+            <button id="first" tabindex="1">First</button>
+            <script>document.addEventListener('keydown',e=>e.preventDefault(),{once:true})</script>"#,
+            "browser_reverse_tab.html",
+            390,
+            200,
+        );
+        assert!(e.dispatch_tab(false));
+        assert_eq!(e.console_eval("document.activeElement.localName"), "body");
+        for (backward, expected) in [
+            (false, "first"),
+            (false, "second"),
+            (false, "last"),
+            (true, "second"),
+            (true, "first"),
+        ] {
+            assert!(e.dispatch_tab(backward));
+            assert_eq!(e.console_eval("document.activeElement.id"), expected);
+        }
+        assert!(!e.dispatch_tab(true));
+        assert_eq!(e.console_eval("document.activeElement.localName"), "body");
+        assert!(e.dispatch_tab(true));
+        assert_eq!(e.console_eval("document.activeElement.id"), "last");
+        assert!(!e.dispatch_tab(false));
+    }
+
+    #[test]
+    fn tab_from_body_focuses_link_and_enter_uses_click_activation() {
+        let mut e = load_rendered(
+            r#"<body><a>placeholder</a><button disabled>skip</button>
+            <a hidden href="/hidden">hidden</a><div inert><input></div>
+            <div style="height:500px"></div><a id="learn" href="https://iana.org/help/example-domains">Learn more</a>
+            <script>var events=[];for(const name of ["keydown","keyup","click"])document.addEventListener(name,e=>events.push(name+":"+e.target.localName))</script>"#,
+            "browser_tab_to_link.html",
+            390,
+            200,
+        );
+        assert!(e.dispatch_key("Tab", "Tab"));
+        assert_eq!(e.console_eval("document.activeElement.id"), "learn");
+        assert_eq!(e.console_eval("events.join()"), "keydown:body,keyup:a");
+        e.render();
+        assert!(e.scroll_y > 0.);
+        e.console_eval("learn.addEventListener('click',e=>e.preventDefault(),{once:true})");
+        assert!(e.dispatch_key("Enter", "Enter"));
+        assert!(e.take_navigation_request().is_none());
+        assert!(e.dispatch_key("Enter", "Enter"));
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://iana.org/help/example-domains".into(), false))
+        );
+    }
+
+    #[test]
+    fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
+        let mut e = load_rendered(
+            r#"<body><input id="query" type="search"><script>
+                let edits = [];
+                for (let name of ["beforeinput", "input"]) {
+                    document.addEventListener(name, event => {
+                        edits.push([event.type, event instanceof InputEvent, event.cancelable,
+                            event.inputType, event.data, event.target.value].join(":"));
+                        if (event.data === "x") event.preventDefault();
+                    });
+                }
+            </script></body>"#,
+            "browser_keyboard_input_events.html",
+            320,
+            200,
+        );
+        e.console_eval("query.focus()");
+        for (key, code) in [("x", "KeyX"), ("a", "KeyA"), ("Backspace", "Backspace")] {
+            assert!(e.dispatch_key(key, code));
+        }
+        assert_eq!(e.console_eval("edits.join('|')"), concat!(
+            "beforeinput:true:true:insertText:x:|",
+            "beforeinput:true:true:insertText:a:|input:true:false:insertText:a:a|",
+            "beforeinput:true:true:deleteContentBackward::a|input:true:false:deleteContentBackward::"
+        ));
+    }
+
+    #[test]
     fn typing_into_focused_input_updates_value() {
         // A page with a text input and a trivial inline script (so a JS session is started).
         let html = "<html><body><input id=f>\
@@ -1196,6 +1801,43 @@ mod tests {
         assert_eq!(e.console_eval("document.querySelector('input').value"), "h");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn text_edits_follow_the_caret_and_replace_selected_ranges() {
+        let mut e = load_rendered(
+            r#"<body><input id="query" type="search"><textarea id="area"></textarea>
+            <script>window.lastEdit = "";
+            document.addEventListener("input", e => {
+                const t = e.target;
+                lastEdit = [t.value, t.selectionStart, t.selectionEnd].join();
+            });</script></body>"#,
+            "browser_edit_selection.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("query.focus(); query.selectionStart"), "0");
+        for key in ["a", "b", "ArrowLeft", "x"] {
+            assert!(e.dispatch_key(key, key));
+        }
+        assert_eq!(e.console_eval("lastEdit"), "axb,2,2");
+        e.dispatch_key("Delete", "Delete");
+        assert_eq!(e.console_eval("lastEdit"), "ax,2,2");
+        e.console_eval("query.setSelectionRange(0, 1)");
+        e.dispatch_key("y", "KeyY");
+        assert_eq!(e.console_eval("lastEdit"), "yx,1,1");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("lastEdit"), "x,0,0");
+        e.console_eval("query.value='a😀b'");
+        e.dispatch_key("ArrowLeft", "ArrowLeft");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("lastEdit"), "ab,1,1");
+        e.console_eval("area.focus(); area.value='abc'; area.setSelectionRange(1,2)");
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(e.console_eval("lastEdit"), "a\nc,2,2");
+        e.console_eval("area.select()");
+        e.dispatch_key("Delete", "Delete");
+        assert_eq!(e.console_eval("lastEdit"), ",0,0");
     }
 
     #[test]
@@ -1241,6 +1883,126 @@ mod tests {
     }
 
     // --- Form-widget rendering -----------------------------------------------------------------
+
+    #[test]
+    fn quirks_leading_margin_only_suppresses_body_child_ua_spacing() {
+        for (markup, expected) in [
+            ("<header><title>T</title></header><h1>First</h1>", "8"),
+            ("<h1 style='margin-top:13px'>First</h1>", "21"),
+            (
+                "<style>h1 { margin-block-start: 14px !important }</style><h1>First</h1>",
+                "22",
+            ),
+            ("<!doctype html><h1>First</h1>", "21"),
+            ("<div style='height:10px'></div><h1>Second</h1>", "39"),
+            ("<body style='padding-top:5px'><h1>First</h1>", "34"),
+        ] {
+            let mut e = load_rendered(markup, "quirks-leading.html", 390, 844);
+            assert_eq!(
+                e.console_eval(
+                    "Math.round(document.querySelector('h1').getBoundingClientRect().top)"
+                ),
+                expected,
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_defaults_to_eight_pixel_margins_unless_overridden() {
+        for (markup, expected) in [
+            ("<p>quirks", "8,8,8,8,374"),
+            ("<!doctype html><p>standards", "8,8,8,8,374"),
+            ("<style>body { margin: 0 }</style><p>reset", "0,0,0,0,390"),
+            ("<body style='margin-left:20px'>partial", "8,8,8,20,362"),
+        ] {
+            let mut e = load_rendered(markup, "body-margin.html", 390, 844);
+            assert_eq!(
+                e.console_eval(
+                    r#"(() => {
+                    const body = document.body, s = getComputedStyle(body);
+                    return [s.marginTop, s.marginRight, s.marginBottom, s.marginLeft]
+                        .map(parseFloat).concat(body.getBoundingClientRect().width).join(',');
+                })()"#
+                ),
+                expected,
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
+    fn standards_block_edges_collapse_through_nested_containers() {
+        for (style, expected) in [
+            ("", "24,24,24,20,20,24px"),
+            ("padding:2px", "8,8,34,84,84,24px"),
+            ("border:2px solid", "8,8,34,84,84,24px"),
+            ("overflow:hidden", "8,8,32,80,80,24px"),
+        ] {
+            let html = format!("<!doctype html><header style='{style}'><div style='margin:24px 0 36px;height:20px'></div></header>");
+            let mut e = load_rendered(&html, "standards-edges.html", 320, 200);
+            assert_eq!(e.console_eval(r#"(() => {
+                const [body, header, div] = Array.from(document.querySelectorAll('body,header,div'), el => el.getBoundingClientRect());
+                return [body.y,header.y,div.y,body.height,header.height,getComputedStyle(document.querySelector('div')).marginTop].join();
+            })()"#), expected, "{style}");
+        }
+    }
+
+    #[test]
+    fn quirks_table_percentage_height_uses_the_body_content_area() {
+        for (doctype, body, expected) in [
+            ("", "", "392"),
+            ("", "margin:10px;padding:5px", "385"),
+            ("", "height:300px", "150"),
+            ("<!doctype html>", "", "26"),
+        ] {
+            let markup = format!("{doctype}<body style='{body}'><center><table height='50%'><tr><td><div style='height:20px'></div></td></tr></table></center>");
+            let mut e = load_rendered(&markup, "quirks-table-height.html", 500, 800);
+            assert_eq!(
+                e.console_eval("document.querySelector('table').getBoundingClientRect().height"),
+                expected,
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
+    fn quirks_body_fills_remaining_viewport_without_clipping_content() {
+        for (markup, expected) in [
+            ("<div style='height:20px'></div>", "184"),
+            ("<ul><li>item</li></ul>", "176"),
+            ("<body style='padding:5px;border:2px solid'>text", "184"),
+            ("<body style='height:42px'>text", "42"),
+            ("<body style='max-height:50px'>text", "50"),
+            ("<div style='height:300px'></div>", "300"),
+            ("<!doctype html><div style='height:20px'></div>", "20"),
+        ] {
+            let mut e = load_rendered(markup, "quirks-body-height.html", 320, 200);
+            assert_eq!(
+                e.console_eval("document.body.getBoundingClientRect().height"),
+                expected,
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
+    fn compat_mode_tracks_initial_doctype_only() {
+        for (markup, expected) in [
+            ("<p>no declaration", "BackCompat"),
+            ("<p>late<!doctype html>", "BackCompat"),
+            ("<!DOCTYPE other><!DOCTYPE html><p>duplicate", "BackCompat"),
+            (" <!-- comment --><!DOCTYPE HTML><p>modern", "CSS1Compat"),
+        ] {
+            let mut e = load_rendered(markup, "compat-mode.html", 320, 240);
+            assert_eq!(e.console_eval("document.compatMode"), expected, "{markup}");
+            assert_eq!(e.console_eval("if(document.doctype) document.removeChild(document.doctype); document.compatMode='changed'; document.compatMode"), expected);
+            assert_eq!(
+                e.console_eval("document.implementation.createHTMLDocument('').compatMode"),
+                "CSS1Compat"
+            );
+        }
+    }
 
     /// Load `html`, size the viewport, render, and return the engine (with a built layout cache).
     #[cfg(test)]
@@ -1742,36 +2504,40 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    fn base64_encode(data: &[u8]) -> String {
-        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in data.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-            out.push(A[(n >> 18 & 63) as usize] as char);
-            out.push(A[(n >> 12 & 63) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                A[(n >> 6 & 63) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                A[(n & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
     #[test]
     fn base64_decode_known_strings() {
         assert_eq!(base64_decode("SGVsbG8h").unwrap(), b"Hello!");
         assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn fetch_preserves_binary_data_and_host_response_bytes() {
+        let file = std::env::temp_dir().join(format!("browser-fetch-{}.bin", std::process::id()));
+        std::fs::write(&file, [0, 255, 128, 65]).unwrap();
+        let mut e = load_rendered(
+            &format!(
+                r#"<script>
+                var results = [];
+                for (const url of ["data:application/octet-stream;base64,AP+AQQ==", {}]) {{
+                    fetch(url).then(async r => {{
+                        const copy = r.clone();
+                        const bytes = new Uint8Array(await r.arrayBuffer());
+                        const blob = await copy.blob();
+                        results.push(bytes.join(",") + ":" + blob.size);
+                    }}).catch(e => results.push(String(e)));
+                }}
+            </script>"#,
+                json_str(&format!("file://{}", file.display()))
+            ),
+            "browser_binary_response.html",
+            200,
+            100,
+        );
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            "0,255,128,65:4|0,255,128,65:4"
+        );
     }
 
     #[test]
@@ -1808,7 +2574,8 @@ mod tests {
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let url = format!("data:image/png;base64,{}", base64_encode(&png));
+        let mut url = String::from("data:image/png;base64,");
+        append_base64(&png, &mut url);
         let bytes = decode_data_url(&url).expect("data url decodes");
         let decoded = decode_image(&bytes).expect("png decodes");
         assert_eq!((decoded.w, decoded.h), (3, 2));
@@ -1823,6 +2590,61 @@ mod tests {
         assert_eq!(fb.height, 100);
         // The gradient guarantees some non-zero blue somewhere.
         assert!(fb.pixels.iter().skip(2).step_by(4).any(|&b| b > 0));
+    }
+
+    #[test]
+    fn focused_input_caret_tracks_selection_without_moving_value_text() {
+        fn geometry(e: &mut Engine, start: usize, end: usize, direction: &str) -> (f32, f32, f32) {
+            e.console_eval(&format!(
+                "field.setSelectionRange({start},{end},'{direction}')"
+            ));
+            e.render();
+            let mut boxes = vec![&e.layout_cache.as_ref().unwrap().root];
+            let mut caret = None;
+            let mut value = None;
+            while let Some(b) = boxes.pop() {
+                match &b.content {
+                    layout::BoxContent::Caret => caret = Some(b.dimensions.content.x),
+                    layout::BoxContent::Text(t) if t == "axb" => value = Some(b.dimensions.content),
+                    _ => {}
+                }
+                boxes.extend(&b.children);
+            }
+            let text = value.unwrap();
+            (caret.unwrap(), text.x, text.width)
+        }
+        let mut e = load_rendered(
+            r#"<body><input id="field" type="search" value="axb"><script>field.focus()</script></body>"#,
+            "browser_search_caret.html",
+            320,
+            180,
+        );
+        let (first, x, width) = geometry(&mut e, 0, 0, "none");
+        let (middle, mx, mw) = geometry(&mut e, 2, 2, "none");
+        let (last, lx, lw) = geometry(&mut e, 3, 3, "none");
+        assert_eq!((mx, mw), (x, width));
+        assert_eq!((lx, lw), (x, width));
+        assert_eq!(first, x);
+        assert!(first < middle && middle < last);
+        assert_eq!(geometry(&mut e, 2, 3, "backward").0, middle);
+    }
+
+    #[test]
+    fn email_anchor_keeps_the_page_location_and_is_not_fetchable() {
+        let mut e = load_rendered(
+            "<a href='mailto:hello@example.test?subject=Hi'>Email</a>",
+            "mail-link.html",
+            320,
+            240,
+        );
+        let page = e.console_eval("location.href");
+        e.render();
+        let mail = "mailto:hello@example.test?subject=Hi";
+        assert!(resolve_url(&page, mail).is_none());
+        assert_eq!(e.link_at(12., 14.).as_deref(), Some(mail));
+        assert!(e.dispatch_click(12., 14.));
+        assert_eq!(e.take_navigation_request(), Some((mail.into(), false)));
+        assert_eq!(e.console_eval("location.href"), page);
     }
 
     #[test]
@@ -2066,6 +2888,43 @@ mod tests {
             sheets[1]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn navigation_css_reuses_imports_but_rechecks_sources_and_failures() {
+        let dir = std::env::temp_dir().join(format!("engine_nav_css_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = format!("file://{}/page.html", dir.display());
+        let main = dir.join("main.css");
+        let child = dir.join("child.css");
+        let late = dir.join("late.css");
+        let _ = std::fs::remove_file(&late);
+        std::fs::write(&main, "@import 'child.css'; main { color: red }").unwrap();
+        std::fs::write(&child, "p { color: blue }").unwrap();
+        let sources = |inline: &str| {
+            let doc = html::parse(&format!(
+                r#"<link rel="stylesheet" href="main.css"><style>{inline}</style><link rel="stylesheet" href="late.css">"#
+            ));
+            collect_style_sources(&doc, &base)
+        };
+        let mut nav = NavigationCss::default();
+        let (early, notes) = nav.collect(sources("div { color: red }"), &base);
+        assert_eq!(early.len(), 3);
+        assert_eq!(notes.len(), 1);
+        // Neither successful request can be repeated. A new navigation must see the deletion.
+        std::fs::remove_file(main).unwrap();
+        std::fs::remove_file(child).unwrap();
+        std::fs::write(&late, "aside { color: green }").unwrap();
+        let (sheets, notes) = nav.collect(sources("span { color: blue }"), &base);
+        assert!(notes.is_empty(), "{notes:?}");
+        let selectors: Vec<_> = sheets
+            .iter()
+            .map(|s| s.rules[0].selectors[0].as_str())
+            .collect();
+        assert_eq!(selectors, ["p", "main", "span", "aside"]);
+        let (_, notes) = NavigationCss::default().collect(sources(""), &base);
+        assert_eq!(notes.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2537,7 +3396,7 @@ mod tests {
         // A full-width div with a left-to-right black→white gradient: left edge ≈ black, right ≈
         // white.
         let fb = render_html(
-            r#"<html><body><div style="height:60px; background: linear-gradient(to right, rgb(0,0,0), rgb(255,255,255))"></div></body></html>"#,
+            r#"<html><body style="margin:0"><div style="height:60px; background: linear-gradient(to right, rgb(0,0,0), rgb(255,255,255))"></div></body></html>"#,
             200,
             80,
         );
@@ -2640,7 +3499,7 @@ mod tests {
         // just outside the box's lower-right should be non-background (shadow), while the far
         // top-left corner stays background-black.
         let fb = render_html(
-            r#"<html><body><div style="width:40px; height:40px; margin:20px; background:rgb(0,0,255); box-shadow: 12px 12px 0px rgb(255,0,0)"></div></body></html>"#,
+            r#"<html><body style="margin:0"><div style="width:40px; height:40px; margin:20px; background:rgb(0,0,255); box-shadow: 12px 12px 0px rgb(255,0,0)"></div></body></html>"#,
             120,
             120,
         );
@@ -2839,20 +3698,50 @@ mod tests {
     }
 
     #[test]
-    fn font_measurer_bold_is_wider() {
-        // FontMeasurer needs a real font; skip gracefully when none is present.
+    fn normal_line_height_uses_font_metrics() {
         use layout::TextMeasurer;
-        if let Some(font) = SystemFont::load() {
-            let faces = HashMap::new();
-            let m = FontMeasurer {
-                font: &font,
-                faces: &faces,
-            };
-            let plain = m.text_width("abc", 16.0, 400., None);
-            let bold = m.text_width("abc", 16.0, 700., None);
-            assert!(bold > plain, "bold {bold} should exceed plain {plain}");
-            assert_eq!(m.line_height(10.0, None), 13.0);
+        let font = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let faces = HashMap::from([("inter".to_string(), font.clone())]);
+        let system = SystemFont::load().unwrap_or_else(|| font.clone());
+        let m = FontMeasurer {
+            font: &system,
+            faces: &faces,
+        };
+        assert_eq!(m.line_height(16., Some("Inter")), 19.);
+        for px in [16., 32.] {
+            assert_eq!(
+                m.line_height(px, Some("missing, 'Inter'")),
+                font.normal_line_height(px)
+            );
+            assert_eq!(m.line_height(px, None), system.normal_line_height(px));
         }
+    }
+
+    #[test]
+    fn synthetic_bold_measurement_matches_painted_advance() {
+        use layout::TextMeasurer;
+        let font = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let faces = HashMap::new();
+        let m = FontMeasurer {
+            font: &font,
+            faces: &faces,
+        };
+        let run = Fonts {
+            system: &font,
+            faces: &faces,
+        }
+        .pick(None, 700.);
+        assert!(run.synthetic_bold());
+        let mut fb = Framebuffer::new(400, 50);
+        let text = "A heading with spaces";
+        let end = draw_run(&mut fb, &run, text, 0., 30., 24., Color::BLACK, true, 0.);
+        assert!((m.text_width(text, 24., 700., None) - end).abs() < 0.01);
     }
 
     #[test]
@@ -3612,6 +4501,97 @@ mod tests {
             runs, 1,
             "collapsed shared edge should be a single line, found {runs} dark runs"
         );
+    }
+
+    #[test]
+    fn auto_tables_shrink_and_center_after_sizing_their_columns() {
+        for (attrs, width, expected) in [
+            ("", 320, "107,106,109"),
+            ("style='margin:0'", 320, "8,106,10"),
+            ("width='100%'", 320, "8,304,10"),
+            ("", 90, "8,106,10"),
+        ] {
+            let markup = format!("<center><table {attrs}><tr><td><div style='width:100px;height:10px'></div></td></tr></table></center>");
+            let mut e = load_rendered(&markup, "centered-auto-table.html", width, 200);
+            assert_eq!(
+                e.console_eval(
+                    r#"(() => {
+                const table = document.querySelector('table').getBoundingClientRect();
+                const cell = document.querySelector('td').getBoundingClientRect();
+                return [table.x,table.width,cell.x].join();
+            })()"#
+                ),
+                expected,
+                "{attrs} at {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_tables_have_default_cell_spacing_unless_overridden() {
+        for (attrs, expected) in [
+            ("", "2,2"),
+            ("cellspacing=5", "5,5"),
+            ("cellspacing=5 style='border-spacing:3px'", "3,3"),
+            ("style='border-collapse:collapse'", "0,0"),
+        ] {
+            let markup = format!("<table {attrs}><tr><td>x</td></tr></table>");
+            let mut e = load_rendered(&markup, "html-cell-spacing.html", 320, 240);
+            assert_eq!(
+                e.console_eval(
+                    r#"(() => {
+                const table = document.querySelector('table').getBoundingClientRect();
+                const cell = document.querySelector('td').getBoundingClientRect();
+                return [cell.x - table.x, cell.y - table.y].join();
+            })()"#
+                ),
+                expected,
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
+    fn quirks_cell_discards_only_trailing_default_paragraph_spacing() {
+        for (doctype, content, gap) in [
+            ("", "<font>before<p>after</p></font>", "0"),
+            ("", "before<p style='margin-bottom:16px'>after</p>", "16"),
+            ("", "before<p style='margin-block-end:12px'>after</p>", "12"),
+            ("<!doctype html>", "before<p>after</p>", "16"),
+            (
+                "",
+                "before<p>after</p><div style='height:10px'></div>",
+                "26",
+            ),
+        ] {
+            let html = format!("{doctype}<table cellpadding=0><tr><td>{content}</td></tr></table>");
+            let mut e = load_rendered(&html, "cell-tail-margin.html", 400, 200);
+            assert_eq!(e.console_eval("document.querySelector('td').getBoundingClientRect().bottom - document.querySelector('p').getBoundingClientRect().bottom"),gap,"{html}");
+        }
+    }
+
+    #[test]
+    fn table_cells_align_content_within_spare_row_height() {
+        for (attrs, offset) in [
+            ("", "40"),
+            ("valign=top", "0"),
+            ("valign=bottom", "80"),
+            ("valign=top style='vertical-align:middle'", "40"),
+        ] {
+            let html = format!("<style>td {{padding:0}}</style><table style='height:100px;border-spacing:0'><tr><td {attrs}><div style='height:20px'></div></td></tr></table>");
+            let mut e = load_rendered(&html, "cell-vertical-align.html", 320, 240);
+            assert_eq!(
+                e.console_eval(
+                    r#"(() => {
+                const td = document.querySelector('td').getBoundingClientRect();
+                const div = document.querySelector('div').getBoundingClientRect();
+                return [td.height,div.y-td.y].join();
+            })()"#
+                ),
+                format!("100,{offset}"),
+                "{attrs}"
+            );
+        }
     }
 
     #[test]
