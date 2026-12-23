@@ -90,6 +90,7 @@ pub fn layout_document(
     let ctx = Ctx {
         positioned: viewport,
         query_height: viewport.height,
+        quirks_table_basis: None,
         viewport,
         scrollport: None,
     };
