@@ -663,6 +663,10 @@ pub(crate) fn prim_navigate(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     let replace = arg_str(scope, &args, 1) == "true";
     set_pending_navigation(url, replace);
 }
+fn prim_set_focus(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
+    set_script_focus(arg_node(scope, &args, 0).map(|id| id.0));
+}
+
 pub(crate) fn prim_focused_node(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     rv.set_double(focused_node().map_or(-1.0, |id| id as f64));
 }
@@ -2392,6 +2396,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__scrollSet", prim_scroll_set);
     set_fn(scope, global, "__navigate", prim_navigate);
     set_fn(scope, global, "__focusedNode", prim_focused_node);
+    set_fn(scope, global, "__setFocusedNode", prim_set_focus);
     set_fn(scope, global, "__appendChild", prim_append_child);
     set_fn(scope, global, "__insertBefore", prim_insert_before);
     set_fn(scope, global, "__removeChild", prim_remove_child);

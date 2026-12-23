@@ -693,6 +693,41 @@
     if (first > 0 && last > 0) { return Math.min(first, last); }
     return 0;
   }
+  function changeElementFocus(next) {
+    var oldId = __focusedNode();
+    var old = oldId >= 0 ? __nodeFor(oldId) : null;
+    if (old === next) { return; }
+    function fire(el, type, bubbles, related) {
+      el.dispatchEvent(new globalThis.FocusEvent(type, { bubbles: bubbles, composed: true, relatedTarget: related }));
+    }
+    if (old) {
+      __setFocusedNode(-1);
+      fire(old, "blur", false, next);
+      fire(old, "focusout", true, next);
+    }
+    // A blur handler may have focused another control or removed the target.
+    if (!next || __focusedNode() >= 0 || !next.isConnected) { return; }
+    __setFocusedNode(next.__node);
+    fire(next, "focus", false, old);
+    if (__focusedNode() === next.__node) { fire(next, "focusin", true, old); }
+  }
+  function focusElement(options) {
+    if (!this.isConnected || this.__node === __focusedNode()) { return; }
+    var tag = this.localName;
+    if (/^(button|input|select|textarea)$/.test(tag) && this.disabled) { return; }
+    if (tag === "input" && this.type === "hidden") { return; }
+    if (!this.hasAttribute("tabindex") && !/^(button|input|select|textarea|summary|iframe)$/.test(tag)
+        && !(tag === "a" && this.hasAttribute("href"))
+        && !(this.hasAttribute("contenteditable") && this.getAttribute("contenteditable") !== "false")) { return; }
+    if (this.closest("[inert]") || !this.getClientRects().length || getComputedStyle(this).visibility === "hidden") { return; }
+    changeElementFocus(this);
+    if (__focusedNode() === this.__node && !(options && options.preventScroll)) {
+      scrollElementIntoView.call(this, { block: "nearest", inline: "nearest" });
+    }
+  }
+  function blurElement() {
+    if (__focusedNode() === this.__node) { changeElementFocus(null); }
+  }
   function scrollElementIntoView(options) {
     if (!this.isConnected || !this.getClientRects().length) { return; }
     var block = options === false ? "end" : (options && options.block) || "start";
@@ -6692,8 +6727,8 @@
       }
     }
     if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", scrollElementIntoView); }
-    if (typeof el.focus !== "function") { def(el, "focus", fn); }
-    if (typeof el.blur !== "function") { def(el, "blur", fn); }
+    if (typeof el.focus !== "function") { def(el, "focus", focusElement); }
+    if (typeof el.blur !== "function") { def(el, "blur", blurElement); }
     if (typeof el.click !== "function") {
       def(el, "click", function () {
         if (this.hasAttribute && this.hasAttribute("disabled")) { return; }
@@ -7748,7 +7783,7 @@
   if (!("activeElement" in document)) { Object.defineProperty(document, "activeElement", { get: function () {
     try {
       var id = typeof __focusedNode === "function" ? __focusedNode() : -1;
-      return id >= 0 && (!globalThis.top || globalThis.top === globalThis) ? canon(__wrapNode(id)) : document.body;
+      return id >= 0 ? __nodeFor(id) : document.body;
     } catch (e) { return null; }
   }, enumerable: true, configurable: true }); }
   if (!("visibilityState" in document)) { document.visibilityState = "visible"; }
