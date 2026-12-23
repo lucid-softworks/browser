@@ -26,6 +26,36 @@ pub(crate) fn text_content(doc: &dom::Document, id: dom::NodeId) -> String {
     out
 }
 
+/// Whether the content attribute `attr` of `e` gives `document` a named property: `name` on an
+/// iframe, embed, form, img or object, and `id` on all of those but iframe. Keep it in step with
+/// `documentSupportedNames` in `bootstrap/document.js`.
+pub(crate) fn attr_names_document(e: &dom::ElementData, attr: &str) -> bool {
+    let is = |tag: &&str| e.tag.eq_ignore_ascii_case(tag);
+    match attr {
+        "name" => ["iframe", "embed", "form", "img", "object"].iter().any(is),
+        "id" => ["embed", "form", "img", "object"].iter().any(is),
+        _ => false,
+    }
+}
+
+/// Whether `id` or one of its descendants gives `document` a named property.
+pub(crate) fn subtree_names_document(doc: &dom::Document, id: dom::NodeId) -> bool {
+    let mut stack = vec![id];
+    while let Some(id) = stack.pop() {
+        let node = doc.get(id);
+        if let dom::NodeData::Element(e) = &node.data {
+            let named = |attr: &&str| {
+                attr_names_document(e, attr) && e.attrs.get(*attr).is_some_and(|v| !v.is_empty())
+            };
+            if ["name", "id"].iter().any(named) {
+                return true;
+            }
+        }
+        stack.extend(&node.children);
+    }
+    false
+}
+
 /// Serialize the children of `id` back to an HTML string (the `innerHTML` of `id`).
 pub(crate) fn inner_html(doc: &dom::Document, id: dom::NodeId) -> String {
     html_markup(doc, id, false)
