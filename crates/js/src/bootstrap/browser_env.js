@@ -12477,14 +12477,23 @@
   }
 
   // --- Request / Response (Fetch API classes) ----------------------------------------------
+  // Request copies and fetch use the stored fields, even when page code
+  // shadows public getters. Headers remain live until the next copy.
+  var requestStates = new WeakMap();
+  function requestState(request) {
+    var state = requestStates.get(request);
+    if (!state) { throw new TypeError("Illegal invocation"); }
+    return state;
+  }
   if (typeof globalThis.Request !== "function") {
     var RequestCtor = function (input, init) {
       init = init || {};
-      var fromReq = input && typeof input === "object" && input.__isRequest;
+      var fromReq = requestStates.get(input);
+      var state = {};
       // Per the Fetch standard, the input is parsed against the entry settings object's base URL,
       // which percent-encodes the query/path (e.g. "?ß" -> "?%C3%9F"). A Request cloned from
       // another Request already carries a parsed URL.
-      this.url = fromReq ? input.url : (function () {
+      state.url = fromReq ? fromReq.url : (function () {
         var raw = (input && input.url) ? String(input.url) : String(input);
         try {
           var base;
@@ -12492,22 +12501,35 @@
           return new globalThis.URL(raw, base).href;
         } catch (e) { return raw; }
       })();
-      this.method = String(init.method || (fromReq && input.method) || "GET").toUpperCase();
-      this.headers = new globalThis.Headers(init.headers || (fromReq ? input.headers : null) || {});
-      this.body = init.body !== undefined ? init.body : (fromReq ? input.body : null);
-      this.credentials = init.credentials || (fromReq && input.credentials) || "same-origin";
-      this.mode = init.mode || (fromReq && input.mode) || "cors";
-      this.cache = init.cache || (fromReq && input.cache) || "default";
-      this.redirect = init.redirect || (fromReq && input.redirect) || "follow";
-      this.referrer = init.referrer !== undefined ? init.referrer : (fromReq ? input.referrer : "about:client");
-      this.signal = init.signal !== undefined ? init.signal : (fromReq ? input.signal : null);
-      this.__isRequest = true;
+      state.method = String(init.method || (fromReq && fromReq.method) || "GET").toUpperCase();
+      state.headers = new globalThis.Headers(init.headers || (fromReq ? fromReq.headers : null) || {});
+      state.body = init.body !== undefined ? init.body : (fromReq ? fromReq.body : null);
+      state.credentials = init.credentials || (fromReq && fromReq.credentials) || "same-origin";
+      state.mode = init.mode || (fromReq && fromReq.mode) || "cors";
+      state.cache = init.cache || (fromReq && fromReq.cache) || "default";
+      state.redirect = init.redirect || (fromReq && fromReq.redirect) || "follow";
+      state.referrer = init.referrer !== undefined ? init.referrer : (fromReq ? fromReq.referrer : "about:client");
+      state.signal = init.signal !== undefined ? init.signal : (fromReq ? fromReq.signal : null);
+      requestStates.set(this, state);
     };
-    RequestCtor.prototype.clone = function () { return new globalThis.Request(this.url, this); };
-    RequestCtor.prototype.text = function () { return Promise.resolve(this.body == null ? "" : String(this.body)); };
-    RequestCtor.prototype.json = function () { try { return Promise.resolve(JSON.parse(this.body == null ? "null" : String(this.body))); } catch (e) { return Promise.reject(e); } };
+    ["url", "method", "headers", "body", "credentials", "mode", "cache", "redirect", "referrer", "signal"].forEach(function (name) {
+      Object.defineProperty(RequestCtor.prototype, name, {
+        get: function () { return requestState(this)[name]; },
+        configurable: true, enumerable: true
+      });
+    });
+    RequestCtor.prototype.clone = function () { requestState(this); return new RequestCtor(this); };
+    RequestCtor.prototype.text = function () {
+      var body = requestState(this).body;
+      return Promise.resolve(body == null ? "" : String(body));
+    };
+    RequestCtor.prototype.json = function () {
+      var body = requestState(this).body;
+      try { return Promise.resolve(JSON.parse(body == null ? "null" : String(body))); }
+      catch (e) { return Promise.reject(e); }
+    };
     RequestCtor.prototype.formData = function () {
-      var b = this.body;
+      var state = requestState(this), b = state.body;
       // A FormData body is returned as a fresh copy (no re-serialization round-trip needed).
       if (b && (b.__isFormData || (typeof globalThis.FormData === "function" && b instanceof globalThis.FormData))) {
         var copy = new globalThis.FormData();
@@ -12515,14 +12537,14 @@
         return Promise.resolve(copy);
       }
       if (__isBlobLike(b)) {
-        return __bodyToFormData(__blobTextSync(b), b.type || (this.headers && this.headers.get && this.headers.get("content-type")));
+        return __bodyToFormData(__blobTextSync(b), b.type || (state.headers.get("content-type")));
       }
-      return __bodyToFormData(b == null ? "" : String(b), this.headers && this.headers.get && this.headers.get("content-type"));
+      return __bodyToFormData(b == null ? "" : String(b), state.headers.get("content-type"));
     };
     RequestCtor.prototype.blob = function () {
-      var b = this.body;
+      var state = requestState(this), b = state.body;
       if (__isBlobLike(b)) { return Promise.resolve(b); }
-      var ct = (this.headers && this.headers.get && this.headers.get("content-type")) || "";
+      var ct = (state.headers.get("content-type")) || "";
       return Promise.resolve(new globalThis.Blob([b == null ? "" : String(b)], { type: ct }));
     };
     def(globalThis, "Request", RequestCtor);
@@ -14339,16 +14361,18 @@
       init = init || {};
       // Resolve RequestInit overrides once, before both service worker interception
       // and the network path. A Request carries more than its URL.
-      if (input && input.__isRequest) {
-        try { init = new RequestCtor(input, init); }
+      var url;
+      if (requestStates.has(input)) {
+        try { init = requestState(new RequestCtor(input, init)); }
         catch (error) { return Promise.reject(error); }
         if ((init.method === "GET" || init.method === "HEAD") && init.body != null) {
           return Promise.reject(new TypeError("GET and HEAD requests cannot have a body"));
         }
+        url = init.url;
+      } else {
+        try { url = (input && input.url) ? String(input.url) : String(input); }
+        catch (e) { url = String(input); }
       }
-      var url;
-      try { url = (input && input.url) ? String(input.url) : String(input); }
-      catch (e) { url = String(input); }
       // Dangling-markup mitigation: a request URL containing both "<" and a newline/CR/tab is a
       // network error (blocks data exfiltration via unclosed markup in resource URLs).
       if (url.indexOf("<") >= 0 && /[\n\r\t]/.test(url)) {
