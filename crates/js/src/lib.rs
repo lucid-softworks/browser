@@ -2274,6 +2274,45 @@ mod tests {
     }
 
     #[test]
+    fn listeners_are_refused_for_objects_that_inherit_from_a_target() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    var proto = EventTarget.prototype, onclick = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onclick");
+                    // A node without listeners, one that may have some, and targets that are no nodes.
+                    return [document.createElement("div"), document.body, new EventTarget(), window].map(function (target) {
+                        var calls = 0, heir = Object.create(target);
+                        function cb() { calls++; }
+                        var refused = refuses(function () { proto.addEventListener.call(heir, "x", cb); });
+                        target.dispatchEvent(new Event("x"));
+                        var early = calls;
+                        target.addEventListener("x", cb);
+                        refused = refused && refuses(function () { proto.removeEventListener.call(heir, "x", cb); }) &&
+                          refuses(function () { proto.dispatchEvent.call(heir, new Event("x")); });
+                        target.dispatchEvent(new Event("x"));
+                        target.removeEventListener("x", cb);
+                        return [refused, early, calls].join(":");
+                    }).concat([
+                        refuses(function () { onclick.get.call(Object.create(document.body)); }),
+                        refuses(function () { onclick.set.call(Object.create(document.body), function () {}); }) && document.body.onclick === null
+                    ]).join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true:0:1|true:0:1|true:0:1|true:0:1|true|true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn style_class_list_and_dataset_work_on_non_extensible_elements() {
         let doc = html::parse("<html><body></body></html>");
         let (_d, out) = run_with_dom(

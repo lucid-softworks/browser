@@ -1037,21 +1037,28 @@
     return __eventTypeToHandlerProp[type] || ("on" + type);
   }
   // Where an event target keeps its listener registry ("__listeners") and its map of on<type>
-  // handlers ("__eventHandlers"): a node in its hidden state, any other target on itself.
-  function eventStore(target) { return target.__nodeState || target; }
+  // handlers ("__eventHandlers"): a node in its hidden state, any other target on itself. An object
+  // that only inherits from a target would find that target's, but it is no EventTarget itself.
+  var ownsProperty = Object.prototype.hasOwnProperty;
+  function eventStore(target) {
+    var state = target.__nodeState;
+    if (!state) { return target; }
+    if (!ownsProperty.call(target, "__nodeState")) { throw new TypeError("Illegal invocation"); }
+    return state;
+  }
   // One of the two for writing. A node gets it on first use, since most never have a listener;
   // installEvents made it for every other target.
   function eventMap(target, key) {
     var store = target == null ? null : eventStore(target);
     if (store && !store[key] && store !== target) { store[key] = Object.create(null); }
-    if (!store || !store[key]) { throw new TypeError("Illegal invocation"); }
+    if (!store || !ownsProperty.call(store, key)) { throw new TypeError("Illegal invocation"); }
     return store[key];
   }
   var __eventHandlerDescriptors = __eventHandlerProps.map(function (prop) {
     return {
       get: function () {
         // Read by every dispatch, so a node without handlers gets no map here.
-        if (this && this.__nodeState && !this.__nodeState.__eventHandlers) { return null; }
+        if (this && this.__nodeState && !eventStore(this).__eventHandlers) { return null; }
         return eventMap(this, "__eventHandlers")[prop] || null;
       },
       set: function (value) { eventMap(this, "__eventHandlers")[prop] = (typeof value === "function") ? value : null; },
