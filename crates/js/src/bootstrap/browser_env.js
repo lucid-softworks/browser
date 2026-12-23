@@ -8403,7 +8403,15 @@
     var XML_NS = "http://www.w3.org/XML/1998/namespace";
     var XMLNS_NS = "http://www.w3.org/2000/xmlns/";
 
-    function XNode(type, doc) { this.nodeType = type; this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
+    function XNode(type, doc) {
+      this.nodeType = type;
+      this.ownerDocument = doc;
+      // XDocument inherits the read-only Node getters but owns its XML tree.
+      Object.defineProperties(this, {
+        childNodes: { value: [], writable: true, enumerable: true, configurable: true },
+        parentNode: { value: null, writable: true, enumerable: true, configurable: true }
+      });
+    }
     XNode.prototype.appendChild = function (c) { if (c.parentNode) { c.parentNode.removeChild(c); } c.parentNode = this; this.childNodes.push(c); return c; };
     XNode.prototype.insertBefore = function (c, ref) { if (ref == null) { return this.appendChild(c); } if (c.parentNode) { c.parentNode.removeChild(c); } var i = this.childNodes.indexOf(ref); if (i < 0) { return this.appendChild(c); } c.parentNode = this; this.childNodes.splice(i, 0, c); return c; };
     XNode.prototype.removeChild = function (c) { var i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; } return c; };
@@ -9139,17 +9147,24 @@
   // hasChildNodes() on the shared Node prototype, so non-element nodes (document, text, comment,
   // doctype, …) answer it too. Element wrappers install their own faster override in enrichElement.
   def(NodeCtor.prototype, "hasChildNodes", function () { var c = this.childNodes; return !!(c && c.length); });
-  ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode"].forEach(function (name) {
-    Object.defineProperty(NodeCtor.prototype, name, {
-      get: function () {
-        if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this))) {
-          throw new TypeError("Illegal invocation");
-        }
-        var descriptor = Object.getOwnPropertyDescriptor(this, name);
-        return descriptor && descriptor.get ? descriptor.get.call(this) : null;
-      }, configurable: true, enumerable: true
+  // Libraries capture these native getters before installing DOM wrappers.
+  // Delegate to the same per-node accessors so live collections keep their identity.
+  function installNavigationGetters(proto, names, nodeType) {
+    names.forEach(function (name) {
+      Object.defineProperty(proto, name, {
+        get: function () {
+          if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this)) ||
+              (nodeType && __nodeType(this.__node) !== nodeType)) {
+            throw new TypeError("Illegal invocation");
+          }
+          var descriptor = Object.getOwnPropertyDescriptor(this, name);
+          return descriptor && descriptor.get ? descriptor.get.call(this) : null;
+        }, configurable: true, enumerable: true
+      });
     });
-  });
+  }
+  installNavigationGetters(NodeCtor.prototype,
+    ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode", "childNodes"]);
   (function (proto) {
     function nodeArg(value, method) {
       if (!value || typeof value.nodeType !== "number") {
@@ -9259,6 +9274,10 @@
   defClass("DocumentType", NodeCtor);
   defClass("Attr", NodeCtor);
   var ElementCtor = defClass("Element", NodeCtor);
+  installNavigationGetters(ElementCtor.prototype, [
+    "children", "firstElementChild", "lastElementChild", "childElementCount",
+    "nextElementSibling", "previousElementSibling"
+  ], 1);
   globalThis.__installAttributeMethods(ElementCtor.prototype);
   delete globalThis.__installAttributeMethods;
   globalThis.__installSubtreeQueries(ElementCtor.prototype, 1);
