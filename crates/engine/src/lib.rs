@@ -791,6 +791,32 @@ mod tests {
     }
 
     #[test]
+    fn element_offsets_ignore_scroll_translations_up_to_the_positioned_parent() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+          <div id="outer" style="overflow:auto;width:120px;height:80px">
+            <div id="panel" style="position:relative;overflow:auto;width:200px;height:120px;border:2px solid">
+              <div id="inner" style="overflow:auto;width:300px;height:200px">
+                <div style="height:100px;width:500px"></div>
+                <div id="target" style="height:300px"></div>
+              </div>
+            </div>
+          </div></body>"#,
+            "browser_scroll_position.html",
+            400,
+            300,
+        );
+        let measure = "[target.offsetLeft,target.offsetTop,target.getBoundingClientRect().left,target.getBoundingClientRect().top].join()";
+        assert_eq!(e.console_eval(measure), "0,100,2,102");
+        e.console_eval("outer.scrollTo(5,10);panel.scrollTo(10,20);inner.scrollTo(20,30)");
+        e.render();
+        assert_eq!(e.console_eval(measure), "0,100,-33,42");
+        e.console_eval("outer.scrollTo(0,0);panel.scrollTo(0,0);inner.scrollTo(0,0)");
+        e.render();
+        assert_eq!(e.console_eval(measure), "0,100,2,102");
+    }
+
+    #[test]
     fn nested_scroll_container_clamps_and_translates_content() {
         let html = r#"<html><body style="margin:0">
           <div id="box" style="width:100px;height:50px;overflow:auto">
