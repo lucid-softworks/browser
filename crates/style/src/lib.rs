@@ -3209,6 +3209,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_face_is_an_inherited_font_family_hint() {
+        let markup = "<font face='Courier New,Courier'><span>text</span></font>";
+        assert_eq!(
+            cs_of(markup, "", |e| e.tag == "span").get_property("font-family"),
+            "Courier New, Courier"
+        );
+        assert_eq!(
+            cs_of(markup, "font { font-family: serif }", |e| e.tag == "span")
+                .get_property("font-family"),
+            "serif"
+        );
+        assert_eq!(
+            cs_of(
+                "<div style='font-family:serif'><font face='  '>text</font></div>",
+                "",
+                |e| e.tag == "font"
+            )
+            .get_property("font-family"),
+            "serif"
+        );
+    }
+
+    #[test]
     fn legacy_font_size_uses_a_clamped_absolute_scale() {
         for (value, px) in [
             ("1", 10.),
