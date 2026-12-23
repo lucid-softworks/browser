@@ -1107,13 +1107,12 @@ pub(crate) fn prim_detach_array_buffer(scope: &mut Ctx, args: NativeArgs, rv: &m
     rv.set(Value::Bool(detached));
 }
 
-/// `__elemMetrics(id) -> { ow, oh, ot, ol, sw, sh } | null`
+/// `__elemMetrics(id) -> { ow, oh, ot, ol, op, sw, sh } | null`
 ///
 /// Box metrics for `offsetWidth/Height/Top/Left`, `clientWidth/Height`, `scrollWidth/Height`:
 /// - `ow`/`oh` = border-box width/height (offsetWidth/Height; clientWidth/Height ≈ same — we do
 ///   not subtract borders/scrollbars).
-/// - `ot`/`ol` = document-absolute top/left (offsetTop/Left — a simplification; real offsetTop is
-///   relative to `offsetParent`, but we report absolute coordinates).
+/// - `ot`/`ol` = layout offsets, `op` = offset parent node id or -1.
 /// - `sw`/`sh` = the union of the element's client box and laid-out descendant border boxes.
 ///   The document root / `<html>` / `<body>` use the full document height.
 /// Returns `null` when the node has no laid-out box.
@@ -1235,19 +1234,37 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     // (clientTop/clientLeft). With no positioned ancestor we keep document-absolute coordinates
     // (offsetParent ≈ body at the origin), preserving prior behavior. `ax`/`ay` are the node's
     // document-absolute border-box origin (CSS px), the same space `layout_rects` stores.
+    let mut offset_parent = None;
     let (ol, ot) = {
         let rects = state.layout_rects.borrow();
         with_cascade_map(&state, |doc, map| {
-            let mut cur = node.and_then(|n| doc.get(n).parent);
+            let position = node.and_then(|n| map.get(&n)).map(|cs| cs.position);
+            let mut cur = node
+                .filter(|_| rect.is_some() && !is_root)
+                .and_then(|n| doc.get(n).parent);
+            let fixed = position == Some(style::Position::Fixed);
             let mut positioned = None;
             while let Some(p) = cur {
                 if matches!(doc.get(p).data, dom::NodeData::Element(_))
-                    && map
-                        .get(&p)
-                        .map(|cs| cs.position != style::Position::Static)
-                        .unwrap_or(false)
+                    && map.get(&p).is_some_and(|cs| {
+                        cs.transform.is_some()
+                            || (!fixed && cs.position != style::Position::Static)
+                            || (position == Some(style::Position::Static)
+                                && matches!(&doc.get(p).data, dom::NodeData::Element(el)
+                                    if matches!(el.tag.as_str(), "td" | "th" | "table")))
+                    })
+                    && rects.contains_key(&p.0)
                 {
+                    offset_parent = Some(p);
                     positioned = Some(p);
+                    break;
+                }
+                // A static body is the fallback parent, but its margins
+                // do not shift the document coordinate origin.
+                if !fixed
+                    && matches!(&doc.get(p).data, dom::NodeData::Element(el) if el.tag == "body")
+                {
+                    offset_parent = Some(p);
                     break;
                 }
                 cur = doc.get(p).parent;
@@ -1296,6 +1313,11 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     put("ol", ol);
     put("sw", sw.round());
     put("sh", sh.round());
+    let _ = scope.member_set(
+        &obj,
+        "op",
+        Value::Num(offset_parent.map_or(-1.0, |p| p.0 as f64)),
+    );
     rv.set(obj);
 }
 

@@ -9071,6 +9071,41 @@ mod tests {
     }
 
     #[test]
+    fn offset_parent_tracks_positioned_boxes_and_layout_changes() {
+        let doc = html::parse(
+            r#"<body>
+            <div id="panel" style="position:relative;border:3px solid">
+              <div id="wrapper"><div id="child" style="height:20px"></div></div>
+              <div id="fixed" style="position:fixed;height:10px"></div>
+            </div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const panel = document.getElementById("panel");
+            const wrapper = document.getElementById("wrapper");
+            const child = document.getElementById("child");
+            const checks = [
+                child.offsetParent === panel, panel.offsetParent === document.body,
+                document.body.offsetParent === null, document.documentElement.offsetParent === null,
+                document.getElementById("fixed").offsetParent === null,
+                document.createElement("div").offsetParent === null
+            ];
+            panel.style.transform = "translateX(1px)";
+            checks.push(document.getElementById("fixed").offsetParent === panel);
+            wrapper.style.position = "relative";
+            checks.push(child.offsetParent === wrapper);
+            wrapper.style.display = "none";
+            checks.push(child.offsetParent === null);
+            checks.map((passed, index) => passed ? "" : String(index)).join("")
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some(""), "{out:?}");
+    }
+
+    #[test]
     fn client_dimensions_use_layout_for_auto_and_border_box_sizes() {
         let doc = html::parse("<body><div style='width:240px'><div id='auto' style='padding:5px;border:3px solid'><div style='height:40px'></div></div></div><div id='border' style='box-sizing:border-box;width:100px;height:80px;padding:7px;border:3px solid'></div></body>");
         let (_, out) = run_with_dom(
