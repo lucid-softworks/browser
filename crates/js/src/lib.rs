@@ -1532,6 +1532,39 @@ mod tests {
     }
 
     #[test]
+    fn check_visibility_uses_boxes_and_optional_style_checks() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var box = document.createElement("div"), child = document.createElement("div");
+                box.appendChild(child);
+                var r = [child.checkVisibility()];
+                document.body.appendChild(box);
+                child.style.cssText = "width:0;height:0";
+                r.push(child.checkVisibility());
+                box.style.display = "none";
+                r.push(child.checkVisibility());
+                box.style.cssText = "opacity:0";
+                r.push(child.checkVisibility(), child.checkVisibility({checkOpacity:true}),
+                       child.checkVisibility({opacityProperty:true}));
+                box.style.cssText = "visibility:hidden";
+                r.push(child.checkVisibility(), child.checkVisibility({visibilityProperty:true}),
+                       child.checkVisibility({checkVisibilityCSS:true}));
+                child.style.visibility = "visible";
+                r.push(child.checkVisibility({visibilityProperty:true}));
+                box.style.cssText = "content-visibility:hidden";
+                r.push(box.checkVisibility(), child.checkVisibility());
+                r.map(Number).join("");
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("010100100110"));
+    }
+
+    #[test]
     fn document_named_properties_track_only_relevant_mutations() {
         // Named properties are recomputed only when a change touches an iframe, embed, form, img or
         // object element. Unrelated inserts, removals and id changes must leave them intact, and
