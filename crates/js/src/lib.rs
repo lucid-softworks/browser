@@ -2193,6 +2193,9 @@ mod tests {
                     Object.setPrototypeOf(row.firstChild, null);
                     span.call(row.firstChild, 4);
                     r.push(row.innerHTML);
+                    // Neither is an object that inherits from an element that element.
+                    var td = document.createElement("td");
+                    r.push("heir:" + refuses(function () { span.call(Object.create(td), 3); }) + ":" + td.hasAttribute("colspan"));
                     // An element implements the interfaces its own one inherits from, and no others.
                     var svg = document.createElementNS("http://www.w3.org/2000/svg", "a");
                     var title = accessor(HTMLElement, "title").get, label = accessor(Element, "ariaLabel").get;
@@ -2217,7 +2220,7 @@ mod tests {
             out[0].value.as_deref(),
             Some(
                 "div:true:false|<td colspan=\"3\"></td><th colspan=\"3\"></th>|as td:true:false|\
-                 <td colspan=\"4\"></td><th colspan=\"3\"></th>|title::true|ariaLabel:null:null|\
+                 <td colspan=\"4\"></td><th colspan=\"3\"></th>|heir:true:false|title::true|ariaLabel:null:null|\
                  others:true|found:5|found p:true"
             ),
             "err: {:?}",

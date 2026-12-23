@@ -5698,10 +5698,11 @@
   // The node behind the receiver of a member that `proto` declares. Per WebIDL a receiver that does
   // not implement that interface is a TypeError: a <div> for HTMLTableCellElement's colSpan, or the
   // prototype itself in `HTMLElement.prototype.title`. So is another realm's element here, whose
-  // interfaces are that realm's: its id names a different node in this realm's arena.
-  var __isPrototypeOf = Object.prototype.isPrototypeOf;
+  // interfaces are that realm's: its id names a different node in this realm's arena. And so is an
+  // object that only inherits from an element, which finds that element's state through its prototype.
+  var __isPrototypeOf = Object.prototype.isPrototypeOf, __hasOwn = Object.prototype.hasOwnProperty;
   function __reflNode(receiver, proto) {
-    var state = receiver == null ? null : receiver.__nodeState;
+    var state = receiver != null && __hasOwn.call(receiver, "__nodeState") ? receiver.__nodeState : null;
     if (!state || (state.iface !== proto && !__isPrototypeOf.call(proto, state.iface))) {
       throw new TypeError("Illegal invocation");
     }
