@@ -366,6 +366,17 @@ mod tests {
     }
 
     #[test]
+    fn flex_calendar_inner_text_separates_rows_without_trailing_newline() {
+        let mut e = load_rendered(
+            "<table style='display:flex'><tbody><tr><td>S</td><td>M</td></tr><tr><td>20</td><td>21</td></tr><tr><td>27</td><td>28</td></tr></tbody></table>",
+            "flex-calendar-text.html",400,200);
+        assert_eq!(
+            e.console_eval("document.querySelector('tbody').innerText"),
+            "S\tM\n20\t21\n27\t28"
+        );
+    }
+
+    #[test]
     fn title_inside_body_is_metadata_by_default() {
         let mut e = load_rendered(
             "<body><header><title>Page name</title></header><h1>Visible</h1></body>",
