@@ -11282,6 +11282,11 @@
       acc.push(nodeId);
       try { var kids = __children(nodeId); for (var i = 0; i < kids.length; i++) { __ceCollect(kids[i], acc); } } catch (e) {}
     }
+    // Imported nodes belong to the destination document even before insertion.
+    // Use its registry now so property writes go through custom element setters.
+    def(globalThis, "__ceOnImport", function (nodeId) {
+      if (__ceAny) { __ceWalk(nodeId); }
+    });
     // Called from insertNode. Cheap no-op until at least one custom element is defined.
     def(globalThis, "__ceOnInsert", function (nodeId) {
       if (!__ceAny) { return; }

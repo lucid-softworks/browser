@@ -2020,11 +2020,15 @@
   // importNode(node, deep): return a clone belonging to this document. Same-realm nodes use the
   // native arena clone; foreign iframe nodes are serialized into this realm first.
   def(document, "importNode", function (node, deep) {
+    var copy;
     if (node && node.__nodeRealmToken && node.__nodeRealmToken !== __nodeRealmToken) {
-      return importForeignNode(node, !!deep);
+      copy = importForeignNode(node, !!deep);
+    } else {
+      if (node == null || typeof node.cloneNode !== "function") { return node; }
+      copy = node.cloneNode(!!deep);
     }
-    if (node == null || typeof node.cloneNode !== "function") { return node; }
-    return node.cloneNode(!!deep);
+    if (copy && globalThis.__ceOnImport) { globalThis.__ceOnImport(copy.__node); }
+    return copy;
   });
   // Node-id-keyed attribute helpers the browser-env bootstrap uses for style/classList/dataset.
   def(document, "__getAttr", function (node, name) { return __getAttr(node, String(name)); });
