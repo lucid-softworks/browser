@@ -12,6 +12,22 @@
   // scroll offsets were explicitly set, not a wrapper for every node in a large static page.
   var scrolledElementIds = new Set();
 
+  // Supply the current scroll translation, including clamping after layout changes.
+  // The layout snapshot already includes any movement applied at the last paint.
+  function clientRect(id) {
+    if (!scrolledElementIds.size) { return __rect(id); }
+    var x = 0, y = 0;
+    for (var p = __parent(id); p >= 0; p = __parent(p)) {
+      if (!scrolledElementIds.has(p)) { continue; }
+      var scroller = globalThis.__cachedNode(p);
+      if (scroller) {
+        x += scroller.scrollLeft;
+        y += scroller.scrollTop;
+      }
+    }
+    return __rect(id, x, y);
+  }
+
   // --- legacy / missing language polyfills the host engine lacks ---------------------------
   // String.prototype.substr (deprecated but heavily used by real-world minified code, e.g.
   // google's URL-encoding helpers). Without it `"x".substr(1)` throws "not a callable function".
@@ -698,7 +714,7 @@
     var block = options === false ? "end" : (options && options.block) || "start";
     var inline = (options && options.inline) || "nearest";
     var rect = this.getBoundingClientRect(), x = rect.left, y = rect.top;
-    // Rectangles are updated at paint. Carry the actual clamped movement up
+    // Carry the actual clamped movement of this initial rectangle up
     // the ancestor chain so outer containers align the newly revealed box.
     for (var el = this; el && el !== document.documentElement; el = el.parentElement) {
       var style = getComputedStyle(el);
@@ -6524,7 +6540,7 @@
     // to the zero-rect (so they don't throw). toJSON returns the plain rect (DOMRect semantics).
     def(el, "getBoundingClientRect", function () {
       var id = this.__node;
-      var r = (typeof id === "number") ? __rect(id) : null;
+      var r = (typeof id === "number") ? clientRect(id) : null;
       if (!r) { return makeRect(); }
       r.toJSON = function () { return this; };
       return r;
@@ -6548,7 +6564,7 @@
     });
     def(el, "getClientRects", function () {
       var id = this.__node;
-      var r = (typeof id === "number") ? __rect(id) : null;
+      var r = (typeof id === "number") ? clientRect(id) : null;
       if (!r) { return []; }
       r.toJSON = function () { return this; };
       return [r];
