@@ -81,6 +81,8 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
+    /// Last viewport offset sent to the script worker for these document rects, in CSS px.
+    script_scroll_y: f32,
     dw: u32,
     dh: u32,
     root: layout::LayoutBox,
@@ -954,6 +956,35 @@ mod tests {
             e.console_eval("action.scrollIntoView({block:'nearest'});panel.scrollTop"),
             "140"
         );
+    }
+
+    #[test]
+    fn viewport_scroll_updates_script_geometry_on_cached_paints() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0"><div style="height:400px"></div>
+            <a id="learn" href="https://example.org/" style="display:block;height:40px">Learn more</a></body>"#,
+            "browser_cached_scroll_rects.html",
+            300,
+            200,
+        );
+        for scale in [1., 2.] {
+            e.set_viewport(300, 200, scale);
+            e.render();
+            e.scroll_at(10., 20., 2000.);
+            e.render();
+            assert_eq!(e.console_eval("[scrollY,pageYOffset,learn.getBoundingClientRect().top,document.elementFromPoint(10,170).id].join()"), "240,240,160,learn");
+            e.render();
+            e.scroll_by(-40. * scale);
+            e.render();
+            assert_eq!(
+                e.console_eval("[scrollY,learn.getBoundingClientRect().top].join()"),
+                "200,200"
+            );
+            e.render();
+            e.scroll_by(-2000.);
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "0");
+        }
     }
 
     #[test]
