@@ -28,6 +28,30 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
     }
 }
 
+/// Immutable font handles for the script worker, shared without borrowing the engine.
+pub(crate) struct PageMeasurer {
+    pub(crate) font: SystemFont,
+    pub(crate) faces: HashMap<String, SystemFont>,
+}
+
+impl layout::TextMeasurer for PageMeasurer {
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .text_width(text, px, weight, family)
+    }
+
+    fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .line_height(px, family)
+    }
+}
+
 /// Hit-test a layout subtree at layout coordinates `(x, y)`, returning the DOM node of the
 /// deepest box whose border box contains the point and that carries a `node`. Children are
 /// searched first in reverse paint order so the deepest / topmost box wins; a box's own border box is

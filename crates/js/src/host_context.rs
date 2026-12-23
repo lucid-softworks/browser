@@ -26,6 +26,7 @@ struct HostData {
     interaction: (Option<usize>, Option<usize>),
     revision: u64,
     font: Option<Arc<fontdue::Font>>,
+    page_measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>,
 }
 
 impl Default for HostContext {
@@ -44,6 +45,7 @@ impl Default for HostContext {
             interaction: (None, None),
             revision: 0,
             font: None,
+            page_measurer: None,
         })))
     }
 }
@@ -60,6 +62,14 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    /// Use this document's font selection for synchronous layout. Child
+    /// documents have their own font sets and do not inherit this snapshot.
+    pub fn set_page_measurer(&self, measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        data.page_measurer = measurer;
+        data.revision += 1;
+    }
+
     /// A child document shares browser settings and cancellation, but owns its viewport and outputs.
     pub(crate) fn child_viewport(&self, width: u32, height: u32) -> Self {
         let child = Self::default();
@@ -200,6 +210,10 @@ pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
 pub(crate) fn focused_node() -> Option<usize> {
     with_data(|d| d.interaction.1)
 }
+pub(crate) fn page_measurer() -> Option<Arc<dyn layout::TextMeasurer + Send + Sync>> {
+    with_data(|d| d.page_measurer.clone())
+}
+
 /// Install decoded font bytes used by the host painter for synchronous JS geometry queries.
 pub fn set_font_data(bytes: Vec<u8>) -> bool {
     let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) else {
