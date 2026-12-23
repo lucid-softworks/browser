@@ -1015,6 +1015,28 @@ pub(crate) fn build_box(
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
             bx.children = children;
+            if doc.quirks_mode && cs.display == style::Display::TableCell {
+                // Inline wrappers containing blocks (e.g. legacy <font>) are
+                // blockified above. Look through them, but stop at real blocks.
+                let mut container = &mut bx;
+                while let Some(last) = container.children.iter_mut().rev().find(|child| {
+                    !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+                }) {
+                    let Some(s) = style_of(last, styles) else {
+                        break;
+                    };
+                    if s.quirky_margin_bottom && s.display == style::Display::Block {
+                        last.dimensions.margin.bottom = 0.;
+                        break;
+                    }
+                    if s.display != style::Display::Inline
+                        || !matches!(last.content, BoxContent::Block)
+                    {
+                        break;
+                    }
+                    container = last;
+                }
+            }
             if !doc.quirks_mode
                 && node.parent.is_some_and(|parent| {
                     styles

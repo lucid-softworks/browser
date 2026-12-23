@@ -437,6 +437,8 @@ pub struct ComputedStyle {
     pub margin: Edges,
     /// A UA top margin eligible for suppression at the start of a quirks body.
     pub quirky_margin_top: bool,
+    /// A default paragraph margin that can be discarded at a quirks cell's end.
+    pub quirky_margin_bottom: bool,
     /// Which margins were specified as `auto` ([top, right, bottom, left]) — needed for the layout to
     /// resolve them (centering / over-constrained boxes) and for `getComputedStyle`'s used value.
     pub margin_auto: [bool; 4],

@@ -880,6 +880,7 @@ pub(crate) fn compute_element_style<'a>(
         max_height: None,
         margin: Edges::default(),
         quirky_margin_top: false,
+        quirky_margin_bottom: false,
         margin_auto: [false; 4],
         padding: Edges::default(),
         border: Edges::default(),
@@ -1343,6 +1344,18 @@ pub(crate) fn compute_element_style<'a>(
                     matches!(
                         name.as_str(),
                         "margin" | "margin-top" | "margin-block" | "margin-block-start" | "all"
+                    )
+                })
+        });
+    }
+
+    if doc.quirks_mode && el.tag == "p" && style.margin.bottom > 0. {
+        style.quirky_margin_bottom = !matches.iter().any(|m| {
+            m.origin != 0
+                && m.decls.iter().any(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "margin" | "margin-bottom" | "margin-block" | "margin-block-end" | "all"
                     )
                 })
         });
