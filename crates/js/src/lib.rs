@@ -1720,6 +1720,108 @@ mod tests {
     }
 
     #[test]
+    fn attributes_and_child_collections_work_on_non_extensible_nodes() {
+        // These are created on first read, which may come after script has made the wrapper
+        // non-extensible.
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r##"
+                (function () {
+                    var r = [], xlink = "http://www.w3.org/1999/xlink";
+                    var el = Object.preventExtensions(document.createElement("div"));
+                    var map = el.attributes;
+                    r.push(map === el.attributes && map.length === 0);
+                    el.setAttributeNS(xlink, "xlink:href", "#a");
+                    r.push(map.length === 1 && map[0].namespaceURI === xlink && map[0].localName === "href");
+                    r.push(map.getNamedItemNS(xlink, "href") === map[0] && el.getAttributeNS(xlink, "href") === "#a");
+                    el.setAttributeNS(xlink, "xlink:href", "#b");
+                    r.push(map[0].value === "#b");
+                    el.removeAttributeNS(xlink, "href");
+                    r.push(map.length === 0 && map === el.attributes);
+                    [el, Object.preventExtensions(document.createDocumentFragment())].forEach(function (node) {
+                        var children = node.children, childNodes = node.childNodes;
+                        r.push(children === node.children && childNodes === node.childNodes);
+                        node.append("text", document.createElement("b"));
+                        r.push(children.length === 1 && childNodes.length === 2);
+                    });
+                    r.push(!Object.isExtensible(el));
+                    return r.join("|");
+                })();
+            "##
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 10].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn node_members_refuse_receivers_of_other_interfaces() {
+        let doc = html::parse("<!doctype html><html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    function accessor(ctor, name) { return Object.getOwnPropertyDescriptor(ctor.prototype, name); }
+                    var text = document.createTextNode("x"), div = document.createElement("div");
+                    var fragment = document.createDocumentFragment();
+                    return [
+                      refuses(function () { accessor(Element, "innerHTML").set.call(text, "<b></b>"); }) && !text.hasChildNodes(),
+                      refuses(function () { accessor(Element, "attributes").get.call(text); }),
+                      refuses(function () { Element.prototype.setAttribute.call(fragment, "a", "b"); }),
+                      refuses(function () { accessor(CharacterData, "data").set.call(div, "x"); }) && div.innerHTML === "",
+                      refuses(function () { Text.prototype.splitText.call(document.createComment("x"), 0); }),
+                      refuses(function () { accessor(DocumentType, "name").get.call(div); }),
+                      refuses(function () { DocumentFragment.prototype.append.call(text, "y"); }) && text.data === "x",
+                      refuses(function () { Node.prototype.contains.call({}, div); }),
+                      // Node's own members take every node, documents included.
+                      Node.prototype.contains.call(document, document.body),
+                      accessor(Node, "nodeType").get.call(document) === 9,
+                      accessor(DocumentType, "name").get.call(document.doctype) === "html"
+                    ].join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 11].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn nodes_keep_their_members_when_a_page_reuses_an_interface_name() {
+        let doc = html::parse("<html><body>text<!--comment--><p>p</p></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var Text = function () {}, Comment = {}, Node = null;
+                window.Element = window.HTMLParagraphElement = function () {};
+                var parts = Array.prototype.slice.call(document.body.childNodes);
+                parts.push(document.createTextNode("new"), document.createDocumentFragment());
+                parts.map(function (n) { return [n.nodeType, n.nodeValue, n.childNodes.length].join(":"); }).join("|");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("3:text:0|8:comment:0|1::1|3:new:0|11::0"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn listeners_work_on_non_extensible_nodes() {
         // Nodes get their listener and handler maps on first use, which may come after a page has
         // made the wrapper non-extensible.

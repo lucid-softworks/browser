@@ -5052,17 +5052,9 @@
     else if (type === 8) { proto = interfaceProto("Comment"); }
     else if (type === 10) { proto = interfaceProto("DocumentType"); }
     else if (type === 11) { proto = interfaceProto("DocumentFragment"); }
-    nodeStateOf(wrapper).iface = proto;
+    __nodeStateOf(wrapper).iface = proto;
     if (proto && Object.getPrototypeOf(wrapper) !== proto) { Object.setPrototypeOf(wrapper, proto); }
   }
-  // A node's hidden state: the interface it was created with, which stays true when script gives the
-  // wrapper another prototype, and whatever a member creates on first use. It is made together with
-  // the wrapper, so it also works for a wrapper that script has made non-extensible since.
-  function nodeStateOf(wrapper) {
-    if (!wrapper.__nodeState) { def(wrapper, "__nodeState", { __proto__: null, iface: null }); }
-    return wrapper.__nodeState;
-  }
-
   // ============================================================================================
   // Generic HTML IDL attribute reflection.
   //
@@ -5763,7 +5755,7 @@
 
   // An element's explicitly-set references and cached arrays, created on first use.
   function __aomSlots(el) {
-    var state = nodeStateOf(el);
+    var state = __nodeStateOf(el);
     return state.aom || (state.aom = { refs: Object.create(null), cache: Object.create(null) });
   }
   function installAomElementReflection(proto) {
