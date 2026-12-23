@@ -6239,6 +6239,32 @@ mod tests {
     }
 
     #[test]
+    fn response_preserves_bytes_across_body_readers() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc, vec![r#"
+            (async () => {
+                const src = new Uint8Array([1,255,0,2]);
+                const r = new Response(new DataView(src.buffer,1,2));
+                const full = new Response(src.buffer);
+                src.fill(5);
+                const bytes = async resp => Array.from(new Uint8Array(await resp.arrayBuffer()));
+                const clone = r.clone();
+                const blob = await r.clone().blob();
+                const chunk = await r.clone().body.getReader().read();
+                console.log(JSON.stringify([await bytes(new Response("é")), await bytes(full),
+                    await bytes(clone), await bytes(new Response(blob)), Array.from(chunk.value),
+                    await bytes(r), r.bodyUsed, await r.arrayBuffer().catch(e => e instanceof TypeError),
+                    await new Response(new Uint8Array([52,50])).json()]));
+            })().catch(e => console.log(String(e)));
+        "#.to_string()], "https://x/");
+        assert_eq!(
+            all_console(&out),
+            ["[[195,169],[1,255,0,2],[255,0],[255,0],[255,0],[255,0],true,true,42]"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn fetch_resolves_and_json_parses_via_host_fetcher() {
         // A module fetches a relative URL; the host fetcher serves canned JSON. The Response's
         // .json() must parse it and the value must reach the console (proving fetch + Promise drain).

@@ -12541,13 +12541,16 @@
       this.redirected = !!init.redirected;
       this.type = init.type || "default";
       this.bodyUsed = false;
-      this.body = null;
-      // Body extraction: strings pass through; a FormData serializes to multipart/form-data (and
+      // Body extraction: snapshot binary inputs and keep text lazy; a FormData serializes to multipart/form-data (and
       // supplies the boundary content-type); a Blob contributes its bytes + type; URLSearchParams
       // becomes urlencoded; anything else is stringified. The content-type is only set when the
       // init headers didn't already provide one.
       if (body == null) {
-        this.__body = "";
+        this.__body = null;
+      } else if (body instanceof ArrayBuffer) {
+        this.__body = new Uint8Array(body).slice();
+      } else if (ArrayBuffer.isView(body)) {
+        this.__body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
       } else if (typeof body === "string") {
         this.__body = body;
       } else if (body.__isFormData || (typeof globalThis.FormData === "function" && body instanceof globalThis.FormData)) {
@@ -12555,7 +12558,7 @@
         this.__body = __formDataToMultipart(body, __rb);
         if (!this.headers.has("content-type")) { this.headers.set("content-type", "multipart/form-data; boundary=" + __rb); }
       } else if (__isBlobLike(body)) {
-        this.__body = __blobTextSync(body);
+        this.__body = new Uint8Array(body.__blobBytes);
         if (!this.headers.has("content-type") && body.type) { this.headers.set("content-type", body.type); }
       } else if (typeof globalThis.URLSearchParams === "function" && body instanceof globalThis.URLSearchParams) {
         this.__body = body.toString();
@@ -12567,19 +12570,47 @@
       }
       this.__isResponse = true;
     };
-    ResponseCtor.prototype.text = function () { this.bodyUsed = true; return Promise.resolve(this.__body); };
-    ResponseCtor.prototype.json = function () { this.bodyUsed = true; try { return Promise.resolve(JSON.parse(this.__body)); } catch (e) { return Promise.reject(e); } };
-    ResponseCtor.prototype.arrayBuffer = function () { return Promise.resolve(new ArrayBuffer(0)); };
-    ResponseCtor.prototype.blob = function () { this.bodyUsed = true; return Promise.resolve(new globalThis.Blob([this.__body], { type: (this.headers.get && this.headers.get("content-type")) || "" })); };
-    ResponseCtor.prototype.formData = function () { this.bodyUsed = true; return __bodyToFormData(this.__body, this.headers && this.headers.get && this.headers.get("content-type")); };
-    // body: a ReadableStream of the response's bytes (UTF-8). Reading it marks the body used.
+    function responseBytes(body) {
+      return typeof body === "string" ? new globalThis.TextEncoder().encode(body) : body.slice();
+    }
+    function responseText(body) {
+      return typeof body === "string" ? body : new globalThis.TextDecoder().decode(body);
+    }
+    function consumeResponse(response, read) {
+      if (response.bodyUsed || (response.__bodyStream && response.__bodyStream.locked)) { return Promise.reject(new TypeError("Body already used")); }
+      response.bodyUsed = response.__body !== null;
+      try { return Promise.resolve(read(response.__body === null ? "" : response.__body)); }
+      catch (e) { return Promise.reject(e); }
+    }
+    ResponseCtor.prototype.text = function () { return consumeResponse(this, responseText); };
+    ResponseCtor.prototype.json = function () {
+      return consumeResponse(this, function (body) { return JSON.parse(responseText(body)); });
+    };
+    ResponseCtor.prototype.arrayBuffer = function () {
+      return consumeResponse(this, function (body) { return responseBytes(body).buffer; });
+    };
+    ResponseCtor.prototype.blob = function () {
+      var type = this.headers.get("content-type") || "";
+      return consumeResponse(this, function (body) { return new globalThis.Blob([body], { type: type }); });
+    };
+    ResponseCtor.prototype.formData = function () {
+      var type = this.headers.get("content-type");
+      return consumeResponse(this, function (body) { return __bodyToFormData(responseText(body), type); });
+    };
     Object.defineProperty(ResponseCtor.prototype, "body", {
       get: function () {
         if (this.__bodyStream) { return this.__bodyStream; }
         var self = this;
-        var src = String(this.__body == null ? "" : this.__body);
-        var bytes = (typeof globalThis.TextEncoder === "function") ? new globalThis.TextEncoder().encode(src) : (function () { var a = []; for (var i = 0; i < src.length; i++) { a.push(src.charCodeAt(i) & 0xff); } return new Uint8Array(a); })();
-        this.__bodyStream = new globalThis.ReadableStream({ start: function (c) { self.bodyUsed = true; c.enqueue(bytes); c.close(); } });
+        if (this.__body === null) { return null; }
+        this.__bodyStream = new globalThis.ReadableStream({
+          pull: function (c) {
+            if (!self.bodyUsed) {
+              self.bodyUsed = true;
+              c.enqueue(responseBytes(self.__body));
+            }
+            c.close();
+          }
+        });
         return this.__bodyStream;
       }, configurable: true, enumerable: true
     });
