@@ -1,5 +1,11 @@
 use crate::*;
 
+impl LayoutCache {
+    fn clamp_scroll_y(&self, y: f32) -> f32 {
+        y.min((self.content_h - self.dh as f32).max(0.))
+    }
+}
+
 impl Engine {
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle(self.js_context.clone())
@@ -705,6 +711,7 @@ impl Engine {
         self.layout_cache =
             computed.map(
                 |(root, content_h, root_scheme_dark, styles, sheets)| LayoutCache {
+                    script_scroll_y: 0.,
                     dw,
                     dh,
                     root,
@@ -986,8 +993,8 @@ impl Engine {
     /// Coordinate contract (all CSS px): rects are document-absolute top-origin; `scroll_y_css` is
     /// the vertical scroll offset; `doc_height_css` is the full content height. The Session makes
     /// `getBoundingClientRect` viewport-relative by subtracting `scroll_y_css` itself.
-    pub(crate) fn push_layout_rects(&self) {
-        let (session, cache) = match (&self.session, &self.layout_cache) {
+    pub(crate) fn push_layout_rects(&mut self) {
+        let (session, cache) = match (&self.session, &mut self.layout_cache) {
             (Some(s), Some(c)) => (s, c),
             _ => return,
         };
@@ -1026,7 +1033,8 @@ impl Engine {
             .iter()
             .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
             .collect();
-        let scroll_y_css = self.scroll_y * inv;
+        let scroll_y_css = cache.clamp_scroll_y(self.scroll_y) / self.scale;
+        cache.script_scroll_y = scroll_y_css;
         let doc_height_css = cache.content_h * inv;
         session.set_layout_rects(js::LayoutSnapshot {
             rects: list,
@@ -1190,8 +1198,7 @@ impl Engine {
 
                     if let Some(cache) = &self.layout_cache {
                         // Scroll just re-paints the cached layout at a new offset.
-                        let max_scroll = (cache.content_h - viewport_height).max(0.0);
-                        scroll_y = scroll_y.min(max_scroll);
+                        scroll_y = cache.clamp_scroll_y(scroll_y);
                         // Resolve the selection (if any) into a per-text-run highlight range, in the
                         // same DFS order the painter visits text runs. A running counter in the
                         // painter indexes into this so each run highlights its selected sub-range.
@@ -1380,6 +1387,13 @@ impl Engine {
         }
 
         self.scroll_y = scroll_y; // persist the clamped offset
+        if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
+            let y_css = scroll_y / self.scale;
+            if cache.script_scroll_y != y_css {
+                session.set_viewport_scroll(y_css);
+                cache.script_scroll_y = y_css;
+            }
+        }
         self.framebuffer = Some(fb);
         self.framebuffer.as_ref().unwrap()
     }

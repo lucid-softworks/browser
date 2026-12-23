@@ -96,6 +96,8 @@ pub(crate) enum SessionCmd {
     /// onto `HostState` so `getBoundingClientRect()` / `offsetWidth` / `scrollHeight` etc. can read
     /// real geometry. Fire-and-forget: no reply (the engine does not block on this).
     SetRects(LayoutSnapshot),
+    /// Cached document rects remain valid when only the viewport moves.
+    SetViewportScroll(f32),
     /// Push the engine's freshly-rasterized canvas/image pixels onto `HostState` so `getImageData`
     /// can read real RGBA. Fire-and-forget: no reply. `(node_id, width, height, rgba8)` per source.
     SetCanvasPixels {
@@ -440,6 +442,10 @@ impl Session {
     /// the rects on `HostState`; the next geometry read serves them.
     pub fn set_layout_rects(&self, snapshot: LayoutSnapshot) {
         let _ = self.tx.send(SessionCmd::SetRects(snapshot));
+    }
+
+    pub fn set_viewport_scroll(&self, y_css: f32) {
+        let _ = self.tx.send(SessionCmd::SetViewportScroll(y_css));
     }
 
     /// Push freshly-rasterized canvas/image RGBA pixels to the worker so `getImageData` returns real
@@ -848,6 +854,7 @@ pub(crate) fn session_thread_main(
                 }
             }
             SessionCmd::SetRects(snapshot) => snapshot.install(&host_state(engine.ctx())),
+            SessionCmd::SetViewportScroll(y) => host_state(engine.ctx()).viewport_scroll_y.set(y),
             SessionCmd::SetCanvasPixels { pixels } => {
                 // Store the engine's rasterized RGBA on HostState for getImageData. Re-enter the
                 // persistent context to reach the slot. Fire-and-forget: no reply.
