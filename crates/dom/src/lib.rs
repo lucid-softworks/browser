@@ -98,6 +98,8 @@ const PAGE_SIZE: usize = 128;
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
+    /// Set by the HTML parser. Editing the doctype later cannot change the mode.
+    pub quirks_mode: bool,
     pages: Vec<Arc<Vec<Node>>>,
     len: usize,
 }

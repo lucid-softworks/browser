@@ -1622,6 +1622,10 @@ pub(crate) fn prim_document_element_id(scope: &mut Ctx, _args: NativeArgs, rv: &
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
 }
 
+fn prim_quirks_mode(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
+    rv.set_bool(host_state(scope).doc.borrow().quirks_mode);
+}
+
 /// `__documentRootId() -> id` — the Document node itself (arena root). Always valid, even when the
 /// root element has been replaced/removed, so JS can find the document's children directly.
 pub(crate) fn prim_document_root_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
@@ -2482,6 +2486,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         prim_document_element_id,
     );
     set_fn(scope, global, "__documentRootId", prim_document_root_id);
+    set_fn(scope, global, "__quirksMode", prim_quirks_mode);
     set_fn(scope, global, "__bodyId", prim_body_id);
     set_fn(scope, global, "__headId", prim_head_id);
     set_fn(scope, global, "__rootId", prim_root_id);

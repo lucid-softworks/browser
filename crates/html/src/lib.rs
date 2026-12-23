@@ -265,10 +265,12 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(html: &'a str) -> Self {
+        let mut doc = Document::new();
+        doc.quirks_mode = true;
         Parser {
             input: html.as_bytes(),
             pos: 0,
-            doc: Document::new(),
+            doc,
             open: Vec::new(),
             text_buf: String::new(),
             mode: InsertMode::Initial,
@@ -686,6 +688,11 @@ impl<'a> Parser<'a> {
         self.consume_byte();
         // A doctype is only inserted before the root element (Initial insertion mode). Append it to
         // the document root so `document.doctype` reflects it.
+        if self.mode != InsertMode::Initial {
+            return;
+        }
+        self.mode = InsertMode::BeforeHtml;
+        self.doc.quirks_mode = name != "html";
         let root = self.doc.root();
         self.doc.append_child(
             root,
