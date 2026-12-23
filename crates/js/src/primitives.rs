@@ -1187,33 +1187,40 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         // Viewport width ≈ the root border-box width here; full document height for scrollHeight.
         (w, state.doc_height.get().max(h))
     } else {
-        // CSSOM View's scrolling area includes positive overflow from descendants. Walk the DOM
-        // ancestry for every laid-out rect so nested boxes contribute even though the layout table
-        // is flat by node id here. Negative overflow does not extend the start edge.
+        // Count a clipping box itself, then propagate only the axes on which
+        // its descendants can still contribute to the owner's scrolling area.
         let rects = state.layout_rects.borrow();
-        let doc = state.doc.borrow();
         let mut right = ax + client_box.map(|v| v.0).unwrap_or(w);
         let mut bottom = ay + client_box.map(|v| v.1).unwrap_or(h);
         if let Some(owner) = node {
-            for (&id, &(rx, ry, rw, rh)) in rects.iter() {
-                let mut cur = if id < doc.len() {
-                    doc.get(dom::NodeId(id)).parent
-                } else {
-                    None
-                };
-                let mut descendant = false;
-                while let Some(parent) = cur {
-                    if parent == owner {
-                        descendant = true;
-                        break;
+            with_cascade_map(&state, |doc, map| {
+                let mut pending = vec![(owner, true, true)];
+                while let Some((parent, x, y)) = pending.pop() {
+                    for &child in &doc.get(parent).children {
+                        let mut axes = (x, y);
+                        if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
+                            if x {
+                                right = right.max(rx + rw);
+                            }
+                            if y {
+                                bottom = bottom.max(ry + rh);
+                            }
+                            if let Some(style) = map.get(&child) {
+                                let clips = |axis: &str| {
+                                    matches!(
+                                        style.extra_properties.get(axis).map(String::as_str),
+                                        Some("hidden" | "clip" | "scroll" | "auto")
+                                    )
+                                };
+                                axes = (x && !clips("overflow-x"), y && !clips("overflow-y"));
+                            }
+                        }
+                        if (axes.0 || axes.1) && !doc.get(child).children.is_empty() {
+                            pending.push((child, axes.0, axes.1));
+                        }
                     }
-                    cur = doc.get(parent).parent;
                 }
-                if descendant {
-                    right = right.max(rx + rw);
-                    bottom = bottom.max(ry + rh);
-                }
-            }
+            });
         }
         ((right - ax).max(w), (bottom - ay).max(h))
     };
