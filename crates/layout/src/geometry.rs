@@ -1,16 +1,59 @@
 use crate::{LayoutBox, Rect};
 use std::collections::HashMap;
 
-/// Order sibling boxes for painting after flow geometry is final. Positioned descendants
-/// at auto/zero or positive stack levels paint above in-flow siblings regardless of DOM order;
-/// negative levels paint below them. Stable sorting preserves tree order within one level.
-/// This handles sibling stacking; it does not yet flatten nested CSS stacking contexts.
+/// Fixed overlays with a positive stack level participate in their nearest
+/// stacking context. Coordinates are absolute after layout. Move the whole
+/// subtree so hit testing and painting use the same order.
 pub(crate) fn order_for_paint(
-    boxx: &mut LayoutBox,
+    root: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    for child in &mut boxx.children {
-        order_for_paint(child, styles);
+    order_subtree(root, styles, true, &mut Vec::new());
+}
+
+fn order_subtree(
+    boxx: &mut LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    is_context: bool,
+    overlays: &mut Vec<LayoutBox>,
+) {
+    use style::{Display, Position};
+    let item_parent = boxx.node.and_then(|id| styles.get(&id)).is_some_and(|s| {
+        matches!(
+            s.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        )
+    });
+    let mut index = 0;
+    while index < boxx.children.len() {
+        let child = &mut boxx.children[index];
+        let style = child.node.and_then(|id| styles.get(&id));
+        let boundary = style.is_some_and(|s| {
+            matches!(s.position, Position::Fixed | Position::Sticky)
+                || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
+                || s.opacity < 1.0
+                || s.transform.is_some()
+                || s.mask_image.is_some()
+        });
+        if is_context {
+            // Insert after the originating branch so the stable sort below
+            // retains tree order for overlays at equal stack levels.
+            let mut lifted = Vec::new();
+            order_subtree(child, styles, boundary, &mut lifted);
+            index += 1;
+            if !lifted.is_empty() {
+                let count = lifted.len();
+                boxx.children.splice(index..index, lifted);
+                index += count;
+            }
+        } else {
+            order_subtree(child, styles, boundary, overlays);
+            if style.is_some_and(|s| s.position == Position::Fixed && s.z_index.unwrap_or(0) > 0) {
+                overlays.push(boxx.children.remove(index));
+            } else {
+                index += 1;
+            }
+        }
     }
     boxx.children.sort_by_key(|child| {
         let Some(cs) = child.node.and_then(|id| styles.get(&id)) else {
