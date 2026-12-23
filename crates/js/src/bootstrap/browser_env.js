@@ -9305,6 +9305,20 @@
     try { applyNodePrototype(__cachedNode(cachedNode), cachedNode); } catch (e) {}
   });
 
+  // Libraries capture these methods before patching the DOM prototypes.
+  function matches(selectors) {
+    if (!this || typeof this.__node !== "number" || this.nodeType !== 1 || !arguments.length) {
+      throw new TypeError("Element.matches requires an element and a selector");
+    }
+    var result = __elementMatches(this.__node, String(selectors));
+    if (result === null) {
+      throw new globalThis.DOMException("Invalid selector", "SyntaxError");
+    }
+    return result;
+  }
+  def(ElementCtor.prototype, "matches", matches);
+  def(ElementCtor.prototype, "webkitMatchesSelector", matches);
+
   // ElementCSSInlineStyle: `style` on the prototype chain (so assert_idl_attribute passes — it must
   // NOT be an own property). Returns the per-element cached CSSStyleDeclaration stashed by
   // enrichElement; [PutForwards=cssText] forwards string assignment to `.style.cssText`.

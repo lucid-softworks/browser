@@ -1433,6 +1433,16 @@ pub(crate) fn prim_get_element_by_id(scope: &mut Ctx, args: NativeArgs, rv: &mut
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
 }
 
+fn prim_element_matches(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
+    let node = arg_node(scope, &args, 0);
+    let selectors = arg_str(scope, &args, 1);
+    let state = host_state(scope);
+    match node.and_then(|id| style::element_matches(&state.doc.borrow(), id, &selectors)) {
+        Some(matched) => rv.set_bool(matched),
+        None => rv.set_null(),
+    }
+}
+
 /// `__querySelectorAll(sel) -> [id...]`
 pub(crate) fn prim_query_selector_all(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let sel = arg_str(scope, &args, 0);
@@ -2358,6 +2368,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__setInnerText", prim_set_inner_text);
     set_fn(scope, global, "__setOuterText", prim_set_outer_text);
     set_fn(scope, global, "__getElementById", prim_get_element_by_id);
+    set_fn(scope, global, "__elementMatches", prim_element_matches);
     set_fn(scope, global, "__querySelectorAll", prim_query_selector_all);
     set_fn(
         scope,
