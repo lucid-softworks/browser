@@ -604,21 +604,32 @@ impl Engine {
         }
     }
 
-    /// Deliver a physical key press to the focused text field, if any. Routes through the live JS
-    /// session (fires keydown → value mutation + input → keyup), adopts the updated DOM snapshot,
-    /// and invalidates the layout cache. Returns `true` if a focused field consumed the key (a
-    /// re-render is warranted), `false` if there was no focused field or no session.
+    /// Deliver a physical key press. Tab may start at the document without a focused control.
     pub fn dispatch_key(&mut self, key: &str, code: &str) -> bool {
+        self.dispatch_key_inner(key, code, false)
+    }
+
+    /// False hands focus back to the shell at the edge of the document.
+    pub fn dispatch_tab(&mut self, backward: bool) -> bool {
+        self.dispatch_key_inner("Tab", "Tab", backward)
+    }
+
+    fn dispatch_key_inner(&mut self, key: &str, code: &str, shift: bool) -> bool {
         self.sync_script_focus();
+        if key == "Tab" {
+            self.prepare_script_layout();
+        }
         let node = match self.focused_node {
             Some(n) => n,
+            None if key == "Tab" => dom::NodeId(0),
             None => return false,
         };
         let session = match &self.session {
             Some(s) => s,
             None => return false,
         };
-        let (mut snapshot, console) = session.dispatch_key(node.0, key, code);
+        let (mut snapshot, console, leave_page) =
+            session.dispatch_key_with_shift(node.0, key, code, shift);
         snapshot.prune_invalid();
         if key == "Enter" {
             self.focus_value = node_value(&snapshot, node);
@@ -631,7 +642,11 @@ impl Engine {
             *doc = Some(snapshot);
             c.extend(console);
             self.layout_cache = None;
-            true
+            if key == "Tab" {
+                self.sync_script_focus();
+                self.apply_pending_scroll();
+            }
+            !leave_page
         } else {
             false
         }
@@ -653,6 +668,16 @@ impl Engine {
         }
     }
 
+    fn prepare_script_layout(&mut self) {
+        if self.session.is_some() {
+            let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
+            let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
+            if self.ensure_layout(dw, dh, 0.0) {
+                self.push_layout_rects();
+            }
+        }
+    }
+
     /// Run any due timers / microtasks in the live page JS (e.g. deferred work, animation steps)
     /// and adopt the updated DOM snapshot. Returns `true` if a re-render is warranted.
     pub fn tick(&mut self) -> bool {
@@ -662,13 +687,7 @@ impl Engine {
         // …) which are served from the engine-pushed `layout_rects`. Headless drivers (e.g. the WPT
         // runner) never call `render()`, so without this the rect table would stay empty and those
         // reads return 0/null. Cheap when the cache is already valid (`ensure_layout` → false, no push).
-        if self.session.is_some() {
-            let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
-            let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-            if self.ensure_layout(dw, dh, 0.0) {
-                self.push_layout_rects();
-            }
-        }
+        self.prepare_script_layout();
         let session = match &self.session {
             Some(s) => s,
             None => return false,

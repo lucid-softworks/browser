@@ -78,7 +78,8 @@ pub(crate) enum SessionCmd {
         node_id: usize,
         key: String,
         code: String,
-        reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>)>,
+        shift: bool,
+        reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
     /// Evaluate an arbitrary JS source string against the persistent context, drain the loop,
     /// reply with the eval result (value-or-error string), snapshot + console. Used for the
@@ -396,17 +397,40 @@ impl Session {
         key: &str,
         code: &str,
     ) -> (dom::Document, Vec<String>) {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(dom::Document, Vec<String>)>();
+        let (doc, console, _) = self.dispatch_key_with_shift(node_id, key, code, false);
+        (doc, console)
+    }
+
+    /// The last result signals that Tab reached the document boundary.
+    pub fn dispatch_key_with_shift(
+        &self,
+        node_id: usize,
+        key: &str,
+        code: &str,
+        shift: bool,
+    ) -> (dom::Document, Vec<String>, bool) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Key {
             node_id,
             key: key.to_string(),
             code: code.to_string(),
+            shift,
             reply: reply_tx,
         };
-        if self.tx.send(cmd).is_err() {
-            return (self.snapshot(), vec![EXECUTION_STOPPED.to_string()]);
+        if self.tx.send(cmd).is_ok() {
+            if let Ok(result) =
+                reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2))
+            {
+                self.remember(&result.0);
+                return result;
+            }
+            self.execution.cancel();
         }
-        self.receive_snapshot(reply_rx)
+        (
+            self.snapshot(),
+            vec![EXECUTION_STOPPED.to_string()],
+            key == "Tab",
+        )
     }
 
     /// Push the engine's laid-out element rects (CSS px, document-absolute, top-origin) to the
@@ -766,6 +790,7 @@ pub(crate) fn session_thread_main(
                 node_id,
                 key,
                 code,
+                shift,
                 reply,
             } => {
                 let scope = engine.ctx();
@@ -774,22 +799,25 @@ pub(crate) fn session_thread_main(
                 // keydown update is visible to keypress and the default action.
                 let mut results = Vec::new();
                 let mut allowed = true;
+                let mut leave_page = false;
                 for phase in ["keydown", "keypress", "default", "keyup"] {
                     let source = format!(
-                        "__handleKeyInput({}, {}, {}, {}, {})",
+                        "__handleKeyInput({}, {}, {}, {}, {}, {})",
                         node_id,
                         js_string_literal(&key),
                         js_string_literal(&code),
                         js_string_literal(phase),
                         allowed,
+                        shift,
                     );
                     let result = eval_source(scope, &source, "<key>");
+                    leave_page |= result.value.as_deref() == Some("leave-page");
                     allowed = result.value.as_deref() == Some("true");
                     results.push(result);
                 }
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
-                let _ = reply.send((shared.borrow().clone(), console));
+                let _ = reply.send((shared.borrow().clone(), console, leave_page));
             }
             SessionCmd::Eval { source, reply } => {
                 let scope = engine.ctx();

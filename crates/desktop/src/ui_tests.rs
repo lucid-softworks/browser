@@ -156,6 +156,22 @@ fn address_submission_loads_a_page_and_updates_navigation_controls() {
 }
 
 #[test]
+fn tab_moves_through_page_controls_before_leaving_the_page() {
+    let page = Page::new();
+    let mut runtime = runtime(1.0);
+    navigate(&mut runtime, &page);
+    key(&mut runtime, Key::Tab);
+    assert_eq!(
+        evaluate(&mut runtime, "document.activeElement.id"),
+        "button"
+    );
+    key(&mut runtime, Key::Tab);
+    assert_eq!(evaluate(&mut runtime, "document.activeElement.id"), "entry");
+    key(&mut runtime, Key::Tab);
+    assert!(runtime.state.address.focused);
+}
+
+#[test]
 fn page_pointer_and_keyboard_callbacks_use_hidpi_coordinates() {
     let page = Page::new();
     let mut runtime = runtime(2.0);

@@ -20,6 +20,7 @@ pub enum Command {
     Wheel { x: f32, y: f32, dy: f32 },
     Scroll(f32),
     Key { key: String, code: String },
+    Tab { backward: bool },
     Text(String),
     SelectionStart { x: f32, y: f32 },
     SelectionExtend { x: f32, y: f32 },
@@ -54,6 +55,7 @@ pub struct Snapshot {
 }
 
 pub enum Event {
+    LeavePage,
     Clipboard(String),
     Select(engine::SelectHit),
     Console { document_id: u64, line: String },
@@ -467,6 +469,12 @@ impl Tab {
                 true
             }
             Command::Key { key, code } => self.engine.dispatch_key(&key, &code),
+            Command::Tab { backward } => {
+                if !self.engine.dispatch_tab(backward) {
+                    self.event(Event::LeavePage);
+                }
+                true
+            }
             Command::Text(text) => {
                 let mut dirty = false;
                 for ch in text.chars() {

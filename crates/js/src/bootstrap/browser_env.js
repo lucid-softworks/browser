@@ -15832,6 +15832,28 @@
   });
 
   // --- key input handler (driven from Rust on physical key presses) -------------------------
+  function advanceTabFocus(backward) {
+    var current = document.activeElement;
+    var candidates = Array.from(document.querySelectorAll(
+      "a[href],button,input,select,textarea,summary,iframe,[tabindex],[contenteditable]"
+    )).filter(function (node) {
+      return node === current || node.tabIndex >= 0 ||
+        (!node.hasAttribute("tabindex") && node.hasAttribute("contenteditable") && node.contentEditable !== "false");
+    });
+    // Positive tabindex values precede the normal document order. Stable sorting
+    // preserves tree order among equal priorities.
+    function priority(node) { return node.tabIndex > 0 ? node.tabIndex : Infinity; }
+    candidates.sort(function (a, b) { return priority(a) - priority(b); });
+    if (backward) { candidates.reverse(); }
+    for (var i = candidates.indexOf(current) + 1; i < candidates.length; i++) {
+      var next = candidates[i];
+      if (next.closest("[hidden]") || next.matches(":disabled") || getComputedStyle(next).display === "none") { continue; }
+      focusElement.call(next);
+      if (document.activeElement !== current) { return true; }
+    }
+    changeElementFocus(null);
+    return false;
+  }
   // Reuse mouse activation so click cancellation and form defaults follow the
   // same path as pointer input. A handler may disable or remove the button.
   function activateKeyButton(el, nodeId) {
@@ -15855,7 +15877,10 @@
     return next;
   }
   var textInputTypes = { text: 1, search: 1, email: 1, url: 1, tel: 1, password: 1, number: 1, "": 1 };
-  def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed) {
+  def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed, shift) {
+    if (key === "Tab" && (phase === "keyup" || nodeId === document.__node)) {
+      nodeId = (document.activeElement || document.body || document.documentElement).__node;
+    }
     var el = null;
     try { el = canon(__wrapNode(nodeId)); } catch (e) { el = null; }
     if (!el) { return; }
@@ -15867,7 +15892,7 @@
     var keyCodes = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Delete: 46,
       ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 };
     var keyCode = keyCodes[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    var keyProps = { key: key, code: code, keyCode: keyCode, which: keyCode, charCode: 0 };
+    var keyProps = { key: key, code: code, keyCode: keyCode, which: keyCode, charCode: 0, shiftKey: !!shift };
     // Cancellation suppresses keypress and the default edit, but not keyup.
     var allowMutation = allowed !== false;
     if (!phase || phase === "keydown") {
@@ -15883,7 +15908,12 @@
     if (phase === "keypress") { return allowMutation; }
 
     if ((!phase || phase === "default") && allowMutation) {
-      if (key === "Enter") { activateKeyButton(el, nodeId); }
+      if (key === "Tab") { return advanceTabFocus(shift) ? true : "leave-page"; }
+      if (key === "Enter") {
+        if (el.isConnected && __activationTag(el) === "a" && el.hasAttribute("href")) {
+          __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
+        } else { activateKeyButton(el, nodeId); }
+      }
       var tag = "";
       try { tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : ""; } catch (e2) {}
       var isTextarea = tag === "textarea";
