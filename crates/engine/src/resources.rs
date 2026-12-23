@@ -45,6 +45,12 @@ pub enum StyleSource {
 /// fine there.
 pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
     std::sync::Arc::new(|method: &str, url: &str, body: &[u8], headers_json: &str| {
+        if url
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        {
+            return data_response(method, url);
+        }
         let mut headers = parse_headers_json(headers_json);
         let body_opt: Option<&[u8]> = if body.is_empty() { None } else { Some(body) };
         // The CORS layer follows redirects itself (per-hop CORS checks), so it marks requests that
@@ -1116,6 +1122,57 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
         rgba.extend_from_slice(&[r, g, b, a]);
     }
     Some(DecodedImage { rgba, w, h })
+}
+
+/// Build a fetch response locally. The fragment is outside the payload and
+/// percent escapes are decoded before interpreting a final base64 marker.
+fn data_response(method: &str, url: &str) -> Option<String> {
+    let url = url.split('#').next()?;
+    let (meta, payload) = url.get(5..)?.split_once(',')?;
+    let mut meta = meta.trim();
+    let mut bytes = percent_decode(payload);
+    if let Some((mime, encoding)) = meta.rsplit_once(';') {
+        if encoding.trim().eq_ignore_ascii_case("base64") {
+            meta = mime.trim_end();
+            bytes.retain(|b| !b.is_ascii_whitespace());
+            let encoded = std::str::from_utf8(&bytes).ok()?;
+            let unpadded = if encoded.len() % 4 == 0 {
+                encoded
+                    .strip_suffix("==")
+                    .or_else(|| encoded.strip_suffix('='))
+                    .unwrap_or(encoded)
+            } else {
+                encoded
+            };
+            if unpadded.len() % 4 == 1
+                || !unpadded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            {
+                return None;
+            }
+            bytes = base64_decode(unpadded)?;
+        }
+    }
+    let mime = if meta.starts_with(';') {
+        format!("text/plain{meta}")
+    } else if meta.contains('/') && !meta.contains(['\r', '\n']) {
+        meta.to_owned()
+    } else {
+        "text/plain;charset=US-ASCII".to_owned()
+    };
+    if method == "HEAD" {
+        bytes.clear();
+    }
+    Some(build_response_envelope(
+        true,
+        200,
+        "OK",
+        url,
+        &mime,
+        &[],
+        &String::from_utf8_lossy(&bytes),
+    ))
 }
 
 /// Decode a `data:[<mediatype>][;base64],<data>` URL into its raw bytes. Returns `None` if it

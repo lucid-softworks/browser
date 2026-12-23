@@ -1749,6 +1749,29 @@ mod tests {
     }
 
     #[test]
+    fn fetch_data_urls_decode_json_without_network_requests() {
+        let mut e = load_rendered(
+            r#"<html><body><script>
+            var results = [];
+            for (const url of ['data:application/json;base64,eyJ4IjoxfQ%3D%3D',
+                               'data:application/json,%7B%22x%22%3A2%7D#ignored']) {
+                fetch(new Request(url)).then(r => r.json().then(obj =>
+                    results.push([r.status, r.headers.get('content-type'), obj.x].join(':'))));
+            }
+            fetch('data:;base64,X').catch(() => results.push('bad'));
+        </script></body></html>"#,
+            "browser_data_fetch.html",
+            200,
+            100,
+        );
+        assert_eq!(
+            e.console_eval("results.sort().join('|')"),
+            "200:application/json:1|200:application/json:2|bad"
+        );
+        assert!(!e.network_log_json().contains("data:application/json"));
+    }
+
+    #[test]
     fn data_url_png_image_decodes() {
         // Generate a 3x2 PNG, base64-encode it into a data URL, and decode it back.
         let mut img = image::RgbaImage::new(3, 2);
