@@ -5069,9 +5069,9 @@
     script: "HTMLScriptElement", style: "HTMLStyleElement", link: "HTMLLinkElement",
     meta: "HTMLMetaElement", title: "HTMLTitleElement"
   };
-  function ifaceProtoForTag(tag) {
+  function ifaceProtoForTag(tag, namespace) {
     tag = String(tag || "").toLowerCase();
-    if (svgTags[tag]) { return (globalThis.SVGElement && globalThis.SVGElement.prototype) || null; }
+    if (svgTags[tag] && namespace !== "http://www.w3.org/1999/xhtml") { return (globalThis.SVGElement && globalThis.SVGElement.prototype) || null; }
     var name = tagIface[tag];
     var ctor = name && globalThis[name];
     if (typeof ctor === "function" && ctor.prototype) { return ctor.prototype; }
@@ -5081,7 +5081,7 @@
     if (!wrapper || typeof node !== "number") { return; }
     var type = __nodeType(node);
     var proto = null;
-    if (type === 1) { proto = ifaceProtoForTag(wrapper.tagName); }
+    if (type === 1) { proto = ifaceProtoForTag(wrapper.tagName, wrapper.namespaceURI); }
     else if (type === 3) { proto = globalThis.Text && globalThis.Text.prototype; }
     else if (type === 4) { proto = globalThis.CDATASection && globalThis.CDATASection.prototype; }
     else if (type === 7) { proto = globalThis.ProcessingInstruction && globalThis.ProcessingInstruction.prototype; }
@@ -9440,6 +9440,22 @@
   globalThis.__installSubtreeQueries(DocumentFragmentCtor.prototype, 11);
   delete globalThis.__installSubtreeQueries;
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
+  // Missing and invalid values select the automatic state, including when
+  // the anchor gains or loses its href after construction.
+  (function (get, set) {
+    Object.defineProperty(HTMLElementCtor.prototype, "draggable", {
+      configurable: true, enumerable: true,
+      get: __named("get draggable", function () {
+        var value = __asciiLower(get.call(this, "draggable") || "");
+        if (value === "true" || value === "false") { return value === "true"; }
+        return this.localName === "img" ||
+          (this.localName === "a" && get.call(this, "href") !== null);
+      }),
+      set: __named("set draggable", function (value) {
+        set.call(this, "draggable", value ? "true" : "false");
+      })
+    });
+  })(ElementCtor.prototype.getAttribute, ElementCtor.prototype.setAttribute);
   // Keep hidden inherited so custom elements can override it. Use the original
   // attribute operations to preserve reactions without calling page overrides.
   (function (get, set, remove) {
