@@ -691,6 +691,28 @@ mod tests {
     }
 
     #[test]
+    fn rendered_text_excludes_default_hidden_script_source() {
+        let doc = html::parse("<body><span>Visible</span><script>/* source */</script></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const s = document.querySelector('script');
+            const before = [document.body.innerText, document.body.outerText, s.innerText,
+                document.body.textContent, getComputedStyle(s).display];
+            s.style.display = 'inline';
+            before.concat(document.body.innerText).join('|')
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("Visible|Visible|/* source */|Visible/* source */|none|Visible/* source */")
+        );
+    }
+
+    #[test]
     fn custom_elements_construct_before_reactions_and_templates_clone() {
         let doc = html::parse("<body><x-ready id=existing></x-ready></body>");
         let (_, out) = run_with_dom(
