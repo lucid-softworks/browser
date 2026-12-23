@@ -5817,12 +5817,12 @@
 
     var ReadableStream = function (source) {
       this._source = source || {};
-      this._reader = null; this._queue = []; this._closed = false; this._err = null; this._waiters = [];
+      this._reader = null; this._queue = []; this._closed = false; this._errored = false; this._waiters = [];
       var s = this;
       this._controller = {
         enqueue: function (c) { s._queue.push(c); s._wake(); },
         close: function () { s._closed = true; s._wake(); },
-        error: function (e) { s._err = e; s._wake(); },
+        error: function (e) { s._errored = true; s._err = e; s._queue.length = 0; s._wake(); },
         get desiredSize() { return 1; }
       };
       this._started = Promise.resolve().then(function () { return s._source.start ? s._source.start(s._controller) : undefined; });
@@ -5832,9 +5832,10 @@
       var s = this;
       return s._started.then(function step() {
         if (s._queue.length) { return { value: s._queue.shift(), done: false }; }
-        if (s._err) { throw s._err; }
+        if (s._errored) { throw s._err; }
         if (s._closed) { return { value: undefined, done: true }; }
         return Promise.resolve(s._source.pull ? s._source.pull(s._controller) : undefined).then(function () {
+          if (s._errored) { throw s._err; }
           if (s._queue.length) { return { value: s._queue.shift(), done: false }; }
           if (s._closed) { return { value: undefined, done: true }; }
           return new Promise(function (res) { s._waiters.push(res); }).then(step);
@@ -5844,7 +5845,7 @@
     ReadableStream.prototype.getReader = function () {
       if (this._reader) { throw new TypeError("locked"); }
       var s = this;
-      this._reader = { read: function () { return s._pull(); }, releaseLock: function () { s._reader = null; }, cancel: function () { s._closed = true; return Promise.resolve(); }, closed: Promise.resolve() };
+      this._reader = { read: function () { s._disturbed = true; return s._pull(); }, releaseLock: function () { s._reader = null; }, cancel: function (reason) { return s.cancel(reason); }, closed: Promise.resolve() };
       return this._reader;
     };
     Object.defineProperty(ReadableStream.prototype, "locked", { get: function () { return !!this._reader; } });
@@ -5853,7 +5854,14 @@
       return (function pump() { return reader.read().then(function (r) { if (r.done) { return writer.close(); } return Promise.resolve(writer.write(r.value)).then(pump); }); })();
     };
     ReadableStream.prototype.pipeThrough = function (tr) { this.pipeTo(tr.writable); return tr.readable; };
-    ReadableStream.prototype.cancel = function () { this._closed = true; return Promise.resolve(); };
+    ReadableStream.prototype.cancel = function (reason) {
+      this._disturbed = true;
+      this._closed = true;
+      this._queue.length = 0;
+      this._wake();
+      var source = this._source;
+      return Promise.resolve().then(function () { if (source.cancel) { return source.cancel(reason); } });
+    };
     globalThis.ReadableStream = ReadableStream;
 
     var TransformStream = function (transformer) {
@@ -14329,6 +14337,31 @@
     pending.reject(reason || new TypeError("Failed to fetch"));
   });
 
+  // The host request takes one byte buffer. Copy each view before pulling
+  // again because a producer may reuse its backing store.
+  function readUpload(reader) {
+    var chunks = [], length = 0;
+    function next(result) {
+      if (result.done) {
+        var bytes = new Uint8Array(length), offset = 0;
+        for (var i = 0; i < chunks.length; i++) {
+          bytes.set(chunks[i], offset);
+          offset += chunks[i].byteLength;
+        }
+        return bytes;
+      }
+      if (!(result.value instanceof Uint8Array)) {
+        throw new TypeError("Request body stream must yield Uint8Array chunks");
+      }
+      if (result.value.byteLength) {
+        chunks.push(result.value.slice());
+        length += result.value.byteLength;
+      }
+      return reader.read().then(next);
+    }
+    return reader.read().then(next);
+  }
+
   // fetch: starts the request via the native __startFetch primitive (which runs the host request
   // on a background thread) and returns a Promise parked in __pendingFetches, settled later by
   // __resolveFetch/__rejectFetch during the Rust drain. Sends the method, headers, and serialized
@@ -14363,8 +14396,7 @@
         if (intercepted) { return intercepted; }
       }
 
-      // Honor an AbortSignal: a fetch on an already-aborted signal rejects with AbortError. (Our
-      // fetch is synchronous, so only pre-abort is observable.)
+      // Reject a pre-aborted request before taking a lock on its body.
       var signal = init.signal;
       if (signal && signal.aborted) {
         return Promise.reject(signal.reason || new globalThis.DOMException("The operation was aborted.", "AbortError"));
@@ -14390,7 +14422,11 @@
       // --- Body serialization (GET/HEAD carry no body). ---
       var bodyStr = "";
       var rawBody = init.body;
-      if (method !== "GET" && method !== "HEAD" && rawBody != null) {
+      var streaming = typeof globalThis.ReadableStream === "function" && rawBody instanceof globalThis.ReadableStream;
+      if (streaming && (method === "GET" || method === "HEAD" || rawBody.locked || rawBody._disturbed)) {
+        return Promise.reject(new TypeError("Unusable request body stream"));
+      }
+      if (!streaming && method !== "GET" && method !== "HEAD" && rawBody != null) {
         if (typeof rawBody === "string") {
           bodyStr = rawBody;
         } else if (rawBody instanceof ArrayBuffer) {
@@ -14433,15 +14469,31 @@
           }));
         }
         function fail() { if (settled) { return; } settled = true; reject(new TypeError("Failed to fetch")); }
+        var reader = streaming ? rawBody.getReader() : null;
         // AbortSignal: aborting forgets the request and rejects with the abort reason (a late
         // background completion is then ignored because `settled` is set).
         if (signal && typeof signal.addEventListener === "function") {
           signal.addEventListener("abort", function () {
             if (settled) { return; } settled = true;
+            if (reader) { reader.cancel(signal.reason).catch(function () {}); }
             reject(signal.reason || new globalThis.DOMException("The operation was aborted.", "AbortError"));
           });
         }
-        __corsRequestAsync(method, absUrl, bodyStr, headers, fMode, fCreds === "include", finish, fail);
+        function send(bytes) {
+          if (!settled) { __corsRequestAsync(method, absUrl, bytes, headers, fMode, fCreds === "include", finish, fail); }
+        }
+        if (reader) {
+          readUpload(reader).then(function (bytes) {
+            reader = null;
+            send(bytes);
+          }).catch(function (error) {
+            reader = null;
+            settled = true;
+            reject(error);
+          });
+        } else {
+          send(bodyStr);
+        }
       });
     });
   }
