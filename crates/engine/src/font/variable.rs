@@ -1,12 +1,11 @@
-//! Variable web fonts keep their decoded SFNT so the same weight coordinates
-//! can be used for both HVAR advances and outline interpolation.
+//! Retain decoded SFNT data for shaping and variable outline interpolation.
 use paint::GlyphBitmap;
 use swash::{
     scale::{Render, ScaleContext, Source},
     CacheKey, FontRef,
 };
 
-pub(super) struct VariableFont {
+pub(super) struct OutlineFont {
     bytes: Vec<u8>,
     key: CacheKey,
     offset: u32,
@@ -20,15 +19,9 @@ pub(super) struct Coordinates {
     values: std::cell::RefCell<Vec<i16>>,
 }
 
-impl VariableFont {
+impl OutlineFont {
     pub(super) fn new(bytes: Vec<u8>) -> Option<Self> {
         let font = FontRef::from_index(&bytes, 0)?;
-        if !font
-            .variations()
-            .any(|axis| axis.tag() == swash::tag_from_bytes(b"wght"))
-        {
-            return None;
-        }
         Some(Self {
             key: font.key,
             offset: font.offset,
@@ -36,16 +29,26 @@ impl VariableFont {
         })
     }
 
+    pub(super) fn font_ref(&self) -> FontRef<'_> {
+        FontRef {
+            data: &self.bytes,
+            key: self.key,
+            offset: self.offset,
+        }
+    }
+
+    pub(super) fn has_weight_axis(&self) -> bool {
+        self.font_ref()
+            .variations()
+            .any(|axis| axis.tag() == swash::tag_from_bytes(b"wght"))
+    }
+
     fn instance<'a>(
         &'a self,
         weight: f32,
         cache: &'a Coordinates,
     ) -> (FontRef<'a>, std::cell::Ref<'a, Vec<i16>>) {
-        let font = FontRef {
-            data: &self.bytes,
-            key: self.key,
-            offset: self.offset,
-        };
+        let font = self.font_ref();
         if cache.key.get() != Some(self.key) {
             let mut coords = cache.values.borrow_mut();
             coords.clear();

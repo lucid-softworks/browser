@@ -1,8 +1,9 @@
 //! Font matching, metrics and rasterization. Keep both font libraries behind
 //! the same GlyphRasterizer boundary so layout and painting agree on advances.
 
+mod arabic;
 mod variable;
-use variable::VariableFont;
+use variable::OutlineFont;
 
 use paint::{GlyphBitmap, GlyphRasterizer};
 
@@ -144,16 +145,19 @@ fn fallback_fonts() -> &'static [Face] {
 
 struct Face {
     base: fontdue::Font,
-    variable: Option<VariableFont>,
+    variable: Option<std::sync::Arc<OutlineFont>>,
+    arabic: Option<std::sync::Arc<OutlineFont>>,
 }
 
 impl Face {
     fn load(bytes: Vec<u8>) -> Option<Self> {
         let base =
             fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default()).ok()?;
+        let outline = OutlineFont::new(bytes).map(std::sync::Arc::new);
         Some(Self {
+            arabic: outline.as_ref().filter(|_| base.has_glyph('ا')).cloned(),
             base,
-            variable: VariableFont::new(bytes),
+            variable: outline.filter(|font| font.has_weight_axis()),
         })
     }
     fn lookup_glyph_index(&self, ch: char) -> u16 {
@@ -286,6 +290,17 @@ impl SystemFont {
 }
 
 impl GlyphRasterizer for SystemFont {
+    fn shape_run(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        spacing: f32,
+        paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
+    ) -> Option<f32> {
+        arabic::shape(self, text, px, weight, spacing, paint)
+    }
+
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
         let face = self.font_for(ch);
         // Variable CFF2 collections can have valid cmap entries but no static outlines.
@@ -330,13 +345,25 @@ impl RunFont<'_> {
         self.weight >= 600. && !self.web.is_some_and(|f| f.font.variable.is_some())
     }
 
-    fn variable_glyph(&self, ch: char) -> Option<(&VariableFont, u16)> {
+    fn variable_glyph(&self, ch: char) -> Option<(&OutlineFont, u16)> {
         let face = self.web?.font_for(ch);
         Some((face.variable.as_ref()?, face.lookup_glyph_index(ch)))
     }
 }
 
 impl GlyphRasterizer for RunFont<'_> {
+    fn shape_run(
+        &self,
+        text: &str,
+        px: f32,
+        _weight: f32,
+        spacing: f32,
+        paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
+    ) -> Option<f32> {
+        self.fallback
+            .shape_run(text, px, self.weight, spacing, paint)
+    }
+
     fn advance(&self, ch: char, px: f32) -> f32 {
         if let Some((font, id)) = self.variable_glyph(ch) {
             return font.advance(id, px, self.weight, &self.coords);

@@ -15,7 +15,9 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
             faces: self.faces,
         }
         .pick(family, weight);
-        let width: f32 = text.chars().map(|ch| font.advance(ch, px)).sum();
+        let width = font
+            .shape_run(text, px, weight, 0., None)
+            .unwrap_or_else(|| text.chars().map(|ch| font.advance(ch, px)).sum());
         if font.synthetic_bold() {
             width + text.chars().count() as f32
         } else {
