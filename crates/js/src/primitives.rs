@@ -388,11 +388,14 @@ pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
     }
 }
 
+pub(crate) type LinkedCss = HashMap<dom::NodeId, (String, Rc<str>)>;
+
 /// Collect applicable inline and linked author stylesheets in document order, preserving bases.
 pub(crate) fn collect_author_sheets(
     doc: &dom::Document,
     fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
     page_url: &str,
+    linked: &mut LinkedCss,
 ) -> Vec<css::Stylesheet> {
     // Resolve the document base URL (honoring `<base href>`) and publish it so the cascade resolves
     // relative `url(...)` in inline `style=""` attributes (which have no stylesheet of their own).
@@ -409,7 +412,7 @@ pub(crate) fn collect_author_sheets(
     struct SheetEntry {
         title: Option<String>,
         alternate: bool,
-        css: String,
+        css: Rc<str>,
         seq: usize,
         base: String,
     }
@@ -417,7 +420,7 @@ pub(crate) fn collect_author_sheets(
         doc: &dom::Document,
         id: dom::NodeId,
         out: &mut Vec<SheetEntry>,
-        fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
+        load: &mut impl FnMut(dom::NodeId, &str) -> Option<Rc<str>>,
         doc_base: &str,
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
@@ -433,7 +436,7 @@ pub(crate) fn collect_author_sheets(
                 out.push(SheetEntry {
                     title: e.attrs.get("title").cloned(),
                     alternate: false,
-                    css: text_content(doc, id),
+                    css: text_content(doc, id).into(),
                     seq: id.0,
                     base,
                 });
@@ -456,7 +459,7 @@ pub(crate) fn collect_author_sheets(
                 if is_stylesheet && !disabled {
                     if let Some(href) = e.attrs.get("href") {
                         let resolved = join_url(doc_base, href);
-                        if let Some(css) = fetch_link_css(&resolved, fetcher) {
+                        if let Some(css) = load(id, &resolved) {
                             // The link sheet's rules resolve against the link's own (absolute) URL.
                             out.push(SheetEntry {
                                 title: e.attrs.get("title").cloned(),
@@ -472,11 +475,22 @@ pub(crate) fn collect_author_sheets(
             }
         }
         for &child in &doc.get(id).children {
-            walk(doc, child, out, fetcher, doc_base);
+            walk(doc, child, out, load, doc_base);
         }
     }
     let mut entries: Vec<SheetEntry> = Vec::new();
-    walk(doc, doc.root(), &mut entries, fetcher, &doc_base);
+    // Rebuild the active set so removed or disabled links release their bodies.
+    // A different document base or href must load the newly resolved URL.
+    let mut previous = std::mem::take(linked);
+    let mut load = |id: dom::NodeId, url: &str| {
+        let css = match previous.remove(&id) {
+            Some((old_url, css)) if old_url == url => css,
+            _ => Rc::from(fetch_link_css(url, fetcher)?),
+        };
+        linked.insert(id, (url.to_owned(), Rc::clone(&css)));
+        Some(css)
+    };
+    walk(doc, doc.root(), &mut entries, &mut load, &doc_base);
 
     // The "preferred style sheet set" name: the title of the first non-alternate sheet with a
     // non-empty title. Sheets with no/empty title are persistent (always apply); a non-empty title
@@ -891,6 +905,19 @@ pub(crate) fn prim_node_type(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeR
     rv.set_int32(ty);
 }
 
+/// Return the frontmost painted fragment at a viewport-relative CSS point.
+fn prim_node_at_point(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
+    let x = scope.coerce_number(&args.get(0)).unwrap_or(f64::NAN) as f32;
+    let y = scope.coerce_number(&args.get(1)).unwrap_or(f64::NAN) as f32;
+    let state = host_state(scope);
+    crate::forced_layout::ensure_layout_fresh(&state);
+    let node = state
+        .hit_regions
+        .borrow()
+        .node_at(x, y + state.viewport_scroll_y.get());
+    rv.set_int32(node.map_or(-1, |id| id.0 as i32));
+}
+
 /// `__rect(id) -> { x, y, width, height, top, left, right, bottom } | null`
 ///
 /// Looks `id` up in the engine-pushed `layout_rects`. The stored rect is document-absolute
@@ -1174,33 +1201,40 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         // Viewport width ≈ the root border-box width here; full document height for scrollHeight.
         (w, state.doc_height.get().max(h))
     } else {
-        // CSSOM View's scrolling area includes positive overflow from descendants. Walk the DOM
-        // ancestry for every laid-out rect so nested boxes contribute even though the layout table
-        // is flat by node id here. Negative overflow does not extend the start edge.
+        // Count a clipping box itself, then propagate only the axes on which
+        // its descendants can still contribute to the owner's scrolling area.
         let rects = state.layout_rects.borrow();
-        let doc = state.doc.borrow();
         let mut right = ax + client_box.map(|v| v.0).unwrap_or(w);
         let mut bottom = ay + client_box.map(|v| v.1).unwrap_or(h);
         if let Some(owner) = node {
-            for (&id, &(rx, ry, rw, rh)) in rects.iter() {
-                let mut cur = if id < doc.len() {
-                    doc.get(dom::NodeId(id)).parent
-                } else {
-                    None
-                };
-                let mut descendant = false;
-                while let Some(parent) = cur {
-                    if parent == owner {
-                        descendant = true;
-                        break;
+            with_cascade_map(&state, |doc, map| {
+                let mut pending = vec![(owner, true, true)];
+                while let Some((parent, x, y)) = pending.pop() {
+                    for &child in &doc.get(parent).children {
+                        let mut axes = (x, y);
+                        if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
+                            if x {
+                                right = right.max(rx + rw);
+                            }
+                            if y {
+                                bottom = bottom.max(ry + rh);
+                            }
+                            if let Some(style) = map.get(&child) {
+                                let clips = |axis: &str| {
+                                    matches!(
+                                        style.extra_properties.get(axis).map(String::as_str),
+                                        Some("hidden" | "clip" | "scroll" | "auto")
+                                    )
+                                };
+                                axes = (x && !clips("overflow-x"), y && !clips("overflow-y"));
+                            }
+                        }
+                        if (axes.0 || axes.1) && !doc.get(child).children.is_empty() {
+                            pending.push((child, axes.0, axes.1));
+                        }
                     }
-                    cur = doc.get(parent).parent;
                 }
-                if descendant {
-                    right = right.max(rx + rw);
-                    bottom = bottom.max(ry + rh);
-                }
-            }
+            });
         }
         ((right - ax).max(w), (bottom - ay).max(h))
     };
@@ -2346,6 +2380,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__tag", prim_tag);
     set_fn(scope, global, "__namespaceUri", prim_namespace_uri);
     set_fn(scope, global, "__nodeType", prim_node_type);
+    set_fn(scope, global, "__deepestNodeAtPoint", prim_node_at_point);
     set_fn(scope, global, "__rect", prim_rect);
     set_fn(scope, global, "__naturalSize", prim_natural_size);
     set_fn(

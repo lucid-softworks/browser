@@ -86,6 +86,8 @@ struct MutationRec {
 /// State shared between Rust and native callbacks, registered per realm in Lumen OpState.
 /// Callbacks recover an Rc through host_state; RefCell permits DOM mutation on the session thread.
 struct HostState {
+    // Only active links from the last author-sheet collection in this document.
+    linked_css: RefCell<LinkedCss>,
     clock_origin: std::time::Instant,
     doc: SharedDoc,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
@@ -151,6 +153,8 @@ struct HostState {
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
     /// blocked, so we cannot reach the engine's cascade — we run `style::cascade` here ourselves).
     computed_cache: RefCell<Option<(u64, HashMap<dom::NodeId, style::ComputedStyle>)>>,
+    /// Individual clipped fragments in paint order, in document CSS pixels.
+    hit_regions: RefCell<layout::HitRegions>,
     /// Element border-box rects pushed by the engine after each (re)layout, keyed by node id.
     /// `(x, y, width, height)` in **CSS px**, document-absolute, top-origin. Empty until the first
     /// `SessionCmd::SetRects`. Read by the `__rect` / `__elemMetrics` primitives that back
@@ -200,6 +204,15 @@ struct HostState {
 }
 
 impl HostState {
+    fn author_sheets(&self, doc: &dom::Document) -> Vec<css::Stylesheet> {
+        collect_author_sheets(
+            doc,
+            &self.fetcher,
+            &self.page_url.borrow(),
+            &mut self.linked_css.borrow_mut(),
+        )
+    }
+
     fn new(doc: SharedDoc) -> Rc<Self> {
         // No-DOM paths: dead-end channels (their receivers are dropped immediately) and a connector
         // that always errs. `__startFetch`/`__wsConnect` never run here in practice; even if they
@@ -250,6 +263,7 @@ impl HostState {
         cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     ) -> Rc<Self> {
         Rc::new(HostState {
+            linked_css: RefCell::default(),
             node_wrappers: RefCell::new(HashMap::new()),
             clock_origin: std::time::Instant::now(),
             doc,
@@ -268,6 +282,7 @@ impl HostState {
             dom_version: Cell::new(0),
             document_names_version: Cell::new(0),
             computed_cache: RefCell::new(None),
+            hit_regions: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
             rects_dom_version: Cell::new(0),
             style_context_revision: Cell::new(0),
@@ -717,6 +732,41 @@ mod tests {
     }
 
     #[test]
+    fn import_upgrades_custom_elements_before_property_assignment() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const events = [];
+            class Label extends HTMLElement {
+                constructor() { super(); events.push("new"); }
+                set label(value) { this.textContent = value; events.push("setter"); }
+                connectedCallback() { events.push("connected"); }
+            }
+            customElements.define("x-label", Label);
+            const t = document.createElement("template");
+            t.innerHTML = "<div><x-label></x-label><template><x-label></x-label></template></div>";
+            const original = t.content.querySelector("x-label");
+            const fragment = document.importNode(t.content, true);
+            const label = fragment.querySelector("x-label");
+            events.push(label instanceof Label, original instanceof Label);
+            label.label = "Hello";
+            events.push(label.textContent);
+            document.body.appendChild(fragment);
+            events.push(document.importNode(original, false) instanceof Label);
+            events.join("|")
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("new|true|false|setter|Hello|connected|new|true")
+        );
+    }
+
+    #[test]
     fn custom_elements_upgrade_unwrapped_clone_descendants_on_connection() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
@@ -839,6 +889,38 @@ mod tests {
             out[0].value.as_deref(),
             Some("construct,connect:true,construct,connect:true,construct|x-ready|true|true|5|0")
         );
+    }
+
+    #[test]
+    fn prototype_child_getters_support_repeated_toolbar_updates() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto,name).get;
+            const nodes = getter(Node.prototype,'childNodes');
+            const children = getter(Element.prototype,'children');
+            const first = getter(Element.prototype,'firstElementChild');
+            const last = getter(Element.prototype,'lastElementChild');
+            const next = getter(Element.prototype,'nextElementSibling');
+            const bar = document.createElement('div');
+            const list = children.call(bar), all = nodes.call(bar);
+            bar.appendChild(document.createTextNode(' '));
+            for (let i=0;i<2;i++) {
+                while (children.call(bar)[0]) bar.removeChild(last.call(bar));
+                bar.appendChild(document.createElement('span'));
+                bar.appendChild(document.createElement('button'));
+            }
+            let bad = false;
+            try { children.call(bar.firstChild); } catch(e) { bad = e instanceof TypeError; }
+            [list === bar.children, all === bar.childNodes, list.length, all.length,
+             next.call(first.call(bar)) === last.call(bar), bad].join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true|true|2|3|true|true"));
     }
 
     #[test]
@@ -1767,6 +1849,41 @@ mod tests {
     }
 
     // --- HTML IDL attribute reflection ---------------------------------------------------------
+
+    #[test]
+    fn hidden_reflection_supports_until_found_and_custom_accessors() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const el = document.createElement("div");
+            const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "hidden");
+            const results = [el.hasOwnProperty("hidden"), el.hidden];
+            el.setAttribute("hidden", "UNTIL-FOUND");
+            results.push(el.hidden);
+            el.hidden = "false";
+            results.push(el.hidden, el.getAttribute("hidden") === "");
+            el.hidden = "";
+            results.push(el.hasAttribute("hidden"));
+            class Box extends HTMLElement {
+                static get observedAttributes() { return ["hidden"]; }
+                attributeChangedCallback(name, old, value) { results.push("attr=" + value); }
+                set hidden(value) { results.push("custom=" + value); }
+            }
+            customElements.define("x-box", Box);
+            const box = document.createElement("x-box");
+            box.hidden = true;
+            results.push(box.hasAttribute("hidden"));
+            descriptor.set.call(box, "Until-Found");
+            descriptor.set.call(box, false);
+            results.join("|")
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("false|false|until-found|true|true|false|custom=true|false|attr=until-found|attr=null"));
+    }
 
     #[test]
     fn reflection_global_string_boolean_long_attributes() {
@@ -2995,6 +3112,99 @@ mod tests {
     }
 
     #[test]
+    fn checkbox_layout_refresh_reuses_link_until_href_changes() {
+        let doc = html::parse(
+            r#"<link rel="stylesheet" href="a.css"><body><input type="checkbox"><div></div></body>"#,
+        );
+        let entry = "https://x/main.js".to_string();
+        let script = r#"
+            const box = document.querySelector("input");
+            const panel = document.querySelector("div");
+            const width = () => panel.getBoundingClientRect().width;
+            const sizes = [width()];
+            for (let i = 0; i < 2; i++) {
+                box.click();
+                sizes.push(width(), width());
+            }
+            document.querySelector("link").setAttribute("href", "b.css");
+            sizes.push(width());
+            console.log(sizes.join(","));
+        "#;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let fetcher = Box::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_owned());
+            let css = match url {
+                "https://x/a.css" => "div { width: 30px } input:checked + div { width: 90px }",
+                "https://x/b.css" => "div { width: 60px }",
+                _ => return None,
+            };
+            Some((css.to_string(), "text/css".to_string()))
+        });
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry.clone()],
+            HashMap::from([(entry, script.to_string())]),
+            fetcher,
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert_eq!(all_console(&out), ["30,90,90,30,30,60"], "{out:?}");
+        assert_eq!(
+            &*requests.lock().unwrap(),
+            &["https://x/a.css", "https://x/b.css"]
+        );
+    }
+
+    #[test]
+    fn linked_css_reuses_only_successful_active_links_at_the_same_url() {
+        let mut doc = html::parse(r#"<link rel="stylesheet" href="a.css"><body></body>"#);
+        let link = find_by_tag(&doc, doc.root(), "link").unwrap();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&requests);
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(move |url| {
+            let mut log = seen.borrow_mut();
+            log.push(url.to_owned());
+            (log.len() > 1).then(|| ("body { color: red }".into(), "text/css".into()))
+        });
+        let mut cache = LinkedCss::default();
+        let mut count = |doc: &dom::Document, base: &str| {
+            collect_author_sheets(doc, &fetcher, base, &mut cache).len()
+        };
+        let base = "https://x/";
+        assert_eq!(count(&doc, base), 0);
+        assert_eq!(count(&doc, base), 1);
+        let body = find_by_tag(&doc, doc.root(), "body").unwrap();
+        doc.append_element(body, "div");
+        assert_eq!(count(&doc, base), 1);
+        if let dom::NodeData::Element(e) = &mut doc.get_mut(link).data {
+            e.attrs.insert("href".into(), "b.css".into());
+        }
+        assert_eq!(count(&doc, base), 1);
+        assert_eq!(count(&doc, "https://y/"), 1);
+        if let dom::NodeData::Element(e) = &mut doc.get_mut(link).data {
+            e.attrs.insert("disabled".into(), String::new());
+        }
+        assert_eq!(count(&doc, "https://y/"), 0);
+        if let dom::NodeData::Element(e) = &mut doc.get_mut(link).data {
+            e.attrs.shift_remove("disabled");
+        }
+        assert_eq!(count(&doc, "https://y/"), 1);
+        assert_eq!(
+            &*requests.borrow(),
+            &[
+                "https://x/a.css",
+                "https://x/a.css",
+                "https://x/b.css",
+                "https://y/b.css",
+                "https://y/b.css"
+            ]
+        );
+    }
+
+    #[test]
     fn linked_stylesheet_cascade_fetches_relative_href_against_document_base() {
         let doc = html::parse(
             r#"<html><head><base href="../assets/"><link rel="stylesheet" href="app.css"></head>
@@ -3011,7 +3221,12 @@ mod tests {
                 )
             })
         });
-        let sheets = collect_author_sheets(&doc, &fetcher, "https://example.test/demo/index.html");
+        let sheets = collect_author_sheets(
+            &doc,
+            &fetcher,
+            "https://example.test/demo/index.html",
+            &mut LinkedCss::default(),
+        );
         let styles = style::cascade(&doc, &sheets);
         let app = find_by_tag(&doc, doc.root(), "div").unwrap();
         assert_eq!(styles[&app].position, style::Position::Relative);
@@ -6530,6 +6745,32 @@ mod tests {
     }
 
     #[test]
+    fn response_preserves_bytes_across_body_readers() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc, vec![r#"
+            (async () => {
+                const src = new Uint8Array([1,255,0,2]);
+                const r = new Response(new DataView(src.buffer,1,2));
+                const full = new Response(src.buffer);
+                src.fill(5);
+                const bytes = async resp => Array.from(new Uint8Array(await resp.arrayBuffer()));
+                const clone = r.clone();
+                const blob = await r.clone().blob();
+                const chunk = await r.clone().body.getReader().read();
+                console.log(JSON.stringify([await bytes(new Response("é")), await bytes(full),
+                    await bytes(clone), await bytes(new Response(blob)), Array.from(chunk.value),
+                    await bytes(r), r.bodyUsed, await r.arrayBuffer().catch(e => e instanceof TypeError),
+                    await new Response(new Uint8Array([52,50])).json()]));
+            })().catch(e => console.log(String(e)));
+        "#.to_string()], "https://x/");
+        assert_eq!(
+            all_console(&out),
+            ["[[195,169],[1,255,0,2],[255,0],[255,0],[255,0],[255,0],true,true,42]"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn fetch_resolves_and_json_parses_via_host_fetcher() {
         // A module fetches a relative URL; the host fetcher serves canned JSON. The Response's
         // .json() must parse it and the value must reach the console (proving fetch + Promise drain).
@@ -8390,6 +8631,31 @@ mod tests {
     }
 
     #[test]
+    fn request_copies_and_fetch_ignore_shadowed_request_properties() {
+        let (doc, _) = doc_with_body("");
+        let (_,out)=run_with_dom(doc,vec![r#"
+            const sent = [];
+            globalThis.__startFetch = function(method, url, body, headers) {
+                sent.push([method, url, body, JSON.parse(headers)["x-test"]].join("|"));
+                return sent.length;
+            };
+            const r = new Request("/real",{method:"POST",body:"original"});
+            r.headers.set("X-Test","live");
+            let reads = 0;
+            for (const key of ["url","method","body","mode","credentials","headers","signal","cache","redirect","referrer"]) {
+                Object.defineProperty(r,key,{get(){reads++;throw new Error(key);}});
+            }
+            const copy = new Request(r);
+            const clone = r.clone();
+            fetch(r);
+            fetch(r,{method:"PUT",body:"changed"});
+            [reads,copy.url,clone.body,clone.headers.get("x-test"),...sent].join("|")
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(),Some("0|https://example.com/real|original|live|POST|https://example.com/real|original|live|PUT|https://example.com/real|changed|live"));
+    }
+
+    #[test]
     fn fetch_inherits_request_options_before_applying_overrides() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
@@ -9581,6 +9847,43 @@ mod tests {
         assert_eq!(
             out.value.as_deref(),
             Some("false|true|a b|x|1|SPAN|hi|0|a b|true")
+        );
+    }
+
+    #[test]
+    fn node_text_content_accessor_uses_the_receiver() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const {get, set} = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+            class Label extends HTMLElement {
+                set textContent(s) { set.call(this, 'label=' + s); }
+            }
+            customElements.define('x-label', Label);
+            const el = document.createElement('x-label');
+            el.textContent = 'hello';
+            const results = [get.call(el)];
+            const text = el.firstChild;
+            const range = document.createRange();
+            range.setStart(text, 3);
+            set.call(text, 'abc');
+            results.push(get.call(el), range.startOffset);
+            set.call(el, null);
+            results.push(el.childNodes.length);
+            const t = document.createElement('template');
+            set.call(t.content, 'fragment');
+            results.push(t.content.textContent, get.call(document) === null);
+            try { get.call({}); } catch (e) { results.push(e.name); }
+            results.join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("label=hello|abc|0|0|fragment|true|TypeError")
         );
     }
 

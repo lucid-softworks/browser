@@ -524,9 +524,7 @@ pub(crate) fn collect_used_margins(b: &layout::LayoutBox, out: &mut HashMap<usiz
 /// see real geometry rather than 0/null. The engine recomputes the authoritative layout after
 /// scripts/external CSS load and re-pushes; this is the best-effort first frame using whatever
 /// stylesheets/images are available at parse time. Returns
-/// `(rects, naturals, insets, scroll_y_css, doc_height_css)` in the exact shape `set_layout_rects`
-/// expects (CSS px). `None` when there's no font (then nothing is seeded).
-#[allow(clippy::type_complexity)]
+/// a snapshot in CSS pixels, or None if the font is unavailable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_initial_rects(
     doc: &dom::Document,
@@ -538,14 +536,7 @@ pub(crate) fn compute_initial_rects(
     vp_h: u32,
     scale: f32,
     is_dark: bool,
-) -> Option<(
-    Vec<(usize, f32, f32, f32, f32)>,
-    Vec<(usize, f32, f32)>,
-    Vec<(usize, f32, f32, f32, f32)>,
-    Vec<(usize, f32, f32, f32, f32)>,
-    f32,
-    f32,
-)> {
+) -> Option<js::LayoutSnapshot> {
     let font = font?;
     style::set_viewport_metrics(vp_w as f32, vp_h as f32, scale);
     style::set_interaction_state(None, None);
@@ -561,7 +552,6 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, img)| (id, (img.w as f32, img.h as f32)))
         .collect();
     collect_canvas_intrinsics(doc, &mut intrinsic_sizes);
-    collect_svg_intrinsics(doc, &mut intrinsic_sizes);
     let (computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
     let mut root =
         layout::layout_document(doc, &computed, vw, vh, &measurer, &intrinsic_sizes, None);
@@ -593,14 +583,15 @@ pub(crate) fn compute_initial_rects(
         .iter()
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
         .collect();
-    Some((
-        rect_list,
+    Some(js::LayoutSnapshot {
+        rects: rect_list,
         naturals,
-        inset_list,
-        margin_list,
-        0.0,
-        content_h * inv,
-    ))
+        insets: inset_list,
+        margins: margin_list,
+        scroll_y_css: 0.,
+        doc_height_css: content_h * inv,
+        hit_regions: layout::HitRegions::from_layout(&root, inv),
+    })
 }
 
 /// Collect every masked box: its node id, border-box rect (device px), and the resolved
@@ -985,23 +976,6 @@ pub(crate) fn collect_canvas_intrinsics(
                     .and_then(|v| v.trim().parse::<f32>().ok())
                     .unwrap_or(150.0);
                 out.insert(id, (w.max(1.0), h.max(1.0)));
-            }
-        }
-    }
-}
-
-/// Seed `out` with the intrinsic size of every inline `<svg>` element: its `width`/`height` attrs,
-/// else its `viewBox` width/height, else the spec default 300×150. Layout treats `<svg>` as a
-/// replaced element and uses this for sizing (the same way an `<img>`'s decoded size is used).
-pub(crate) fn collect_svg_intrinsics(
-    doc: &dom::Document,
-    out: &mut HashMap<dom::NodeId, (f32, f32)>,
-) {
-    for i in 0..doc.len() {
-        let id = dom::NodeId(i);
-        if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag.eq_ignore_ascii_case("svg") {
-                out.insert(id, svg::intrinsic_size(e));
             }
         }
     }

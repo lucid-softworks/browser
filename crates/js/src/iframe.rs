@@ -123,7 +123,7 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             }
             let children = snapshot_frames(scope);
             let url = state.page_url.borrow().clone();
-            let styles = crate::collect_author_sheets(&state.doc.borrow(), &state.fetcher, &url);
+            let styles = state.author_sheets(&state.doc.borrow());
             let canvas_lists = inspect_string(
                 scope,
                 "JSON.stringify((globalThis.__canvasLists||function(){return []})())",

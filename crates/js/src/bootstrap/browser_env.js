@@ -5556,8 +5556,7 @@
   // Global attributes reflected on every HTML element (HTMLElement + a couple on Element).
   // These are tested for *every* element type by the reflection harness, so they dominate the
   // subtest count. `dir` is enumerated; `tabIndex` is a long with an element-specific default we
-  // leave unspecified (the harness skips the default check when defaultVal is null); `hidden`/
-  // `autofocus` are booleans; the rest are DOMStrings or enumerated.
+  // leave unspecified (the harness skips the default check when defaultVal is null).
   var __reflGlobals = {
     title: "string", lang: "string", accessKey: "string", translate: "string", nonce: "nonce",
     slot: { type: "string", domAttrName: "slot" },
@@ -5565,7 +5564,7 @@
     autocapitalize: { type: "enum", keywords: ["off", "none", "on", "sentences", "words", "characters"], defaultVal: "" },
     enterKeyHint: { type: "enum", keywords: ["enter", "done", "go", "next", "previous", "search", "send"] },
     inputMode: { type: "enum", keywords: ["none", "text", "tel", "url", "email", "numeric", "decimal", "search"] },
-    autofocus: "boolean", hidden: "boolean",
+    autofocus: "boolean",
     tabIndex: { type: "long", defaultVal: null }
   };
 
@@ -7022,6 +7021,18 @@
       addTextTrack: function (kind) { return { kind: kind || "", mode: "disabled", cues: [], activeCues: [], addCue: fn, removeCue: fn, addEventListener: fn, removeEventListener: fn }; }
     }; });
   }
+  globalThis.__scrollElements = function (ids, dy) {
+    for (var i = 0; i < ids.length; i++) {
+      var target = __nodeFor(ids[i]);
+      var before = target.scrollTop;
+      target.scrollTop = before + dy;
+      if (target.scrollTop !== before) {
+        target.dispatchEvent(new Event("scroll"));
+        return true;
+      }
+    }
+    return false;
+  };
   // Called by the engine between layout and paint. Include zero-valued entries once an element
   // has been scrolled so resetting scrollTop/Left translates its subtree back to the origin.
   globalThis.__elementScrollOffsets = function () {
@@ -7644,15 +7655,8 @@
 
   // --- hit-testing: elementFromPoint / caretPositionFromPoint / caretRangeFromPoint -----------
   //
-  // The engine lays out the page and pushes every box's border-box rect (CSS px, document-absolute,
-  // top-origin) to this worker as `layout_rects`, read here via `__rect(id)` (which already returns
-  // the rect VIEWPORT-relative, i.e. with the vertical scroll subtracted). We cannot reach the
-  // engine's live layout tree synchronously from the JS thread, so the hit-test runs here against
-  // those pushed rects, using the live DOM (`__children`/`__parent`/`__nodeType`) for tree depth.
-  //
-  // `__elementAtPoint(x, y)` — x/y are CSS px, viewport-relative — returns the deepest ELEMENT node
-  // id whose laid-out box contains the point, or -1 when the point is outside the viewport or hits
-  // no box. It is the native primitive the three public methods are built on.
+  // __deepestNodeAtPoint reads individual clipped fragments in reverse paint
+  // order from the same layout snapshot that supplies CSSOM geometry.
   function __viewportClientWidth() {
     var w = Number(globalThis.innerWidth) || 0;
     if (w > 0) { return w; }
@@ -7664,57 +7668,6 @@
     if (h > 0) { return h; }
     try { var c = document.documentElement && document.documentElement.clientHeight; if (typeof c === "number" && c > 0) { return c; } } catch (e) {}
     return 0;
-  }
-  // Deepest node (element OR text) whose engine-pushed rect contains the viewport point. Walks the
-  // DOM tree; a child hit wins over its ancestor (deepest box on top). Ignores pointer-events (the
-  // pushed rects carry no paint/pointer metadata) — adequate for the WPT cases, which only need the
-  // node the point geometrically lands in. The pushed rects are the UNTRANSFORMED border boxes, so
-  // hit-testing through CSS transforms (translate/rotate/scale) uses the pre-transform box — an
-  // approximation that matches the painter only for the identity transform. Returns a node id or -1.
-  function __deepestNodeAtPoint(x, y) {
-    function rectOf(nodeId) {
-      var r = null;
-      try { r = __rect(nodeId); } catch (e) {}
-      return r;
-    }
-    function contains(r) { return r && x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
-    // Depth-first; recurse into children first so deeper boxes take precedence, matching the
-    // engine's `deepest_node_at`. Returns the deepest descendant-or-self node that contains the
-    // point, or -1.
-    function visit(nodeId) {
-      var kids;
-      try { kids = __children(nodeId); } catch (e) { kids = []; }
-      // Match layout's sibling paint ordering: positioned boxes sit above in-flow siblings,
-      // with negative stack levels below them. Equal levels retain tree order.
-      var ordered = [];
-      for (var k = 0; k < kids.length; k++) {
-        var group = 1, z = 0;
-        if (__nodeType(kids[k]) === 1) {
-          try {
-            var cs = getComputedStyle(__nodeFor(kids[k]));
-            if (cs.position && cs.position !== "static") {
-              z = parseInt(cs.getPropertyValue("z-index"), 10) || 0;
-              group = z < 0 ? 0 : 2;
-            }
-          } catch (e2) {}
-        }
-        ordered.push({ id: kids[k], group: group, z: z, index: k });
-      }
-      ordered.sort(function (a, b) { return a.group - b.group || a.z - b.z || a.index - b.index; });
-      kids = ordered.map(function (item) { return item.id; });
-      for (var i = kids.length - 1; i >= 0; i--) {
-        var hit = visit(kids[i]);
-        if (hit >= 0) { return hit; }
-      }
-      var t = __nodeType(nodeId);
-      // Only element (1) and text (3) boxes are candidates; skip comments / others.
-      if (t === 1 || t === 3) {
-        if (contains(rectOf(nodeId))) { return nodeId; }
-      }
-      return -1;
-    }
-    var rootId = __documentRootId();
-    return visit(rootId);
   }
   // Public native: deepest ELEMENT at the viewport point (text hits climb to their element parent),
   // or -1 when outside the viewport / no box.
@@ -7739,8 +7692,7 @@
     });
   }
   if (typeof document.elementsFromPoint !== "function") {
-    // Best-effort: the topmost element, then its ancestor chain (the engine pushes no z-order, so we
-    // approximate the stack by the ancestor chain of the deepest hit).
+    // Best-effort: the topmost element, then its ancestor chain.
     def(document, "elementsFromPoint", function (x, y) {
       var out = [];
       var id = globalThis.__elementAtPoint(x, y);
@@ -9185,6 +9137,32 @@
   // WebIDL accessor functions must be named "get <attr>" / "set <attr>" (idlharness checks .name).
   function __named(n, f) { try { Object.defineProperty(f, "name", { value: n, writable: false, enumerable: false, configurable: true }); } catch (e) {} return f; }
   var NodeCtor = defClass("Node");
+  // Use the receiver rather than a wrapper closure: DOM libraries capture
+  // these accessors and call them on other nodes after patching prototypes.
+  function textContentId(node) {
+    if (!isTreeNode(node)) { throw new TypeError("Illegal invocation"); }
+    return node.__templateSource === undefined ? node.__node : node.__templateSource;
+  }
+  Object.defineProperty(NodeCtor.prototype, "textContent", {
+    get: __named("get textContent", function () {
+      var id = textContentId(this);
+      if (this.nodeType === 2) { return this.value; }
+      if (this.nodeType === 9 || this.nodeType === 10) { return null; }
+      return __textContent(id);
+    }),
+    set: __named("set textContent", function (value) {
+      var id = textContentId(this), type = this.nodeType;
+      if (type === 9 || type === 10) { return; }
+      var text = value == null ? "" : String(value);
+      if (type === 2) { this.value = text; return; }
+      if (type === 3 || type === 4 || type === 7 || type === 8) {
+        var oldLength = __textContent(id).length;
+        __setTextContent(id, text);
+        if (globalThis.__rangesReplaceData) { globalThis.__rangesReplaceData(id, 0, oldLength, text.length); }
+      } else { __setTextContent(id, text); }
+    }),
+    enumerable: true, configurable: true
+  });
   // Walk the native tree so libraries can capture these methods before patching
   // parentNode. The arena keeps shadow roots and template contents under their hosts.
   function treeParent(id, composed) {
@@ -9245,17 +9223,24 @@
   // hasChildNodes() on the shared Node prototype, so non-element nodes (document, text, comment,
   // doctype, …) answer it too. Element wrappers install their own faster override in enrichElement.
   def(NodeCtor.prototype, "hasChildNodes", function () { var c = this.childNodes; return !!(c && c.length); });
-  ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode"].forEach(function (name) {
-    Object.defineProperty(NodeCtor.prototype, name, {
-      get: function () {
-        if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this))) {
-          throw new TypeError("Illegal invocation");
-        }
-        var descriptor = Object.getOwnPropertyDescriptor(this, name);
-        return descriptor && descriptor.get ? descriptor.get.call(this) : null;
-      }, configurable: true, enumerable: true
+  // Libraries capture these native getters before installing DOM wrappers.
+  // Delegate to the same per-node accessors so live collections keep their identity.
+  function installNavigationGetters(proto, names, nodeType) {
+    names.forEach(function (name) {
+      Object.defineProperty(proto, name, {
+        get: function () {
+          if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this)) ||
+              (nodeType && __nodeType(this.__node) !== nodeType)) {
+            throw new TypeError("Illegal invocation");
+          }
+          var descriptor = Object.getOwnPropertyDescriptor(this, name);
+          return descriptor && descriptor.get ? descriptor.get.call(this) : null;
+        }, configurable: true, enumerable: true
+      });
     });
-  });
+  }
+  installNavigationGetters(NodeCtor.prototype,
+    ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode", "childNodes"]);
   (function (proto) {
     function nodeArg(value, method) {
       if (!value || typeof value.nodeType !== "number") {
@@ -9360,12 +9345,33 @@
   defClass("DocumentType", NodeCtor);
   defClass("Attr", NodeCtor);
   var ElementCtor = defClass("Element", NodeCtor);
+  installNavigationGetters(ElementCtor.prototype, [
+    "children", "firstElementChild", "lastElementChild", "childElementCount",
+    "nextElementSibling", "previousElementSibling"
+  ], 1);
   globalThis.__installAttributeMethods(ElementCtor.prototype);
   delete globalThis.__installAttributeMethods;
   globalThis.__installSubtreeQueries(ElementCtor.prototype, 1);
   globalThis.__installSubtreeQueries(DocumentFragmentCtor.prototype, 11);
   delete globalThis.__installSubtreeQueries;
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
+  // Keep hidden inherited so custom elements can override it. Use the original
+  // attribute operations to preserve reactions without calling page overrides.
+  (function (get, set, remove) {
+    Object.defineProperty(HTMLElementCtor.prototype, "hidden", {
+      configurable: true, enumerable: true,
+      get: function () {
+        var value = get.call(this, "hidden");
+        if (value === null) { return false; }
+        return __asciiLower(value) === "until-found" ? "until-found" : true;
+      },
+      set: function (value) {
+        if (!value) { remove.call(this, "hidden"); return; }
+        var untilFound = typeof value === "string" && __asciiLower(value) === "until-found";
+        set.call(this, "hidden", untilFound ? "until-found" : "");
+      }
+    });
+  })(ElementCtor.prototype.getAttribute, ElementCtor.prototype.setAttribute, ElementCtor.prototype.removeAttribute);
   defClass("SVGElement", ElementCtor);
   defClass("SVGSVGElement", globalThis.SVGElement);
   defClass("SVGGraphicsElement", globalThis.SVGElement);
@@ -11378,6 +11384,11 @@
       acc.push(nodeId);
       try { var kids = __children(nodeId); for (var i = 0; i < kids.length; i++) { __ceCollect(kids[i], acc); } } catch (e) {}
     }
+    // Imported nodes belong to the destination document even before insertion.
+    // Use its registry now so property writes go through custom element setters.
+    def(globalThis, "__ceOnImport", function (nodeId) {
+      if (__ceAny) { __ceWalk(nodeId); }
+    });
     // Called from insertNode. Cheap no-op until at least one custom element is defined.
     def(globalThis, "__ceOnInsert", function (nodeId) {
       if (!__ceAny) { return; }
@@ -11573,7 +11584,6 @@
             append: function () { for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; this.appendChild(typeof c === "string" ? document.createTextNode(c) : c); } },
             prepend: function () { var r = this.firstChild; for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; this.insertBefore(typeof c === "string" ? document.createTextNode(c) : c, r); } },
             get lastChild() { var k = __children(tplNode); return k.length ? nodeAt(k[k.length - 1]) : null; },
-            get textContent() { var k = __children(tplNode), s = ""; for (var i = 0; i < k.length; i++) { var nd = nodeAt(k[i]); s += (nd && nd.textContent != null ? nd.textContent : ""); } return s; },
             get childNodes() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { a.push(nodeAt(k[i])); } return a; },
             get children() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { a.push(nodeAt(k[i])); } } return a; },
             get firstChild() { var k = __children(tplNode); return k.length ? nodeAt(k[0]) : null; },
@@ -12553,14 +12563,23 @@
   }
 
   // --- Request / Response (Fetch API classes) ----------------------------------------------
+  // Request copies and fetch use the stored fields, even when page code
+  // shadows public getters. Headers remain live until the next copy.
+  var requestStates = new WeakMap();
+  function requestState(request) {
+    var state = requestStates.get(request);
+    if (!state) { throw new TypeError("Illegal invocation"); }
+    return state;
+  }
   if (typeof globalThis.Request !== "function") {
     var RequestCtor = function (input, init) {
       init = init || {};
-      var fromReq = input && typeof input === "object" && input.__isRequest;
+      var fromReq = requestStates.get(input);
+      var state = {};
       // Per the Fetch standard, the input is parsed against the entry settings object's base URL,
       // which percent-encodes the query/path (e.g. "?ß" -> "?%C3%9F"). A Request cloned from
       // another Request already carries a parsed URL.
-      this.url = fromReq ? input.url : (function () {
+      state.url = fromReq ? fromReq.url : (function () {
         var raw = (input && input.url) ? String(input.url) : String(input);
         try {
           var base;
@@ -12568,22 +12587,35 @@
           return new globalThis.URL(raw, base).href;
         } catch (e) { return raw; }
       })();
-      this.method = String(init.method || (fromReq && input.method) || "GET").toUpperCase();
-      this.headers = new globalThis.Headers(init.headers || (fromReq ? input.headers : null) || {});
-      this.body = init.body !== undefined ? init.body : (fromReq ? input.body : null);
-      this.credentials = init.credentials || (fromReq && input.credentials) || "same-origin";
-      this.mode = init.mode || (fromReq && input.mode) || "cors";
-      this.cache = init.cache || (fromReq && input.cache) || "default";
-      this.redirect = init.redirect || (fromReq && input.redirect) || "follow";
-      this.referrer = init.referrer !== undefined ? init.referrer : (fromReq ? input.referrer : "about:client");
-      this.signal = init.signal !== undefined ? init.signal : (fromReq ? input.signal : null);
-      this.__isRequest = true;
+      state.method = String(init.method || (fromReq && fromReq.method) || "GET").toUpperCase();
+      state.headers = new globalThis.Headers(init.headers || (fromReq ? fromReq.headers : null) || {});
+      state.body = init.body !== undefined ? init.body : (fromReq ? fromReq.body : null);
+      state.credentials = init.credentials || (fromReq && fromReq.credentials) || "same-origin";
+      state.mode = init.mode || (fromReq && fromReq.mode) || "cors";
+      state.cache = init.cache || (fromReq && fromReq.cache) || "default";
+      state.redirect = init.redirect || (fromReq && fromReq.redirect) || "follow";
+      state.referrer = init.referrer !== undefined ? init.referrer : (fromReq ? fromReq.referrer : "about:client");
+      state.signal = init.signal !== undefined ? init.signal : (fromReq ? fromReq.signal : null);
+      requestStates.set(this, state);
     };
-    RequestCtor.prototype.clone = function () { return new globalThis.Request(this.url, this); };
-    RequestCtor.prototype.text = function () { return Promise.resolve(this.body == null ? "" : String(this.body)); };
-    RequestCtor.prototype.json = function () { try { return Promise.resolve(JSON.parse(this.body == null ? "null" : String(this.body))); } catch (e) { return Promise.reject(e); } };
+    ["url", "method", "headers", "body", "credentials", "mode", "cache", "redirect", "referrer", "signal"].forEach(function (name) {
+      Object.defineProperty(RequestCtor.prototype, name, {
+        get: function () { return requestState(this)[name]; },
+        configurable: true, enumerable: true
+      });
+    });
+    RequestCtor.prototype.clone = function () { requestState(this); return new RequestCtor(this); };
+    RequestCtor.prototype.text = function () {
+      var body = requestState(this).body;
+      return Promise.resolve(body == null ? "" : String(body));
+    };
+    RequestCtor.prototype.json = function () {
+      var body = requestState(this).body;
+      try { return Promise.resolve(JSON.parse(body == null ? "null" : String(body))); }
+      catch (e) { return Promise.reject(e); }
+    };
     RequestCtor.prototype.formData = function () {
-      var b = this.body;
+      var state = requestState(this), b = state.body;
       // A FormData body is returned as a fresh copy (no re-serialization round-trip needed).
       if (b && (b.__isFormData || (typeof globalThis.FormData === "function" && b instanceof globalThis.FormData))) {
         var copy = new globalThis.FormData();
@@ -12591,14 +12623,14 @@
         return Promise.resolve(copy);
       }
       if (__isBlobLike(b)) {
-        return __bodyToFormData(__blobTextSync(b), b.type || (this.headers && this.headers.get && this.headers.get("content-type")));
+        return __bodyToFormData(__blobTextSync(b), b.type || (state.headers.get("content-type")));
       }
-      return __bodyToFormData(b == null ? "" : String(b), this.headers && this.headers.get && this.headers.get("content-type"));
+      return __bodyToFormData(b == null ? "" : String(b), state.headers.get("content-type"));
     };
     RequestCtor.prototype.blob = function () {
-      var b = this.body;
+      var state = requestState(this), b = state.body;
       if (__isBlobLike(b)) { return Promise.resolve(b); }
-      var ct = (this.headers && this.headers.get && this.headers.get("content-type")) || "";
+      var ct = (state.headers.get("content-type")) || "";
       return Promise.resolve(new globalThis.Blob([b == null ? "" : String(b)], { type: ct }));
     };
     def(globalThis, "Request", RequestCtor);
@@ -12617,13 +12649,16 @@
       this.redirected = !!init.redirected;
       this.type = init.type || "default";
       this.bodyUsed = false;
-      this.body = null;
-      // Body extraction: strings pass through; a FormData serializes to multipart/form-data (and
+      // Body extraction: snapshot binary inputs and keep text lazy; a FormData serializes to multipart/form-data (and
       // supplies the boundary content-type); a Blob contributes its bytes + type; URLSearchParams
       // becomes urlencoded; anything else is stringified. The content-type is only set when the
       // init headers didn't already provide one.
       if (body == null) {
-        this.__body = "";
+        this.__body = null;
+      } else if (body instanceof ArrayBuffer) {
+        this.__body = new Uint8Array(body).slice();
+      } else if (ArrayBuffer.isView(body)) {
+        this.__body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
       } else if (typeof body === "string") {
         this.__body = body;
       } else if (body.__isFormData || (typeof globalThis.FormData === "function" && body instanceof globalThis.FormData)) {
@@ -12631,7 +12666,7 @@
         this.__body = __formDataToMultipart(body, __rb);
         if (!this.headers.has("content-type")) { this.headers.set("content-type", "multipart/form-data; boundary=" + __rb); }
       } else if (__isBlobLike(body)) {
-        this.__body = __blobTextSync(body);
+        this.__body = new Uint8Array(body.__blobBytes);
         if (!this.headers.has("content-type") && body.type) { this.headers.set("content-type", body.type); }
       } else if (typeof globalThis.URLSearchParams === "function" && body instanceof globalThis.URLSearchParams) {
         this.__body = body.toString();
@@ -12643,19 +12678,47 @@
       }
       this.__isResponse = true;
     };
-    ResponseCtor.prototype.text = function () { this.bodyUsed = true; return Promise.resolve(this.__body); };
-    ResponseCtor.prototype.json = function () { this.bodyUsed = true; try { return Promise.resolve(JSON.parse(this.__body)); } catch (e) { return Promise.reject(e); } };
-    ResponseCtor.prototype.arrayBuffer = function () { return Promise.resolve(new ArrayBuffer(0)); };
-    ResponseCtor.prototype.blob = function () { this.bodyUsed = true; return Promise.resolve(new globalThis.Blob([this.__body], { type: (this.headers.get && this.headers.get("content-type")) || "" })); };
-    ResponseCtor.prototype.formData = function () { this.bodyUsed = true; return __bodyToFormData(this.__body, this.headers && this.headers.get && this.headers.get("content-type")); };
-    // body: a ReadableStream of the response's bytes (UTF-8). Reading it marks the body used.
+    function responseBytes(body) {
+      return typeof body === "string" ? new globalThis.TextEncoder().encode(body) : body.slice();
+    }
+    function responseText(body) {
+      return typeof body === "string" ? body : new globalThis.TextDecoder().decode(body);
+    }
+    function consumeResponse(response, read) {
+      if (response.bodyUsed || (response.__bodyStream && response.__bodyStream.locked)) { return Promise.reject(new TypeError("Body already used")); }
+      response.bodyUsed = response.__body !== null;
+      try { return Promise.resolve(read(response.__body === null ? "" : response.__body)); }
+      catch (e) { return Promise.reject(e); }
+    }
+    ResponseCtor.prototype.text = function () { return consumeResponse(this, responseText); };
+    ResponseCtor.prototype.json = function () {
+      return consumeResponse(this, function (body) { return JSON.parse(responseText(body)); });
+    };
+    ResponseCtor.prototype.arrayBuffer = function () {
+      return consumeResponse(this, function (body) { return responseBytes(body).buffer; });
+    };
+    ResponseCtor.prototype.blob = function () {
+      var type = this.headers.get("content-type") || "";
+      return consumeResponse(this, function (body) { return new globalThis.Blob([body], { type: type }); });
+    };
+    ResponseCtor.prototype.formData = function () {
+      var type = this.headers.get("content-type");
+      return consumeResponse(this, function (body) { return __bodyToFormData(responseText(body), type); });
+    };
     Object.defineProperty(ResponseCtor.prototype, "body", {
       get: function () {
         if (this.__bodyStream) { return this.__bodyStream; }
         var self = this;
-        var src = String(this.__body == null ? "" : this.__body);
-        var bytes = (typeof globalThis.TextEncoder === "function") ? new globalThis.TextEncoder().encode(src) : (function () { var a = []; for (var i = 0; i < src.length; i++) { a.push(src.charCodeAt(i) & 0xff); } return new Uint8Array(a); })();
-        this.__bodyStream = new globalThis.ReadableStream({ start: function (c) { self.bodyUsed = true; c.enqueue(bytes); c.close(); } });
+        if (this.__body === null) { return null; }
+        this.__bodyStream = new globalThis.ReadableStream({
+          pull: function (c) {
+            if (!self.bodyUsed) {
+              self.bodyUsed = true;
+              c.enqueue(responseBytes(self.__body));
+            }
+            c.close();
+          }
+        });
         return this.__bodyStream;
       }, configurable: true, enumerable: true
     });
@@ -14415,16 +14478,18 @@
       init = init || {};
       // Resolve RequestInit overrides once, before both service worker interception
       // and the network path. A Request carries more than its URL.
-      if (input && input.__isRequest) {
-        try { init = new RequestCtor(input, init); }
+      var url;
+      if (requestStates.has(input)) {
+        try { init = requestState(new RequestCtor(input, init)); }
         catch (error) { return Promise.reject(error); }
         if ((init.method === "GET" || init.method === "HEAD") && init.body != null) {
           return Promise.reject(new TypeError("GET and HEAD requests cannot have a body"));
         }
+        url = init.url;
+      } else {
+        try { url = (input && input.url) ? String(input.url) : String(input); }
+        catch (e) { url = String(input); }
       }
-      var url;
-      try { url = (input && input.url) ? String(input.url) : String(input); }
-      catch (e) { url = String(input); }
       // Dangling-markup mitigation: a request URL containing both "<" and a newline/CR/tab is a
       // network error (blocks data exfiltration via unclosed markup in resource URLs).
       if (url.indexOf("<") >= 0 && /[\n\r\t]/.test(url)) {

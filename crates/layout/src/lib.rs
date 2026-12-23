@@ -17,6 +17,7 @@ mod inline;
 mod intrinsic;
 mod linebreak;
 mod sizing;
+pub mod svg;
 mod table;
 mod text_units;
 mod types;
@@ -36,7 +37,7 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(64 * 1024, 1024 * 1024, f)
 }
 pub(crate) use flex::*;
-pub use geometry::node_rects;
+pub use geometry::{node_rects, HitRegions};
 pub(crate) use grid::*;
 pub(crate) use inline::*;
 pub(crate) use intrinsic::*;
@@ -386,6 +387,33 @@ mod tests {
     }
 
     #[test]
+    fn nowrap_collapses_spaces_and_only_breaks_at_br() {
+        let mut doc = dom::Document::new();
+        let label = doc.append_element(doc.root(), "div");
+        doc.append_child(label, dom::NodeData::Text("More   options".into()));
+        let span = doc.append_element(label, "span");
+        doc.append_child(span, dom::NodeData::Text("today".into()));
+        doc.append_element(label, "br");
+        doc.append_child(label, dom::NodeData::Text("Next".into()));
+        set_attr(
+            &mut doc,
+            label,
+            "style",
+            "width:30px;white-space:nowrap;font-size:10px;line-height:12px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        assert_eq!(tb_text(runs[0]), "More options");
+        assert!(runs[0].dimensions.content.width > 30.);
+        assert_eq!(runs[1].dimensions.content.y, runs[0].dimensions.content.y);
+        assert_eq!(
+            runs[2].dimensions.content.y,
+            runs[0].dimensions.content.y + 12.
+        );
+    }
+
+    #[test]
     fn pre_wrap_breaks_after_preserved_spaces_across_spans() {
         let mut doc = dom::Document::new();
         let pre = doc.append_element(doc.root(), "pre");
@@ -542,6 +570,31 @@ mod tests {
             marker_box.dimensions.content.x < li1_box.dimensions.content.x,
             "marker should be left of li content"
         );
+    }
+
+    #[test]
+    fn collapsed_space_before_inline_block_is_measured_and_wraps() {
+        for (text, width, expected_x) in [("a", 100., 12.), ("a   ", 100., 24.), ("a ", 33., 0.)] {
+            let mut doc = dom::Document::new();
+            let body = doc.append_element(doc.root(), "body");
+            let span = doc.append_element(body, "span");
+            doc.append_child(span, dom::NodeData::Text(text.into()));
+            let link = doc.append_element(body, "a");
+            let mut source = block_style(false);
+            source.font_size = 20.;
+            let styles = HashMap::from([
+                (body, block_style(true)),
+                (span, source),
+                (link, inline_block(10., 10.)),
+            ]);
+            let root = layout_document(&doc, &styles, width, 100., &Stub, &HashMap::new(), None);
+            let rect = find_box(&root, &|b| b.node == Some(link))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!(rect.x, expected_x, "{text:?} at {width}");
+            assert_eq!(rect.y > 0., width == 33.);
+        }
     }
 
     #[test]
@@ -1683,6 +1736,67 @@ mod tests {
         assert!(bbox.dimensions.content.y > abox.dimensions.content.y);
         // b stacks directly below a (a height 30).
         assert!((bbox.dimensions.content.y - (abox.dimensions.content.y + 30.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_item_reserves_space_for_wrapped_svg() {
+        for nested in [false, true] {
+            let mut doc = dom::Document::new();
+            let bar = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, bar, "style", "display:flex;gap:8px");
+            let logo = doc.append_element(bar, "div");
+            let host = if nested {
+                doc.append_element(logo, "span")
+            } else {
+                logo
+            };
+            let svg = doc.append_element(host, "svg");
+            let label = doc.append_element(bar, "div");
+            doc.append_child(label, dom::NodeData::Text("Company".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(
+                &doc,
+                &styles,
+                400.,
+                100.,
+                &Stub,
+                &HashMap::from([(svg, (90., 20.))]),
+                None,
+            );
+            let rect = |id| {
+                find_box(&tree, &|b| b.node == Some(id))
+                    .unwrap()
+                    .dimensions
+                    .content
+            };
+            assert_eq!(rect(logo).width, 90., "nested={nested}");
+            assert_eq!(rect(label).x, rect(svg).x + 98., "nested={nested}");
+        }
+    }
+
+    #[test]
+    fn image_contributions_follow_flow_and_include_margins() {
+        for (display, expected) in [("inline", 58.), ("inline-block", 58.), ("block", 29.)] {
+            let mut doc = dom::Document::new();
+            let bar = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, bar, "style", "display:flex");
+            let group = doc.append_element(bar, "div");
+            let mut sizes = HashMap::new();
+            for position in ["static", "static", "absolute"] {
+                let img = doc.append_element(group, "img");
+                set_attr(
+                    &mut doc,
+                    img,
+                    "style",
+                    &format!("display:{display};position:{position};margin-right:5px"),
+                );
+                sizes.insert(img, (24., 24.));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 100., &Stub, &sizes, None);
+            let item = find_box(&tree, &|b| b.node == Some(group)).unwrap();
+            assert_eq!(item.dimensions.content.width, expected, "{display}");
+        }
     }
 
     #[test]

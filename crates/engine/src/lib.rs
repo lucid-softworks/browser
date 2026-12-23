@@ -667,6 +667,34 @@ mod tests {
     }
 
     #[test]
+    fn wheel_scroll_chains_at_container_limits() {
+        let mut e = load_rendered(
+            r#"<html><body style="margin:0">
+          <div id="box" style="width:100px;height:50px;overflow:auto">
+            <div style="height:150px"></div>
+          </div>
+          <div style="height:1000px"></div>
+          <script>box.addEventListener('scroll',function(){document.body.dataset.scrolled=box.scrollTop})</script>
+        </body></html>"#,
+            "browser_wheel_scroll.html",
+            300,
+            200,
+        );
+        e.scroll_at(10., 20., 80.);
+        assert_eq!(e.body_attr("data-scrolled").as_deref(), Some("80"));
+        e.scroll_at(10., 20., 1000.);
+        e.render();
+        assert_eq!(e.body_attr("data-scrolled").as_deref(), Some("100"));
+        assert_eq!(e.scroll_y, 0.);
+        e.scroll_at(10., 20., 10.);
+        assert_eq!(e.scroll_y, 10.);
+        e.scroll_at(10., 20., -30.);
+        assert_eq!(e.body_attr("data-scrolled").as_deref(), Some("70"));
+        e.scroll_at(200., 20., 20.);
+        assert_eq!(e.scroll_y, 30.);
+    }
+
+    #[test]
     fn nested_scroll_container_clamps_and_translates_content() {
         let html = r#"<html><body style="margin:0">
           <div id="box" style="width:100px;height:50px;overflow:auto">
@@ -710,6 +738,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clipped_descendants_do_not_extend_ancestor_scroll_ranges() {
+        for (overflow, width, height) in [
+            ("hidden", 150, 150),
+            ("auto", 150, 150),
+            ("scroll", 150, 150),
+            ("visible", 300, 300),
+            ("visible clip", 300, 150),
+            ("clip visible", 150, 300),
+        ] {
+            let html = format!(
+                r#"<html><body style="margin:0">
+              <div id="outer" style="width:50px;height:50px;overflow:auto">
+                <div style="width:150px;height:150px;overflow:{overflow}">
+                  <div style="width:300px;height:300px"></div>
+                </div>
+              </div>
+            </body></html>"#
+            );
+            let mut e = load_rendered(&html, "browser_clipped_scroll.html", 400, 400);
+            assert_eq!(
+                e.console_eval("outer.scrollWidth+','+outer.scrollHeight"),
+                format!("{width},{height}"),
+                "{overflow}"
+            );
+            e.console_eval("outer.scrollTo(80,80)");
+            e.render();
+            assert_eq!(
+                e.console_eval("outer.scrollTo(999,999); outer.scrollLeft+','+outer.scrollTop"),
+                format!("{},{}", width - 50, height - 50),
+                "{overflow}"
+            );
+        }
     }
 
     #[test]
@@ -1339,6 +1402,27 @@ mod tests {
     }
 
     #[test]
+    fn point_queries_follow_clipping_before_and_after_script_layout() {
+        let html = r#"<body style="margin:0">
+        <div id="under" style="height:120px"></div>
+        <div id="clipper" style="position:absolute;top:0;left:0;width:100px;height:40px;overflow:hidden">
+          <div id="child" style="height:100px"></div>
+        </div>
+        <script>var initialHit=document.elementFromPoint(20,60).id;</script></body>"#;
+        let mut e = load_rendered(html, "browser_point_clip.html", 200, 150);
+        assert_eq!(e.console_eval("initialHit"), "under");
+        e.set_viewport(200, 150, 2.);
+        e.render();
+        assert_eq!(
+            e.console_eval(
+                "[document.elementFromPoint(20,20).id,document.elementFromPoint(20,60).id].join()"
+            ),
+            "child,under"
+        );
+        assert_eq!(e.console_eval("document.getElementById('clipper').style.overflow='visible';document.elementFromPoint(20,60).id"),"child");
+    }
+
+    #[test]
     fn nested_fixed_dialog_stacks_in_nearest_context() {
         for (name, wrapper, level, expected) in [
             ("auto", "", 3, "dialog"),
@@ -1355,9 +1439,51 @@ mod tests {
                 (0, 0, 255)
             };
             assert_eq!(px_at(&e, 30, 110), color, "{name}");
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(30,110).id"),
+                expected,
+                "{name}"
+            );
+            e.render();
             e.dispatch_click(30., 110.);
             assert_eq!(e.console_eval("hit"), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn synchronous_svg_geometry_tracks_live_dimensions() {
+        let mut e = load_rendered(
+            r#"<html><body>
+            <svg id="mark" width="93" height="20" viewBox="0 0 93 20"></svg>
+            <script>var mark = document.getElementById("mark");</script>
+        </body></html>"#,
+            "browser_svg_geometry.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            function size() {
+                const r = mark.getBoundingClientRect();
+                return r.width + 'x' + r.height;
+            }
+            document.body.setAttribute('data-test','1');
+            const initial = size();
+            mark.setAttribute('width','120px');
+            const changed = size();
+            mark.removeAttribute('width');
+            mark.removeAttribute('height');
+            mark.setAttribute('viewBox','0,0,60,30');
+            const fromViewBox = size();
+            mark.style.width='40px';
+            [initial,changed,fromViewBox,size()].join(',')
+        "#
+            ),
+            "93x20,120x20,60x30,40x20"
+        );
+        e.render();
+        assert_eq!(e.console_eval("size()"), "40x20");
     }
 
     #[test]
@@ -1378,6 +1504,32 @@ mod tests {
             e.console_eval("clicked + ':' + document.getElementById('toggle').checked"),
             "toggle:true"
         );
+    }
+
+    #[test]
+    fn svg_local_paint_overrides_inherited_css_but_yields_to_author_rules() {
+        let e = load_rendered(
+            r##"<style>body{margin:0;fill:currentColor;stroke:blue;color:black}
+            .override{fill:lime;stroke:none}</style>
+            <svg width="100" height="30" viewBox="0 0 100 30">
+              <g fill="#ff0033" stroke="none">
+                <rect width="40" height="30"/>
+                <path fill="white" d="M10 5H30V25H10Z"/>
+              </g>
+              <rect class="override" x="40" width="20" height="30" fill="red"/>
+              <rect x="60" width="20" height="30" fill="none" stroke="red" stroke-width="6"/>
+              <rect x="80" width="20" height="30"/>
+            </svg>"##,
+            "browser_svg_paint_inheritance.html",
+            160,
+            80,
+        );
+        assert_eq!(px_at(&e, 5, 15), (255, 0, 51));
+        assert_eq!(px_at(&e, 20, 15), (255, 255, 255));
+        assert_eq!(px_at(&e, 50, 15), (0, 255, 0));
+        assert_eq!(px_at(&e, 61, 15), (255, 0, 0));
+        assert_eq!(px_at(&e, 70, 15), (255, 255, 255));
+        assert_eq!(px_at(&e, 90, 15), (0, 0, 0));
     }
 
     #[test]
@@ -1620,6 +1772,29 @@ mod tests {
     fn base64_decode_known_strings() {
         assert_eq!(base64_decode("SGVsbG8h").unwrap(), b"Hello!");
         assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn fetch_data_urls_decode_json_without_network_requests() {
+        let mut e = load_rendered(
+            r#"<html><body><script>
+            var results = [];
+            for (const url of ['data:application/json;base64,eyJ4IjoxfQ%3D%3D',
+                               'data:application/json,%7B%22x%22%3A2%7D#ignored']) {
+                fetch(new Request(url)).then(r => r.json().then(obj =>
+                    results.push([r.status, r.headers.get('content-type'), obj.x].join(':'))));
+            }
+            fetch('data:;base64,X').catch(() => results.push('bad'));
+        </script></body></html>"#,
+            "browser_data_fetch.html",
+            200,
+            100,
+        );
+        assert_eq!(
+            e.console_eval("results.sort().join('|')"),
+            "200:application/json:1|200:application/json:2|bad"
+        );
+        assert!(!e.network_log_json().contains("data:application/json"));
     }
 
     #[test]

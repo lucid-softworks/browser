@@ -157,3 +157,60 @@ pub fn node_rects(
     walk(root, doc, styles, &mut out);
     out
 }
+
+/// Individual border boxes in paint order, clipped to ancestor padding boxes.
+/// Keep fragments separate so gaps between lines cannot receive a text hit.
+#[derive(Default)]
+pub struct HitRegions(Vec<(dom::NodeId, Rect)>);
+
+impl HitRegions {
+    /// Convert layout coordinates to document CSS pixels at the snapshot boundary.
+    pub fn from_layout(root: &LayoutBox, to_css: f32) -> Self {
+        fn clipped(mut r: Rect, clip: Option<Rect>) -> Rect {
+            if let Some(c) = clip {
+                let right = (r.x + r.width).min(c.x + c.width);
+                let bottom = (r.y + r.height).min(c.y + c.height);
+                r.x = r.x.max(c.x);
+                r.y = r.y.max(c.y);
+                r.width = right - r.x;
+                r.height = bottom - r.y;
+            }
+            r
+        }
+        let mut regions = Vec::new();
+        let mut pending = vec![(root, None)];
+        while let Some((b, clip)) = pending.pop() {
+            if let Some(id) = b.node {
+                let r = clipped(b.dimensions.border_box(), clip);
+                if r.width > 0. && r.height > 0. {
+                    regions.push((
+                        id,
+                        Rect {
+                            x: r.x * to_css,
+                            y: r.y * to_css,
+                            width: r.width * to_css,
+                            height: r.height * to_css,
+                        },
+                    ));
+                }
+            }
+            let clip = if b.style.clips_overflow {
+                let r = clipped(b.dimensions.padding_box(), clip);
+                if r.width <= 0. || r.height <= 0. {
+                    continue;
+                }
+                Some(r)
+            } else {
+                clip
+            };
+            pending.extend(b.children.iter().rev().map(|child| (child, clip)));
+        }
+        Self(regions)
+    }
+
+    pub fn node_at(&self, x: f32, y: f32) -> Option<dom::NodeId> {
+        self.0.iter().rev().find_map(|&(id, r)| {
+            (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).then_some(id)
+        })
+    }
+}

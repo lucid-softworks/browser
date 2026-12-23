@@ -199,6 +199,7 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
             &intrinsics,
             None,
         );
+        *state.hit_regions.borrow_mut() = layout::HitRegions::from_layout(&root, 1.0);
         let mut rects = state.layout_rects.borrow_mut();
         rects.clear();
         rects.extend(
