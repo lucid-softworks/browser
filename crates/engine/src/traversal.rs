@@ -15,14 +15,10 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
             faces: self.faces,
         }
         .pick(family, weight);
-        let width = font
-            .shape_run(text, px, weight, 0., None)
-            .unwrap_or_else(|| text.chars().map(|ch| font.advance(ch, px)).sum());
-        if font.synthetic_bold() {
-            width + text.chars().count() as f32
-        } else {
-            width
-        }
+        // Synthetic bold overpaints the same run at an offset. It changes ink
+        // bounds, not advances. Real weight axes are handled by the font.
+        font.shape_run(text, px, weight, 0., None)
+            .unwrap_or_else(|| text.chars().map(|ch| font.advance(ch, px)).sum())
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {

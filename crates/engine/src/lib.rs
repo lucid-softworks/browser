@@ -3652,20 +3652,27 @@ mod tests {
     }
 
     #[test]
-    fn font_measurer_bold_is_wider() {
-        // FontMeasurer needs a real font; skip gracefully when none is present.
+    fn synthetic_bold_measurement_matches_painted_advance() {
         use layout::TextMeasurer;
-        if let Some(font) = SystemFont::load() {
-            let faces = HashMap::new();
-            let m = FontMeasurer {
-                font: &font,
-                faces: &faces,
-            };
-            let plain = m.text_width("abc", 16.0, 400., None);
-            let bold = m.text_width("abc", 16.0, 700., None);
-            assert!(bold > plain, "bold {bold} should exceed plain {plain}");
-            assert_eq!(m.line_height(10.0, None), font.normal_line_height(10.));
+        let font = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let faces = HashMap::new();
+        let m = FontMeasurer {
+            font: &font,
+            faces: &faces,
+        };
+        let run = Fonts {
+            system: &font,
+            faces: &faces,
         }
+        .pick(None, 700.);
+        assert!(run.synthetic_bold());
+        let mut fb = Framebuffer::new(400, 50);
+        let text = "A heading with spaces";
+        let end = draw_run(&mut fb, &run, text, 0., 30., 24., Color::BLACK, true, 0.);
+        assert!((m.text_width(text, 24., 700., None) - end).abs() < 0.01);
     }
 
     #[test]
