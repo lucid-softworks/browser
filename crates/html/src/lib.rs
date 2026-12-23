@@ -668,9 +668,30 @@ impl<'a> Parser<'a> {
         self.doc.append_child(parent, NodeData::Comment(content));
     }
 
+    // Unlike attributes, doctype identifiers do not expand character references.
+    fn doctype_identifier(&mut self) -> Option<String> {
+        self.skip_whitespace();
+        let quote = self.peek_at(0)?;
+        if !matches!(quote, b'\'' | b'"') {
+            return None;
+        }
+        self.consume_byte();
+        let start = self.pos;
+        while let Some(c) = self.peek_at(0) {
+            if c == quote {
+                let id = String::from_utf8_lossy(&self.input[start..self.pos]).into_owned();
+                self.consume_byte();
+                return Some(id);
+            }
+            if c == b'>' {
+                break;
+            }
+            self.consume_byte();
+        }
+        None
+    }
+
     fn parse_doctype(&mut self) {
-        // cursor on "<!doctype". Skip the keyword, capture the name token (e.g. "html"), then
-        // consume the rest up to '>'. Public/system identifiers are not parsed (left empty).
         self.pos += "<!doctype".len();
         self.skip_whitespace();
         let start = self.pos;
@@ -684,7 +705,31 @@ impl<'a> Parser<'a> {
         let name = std::str::from_utf8(&self.input[start..self.pos])
             .unwrap_or("")
             .to_ascii_lowercase();
+        self.skip_whitespace();
+        let mut public_id = String::new();
+        let mut system_id = None;
+        let mut malformed = false;
+        if self.starts_with_ci("public") {
+            self.pos += 6;
+            if let Some(id) = self.doctype_identifier() {
+                public_id = id;
+                self.skip_whitespace();
+                if self.peek_at(0) != Some(b'>') {
+                    system_id = self.doctype_identifier();
+                    malformed = system_id.is_none();
+                }
+            } else {
+                malformed = true;
+            }
+        } else if self.starts_with_ci("system") {
+            self.pos += 6;
+            system_id = self.doctype_identifier();
+            malformed = system_id.is_none();
+        } else if self.peek_at(0) != Some(b'>') {
+            malformed = true;
+        }
         self.consume_until_byte(b'>');
+        malformed |= self.peek_at(0).is_none();
         self.consume_byte();
         // A doctype is only inserted before the root element (Initial insertion mode). Append it to
         // the document root so `document.doctype` reflects it.
@@ -692,14 +737,22 @@ impl<'a> Parser<'a> {
             return;
         }
         self.mode = InsertMode::BeforeHtml;
-        self.doc.quirks_mode = name != "html";
+        let public = public_id.to_ascii_lowercase();
+        self.doc.quirks_mode = malformed
+            || name != "html"
+            || public.starts_with("-//w3c//dtd html 3.")
+            || public.starts_with("-//w3c//dtd html 4.0 transitional//")
+            || public.starts_with("-//w3c//dtd html 4.0 frameset//")
+            || (system_id.is_none()
+                && (public.starts_with("-//w3c//dtd html 4.01 transitional//")
+                    || public.starts_with("-//w3c//dtd html 4.01 frameset//")));
         let root = self.doc.root();
         self.doc.append_child(
             root,
             NodeData::DocumentType(dom::DoctypeData {
                 name,
-                public_id: String::new(),
-                system_id: String::new(),
+                public_id,
+                system_id: system_id.unwrap_or_default(),
             }),
         );
     }
@@ -1599,6 +1652,47 @@ mod tests {
         assert_eq!(tag_of(&doc, style), "style");
         let kids = children(&doc, style);
         assert_eq!(text_of(&doc, kids[0]), Some("a > b { color: red }"));
+    }
+
+    #[test]
+    fn doctype_identifiers_select_legacy_mode() {
+        for (markup, quirks, public, system) in [
+            (
+                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">",
+                true,
+                "-//W3C//DTD HTML 3.2 Final//EN",
+                "",
+            ),
+            (
+                "<!doctype html public '-//W3C//DTD HTML 4.01 Transitional//EN'>",
+                true,
+                "-//W3C//DTD HTML 4.01 Transitional//EN",
+                "",
+            ),
+            (
+                "<!doctype html public '-//W3C//DTD HTML 4.01 Transitional//EN' 'x&amp;y'>",
+                false,
+                "-//W3C//DTD HTML 4.01 Transitional//EN",
+                "x&amp;y",
+            ),
+            (
+                "<!doctype html SYSTEM 'about:legacy-compat'>",
+                false,
+                "",
+                "about:legacy-compat",
+            ),
+            ("<!doctype html PUBLIC 'broken>", true, "", ""),
+        ] {
+            let doc = parse(&format!("{markup}<p>content"));
+            assert_eq!(doc.quirks_mode, quirks, "{markup}");
+            let first = children(&doc, doc.root())[0];
+            let NodeData::DocumentType(d) = &doc.get(first).data else {
+                panic!("missing doctype")
+            };
+            assert_eq!(d.public_id, public);
+            assert_eq!(d.system_id, system);
+            assert_eq!(tag_of(&doc, children(&doc, body_of(&doc))[0]), "p");
+        }
     }
 
     #[test]
