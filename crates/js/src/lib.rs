@@ -86,6 +86,8 @@ struct MutationRec {
 /// State shared between Rust and native callbacks, registered per realm in Lumen OpState.
 /// Callbacks recover an Rc through host_state; RefCell permits DOM mutation on the session thread.
 struct HostState {
+    // Only active links from the last author-sheet collection in this document.
+    linked_css: RefCell<LinkedCss>,
     clock_origin: std::time::Instant,
     doc: SharedDoc,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
@@ -202,6 +204,15 @@ struct HostState {
 }
 
 impl HostState {
+    fn author_sheets(&self, doc: &dom::Document) -> Vec<css::Stylesheet> {
+        collect_author_sheets(
+            doc,
+            &self.fetcher,
+            &self.page_url.borrow(),
+            &mut self.linked_css.borrow_mut(),
+        )
+    }
+
     fn new(doc: SharedDoc) -> Rc<Self> {
         // No-DOM paths: dead-end channels (their receivers are dropped immediately) and a connector
         // that always errs. `__startFetch`/`__wsConnect` never run here in practice; even if they
@@ -252,6 +263,7 @@ impl HostState {
         cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     ) -> Rc<Self> {
         Rc::new(HostState {
+            linked_css: RefCell::default(),
             node_wrappers: RefCell::new(HashMap::new()),
             clock_origin: std::time::Instant::now(),
             doc,
@@ -2704,6 +2716,99 @@ mod tests {
     }
 
     #[test]
+    fn checkbox_layout_refresh_reuses_link_until_href_changes() {
+        let doc = html::parse(
+            r#"<link rel="stylesheet" href="a.css"><body><input type="checkbox"><div></div></body>"#,
+        );
+        let entry = "https://x/main.js".to_string();
+        let script = r#"
+            const box = document.querySelector("input");
+            const panel = document.querySelector("div");
+            const width = () => panel.getBoundingClientRect().width;
+            const sizes = [width()];
+            for (let i = 0; i < 2; i++) {
+                box.click();
+                sizes.push(width(), width());
+            }
+            document.querySelector("link").setAttribute("href", "b.css");
+            sizes.push(width());
+            console.log(sizes.join(","));
+        "#;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let fetcher = Box::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_owned());
+            let css = match url {
+                "https://x/a.css" => "div { width: 30px } input:checked + div { width: 90px }",
+                "https://x/b.css" => "div { width: 60px }",
+                _ => return None,
+            };
+            Some((css.to_string(), "text/css".to_string()))
+        });
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry.clone()],
+            HashMap::from([(entry, script.to_string())]),
+            fetcher,
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert_eq!(all_console(&out), ["30,90,90,30,30,60"], "{out:?}");
+        assert_eq!(
+            &*requests.lock().unwrap(),
+            &["https://x/a.css", "https://x/b.css"]
+        );
+    }
+
+    #[test]
+    fn linked_css_reuses_only_successful_active_links_at_the_same_url() {
+        let mut doc = html::parse(r#"<link rel="stylesheet" href="a.css"><body></body>"#);
+        let link = find_by_tag(&doc, doc.root(), "link").unwrap();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&requests);
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(move |url| {
+            let mut log = seen.borrow_mut();
+            log.push(url.to_owned());
+            (log.len() > 1).then(|| ("body { color: red }".into(), "text/css".into()))
+        });
+        let mut cache = LinkedCss::default();
+        let mut count = |doc: &dom::Document, base: &str| {
+            collect_author_sheets(doc, &fetcher, base, &mut cache).len()
+        };
+        let base = "https://x/";
+        assert_eq!(count(&doc, base), 0);
+        assert_eq!(count(&doc, base), 1);
+        let body = find_by_tag(&doc, doc.root(), "body").unwrap();
+        doc.append_element(body, "div");
+        assert_eq!(count(&doc, base), 1);
+        if let dom::NodeData::Element(e) = &mut doc.get_mut(link).data {
+            e.attrs.insert("href".into(), "b.css".into());
+        }
+        assert_eq!(count(&doc, base), 1);
+        assert_eq!(count(&doc, "https://y/"), 1);
+        if let dom::NodeData::Element(e) = &mut doc.get_mut(link).data {
+            e.attrs.insert("disabled".into(), String::new());
+        }
+        assert_eq!(count(&doc, "https://y/"), 0);
+        if let dom::NodeData::Element(e) = &mut doc.get_mut(link).data {
+            e.attrs.shift_remove("disabled");
+        }
+        assert_eq!(count(&doc, "https://y/"), 1);
+        assert_eq!(
+            &*requests.borrow(),
+            &[
+                "https://x/a.css",
+                "https://x/a.css",
+                "https://x/b.css",
+                "https://y/b.css",
+                "https://y/b.css"
+            ]
+        );
+    }
+
+    #[test]
     fn linked_stylesheet_cascade_fetches_relative_href_against_document_base() {
         let doc = html::parse(
             r#"<html><head><base href="../assets/"><link rel="stylesheet" href="app.css"></head>
@@ -2720,7 +2825,12 @@ mod tests {
                 )
             })
         });
-        let sheets = collect_author_sheets(&doc, &fetcher, "https://example.test/demo/index.html");
+        let sheets = collect_author_sheets(
+            &doc,
+            &fetcher,
+            "https://example.test/demo/index.html",
+            &mut LinkedCss::default(),
+        );
         let styles = style::cascade(&doc, &sheets);
         let app = find_by_tag(&doc, doc.root(), "div").unwrap();
         assert_eq!(styles[&app].position, style::Position::Relative);

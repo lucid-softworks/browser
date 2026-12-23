@@ -15,7 +15,7 @@ pub(crate) fn with_computed_style<R>(
         let fresh = matches!(&*cache, Some((v, _)) if *v == version);
         if !fresh {
             let doc = state.doc.borrow();
-            let sheets = collect_author_sheets(&doc, &state.fetcher, &state.page_url.borrow());
+            let sheets = state.author_sheets(&doc);
             let map = style::cascade(&doc, &sheets);
             *cache = Some((version, map));
         }
@@ -219,7 +219,7 @@ pub(crate) fn with_cascade_map<R>(
         let fresh = matches!(&*cache, Some((v, _)) if *v == version);
         if !fresh {
             let doc = state.doc.borrow();
-            let sheets = collect_author_sheets(&doc, &state.fetcher, &state.page_url.borrow());
+            let sheets = state.author_sheets(&doc);
             let map = style::cascade(&doc, &sheets);
             *cache = Some((version, map));
         }
@@ -251,7 +251,7 @@ pub(crate) fn with_pseudo_style<R>(
         let fresh = matches!(&*cache, Some((v, _)) if *v == version);
         if !fresh {
             let doc = state.doc.borrow();
-            let sheets = collect_author_sheets(&doc, &state.fetcher, &state.page_url.borrow());
+            let sheets = state.author_sheets(&doc);
             let map = style::cascade(&doc, &sheets);
             *cache = Some((version, map));
         }
@@ -264,7 +264,7 @@ pub(crate) fn with_pseudo_style<R>(
     let doc = state.doc.borrow();
     let element_style = map.get(&id);
     let pseudo = element_style.and_then(|es| {
-        let sheets = collect_author_sheets(&doc, &state.fetcher, &state.page_url.borrow());
+        let sheets = state.author_sheets(&doc);
         style::compute_pseudo_style(&doc, &sheets, id, es, pseudo_key)
     });
     f(pseudo.as_ref())

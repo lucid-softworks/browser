@@ -388,11 +388,14 @@ pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
     }
 }
 
+pub(crate) type LinkedCss = HashMap<dom::NodeId, (String, Rc<str>)>;
+
 /// Collect applicable inline and linked author stylesheets in document order, preserving bases.
 pub(crate) fn collect_author_sheets(
     doc: &dom::Document,
     fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
     page_url: &str,
+    linked: &mut LinkedCss,
 ) -> Vec<css::Stylesheet> {
     // Resolve the document base URL (honoring `<base href>`) and publish it so the cascade resolves
     // relative `url(...)` in inline `style=""` attributes (which have no stylesheet of their own).
@@ -409,7 +412,7 @@ pub(crate) fn collect_author_sheets(
     struct SheetEntry {
         title: Option<String>,
         alternate: bool,
-        css: String,
+        css: Rc<str>,
         seq: usize,
         base: String,
     }
@@ -417,7 +420,7 @@ pub(crate) fn collect_author_sheets(
         doc: &dom::Document,
         id: dom::NodeId,
         out: &mut Vec<SheetEntry>,
-        fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
+        load: &mut impl FnMut(dom::NodeId, &str) -> Option<Rc<str>>,
         doc_base: &str,
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
@@ -433,7 +436,7 @@ pub(crate) fn collect_author_sheets(
                 out.push(SheetEntry {
                     title: e.attrs.get("title").cloned(),
                     alternate: false,
-                    css: text_content(doc, id),
+                    css: text_content(doc, id).into(),
                     seq: id.0,
                     base,
                 });
@@ -456,7 +459,7 @@ pub(crate) fn collect_author_sheets(
                 if is_stylesheet && !disabled {
                     if let Some(href) = e.attrs.get("href") {
                         let resolved = join_url(doc_base, href);
-                        if let Some(css) = fetch_link_css(&resolved, fetcher) {
+                        if let Some(css) = load(id, &resolved) {
                             // The link sheet's rules resolve against the link's own (absolute) URL.
                             out.push(SheetEntry {
                                 title: e.attrs.get("title").cloned(),
@@ -472,11 +475,22 @@ pub(crate) fn collect_author_sheets(
             }
         }
         for &child in &doc.get(id).children {
-            walk(doc, child, out, fetcher, doc_base);
+            walk(doc, child, out, load, doc_base);
         }
     }
     let mut entries: Vec<SheetEntry> = Vec::new();
-    walk(doc, doc.root(), &mut entries, fetcher, &doc_base);
+    // Rebuild the active set so removed or disabled links release their bodies.
+    // A different document base or href must load the newly resolved URL.
+    let mut previous = std::mem::take(linked);
+    let mut load = |id: dom::NodeId, url: &str| {
+        let css = match previous.remove(&id) {
+            Some((old_url, css)) if old_url == url => css,
+            _ => Rc::from(fetch_link_css(url, fetcher)?),
+        };
+        linked.insert(id, (url.to_owned(), Rc::clone(&css)));
+        Some(css)
+    };
+    walk(doc, doc.root(), &mut entries, &mut load, &doc_base);
 
     // The "preferred style sheet set" name: the title of the first non-alternate sheet with a
     // non-empty title. Sheets with no/empty title are persistent (always apply); a non-empty title
