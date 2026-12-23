@@ -715,6 +715,41 @@ mod tests {
     }
 
     #[test]
+    fn import_upgrades_custom_elements_before_property_assignment() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const events = [];
+            class Label extends HTMLElement {
+                constructor() { super(); events.push("new"); }
+                set label(value) { this.textContent = value; events.push("setter"); }
+                connectedCallback() { events.push("connected"); }
+            }
+            customElements.define("x-label", Label);
+            const t = document.createElement("template");
+            t.innerHTML = "<div><x-label></x-label><template><x-label></x-label></template></div>";
+            const original = t.content.querySelector("x-label");
+            const fragment = document.importNode(t.content, true);
+            const label = fragment.querySelector("x-label");
+            events.push(label instanceof Label, original instanceof Label);
+            label.label = "Hello";
+            events.push(label.textContent);
+            document.body.appendChild(fragment);
+            events.push(document.importNode(original, false) instanceof Label);
+            events.join("|")
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("new|true|false|setter|Hello|connected|new|true")
+        );
+    }
+
+    #[test]
     fn custom_elements_upgrade_unwrapped_clone_descendants_on_connection() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
