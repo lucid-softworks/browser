@@ -359,6 +359,21 @@ mod tests {
     }
 
     #[test]
+    fn location_reload_requests_current_url_without_appending_history() {
+        let mut e = load_rendered(
+            "<body><script>window.ready = true</script></body>",
+            "browser_location_reload.html",
+            320,
+            200,
+        );
+        let url = e.console_eval("location.href");
+        assert_eq!(e.take_navigation_request(), None);
+        assert_eq!(e.console_eval("location.reload(); location.href"), url);
+        assert_eq!(e.take_navigation_request(), Some((url, true)));
+        assert_eq!(e.take_navigation_request(), None);
+    }
+
+    #[test]
     fn fragment_navigation_compares_normalized_urls() {
         assert!(Engine::is_fragment_navigation(
             r"file://C:\Users\runneradmin\Temp\page.html",
@@ -759,6 +774,12 @@ mod tests {
             )),
             "140,0,0"
         );
+        assert_eq!(
+            e.console_eval(&format!(
+                "target.scrollIntoView({{block:'nearest',container:'nearest'}});{offsets}"
+            )),
+            "140,0,0"
+        );
         e.render();
         assert_eq!(
             e.console_eval(&format!("target.scrollIntoView(false);{offsets}")),
@@ -879,9 +900,12 @@ mod tests {
         let measure = "[target.offsetLeft,target.offsetTop,target.getBoundingClientRect().left,target.getBoundingClientRect().top].join()";
         assert_eq!(e.console_eval(measure), "0,100,2,102");
         e.console_eval("outer.scrollTo(5,10);panel.scrollTo(10,20);inner.scrollTo(20,30)");
+        assert_eq!(e.console_eval(measure), "0,100,-33,42");
+        assert_eq!(e.console_eval("target.getClientRects()[0].top"), "42");
         e.render();
         assert_eq!(e.console_eval(measure), "0,100,-33,42");
         e.console_eval("outer.scrollTo(0,0);panel.scrollTo(0,0);inner.scrollTo(0,0)");
+        assert_eq!(e.console_eval(measure), "0,100,2,102");
         e.render();
         assert_eq!(e.console_eval(measure), "0,100,2,102");
     }
@@ -1350,6 +1374,39 @@ mod tests {
             (0x1e, 0x1e, 0x1e)
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn script_focus_reveals_controls_and_routes_keyboard_input() {
+        let mut e = load_rendered(
+            r#"<body>
+          <div id="panel" style="height:60px;overflow:auto">
+            <div style="height:180px"></div><button id="action">Option</button>
+          </div>
+          <input id="field"><button disabled id="blocked">Disabled</button>
+          <script>
+            var log = [];
+            for (const type of ['focus','focusin','blur','focusout']) {
+                action.addEventListener(type, e => log.push(type));
+            }
+          </script></body>"#,
+            "browser_script_focus.html",
+            300,
+            200,
+        );
+        assert_eq!(e.console_eval("action.focus({preventScroll:true});action.focus();blocked.focus();[document.activeElement.id,panel.scrollTop,log].join()"), "action,0,focus,focusin");
+        assert_eq!(
+            e.console_eval("action.blur();[document.activeElement===document.body,log].join()"),
+            "true,focus,focusin,blur,focusout"
+        );
+        assert_eq!(e.console_eval("action.focus();panel.scrollTop>0"), "true");
+        e.console_eval("field.focus()");
+        assert!(e.has_text_focus());
+        assert!(e.dispatch_key("a", "KeyA"));
+        assert_eq!(e.console_eval("field.value"), "a");
+        e.console_eval("field.blur()");
+        assert!(!e.has_text_focus());
+        assert!(!e.dispatch_key("b", "KeyB"));
     }
 
     #[test]

@@ -12,6 +12,22 @@
   // scroll offsets were explicitly set, not a wrapper for every node in a large static page.
   var scrolledElementIds = new Set();
 
+  // Supply the current scroll translation, including clamping after layout changes.
+  // The layout snapshot already includes any movement applied at the last paint.
+  function clientRect(id) {
+    if (!scrolledElementIds.size) { return __rect(id); }
+    var x = 0, y = 0;
+    for (var p = __parent(id); p >= 0; p = __parent(p)) {
+      if (!scrolledElementIds.has(p)) { continue; }
+      var scroller = globalThis.__cachedNode(p);
+      if (scroller) {
+        x += scroller.scrollLeft;
+        y += scroller.scrollTop;
+      }
+    }
+    return __rect(id, x, y);
+  }
+
   // --- legacy / missing language polyfills the host engine lacks ---------------------------
   // String.prototype.substr (deprecated but heavily used by real-world minified code, e.g.
   // google's URL-encoding helpers). Without it `"x".substr(1)` throws "not a callable function".
@@ -503,7 +519,8 @@
   var location = {
     assign: function (url) { __setLocationHref(url); },
     replace: function (url) { __setLocationHref(url, true); },
-    reload: fn,
+    // Reload the current document through the host without adding a history entry.
+    reload: function () { __setLocationHref(locationState.href, true); },
     toString: function () { return locationState.href; }
   };
   __syncLocation(parts);
@@ -693,12 +710,47 @@
     if (first > 0 && last > 0) { return Math.min(first, last); }
     return 0;
   }
+  function changeElementFocus(next) {
+    var oldId = __focusedNode();
+    var old = oldId >= 0 ? __nodeFor(oldId) : null;
+    if (old === next) { return; }
+    function fire(el, type, bubbles, related) {
+      el.dispatchEvent(new globalThis.FocusEvent(type, { bubbles: bubbles, composed: true, relatedTarget: related }));
+    }
+    if (old) {
+      __setFocusedNode(-1);
+      fire(old, "blur", false, next);
+      fire(old, "focusout", true, next);
+    }
+    // A blur handler may have focused another control or removed the target.
+    if (!next || __focusedNode() >= 0 || !next.isConnected) { return; }
+    __setFocusedNode(next.__node);
+    fire(next, "focus", false, old);
+    if (__focusedNode() === next.__node) { fire(next, "focusin", true, old); }
+  }
+  function focusElement(options) {
+    if (!this.isConnected || this.__node === __focusedNode()) { return; }
+    var tag = this.localName;
+    if (/^(button|input|select|textarea)$/.test(tag) && this.disabled) { return; }
+    if (tag === "input" && this.type === "hidden") { return; }
+    if (!this.hasAttribute("tabindex") && !/^(button|input|select|textarea|summary|iframe)$/.test(tag)
+        && !(tag === "a" && this.hasAttribute("href"))
+        && !(this.hasAttribute("contenteditable") && this.getAttribute("contenteditable") !== "false")) { return; }
+    if (this.closest("[inert]") || !this.getClientRects().length || getComputedStyle(this).visibility === "hidden") { return; }
+    changeElementFocus(this);
+    if (__focusedNode() === this.__node && !(options && options.preventScroll)) {
+      scrollElementIntoView.call(this, { block: "nearest", inline: "nearest" });
+    }
+  }
+  function blurElement() {
+    if (__focusedNode() === this.__node) { changeElementFocus(null); }
+  }
   function scrollElementIntoView(options) {
     if (!this.isConnected || !this.getClientRects().length) { return; }
     var block = options === false ? "end" : (options && options.block) || "start";
     var inline = (options && options.inline) || "nearest";
     var rect = this.getBoundingClientRect(), x = rect.left, y = rect.top;
-    // Rectangles are updated at paint. Carry the actual clamped movement up
+    // Carry the actual clamped movement of this initial rectangle up
     // the ancestor chain so outer containers align the newly revealed box.
     for (var el = this; el && el !== document.documentElement; el = el.parentElement) {
       var style = getComputedStyle(el);
@@ -6537,7 +6589,7 @@
     // to the zero-rect (so they don't throw). toJSON returns the plain rect (DOMRect semantics).
     def(el, "getBoundingClientRect", function () {
       var id = this.__node;
-      var r = (typeof id === "number") ? __rect(id) : null;
+      var r = (typeof id === "number") ? clientRect(id) : null;
       if (!r) { return makeRect(); }
       r.toJSON = function () { return this; };
       return r;
@@ -6561,7 +6613,7 @@
     });
     def(el, "getClientRects", function () {
       var id = this.__node;
-      var r = (typeof id === "number") ? __rect(id) : null;
+      var r = (typeof id === "number") ? clientRect(id) : null;
       if (!r) { return []; }
       r.toJSON = function () { return this; };
       return [r];
@@ -6692,8 +6744,8 @@
       }
     }
     if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", scrollElementIntoView); }
-    if (typeof el.focus !== "function") { def(el, "focus", fn); }
-    if (typeof el.blur !== "function") { def(el, "blur", fn); }
+    if (typeof el.focus !== "function") { def(el, "focus", focusElement); }
+    if (typeof el.blur !== "function") { def(el, "blur", blurElement); }
     if (typeof el.click !== "function") {
       def(el, "click", function () {
         if (this.hasAttribute && this.hasAttribute("disabled")) { return; }
@@ -7748,7 +7800,7 @@
   if (!("activeElement" in document)) { Object.defineProperty(document, "activeElement", { get: function () {
     try {
       var id = typeof __focusedNode === "function" ? __focusedNode() : -1;
-      return id >= 0 && (!globalThis.top || globalThis.top === globalThis) ? canon(__wrapNode(id)) : document.body;
+      return id >= 0 ? __nodeFor(id) : document.body;
     } catch (e) { return null; }
   }, enumerable: true, configurable: true }); }
   if (!("visibilityState" in document)) { document.visibilityState = "visible"; }
@@ -15760,8 +15812,16 @@
   });
 
   // --- key input handler (driven from Rust on physical key presses) -------------------------
-  // Fire keydown, mutate the focused text field's value (firing input), then keyup. Returns
-  // nothing; the caller reads back the updated DOM snapshot. Text-like <input>/<textarea> only.
+  // Reuse mouse activation so click cancellation and form defaults follow the
+  // same path as pointer input. A handler may disable or remove the button.
+  function activateKeyButton(el, nodeId) {
+    var tag = __activationTag(el);
+    if (tag !== "button" && !(tag === "input" && /^(button|submit|reset|image)$/.test(__activationType(el)))) { return; }
+    if (el.isConnected && !el.hasAttribute("disabled")) {
+      __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
+    }
+  }
+  // The host passes cancellation forward between each phase of the key press.
   var textInputTypes = { text: 1, search: 1, email: 1, url: 1, tel: 1, password: 1, number: 1, "": 1 };
   def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed) {
     var el = null;
@@ -15791,6 +15851,7 @@
     if (phase === "keypress") { return allowMutation; }
 
     if ((!phase || phase === "default") && allowMutation) {
+      if (key === "Enter") { activateKeyButton(el, nodeId); }
       var tag = "";
       try { tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : ""; } catch (e2) {}
       var isTextarea = tag === "textarea";
@@ -15842,8 +15903,11 @@
       }
     }
 
-    // keyup always fires.
-    if (!phase || phase === "keyup") { __dispatchSyntheticEvent(nodeId, "keyup", keyProps); }
+    // Space activates on release, after keyup handlers have had a chance to cancel.
+    if (!phase || phase === "keyup") {
+      var released = __dispatchSyntheticEvent(nodeId, "keyup", keyProps);
+      if (key === " " && released && allowMutation) { activateKeyButton(el, nodeId); }
+    }
     return allowMutation;
   });
 
