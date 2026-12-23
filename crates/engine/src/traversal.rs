@@ -25,8 +25,14 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         }
     }
 
-    fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
-        px * 1.3
+    fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .web_face(family)
+        .unwrap_or(self.font)
+        .normal_line_height(px)
     }
 }
 
