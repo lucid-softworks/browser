@@ -364,7 +364,12 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
             });
         })
         .on_wheel(|s: &mut Browser, event, tx| {
-            s.send(Command::Scroll(-event.dy * s.environment.get().0));
+            let scale = s.environment.get().0;
+            s.send(Command::Wheel {
+                x: event.x * scale,
+                y: event.y * scale,
+                dy: -event.dy * scale,
+            });
             tx.live_only();
             true
         })

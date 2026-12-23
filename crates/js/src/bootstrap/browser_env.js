@@ -6866,6 +6866,20 @@
       if (!("scrollTop" in el)) { el.scrollTop = 0; }
       if (!("scrollLeft" in el)) { el.scrollLeft = 0; }
     }
+    if (typeof globalThis.__scrollElements !== "function") {
+      globalThis.__scrollElements = function (ids, dy) {
+        for (var i = 0; i < ids.length; i++) {
+          var target = __nodeFor(ids[i]);
+          var before = target.scrollTop;
+          target.scrollTop = before + dy;
+          if (target.scrollTop !== before) {
+            target.dispatchEvent(new Event("scroll"));
+            return true;
+          }
+        }
+        return false;
+      };
+    }
     // Called by the engine between layout and paint. Include zero-valued entries once an element
     // has been scrolled so resetting scrollTop/Left translates its subtree back to the origin.
     if (typeof globalThis.__elementScrollOffsets !== "function") {

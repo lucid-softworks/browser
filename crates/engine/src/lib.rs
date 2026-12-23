@@ -667,6 +667,34 @@ mod tests {
     }
 
     #[test]
+    fn wheel_scroll_chains_at_container_limits() {
+        let mut e = load_rendered(
+            r#"<html><body style="margin:0">
+          <div id="box" style="width:100px;height:50px;overflow:auto">
+            <div style="height:150px"></div>
+          </div>
+          <div style="height:1000px"></div>
+          <script>box.addEventListener('scroll',function(){document.body.dataset.scrolled=box.scrollTop})</script>
+        </body></html>"#,
+            "browser_wheel_scroll.html",
+            300,
+            200,
+        );
+        e.scroll_at(10., 20., 80.);
+        assert_eq!(e.body_attr("data-scrolled").as_deref(), Some("80"));
+        e.scroll_at(10., 20., 1000.);
+        e.render();
+        assert_eq!(e.body_attr("data-scrolled").as_deref(), Some("100"));
+        assert_eq!(e.scroll_y, 0.);
+        e.scroll_at(10., 20., 10.);
+        assert_eq!(e.scroll_y, 10.);
+        e.scroll_at(10., 20., -30.);
+        assert_eq!(e.body_attr("data-scrolled").as_deref(), Some("70"));
+        e.scroll_at(200., 20., 20.);
+        assert_eq!(e.scroll_y, 30.);
+    }
+
+    #[test]
     fn nested_scroll_container_clamps_and_translates_content() {
         let html = r#"<html><body style="margin:0">
           <div id="box" style="width:100px;height:50px;overflow:auto">
