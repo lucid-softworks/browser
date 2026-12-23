@@ -2105,7 +2105,12 @@ pub(crate) fn draw_text_spaced(
         return x + width;
     }
     let mut pen = x;
+    let mut prev = None;
     for ch in text.chars() {
+        if let Some(left) = prev {
+            pen += font.kerning(left, ch, px);
+        }
+        prev = Some(ch);
         if let Some(g) = font.rasterize(ch, px) {
             draw(pen, baseline_y, &g);
             pen += g.advance;
