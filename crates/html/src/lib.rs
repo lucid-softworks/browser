@@ -883,6 +883,16 @@ impl<'a> Parser<'a> {
                 );
                 self.close_p_in_button_scope();
             }
+            // Cell and row end tags are optional. Stop at the current table
+            // so starting a nested row cannot close its enclosing cell.
+            "td" | "th" => self.close_to(
+                &["td", "th"],
+                &["tr", "thead", "tbody", "tfoot", "table", "template", "html"],
+            ),
+            "tr" => self.close_to(
+                &["tr"],
+                &["thead", "tbody", "tfoot", "table", "template", "html"],
+            ),
             "option" | "optgroup" => {
                 if self.open.last().map(|&n| self.tag_of(n)) == Some("option") {
                     self.open.pop();
@@ -1874,6 +1884,27 @@ mod tests {
             text_of(&doc, children(&doc, pt)[0]),
             Some("<p>not</p> markup")
         );
+    }
+
+    #[test]
+    fn omitted_table_end_tags_close_cells_and_rows_in_the_nearest_table() {
+        let doc = parse(
+            "<table><tr><th>A<td><b>B<td>C<tr><td><table><tr><td>D<td>E</table><td>F</table>",
+        );
+        let table = children(&doc, body_of(&doc))[0];
+        let rows = children(&doc, table);
+        assert_eq!(rows.len(), 2);
+        let first = children(&doc, rows[0]);
+        assert_eq!(first.len(), 3);
+        assert_eq!(tag_of(&doc, first[0]), "th");
+        assert_eq!(tag_of(&doc, first[1]), "td");
+        let second = children(&doc, rows[1]);
+        assert_eq!(second.len(), 2);
+        let nested = children(&doc, second[0])[0];
+        assert_eq!(tag_of(&doc, nested), "table");
+        let inner_row = children(&doc, nested)[0];
+        assert_eq!(children(&doc, inner_row).len(), 2);
+        assert_eq!(text_of(&doc, children(&doc, second[1])[0]), Some("F"));
     }
 
     #[test]
