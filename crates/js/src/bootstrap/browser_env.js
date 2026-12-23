@@ -6731,7 +6731,20 @@
         return this.scroll(this.scrollLeft + (Number(x) || 0), this.scrollTop + (Number(y) || 0));
       });
     }
-    if (typeof el.checkVisibility !== "function") { def(el, "checkVisibility", function () { return true; }); }
+    if (typeof el.checkVisibility !== "function") { def(el, "checkVisibility", function (options) {
+      // CSSOM View tests for a box, even if it is empty or outside the viewport.
+      if (!this.isConnected || !__rect(this.__node)) { return false; }
+      var opacity = options && (options.opacityProperty || options.checkOpacity);
+      var visibility = options && (options.visibilityProperty || options.checkVisibilityCSS);
+      if (visibility && __computedStyleProp(this.__node, "visibility", "") !== "visible") { return false; }
+      for (var current = this; current; current = current.assignedSlot || current.parentElement ||
+          (current.parentNode && current.parentNode.nodeType === 11 && current.parentNode.host)) {
+        // A hidden content subtree still has a box for its own container.
+        if (current !== this && __computedStyleProp(current.__node, "content-visibility", "") === "hidden") { return false; }
+        if (opacity && __computedStyleProp(current.__node, "opacity", "") === "0") { return false; }
+      }
+      return true;
+    }); }
     // Popover API: maintain open state, toggle events, and actual layout visibility. The painter's
     // ordinary document order is used for now; top-layer stacking/focus dismissal remain separate
     // rendering concerns rather than inert API calls.
