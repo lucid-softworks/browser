@@ -667,6 +667,74 @@ mod tests {
     }
 
     #[test]
+    fn scroll_into_view_reveals_target_through_nested_scrollports() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+          <div id="outer" style="width:140px;height:100px;overflow:auto">
+            <div style="height:120px"></div>
+            <div id="inner" style="width:120px;height:60px;overflow:auto">
+              <div style="height:180px"></div>
+              <div id="target" style="height:20px;width:200px"></div>
+              <div style="height:80px"></div>
+            </div>
+          </div></body>"#,
+            "browser_nested_reveal.html",
+            300,
+            200,
+        );
+        let offsets = "[inner.scrollTop,outer.scrollTop,inner.scrollLeft].join()";
+        assert_eq!(
+            e.console_eval(&format!(
+                "target.scrollIntoView({{block:'nearest',container:'nearest'}});{offsets}"
+            )),
+            "140,0,0"
+        );
+        e.render();
+        assert_eq!(
+            e.console_eval(&format!("target.scrollIntoView(false);{offsets}")),
+            "140,80,0"
+        );
+        e.render();
+        assert_eq!(
+            e.console_eval("target.getBoundingClientRect().bottom"),
+            "100"
+        );
+        assert_eq!(e.console_eval(&format!("target.scrollIntoView({{block:'center',inline:'end',container:'nearest'}});{offsets}")), "160,80,80");
+        e.render();
+        assert_eq!(
+            e.console_eval("target.scrollIntoView();inner.scrollTop"),
+            "180"
+        );
+    }
+
+    #[test]
+    fn scroll_into_view_stops_at_fixed_dialog_and_skips_visible_target() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+          <div style="height:1000px"></div>
+          <div style="position:fixed;top:40px;left:0;width:140px">
+            <div id="panel" style="height:60px;overflow:auto">
+              <div style="height:180px"></div>
+              <div id="action" style="height:20px"></div>
+            </div>
+          </div></body>"#,
+            "browser_fixed_reveal.html",
+            300,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("action.scrollIntoView();panel.scrollTop"),
+            "140"
+        );
+        e.render();
+        assert_eq!(e.scroll_y, 0.);
+        assert_eq!(
+            e.console_eval("action.scrollIntoView({block:'nearest'});panel.scrollTop"),
+            "140"
+        );
+    }
+
+    #[test]
     fn wheel_scroll_chains_at_container_limits() {
         let mut e = load_rendered(
             r#"<html><body style="margin:0">
