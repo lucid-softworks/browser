@@ -3721,6 +3721,30 @@ mod tests {
     }
 
     #[test]
+    fn pair_kerning_matches_painted_advance() {
+        use layout::TextMeasurer;
+        let Some(font) = SystemFont::load() else {
+            return;
+        };
+        let faces = HashMap::new();
+        let m = FontMeasurer {
+            font: &font,
+            faces: &faces,
+        };
+        let run = Fonts {
+            system: &font,
+            faces: &faces,
+        }
+        .pick(None, 400.);
+        let mut fb = Framebuffer::new(120, 50);
+        let expected =
+            font.advance('A', 24.) + font.advance('V', 24.) + font.kerning('A', 'V', 24.);
+        let end = draw_run(&mut fb, &run, "AV", 0., 30., 24., Color::BLACK, false, 1.);
+        assert!((m.text_width("AV", 24., 400., None) - expected).abs() < 0.01);
+        assert!((end - expected - 2.).abs() < 0.01);
+    }
+
+    #[test]
     fn synthetic_bold_measurement_matches_painted_advance() {
         use layout::TextMeasurer;
         let font = SystemFont::from_bytes(

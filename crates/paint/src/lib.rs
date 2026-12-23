@@ -307,6 +307,11 @@ pub struct GlyphBitmap {
 /// Abstraction over whatever turns text into pixels. Today this is backed by a reused
 /// crate; the eventual all-Rust rewrite swaps the implementation, not the callers.
 pub trait GlyphRasterizer {
+    /// Horizontal adjustment before the second glyph of an unshaped pair.
+    fn kerning(&self, _left: char, _right: char, _px: f32) -> f32 {
+        0.
+    }
+
     /// Shape a supported run and return its width. When painting, emit glyphs at
     /// offsets from the run's left baseline. Measurement needs no bitmaps.
     fn shape_run(

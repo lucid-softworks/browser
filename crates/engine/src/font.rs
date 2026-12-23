@@ -297,6 +297,14 @@ impl SystemFont {
 }
 
 impl GlyphRasterizer for SystemFont {
+    fn kerning(&self, left: char, right: char, px: f32) -> f32 {
+        let face = self.font_for(left);
+        if face.variable.is_some() || !std::ptr::eq(face, self.font_for(right)) {
+            return 0.;
+        }
+        face.base.horizontal_kern(left, right, px).unwrap_or(0.)
+    }
+
     fn shape_run(
         &self,
         text: &str,
@@ -359,6 +367,10 @@ impl RunFont<'_> {
 }
 
 impl GlyphRasterizer for RunFont<'_> {
+    fn kerning(&self, left: char, right: char, px: f32) -> f32 {
+        self.fallback.kerning(left, right, px)
+    }
+
     fn shape_run(
         &self,
         text: &str,
