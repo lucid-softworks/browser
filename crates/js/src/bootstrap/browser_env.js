@@ -6233,7 +6233,11 @@
                   var t = this.textContent;
                   return t == null ? "" : String(t);
                 },
-                set: function (v) { __setAttr(node, "value", String(v == null ? "" : v)); },
+                set: function (v) {
+                  var value = String(v == null ? "" : v), changed = value !== this.value;
+                  __setAttr(node, "value", value);
+                  if (changed) { setTextRange(this, value.length, value.length); }
+                },
                 configurable: true, enumerable: true
               });
             } else if (__formTag === "select") {
@@ -6305,11 +6309,22 @@
                   var type = String(__getAttr(node, "type") || "text").toLowerCase();
                   if (/^(hidden|submit|image|reset|button|checkbox|radio)$/.test(type)) {
                     __setAttr(node, "value", String(v == null ? "" : v));
-                  } else { __setInputValue(node, String(v == null ? "" : v)); }
+                  } else {
+                    var value = String(v == null ? "" : v), changed = value !== __inputValue(node);
+                    __setInputValue(node, value);
+                    if (changed && /^(text|search|url|tel|password)$/.test(type)) {
+                      setTextRange(this, value.length, value.length);
+                    }
+                  }
                 },
                 configurable: true, enumerable: true
               });
             }
+          }
+          if (!__hasValue && (__formTag === "textarea" || (__formTag === "input" &&
+              /^(text|search|url|tel|password)$/i.test(__getAttr(node, "type") || "text")))) {
+            var initialCaret = String(el.value || "").length;
+            setTextRange(el, initialCaret, initialCaret);
           }
           // <option>.value reflects its `value` attribute, falling back to text content;
           // <option>.selected reflects the `selected` attribute.
@@ -6915,8 +6930,11 @@
     // right ones in practice.
     if (typeof el.stepUp !== "function") { def(el, "stepUp", function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v + s * (n == null ? 1 : n)); }); }
     if (typeof el.stepDown !== "function") { def(el, "stepDown", function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v - s * (n == null ? 1 : n)); }); }
-    if (typeof el.setSelectionRange !== "function") { def(el, "setSelectionRange", function (start, end, dir) { def(this, "selectionStart", start | 0); def(this, "selectionEnd", end | 0); def(this, "selectionDirection", dir || "none"); }); }
-    if (typeof el.select !== "function") { def(el, "select", function () { var v = this.value == null ? "" : String(this.value); def(this, "selectionStart", 0); def(this, "selectionEnd", v.length); }); }
+    if (typeof el.setSelectionRange !== "function") { def(el, "setSelectionRange", function (start, end, dir) {
+      end = Math.min(end >>> 0, String(this.value || "").length);
+      setTextRange(this, Math.min(start >>> 0, end), end, dir);
+    }); }
+    if (typeof el.select !== "function") { def(el, "select", function () { setTextRange(this, 0, String(this.value || "").length); }); }
     if (typeof el.submit !== "function") { def(el, "submit", function () {
       if (__activationTag(this) === "form") { __submitForm(this, null, false); }
     }); }
@@ -15824,6 +15842,18 @@
     }
   }
   // The host passes cancellation forward between each phase of the key press.
+  function setTextRange(el, start, end, direction) {
+    def(el, "selectionStart", start);
+    def(el, "selectionEnd", end);
+    def(el, "selectionDirection", direction === "forward" || direction === "backward" ? direction : "none");
+  }
+  // Selection offsets are UTF-16 indices. Avoid splitting a surrogate pair.
+  function adjacentCaret(value, pos, step) {
+    var next = Math.max(0, Math.min(value.length, pos + step));
+    if (value.charCodeAt(next - 1) >= 0xd800 && value.charCodeAt(next - 1) <= 0xdbff &&
+        value.charCodeAt(next) >= 0xdc00 && value.charCodeAt(next) <= 0xdfff) { next += step; }
+    return next;
+  }
   var textInputTypes = { text: 1, search: 1, email: 1, url: 1, tel: 1, password: 1, number: 1, "": 1 };
   def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed) {
     var el = null;
@@ -15870,21 +15900,22 @@
       if ((isTextInput || isTextarea) && !disabled && !readonly) {
         var cur = "";
         try { cur = el.value == null ? "" : String(el.value); } catch (e6) { cur = ""; }
-        var next = cur;
-        var mutated = false;
-        if (key === "Backspace") {
-          if (cur.length > 0) { next = cur.slice(0, -1); mutated = true; }
-          else { mutated = true; }
-        } else if (key === "Delete") {
-          // Simplified: drop the last char (no caret tracking).
-          if (cur.length > 0) { next = cur.slice(0, -1); mutated = true; }
-          else { mutated = true; }
-        } else if (key === "Enter") {
-          if (isTextarea) { next = cur + "\n"; mutated = true; }
-          // <input>: Enter submits; no value change here.
-        } else if (key.length === 1) {
-          next = cur + key; mutated = true;
+        var end = el.selectionEnd == null ? cur.length : Math.min(el.selectionEnd >>> 0, cur.length);
+        var start = el.selectionStart == null ? end : Math.min(el.selectionStart >>> 0, end);
+        var caret;
+        if (key === "ArrowLeft") { caret = start === end ? adjacentCaret(cur, start, -1) : start; }
+        if (key === "ArrowRight") { caret = start === end ? adjacentCaret(cur, end, 1) : end; }
+        if (key === "Home") { caret = isTextarea ? cur.slice(0, start).lastIndexOf("\n") + 1 : 0; }
+        if (key === "End") {
+          var lineEnd = isTextarea ? cur.indexOf("\n", end) : -1;
+          caret = lineEnd < 0 ? cur.length : lineEnd;
         }
+        if (caret !== undefined) { setTextRange(el, caret, caret); }
+        var insert = key.length === 1 ? key : key === "Enter" && isTextarea ? "\n" : "";
+        if (start === end && key === "Backspace") { start = adjacentCaret(cur, start, -1); }
+        if (start === end && key === "Delete") { end = adjacentCaret(cur, end, 1); }
+        var mutated = insert !== "" || ((key === "Backspace" || key === "Delete") && start !== end);
+        var next = mutated ? cur.slice(0, start) + insert + cur.slice(end) : cur;
         if (mutated) {
           var edit = {
             data: key.length === 1 ? key : null,
@@ -15899,6 +15930,7 @@
           try {
             if (isTextInput) { __setInputValue(nodeId, next); }
             else { __setAttr(nodeId, "value", next); }
+            setTextRange(el, start + insert.length, start + insert.length);
           } catch (e7) {}
           __dispatchSyntheticEvent(nodeId, "input", edit);
         }

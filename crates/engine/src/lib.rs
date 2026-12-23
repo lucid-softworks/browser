@@ -1498,6 +1498,43 @@ mod tests {
     }
 
     #[test]
+    fn text_edits_follow_the_caret_and_replace_selected_ranges() {
+        let mut e = load_rendered(
+            r#"<body><input id="query" type="search"><textarea id="area"></textarea>
+            <script>window.lastEdit = "";
+            document.addEventListener("input", e => {
+                const t = e.target;
+                lastEdit = [t.value, t.selectionStart, t.selectionEnd].join();
+            });</script></body>"#,
+            "browser_edit_selection.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("query.focus(); query.selectionStart"), "0");
+        for key in ["a", "b", "ArrowLeft", "x"] {
+            assert!(e.dispatch_key(key, key));
+        }
+        assert_eq!(e.console_eval("lastEdit"), "axb,2,2");
+        e.dispatch_key("Delete", "Delete");
+        assert_eq!(e.console_eval("lastEdit"), "ax,2,2");
+        e.console_eval("query.setSelectionRange(0, 1)");
+        e.dispatch_key("y", "KeyY");
+        assert_eq!(e.console_eval("lastEdit"), "yx,1,1");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("lastEdit"), "x,0,0");
+        e.console_eval("query.value='a😀b'");
+        e.dispatch_key("ArrowLeft", "ArrowLeft");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("lastEdit"), "ab,1,1");
+        e.console_eval("area.focus(); area.value='abc'; area.setSelectionRange(1,2)");
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(e.console_eval("lastEdit"), "a\nc,2,2");
+        e.console_eval("area.select()");
+        e.dispatch_key("Delete", "Delete");
+        assert_eq!(e.console_eval("lastEdit"), ",0,0");
+    }
+
+    #[test]
     fn clicking_checkbox_toggles_checked_and_fires_change() {
         let html = "<html><body>\
             <input id=c type=checkbox>\
