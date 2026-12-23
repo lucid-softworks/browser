@@ -193,6 +193,11 @@ impl Default for PaintStyle {
 }
 
 impl PaintStyle {
+    /// Test this box only. A descendant can override either inherited property.
+    pub fn accepts_pointer_events(&self) -> bool {
+        self.visible && !self.pointer_events_none
+    }
+
     /// The uniform corner radius (px); 0 when no `border-radius` is set (it lives in [`PaintExtras`]
     /// to keep the common `PaintStyle` small).
     pub fn border_radius_for(&self, width: f32, height: f32) -> f32 {

@@ -1000,6 +1000,10 @@ mod tests {
         let mut e = load_rendered(
             r#"<body style="margin:0">
             <div id="under" style="width:200px;height:80px"></div>
+            <div style="position:fixed;left:0;top:0;width:200px;height:80px;visibility:hidden">
+              <div id="scrim" style="width:200px;height:40px"></div>
+              <div id="shown" style="width:40px;height:40px;margin-left:100px;visibility:visible"></div>
+            </div>
             <div id="overlay" style="position:fixed;left:0;top:0;width:200px;height:80px;opacity:0;pointer-events:none">
               <div id="child" style="width:100px;height:40px"></div>
               <div id="active" style="width:100px;height:40px;pointer-events:auto"></div>
@@ -1022,9 +1026,14 @@ mod tests {
             e.console_eval("document.elementFromPoint(10,60).id"),
             "active"
         );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(110,60).id"),
+            "shown"
+        );
         for (x, y, expected) in [
             (10., 10., "under"),
             (10., 60., "active"),
+            (110., 60., "shown"),
             (160., 70., "under"),
         ] {
             e.render();
