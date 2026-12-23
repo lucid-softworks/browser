@@ -140,6 +140,10 @@ struct HostState {
     /// inline style on a probe element and immediately reads it back via `getComputedStyle`, so
     /// invalidate-on-mutation is essential for the read to reflect the write.
     dom_version: Cell<u64>,
+    /// Moves with every change that may alter the names `document` exposes: a subtree holding a
+    /// named iframe, embed, form, img or object came, went or moved, or one of those got another
+    /// `id` or `name`. `__documentNamedInvalidate` scans the document again only when it moved.
+    document_names_version: Cell<u64>,
     /// Cached cascade for `getComputedStyle`, tagged with the `dom_version` it was computed at.
     /// `None` until the first `getComputedStyle` call. Recomputed lazily when the tag != the current
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
@@ -260,6 +264,7 @@ impl HostState {
             mutations: RefCell::new(Vec::new()),
             observers_active: Cell::new(false),
             dom_version: Cell::new(0),
+            document_names_version: Cell::new(0),
             computed_cache: RefCell::new(None),
             layout_rects: RefCell::new(HashMap::new()),
             rects_dom_version: Cell::new(0),
@@ -280,6 +285,19 @@ impl HostState {
     /// every mutation primitive.
     fn bump_dom_version(&self) {
         self.dom_version.set(self.dom_version.get().wrapping_add(1));
+    }
+
+    fn bump_document_names(&self) {
+        self.document_names_version
+            .set(self.document_names_version.get().wrapping_add(1));
+    }
+
+    /// Note that the subtree at `id` is inserted, removed or replaced. Call it before children go
+    /// and after new ones arrive.
+    fn note_document_names(&self, id: dom::NodeId) {
+        if subtree_names_document(&self.doc.borrow(), id) {
+            self.bump_document_names();
+        }
     }
 
     /// Record a mutation if any `MutationObserver` is registered. Cheap no-op otherwise.
@@ -1350,6 +1368,135 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("root:true|same:true:false|move:true|vis:true|toggle:true|exec:false|anims:0|svt:function|sup256:true|supMd5:false|supAes:true|sel:hel")
+        );
+    }
+
+    #[test]
+    fn document_named_properties_track_only_relevant_mutations() {
+        // Named properties are recomputed only when a change touches an iframe, embed, form, img or
+        // object element. Unrelated inserts, removals and id changes must leave them intact, and
+        // relevant ones (nested, renamed, removed, via a fragment) must still update them.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var f = document.createElement("form"); f.setAttribute("name", "pay");
+                    document.body.appendChild(f);
+                    r.push("form:" + (document.pay === f));
+                    var d = document.createElement("div"); document.body.appendChild(d);
+                    r.push("keep:" + (document.pay === f));
+                    var box = document.createElement("div"), img = document.createElement("img");
+                    img.setAttribute("id", "logo"); box.appendChild(img); document.body.appendChild(box);
+                    r.push("nested:" + (document.logo === img));
+                    img.setAttribute("id", "mark");
+                    r.push("rename:" + (document.logo === undefined) + ":" + (document.mark === img));
+                    d.setAttribute("id", "plain");
+                    r.push("plain:" + (document.plain === undefined));
+                    document.body.removeChild(d);
+                    r.push("still:" + (document.pay === f) + ":" + (document.mark === img));
+                    box.remove();
+                    r.push("removed:" + (document.mark === undefined));
+                    document.body.removeChild(f);
+                    r.push("gone:" + (document.pay === undefined));
+                    var frag = document.createDocumentFragment(), o = document.createElement("object");
+                    o.setAttribute("name", "obj"); frag.appendChild(o); document.body.appendChild(frag);
+                    r.push("frag:" + (document.obj === o));
+                    var old = document.body.appendChild(document.createElement("span"));
+                    var e = document.createElement("embed"); e.setAttribute("name", "swap");
+                    document.body.replaceChild(e, old);
+                    r.push("replace:" + (document.swap === e));
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("form:true|keep:true|nested:true|rename:true:true|plain:true|still:true:true|removed:true|gone:true|frag:true|replace:true")
+        );
+    }
+
+    #[test]
+    fn replacing_children_drops_the_named_properties_they_gave() {
+        // The old children leave without an insertion of their own, so the replacement alone (a
+        // plain span, or nothing at all) must not decide whether document's names are read again.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var container = document.body.appendChild(document.createElement("div"));
+                    var f = document.createElement("form"); f.setAttribute("name", "pay");
+                    function put() { container.replaceChildren(f); return document.pay === f; }
+                    r.push("form:" + put());
+                    container.replaceChildren(document.createElement("span"));
+                    r.push("span:" + (document.pay === undefined));
+                    r.push("back:" + put());
+                    container.replaceChildren();
+                    r.push("empty:" + (document.pay === undefined));
+                    put(); f.replaceWith(document.createElement("span"));
+                    r.push("with:" + (document.pay === undefined));
+                    put(); f.replaceWith();
+                    r.push("without:" + (document.pay === undefined));
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("form:true|span:true|back:true|empty:true|with:true|without:true")
+        );
+    }
+
+    #[test]
+    fn document_named_properties_see_every_kind_of_change() {
+        // Markup, text and property setters write to the arena directly. The next insertion reads
+        // the names again after each of them, and only after those that concern a named element.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var box = document.body.appendChild(document.createElement("div"));
+                    function next() { document.body.appendChild(document.createElement("b")); }
+                    function step(label, change, want) {
+                      change(); next();
+                      var got = document.pay ? document.pay.tagName : "none";
+                      r.push(label + ":" + (got === want ? "ok" : got));
+                    }
+                    function markup() { box.innerHTML = "<p><img name=pay></p>"; }
+                    var kept;
+                    step("innerHTML", markup, "IMG");
+                    step("textContent", function () { box.textContent = "t"; }, "none");
+                    step("adjacent", function () { box.insertAdjacentHTML("beforeend", "<form id=pay></form>"); }, "FORM");
+                    step("innerText", function () { box.innerText = "t"; }, "none");
+                    step("again", markup, "IMG");
+                    step("outerText", function () { box.firstChild.firstChild.outerText = "t"; }, "none");
+                    step("setHTMLUnsafe", function () { box.setHTMLUnsafe("<object name=pay></object>"); }, "OBJECT");
+                    step("id", function () { box.innerHTML = "<form></form>"; box.firstChild.id = "pay"; }, "FORM");
+                    step("other id", function () { box.firstChild.id = "else"; }, "none");
+                    step("name", function () { box.firstChild.setAttributeNS(null, "name", "pay"); }, "FORM");
+                    step("no name", function () { box.firstChild.removeAttributeNS(null, "name"); }, "none");
+                    step("iframe id", function () { box.innerHTML = "<iframe id=pay></iframe>"; }, "none");
+                    step("adopted", function () { markup(); next(); kept = document.adoptNode(box.firstChild); }, "none");
+                    step("fragment", function () { var f = document.createDocumentFragment(); f.appendChild(kept); box.appendChild(f); }, "IMG");
+                    step("range", function () { var g = document.createRange(); g.selectNodeContents(box); g.deleteContents(); }, "none");
+
+                    var before = __documentNamesVersion();
+                    for (var i = 0; i < 50; i++) {
+                      var row = document.createElement("div"); row.id = "row" + i;
+                      row.innerHTML = "<img src=a.png><form></form><a name=pay>x</a>";
+                      box.appendChild(row);
+                    }
+                    box.replaceChildren();
+                    r.push("unnamed rows scan nothing:" + (__documentNamesVersion() === before));
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("innerHTML:ok|textContent:ok|adjacent:ok|innerText:ok|again:ok|outerText:ok|setHTMLUnsafe:ok|id:ok|other id:ok|name:ok|no name:ok|iframe id:ok|adopted:ok|fragment:ok|range:ok|unnamed rows scan nothing:true")
         );
     }
 

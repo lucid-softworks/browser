@@ -2141,7 +2141,13 @@
 
   var documentNamedCache = Object.create(null);
   var documentNamedInstalled = Object.create(null);
+  var documentNamesVersion = -1;
   def(globalThis, "__documentNamedInvalidate", function () {
+    // Only named iframe, embed, form, img and object elements matter here. The arena counts the
+    // changes that involve one, so every other change skips this scan of the whole document.
+    var version = __documentNamesVersion();
+    if (version === documentNamesVersion) { return; }
+    documentNamesVersion = version;
     documentNamedCache = Object.create(null);
     for (var name in documentNamedInstalled) {
       try {
