@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a crash, incorrect behavior, or regression in Browser.
+labels: [bug, help wanted]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. Reports are public, so remove secrets and private data.
+        Keep suspected security vulnerabilities and exploit details out of public issues.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the Browser version or commit, operating system, architecture, and build type.
+      placeholder: Browser 0.1.2, Linux x86-64, release build
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Share a public URL, minimal HTML file, or failing Web Platform Test and the steps to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed
+      description: Describe what happened. Screenshots, crash logs, or console output (F12) can help.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: Describe the correct behavior. For compatibility bugs, cite the reference browser and version or the relevant specification.
+    validations:
+      required: true

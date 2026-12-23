@@ -715,7 +715,7 @@ pub struct Fixup {
 }
 
 /// Turn user-typed address-bar text into a URL, the way a browser's "URL fixup" does — shared by
-/// every shell (Swift app, WebDriver, …) so address handling is identical across platforms:
+/// every shell (desktop app, WebDriver, …) so address handling is identical across platforms:
 ///   * schemeless input ("example.com", "localhost:8080/x") becomes `https://…`, recorded in
 ///     `https_defaulted` so the caller can fall back to http on a *connection* failure;
 ///   * input that already carries a scheme passes through untouched — including the authority-less
@@ -953,6 +953,8 @@ pub struct NetEntry {
     pub method: String,
     pub url: String,
     pub status: u16, // 0 = transport failure / no response
+    /// Stable diagnostic category only. Raw transport errors can contain request details.
+    pub error: Option<&'static str>,
     pub ok: bool,
     pub duration_ms: u64,
     pub size: usize,
@@ -1106,19 +1108,41 @@ fn request_streaming_core(
                 (200..300).contains(&m.status),
                 m.content_type.clone(),
             ),
-            Err(_) => (0u16, false, String::new()),
+            Err(err) => (err.status, false, String::new()),
         };
         record_net(NetEntry {
             method: method.to_ascii_uppercase(),
             url: url.to_string(),
             status,
+            error: result.as_ref().err().map(|err| err.category),
             ok,
             duration_ms: start.elapsed().as_millis() as u64,
             size: total,
             content_type: ct,
         });
     }
-    result
+    result.map_err(|err| err.message)
+}
+
+#[derive(Debug)]
+struct RequestFailure {
+    status: u16,
+    category: &'static str,
+    message: String,
+}
+
+fn transport_category(kind: ureq::ErrorKind) -> &'static str {
+    use ureq::ErrorKind::*;
+    match kind {
+        Dns => "dns",
+        InvalidUrl | UnknownScheme => "url",
+        ConnectionFailed => "connection",
+        TooManyRedirects => "redirect",
+        BadStatus | BadHeader => "protocol",
+        InvalidProxyUrl | ProxyConnect | ProxyUnauthorized => "proxy",
+        Io => "io",
+        _ => "transport",
+    }
 }
 
 /// Inner request implementation: handles `file://`, the disk cache, and the network send/retry
@@ -1131,7 +1155,7 @@ fn request_streaming_inner(
     headers: &[(String, String)],
     opts: RequestOpts,
     on_chunk: &mut dyn FnMut(&[u8]),
-) -> Result<ResponseMeta, String> {
+) -> Result<ResponseMeta, RequestFailure> {
     let method_uc = method.to_ascii_uppercase();
 
     // HSTS: force https for any http URL whose host is pinned (documents AND subresources), so a
@@ -1158,7 +1182,11 @@ fn request_streaming_inner(
     if let Some(path) = url.strip_prefix("file://") {
         // file:// is a local read; method/body/headers don't apply. A local read isn't
         // meaningfully chunked, so deliver the whole content in a single `on_chunk` call.
-        let resp = fetch_file(path, url)?;
+        let resp = fetch_file(path, url).map_err(|message| RequestFailure {
+            status: 0,
+            category: "file",
+            message,
+        })?;
         on_chunk(&resp.body);
         return Ok(ResponseMeta {
             status: resp.status,
@@ -1281,7 +1309,11 @@ fn request_streaming_inner(
                     std::thread::sleep(backoff(attempt));
                     continue;
                 }
-                return Err(format!("HTTP error status {code} for {url}"));
+                return Err(RequestFailure {
+                    status: code,
+                    category: "http",
+                    message: format!("HTTP error status {code} for {url}"),
+                });
             }
             // Transport/connection error (reset, timeout, DNS): a single quick retry only, so a
             // stalled resource can't multiply an 8s timeout into a minute-long page-load freeze.
@@ -1291,7 +1323,11 @@ fn request_streaming_inner(
                     std::thread::sleep(backoff(attempt));
                     continue;
                 }
-                return Err(format!("request failed: {e}"));
+                return Err(RequestFailure {
+                    status: 0,
+                    category: transport_category(e.kind()),
+                    message: format!("request failed: {e}"),
+                });
             }
         }
     };
@@ -1392,7 +1428,13 @@ fn request_streaming_inner(
             {
                 break;
             }
-            Err(e) => return Err(format!("failed to read body: {e}")),
+            Err(e) => {
+                return Err(RequestFailure {
+                    status,
+                    category: "body",
+                    message: format!("failed to read body: {e}"),
+                })
+            }
         };
         if n == 0 {
             break;
@@ -2056,6 +2098,53 @@ mod tests {
     }
 
     #[test]
+    fn network_log_distinguishes_dns_and_other_failures() {
+        assert_eq!(transport_category(ureq::ErrorKind::Dns), "dns");
+        assert_eq!(
+            transport_category(ureq::ErrorKind::ConnectionFailed),
+            "connection"
+        );
+        let url = format!(
+            "file:///missing-browser-log-test-{}/absent.css",
+            std::process::id()
+        );
+        assert!(fetch(&url).is_err());
+        let row = network_log().into_iter().find(|e| e.url == url).unwrap();
+        assert_eq!(row.error, Some("file"));
+        assert_eq!(row.status, 0);
+        assert!(!row.ok);
+    }
+
+    #[test]
+    fn rejected_http_status_is_not_logged_as_a_transport_failure() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/missing.css", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        assert!(fetch(&url).is_err());
+        let row = network_log().into_iter().find(|e| e.url == url).unwrap();
+        assert_eq!(row.error, Some("http"));
+        assert_eq!(row.status, 404);
+        assert!(!row.ok);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn connection_errors_are_distinguished_from_statuses() {
         assert!(is_connection_error("request failed: connection refused"));
         assert!(!is_connection_error("HTTP error status 404 for https://x"));
@@ -2263,6 +2352,12 @@ mod tests {
                 socket.read().unwrap(),
                 tungstenite::Message::Close(_)
             ));
+            // Reading Close queues the reply. Dropping the stream before flushing it
+            // can let the client observe TCP EOF without a WebSocket close frame.
+            assert!(matches!(
+                socket.flush(),
+                Err(tungstenite::Error::ConnectionClosed)
+            ));
         });
         let (events, incoming) = channel();
         let (outgoing, commands) = channel();
@@ -2276,7 +2371,8 @@ mod tests {
         outgoing.send((1, payload.clone())).unwrap();
         assert_eq!(receive(), (42, 2, payload));
         outgoing.send((2, String::new())).unwrap();
-        assert_eq!(receive().1, 3);
+        let closed = receive();
+        assert_eq!(closed.1, 3, "expected a close event, got {closed:?}");
         client.join().unwrap();
         server.join().unwrap();
     }

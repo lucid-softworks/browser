@@ -1,16 +1,133 @@
 use crate::{LayoutBox, Rect};
 use std::collections::HashMap;
 
-/// Order sibling boxes for painting after flow geometry is final. Positioned descendants
-/// at auto/zero or positive stack levels paint above in-flow siblings regardless of DOM order;
-/// negative levels paint below them. Stable sorting preserves tree order within one level.
-/// This handles sibling stacking; it does not yet flatten nested CSS stacking contexts.
+/// Move only the caret, leaving the original text runs intact for shaping and hit testing.
+/// Layout emits the focused control's caret after its value, which is also the fallback
+/// when no selection is available or the offset is past the last rendered character.
+pub fn position_control_caret(
+    root: &mut LayoutBox,
+    doc: &dom::Document,
+    id: dom::NodeId,
+    mut offset: usize,
+    measurer: &dyn crate::TextMeasurer,
+) {
+    use crate::BoxContent;
+    // Password text has one bullet per Unicode scalar, even for surrogate pairs.
+    let dom::NodeData::Element(el) = &doc.get(id).data else {
+        return;
+    };
+    if let Some(value) = el.current_value() {
+        let prefix = char_prefix(value, offset);
+        if prefix.len() == value.len() {
+            return;
+        }
+        if el
+            .attrs
+            .get("type")
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("password"))
+        {
+            offset = prefix.chars().count();
+        }
+    }
+    let mut pending = vec![root];
+    let mut position = None;
+    while let Some(b) = pending.pop() {
+        if b.node == Some(id) {
+            match &b.content {
+                BoxContent::Text(text) if position.is_none() => {
+                    let prefix = char_prefix(text, offset);
+                    if prefix.len() < text.len() {
+                        let style = &b.style;
+                        let advance = crate::run_width(
+                            measurer,
+                            prefix,
+                            style.font_size,
+                            style.font_weight,
+                            style.letter_spacing,
+                            style.font_family.as_deref(),
+                        );
+                        position = Some((b.dimensions.content.x + advance, b.dimensions.content.y));
+                    } else {
+                        offset -= text.encode_utf16().count();
+                    }
+                }
+                BoxContent::Caret => {
+                    if let Some((x, y)) = position {
+                        b.dimensions.content.x = x;
+                        b.dimensions.content.y = y + b.dimensions.margin.top;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        pending.extend(b.children.iter_mut().rev());
+    }
+}
+
+fn char_prefix(text: &str, mut units: usize) -> &str {
+    for (i, ch) in text.char_indices() {
+        if units < ch.len_utf16() {
+            return &text[..i];
+        }
+        units -= ch.len_utf16();
+    }
+    text
+}
+
+/// Fixed overlays with a positive stack level participate in their nearest
+/// stacking context. Coordinates are absolute after layout. Move the whole
+/// subtree so hit testing and painting use the same order.
 pub(crate) fn order_for_paint(
-    boxx: &mut LayoutBox,
+    root: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    for child in &mut boxx.children {
-        order_for_paint(child, styles);
+    order_subtree(root, styles, true, &mut Vec::new());
+}
+
+fn order_subtree(
+    boxx: &mut LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    is_context: bool,
+    overlays: &mut Vec<LayoutBox>,
+) {
+    use style::{Display, Position};
+    let item_parent = boxx.node.and_then(|id| styles.get(&id)).is_some_and(|s| {
+        matches!(
+            s.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        )
+    });
+    let mut index = 0;
+    while index < boxx.children.len() {
+        let child = &mut boxx.children[index];
+        let style = child.node.and_then(|id| styles.get(&id));
+        let boundary = style.is_some_and(|s| {
+            matches!(s.position, Position::Fixed | Position::Sticky)
+                || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
+                || s.opacity < 1.0
+                || s.transform.is_some()
+                || s.mask_image.is_some()
+        });
+        if is_context {
+            // Insert after the originating branch so the stable sort below
+            // retains tree order for overlays at equal stack levels.
+            let mut lifted = Vec::new();
+            order_subtree(child, styles, boundary, &mut lifted);
+            index += 1;
+            if !lifted.is_empty() {
+                let count = lifted.len();
+                boxx.children.splice(index..index, lifted);
+                index += count;
+            }
+        } else {
+            order_subtree(child, styles, boundary, overlays);
+            if style.is_some_and(|s| s.position == Position::Fixed && s.z_index.unwrap_or(0) > 0) {
+                overlays.push(boxx.children.remove(index));
+            } else {
+                index += 1;
+            }
+        }
     }
     boxx.children.sort_by_key(|child| {
         let Some(cs) = child.node.and_then(|id| styles.get(&id)) else {
@@ -60,6 +177,11 @@ pub fn node_rects(
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         out: &mut HashMap<usize, Rect>,
     ) {
+        // Outside markers share their list item's node for hit testing, but
+        // their ink is not a fragment of the item's CSS border box.
+        if matches!(boxx.content, crate::BoxContent::Marker(_)) {
+            return;
+        }
         if let Some(node) = boxx.node {
             let rect = boxx.dimensions.border_box();
             let out_of_flow = |id| {
@@ -113,4 +235,61 @@ pub fn node_rects(
     let mut out = HashMap::new();
     walk(root, doc, styles, &mut out);
     out
+}
+
+/// Individual border boxes in paint order, clipped to ancestor padding boxes.
+/// Keep fragments separate so gaps between lines cannot receive a text hit.
+#[derive(Default)]
+pub struct HitRegions(Vec<(dom::NodeId, Rect)>);
+
+impl HitRegions {
+    /// Convert layout coordinates to document CSS pixels at the snapshot boundary.
+    pub fn from_layout(root: &LayoutBox, to_css: f32) -> Self {
+        fn clipped(mut r: Rect, clip: Option<Rect>) -> Rect {
+            if let Some(c) = clip {
+                let right = (r.x + r.width).min(c.x + c.width);
+                let bottom = (r.y + r.height).min(c.y + c.height);
+                r.x = r.x.max(c.x);
+                r.y = r.y.max(c.y);
+                r.width = right - r.x;
+                r.height = bottom - r.y;
+            }
+            r
+        }
+        let mut regions = Vec::new();
+        let mut pending = vec![(root, None)];
+        while let Some((b, clip)) = pending.pop() {
+            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
+                let r = clipped(b.dimensions.border_box(), clip);
+                if r.width > 0. && r.height > 0. {
+                    regions.push((
+                        id,
+                        Rect {
+                            x: r.x * to_css,
+                            y: r.y * to_css,
+                            width: r.width * to_css,
+                            height: r.height * to_css,
+                        },
+                    ));
+                }
+            }
+            let clip = if b.style.clips_overflow {
+                let r = clipped(b.dimensions.padding_box(), clip);
+                if r.width <= 0. || r.height <= 0. {
+                    continue;
+                }
+                Some(r)
+            } else {
+                clip
+            };
+            pending.extend(b.children.iter().rev().map(|child| (child, clip)));
+        }
+        Self(regions)
+    }
+
+    pub fn node_at(&self, x: f32, y: f32) -> Option<dom::NodeId> {
+        self.0.iter().rev().find_map(|&(id, r)| {
+            (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).then_some(id)
+        })
+    }
 }

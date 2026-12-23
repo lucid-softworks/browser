@@ -156,6 +156,22 @@ fn address_submission_loads_a_page_and_updates_navigation_controls() {
 }
 
 #[test]
+fn tab_moves_through_page_controls_before_leaving_the_page() {
+    let page = Page::new();
+    let mut runtime = runtime(1.0);
+    navigate(&mut runtime, &page);
+    key(&mut runtime, Key::Tab);
+    assert_eq!(
+        evaluate(&mut runtime, "document.activeElement.id"),
+        "button"
+    );
+    key(&mut runtime, Key::Tab);
+    assert_eq!(evaluate(&mut runtime, "document.activeElement.id"), "entry");
+    key(&mut runtime, Key::Tab);
+    assert!(runtime.state.address.focused);
+}
+
+#[test]
 fn page_pointer_and_keyboard_callbacks_use_hidpi_coordinates() {
     let page = Page::new();
     let mut runtime = runtime(2.0);
@@ -329,4 +345,48 @@ fn browser_shortcuts_preserve_platform_word_editing() {
     assert_eq!(runtime.state.address.text, "one two");
     assert_eq!(runtime.state.address.focus, 4);
     assert_eq!(runtime.state.tab().unwrap().snapshot.url, page.url);
+}
+
+#[test]
+fn collapsed_sidebar_returns_space_to_the_page_and_keeps_new_tab_available() {
+    let mut runtime = runtime(1.0);
+    let width = runtime.state.viewport.0;
+    click(&mut runtime, "sidebar-toggle");
+    assert!(runtime.find("tabs").is_none());
+    assert!(runtime.state.viewport.0 > width);
+    click(&mut runtime, "new-tab");
+    assert!(runtime.state.address.focused);
+    assert_eq!(runtime.state.tabs.len(), 2);
+    click(&mut runtime, "sidebar-toggle");
+    assert_eq!(runtime.state.viewport.0, width);
+    click(&mut runtime, "activate-1");
+    assert_eq!(runtime.state.active, 0);
+}
+
+#[test]
+fn overflowing_sidebar_reveals_the_active_tab_at_minimum_window_size() {
+    let mut runtime = app()
+        .init(|| Browser::new("about:blank".into(), true))
+        .headless_runtime((640.0, 400.0), Env::new(true, 1.0));
+    settle(&mut runtime);
+    for _ in 0..9 {
+        click(&mut runtime, "new-tab");
+    }
+    let (list, _) = runtime.presented("tabs").unwrap();
+    let (tab, _) = runtime.presented("tab-10").unwrap();
+    assert!(
+        tab[1] + tab[3] <= list[1] + list[3] + 1.0,
+        "{tab:?} outside {list:?}"
+    );
+    runtime.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.active, 0);
+    let (first, _) = runtime.presented("tab-1").unwrap();
+    assert!(first[1] >= list[1] - 1.0);
 }

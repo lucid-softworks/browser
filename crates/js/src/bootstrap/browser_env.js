@@ -12,6 +12,22 @@
   // scroll offsets were explicitly set, not a wrapper for every node in a large static page.
   var scrolledElementIds = new Set();
 
+  // Supply the current scroll translation, including clamping after layout changes.
+  // The layout snapshot already includes any movement applied at the last paint.
+  function clientRect(id) {
+    if (!scrolledElementIds.size) { return __rect(id); }
+    var x = 0, y = 0;
+    for (var p = __parent(id); p >= 0; p = __parent(p)) {
+      if (!scrolledElementIds.has(p)) { continue; }
+      var scroller = globalThis.__cachedNode(p);
+      if (scroller) {
+        x += scroller.scrollLeft;
+        y += scroller.scrollTop;
+      }
+    }
+    return __rect(id, x, y);
+  }
+
   // --- legacy / missing language polyfills the host engine lacks ---------------------------
   // String.prototype.substr (deprecated but heavily used by real-world minified code, e.g.
   // google's URL-encoding helpers). Without it `"x".substr(1)` throws "not a callable function".
@@ -480,6 +496,14 @@
     var oldURL = locationState.href;
     var p = parseURL(String(v), locationState.href || parts.href);
     if (!p || p.__invalid) { return; }
+    // The host decides whether an external mail request was user activated.
+    // It never replaces this document or changes its origin.
+    if (p.protocol === "mailto:") {
+      if ((!globalThis.top || globalThis.top === globalThis) && typeof __navigate === "function") {
+        __navigate(p.href, false);
+      }
+      return;
+    }
     __syncLocation(p);
     if (oldURL && oldURL !== p.href && oldURL.split("#")[0] === p.href.split("#")[0]) {
       __notifyFragmentTraversal(oldURL, p.href);
@@ -503,7 +527,8 @@
   var location = {
     assign: function (url) { __setLocationHref(url); },
     replace: function (url) { __setLocationHref(url, true); },
-    reload: fn,
+    // Reload the current document through the host without adding a history entry.
+    reload: function () { __setLocationHref(locationState.href, true); },
     toString: function () { return locationState.href; }
   };
   __syncLocation(parts);
@@ -682,6 +707,82 @@
     var dy = (x && typeof x === "object") ? x.top : y;
     try { __scrollSet((Number(globalThis.scrollY) || 0) + (Number(dy) || 0)); } catch (e) {}
   };
+  // CSSOM View alignment in the horizontal writing mode. For "nearest", an
+  // oversized target that spans both edges is already as visible as possible.
+  function revealDelta(start, size, edge, extent, align) {
+    var first = start - edge, last = first + size - extent;
+    if (align === "center") { return (first + last) / 2; }
+    if (align === "end") { return last; }
+    if (align !== "nearest") { return first; }
+    if (first < 0 && last < 0) { return Math.max(first, last); }
+    if (first > 0 && last > 0) { return Math.min(first, last); }
+    return 0;
+  }
+  function changeElementFocus(next) {
+    var oldId = __focusedNode();
+    var old = oldId >= 0 ? __nodeFor(oldId) : null;
+    if (old === next) { return; }
+    function fire(el, type, bubbles, related) {
+      el.dispatchEvent(new globalThis.FocusEvent(type, { bubbles: bubbles, composed: true, relatedTarget: related }));
+    }
+    if (old) {
+      __setFocusedNode(-1);
+      fire(old, "blur", false, next);
+      fire(old, "focusout", true, next);
+    }
+    // A blur handler may have focused another control or removed the target.
+    if (!next || __focusedNode() >= 0 || !next.isConnected) { return; }
+    __setFocusedNode(next.__node);
+    fire(next, "focus", false, old);
+    if (__focusedNode() === next.__node) { fire(next, "focusin", true, old); }
+  }
+  function focusElement(options) {
+    if (!this.isConnected || this.__node === __focusedNode()) { return; }
+    var tag = this.localName;
+    if (/^(button|input|select|textarea)$/.test(tag) && this.disabled) { return; }
+    if (tag === "input" && this.type === "hidden") { return; }
+    if (!this.hasAttribute("tabindex") && !/^(button|input|select|textarea|summary|iframe)$/.test(tag)
+        && !(tag === "a" && this.hasAttribute("href"))
+        && !(this.hasAttribute("contenteditable") && this.getAttribute("contenteditable") !== "false")) { return; }
+    if (this.closest("[inert]") || !this.getClientRects().length || getComputedStyle(this).visibility === "hidden") { return; }
+    changeElementFocus(this);
+    if (__focusedNode() === this.__node && !(options && options.preventScroll)) {
+      scrollElementIntoView.call(this, { block: "nearest", inline: "nearest" });
+    }
+  }
+  function blurElement() {
+    if (__focusedNode() === this.__node) { changeElementFocus(null); }
+  }
+  function scrollElementIntoView(options) {
+    if (!this.isConnected || !this.getClientRects().length) { return; }
+    var block = options === false ? "end" : (options && options.block) || "start";
+    var inline = (options && options.inline) || "nearest";
+    var rect = this.getBoundingClientRect(), x = rect.left, y = rect.top;
+    // Carry the actual clamped movement of this initial rectangle up
+    // the ancestor chain so outer containers align the newly revealed box.
+    for (var el = this; el && el !== document.documentElement; el = el.parentElement) {
+      var style = getComputedStyle(el);
+      if (el !== this && el !== document.body) {
+        var scrollX = /^(auto|scroll|hidden)$/.test(style.overflowX || style.overflow);
+        var scrollY = /^(auto|scroll|hidden)$/.test(style.overflowY || style.overflow);
+        if (scrollX || scrollY) {
+          var port = el.getBoundingClientRect(), left = el.scrollLeft, top = el.scrollTop;
+          var dx = scrollX ? revealDelta(x, rect.width, port.left + el.clientLeft, el.clientWidth, inline) : 0;
+          var dy = scrollY ? revealDelta(y, rect.height, port.top + el.clientTop, el.clientHeight, block) : 0;
+          if (dx || dy) {
+            el.scrollTo(left + dx, top + dy);
+            x -= el.scrollLeft - left;
+            y -= el.scrollTop - top;
+          }
+          if (options && options.container === "nearest") { return; }
+        }
+      }
+      if (style.position === "fixed") { return; }
+    }
+    var delta = revealDelta(y, rect.height, 0, globalThis.innerHeight, block);
+    if (delta) { globalThis.scrollBy(0, delta); }
+  }
+
   globalThis.moveTo = fn; globalThis.moveBy = fn; globalThis.resizeTo = fn; globalThis.resizeBy = fn;
   globalThis.focus = fn; globalThis.blur = fn; globalThis.print = fn;
   if (typeof globalThis.open !== "function") { globalThis.open = function () { return null; }; }
@@ -4930,18 +5031,6 @@
     canon(document);
   } catch (e) {}
 
-  function nodeContains(root, other) {
-    if (other == null) { return false; }
-    if (other === root) { return true; }
-    var rootId = root && root.__node;
-    var cur = other && other.__node;
-    if (typeof rootId !== "number" || typeof cur !== "number") { return false; }
-    while (cur >= 0) {
-      if (cur === rootId) { return true; }
-      cur = __parent(cur);
-    }
-    return false;
-  }
   // Look up the canonical wrapper for a node id, if one was already created (createElement / a prior
   // lookup). Returns null if the node was never wrapped. Lets out-of-scope code resolve a node id.
   def(globalThis, "__nodeById", function (id) { return __cachedNode(id) || null; });
@@ -5187,14 +5276,12 @@
       },
       "long": function (io, data) {
         var dflt = (data && data.defaultVal != null) ? data.defaultVal : 0;
-        var hasDefault = !(data && data.defaultVal === null);
         return {
-          get: function () {
+          get: function (el) {
             var v = io.g();
-            if (v == null) { return hasDefault ? dflt : 0; }
-            var p = parseIntHtml(v);
-            if (p === false || p > maxInt || p < minInt) { return hasDefault ? dflt : 0; }
-            return p;
+            var p = v == null ? false : parseIntHtml(v);
+            if (p !== false && p <= maxInt && p >= minInt) { return p; }
+            return typeof dflt === "function" ? dflt(el) : dflt;
           },
           set: function (v) { io.s(String(toLong(v))); }
         };
@@ -5541,11 +5628,25 @@
     };
   })();
 
+  // HTML's tabIndex getter uses a historical element list independent of focusability.
+  // A summary can gain or lose its default when its siblings change.
+  function defaultTabIndex(el) {
+    var html = "http://www.w3.org/1999/xhtml";
+    if (el.namespaceURI !== html) {
+      return el.localName === "a" && (el.namespaceURI === "http://www.w3.org/2000/svg" ||
+        el.namespaceURI === "http://www.w3.org/1998/Math/MathML") ? 0 : -1;
+    }
+    if (/^(a|area|button|frame|iframe|input|object|select|textarea)$/.test(el.localName)) { return 0; }
+    if (el.localName !== "summary") { return -1; }
+    var parent = el.parentElement;
+    if (!parent || parent.namespaceURI !== html || parent.localName !== "details") { return -1; }
+    for (var prev = el.previousElementSibling; prev; prev = prev.previousElementSibling) {
+      if (prev.namespaceURI === html && prev.localName === "summary") { return -1; }
+    }
+    return 0;
+  }
+
   // Global attributes reflected on every HTML element (HTMLElement + a couple on Element).
-  // These are tested for *every* element type by the reflection harness, so they dominate the
-  // subtest count. `dir` is enumerated; `tabIndex` is a long with an element-specific default we
-  // leave unspecified (the harness skips the default check when defaultVal is null); `hidden`/
-  // `autofocus` are booleans; the rest are DOMStrings or enumerated.
   var __reflGlobals = {
     title: "string", lang: "string", accessKey: "string", translate: "string", nonce: "nonce",
     slot: { type: "string", domAttrName: "slot" },
@@ -5553,8 +5654,8 @@
     autocapitalize: { type: "enum", keywords: ["off", "none", "on", "sentences", "words", "characters"], defaultVal: "" },
     enterKeyHint: { type: "enum", keywords: ["enter", "done", "go", "next", "previous", "search", "send"] },
     inputMode: { type: "enum", keywords: ["none", "text", "tel", "url", "email", "numeric", "decimal", "search"] },
-    autofocus: "boolean", hidden: "boolean",
-    tabIndex: { type: "long", defaultVal: null }
+    autofocus: "boolean",
+    tabIndex: { type: "long", defaultVal: defaultTabIndex }
   };
 
   // ARIA reflection: every `ariaXxx` IDL attribute reflects the `aria-xxx` content attribute as a
@@ -5599,7 +5700,7 @@
     // (HTML attributes are stored lowercased; e.g. maxLength <-> maxlength, colSpan <-> colspan).
     var contentAttr = data.domAttrName || __asciiLower(idlName);
     Object.defineProperty(proto, idlName, {
-      get: function () { return factory(__refl.mk(__reflNode(this, proto), contentAttr), data).get(); },
+      get: function () { return factory(__refl.mk(__reflNode(this, proto), contentAttr), data).get(this); },
       set: function (value) { factory(__refl.mk(__reflNode(this, proto), contentAttr), data).set(value); },
       enumerable: true, configurable: true
     });
@@ -5867,12 +5968,12 @@
 
     var ReadableStream = function (source) {
       this._source = source || {};
-      this._reader = null; this._queue = []; this._closed = false; this._err = null; this._waiters = [];
+      this._reader = null; this._queue = []; this._closed = false; this._errored = false; this._waiters = [];
       var s = this;
       this._controller = {
         enqueue: function (c) { s._queue.push(c); s._wake(); },
         close: function () { s._closed = true; s._wake(); },
-        error: function (e) { s._err = e; s._wake(); },
+        error: function (e) { s._errored = true; s._err = e; s._queue.length = 0; s._wake(); },
         get desiredSize() { return 1; }
       };
       this._started = Promise.resolve().then(function () { return s._source.start ? s._source.start(s._controller) : undefined; });
@@ -5882,9 +5983,10 @@
       var s = this;
       return s._started.then(function step() {
         if (s._queue.length) { return { value: s._queue.shift(), done: false }; }
-        if (s._err) { throw s._err; }
+        if (s._errored) { throw s._err; }
         if (s._closed) { return { value: undefined, done: true }; }
         return Promise.resolve(s._source.pull ? s._source.pull(s._controller) : undefined).then(function () {
+          if (s._errored) { throw s._err; }
           if (s._queue.length) { return { value: s._queue.shift(), done: false }; }
           if (s._closed) { return { value: undefined, done: true }; }
           return new Promise(function (res) { s._waiters.push(res); }).then(step);
@@ -5894,7 +5996,7 @@
     ReadableStream.prototype.getReader = function () {
       if (this._reader) { throw new TypeError("locked"); }
       var s = this;
-      this._reader = { read: function () { return s._pull(); }, releaseLock: function () { s._reader = null; }, cancel: function () { s._closed = true; return Promise.resolve(); }, closed: Promise.resolve() };
+      this._reader = { read: function () { s._disturbed = true; return s._pull(); }, releaseLock: function () { s._reader = null; }, cancel: function (reason) { return s.cancel(reason); }, closed: Promise.resolve() };
       return this._reader;
     };
     Object.defineProperty(ReadableStream.prototype, "locked", { get: function () { return !!this._reader; } });
@@ -5903,7 +6005,14 @@
       return (function pump() { return reader.read().then(function (r) { if (r.done) { return writer.close(); } return Promise.resolve(writer.write(r.value)).then(pump); }); })();
     };
     ReadableStream.prototype.pipeThrough = function (tr) { this.pipeTo(tr.writable); return tr.readable; };
-    ReadableStream.prototype.cancel = function () { this._closed = true; return Promise.resolve(); };
+    ReadableStream.prototype.cancel = function (reason) {
+      this._disturbed = true;
+      this._closed = true;
+      this._queue.length = 0;
+      this._wake();
+      var source = this._source;
+      return Promise.resolve().then(function () { if (source.cancel) { return source.cancel(reason); } });
+    };
     globalThis.ReadableStream = ReadableStream;
 
     var TransformStream = function (transformer) {
@@ -6169,7 +6278,11 @@
                   var t = this.textContent;
                   return t == null ? "" : String(t);
                 },
-                set: function (v) { __setAttr(node, "value", String(v == null ? "" : v)); },
+                set: function (v) {
+                  var value = String(v == null ? "" : v), changed = value !== this.value;
+                  __setAttr(node, "value", value);
+                  if (changed) { setTextRange(this, value.length, value.length); }
+                },
                 configurable: true, enumerable: true
               });
             } else if (__formTag === "select") {
@@ -6241,11 +6354,22 @@
                   var type = String(__getAttr(node, "type") || "text").toLowerCase();
                   if (/^(hidden|submit|image|reset|button|checkbox|radio)$/.test(type)) {
                     __setAttr(node, "value", String(v == null ? "" : v));
-                  } else { __setInputValue(node, String(v == null ? "" : v)); }
+                  } else {
+                    var value = String(v == null ? "" : v), changed = value !== __inputValue(node);
+                    __setInputValue(node, value);
+                    if (changed && /^(text|search|url|tel|password)$/.test(type)) {
+                      setTextRange(this, value.length, value.length);
+                    }
+                  }
                 },
                 configurable: true, enumerable: true
               });
             }
+          }
+          if (!__hasValue && (__formTag === "textarea" || (__formTag === "input" &&
+              /^(text|search|url|tel|password)$/i.test(__getAttr(node, "type") || "text")))) {
+            var initialCaret = String(el.value || "").length;
+            setTextRange(el, initialCaret, initialCaret);
           }
           // <option>.value reflects its `value` attribute, falling back to text content;
           // <option>.selected reflects the `selected` attribute.
@@ -6475,14 +6599,14 @@
     if (typeof node !== "number") {
     // Element-returning native methods hand back un-enriched wrappers; wrap them so the result
     // is enriched (gets style/classList/dataset) before page code touches it.
-    var elemMethods = ["querySelector", "closest"];
+    var elemMethods = ["closest"];
     for (var mi = 0; mi < elemMethods.length; mi++) {
       (function (mn) {
         var orig = el[mn];
         if (typeof orig === "function") { def(el, mn, function () { return canon(orig.apply(this, arguments)); }); }
       })(elemMethods[mi]);
     }
-    var listMethods = ["querySelectorAll", "getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"];
+    var listMethods = ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"];
     for (var li = 0; li < listMethods.length; li++) {
       (function (mn) {
         var orig = el[mn];
@@ -6520,7 +6644,7 @@
     // to the zero-rect (so they don't throw). toJSON returns the plain rect (DOMRect semantics).
     def(el, "getBoundingClientRect", function () {
       var id = this.__node;
-      var r = (typeof id === "number") ? __rect(id) : null;
+      var r = (typeof id === "number") ? clientRect(id) : null;
       if (!r) { return makeRect(); }
       r.toJSON = function () { return this; };
       return r;
@@ -6544,7 +6668,7 @@
     });
     def(el, "getClientRects", function () {
       var id = this.__node;
-      var r = (typeof id === "number") ? __rect(id) : null;
+      var r = (typeof id === "number") ? clientRect(id) : null;
       if (!r) { return []; }
       r.toJSON = function () { return this; };
       return [r];
@@ -6661,19 +6785,22 @@
           });
         })(__mk, __metricProps[__mk]);
       }
-      // offsetParent: simple stand-in — document.body for laid-out elements, null when detached.
+      // Resolve the same ancestor used for the layout offsets.
       var __opd = null;
       try { __opd = Object.getOwnPropertyDescriptor(el, "offsetParent"); } catch (eO) {}
       if (!(__opd && (__opd.get || __opd.set))) {
         Object.defineProperty(el, "offsetParent", {
-          get: function () { return __elemMetrics(this.__node) ? document.body : null; },
+          get: function () {
+            var metrics = __elemMetrics(this.__node);
+            return metrics && metrics.op >= 0 ? __nodeFor(metrics.op) : null;
+          },
           configurable: true, enumerable: true
         });
       }
     }
-    if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", function () { try { __scrollIntoView(this.__node); } catch (e) {} }); }
-    if (typeof el.focus !== "function") { def(el, "focus", fn); }
-    if (typeof el.blur !== "function") { def(el, "blur", fn); }
+    if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", scrollElementIntoView); }
+    if (typeof el.focus !== "function") { def(el, "focus", focusElement); }
+    if (typeof el.blur !== "function") { def(el, "blur", blurElement); }
     if (typeof el.click !== "function") {
       def(el, "click", function () {
         if (this.hasAttribute && this.hasAttribute("disabled")) { return; }
@@ -6692,10 +6819,7 @@
       return (globalThis.__activeAnimations || []).filter(function (a) { return a.__target === el; });
     }); }
     if (typeof el.isEqualNode !== "function") { def(el, "isEqualNode", function (other) { return globalThis.__nodesEqual(this, other); }); }
-    // getRootNode walks to the topmost ancestor (the document for a connected node; no shadow trees,
-    // so the `composed` option is a no-op). isSameNode is identity (compare by node id, since one node
-    // can have several wrappers). moveBefore is an atomic move — we model it as insertBefore.
-    if (typeof el.getRootNode !== "function") { def(el, "getRootNode", function () { var n = this; while (n && n.parentNode) { n = n.parentNode; } return n; }); }
+    // Compare by node id since one node can have several wrappers.
     if (typeof el.isSameNode !== "function") { def(el, "isSameNode", function (other) { if (this === other) { return true; } try { return other != null && this.__node != null && this.__node === other.__node; } catch (e) { return false; } }); }
     if (typeof el.moveBefore !== "function") { def(el, "moveBefore", function (node, ref) { return this.insertBefore(node, ref); }); }
     // CSSOM View element scrolling. The accessors below clamp against the laid-out scrolling area;
@@ -6730,7 +6854,20 @@
         return this.scroll(this.scrollLeft + (Number(x) || 0), this.scrollTop + (Number(y) || 0));
       });
     }
-    if (typeof el.checkVisibility !== "function") { def(el, "checkVisibility", function () { return true; }); }
+    if (typeof el.checkVisibility !== "function") { def(el, "checkVisibility", function (options) {
+      // CSSOM View tests for a box, even if it is empty or outside the viewport.
+      if (!this.isConnected || !__rect(this.__node)) { return false; }
+      var opacity = options && (options.opacityProperty || options.checkOpacity);
+      var visibility = options && (options.visibilityProperty || options.checkVisibilityCSS);
+      if (visibility && __computedStyleProp(this.__node, "visibility", "") !== "visible") { return false; }
+      for (var current = this; current; current = current.assignedSlot || current.parentElement ||
+          (current.parentNode && current.parentNode.nodeType === 11 && current.parentNode.host)) {
+        // A hidden content subtree still has a box for its own container.
+        if (current !== this && __computedStyleProp(current.__node, "content-visibility", "") === "hidden") { return false; }
+        if (opacity && __computedStyleProp(current.__node, "opacity", "") === "0") { return false; }
+      }
+      return true;
+    }); }
     // Popover API: maintain open state, toggle events, and actual layout visibility. The painter's
     // ordinary document order is used for now; top-layer stacking/focus dismissal remain separate
     // rendering concerns rather than inert API calls.
@@ -6833,8 +6970,11 @@
     // right ones in practice.
     if (typeof el.stepUp !== "function") { def(el, "stepUp", function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v + s * (n == null ? 1 : n)); }); }
     if (typeof el.stepDown !== "function") { def(el, "stepDown", function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v - s * (n == null ? 1 : n)); }); }
-    if (typeof el.setSelectionRange !== "function") { def(el, "setSelectionRange", function (start, end, dir) { def(this, "selectionStart", start | 0); def(this, "selectionEnd", end | 0); def(this, "selectionDirection", dir || "none"); }); }
-    if (typeof el.select !== "function") { def(el, "select", function () { var v = this.value == null ? "" : String(this.value); def(this, "selectionStart", 0); def(this, "selectionEnd", v.length); }); }
+    if (typeof el.setSelectionRange !== "function") { def(el, "setSelectionRange", function (start, end, dir) {
+      end = Math.min(end >>> 0, String(this.value || "").length);
+      setTextRange(this, Math.min(start >>> 0, end), end, dir);
+    }); }
+    if (typeof el.select !== "function") { def(el, "select", function () { setTextRange(this, 0, String(this.value || "").length); }); }
     if (typeof el.submit !== "function") { def(el, "submit", function () {
       if (__activationTag(this) === "form") { __submitForm(this, null, false); }
     }); }
@@ -6892,10 +7032,7 @@
               if (!ov || ov === "visible" || ov === "clip") { return 0; }
             } catch (e) {}
             var m = __elemMetrics(self.__node);
-            // The engine pushes visually translated descendant rects after a scroll. Add the
-            // already-applied offset back when deriving the invariant scroll range.
-            var current = Number(self[backing]) || 0;
-            var max = m ? Math.max(0, (m[sizeF] || 0) - (m[clientF] || 0) + current) : 0;
+            var max = m ? Math.max(0, (m[sizeF] || 0) - (m[clientF] || 0)) : 0;
             if (v < 0) { v = 0; } else if (v > max) { v = max; }
             return v;
           };
@@ -6912,6 +7049,20 @@
     } else {
       if (!("scrollTop" in el)) { el.scrollTop = 0; }
       if (!("scrollLeft" in el)) { el.scrollLeft = 0; }
+    }
+    if (typeof globalThis.__scrollElements !== "function") {
+      globalThis.__scrollElements = function (ids, dy) {
+        for (var i = 0; i < ids.length; i++) {
+          var target = __nodeFor(ids[i]);
+          var before = target.scrollTop;
+          target.scrollTop = before + dy;
+          if (target.scrollTop !== before) {
+            target.dispatchEvent(new Event("scroll"));
+            return true;
+          }
+        }
+        return false;
+      };
     }
     // Called by the engine between layout and paint. Include zero-valued entries once an element
     // has been scrolled so resetting scrollTop/Left translates its subtree back to the origin.
@@ -7110,6 +7261,7 @@
   // document.implementation.createHTMLDocument — used to build/parse HTML off to the side (e.g.
   // sanitizers, template parsing). We back it with real (detached) arena nodes so innerHTML /
   // appendChild / querySelector work on the returned document's tree.
+  var createTemplateDocument;
   if (typeof document.implementation === "undefined" || !document.implementation) {
     // Build a real (arena-backed) DocumentType whose ownerDocument is `ownerDoc`. The arena node is
     // created via the validating factory; we override its ownerDocument to the requested document.
@@ -7193,7 +7345,6 @@
       Object.defineProperty(doc, "nextSibling", { get: function () { return null; }, configurable: true, enumerable: true });
       Object.defineProperty(doc, "ownerDocument", { get: function () { return null; }, configurable: true, enumerable: true });
       Object.defineProperty(doc, "isConnected", { get: function () { return true; }, configurable: true, enumerable: true });
-      def(doc, "contains", function (other) { return nodeContains(doc, other); });
       def(doc, "isSameNode", function (other) { return other === doc; });
       def(doc, "isEqualNode", function (other) { return globalThis.__nodesEqual(doc, other); });
       def(doc, "normalize", function () { globalThis.__normalizeNode(docId); });
@@ -7386,6 +7537,21 @@
       if (ctor && ctor.prototype) { try { Object.setPrototypeOf(doc, ctor.prototype); } catch (e) {} }
       return doc;
     }
+    // Capture the factories before the active document installs its custom element
+    // registry. Creating a node in template contents must not run page constructors.
+    var inertCreateElement = document.createElement;
+    var inertCreateElementNS = document.createElementNS;
+    createTemplateDocument = function () {
+      var doc = buildBareDocument("html", HTML_NS, "text/html");
+      doc.createElement = function (tag) {
+        return markCreationDocument(doc, inertCreateElement.call(document, tag));
+      };
+      doc.createElementNS = function (ns, name) {
+        return markCreationDocument(doc, inertCreateElementNS.call(document, ns, name));
+      };
+      def(doc, "defaultView", null);
+      return doc;
+    };
     def(document, "implementation", {
       hasFeature: function () { return true; },
       createDocumentType: function (name, pub, sys) { return makeDoctypeFor(document, name, pub, sys); },
@@ -7516,11 +7682,6 @@
       }, true);
     });
   }
-  if (typeof document.contains !== "function") {
-    def(document, "contains", function (node) { return nodeContains(document, node); });
-  }
-  // The document is itself the root of its tree; getRootNode returns it, isSameNode is identity.
-  if (typeof document.getRootNode !== "function") { def(document, "getRootNode", function () { return document; }); }
   if (typeof document.isConnected === "undefined") { Object.defineProperty(document, "isConnected", { get: function () { return true; }, configurable: true, enumerable: true }); }
   if (typeof document.isSameNode !== "function") { def(document, "isSameNode", function (other) { return other === document; }); }
   if (typeof document.isEqualNode !== "function") { def(document, "isEqualNode", function (other) { return globalThis.__nodesEqual(document, other); }); }
@@ -7602,15 +7763,8 @@
 
   // --- hit-testing: elementFromPoint / caretPositionFromPoint / caretRangeFromPoint -----------
   //
-  // The engine lays out the page and pushes every box's border-box rect (CSS px, document-absolute,
-  // top-origin) to this worker as `layout_rects`, read here via `__rect(id)` (which already returns
-  // the rect VIEWPORT-relative, i.e. with the vertical scroll subtracted). We cannot reach the
-  // engine's live layout tree synchronously from the JS thread, so the hit-test runs here against
-  // those pushed rects, using the live DOM (`__children`/`__parent`/`__nodeType`) for tree depth.
-  //
-  // `__elementAtPoint(x, y)` — x/y are CSS px, viewport-relative — returns the deepest ELEMENT node
-  // id whose laid-out box contains the point, or -1 when the point is outside the viewport or hits
-  // no box. It is the native primitive the three public methods are built on.
+  // __deepestNodeAtPoint reads individual clipped fragments in reverse paint
+  // order from the same layout snapshot that supplies CSSOM geometry.
   function __viewportClientWidth() {
     var w = Number(globalThis.innerWidth) || 0;
     if (w > 0) { return w; }
@@ -7622,57 +7776,6 @@
     if (h > 0) { return h; }
     try { var c = document.documentElement && document.documentElement.clientHeight; if (typeof c === "number" && c > 0) { return c; } } catch (e) {}
     return 0;
-  }
-  // Deepest node (element OR text) whose engine-pushed rect contains the viewport point. Walks the
-  // DOM tree; a child hit wins over its ancestor (deepest box on top). Ignores pointer-events (the
-  // pushed rects carry no paint/pointer metadata) — adequate for the WPT cases, which only need the
-  // node the point geometrically lands in. The pushed rects are the UNTRANSFORMED border boxes, so
-  // hit-testing through CSS transforms (translate/rotate/scale) uses the pre-transform box — an
-  // approximation that matches the painter only for the identity transform. Returns a node id or -1.
-  function __deepestNodeAtPoint(x, y) {
-    function rectOf(nodeId) {
-      var r = null;
-      try { r = __rect(nodeId); } catch (e) {}
-      return r;
-    }
-    function contains(r) { return r && x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
-    // Depth-first; recurse into children first so deeper boxes take precedence, matching the
-    // engine's `deepest_node_at`. Returns the deepest descendant-or-self node that contains the
-    // point, or -1.
-    function visit(nodeId) {
-      var kids;
-      try { kids = __children(nodeId); } catch (e) { kids = []; }
-      // Match layout's sibling paint ordering: positioned boxes sit above in-flow siblings,
-      // with negative stack levels below them. Equal levels retain tree order.
-      var ordered = [];
-      for (var k = 0; k < kids.length; k++) {
-        var group = 1, z = 0;
-        if (__nodeType(kids[k]) === 1) {
-          try {
-            var cs = getComputedStyle(__nodeFor(kids[k]));
-            if (cs.position && cs.position !== "static") {
-              z = parseInt(cs.getPropertyValue("z-index"), 10) || 0;
-              group = z < 0 ? 0 : 2;
-            }
-          } catch (e2) {}
-        }
-        ordered.push({ id: kids[k], group: group, z: z, index: k });
-      }
-      ordered.sort(function (a, b) { return a.group - b.group || a.z - b.z || a.index - b.index; });
-      kids = ordered.map(function (item) { return item.id; });
-      for (var i = kids.length - 1; i >= 0; i--) {
-        var hit = visit(kids[i]);
-        if (hit >= 0) { return hit; }
-      }
-      var t = __nodeType(nodeId);
-      // Only element (1) and text (3) boxes are candidates; skip comments / others.
-      if (t === 1 || t === 3) {
-        if (contains(rectOf(nodeId))) { return nodeId; }
-      }
-      return -1;
-    }
-    var rootId = __documentRootId();
-    return visit(rootId);
   }
   // Public native: deepest ELEMENT at the viewport point (text hits climb to their element parent),
   // or -1 when outside the viewport / no box.
@@ -7697,8 +7800,7 @@
     });
   }
   if (typeof document.elementsFromPoint !== "function") {
-    // Best-effort: the topmost element, then its ancestor chain (the engine pushes no z-order, so we
-    // approximate the stack by the ancestor chain of the deepest hit).
+    // Best-effort: the topmost element, then its ancestor chain.
     def(document, "elementsFromPoint", function (x, y) {
       var out = [];
       var id = globalThis.__elementAtPoint(x, y);
@@ -7756,7 +7858,7 @@
   if (!("activeElement" in document)) { Object.defineProperty(document, "activeElement", { get: function () {
     try {
       var id = typeof __focusedNode === "function" ? __focusedNode() : -1;
-      return id >= 0 && (!globalThis.top || globalThis.top === globalThis) ? canon(__wrapNode(id)) : document.body;
+      return id >= 0 ? __nodeFor(id) : document.body;
     } catch (e) { return null; }
   }, enumerable: true, configurable: true }); }
   if (!("visibilityState" in document)) { document.visibilityState = "visible"; }
@@ -7797,7 +7899,10 @@
     try { Object.defineProperty(document, "charset", __csGetter); } catch (e) {}
     try { Object.defineProperty(document, "inputEncoding", __csGetter); } catch (e) {}
   }
-  if (!("compatMode" in document)) { document.compatMode = "CSS1Compat"; }
+  Object.defineProperty(document, "compatMode", {
+    get: function () { return __quirksMode() ? "BackCompat" : "CSS1Compat"; },
+    enumerable: true, configurable: true
+  });
   if (!("scrollingElement" in document)) { Object.defineProperty(document, "scrollingElement", { get: function () { try { return document.documentElement; } catch (e) { return null; } }, enumerable: true, configurable: true }); }
   if (typeof document.querySelectorAll === "function" && typeof document.querySelectorAll.call === "function") { /* present */ }
 
@@ -8486,7 +8591,15 @@
     var XML_NS = "http://www.w3.org/XML/1998/namespace";
     var XMLNS_NS = "http://www.w3.org/2000/xmlns/";
 
-    function XNode(type, doc) { this.nodeType = type; this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
+    function XNode(type, doc) {
+      this.nodeType = type;
+      this.ownerDocument = doc;
+      // XDocument inherits the read-only Node getters but owns its XML tree.
+      Object.defineProperties(this, {
+        childNodes: { value: [], writable: true, enumerable: true, configurable: true },
+        parentNode: { value: null, writable: true, enumerable: true, configurable: true }
+      });
+    }
     XNode.prototype.appendChild = function (c) { if (c.parentNode) { c.parentNode.removeChild(c); } c.parentNode = this; this.childNodes.push(c); return c; };
     XNode.prototype.insertBefore = function (c, ref) { if (ref == null) { return this.appendChild(c); } if (c.parentNode) { c.parentNode.removeChild(c); } var i = this.childNodes.indexOf(ref); if (i < 0) { return this.appendChild(c); } c.parentNode = this; this.childNodes.splice(i, 0, c); return c; };
     XNode.prototype.removeChild = function (c) { var i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; } return c; };
@@ -9136,6 +9249,73 @@
   // WebIDL accessor functions must be named "get <attr>" / "set <attr>" (idlharness checks .name).
   function __named(n, f) { try { Object.defineProperty(f, "name", { value: n, writable: false, enumerable: false, configurable: true }); } catch (e) {} return f; }
   var NodeCtor = defClass("Node");
+  // Use the receiver rather than a wrapper closure: DOM libraries capture
+  // these accessors and call them on other nodes after patching prototypes.
+  function textContentId(node) {
+    if (!isTreeNode(node)) { throw new TypeError("Illegal invocation"); }
+    return node.__templateSource === undefined ? node.__node : node.__templateSource;
+  }
+  Object.defineProperty(NodeCtor.prototype, "textContent", {
+    get: __named("get textContent", function () {
+      var id = textContentId(this);
+      if (this.nodeType === 2) { return this.value; }
+      if (this.nodeType === 9 || this.nodeType === 10) { return null; }
+      return __textContent(id);
+    }),
+    set: __named("set textContent", function (value) {
+      var id = textContentId(this), type = this.nodeType;
+      if (type === 9 || type === 10) { return; }
+      var text = value == null ? "" : String(value);
+      if (type === 2) { this.value = text; return; }
+      if (type === 3 || type === 4 || type === 7 || type === 8) {
+        var oldLength = __textContent(id).length;
+        __setTextContent(id, text);
+        if (globalThis.__rangesReplaceData) { globalThis.__rangesReplaceData(id, 0, oldLength, text.length); }
+      } else { __setTextContent(id, text); }
+    }),
+    enumerable: true, configurable: true
+  });
+  // Walk the native tree so libraries can capture these methods before patching
+  // parentNode. The arena keeps shadow roots and template contents under their hosts.
+  function treeParent(id, composed) {
+    if (!composed && globalThis.__shadowRootIds && globalThis.__shadowRootIds[id]) { return -1; }
+    var parent = __parent(id);
+    if (parent >= 0 && __tag(parent) === "template") {
+      var content = __nodeFor(parent).content;
+      if (content) { return content.__node; }
+    }
+    return parent;
+  }
+  function treeRoot(node, composed) {
+    var id = node.__node;
+    if (typeof id !== "number") { return node; }
+    for (var p = treeParent(id, composed); p >= 0; p = treeParent(id, composed)) { id = p; }
+    return __nodeFor(id);
+  }
+  // Upgrades and polyfills can replace a wrapper's prototype without changing its
+  // identity. Use the canonical wrapper for arena nodes, including across that change.
+  function isTreeNode(node) {
+    if (!node) { return false; }
+    var id = node.__node;
+    return typeof id === "number" ? __cachedNode(id) === node : node instanceof NodeCtor;
+  }
+  def(NodeCtor.prototype, "getRootNode", function getRootNode() {
+    if (!isTreeNode(this)) { throw new TypeError("Illegal invocation"); }
+    var options = arguments[0];
+    return treeRoot(this, options && options.composed);
+  });
+  def(NodeCtor.prototype, "contains", function contains(other) {
+    if (!isTreeNode(this)) { throw new TypeError("Illegal invocation"); }
+    if (!arguments.length || (other != null && !isTreeNode(other))) {
+      throw new TypeError("Expected a Node or null");
+    }
+    if (other == null || other === this) { return other === this; }
+    var root = this.__node;
+    for (var id = other.__node; id >= 0; id = treeParent(id, false)) {
+      if (id === root) { return true; }
+    }
+    return false;
+  });
   // Node type constants live on both the constructor and the prototype, so `Node.ELEMENT_NODE` and
   // `someNode.ELEMENT_NODE` (instance access, used by WPT) both resolve.
   (function (proto) {
@@ -9155,17 +9335,24 @@
   // hasChildNodes() on the shared Node prototype, so non-element nodes (document, text, comment,
   // doctype, …) answer it too. Element wrappers install their own faster override in enrichElement.
   def(NodeCtor.prototype, "hasChildNodes", function () { var c = this.childNodes; return !!(c && c.length); });
-  ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode"].forEach(function (name) {
-    Object.defineProperty(NodeCtor.prototype, name, {
-      get: function () {
-        if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this))) {
-          throw new TypeError("Illegal invocation");
-        }
-        var descriptor = Object.getOwnPropertyDescriptor(this, name);
-        return descriptor && descriptor.get ? descriptor.get.call(this) : null;
-      }, configurable: true, enumerable: true
+  // Libraries capture these native getters before installing DOM wrappers.
+  // Delegate to the same per-node accessors so live collections keep their identity.
+  function installNavigationGetters(proto, names, nodeType) {
+    names.forEach(function (name) {
+      Object.defineProperty(proto, name, {
+        get: function () {
+          if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this)) ||
+              (nodeType && __nodeType(this.__node) !== nodeType)) {
+            throw new TypeError("Illegal invocation");
+          }
+          var descriptor = Object.getOwnPropertyDescriptor(this, name);
+          return descriptor && descriptor.get ? descriptor.get.call(this) : null;
+        }, configurable: true, enumerable: true
+      });
     });
-  });
+  }
+  installNavigationGetters(NodeCtor.prototype,
+    ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode", "childNodes"]);
   (function (proto) {
     function nodeArg(value, method) {
       if (!value || typeof value.nodeType !== "number") {
@@ -9179,8 +9366,19 @@
       }
       return fallback();
     }
+    // Ordinary elements and fragments inherit the insertion methods so a
+    // prototype wrapper can observe the call and delegate to the original.
+    // Template contents and document facades have their own backing stores.
+    function insertionParent(self) {
+      var id = self && self.__node;
+      if (typeof id !== "number" || self.__templateSource !== undefined) { return -1; }
+      var type = __nodeType(id);
+      return type === 1 || type === 11 ? id : -1;
+    }
     def(proto, "insertBefore", function (node, child) {
       if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertBefore': 2 arguments required."); }
+      var id = insertionParent(this);
+      if (id >= 0) { return globalThis.__insertDomBefore(id, node, child); }
       nodeArg(node, "insertBefore");
       if (child !== null && child !== undefined) { nodeArg(child, "insertBefore"); }
       var self = this, args = arguments;
@@ -9189,6 +9387,10 @@
       });
     });
     def(proto, "appendChild", function (node) {
+      var id = insertionParent(this);
+      if (id >= 0) {
+        return globalThis.__appendDomChild(id, node);
+      }
       nodeArg(node, "appendChild"); var self = this, args = arguments;
       return own(self, "appendChild", args, function () {
         throw new globalThis.DOMException("This node type cannot contain children.", "HierarchyRequestError");
@@ -9260,7 +9462,33 @@
   defClass("DocumentType", NodeCtor);
   defClass("Attr", NodeCtor);
   var ElementCtor = defClass("Element", NodeCtor);
+  installNavigationGetters(ElementCtor.prototype, [
+    "children", "firstElementChild", "lastElementChild", "childElementCount",
+    "nextElementSibling", "previousElementSibling"
+  ], 1);
+  globalThis.__installAttributeMethods(ElementCtor.prototype);
+  delete globalThis.__installAttributeMethods;
+  globalThis.__installSubtreeQueries(ElementCtor.prototype, 1);
+  globalThis.__installSubtreeQueries(DocumentFragmentCtor.prototype, 11);
+  delete globalThis.__installSubtreeQueries;
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
+  // Keep hidden inherited so custom elements can override it. Use the original
+  // attribute operations to preserve reactions without calling page overrides.
+  (function (get, set, remove) {
+    Object.defineProperty(HTMLElementCtor.prototype, "hidden", {
+      configurable: true, enumerable: true,
+      get: function () {
+        var value = get.call(this, "hidden");
+        if (value === null) { return false; }
+        return __asciiLower(value) === "until-found" ? "until-found" : true;
+      },
+      set: function (value) {
+        if (!value) { remove.call(this, "hidden"); return; }
+        var untilFound = typeof value === "string" && __asciiLower(value) === "until-found";
+        set.call(this, "hidden", untilFound ? "until-found" : "");
+      }
+    });
+  })(ElementCtor.prototype.getAttribute, ElementCtor.prototype.setAttribute, ElementCtor.prototype.removeAttribute);
   defClass("SVGElement", ElementCtor);
   defClass("SVGSVGElement", globalThis.SVGElement);
   defClass("SVGGraphicsElement", globalThis.SVGElement);
@@ -9297,6 +9525,20 @@
   __cachedNodeIds().forEach(function (cachedNode) {
     try { applyNodePrototype(__cachedNode(cachedNode), cachedNode); } catch (e) {}
   });
+
+  // Libraries capture these methods before patching the DOM prototypes.
+  function matches(selectors) {
+    if (!this || typeof this.__node !== "number" || this.nodeType !== 1 || !arguments.length) {
+      throw new TypeError("Element.matches requires an element and a selector");
+    }
+    var result = __elementMatches(this.__node, String(selectors));
+    if (result === null) {
+      throw new globalThis.DOMException("Invalid selector", "SyntaxError");
+    }
+    return result;
+  }
+  def(ElementCtor.prototype, "matches", matches);
+  def(ElementCtor.prototype, "webkitMatchesSelector", matches);
 
   // ElementCSSInlineStyle: `style` on the prototype chain (so assert_idl_attribute passes — it must
   // NOT be an own property). Returns the per-element cached CSSStyleDeclaration stashed by
@@ -9375,6 +9617,7 @@
   // instanceof checks don't throw ReferenceError.
   var DocumentCtor = defClass("Document", NodeCtor);
   defClass("HTMLDocument", DocumentCtor);
+  Object.setPrototypeOf(document, globalThis.HTMLDocument.prototype);
   defClass("XMLDocument", DocumentCtor);
 
   // Re-apply XDocument -> Document wiring now that the global Document interface exists.
@@ -11176,7 +11419,7 @@
       return element;
     });
     function __ceConnected(el) {
-      try { return !!(document.documentElement && document.documentElement.contains(el)); } catch (e) { return false; }
+      try { return treeRoot(el, true) === document; } catch (e) { return false; }
     }
     function __ceName(el) { return ((el && el.tagName) || "").toLowerCase(); }
     function __ceFireAttr(el, name, oldV, newV) {
@@ -11230,9 +11473,13 @@
     function __ceWalk(nodeId) {
       if (nodeId == null || nodeId < 0) { return; }
       try {
-        var el = (typeof globalThis.__nodeById === "function" && globalThis.__nodeById(nodeId)) ||
-                 (typeof globalThis.__canonNode === "function" ? globalThis.__canonNode(nodeId) : null);
-        if (el && el.tagName) { __ceConnect(el); }
+        // Cloning or parsing a subtree need not create JS wrappers for descendants.
+        // Materialize only registered elements, leaving template contents inert.
+        if (__nodeType(nodeId) === 1 && __namespaceUri(nodeId) === "http://www.w3.org/1999/xhtml") {
+          var tag = __tag(nodeId);
+          if (tag === "template") { return; }
+          if (Object.prototype.hasOwnProperty.call(__ceReg, tag)) { __ceConnect(__nodeFor(nodeId)); }
+        }
         var kids = __children(nodeId);
         for (var i = 0; i < kids.length; i++) { __ceWalk(kids[i]); }
       } catch (e) {}
@@ -11242,8 +11489,21 @@
       acc.push(nodeId);
       try { var kids = __children(nodeId); for (var i = 0; i < kids.length; i++) { __ceCollect(kids[i], acc); } } catch (e) {}
     }
+    // Imported nodes belong to the destination document even before insertion.
+    // Use its registry now so property writes go through custom element setters.
+    def(globalThis, "__ceOnImport", function (nodeId) {
+      if (__ceAny) { __ceWalk(nodeId); }
+    });
     // Called from insertNode. Cheap no-op until at least one custom element is defined.
-    def(globalThis, "__ceOnInsert", function (nodeId) { if (__ceAny) { __ceWalk(nodeId); } });
+    def(globalThis, "__ceOnInsert", function (nodeId) {
+      if (!__ceAny) { return; }
+      // Insertion into a detached fragment is not an upgrade request. An explicit
+      // customElements.upgrade() can still walk that fragment directly.
+      for (var id = nodeId; id >= 0; id = __parent(id)) {
+        if (id === document.__node) { __ceWalk(nodeId); return; }
+        if (__tag(id) === "template") { return; }
+      }
+    });
     ["createElement", "createElementNS"].forEach(function (method) {
       var create = document[method];
       document[method] = function () {
@@ -11378,13 +11638,18 @@
       if (!w) { return null; }
       return (typeof globalThis.__canonNode === "function") ? globalThis.__canonNode(w) : w;
     });
-    // Stable contents-document object for a template element (lazily created).
+    // Templates in one document share an inert HTML document. Nested templates already
+    // belong to that document and must not create another one.
+    var templateDocuments = new WeakMap();
     function __templateDocFor(tpl) {
-      if (!tpl.__contentDoc) {
-        try { def(tpl, "__contentDoc", { __isTemplateContentsDoc: true, nodeType: 9, defaultView: null }); }
-        catch (e) { tpl.__contentDoc = { __isTemplateContentsDoc: true, nodeType: 9, defaultView: null }; }
+      var owner = tpl.ownerDocument || document;
+      var contents = templateDocuments.get(owner);
+      if (!contents) {
+        contents = createTemplateDocument();
+        templateDocuments.set(owner, contents);
+        templateDocuments.set(contents, contents);
       }
-      return tpl.__contentDoc;
+      return contents;
     }
     def(globalThis, "__ownerDocumentOf", function (node) {
       try {
@@ -11424,14 +11689,11 @@
             append: function () { for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; this.appendChild(typeof c === "string" ? document.createTextNode(c) : c); } },
             prepend: function () { var r = this.firstChild; for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; this.insertBefore(typeof c === "string" ? document.createTextNode(c) : c, r); } },
             get lastChild() { var k = __children(tplNode); return k.length ? nodeAt(k[k.length - 1]) : null; },
-            get textContent() { var k = __children(tplNode), s = ""; for (var i = 0; i < k.length; i++) { var nd = nodeAt(k[i]); s += (nd && nd.textContent != null ? nd.textContent : ""); } return s; },
             get childNodes() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { a.push(nodeAt(k[i])); } return a; },
             get children() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { a.push(nodeAt(k[i])); } } return a; },
             get firstChild() { var k = __children(tplNode); return k.length ? nodeAt(k[0]) : null; },
             get firstElementChild() { var k = __children(tplNode); for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { return nodeAt(k[i]); } } return null; },
             get childElementCount() { var k = __children(tplNode), n = 0; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { n++; } } return n; },
-            querySelector: function (s) { try { return tpl.querySelector(s); } catch (e) { return null; } },
-            querySelectorAll: function (s) { try { return tpl.querySelectorAll(s); } catch (e) { return []; } },
             getElementById: function (gid) { var found = globalThis.__findElementByIdWithin(tplNode, String(gid)); return found >= 0 ? nodeAt(found) : null; },
             cloneNode: function (deep) {
               var copy = document.createDocumentFragment();
@@ -11443,6 +11705,11 @@
             },
           };
           Object.setPrototypeOf(frag, globalThis.DocumentFragment.prototype);
+          // Give the live fragment its own identity for Node arguments. The parser and
+          // innerHTML still store its children on the template, even after first access.
+          def(frag, "__node", __createDocumentFragment());
+          def(frag, "__templateSource", tplNode);
+          __cacheNode(frag.__node, frag);
           try { def(tpl, "__contentFrag", frag); } catch (e) { tpl.__contentFrag = frag; }
           return frag;
         },
@@ -12401,14 +12668,23 @@
   }
 
   // --- Request / Response (Fetch API classes) ----------------------------------------------
+  // Request copies and fetch use the stored fields, even when page code
+  // shadows public getters. Headers remain live until the next copy.
+  var requestStates = new WeakMap();
+  function requestState(request) {
+    var state = requestStates.get(request);
+    if (!state) { throw new TypeError("Illegal invocation"); }
+    return state;
+  }
   if (typeof globalThis.Request !== "function") {
     var RequestCtor = function (input, init) {
       init = init || {};
-      var fromReq = input && typeof input === "object" && input.__isRequest;
+      var fromReq = requestStates.get(input);
+      var state = {};
       // Per the Fetch standard, the input is parsed against the entry settings object's base URL,
       // which percent-encodes the query/path (e.g. "?ß" -> "?%C3%9F"). A Request cloned from
       // another Request already carries a parsed URL.
-      this.url = fromReq ? input.url : (function () {
+      state.url = fromReq ? fromReq.url : (function () {
         var raw = (input && input.url) ? String(input.url) : String(input);
         try {
           var base;
@@ -12416,22 +12692,35 @@
           return new globalThis.URL(raw, base).href;
         } catch (e) { return raw; }
       })();
-      this.method = String(init.method || (fromReq && input.method) || "GET").toUpperCase();
-      this.headers = new globalThis.Headers(init.headers || (fromReq ? input.headers : null) || {});
-      this.body = init.body !== undefined ? init.body : (fromReq ? input.body : null);
-      this.credentials = init.credentials || "same-origin";
-      this.mode = init.mode || "cors";
-      this.cache = init.cache || "default";
-      this.redirect = init.redirect || "follow";
-      this.referrer = init.referrer || "about:client";
-      this.signal = init.signal || (fromReq ? input.signal : null) || null;
-      this.__isRequest = true;
+      state.method = String(init.method || (fromReq && fromReq.method) || "GET").toUpperCase();
+      state.headers = new globalThis.Headers(init.headers || (fromReq ? fromReq.headers : null) || {});
+      state.body = init.body !== undefined ? init.body : (fromReq ? fromReq.body : null);
+      state.credentials = init.credentials || (fromReq && fromReq.credentials) || "same-origin";
+      state.mode = init.mode || (fromReq && fromReq.mode) || "cors";
+      state.cache = init.cache || (fromReq && fromReq.cache) || "default";
+      state.redirect = init.redirect || (fromReq && fromReq.redirect) || "follow";
+      state.referrer = init.referrer !== undefined ? init.referrer : (fromReq ? fromReq.referrer : "about:client");
+      state.signal = init.signal !== undefined ? init.signal : (fromReq ? fromReq.signal : null);
+      requestStates.set(this, state);
     };
-    RequestCtor.prototype.clone = function () { return new globalThis.Request(this.url, this); };
-    RequestCtor.prototype.text = function () { return Promise.resolve(this.body == null ? "" : String(this.body)); };
-    RequestCtor.prototype.json = function () { try { return Promise.resolve(JSON.parse(this.body == null ? "null" : String(this.body))); } catch (e) { return Promise.reject(e); } };
+    ["url", "method", "headers", "body", "credentials", "mode", "cache", "redirect", "referrer", "signal"].forEach(function (name) {
+      Object.defineProperty(RequestCtor.prototype, name, {
+        get: function () { return requestState(this)[name]; },
+        configurable: true, enumerable: true
+      });
+    });
+    RequestCtor.prototype.clone = function () { requestState(this); return new RequestCtor(this); };
+    RequestCtor.prototype.text = function () {
+      var body = requestState(this).body;
+      return Promise.resolve(body == null ? "" : String(body));
+    };
+    RequestCtor.prototype.json = function () {
+      var body = requestState(this).body;
+      try { return Promise.resolve(JSON.parse(body == null ? "null" : String(body))); }
+      catch (e) { return Promise.reject(e); }
+    };
     RequestCtor.prototype.formData = function () {
-      var b = this.body;
+      var state = requestState(this), b = state.body;
       // A FormData body is returned as a fresh copy (no re-serialization round-trip needed).
       if (b && (b.__isFormData || (typeof globalThis.FormData === "function" && b instanceof globalThis.FormData))) {
         var copy = new globalThis.FormData();
@@ -12439,14 +12728,14 @@
         return Promise.resolve(copy);
       }
       if (__isBlobLike(b)) {
-        return __bodyToFormData(__blobTextSync(b), b.type || (this.headers && this.headers.get && this.headers.get("content-type")));
+        return __bodyToFormData(__blobTextSync(b), b.type || (state.headers.get("content-type")));
       }
-      return __bodyToFormData(b == null ? "" : String(b), this.headers && this.headers.get && this.headers.get("content-type"));
+      return __bodyToFormData(b == null ? "" : String(b), state.headers.get("content-type"));
     };
     RequestCtor.prototype.blob = function () {
-      var b = this.body;
+      var state = requestState(this), b = state.body;
       if (__isBlobLike(b)) { return Promise.resolve(b); }
-      var ct = (this.headers && this.headers.get && this.headers.get("content-type")) || "";
+      var ct = (state.headers.get("content-type")) || "";
       return Promise.resolve(new globalThis.Blob([b == null ? "" : String(b)], { type: ct }));
     };
     def(globalThis, "Request", RequestCtor);
@@ -12465,13 +12754,16 @@
       this.redirected = !!init.redirected;
       this.type = init.type || "default";
       this.bodyUsed = false;
-      this.body = null;
-      // Body extraction: strings pass through; a FormData serializes to multipart/form-data (and
+      // Body extraction: snapshot binary inputs and keep text lazy; a FormData serializes to multipart/form-data (and
       // supplies the boundary content-type); a Blob contributes its bytes + type; URLSearchParams
       // becomes urlencoded; anything else is stringified. The content-type is only set when the
       // init headers didn't already provide one.
       if (body == null) {
-        this.__body = "";
+        this.__body = null;
+      } else if (body instanceof ArrayBuffer) {
+        this.__body = new Uint8Array(body).slice();
+      } else if (ArrayBuffer.isView(body)) {
+        this.__body = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
       } else if (typeof body === "string") {
         this.__body = body;
       } else if (body.__isFormData || (typeof globalThis.FormData === "function" && body instanceof globalThis.FormData)) {
@@ -12479,7 +12771,7 @@
         this.__body = __formDataToMultipart(body, __rb);
         if (!this.headers.has("content-type")) { this.headers.set("content-type", "multipart/form-data; boundary=" + __rb); }
       } else if (__isBlobLike(body)) {
-        this.__body = __blobTextSync(body);
+        this.__body = new Uint8Array(body.__blobBytes);
         if (!this.headers.has("content-type") && body.type) { this.headers.set("content-type", body.type); }
       } else if (typeof globalThis.URLSearchParams === "function" && body instanceof globalThis.URLSearchParams) {
         this.__body = body.toString();
@@ -12491,19 +12783,47 @@
       }
       this.__isResponse = true;
     };
-    ResponseCtor.prototype.text = function () { this.bodyUsed = true; return Promise.resolve(this.__body); };
-    ResponseCtor.prototype.json = function () { this.bodyUsed = true; try { return Promise.resolve(JSON.parse(this.__body)); } catch (e) { return Promise.reject(e); } };
-    ResponseCtor.prototype.arrayBuffer = function () { return Promise.resolve(new ArrayBuffer(0)); };
-    ResponseCtor.prototype.blob = function () { this.bodyUsed = true; return Promise.resolve(new globalThis.Blob([this.__body], { type: (this.headers.get && this.headers.get("content-type")) || "" })); };
-    ResponseCtor.prototype.formData = function () { this.bodyUsed = true; return __bodyToFormData(this.__body, this.headers && this.headers.get && this.headers.get("content-type")); };
-    // body: a ReadableStream of the response's bytes (UTF-8). Reading it marks the body used.
+    function responseBytes(body) {
+      return typeof body === "string" ? new globalThis.TextEncoder().encode(body) : body.slice();
+    }
+    function responseText(body) {
+      return typeof body === "string" ? body : new globalThis.TextDecoder().decode(body);
+    }
+    function consumeResponse(response, read) {
+      if (response.bodyUsed || (response.__bodyStream && response.__bodyStream.locked)) { return Promise.reject(new TypeError("Body already used")); }
+      response.bodyUsed = response.__body !== null;
+      try { return Promise.resolve(read(response.__body === null ? "" : response.__body)); }
+      catch (e) { return Promise.reject(e); }
+    }
+    ResponseCtor.prototype.text = function () { return consumeResponse(this, responseText); };
+    ResponseCtor.prototype.json = function () {
+      return consumeResponse(this, function (body) { return JSON.parse(responseText(body)); });
+    };
+    ResponseCtor.prototype.arrayBuffer = function () {
+      return consumeResponse(this, function (body) { return responseBytes(body).buffer; });
+    };
+    ResponseCtor.prototype.blob = function () {
+      var type = this.headers.get("content-type") || "";
+      return consumeResponse(this, function (body) { return new globalThis.Blob([body], { type: type }); });
+    };
+    ResponseCtor.prototype.formData = function () {
+      var type = this.headers.get("content-type");
+      return consumeResponse(this, function (body) { return __bodyToFormData(responseText(body), type); });
+    };
     Object.defineProperty(ResponseCtor.prototype, "body", {
       get: function () {
         if (this.__bodyStream) { return this.__bodyStream; }
         var self = this;
-        var src = String(this.__body == null ? "" : this.__body);
-        var bytes = (typeof globalThis.TextEncoder === "function") ? new globalThis.TextEncoder().encode(src) : (function () { var a = []; for (var i = 0; i < src.length; i++) { a.push(src.charCodeAt(i) & 0xff); } return new Uint8Array(a); })();
-        this.__bodyStream = new globalThis.ReadableStream({ start: function (c) { self.bodyUsed = true; c.enqueue(bytes); c.close(); } });
+        if (this.__body === null) { return null; }
+        this.__bodyStream = new globalThis.ReadableStream({
+          pull: function (c) {
+            if (!self.bodyUsed) {
+              self.bodyUsed = true;
+              c.enqueue(responseBytes(self.__body));
+            }
+            c.close();
+          }
+        });
         return this.__bodyStream;
       }, configurable: true, enumerable: true
     });
@@ -14214,9 +14534,19 @@
       statusText: env.statusText != null ? String(env.statusText) : "",
       url: env.url != null ? String(env.url) : fallbackUrl,
       body: env.body != null ? String(env.body) : "",
+      bodyBase64: Object.prototype.hasOwnProperty.call(env, "bodyBase64") ? env.bodyBase64 : null,
       headers: __exposedHeaders(raw, crossOrigin, credentialed),
       type: crossOrigin ? "cors" : "basic"
     };
+  }
+  // Decode only after CORS checks. XHR still reads the envelope's text field.
+  var decodeResponseBase64 = globalThis.atob;
+  function __fetchResponseBody(p) {
+    if (typeof p.bodyBase64 !== "string") { return p.body; }
+    var raw = decodeResponseBase64(p.bodyBase64);
+    var bytes = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); }
+    return bytes;
   }
   // Build a Response from a host JSON envelope string, applying CORS via the optional `cors` plan.
   // Returns null on a CORS network error (the caller rejects/throws).
@@ -14224,7 +14554,7 @@
     var env = JSON.parse(envelope);
     var p = __processEnvelope(env, fallbackUrl, cors);
     if (p.networkError) { return null; }
-    return new globalThis.Response(p.body, {
+    return new globalThis.Response(__fetchResponseBody(p), {
       status: p.status, statusText: p.statusText, headers: p.headers, url: p.url, type: p.type
     });
   }
@@ -14253,6 +14583,31 @@
     pending.reject(reason || new TypeError("Failed to fetch"));
   });
 
+  // The host request takes one byte buffer. Copy each view before pulling
+  // again because a producer may reuse its backing store.
+  function readUpload(reader) {
+    var chunks = [], length = 0;
+    function next(result) {
+      if (result.done) {
+        var bytes = new Uint8Array(length), offset = 0;
+        for (var i = 0; i < chunks.length; i++) {
+          bytes.set(chunks[i], offset);
+          offset += chunks[i].byteLength;
+        }
+        return bytes;
+      }
+      if (!(result.value instanceof Uint8Array)) {
+        throw new TypeError("Request body stream must yield Uint8Array chunks");
+      }
+      if (result.value.byteLength) {
+        chunks.push(result.value.slice());
+        length += result.value.byteLength;
+      }
+      return reader.read().then(next);
+    }
+    return reader.read().then(next);
+  }
+
   // fetch: starts the request via the native __startFetch primitive (which runs the host request
   // on a background thread) and returns a Promise parked in __pendingFetches, settled later by
   // __resolveFetch/__rejectFetch during the Rust drain. Sends the method, headers, and serialized
@@ -14261,9 +14616,20 @@
   if (typeof globalThis.fetch !== "function") {
     def(globalThis, "fetch", function (input, init) {
       init = init || {};
+      // Resolve RequestInit overrides once, before both service worker interception
+      // and the network path. A Request carries more than its URL.
       var url;
-      try { url = (input && input.url) ? String(input.url) : String(input); }
-      catch (e) { url = String(input); }
+      if (requestStates.has(input)) {
+        try { init = requestState(new RequestCtor(input, init)); }
+        catch (error) { return Promise.reject(error); }
+        if ((init.method === "GET" || init.method === "HEAD") && init.body != null) {
+          return Promise.reject(new TypeError("GET and HEAD requests cannot have a body"));
+        }
+        url = init.url;
+      } else {
+        try { url = (input && input.url) ? String(input.url) : String(input); }
+        catch (e) { url = String(input); }
+      }
       // Dangling-markup mitigation: a request URL containing both "<" and a newline/CR/tab is a
       // network error (blocks data exfiltration via unclosed markup in resource URLs).
       if (url.indexOf("<") >= 0 && /[\n\r\t]/.test(url)) {
@@ -14278,8 +14644,7 @@
         if (intercepted) { return intercepted; }
       }
 
-      // Honor an AbortSignal: a fetch on an already-aborted signal rejects with AbortError. (Our
-      // fetch is synchronous, so only pre-abort is observable.)
+      // Reject a pre-aborted request before taking a lock on its body.
       var signal = init.signal;
       if (signal && signal.aborted) {
         return Promise.reject(signal.reason || new globalThis.DOMException("The operation was aborted.", "AbortError"));
@@ -14305,9 +14670,17 @@
       // --- Body serialization (GET/HEAD carry no body). ---
       var bodyStr = "";
       var rawBody = init.body;
-      if (method !== "GET" && method !== "HEAD" && rawBody != null) {
+      var streaming = typeof globalThis.ReadableStream === "function" && rawBody instanceof globalThis.ReadableStream;
+      if (streaming && (method === "GET" || method === "HEAD" || rawBody.locked || rawBody._disturbed)) {
+        return Promise.reject(new TypeError("Unusable request body stream"));
+      }
+      if (!streaming && method !== "GET" && method !== "HEAD" && rawBody != null) {
         if (typeof rawBody === "string") {
           bodyStr = rawBody;
+        } else if (rawBody instanceof ArrayBuffer) {
+          bodyStr = new Uint8Array(rawBody).slice();
+        } else if (ArrayBuffer.isView(rawBody)) {
+          bodyStr = new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength).slice();
         } else if (rawBody.__isFormData || (typeof globalThis.FormData === "function" && rawBody instanceof globalThis.FormData)) {
           // FormData: encoded as urlencoded (real multipart/form-data is NOT implemented).
           bodyStr = __formDataToUrlEncoded(rawBody);
@@ -14339,20 +14712,36 @@
         var settled = false;
         function finish(p) {
           if (settled) { return; } settled = true;
-          resolve(new globalThis.Response(p.body, {
+          resolve(new globalThis.Response(__fetchResponseBody(p), {
             status: p.status, statusText: p.statusText, headers: p.headers, url: p.url, type: p.type, redirected: !!p.redirected
           }));
         }
         function fail() { if (settled) { return; } settled = true; reject(new TypeError("Failed to fetch")); }
+        var reader = streaming ? rawBody.getReader() : null;
         // AbortSignal: aborting forgets the request and rejects with the abort reason (a late
         // background completion is then ignored because `settled` is set).
         if (signal && typeof signal.addEventListener === "function") {
           signal.addEventListener("abort", function () {
             if (settled) { return; } settled = true;
+            if (reader) { reader.cancel(signal.reason).catch(function () {}); }
             reject(signal.reason || new globalThis.DOMException("The operation was aborted.", "AbortError"));
           });
         }
-        __corsRequestAsync(method, absUrl, bodyStr, headers, fMode, fCreds === "include", finish, fail);
+        function send(bytes) {
+          if (!settled) { __corsRequestAsync(method, absUrl, bytes, headers, fMode, fCreds === "include", finish, fail); }
+        }
+        if (reader) {
+          readUpload(reader).then(function (bytes) {
+            reader = null;
+            send(bytes);
+          }).catch(function (error) {
+            reader = null;
+            settled = true;
+            reject(error);
+          });
+        } else {
+          send(bodyStr);
+        }
       });
     });
   }
@@ -15333,9 +15722,11 @@
     }
 
     var keyboard = type === "keydown" || type === "keypress" || type === "keyup";
-    var Ctor = keyboard ? globalThis.KeyboardEvent : mouseTypes[type] ? globalThis.MouseEvent : globalThis.Event;
+    var editing = (type === "beforeinput" || type === "input") && props && props.inputType;
+    var Ctor = editing ? globalThis.InputEvent : keyboard ? globalThis.KeyboardEvent :
+      mouseTypes[type] ? globalThis.MouseEvent : globalThis.Event;
     var ev;
-    var init = { bubbles: true, cancelable: true, composed: true };
+    var init = { bubbles: true, cancelable: type !== "input", composed: true };
     if (props) { for (var member in props) { init[member] = props[member]; } }
     if (mouseTypes[type] && init.buttons === undefined) {
       init.buttons = type === "mousedown" || type === "pointerdown" ? 1 : 0;
@@ -15487,10 +15878,55 @@
   });
 
   // --- key input handler (driven from Rust on physical key presses) -------------------------
-  // Fire keydown, mutate the focused text field's value (firing input), then keyup. Returns
-  // nothing; the caller reads back the updated DOM snapshot. Text-like <input>/<textarea> only.
+  function advanceTabFocus(backward) {
+    var current = document.activeElement;
+    var candidates = Array.from(document.querySelectorAll(
+      "a[href],button,input,select,textarea,summary,iframe,[tabindex],[contenteditable]"
+    )).filter(function (node) {
+      return node === current || node.tabIndex >= 0 ||
+        (!node.hasAttribute("tabindex") && node.hasAttribute("contenteditable") && node.contentEditable !== "false");
+    });
+    // Positive tabindex values precede the normal document order. Stable sorting
+    // preserves tree order among equal priorities.
+    function priority(node) { return node.tabIndex > 0 ? node.tabIndex : Infinity; }
+    candidates.sort(function (a, b) { return priority(a) - priority(b); });
+    if (backward) { candidates.reverse(); }
+    for (var i = candidates.indexOf(current) + 1; i < candidates.length; i++) {
+      var next = candidates[i];
+      if (next.closest("[hidden]") || next.matches(":disabled") || getComputedStyle(next).display === "none") { continue; }
+      focusElement.call(next);
+      if (document.activeElement !== current) { return true; }
+    }
+    changeElementFocus(null);
+    return false;
+  }
+  // Reuse mouse activation so click cancellation and form defaults follow the
+  // same path as pointer input. A handler may disable or remove the button.
+  function activateKeyButton(el, nodeId) {
+    var tag = __activationTag(el);
+    if (tag !== "button" && !(tag === "input" && /^(button|submit|reset|image)$/.test(__activationType(el)))) { return; }
+    if (el.isConnected && !el.hasAttribute("disabled")) {
+      __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
+    }
+  }
+  // The host passes cancellation forward between each phase of the key press.
+  function setTextRange(el, start, end, direction) {
+    def(el, "selectionStart", start);
+    def(el, "selectionEnd", end);
+    def(el, "selectionDirection", direction === "forward" || direction === "backward" ? direction : "none");
+  }
+  // Selection offsets are UTF-16 indices. Avoid splitting a surrogate pair.
+  function adjacentCaret(value, pos, step) {
+    var next = Math.max(0, Math.min(value.length, pos + step));
+    if (value.charCodeAt(next - 1) >= 0xd800 && value.charCodeAt(next - 1) <= 0xdbff &&
+        value.charCodeAt(next) >= 0xdc00 && value.charCodeAt(next) <= 0xdfff) { next += step; }
+    return next;
+  }
   var textInputTypes = { text: 1, search: 1, email: 1, url: 1, tel: 1, password: 1, number: 1, "": 1 };
-  def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed) {
+  def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed, shift) {
+    if (key === "Tab" && (phase === "keyup" || nodeId === document.__node)) {
+      nodeId = (document.activeElement || document.body || document.documentElement).__node;
+    }
     var el = null;
     try { el = canon(__wrapNode(nodeId)); } catch (e) { el = null; }
     if (!el) { return; }
@@ -15502,7 +15938,7 @@
     var keyCodes = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Delete: 46,
       ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 };
     var keyCode = keyCodes[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    var keyProps = { key: key, code: code, keyCode: keyCode, which: keyCode, charCode: 0 };
+    var keyProps = { key: key, code: code, keyCode: keyCode, which: keyCode, charCode: 0, shiftKey: !!shift };
     // Cancellation suppresses keypress and the default edit, but not keyup.
     var allowMutation = allowed !== false;
     if (!phase || phase === "keydown") {
@@ -15518,6 +15954,12 @@
     if (phase === "keypress") { return allowMutation; }
 
     if ((!phase || phase === "default") && allowMutation) {
+      if (key === "Tab") { return advanceTabFocus(shift) ? true : "leave-page"; }
+      if (key === "Enter") {
+        if (el.isConnected && __activationTag(el) === "a" && el.hasAttribute("href")) {
+          __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
+        } else { activateKeyButton(el, nodeId); }
+      }
       var tag = "";
       try { tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : ""; } catch (e2) {}
       var isTextarea = tag === "textarea";
@@ -15534,30 +15976,39 @@
       if ((isTextInput || isTextarea) && !disabled && !readonly) {
         var cur = "";
         try { cur = el.value == null ? "" : String(el.value); } catch (e6) { cur = ""; }
-        var next = cur;
-        var mutated = false;
-        if (key === "Backspace") {
-          if (cur.length > 0) { next = cur.slice(0, -1); mutated = true; }
-          else { mutated = true; }
-        } else if (key === "Delete") {
-          // Simplified: drop the last char (no caret tracking).
-          if (cur.length > 0) { next = cur.slice(0, -1); mutated = true; }
-          else { mutated = true; }
-        } else if (key === "Enter") {
-          if (isTextarea) { next = cur + "\n"; mutated = true; }
-          // <input>: Enter submits; no value change here.
-        } else if (key.length === 1) {
-          next = cur + key; mutated = true;
+        var end = el.selectionEnd == null ? cur.length : Math.min(el.selectionEnd >>> 0, cur.length);
+        var start = el.selectionStart == null ? end : Math.min(el.selectionStart >>> 0, end);
+        var caret;
+        if (key === "ArrowLeft") { caret = start === end ? adjacentCaret(cur, start, -1) : start; }
+        if (key === "ArrowRight") { caret = start === end ? adjacentCaret(cur, end, 1) : end; }
+        if (key === "Home") { caret = isTextarea ? cur.slice(0, start).lastIndexOf("\n") + 1 : 0; }
+        if (key === "End") {
+          var lineEnd = isTextarea ? cur.indexOf("\n", end) : -1;
+          caret = lineEnd < 0 ? cur.length : lineEnd;
         }
+        if (caret !== undefined) { setTextRange(el, caret, caret); }
+        var insert = key.length === 1 ? key : key === "Enter" && isTextarea ? "\n" : "";
+        if (start === end && key === "Backspace") { start = adjacentCaret(cur, start, -1); }
+        if (start === end && key === "Delete") { end = adjacentCaret(cur, end, 1); }
+        var mutated = insert !== "" || ((key === "Backspace" || key === "Delete") && start !== end);
+        var next = mutated ? cur.slice(0, start) + insert + cur.slice(end) : cur;
         if (mutated) {
+          var edit = {
+            data: key.length === 1 ? key : null,
+            inputType: key === "Backspace" ? "deleteContentBackward" :
+              key === "Delete" ? "deleteContentForward" :
+              key === "Enter" ? "insertLineBreak" : "insertText"
+          };
+          if (!__dispatchSyntheticEvent(nodeId, "beforeinput", edit)) { return false; }
           if (el.__userEditStart === undefined) { el.__userEditStart = cur; }
           // A native edit changes the control's backing value without invoking an own JS
           // setter (React installs one to distinguish programmatic writes from user input).
           try {
             if (isTextInput) { __setInputValue(nodeId, next); }
             else { __setAttr(nodeId, "value", next); }
+            setTextRange(el, start + insert.length, start + insert.length);
           } catch (e7) {}
-          __dispatchSyntheticEvent(nodeId, "input", {});
+          __dispatchSyntheticEvent(nodeId, "input", edit);
         }
         if (key === "Enter" && isTextInput) {
           if (el.__userEditStart !== undefined && el.value !== el.__userEditStart) {
@@ -15569,8 +16020,11 @@
       }
     }
 
-    // keyup always fires.
-    if (!phase || phase === "keyup") { __dispatchSyntheticEvent(nodeId, "keyup", keyProps); }
+    // Space activates on release, after keyup handlers have had a chance to cancel.
+    if (!phase || phase === "keyup") {
+      var released = __dispatchSyntheticEvent(nodeId, "keyup", keyProps);
+      if (key === " " && released && allowMutation) { activateKeyButton(el, nodeId); }
+    }
     return allowMutation;
   });
 

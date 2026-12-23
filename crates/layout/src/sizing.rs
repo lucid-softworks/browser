@@ -8,8 +8,28 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ctx {
     pub(crate) positioned: Rect,
+    /// Nearest size query container's content height, falling back to the viewport.
+    pub(crate) query_height: f32,
+    /// Percentage basis for tables through auto-height blocks in a quirks body.
+    pub(crate) quirks_table_basis: Option<f32>,
     pub(crate) viewport: Rect,
     pub(crate) scrollport: Option<Rect>,
+}
+
+impl Ctx {
+    pub(crate) fn for_children(
+        mut self,
+        parent: &LayoutBox,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    ) -> Self {
+        if style_of(parent, styles)
+            .and_then(|s| s.extra_properties.get("container-type"))
+            .is_some_and(|v| v == "size")
+        {
+            self.query_height = parent.dimensions.content.height;
+        }
+        self
+    }
 }
 
 /// The explicit content width set on a box's node (if any).

@@ -115,6 +115,7 @@ fn force_style_colors(
         s.color = text_color;
     }
     if !s.border_is_system {
+        s.border_colors = None;
         s.border_color = (0, 0, 0); // CanvasText
     }
     if (s.background_color.is_some() || paint_bg) && !s.bg_is_system {
@@ -840,7 +841,7 @@ pub(crate) fn compute_element_style<'a>(
         visited_link: false,   // not inherited; set by the forced-colors pass
         font_size: parent.font_size,
         font_family: parent.font_family.clone(),
-        bold: parent.bold,
+        font_weight: parent.font_weight,
         italic: parent.italic,
         text_align: parent.text_align,
         display_none: false, // not inherited
@@ -878,9 +879,12 @@ pub(crate) fn compute_element_style<'a>(
         min_height: None,
         max_height: None,
         margin: Edges::default(),
+        quirky_margin_top: false,
+        quirky_margin_bottom: false,
         margin_auto: [false; 4],
         padding: Edges::default(),
         border: Edges::default(),
+        border_colors: None,
         border_color: parent.color, // initial border-color is currentColor
         overflow_scrollport: false, // not inherited; initial overflow is `visible`
         // border-collapse / border-spacing inherit (set on the table, read by cells).
@@ -923,6 +927,7 @@ pub(crate) fn compute_element_style<'a>(
         grid_row: None,
         // Typography extras inherit.
         line_height: parent.line_height,
+        line_height_ratio: parent.line_height_ratio,
         line_clamp: None, // not inherited
         text_transform: parent.text_transform,
         letter_spacing: parent.letter_spacing,
@@ -932,6 +937,14 @@ pub(crate) fn compute_element_style<'a>(
         visibility: parent.visibility,
         list_style_type: parent.list_style_type,
         underline: parent.underline,
+        underline_style: if parent.underline {
+            parent.underline_style
+        } else {
+            UnderlineStyle {
+                offset: parent.underline_style.offset,
+                ..Default::default()
+            }
+        },
         line_through: parent.line_through,
         overline: parent.overline,
         // `vertical-align` is not inherited; each box starts at the baseline.
@@ -950,6 +963,7 @@ pub(crate) fn compute_element_style<'a>(
         transform_origin: (0.5, 0.5),
         // `mask-image` is not inherited; each box starts unmasked.
         mask_image: None,
+        mask_gradient: None,
         // `content` only applies to generated pseudo-elements; ordinary elements never carry one.
         content: None,
         before: None,
@@ -971,6 +985,31 @@ pub(crate) fn compute_element_style<'a>(
         "contain-intrinsic-block-size",
     ] {
         style.extra_properties.remove(property);
+    }
+    // The SVG painter carries presentation paint (including gradients and
+    // none) down the subtree. A local attribute replaces inherited CSS paint
+    // before author rules and inline declarations are applied to this element.
+    if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
+        for property in ["fill", "stroke"] {
+            let Some(value) = el.attrs.get(property) else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty()
+                || value.eq_ignore_ascii_case("inherit")
+                || value.eq_ignore_ascii_case("unset")
+            {
+                continue;
+            }
+            if let Some(colors) = style.extra_colors.as_mut() {
+                colors.remove(property);
+            }
+            if property == "fill" {
+                style.svg_fill_current = false;
+            } else {
+                style.svg_stroke_current = false;
+            }
+        }
     }
     if parent_hidden {
         style.display_none = true;
@@ -1153,10 +1192,9 @@ pub(crate) fn compute_element_style<'a>(
         let mut declared_here: std::collections::HashSet<String> = std::collections::HashSet::new();
         for m in &matches {
             for (prop, val) in m.decls {
-                if let Some(name) = prop.strip_prefix("--") {
-                    let key = format!("--{name}");
-                    declared_here.insert(key.clone());
-                    vars.insert(key, val.clone());
+                if prop.starts_with("--") {
+                    declared_here.insert(prop.clone());
+                    set_custom_property(&mut vars, prop, val);
                 }
             }
         }
@@ -1190,17 +1228,20 @@ pub(crate) fn compute_element_style<'a>(
     let inherited_color = parent.color;
     // `font-size` must be resolved before any other declaration, because `em`-based values
     // (insets, line-height, edges…) compute against *this element's* font size regardless of
-    // declaration order. Apply the winning `font-size` first, then everything else.
+    // declaration order. Likewise light-dark() needs the final color-scheme.
     for important_pass in [false, true] {
         for m in &matches {
             for (prop, val) in m.decls {
-                if prop.eq_ignore_ascii_case("font-size") || prop.eq_ignore_ascii_case("font") {
+                if prop.eq_ignore_ascii_case("color-scheme")
+                    || prop.eq_ignore_ascii_case("font-size")
+                    || prop.eq_ignore_ascii_case("font")
+                {
                     let (val, important) = split_importance(val);
                     if important != important_pass {
                         continue;
                     }
                     let resolved = resolve_vars(val, &vars);
-                    // Only carry the size out: other shorthand longhands participate in their
+                    // Only carry the size and scheme out: other shorthand longhands participate in their
                     // ordinary cascade below, after the element's final size is known.
                     let mut font = style.clone();
                     let current_color = font.color;
@@ -1214,15 +1255,22 @@ pub(crate) fn compute_element_style<'a>(
                         m.base,
                     );
                     style.font_size = font.font_size;
+                    style.color_scheme = font.color_scheme;
                 }
             }
         }
     }
+    if let Some(ratio) = style.line_height_ratio {
+        style.line_height = Some(ratio * style.font_size);
+    }
     // Normal (non-important) declarations, in ascending cascade order (later wins).
     for m in &matches {
         for (prop, val) in m.decls {
-            if prop.starts_with("--") || prop.eq_ignore_ascii_case("font-size") {
-                continue; // custom properties are environment; font-size already applied above
+            if prop.starts_with("--")
+                || prop.eq_ignore_ascii_case("font-size")
+                || prop.eq_ignore_ascii_case("color-scheme")
+            {
+                continue; // already resolved above
             }
             let (val, important) = split_importance(val);
             if important {
@@ -1251,7 +1299,10 @@ pub(crate) fn compute_element_style<'a>(
     // cascade order so the most-specific/last important declaration takes effect.
     for m in &matches {
         for (prop, val) in m.decls {
-            if prop.starts_with("--") || prop.eq_ignore_ascii_case("font-size") {
+            if prop.starts_with("--")
+                || prop.eq_ignore_ascii_case("font-size")
+                || prop.eq_ignore_ascii_case("color-scheme")
+            {
                 continue;
             }
             let (val, important) = split_importance(val);
@@ -1276,6 +1327,38 @@ pub(crate) fn compute_element_style<'a>(
                 m.base,
             );
         }
+    }
+
+    // Keep the computed value intact. Only layout knows whether preceding siblings
+    // collapse through to the body's start. Author declarations opt out even when
+    // they specify the same value as the UA rule.
+    if doc.quirks_mode
+        && style.margin.top > 0.
+        && doc.get(node_id).parent.is_some_and(
+            |id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "body"),
+        )
+    {
+        style.quirky_margin_top = !matches.iter().any(|m| {
+            m.origin != 0
+                && m.decls.iter().any(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "margin" | "margin-top" | "margin-block" | "margin-block-start" | "all"
+                    )
+                })
+        });
+    }
+
+    if doc.quirks_mode && el.tag == "p" && style.margin.bottom > 0. {
+        style.quirky_margin_bottom = !matches.iter().any(|m| {
+            m.origin != 0
+                && m.decls.iter().any(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "margin" | "margin-bottom" | "margin-block" | "margin-block-end" | "all"
+                    )
+                })
+        });
     }
 
     // The UA stylesheet emits `display: block` for block tags; everything else defaults to

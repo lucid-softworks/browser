@@ -69,7 +69,6 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
     let parent_state = host_state(scope);
     let (_, _, parent_ratio) = crate::host_context::device_metrics();
     let parent_dark = crate::host_context::color_scheme_dark();
-    crate::forced_layout::ensure_layout_fresh(&parent_state);
     let frames = with_frames(scope, |registry, scope| {
         registry
             .borrow()
@@ -78,6 +77,12 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             .map(|f| (f.node_id, f.generation, f.context.clone(), f.host.clone()))
             .collect::<Vec<_>>()
     });
+    // Only a parent with live child frames needs geometry here. Leaf frames
+    // are laid out by the renderer when their snapshot is painted.
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    crate::forced_layout::ensure_layout_fresh(&parent_state);
     let mut snapshots = Vec::new();
     for (node, generation, realm, host) in frames {
         let id = dom::NodeId(node as usize);
@@ -118,7 +123,7 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             }
             let children = snapshot_frames(scope);
             let url = state.page_url.borrow().clone();
-            let styles = crate::collect_author_sheets(&state.doc.borrow(), &state.fetcher, &url);
+            let styles = state.author_sheets(&state.doc.borrow());
             let canvas_lists = inspect_string(
                 scope,
                 "JSON.stringify((globalThis.__canvasLists||function(){return []})())",
@@ -501,7 +506,7 @@ fn build_browsing_context(
             } else {
                 // Fetch the document HTML via the host fetcher (envelope JSON: {ok,status,body,...}).
                 // The envelope's `url` is the post-redirect final URL — use it as the frame's base.
-                match request_fetcher("GET", url, "", "{}") {
+                match request_fetcher("GET", url, b"", "{}") {
                     Some(env) => match extract_envelope_body(&env) {
                         Some(body) => {
                             let final_u = extract_envelope_url(&env).filter(|u| !u.is_empty());
@@ -621,7 +626,7 @@ fn build_browsing_context(
         ctx.set_import_base_for_host(&frame_url);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {
-                let Some(body) = request_fetcher("GET", &source, "", "{}")
+                let Some(body) = request_fetcher("GET", &source, b"", "{}")
                     .and_then(|envelope| extract_envelope_body(&envelope))
                 else {
                     continue;

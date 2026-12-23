@@ -160,11 +160,9 @@ enum InsertMode {
 
 /// Parse an HTML string into a [`dom::Document`].
 pub fn parse(html: &str) -> Document {
-    // Single source of truth: delegate to the streaming parser. Feeding the whole input then
-    // finishing is equivalent to a one-shot parse of the full string.
-    let mut p = StreamParser::new();
-    p.feed(html.as_bytes());
-    p.finish()
+    // The input is already validated UTF-8. Streaming callers use the same parser
+    // after assembling and decoding their chunks.
+    Parser::new(html).run()
 }
 
 /// Incremental HTML parser: feed bytes as they arrive, snapshot the partial DOM at any time, and
@@ -267,10 +265,12 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(html: &'a str) -> Self {
+        let mut doc = Document::new();
+        doc.quirks_mode = true;
         Parser {
             input: html.as_bytes(),
             pos: 0,
-            doc: Document::new(),
+            doc,
             open: Vec::new(),
             text_buf: String::new(),
             mode: InsertMode::Initial,
@@ -287,10 +287,10 @@ impl<'a> Parser<'a> {
     }
 
     /// The lowercased tag name of an open element (empty for non-elements).
-    fn tag_of(&self, id: NodeId) -> String {
+    fn tag_of(&self, id: NodeId) -> &str {
         match &self.doc.get(id).data {
-            NodeData::Element(e) => e.tag.to_ascii_lowercase(),
-            _ => String::new(),
+            NodeData::Element(e) => &e.tag,
+            _ => "",
         }
     }
 
@@ -306,7 +306,7 @@ impl<'a> Parser<'a> {
                 self.open.truncate(i);
                 return;
             }
-            if STOP.contains(&name.as_str()) {
+            if STOP.contains(&name) {
                 return;
             }
         }
@@ -316,11 +316,11 @@ impl<'a> Parser<'a> {
     fn close_to(&mut self, targets: &[&str], stops: &[&str]) {
         for i in (0..self.open.len()).rev() {
             let name = self.tag_of(self.open[i]);
-            if targets.contains(&name.as_str()) {
+            if targets.contains(&name) {
                 self.open.truncate(i);
                 return;
             }
-            if stops.contains(&name.as_str()) {
+            if stops.contains(&name) {
                 return;
             }
         }
@@ -525,19 +525,11 @@ impl<'a> Parser<'a> {
             if c == b'&' {
                 self.consume_entity_into_text();
             } else {
-                // Copy one UTF-8 scalar. We operate on bytes but the input came from a
-                // &str, so byte boundaries that are not '<'/'&' are safe to copy verbatim.
+                // Both delimiters are ASCII, so a complete run ends on a UTF-8 boundary.
                 let start = self.pos;
-                self.pos += 1;
-                // Extend over continuation bytes of a multi-byte UTF-8 sequence.
-                while let Some(b) = self.peek_at(0) {
-                    if b & 0b1100_0000 == 0b1000_0000 {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
+                while self.pos < self.input.len() && !matches!(self.input[self.pos], b'<' | b'&') {
+                    self.pos += 1;
                 }
-                // Safe: bytes [start, self.pos) form complete UTF-8 from the original &str.
                 let s = std::str::from_utf8(&self.input[start..self.pos]).unwrap_or("");
                 self.text_buf.push_str(s);
             }
@@ -676,9 +668,30 @@ impl<'a> Parser<'a> {
         self.doc.append_child(parent, NodeData::Comment(content));
     }
 
+    // Unlike attributes, doctype identifiers do not expand character references.
+    fn doctype_identifier(&mut self) -> Option<String> {
+        self.skip_whitespace();
+        let quote = self.peek_at(0)?;
+        if !matches!(quote, b'\'' | b'"') {
+            return None;
+        }
+        self.consume_byte();
+        let start = self.pos;
+        while let Some(c) = self.peek_at(0) {
+            if c == quote {
+                let id = String::from_utf8_lossy(&self.input[start..self.pos]).into_owned();
+                self.consume_byte();
+                return Some(id);
+            }
+            if c == b'>' {
+                break;
+            }
+            self.consume_byte();
+        }
+        None
+    }
+
     fn parse_doctype(&mut self) {
-        // cursor on "<!doctype". Skip the keyword, capture the name token (e.g. "html"), then
-        // consume the rest up to '>'. Public/system identifiers are not parsed (left empty).
         self.pos += "<!doctype".len();
         self.skip_whitespace();
         let start = self.pos;
@@ -692,17 +705,54 @@ impl<'a> Parser<'a> {
         let name = std::str::from_utf8(&self.input[start..self.pos])
             .unwrap_or("")
             .to_ascii_lowercase();
+        self.skip_whitespace();
+        let mut public_id = String::new();
+        let mut system_id = None;
+        let mut malformed = false;
+        if self.starts_with_ci("public") {
+            self.pos += 6;
+            if let Some(id) = self.doctype_identifier() {
+                public_id = id;
+                self.skip_whitespace();
+                if self.peek_at(0) != Some(b'>') {
+                    system_id = self.doctype_identifier();
+                    malformed = system_id.is_none();
+                }
+            } else {
+                malformed = true;
+            }
+        } else if self.starts_with_ci("system") {
+            self.pos += 6;
+            system_id = self.doctype_identifier();
+            malformed = system_id.is_none();
+        } else if self.peek_at(0) != Some(b'>') {
+            malformed = true;
+        }
         self.consume_until_byte(b'>');
+        malformed |= self.peek_at(0).is_none();
         self.consume_byte();
         // A doctype is only inserted before the root element (Initial insertion mode). Append it to
         // the document root so `document.doctype` reflects it.
+        if self.mode != InsertMode::Initial {
+            return;
+        }
+        self.mode = InsertMode::BeforeHtml;
+        let public = public_id.to_ascii_lowercase();
+        self.doc.quirks_mode = malformed
+            || name != "html"
+            || public.starts_with("-//w3c//dtd html 3.")
+            || public.starts_with("-//w3c//dtd html 4.0 transitional//")
+            || public.starts_with("-//w3c//dtd html 4.0 frameset//")
+            || (system_id.is_none()
+                && (public.starts_with("-//w3c//dtd html 4.01 transitional//")
+                    || public.starts_with("-//w3c//dtd html 4.01 frameset//")));
         let root = self.doc.root();
         self.doc.append_child(
             root,
             NodeData::DocumentType(dom::DoctypeData {
                 name,
-                public_id: String::new(),
-                system_id: String::new(),
+                public_id,
+                system_id: system_id.unwrap_or_default(),
             }),
         );
     }
@@ -775,7 +825,8 @@ impl<'a> Parser<'a> {
         // Decide the destination based on the current mode and whether this is metadata.
         // Children of <template> are its inert contents, so keep inserting under the template
         // instead of letting a flow child implicitly close <head> and open <body>.
-        let in_template = self.open.iter().any(|&id| self.tag_of(id) == "template");
+        let in_template = self.mode != InsertMode::InBody
+            && self.open.iter().any(|&id| self.tag_of(id) == "template");
         if !in_template {
             match self.mode {
                 InsertMode::Initial | InsertMode::BeforeHtml | InsertMode::BeforeHead => {
@@ -798,17 +849,19 @@ impl<'a> Parser<'a> {
 
         // "In body" auto-closing: certain start tags implicitly close an open `<p>`, list item, or
         // heading before being inserted (so e.g. `<p>a<p>b` and `<li>a<li>b` become siblings).
-        let lt = tag.to_ascii_lowercase();
-        match lt.as_str() {
+        let lt = tag.as_str();
+        match lt {
+            // A table start tag only implies </p> outside quirks mode.
+            "table" if self.doc.quirks_mode => {}
             "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
             | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header"
             | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "section" | "summary" | "ul"
             | "pre" | "listing" | "hr" | "table" | "xmp" | "plaintext" | "h1" | "h2" | "h3"
             | "h4" | "h5" | "h6" => {
                 self.close_p_in_button_scope();
-                if matches!(lt.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                if matches!(lt, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
                     && matches!(
-                        self.open.last().map(|&n| self.tag_of(n)).as_deref(),
+                        self.open.last().map(|&n| self.tag_of(n)),
                         Some("h1") | Some("h2") | Some("h3") | Some("h4") | Some("h5") | Some("h6")
                     )
                 {
@@ -832,12 +885,21 @@ impl<'a> Parser<'a> {
                 );
                 self.close_p_in_button_scope();
             }
+            // Cell and row end tags are optional. Stop at the current table
+            // so starting a nested row cannot close its enclosing cell.
+            "td" | "th" => self.close_to(
+                &["td", "th"],
+                &["tr", "thead", "tbody", "tfoot", "table", "template", "html"],
+            ),
+            "tr" => self.close_to(
+                &["tr"],
+                &["thead", "tbody", "tfoot", "table", "template", "html"],
+            ),
             "option" | "optgroup" => {
-                if self.open.last().map(|&n| self.tag_of(n)).as_deref() == Some("option") {
+                if self.open.last().map(|&n| self.tag_of(n)) == Some("option") {
                     self.open.pop();
                 }
-                if lt == "optgroup"
-                    && self.open.last().map(|&n| self.tag_of(n)).as_deref() == Some("optgroup")
+                if lt == "optgroup" && self.open.last().map(|&n| self.tag_of(n)) == Some("optgroup")
                 {
                     self.open.pop();
                 }
@@ -1030,6 +1092,48 @@ impl<'a> Parser<'a> {
             _ => {}
         }
 
+        // In body, these end tags require a matching element in scope. In
+        // particular, a stray closer in a cell must not pop the entire table.
+        if matches!(
+            tag.as_str(),
+            "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "button"
+                | "center"
+                | "details"
+                | "dialog"
+                | "dir"
+                | "div"
+                | "dl"
+                | "fieldset"
+                | "figcaption"
+                | "figure"
+                | "footer"
+                | "header"
+                | "hgroup"
+                | "listing"
+                | "main"
+                | "menu"
+                | "nav"
+                | "ol"
+                | "pre"
+                | "search"
+                | "section"
+                | "summary"
+                | "ul"
+        ) {
+            self.close_to(
+                &[&tag],
+                &[
+                    "applet", "caption", "html", "table", "td", "th", "marquee", "object",
+                    "template",
+                ],
+            );
+            return;
+        }
+
         // Find nearest matching open element.
         if let Some(idx) = self
             .open
@@ -1116,13 +1220,11 @@ impl<'a> Parser<'a> {
                 out.push_str(&self.read_entity());
             } else {
                 let start = self.pos;
-                self.pos += 1;
-                while let Some(b) = self.peek_at(0) {
-                    if b & 0b1100_0000 == 0b1000_0000 {
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
+                while self.pos < self.input.len()
+                    && self.input[self.pos] != b'&'
+                    && !stop(self.input[self.pos])
+                {
+                    self.pos += 1;
                 }
                 out.push_str(std::str::from_utf8(&self.input[start..self.pos]).unwrap_or(""));
             }
@@ -1607,6 +1709,47 @@ mod tests {
     }
 
     #[test]
+    fn doctype_identifiers_select_legacy_mode() {
+        for (markup, quirks, public, system) in [
+            (
+                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">",
+                true,
+                "-//W3C//DTD HTML 3.2 Final//EN",
+                "",
+            ),
+            (
+                "<!doctype html public '-//W3C//DTD HTML 4.01 Transitional//EN'>",
+                true,
+                "-//W3C//DTD HTML 4.01 Transitional//EN",
+                "",
+            ),
+            (
+                "<!doctype html public '-//W3C//DTD HTML 4.01 Transitional//EN' 'x&amp;y'>",
+                false,
+                "-//W3C//DTD HTML 4.01 Transitional//EN",
+                "x&amp;y",
+            ),
+            (
+                "<!doctype html SYSTEM 'about:legacy-compat'>",
+                false,
+                "",
+                "about:legacy-compat",
+            ),
+            ("<!doctype html PUBLIC 'broken>", true, "", ""),
+        ] {
+            let doc = parse(&format!("{markup}<p>content"));
+            assert_eq!(doc.quirks_mode, quirks, "{markup}");
+            let first = children(&doc, doc.root())[0];
+            let NodeData::DocumentType(d) = &doc.get(first).data else {
+                panic!("missing doctype")
+            };
+            assert_eq!(d.public_id, public);
+            assert_eq!(d.system_id, system);
+            assert_eq!(tag_of(&doc, children(&doc, body_of(&doc))[0]), "p");
+        }
+    }
+
+    #[test]
     fn doctype_produces_node() {
         let doc = parse("<!DOCTYPE html><html></html>");
         let kids = children(&doc, doc.root());
@@ -1743,6 +1886,44 @@ mod tests {
             text_of(&doc, children(&doc, pt)[0]),
             Some("<p>not</p> markup")
         );
+    }
+
+    #[test]
+    fn omitted_table_end_tags_close_cells_and_rows_in_the_nearest_table() {
+        let doc = parse(
+            "<table><tr><th>A<td><b>B<td>C<tr><td><table><tr><td>D<td>E</table><td>F</table>",
+        );
+        let table = children(&doc, body_of(&doc))[0];
+        let rows = children(&doc, table);
+        assert_eq!(rows.len(), 2);
+        let first = children(&doc, rows[0]);
+        assert_eq!(first.len(), 3);
+        assert_eq!(tag_of(&doc, first[0]), "th");
+        assert_eq!(tag_of(&doc, first[1]), "td");
+        let second = children(&doc, rows[1]);
+        assert_eq!(second.len(), 2);
+        let nested = children(&doc, second[0])[0];
+        assert_eq!(tag_of(&doc, nested), "table");
+        let inner_row = children(&doc, nested)[0];
+        assert_eq!(children(&doc, inner_row).len(), 2);
+        assert_eq!(text_of(&doc, children(&doc, second[1])[0]), Some("F"));
+    }
+
+    #[test]
+    fn block_end_tags_cannot_escape_a_table_cell() {
+        for (tag, cell, contents) in [
+            ("center", "td", "<b><center><font>mirror</b></a><br>links"),
+            ("div", "th", "header"),
+        ] {
+            let doc = parse(&format!(
+                "<{tag}><table><tr><{cell}>{contents}</{tag}></{cell}></tr></table><table></table></{tag}><p>after"
+            ));
+            let body = children(&doc, body_of(&doc));
+            let tables = children(&doc, body[0]);
+            assert_eq!(tables.len(), 2, "{tag}");
+            assert!(tables.into_iter().all(|id| tag_of(&doc, id) == "table"));
+            assert_eq!(tag_of(&doc, body[1]), "p");
+        }
     }
 
     #[test]

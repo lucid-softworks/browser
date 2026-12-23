@@ -17,6 +17,7 @@ mod inline;
 mod intrinsic;
 mod linebreak;
 mod sizing;
+pub mod svg;
 mod table;
 mod text_units;
 mod types;
@@ -36,7 +37,7 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(64 * 1024, 1024 * 1024, f)
 }
 pub(crate) use flex::*;
-pub use geometry::node_rects;
+pub use geometry::{node_rects, position_control_caret, HitRegions};
 pub(crate) use grid::*;
 pub(crate) use inline::*;
 pub(crate) use intrinsic::*;
@@ -88,6 +89,8 @@ pub fn layout_document(
     // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
     let ctx = Ctx {
         positioned: viewport,
+        query_height: viewport.height,
+        quirks_table_basis: None,
         viewport,
         scrollport: None,
     };
@@ -104,7 +107,7 @@ mod tests {
     /// A stub measurer: each char is `0.6 * px` wide; line height is `1.3 * px`.
     struct Stub;
     impl TextMeasurer for Stub {
-        fn text_width(&self, text: &str, px: f32, _bold: bool, _family: Option<&str>) -> f32 {
+        fn text_width(&self, text: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
             text.chars().count() as f32 * px * 0.6
         }
         fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
@@ -322,6 +325,31 @@ mod tests {
         assert_eq!(br.y - ar.y, 40.0);
     }
     #[test]
+    fn text_runs_only_keep_flattened_inline_effects() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        doc.append_child(body, dom::NodeData::Text("body".into()));
+        let span = doc.append_element(body, "span");
+        doc.append_child(span, dom::NodeData::Text("span".into()));
+        let mut styles = HashMap::new();
+        for (id, block) in [(body, true), (span, false)] {
+            let mut cs = block_style(block);
+            cs.background_color = Some((20, 30, 40));
+            cs.border_radius = 5.;
+            cs.opacity = 0.5;
+            styles.insert(id, cs);
+        }
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&root);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].style.background_color.is_none());
+        assert!(runs[0].style.extras.is_none());
+        assert_eq!(runs[0].style.opacity, 1.);
+        assert_eq!(runs[1].style.background_color, Some((20, 30, 40)));
+        assert_eq!(runs[1].style.opacity, 0.5);
+    }
+
+    #[test]
     fn br_splits_text_onto_two_lines() {
         // body > p > "first" <br> "second"
         let mut doc = dom::Document::new();
@@ -357,6 +385,64 @@ mod tests {
         );
         // And both start at the same x (left edge), confirming it's a line break, not a wrap mid-line.
         assert_eq!(first.dimensions.content.x, second.dimensions.content.x);
+    }
+
+    #[test]
+    fn nowrap_collapses_spaces_and_only_breaks_at_br() {
+        let mut doc = dom::Document::new();
+        let label = doc.append_element(doc.root(), "div");
+        doc.append_child(label, dom::NodeData::Text("More   options".into()));
+        let span = doc.append_element(label, "span");
+        doc.append_child(span, dom::NodeData::Text("today".into()));
+        doc.append_element(label, "br");
+        doc.append_child(label, dom::NodeData::Text("Next".into()));
+        set_attr(
+            &mut doc,
+            label,
+            "style",
+            "width:30px;white-space:nowrap;font-size:10px;line-height:12px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        assert_eq!(tb_text(runs[0]), "More options");
+        assert!(runs[0].dimensions.content.width > 30.);
+        assert_eq!(runs[1].dimensions.content.y, runs[0].dimensions.content.y);
+        assert_eq!(
+            runs[2].dimensions.content.y,
+            runs[0].dimensions.content.y + 12.
+        );
+    }
+
+    #[test]
+    fn pre_wrap_breaks_after_preserved_spaces_across_spans() {
+        let mut doc = dom::Document::new();
+        let pre = doc.append_element(doc.root(), "pre");
+        let span = doc.append_element(pre, "span");
+        doc.append_child(span, dom::NodeData::Text("curl".into()));
+        doc.append_child(pre, dom::NodeData::Text("  abc def".into()));
+        for (mode, lines) in [("pre-wrap", 2), ("pre", 1)] {
+            set_attr(
+                &mut doc,
+                pre,
+                "style",
+                &format!("white-space:{mode};font-size:10px;line-height:12px;width:55px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            let runs = collect_text_box_list(&tree);
+            assert_eq!(
+                runs.iter().map(|b| tb_text(b)).collect::<String>(),
+                "curl  abc def"
+            );
+            assert_eq!(
+                runs.last().unwrap().dimensions.content.y - runs[0].dimensions.content.y,
+                12. * (lines - 1) as f32
+            );
+            if mode == "pre-wrap" {
+                assert_eq!(tb_text(runs.last().unwrap()), "def");
+            }
+        }
     }
 
     #[test]
@@ -396,7 +482,7 @@ mod tests {
             "newline should drop 'c' to a new line"
         );
         // The first run's width reflects the preserved spaces: "a   b" = 5 chars at 0.6*16.
-        let expected = Stub.text_width("a   b", 16.0, false, None);
+        let expected = Stub.text_width("a   b", 16.0, 400., None);
         assert!(
             (l1.dimensions.content.width - expected).abs() < 0.01,
             "width {} != {}",
@@ -463,6 +549,16 @@ mod tests {
         }
         let mut ms = Vec::new();
         markers(&root_box, &mut ms);
+        let rects = node_rects(&root_box, &doc, &styles);
+        for id in [li1, li2, oli1, oli2] {
+            let item = find_box(&root_box, &|b| {
+                b.node == Some(id) && matches!(b.content, BoxContent::Block)
+            })
+            .unwrap();
+            let border = item.dimensions.border_box();
+            assert_eq!(rects[&id.0].x, border.x);
+            assert_eq!(rects[&id.0].width, border.width);
+        }
         // Two bullets (•) for the ul, then "1." and "2." for the ol.
         assert!(
             ms.iter().filter(|m| *m == "\u{2022}").count() == 2,
@@ -484,6 +580,54 @@ mod tests {
         assert!(
             marker_box.dimensions.content.x < li1_box.dimensions.content.x,
             "marker should be left of li content"
+        );
+    }
+
+    #[test]
+    fn collapsed_space_before_inline_block_is_measured_and_wraps() {
+        for (text, width, expected_x) in [("a", 100., 12.), ("a   ", 100., 24.), ("a ", 33., 0.)] {
+            let mut doc = dom::Document::new();
+            let body = doc.append_element(doc.root(), "body");
+            let span = doc.append_element(body, "span");
+            doc.append_child(span, dom::NodeData::Text(text.into()));
+            let link = doc.append_element(body, "a");
+            let mut source = block_style(false);
+            source.font_size = 20.;
+            let styles = HashMap::from([
+                (body, block_style(true)),
+                (span, source),
+                (link, inline_block(10., 10.)),
+            ]);
+            let root = layout_document(&doc, &styles, width, 100., &Stub, &HashMap::new(), None);
+            let rect = find_box(&root, &|b| b.node == Some(link))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!(rect.x, expected_x, "{text:?} at {width}");
+            assert_eq!(rect.y > 0., width == 33.);
+        }
+    }
+
+    #[test]
+    fn space_between_styled_runs_uses_the_same_spacing_as_text() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        doc.append_child(body, dom::NodeData::Text("a b ".into()));
+        let span = doc.append_element(body, "span");
+        doc.append_child(span, dom::NodeData::Text("c".into()));
+        let mut styles = HashMap::new();
+        for (id, block) in [(body, true), (span, false)] {
+            let mut cs = block_style(block);
+            cs.font_size = 20.;
+            cs.letter_spacing = -2.;
+            styles.insert(id, cs);
+        }
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&root);
+        // Four characters before c, each with 12px advance and -2px spacing.
+        assert_eq!(
+            runs[1].dimensions.content.x - runs[0].dimensions.content.x,
+            40.
         );
     }
 
@@ -1381,6 +1525,83 @@ mod tests {
     }
 
     #[test]
+    fn nested_flex_row_counts_in_flow_siblings_and_gaps() {
+        let mut doc = dom::Document::new();
+        let header = doc.append_element(doc.root(), "header");
+        let nav = doc.append_element(header, "nav");
+        let first = doc.append_element(nav, "div");
+        let overlay = doc.append_element(nav, "div");
+        let last = doc.append_element(nav, "div");
+        set_attr(&mut doc, header, "style", "display:flex");
+        set_attr(
+            &mut doc,
+            nav,
+            "style",
+            "display:flex;gap:20px;padding:0 5px",
+        );
+        set_attr(&mut doc, first, "style", "width:60px;margin-right:4px");
+        set_attr(&mut doc, overlay, "style", "position:absolute;width:500px");
+        set_attr(&mut doc, last, "style", "width:80px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        let rect = |id| {
+            find_box(&tree, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content
+        };
+        assert_eq!(rect(nav).width, 164.);
+        assert_eq!(rect(first).width, 60.);
+        assert_eq!(rect(last).x, 89.);
+        assert_eq!(rect(last).width, 80.);
+    }
+
+    #[test]
+    fn flex_overflow_keeps_alignment_offsets_but_not_negative_gaps() {
+        use style::JustifyContent::*;
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let first = doc.append_element(row, "div");
+        let second = doc.append_element(row, "div");
+        let mut styles = HashMap::new();
+        for id in [first, second] {
+            styles.insert(
+                id,
+                style::ComputedStyle {
+                    width: Some(26.0),
+                    height: Some(20.0),
+                    flex_shrink: 0.0,
+                    ..block_style(true)
+                },
+            );
+        }
+        // 56px of content in a 24px wrapper, including the explicit 4px gap.
+        for (alignment, start) in [
+            (Center, -16.0),
+            (FlexEnd, -32.0),
+            (FlexStart, 0.0),
+            (SpaceBetween, 0.0),
+            (SpaceAround, 0.0),
+            (SpaceEvenly, 0.0),
+        ] {
+            styles.insert(
+                row,
+                style::ComputedStyle {
+                    display: style::Display::Flex,
+                    width: Some(24.0),
+                    column_gap: 4.0,
+                    justify_content: alignment,
+                    ..block_style(true)
+                },
+            );
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let x = rect_of(&root, row).x;
+            assert_eq!(rect_of(&root, first).x - x, start, "{alignment:?}");
+            assert_eq!(rect_of(&root, second).x - x, start + 30., "{alignment:?}");
+        }
+    }
+
+    #[test]
     fn flex_row_space_between_anchors_first_and_last() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -1425,6 +1646,37 @@ mod tests {
         assert!(
             (last_right - cont_right).abs() < 0.01,
             "last_right={last_right} cont_right={cont_right}"
+        );
+    }
+
+    #[test]
+    fn flex_row_respects_button_minimum_and_border_box_height() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let button = doc.append_element(row, "button");
+        doc.append_child(button, dom::NodeData::Text("Install".into()));
+        let link = doc.append_element(row, "a");
+        set_attr(&mut doc, row, "style", "display:flex;align-items:center");
+        set_attr(
+            &mut doc,
+            button,
+            "style",
+            "min-height:44px;border:0;padding:0;line-height:20px",
+        );
+        set_attr(
+            &mut doc,
+            link,
+            "style",
+            "box-sizing:border-box;height:52px;border:1px solid; padding:3px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        let get = |id| find_box(&tree, &|b| b.node == Some(id)).unwrap();
+        assert_eq!(get(link).dimensions.border_box().height, 52.);
+        assert_eq!(get(button).dimensions.content.height, 44.);
+        assert_eq!(
+            collect_text_box_list(get(button))[0].dimensions.content.y,
+            16.
         );
     }
 
@@ -1479,6 +1731,40 @@ mod tests {
     }
 
     #[test]
+    fn logical_auto_margins_center_in_blocks_and_columns() {
+        for display in ["block", "flex"] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let child = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("display:{display};flex-direction:column;width:400px"),
+            );
+            for (margin, x) in [
+                ("auto", 100.),
+                ("auto 20px", 180.),
+                ("auto; margin-inline:12px", 12.),
+            ] {
+                set_attr(
+                    &mut doc,
+                    child,
+                    "style",
+                    &format!("width:50%;margin-inline:{margin}"),
+                );
+                let styles = style::cascade(&doc, &[]);
+                let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+                let rect = find_box(&tree, &|b| b.node == Some(child))
+                    .unwrap()
+                    .dimensions
+                    .content;
+                assert_eq!((rect.x, rect.width), (x, 200.), "{display} {margin}");
+            }
+        }
+    }
+
+    #[test]
     fn flex_column_stacks_vertically() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -1506,6 +1792,97 @@ mod tests {
         assert!(bbox.dimensions.content.y > abox.dimensions.content.y);
         // b stacks directly below a (a height 30).
         assert!((bbox.dimensions.content.y - (abox.dimensions.content.y + 30.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_item_reserves_space_for_wrapped_svg() {
+        for nested in [false, true] {
+            let mut doc = dom::Document::new();
+            let bar = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, bar, "style", "display:flex;gap:8px");
+            let logo = doc.append_element(bar, "div");
+            let host = if nested {
+                doc.append_element(logo, "span")
+            } else {
+                logo
+            };
+            let svg = doc.append_element(host, "svg");
+            let label = doc.append_element(bar, "div");
+            doc.append_child(label, dom::NodeData::Text("Company".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(
+                &doc,
+                &styles,
+                400.,
+                100.,
+                &Stub,
+                &HashMap::from([(svg, (90., 20.))]),
+                None,
+            );
+            let rect = |id| {
+                find_box(&tree, &|b| b.node == Some(id))
+                    .unwrap()
+                    .dimensions
+                    .content
+            };
+            assert_eq!(rect(logo).width, 90., "nested={nested}");
+            assert_eq!(rect(label).x, rect(svg).x + 98., "nested={nested}");
+        }
+    }
+
+    #[test]
+    fn image_contributions_follow_flow_and_include_margins() {
+        for (display, expected) in [("inline", 58.), ("inline-block", 58.), ("block", 29.)] {
+            let mut doc = dom::Document::new();
+            let bar = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, bar, "style", "display:flex");
+            let group = doc.append_element(bar, "div");
+            let mut sizes = HashMap::new();
+            for position in ["static", "static", "absolute"] {
+                let img = doc.append_element(group, "img");
+                set_attr(
+                    &mut doc,
+                    img,
+                    "style",
+                    &format!("display:{display};position:{position};margin-right:5px"),
+                );
+                sizes.insert(img, (24., 24.));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 100., &Stub, &sizes, None);
+            let item = find_box(&tree, &|b| b.node == Some(group)).unwrap();
+            assert_eq!(item.dimensions.content.width, expected, "{display}");
+        }
+    }
+
+    #[test]
+    fn flex_button_centers_text_and_intrinsic_icon_as_separate_items() {
+        let mut doc = dom::Document::new();
+        let link = doc.append_element(doc.root(), "a");
+        set_attr(&mut doc,link,"style","display:flex;width:120px;height:40px;justify-content:center;align-items:center;gap:10px;font-size:10px");
+        doc.append_child(link, dom::NodeData::Text(" ".into()));
+        let icon = doc.append_element(link, "svg");
+        doc.append_child(link, dom::NodeData::Text("Quickstart".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(
+            &doc,
+            &styles,
+            400.,
+            300.,
+            &Stub,
+            &HashMap::from([(icon, (20., 20.))]),
+            None,
+        );
+        let link = find_box(&tree, &|b| b.node == Some(link)).unwrap();
+        assert_eq!(link.children.len(), 2);
+        let image = link.children[0].dimensions.content;
+        assert_eq!(
+            (image.x, image.y, image.width, image.height),
+            (15., 10., 20., 20.)
+        );
+        let label = collect_text_box_list(link)[0].dimensions.content;
+        assert!((label.x - 45.).abs() < 0.01);
+        assert!((label.width - 60.).abs() < 0.01);
     }
 
     #[test]
@@ -2305,6 +2682,40 @@ mod tests {
             bb.y,
             pad.y
         );
+    }
+
+    #[test]
+    fn absolute_layer_stretches_and_supplies_container_height() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "section");
+        let layer = doc.append_element(parent, "div");
+        let art = doc.append_element(layer, "div");
+        set_attr(
+            &mut doc,
+            layer,
+            "style",
+            "position:absolute;inset:0;container-type:size",
+        );
+        set_attr(&mut doc,art,"style","position:absolute;height:100%;width:max(100px,150cqh);right:min(0px,100px - 50cqh);bottom:0");
+        for h in [300., 120.] {
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("position:relative;height:{h}px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = |id| {
+                find_box(&tree, &|b| b.node == Some(id))
+                    .unwrap()
+                    .dimensions
+                    .content
+            };
+            assert_eq!(rect(layer).height, h);
+            assert_eq!((rect(art).width, rect(art).height), (h * 1.5, h));
+            assert_eq!(rect(art).x, 800. - h * 1.5 - (100. - 0.5 * h).min(0.));
+        }
     }
 
     #[test]
@@ -3717,6 +4128,39 @@ mod tests {
     }
 
     #[test]
+    fn password_caret_maps_utf16_offsets_to_masked_characters() {
+        let mut doc = dom::Document::new();
+        let input = doc.append_element(doc.root(), "input");
+        set_attr(&mut doc, input, "type", "password");
+        set_attr(&mut doc, input, "value", "a😀b");
+        let styles = HashMap::from([(input, style::ComputedStyle::default())]);
+        let mut root = layout_document(
+            &doc,
+            &styles,
+            400.0,
+            100.0,
+            &Stub,
+            &HashMap::new(),
+            Some(input),
+        );
+        let caret_x = |tree: &LayoutBox| {
+            find_box(tree, &|b| matches!(b.content, BoxContent::Caret))
+                .unwrap()
+                .dimensions
+                .content
+                .x
+        };
+        let end = caret_x(&root);
+        position_control_caret(&mut root, &doc, input, 0, &Stub);
+        let start = caret_x(&root);
+        // Three UTF-16 units represent the first two of the three bullets.
+        position_control_caret(&mut root, &doc, input, 3, &Stub);
+        assert!(end > start);
+        assert!((caret_x(&root) - start - (end - start) * 2.0 / 3.0).abs() < 0.01);
+        assert!(has_text(&root, "•••"));
+    }
+
+    #[test]
     fn empty_focused_input_shows_caret_not_placeholder() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -3985,7 +4429,7 @@ mod tests {
             let cell = doc.append_element(tr, cell_tag);
             let mut cs = disp(style::Display::TableCell);
             if cell_tag == "th" {
-                cs.bold = true;
+                cs.font_weight = 700.;
                 cs.text_align = style::TextAlign::Center;
             }
             styles.insert(cell, cs);
@@ -4179,7 +4623,7 @@ mod tests {
         .unwrap();
         // The cell's text run is bold.
         let text = find_box(cell, &|x| matches!(x.content, BoxContent::Text(_))).unwrap();
-        assert!(text.style.bold, "th text should be bold");
+        assert!(text.style.font_weight >= 600., "th text should be bold");
         // Centered: the text run is horizontally centered within the cell content box.
         let cell_box = cell.dimensions.content;
         let tr = text.dimensions.content;
@@ -4212,7 +4656,7 @@ mod tests {
         styles.insert(tr2, disp(style::Display::TableRow));
         let wide = doc.append_element(tr2, "td");
         let mut wcs = disp(style::Display::TableCell);
-        wcs.bold = false;
+        wcs.font_weight = 400.;
         styles.insert(wide, wcs);
         if let dom::NodeData::Element(el) = &mut doc.get_mut(wide).data {
             el.attrs.insert("colspan".into(), "2".into());

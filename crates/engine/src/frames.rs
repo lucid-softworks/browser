@@ -106,7 +106,7 @@ impl Engine {
                     HashMap::new()
                 };
                 renderer.resource_key = key;
-                child.load_web_fonts(&snapshot.styles, &snapshot.url);
+                child.load_web_fonts(&snapshot.styles, &snapshot.url, &snapshot.doc);
                 child.state = LoadState::Loaded {
                     url: snapshot.url,
                     doc: Some(snapshot.doc),

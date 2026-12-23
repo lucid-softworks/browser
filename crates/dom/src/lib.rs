@@ -5,6 +5,7 @@
 //! Phase 0: just the data model. The HTML tree builder (in the `html` crate) populates it.
 
 use indexmap::IndexMap;
+use std::sync::Arc;
 
 /// Element attributes, preserving insertion order (the DOM exposes attributes in source / set
 /// order via `element.attributes`, `getAttributeNames()`, etc.).
@@ -90,15 +91,22 @@ pub struct Node {
     pub children: Vec<NodeId>,
 }
 
+// Structural sharing keeps a render snapshot proportional to the number of pages,
+// even when a long-lived script has detached many subtrees. Node IDs never move.
+const PAGE_SIZE: usize = 128;
+
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
-    nodes: Vec<Node>,
+    /// Set by the HTML parser. Editing the doctype later cannot change the mode.
+    pub quirks_mode: bool,
+    pages: Vec<Arc<Vec<Node>>>,
+    len: usize,
 }
 
 impl Document {
     pub fn new() -> Self {
-        let mut doc = Document { nodes: Vec::new() };
+        let mut doc = Self::default();
         doc.alloc(NodeData::Document, None);
         doc
     }
@@ -109,15 +117,15 @@ impl Document {
     }
 
     pub fn get(&self, id: NodeId) -> &Node {
-        &self.nodes[id.0]
+        &self.pages[id.0 / PAGE_SIZE][id.0 % PAGE_SIZE]
     }
 
     pub fn get_mut(&mut self, id: NodeId) -> &mut Node {
-        &mut self.nodes[id.0]
+        &mut Arc::make_mut(&mut self.pages[id.0 / PAGE_SIZE])[id.0 % PAGE_SIZE]
     }
 
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.len
     }
 
     /// Drop any child/parent references that point outside the arena. Page JS (via the engine's
@@ -125,36 +133,43 @@ impl Document {
     /// list; walking it later would panic with an out-of-bounds index. Call this once after
     /// scripts run, before layout/paint, so the renderer only ever sees valid ids. O(nodes).
     pub fn prune_invalid(&mut self) {
-        let len = self.nodes.len();
-        for node in &mut self.nodes {
-            node.children.retain(|c| c.0 < len);
-            if let Some(p) = node.parent {
-                if p.0 >= len {
-                    node.parent = None;
+        let len = self.len;
+        for page in &mut self.pages {
+            // Scanning a valid shared page must not trigger a copy.
+            if page.iter().any(|node| {
+                node.parent.is_some_and(|p| p.0 >= len) || node.children.iter().any(|c| c.0 >= len)
+            }) {
+                for node in Arc::make_mut(page) {
+                    node.children.retain(|c| c.0 < len);
+                    node.parent = node.parent.filter(|p| p.0 < len);
                 }
             }
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.len == 0
     }
 
     /// Allocate a node (without linking it as anyone's child) and return its id.
     pub fn alloc(&mut self, data: NodeData, parent: Option<NodeId>) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(Node {
+        let id = NodeId(self.len);
+        if self.len.is_multiple_of(PAGE_SIZE) {
+            self.pages.push(Arc::new(Vec::new()));
+        }
+        Arc::make_mut(self.pages.last_mut().unwrap()).push(Node {
             data,
             parent,
             children: Vec::new(),
         });
+        self.len += 1;
         id
     }
 
     /// Allocate `data` as a child of `parent`, linking both directions.
     pub fn append_child(&mut self, parent: NodeId, data: NodeData) -> NodeId {
         let id = self.alloc(data, Some(parent));
-        self.nodes[parent.0].children.push(id);
+        self.get_mut(parent).children.push(id);
         id
     }
 
@@ -175,6 +190,25 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_share_unchanged_pages_and_isolate_mutations() {
+        let mut doc = Document::new();
+        for _ in 0..PAGE_SIZE * 2 {
+            doc.append_element(doc.root(), "div");
+        }
+        let mut snapshot = doc.clone();
+        snapshot.prune_invalid();
+        assert!(Arc::ptr_eq(&snapshot.pages[0], &doc.pages[0]));
+        let appended = doc.append_element(doc.root(), "p");
+        assert_eq!(snapshot.len(), appended.0);
+        assert_eq!(snapshot.get(snapshot.root()).children.len(), PAGE_SIZE * 2);
+        assert!(Arc::ptr_eq(&snapshot.pages[1], &doc.pages[1]));
+        snapshot.get_mut(NodeId(PAGE_SIZE)).parent = Some(appended);
+        snapshot.prune_invalid();
+        assert_eq!(snapshot.get(NodeId(PAGE_SIZE)).parent, None);
+        assert_eq!(doc.get(NodeId(PAGE_SIZE)).parent, Some(doc.root()));
+    }
 
     #[test]
     fn builds_a_small_tree() {

@@ -438,15 +438,16 @@ fn is_font_prefix_keyword(t: &str) -> bool {
             | "expanded"
             | "extra-expanded"
             | "ultra-expanded"
-    ) || t.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n))
+    ) || parse_font_weight(t, 400.).is_some()
 }
 
 /// The longhand values a valid `font` shorthand resolves to.
 struct FontShorthand {
     size: f32,
     line_height: Option<f32>,
+    line_height_ratio: Option<f32>,
     family: String,
-    bold: bool,
+    weight: f32,
     italic: bool,
 }
 
@@ -461,12 +462,13 @@ fn parse_font_shorthand(
     trimmed: &str,
     lower: &str,
     parent_px: f32,
+    parent_weight: f32,
     used_size: Option<f32>,
 ) -> Option<FontShorthand> {
     let toks = tokens_with_offsets(lower);
     let mut i = 0;
     let mut italic = false;
-    let mut bold = false;
+    let mut weight = 400.;
     // `normal` can fill any unused category; it must not reset an explicit weight/style.
     let mut categories = [false; 4];
     let mut normals = 0;
@@ -483,8 +485,8 @@ fn parse_font_shorthand(
                     0
                 }
                 "small-caps" => 1,
-                _ if parse_font_weight(t).is_some() => {
-                    bold = parse_font_weight(t)?;
+                _ if parse_font_weight(t, parent_weight).is_some() => {
+                    weight = parse_font_weight(t, parent_weight)?;
                     2
                 }
                 _ => 3,
@@ -540,6 +542,7 @@ fn parse_font_shorthand(
         },
     };
     let mut line_height = None;
+    let mut line_height_ratio = None;
     if let Some(rest) = after_slash {
         let lh = if rest.is_empty() {
             // The value is its own token; a trailing slash with nothing after it is invalid.
@@ -553,6 +556,7 @@ fn parse_font_shorthand(
         if lh.starts_with('-') {
             return None;
         }
+        line_height_ratio = lh.parse().ok();
         line_height = parse_line_height(lh, used_size.unwrap_or(size));
         if line_height.is_some_and(|n| !n.is_finite() || n < 0.0) {
             return None;
@@ -569,8 +573,9 @@ fn parse_font_shorthand(
     Some(FontShorthand {
         size,
         line_height,
+        line_height_ratio,
         family: serialize_font_family(family)?,
-        bold,
+        weight,
         italic,
     })
 }
@@ -608,9 +613,13 @@ fn apply_font_shorthand_with_size(
     if lower == "inherit" || lower == "unset" {
         style.font_size = parent.font_size;
         style.font_family = parent.font_family.clone();
-        style.bold = parent.bold;
+        style.font_weight = parent.font_weight;
         style.italic = parent.italic;
-        style.line_height = parent.line_height;
+        style.line_height_ratio = parent.line_height_ratio;
+        style.line_height = parent
+            .line_height_ratio
+            .map(|r| r * used_size.unwrap_or(parent.font_size))
+            .or(parent.line_height);
         return;
     }
     // System fonts are whatever the platform reports, which we can't query; the UA default is the
@@ -623,18 +632,26 @@ fn apply_font_shorthand_with_size(
     {
         style.font_size = ComputedStyle::default().font_size;
         style.font_family = None;
-        style.bold = false;
+        style.font_weight = 400.;
         style.italic = false;
         style.line_height = None;
+        style.line_height_ratio = None;
         return;
     }
 
-    if let Some(f) = parse_font_shorthand(trimmed, &lower, parent.font_size, used_size) {
+    if let Some(f) = parse_font_shorthand(
+        trimmed,
+        &lower,
+        parent.font_size,
+        parent.font_weight,
+        used_size,
+    ) {
         style.font_size = f.size;
         style.font_family = Some(f.family);
-        style.bold = f.bold;
+        style.font_weight = f.weight;
         style.italic = f.italic;
         style.line_height = f.line_height;
+        style.line_height_ratio = f.line_height_ratio;
     }
 }
 
@@ -970,6 +987,14 @@ fn set_grid_end(slot: &mut Option<GridPlacement>, val: &str) {
     normalize_grid_placement(slot);
 }
 
+// Hashless RRGGBB is common in HTML attributes but is not a CSS color token.
+fn legacy_color(mut value: String) -> String {
+    if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        value.insert(0, '#');
+    }
+    value
+}
+
 /// Map legacy HTML presentational attributes to CSS declarations ("presentational hints", per the
 /// HTML spec). The returned declarations are injected into the cascade at the very end of the UA
 /// origin — above the UA stylesheet, below all author CSS — so author rules always win while these
@@ -983,11 +1008,12 @@ fn set_grid_end(slot: &mut Option<GridPlacement>, val: &str) {
 /// - `bgcolor` on `table`/`tr`/`td`/`th`/`body` → `background-color` (named, `#rgb`, `#rrggbb`).
 /// - `align=left|center|right` on `td`/`th`/`tr` → `text-align`. On `table`/`img` it is skipped
 ///   (float/box alignment isn't modeled) — documented as a gap.
-/// - `valign` on `td`/`th`/`tr` → `vertical-align` (the value is mapped; layout only honors `top`).
+/// - `valign` on `td`/`th`/`tr` → `vertical-align`.
 /// - `width`/`height` (`N` px or `N%`) on `table`/`td`/`th` → `width`/`height` (px only; `%` is
 ///   mapped to a `%` string which the length parser drops — a documented gap for table/cell `%`).
 ///   `<img>` width/height are handled in the replaced-element path, so they are NOT emitted here.
-/// - `<font color>` → `color`; `<font size>` is skipped (the legacy 1–7 scale is awkward) — gap.
+/// - `<font color>` → `color`; `<font size>` → absolute CSS font-size keyword;
+///   `<font face>` → `font-family`.
 pub(crate) fn presentational_hints(
     doc: &dom::Document,
     node_id: dom::NodeId,
@@ -995,6 +1021,11 @@ pub(crate) fn presentational_hints(
 ) -> Vec<(String, String)> {
     let tag = el.tag.to_ascii_lowercase();
     let mut out: Vec<(String, String)> = Vec::new();
+    if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
+        if let Some(value) = el.attrs.get("pointer-events") {
+            out.push(("pointer-events".into(), value.clone()));
+        }
+    }
     let attr = |name: &str| el.attrs.get(name).map(|s| s.trim().to_string());
 
     // A length attribute value: bare number → px; `N%` → percent string (length parser ignores %).
@@ -1029,7 +1060,7 @@ pub(crate) fn presentational_hints(
                     out.push(("border-spacing".into(), format!("{n}px")));
                 }
             }
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(w) = attr("width") {
@@ -1063,7 +1094,7 @@ pub(crate) fn presentational_hints(
             if let Some(v) = attr("valign").map(|v| v.to_ascii_lowercase()) {
                 out.push(("vertical-align".into(), v));
             }
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(w) = attr("width") {
@@ -1081,7 +1112,7 @@ pub(crate) fn presentational_hints(
             }
         }
         "tr" => {
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(a) = attr("align").map(|a| a.to_ascii_lowercase()) {
@@ -1093,23 +1124,69 @@ pub(crate) fn presentational_hints(
                 out.push(("vertical-align".into(), v));
             }
         }
+        "a" if el.attrs.contains_key("href") => {
+            let mut parent = doc.get(node_id).parent;
+            while let Some(id) = parent {
+                let node = doc.get(id);
+                if let dom::NodeData::Element(body) = &node.data {
+                    if body.tag == "body" {
+                        if let Some(color) = body.attrs.get("link") {
+                            out.push(("color".into(), legacy_color(color.trim().to_string())));
+                        }
+                        break;
+                    }
+                }
+                parent = node.parent;
+            }
+        }
         "body" => {
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
-            if let Some(c) = attr("text") {
+            if let Some(c) = attr("text").map(legacy_color) {
                 out.push(("color".into(), c));
             }
         }
         "font" => {
-            if let Some(c) = attr("color") {
+            if let Some(family) = attr("face").filter(|value| !value.is_empty()) {
+                out.push(("font-family".into(), family));
+            }
+            if let Some(c) = attr("color").map(legacy_color) {
                 out.push(("color".into(), c));
+            }
+            if let Some(size) = attr("size").as_deref().and_then(legacy_font_size) {
+                out.push(("font-size".into(), size.into()));
             }
             // `size` (the legacy 1..7 / relative scale) is intentionally skipped.
         }
         _ => {}
     }
     out
+}
+
+/// Signed HTML font sizes are offsets from size 3, independent of the parent.
+fn legacy_font_size(value: &str) -> Option<&'static str> {
+    let (base, sign, digits) = match value.as_bytes().first()? {
+        b'+' => (3, 1, &value[1..]),
+        b'-' => (3, -1, &value[1..]),
+        _ => (0, 1, value),
+    };
+    let mut digits = digits.bytes().take_while(u8::is_ascii_digit).peekable();
+    digits.peek()?;
+    // Once at the upper bound further digits cannot change the clamped result.
+    let number = digits.fold(0, |n, digit| (10 * n + i32::from(digit - b'0')).min(7));
+    let index = (base + sign * number).clamp(1, 7) - 1;
+    Some(
+        [
+            "x-small",
+            "small",
+            "medium",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+        ][index as usize],
+    )
 }
 
 /// Walk up from `node_id` to the nearest ancestor `<table>` element, returning its element data
@@ -1218,6 +1295,21 @@ pub(crate) fn apply_declaration(
         "max-block-size" => "max-height",
         other => other,
     };
+    // Preserve size-dependent expressions until out-of-flow layout has
+    // established the query container. A later ordinary declaration wins.
+    if matches!(
+        prop,
+        "width" | "height" | "left" | "right" | "top" | "bottom"
+    ) {
+        if val.to_ascii_lowercase().contains("cqh") {
+            if eval_with_container_height(val, style.font_size, Some(100.0)).is_none() {
+                return;
+            }
+            style.extra_properties.insert(prop.into(), val.into());
+        } else {
+            style.extra_properties.remove(prop);
+        }
+    }
     const CSS_TEXT_PROPERTIES: &[&str] = &[
         "hanging-punctuation",
         "hyphenate-character",
@@ -1394,6 +1486,12 @@ pub(crate) fn apply_declaration(
                 }
             }
         }
+        "container-type" => {
+            let lower = val.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "size" | "inline-size" | "normal") {
+                style.extra_properties.insert(prop.into(), lower);
+            }
+        }
         "contain" => {
             let lower = val.to_ascii_lowercase();
             let tokens: Vec<&str> = lower.split_whitespace().collect();
@@ -1434,6 +1532,14 @@ pub(crate) fn apply_declaration(
         | "-webkit-text-emphasis-color" => {
             let is_current = val.trim().eq_ignore_ascii_case("currentcolor");
             match prop {
+                "text-decoration-color" => {
+                    if is_current {
+                        style.underline_style.color = None;
+                    } else if let Some(color) = parse_rgba_ctx(val, current_color, inherited_color)
+                    {
+                        style.underline_style.color = Some(color);
+                    }
+                }
                 "fill" => style.svg_fill_current = is_current,
                 "stroke" => style.svg_stroke_current = is_current,
                 _ => {}
@@ -1482,33 +1588,54 @@ pub(crate) fn apply_declaration(
             }
         }
         "background-color" | "background" => {
-            // First try a gradient (works for the `background` shorthand and `background-image`).
-            if let Some(g) = parse_gradient(val, current_color, inherited_color) {
-                style.background_gradient = Some(g);
+            let val = val.trim();
+            let val = if val
+                .get(..11)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("light-dark("))
+            {
+                let Some(args) = val[11..].strip_suffix(')') else {
+                    return;
+                };
+                let (light, Some(dark)) = split_first_comma(args) else {
+                    return;
+                };
+                // Validate both branches before allowing the shorthand to reset other layers.
+                if split_first_comma(dark).1.is_some()
+                    || [light, dark]
+                        .iter()
+                        .any(|c| parse_rgba_ctx(c, current_color, inherited_color).is_none())
+                {
+                    return;
+                }
+                if style.color_scheme.resolves_dark(color_scheme_dark()) {
+                    dark.trim()
+                } else {
+                    light.trim()
+                }
             } else {
-                // The `background` shorthand can carry an image url + position/size/repeat alongside a
-                // color. Pull the image layer out first, then interpret the rest as a solid color.
-                if prop == "background" {
-                    let bg = parse_background_shorthand(val);
-                    if let Some(u) = bg.url {
-                        style.background_image_url = Some(resolve_css_url(&u, base));
-                        style.background_gradient = None;
-                        style.background_repeat = bg.repeat;
-                        style.background_size = bg.size;
-                        style.background_position = bg.position;
-                    }
-                }
-                if let Some(c) = parse_color_ctx(val, current_color, inherited_color) {
-                    // Solid color interpretation; `transparent`/`none` leave it unchanged.
-                    let alpha = crate::colors::parse_rgba_ctx(val, current_color, inherited_color)
-                        .map_or(255, |rgba| rgba.a);
-                    // A fully transparent color (e.g. `rgba(0,0,0,0)`) paints nothing — treat it as
-                    // no background. Partial alpha is carried separately into the painter.
-                    style.background_color = if alpha == 0 { None } else { Some(c) };
-                    style.bg_is_system = has_system_color(val);
-                    style.bg_is_currentcolor = val.trim().eq_ignore_ascii_case("currentcolor");
-                    style.background_alpha = alpha;
-                }
+                val
+            };
+            let shorthand_color;
+            let color = if prop == "background" {
+                let Some(bg) = parse_background_shorthand(val, current_color, inherited_color)
+                else {
+                    return;
+                };
+                style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
+                style.background_gradient = bg.gradient;
+                style.background_repeat = bg.repeat;
+                style.background_size = bg.size;
+                style.background_position = bg.position;
+                shorthand_color = bg.color;
+                shorthand_color.as_deref().unwrap_or("transparent")
+            } else {
+                val
+            };
+            if let Some(rgba) = parse_rgba_ctx(color, current_color, inherited_color) {
+                style.background_color = (rgba.a != 0).then_some((rgba.r, rgba.g, rgba.b));
+                style.background_alpha = rgba.a;
+                style.bg_is_system = has_system_color(color);
+                style.bg_is_currentcolor = color.trim().eq_ignore_ascii_case("currentcolor");
             }
         }
         "box-sizing" => {
@@ -1555,7 +1682,12 @@ pub(crate) fn apply_declaration(
             let v = val.trim();
             if v.eq_ignore_ascii_case("none") {
                 style.mask_image = None;
+                style.mask_gradient = None;
+            } else if let Some(gradient) = parse_gradient(v, current_color, inherited_color) {
+                style.mask_image = None;
+                style.mask_gradient = Some(Box::new(gradient));
             } else if let Some(mut m) = parse_mask(v) {
+                style.mask_gradient = None;
                 // Resolve the (post-`var()`) relative `url(...)` against the *stylesheet's* own base
                 // URL (per CSS), so it's absolute by the time the engine fetches it. `data:` URLs
                 // and already-absolute URLs pass through unchanged; with no base the engine resolves
@@ -1610,8 +1742,17 @@ pub(crate) fn apply_declaration(
             }
         }
         "font-weight" => {
-            if let Some(b) = parse_font_weight(val) {
-                style.bold = b
+            let v = resolve_sign_cqw(
+                &val.trim().to_ascii_lowercase(),
+                parent.width,
+                style.font_size,
+            );
+            if let Some(weight) = match v.as_str() {
+                "initial" => Some(400.),
+                "inherit" | "unset" => Some(parent.font_weight),
+                _ => parse_font_weight(&v, parent.font_weight),
+            } {
+                style.font_weight = weight;
             }
         }
         "font-style" => match val.trim().to_ascii_lowercase().as_str() {
@@ -1626,6 +1767,9 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "vertical-align" => match val.trim().to_ascii_lowercase().as_str() {
+            "top" => style.vertical_align = VerticalAlign::Top,
+            "middle" => style.vertical_align = VerticalAlign::Middle,
+            "bottom" => style.vertical_align = VerticalAlign::Bottom,
             "sub" => style.vertical_align = VerticalAlign::Sub,
             "super" => style.vertical_align = VerticalAlign::Super,
             "baseline" => style.vertical_align = VerticalAlign::Baseline,
@@ -1647,6 +1791,7 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "display" => match val.trim().to_ascii_lowercase().as_str() {
+            "inherit" => style.display = parent.display,
             "none" => style.display = Display::None,
             "block" => style.display = Display::Block,
             "inline" => style.display = Display::Inline,
@@ -1796,6 +1941,41 @@ pub(crate) fn apply_declaration(
                     style.justify_content = j;
                 }
                 style.justify_content_css = computed;
+            }
+        }
+        "place-items" => {
+            // Recognize a single shared position or two independent positions.
+            let v = val.trim();
+            let valid = |a: &str, j: &str| {
+                parse_items_value(a, false, false, false).is_some()
+                    && parse_items_value(j, true, false, true).is_some()
+            };
+            let pair = if valid(v, v) {
+                Some((v, v))
+            } else {
+                v.match_indices(char::is_whitespace)
+                    .map(|(i, _)| (&v[..i], v[i..].trim()))
+                    .find(|(a, j)| valid(a, j))
+            };
+            if let Some((align, justify)) = pair {
+                apply_declaration(
+                    style,
+                    "align-items",
+                    align,
+                    parent,
+                    current_color,
+                    inherited_color,
+                    base,
+                );
+                apply_declaration(
+                    style,
+                    "justify-items",
+                    justify,
+                    parent,
+                    current_color,
+                    inherited_color,
+                    base,
+                );
             }
         }
         "align-items" => {
@@ -2087,9 +2267,31 @@ pub(crate) fn apply_declaration(
             set_edge(&mut style.border, EdgeSide::Bottom, val, style.font_size)
         }
         "border-left-width" => set_edge(&mut style.border, EdgeSide::Left, val, style.font_size),
-        "border-color" => {
-            if let Some(c) = parse_color_ctx(val, current_color, inherited_color) {
-                style.border_color = c;
+        "border-block-width" => {
+            if let Some(px) = parse_length_fs(val, style.font_size) {
+                style.border.top = px;
+                style.border.bottom = px;
+            }
+        }
+        "border-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "border-block-color" => {
+            if let Some(c) = parse_border_color(val, current_color, inherited_color) {
+                let side = match prop {
+                    "border-top-color" => EdgeSide::Top,
+                    "border-right-color" => EdgeSide::Right,
+                    "border-bottom-color" => EdgeSide::Bottom,
+                    "border-left-color" => EdgeSide::Left,
+                    "border-block-color" => {
+                        set_border_color(style, EdgeSide::Top, c);
+                        EdgeSide::Bottom
+                    }
+                    _ => EdgeSide::All,
+                };
+                set_border_color(style, side, c);
                 style.border_is_system = has_system_color(val);
             }
         }
@@ -2158,6 +2360,13 @@ pub(crate) fn apply_declaration(
         // --- Logical / shorthand insets ---
         "inset" => {
             if let Some(e) = parse_optional_edges_shorthand(val) {
+                for side in ["left", "right", "top", "bottom"] {
+                    style.extra_properties.remove(side);
+                }
+                style.left_spec = InsetValue::Auto;
+                style.right_spec = InsetValue::Auto;
+                style.top_spec = InsetValue::Auto;
+                style.bottom_spec = InsetValue::Auto;
                 style.top = e.top;
                 style.right = e.right;
                 style.bottom = e.bottom;
@@ -2179,27 +2388,35 @@ pub(crate) fn apply_declaration(
 
         // --- Logical padding / margin ---
         "padding-block" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
+            if let Some((a, b)) = parse_padding_pair(val, style.font_size) {
                 style.padding.top = a;
                 style.padding.bottom = b;
             }
         }
         "padding-inline" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
+            if let Some((a, b)) = parse_padding_pair(val, style.font_size) {
                 style.padding.left = a;
                 style.padding.right = b;
             }
         }
-        "margin-block" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
-                style.margin.top = a;
-                style.margin.bottom = b;
+        "margin-block" | "margin-inline" => {
+            let parts = tokenize_paren_aware(val);
+            let (start, end) = match parts.as_slice() {
+                [a] => (a, a),
+                [a, b] => (a, b),
+                _ => return,
+            };
+            if !parts.iter().all(|v| {
+                v.eq_ignore_ascii_case("auto") || parse_length_fs(v, style.font_size).is_some()
+            }) {
+                return;
             }
-        }
-        "margin-inline" => {
-            if let Some((a, b)) = parse_edge_pair(val) {
-                style.margin.left = a;
-                style.margin.right = b;
+            if prop == "margin-inline" {
+                set_margin_side(style, EdgeSide::Left, 3, start);
+                set_margin_side(style, EdgeSide::Right, 1, end);
+            } else {
+                set_margin_side(style, EdgeSide::Top, 0, start);
+                set_margin_side(style, EdgeSide::Bottom, 2, end);
             }
         }
         // Logical margin/padding longhands → physical sides, assuming LTR horizontal-tb (the same
@@ -2217,11 +2434,27 @@ pub(crate) fn apply_declaration(
         "padding-inline-end" => set_edge(&mut style.padding, EdgeSide::Right, val, style.font_size),
 
         // --- Typography extras ---
-        "line-height" => {
-            if let Some(px) = parse_line_height(val, style.font_size) {
-                style.line_height = Some(px);
+        "line-height" => match val.trim().to_ascii_lowercase().as_str() {
+            "normal" | "initial" => {
+                style.line_height = None;
+                style.line_height_ratio = None;
             }
-        }
+            "inherit" | "unset" => {
+                style.line_height_ratio = parent.line_height_ratio;
+                style.line_height = parent
+                    .line_height_ratio
+                    .map(|r| r * style.font_size)
+                    .or(parent.line_height);
+            }
+            v => {
+                if let Some(px) =
+                    parse_line_height(v, style.font_size).filter(|n| n.is_finite() && *n >= 0.)
+                {
+                    style.line_height = Some(px);
+                    style.line_height_ratio = v.parse().ok();
+                }
+            }
+        },
         "-webkit-line-clamp" | "line-clamp" => {
             // `<integer>` (≥1) clamps to that many lines; `none` (or anything else) clears it.
             style.line_clamp = val.trim().parse::<u32>().ok().filter(|&n| n > 0);
@@ -2235,10 +2468,14 @@ pub(crate) fn apply_declaration(
         },
         "letter-spacing" => {
             let v = val.trim().to_ascii_lowercase();
-            if v == "normal" {
-                style.letter_spacing = 0.0;
-            } else if let Some(px) = parse_length(val) {
-                style.letter_spacing = px;
+            match v.as_str() {
+                "normal" | "initial" => style.letter_spacing = 0.,
+                "inherit" | "unset" => style.letter_spacing = parent.letter_spacing,
+                _ => {
+                    if let Some(px) = parse_length_fs(val, style.font_size) {
+                        style.letter_spacing = px;
+                    }
+                }
             }
         }
         // `text-indent`: length applied to the first line of a block container. Percentages
@@ -2267,6 +2504,22 @@ pub(crate) fn apply_declaration(
             // is the closest defined behaviour.
             _ => {}
         },
+        "pointer-events" => match val.trim().to_ascii_lowercase().as_str() {
+            "none" => {
+                style.extra_properties.insert(prop.into(), "none".into());
+            }
+            "initial" | "auto" => {
+                style.extra_properties.remove(prop);
+            }
+            "inherit" | "unset" => {
+                if let Some(value) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), value.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+            }
+            _ => {}
+        },
         "visibility" => match val.trim().to_ascii_lowercase().as_str() {
             "visible" => style.visibility = Visibility::Visible,
             "hidden" => style.visibility = Visibility::Hidden,
@@ -2290,6 +2543,28 @@ pub(crate) fn apply_declaration(
             }
         }
 
+        "text-underline-offset" | "text-decoration-thickness" => {
+            let thickness = prop == "text-decoration-thickness";
+            let target = if thickness {
+                &mut style.underline_style.thickness
+            } else {
+                &mut style.underline_style.offset
+            };
+            let v = val.trim();
+            if v.eq_ignore_ascii_case("auto") || (thickness && v.eq_ignore_ascii_case("from-font"))
+            {
+                *target = None;
+            } else if let Some(length) = v
+                .strip_suffix('%')
+                .and_then(|pct| pct.parse::<f32>().ok())
+                .map(|n| n * style.font_size / 100.)
+                .or_else(|| parse_length_fs(v, style.font_size))
+            {
+                if length.is_finite() && (!thickness || length >= 0.) {
+                    *target = Some(length);
+                }
+            }
+        }
         // --- text-decoration (underline / line-through) ---
         "text-decoration" | "text-decoration-line" => {
             apply_text_decoration(style, val);

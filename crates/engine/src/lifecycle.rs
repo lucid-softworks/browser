@@ -1,5 +1,11 @@
 use crate::*;
 
+impl LayoutCache {
+    fn clamp_scroll_y(&self, y: f32) -> f32 {
+        y.min((self.content_h - self.dh as f32).max(0.))
+    }
+}
+
 impl Engine {
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle(self.js_context.clone())
@@ -75,6 +81,7 @@ impl Engine {
         };
         js::set_font_data(bytes);
         self.font = Some(font);
+        self.sync_page_measurer();
         self.frame_renderers.clear();
         self.layout_cache = None;
         self.framebuffer = None;
@@ -214,6 +221,9 @@ impl Engine {
 
     pub fn load_url(&mut self, url: &str) -> i32 {
         let _host = self.js_context.enter();
+        self.font_faces.clear();
+        // Forced layout needs the same system fallback chain even before any web fonts load.
+        self.sync_page_measurer();
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
         self.layout_cache = None; // invalidate cached layout for the previous page
@@ -345,6 +355,7 @@ impl Engine {
                 } else {
                     None
                 };
+                let mut navigation_css = NavigationCss::default();
                 let doc = if scriptable {
                     // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
                     // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
@@ -354,7 +365,7 @@ impl Engine {
                     // Load @font-face web fonts before scripts so the seed layout measures text in
                     // the right font (the inline cascade below names the family; the face is loaded
                     // here from the page's stylesheets, including external ones like WPT's ahem.css).
-                    self.load_web_fonts_early(&final_doc, &base);
+                    self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
                     let initial_rects = {
                         let inline_styles = collect_inline_stylesheets(&final_doc, &base);
                         let no_images: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
@@ -384,15 +395,17 @@ impl Engine {
                 };
 
                 // Collect stylesheets AFTER scripts run (runtime-injected CSS is included), and
-                // images after that (script-inserted/mutated `src` are seen). Full external fetches.
+                // images after that (script-inserted/mutated `src` are seen). Reuse CSS fetched for font discovery.
                 let styles = match &doc {
                     Some(d) => {
-                        let (s, style_console) = collect_stylesheets(d, &base);
+                        let (s, style_console) =
+                            navigation_css.collect(collect_style_sources(d, &base), &base);
                         console.extend(style_console);
                         s
                     }
                     None => Vec::new(),
                 };
+                drop(navigation_css);
                 let images = match &doc {
                     Some(d) => collect_images(d, &base, &mut console),
                     None => HashMap::new(),
@@ -400,7 +413,9 @@ impl Engine {
 
                 // Pick up any @font-face declared in runtime-injected stylesheets (most are already
                 // loaded by `load_web_fonts_early` before scripts; this catches script-added ones).
-                self.load_web_fonts(&styles, &base);
+                if let Some(d) = &doc {
+                    self.load_web_fonts(&styles, &base, d);
+                }
                 // Fetch + decode the site favicon (best-effort; the page is already painted via the
                 // streaming/final frame, so this only gates the shell's icon update).
                 self.favicon = favicon_url.and_then(|u| fetch_favicon(&u, self.font.as_ref()));
@@ -452,7 +467,7 @@ impl Engine {
     pub(crate) fn install_partial(&mut self, doc: dom::Document, url: &str) {
         let base = base_url(&doc, url);
         let styles = collect_inline_stylesheets(&doc, &base);
-        self.load_web_fonts(&styles, &base);
+        self.load_web_fonts(&styles, &base, &doc);
         self.state = LoadState::Loaded {
             url: url.to_string(),
             doc: Some(doc),
@@ -466,10 +481,13 @@ impl Engine {
     /// Load `@font-face` web fonts BEFORE the page's scripts run, so the script-visible seed layout
     /// (and `getBoundingClientRect`/`offsetWidth` reads in `document.fonts.ready.then(...)`) reflect
     /// web-font metrics. Gated: only fetches external CSS when the page actually has external
-    /// stylesheets or an inline `@font-face`, so font-free inline-only pages pay nothing. (When it
-    /// does fetch, those sheets are fetched again for the post-script authoritative layout — a small
-    /// cost paid only by pages that ship CSS, in exchange for correct first-layout font metrics.)
-    pub(crate) fn load_web_fonts_early(&mut self, doc: &dom::Document, base: &str) {
+    /// stylesheets or an inline `@font-face`, so font-free inline-only pages pay nothing.
+    pub(crate) fn load_web_fonts_early(
+        &mut self,
+        doc: &dom::Document,
+        base: &str,
+        navigation_css: &mut NavigationCss,
+    ) {
         let sources = collect_style_sources(doc, base);
         let has_external = sources
             .iter()
@@ -480,20 +498,51 @@ impl Engine {
         if !has_external && !inline_font_face {
             return;
         }
-        let (styles, _console) = collect_stylesheets(doc, base);
-        self.load_web_fonts(&styles, base);
+        let (styles, _console) = navigation_css.collect(sources, base);
+        self.load_web_fonts(&styles, base, doc);
     }
 
     /// Fetch and register every `@font-face` declared in `styles`, so text whose `font-family` names
     /// a declared face is measured/painted with that font. Relative `src` URLs resolve against the
-    /// stylesheet's own base (else `doc_base`). Already-loaded families and unfetchable/undecodable
-    /// sources (e.g. `woff2`, which fontdue can't parse) are skipped. Best-effort: any failure just
+    /// stylesheet's own base (else `doc_base`). Already-loaded subsets and unfetchable or undecodable
+    /// sources are skipped. Best-effort: any failure just
     /// leaves the system font in use for that family. Called BEFORE the page's scripts run so the
     /// first (script-visible) layout already reflects web-font metrics.
-    pub(crate) fn load_web_fonts(&mut self, styles: &[css::Stylesheet], doc_base: &str) {
+    pub(crate) fn load_web_fonts(
+        &mut self,
+        styles: &[css::Stylesheet],
+        doc_base: &str,
+        doc: &dom::Document,
+    ) {
+        let mut changed = false;
+        // Avoid fetching every script subset on pages that use only one alphabet.
+        let codepoints = std::cell::OnceCell::new();
+        let document_chars = || {
+            let mut chars = std::collections::BTreeSet::new();
+            for i in 0..doc.len() {
+                let node = doc.get(dom::NodeId(i));
+                if let dom::NodeData::Text(text) = &node.data {
+                    if node.parent.is_some_and(|p|matches!(&doc.get(p).data,dom::NodeData::Element(e) if matches!(e.tag.as_str(),"script"|"style"))){continue;}
+                    chars.extend(text.chars().map(u32::from));
+                }
+            }
+            chars
+        };
         for ff in styles.iter().flat_map(|s| s.font_face_rules.iter()) {
             let key = ff.family.to_ascii_lowercase();
-            if self.font_faces.contains_key(&key) {
+            if self
+                .font_faces
+                .get(&key)
+                .is_some_and(|f| f.has_subset(&ff.unicode_ranges))
+                || (!ff.unicode_ranges.is_empty()
+                    && !ff.unicode_ranges.iter().any(|&(a, b)| {
+                        codepoints
+                            .get_or_init(document_chars)
+                            .range(a..=b)
+                            .next()
+                            .is_some()
+                    }))
+            {
                 continue;
             }
             let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
@@ -503,11 +552,30 @@ impl Engine {
                 };
                 if let Ok(resp) = net::fetch(&abs) {
                     if let Some(face) = SystemFont::from_bytes(resp.body) {
-                        self.font_faces.insert(key.clone(), face);
+                        changed = true;
+                        let face = face.with_ranges(ff.unicode_ranges.clone());
+                        if let Some(family) = self.font_faces.get_mut(&key) {
+                            family.add_subset(face);
+                        } else {
+                            self.font_faces.insert(key.clone(), face);
+                        }
                         break;
                     }
                 }
             }
+        }
+        if changed {
+            self.sync_page_measurer();
+        }
+    }
+
+    fn sync_page_measurer(&self) {
+        if let Some(font) = &self.font {
+            self.js_context
+                .set_page_measurer(Some(std::sync::Arc::new(PageMeasurer {
+                    font: font.clone(),
+                    faces: self.font_faces.clone(),
+                })));
         }
     }
 
@@ -566,6 +634,7 @@ impl Engine {
         // is fed to the cascade via `cascade_with_root_scheme(.., self.is_dark)` below — set there
         // under the cascade lock so it's atomic with the cascade (no separate global write here,
         // which would race a concurrent cascade reading the flag).
+        self.sync_script_focus();
         // Feed pointer/keyboard interaction state to the cascade so `:hover`/`:focus`/… match.
         style::set_interaction_state(
             self.hovered_node.map(|n| n.0),
@@ -586,8 +655,7 @@ impl Engine {
             },
         ) = (self.font.as_ref(), &self.state)
         {
-            // The page always uses the full framebuffer height; the console now lives in the
-            // Swift devtools panel, not painted by the engine.
+            // The shell draws the console outside the page framebuffer.
             let _ = console;
             let page_max_y = dh as f32;
             // Lay out against the LOGICAL (CSS-px) viewport, not the device framebuffer: a real
@@ -611,9 +679,6 @@ impl Engine {
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
-            // Inline <svg> is a replaced element too: its intrinsic size is its width/height attrs
-            // (or its viewBox w/h, else 300x150). The engine rasterizes the SVG subtree to a bitmap.
-            collect_svg_intrinsics(d, &mut intrinsic_sizes);
             let (computed, root_scheme_dark) =
                 style::cascade_with_root_scheme(d, styles, self.is_dark);
             let mut root = layout::layout_document(
@@ -625,6 +690,14 @@ impl Engine {
                 &intrinsic_sizes,
                 self.focused_node,
             );
+            if let Some(id) = self
+                .focused_node
+                .filter(|id| id.0 < d.len() && is_editable_text_field(d, *id))
+            {
+                if let Some(offset) = self.session.as_ref().and_then(|s| s.caret_offset(id)) {
+                    layout::position_control_caret(&mut root, d, id, offset, &measurer);
+                }
+            }
             // CSS px → device px: bake the backing scale into the box tree so every downstream
             // consumer keeps working in device px (the painter blits 1:1, hit-testing matches the
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
@@ -637,6 +710,7 @@ impl Engine {
         self.layout_cache =
             computed.map(
                 |(root, content_h, root_scheme_dark, styles, sheets)| LayoutCache {
+                    script_scroll_y: 0.,
                     dw,
                     dh,
                     root,
@@ -918,8 +992,8 @@ impl Engine {
     /// Coordinate contract (all CSS px): rects are document-absolute top-origin; `scroll_y_css` is
     /// the vertical scroll offset; `doc_height_css` is the full content height. The Session makes
     /// `getBoundingClientRect` viewport-relative by subtracting `scroll_y_css` itself.
-    pub(crate) fn push_layout_rects(&self) {
-        let (session, cache) = match (&self.session, &self.layout_cache) {
+    pub(crate) fn push_layout_rects(&mut self) {
+        let (session, cache) = match (&self.session, &mut self.layout_cache) {
             (Some(s), Some(c)) => (s, c),
             _ => return,
         };
@@ -958,16 +1032,23 @@ impl Engine {
             .iter()
             .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
             .collect();
-        let scroll_y_css = self.scroll_y * inv;
+        let scroll_y_css = cache.clamp_scroll_y(self.scroll_y) / self.scale;
+        cache.script_scroll_y = scroll_y_css;
         let doc_height_css = cache.content_h * inv;
-        session.set_layout_rects(
-            list,
+        session.set_layout_rects(js::LayoutSnapshot {
+            rects: list,
+            applied_scroll: self
+                .element_scroll_offsets
+                .iter()
+                .map(|(id, &(x, y))| (id.0, (x * inv, y * inv)))
+                .collect(),
             naturals,
-            inset_list,
-            margin_list,
+            insets: inset_list,
+            margins: margin_list,
             scroll_y_css,
             doc_height_css,
-        );
+            hit_regions: layout::HitRegions::from_layout(&cache.root, inv),
+        });
     }
 
     /// Pull CSSOM element scroll offsets from the live JS context and apply their delta to the
@@ -1111,15 +1192,12 @@ impl Engine {
                     url, doc, images, ..
                 } => {
                     let left = 0.0;
-                    // The page fills the full framebuffer height; the console panel is rendered by
-                    // the Swift devtools, not the engine.
                     let page_max_y = dh as f32;
                     let viewport_height = (page_max_y - header_h).max(1.0);
 
                     if let Some(cache) = &self.layout_cache {
                         // Scroll just re-paints the cached layout at a new offset.
-                        let max_scroll = (cache.content_h - viewport_height).max(0.0);
-                        scroll_y = scroll_y.min(max_scroll);
+                        scroll_y = cache.clamp_scroll_y(scroll_y);
                         // Resolve the selection (if any) into a per-text-run highlight range, in the
                         // same DFS order the painter visits text runs. A running counter in the
                         // painter indexes into this so each run highlights its selected sub-range.
@@ -1308,6 +1386,13 @@ impl Engine {
         }
 
         self.scroll_y = scroll_y; // persist the clamped offset
+        if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
+            let y_css = scroll_y / self.scale;
+            if cache.script_scroll_y != y_css {
+                session.set_viewport_scroll(y_css);
+                cache.script_scroll_y = y_css;
+            }
+        }
         self.framebuffer = Some(fb);
         self.framebuffer.as_ref().unwrap()
     }
