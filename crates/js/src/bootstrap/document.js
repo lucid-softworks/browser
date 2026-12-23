@@ -573,6 +573,12 @@
     return nodeId;
   }
   def(globalThis, "__insertDomNode", insertNode);
+  def(globalThis, "__appendDomChild", function (id, child) {
+    var cid = requireNodeArg(child, "appendChild");
+    ensurePreInsertValid(id, cid, -1);
+    insertNode(id, cid, -1);
+    return child;
+  });
 
   // The set of arg node-ids (used to skip them when picking a viable reference sibling).
   function argNodeIdSet(args) {
@@ -1470,12 +1476,11 @@
       return true;
     });
 
-    def(el, "appendChild", function (child) {
-      var cid = requireNodeArg(child, "appendChild");
-      ensurePreInsertValid(id, cid, -1);
-      insertNode(id, cid, -1);
-      return child;
-    });
+    // A fragment can be upgraded by replacing its prototype. An own method would
+    // mask the upgraded prototype's appendChild implementation.
+    if (__nodeType(id) !== 11) {
+      def(el, "appendChild", function (child) { return __appendDomChild(id, child); });
+    }
     def(el, "removeChild", function (child) {
       var cid = nodeIdOf(child);
       // Lightweight frame documents are still Nodes even though they do not occupy an arena slot.
