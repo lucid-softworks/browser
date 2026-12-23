@@ -1226,17 +1226,20 @@ pub(crate) fn compute_element_style<'a>(
     let inherited_color = parent.color;
     // `font-size` must be resolved before any other declaration, because `em`-based values
     // (insets, line-height, edges…) compute against *this element's* font size regardless of
-    // declaration order. Apply the winning `font-size` first, then everything else.
+    // declaration order. Likewise light-dark() needs the final color-scheme.
     for important_pass in [false, true] {
         for m in &matches {
             for (prop, val) in m.decls {
-                if prop.eq_ignore_ascii_case("font-size") || prop.eq_ignore_ascii_case("font") {
+                if prop.eq_ignore_ascii_case("color-scheme")
+                    || prop.eq_ignore_ascii_case("font-size")
+                    || prop.eq_ignore_ascii_case("font")
+                {
                     let (val, important) = split_importance(val);
                     if important != important_pass {
                         continue;
                     }
                     let resolved = resolve_vars(val, &vars);
-                    // Only carry the size out: other shorthand longhands participate in their
+                    // Only carry the size and scheme out: other shorthand longhands participate in their
                     // ordinary cascade below, after the element's final size is known.
                     let mut font = style.clone();
                     let current_color = font.color;
@@ -1250,6 +1253,7 @@ pub(crate) fn compute_element_style<'a>(
                         m.base,
                     );
                     style.font_size = font.font_size;
+                    style.color_scheme = font.color_scheme;
                 }
             }
         }
@@ -1260,8 +1264,11 @@ pub(crate) fn compute_element_style<'a>(
     // Normal (non-important) declarations, in ascending cascade order (later wins).
     for m in &matches {
         for (prop, val) in m.decls {
-            if prop.starts_with("--") || prop.eq_ignore_ascii_case("font-size") {
-                continue; // custom properties are environment; font-size already applied above
+            if prop.starts_with("--")
+                || prop.eq_ignore_ascii_case("font-size")
+                || prop.eq_ignore_ascii_case("color-scheme")
+            {
+                continue; // already resolved above
             }
             let (val, important) = split_importance(val);
             if important {
@@ -1290,7 +1297,10 @@ pub(crate) fn compute_element_style<'a>(
     // cascade order so the most-specific/last important declaration takes effect.
     for m in &matches {
         for (prop, val) in m.decls {
-            if prop.starts_with("--") || prop.eq_ignore_ascii_case("font-size") {
+            if prop.starts_with("--")
+                || prop.eq_ignore_ascii_case("font-size")
+                || prop.eq_ignore_ascii_case("color-scheme")
+            {
                 continue;
             }
             let (val, important) = split_importance(val);

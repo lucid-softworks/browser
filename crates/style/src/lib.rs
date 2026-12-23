@@ -342,6 +342,24 @@ mod tests {
     }
 
     #[test]
+    fn light_dark_background_uses_the_cascaded_scheme() {
+        let doc = html::parse("<div><p></p><span></span><i></i></div>");
+        let sheet = css::parse(
+            "div { background: light-dark(#eee, #222); color-scheme:dark }
+             p { background-color: LIGHT-DARK(red, rgba(1,2,3,0.5)) }
+             span { color-scheme:light !important; background:light-dark(#eee,#222); color-scheme:dark }
+             i { background:blue; background:light-dark(bogus,red); background:light-dark(red,green,blue) }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let style = |tag: &str| &map[&elem(&doc, |e| e.tag == tag)];
+        assert_eq!(style("div").background_color, Some((34, 34, 34)));
+        assert_eq!(style("p").background_color, Some((1, 2, 3)));
+        assert_eq!(style("p").background_alpha, 128);
+        assert_eq!(style("span").background_color, Some((238, 238, 238)));
+        assert_eq!(style("i").background_color, Some((0, 0, 255)));
+    }
+
+    #[test]
     fn background_shorthand_resets_only_after_successful_parse() {
         let doc = html::parse("<button>Menu</button><div></div><p></p><span></span><i></i>");
         let sheet = css::parse(

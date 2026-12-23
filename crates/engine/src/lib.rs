@@ -1370,6 +1370,13 @@ mod tests {
     }
 
     #[test]
+    fn light_dark_background_paints_the_root_canvas() {
+        let html = "<style>html {color-scheme:light dark;background:light-dark(#eee,#222)}</style>";
+        assert_eq!(canvas_top_left(html, false), (238, 238, 238));
+        assert_eq!(canvas_top_left(html, true), (34, 34, 34));
+    }
+
+    #[test]
     fn color_scheme_light_dark_follows_os() {
         // `light dark` (both supported) → follow the OS appearance.
         let html = "<html style=\"color-scheme: light dark\"><body>hi</body></html>";
