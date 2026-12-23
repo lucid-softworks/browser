@@ -451,6 +451,12 @@ impl Session {
         self.inspect("JSON.stringify((globalThis.__canvasLists||function(){return[]})())")
     }
 
+    /// Try the hit element and its scrollable ancestors in order, retaining scroll listener edits.
+    pub fn scroll_elements(&self, ids: &[usize], dy: f32) -> (bool, dom::Document, Vec<String>) {
+        let (out, doc, console) = self.eval_full(format!("__scrollElements({ids:?}, {dy})"));
+        (out.value.as_deref() == Some("true"), doc, console)
+    }
+
     /// Return element scroll offsets as `node:left:top;...`. Only elements whose scrolling
     /// accessors have been written are included; zero entries remain present so the engine can
     /// undo a previously-applied translation.

@@ -17,6 +17,7 @@ pub enum Command {
     Click { x: f32, y: f32 },
     Mouse { kind: String, x: f32, y: f32 },
     Move { x: f32, y: f32 },
+    Wheel { x: f32, y: f32, dy: f32 },
     Scroll(f32),
     Key { key: String, code: String },
     Text(String),
@@ -456,6 +457,10 @@ impl Tab {
                     self.publish(false);
                 }
                 dirty
+            }
+            Command::Wheel { x, y, dy } => {
+                self.engine.scroll_at(x, y, dy);
+                true
             }
             Command::Scroll(dy) => {
                 self.engine.scroll_by(dy);
