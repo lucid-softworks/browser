@@ -524,9 +524,7 @@ pub(crate) fn collect_used_margins(b: &layout::LayoutBox, out: &mut HashMap<usiz
 /// see real geometry rather than 0/null. The engine recomputes the authoritative layout after
 /// scripts/external CSS load and re-pushes; this is the best-effort first frame using whatever
 /// stylesheets/images are available at parse time. Returns
-/// `(rects, naturals, insets, scroll_y_css, doc_height_css)` in the exact shape `set_layout_rects`
-/// expects (CSS px). `None` when there's no font (then nothing is seeded).
-#[allow(clippy::type_complexity)]
+/// a snapshot in CSS pixels, or None if the font is unavailable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_initial_rects(
     doc: &dom::Document,
@@ -538,14 +536,7 @@ pub(crate) fn compute_initial_rects(
     vp_h: u32,
     scale: f32,
     is_dark: bool,
-) -> Option<(
-    Vec<(usize, f32, f32, f32, f32)>,
-    Vec<(usize, f32, f32)>,
-    Vec<(usize, f32, f32, f32, f32)>,
-    Vec<(usize, f32, f32, f32, f32)>,
-    f32,
-    f32,
-)> {
+) -> Option<js::LayoutSnapshot> {
     let font = font?;
     style::set_viewport_metrics(vp_w as f32, vp_h as f32, scale);
     style::set_interaction_state(None, None);
@@ -593,14 +584,15 @@ pub(crate) fn compute_initial_rects(
         .iter()
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
         .collect();
-    Some((
-        rect_list,
+    Some(js::LayoutSnapshot {
+        rects: rect_list,
         naturals,
-        inset_list,
-        margin_list,
-        0.0,
-        content_h * inv,
-    ))
+        insets: inset_list,
+        margins: margin_list,
+        scroll_y_css: 0.,
+        doc_height_css: content_h * inv,
+        hit_regions: layout::HitRegions::from_layout(&root, inv),
+    })
 }
 
 /// Collect every masked box: its node id, border-box rect (device px), and the resolved
