@@ -5188,6 +5188,34 @@ mod tests {
     }
 
     #[test]
+    fn element_matches_on_detached_subtrees() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc, vec![r#"
+            const parent = document.createElement('section');
+            const el = document.createElement('span');
+            parent.appendChild(el);
+            el.setAttribute('data-key', 'a,b');
+            for (const name of ['matches', 'webkitMatchesSelector']) {
+                const match = Element.prototype[name];
+                if (el[name] !== match || !match.call(el, 'div, section > span[data-key="a,b"]')
+                    || el[name]('body span') || el[name]('span::before')
+                    || !match.call(document.body, 'body')) throw Error(name);
+                for (const bad of ['', '[', 'span,', 'span, [', 'span >', '> span']) {
+                    try { el[name](bad); throw Error('accepted ' + bad); }
+                    catch (e) { if (e.name !== 'SyntaxError' || !(e instanceof DOMException)) throw e; }
+                }
+                for (const invoke of [() => el[name](), () => match.call(document, '*')]) {
+                    try { invoke(); throw Error('missing TypeError'); }
+                    catch (e) { if (!(e instanceof TypeError)) throw e; }
+                }
+            }
+            el.closest('section') === parent
+        "#.into()], "https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn descendant_and_compound_selectors_match() {
         let mut doc = dom::Document::new();
         let root = doc.root();

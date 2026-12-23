@@ -365,6 +365,9 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
                 }
             }
             '>' | '+' | '~' => {
+                if cur.is_empty() && !matches!(pending_comb, Combinator::Descendant) {
+                    return None;
+                }
                 // Explicit combinator relates the NEXT compound to the previous one. Flush the
                 // current compound first (handles the no-whitespace case `a>b`).
                 flush(&mut cur, &mut pending_comb, &mut parts);
@@ -381,10 +384,10 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
         }
         i += 1;
     }
-    flush(&mut cur, &mut pending_comb, &mut parts);
-    if parts.is_empty() {
+    if cur.is_empty() {
         return None;
     }
+    flush(&mut cur, &mut pending_comb, &mut parts);
     // `parts[i].0` is the combinator BEFORE compound i (linking it to compound i-1) in source
     // order. We want each compound to carry the combinator linking it to its RIGHT neighbor:
     //   right_link[i] = before[i+1]   (and the last compound's right_link = Subject).
@@ -1249,6 +1252,19 @@ pub(crate) fn prev_element_siblings(doc: &dom::Document, id: dom::NodeId) -> Vec
         .copied()
         .filter(|&c| el_of(doc, c).is_some())
         .collect()
+}
+
+/// Match Element.matches() against the receiver, even outside the document tree.
+/// Validate every group, including those after an earlier match.
+pub fn element_matches(doc: &dom::Document, id: dom::NodeId, selectors: &str) -> Option<bool> {
+    let mut matched = false;
+    for group in split_selector_list(selectors) {
+        let selector = parse_complex(&group)?;
+        if !matched && selector.pseudo_element.is_none() {
+            matched = complex_matches(doc, id, &selector);
+        }
+    }
+    Some(matched)
 }
 
 /// Match a full complex selector against node `id` (right-to-left with backtracking).

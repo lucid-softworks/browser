@@ -1608,12 +1608,6 @@
       });
     });
 
-    def(el, "matches", function (sel) {
-      // An element matches `sel` if it appears in the document-wide result set.
-      var r = __querySelectorAll(String(sel));
-      for (var i = 0; i < r.length; i++) { if (r[i] === id) { return true; } }
-      return false;
-    });
     def(el, "closest", function (sel) {
       var cur = id;
       while (cur >= 0) {
