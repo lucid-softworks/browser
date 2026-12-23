@@ -5179,14 +5179,12 @@
       },
       "long": function (io, data) {
         var dflt = (data && data.defaultVal != null) ? data.defaultVal : 0;
-        var hasDefault = !(data && data.defaultVal === null);
         return {
-          get: function () {
+          get: function (el) {
             var v = io.g();
-            if (v == null) { return hasDefault ? dflt : 0; }
-            var p = parseIntHtml(v);
-            if (p === false || p > maxInt || p < minInt) { return hasDefault ? dflt : 0; }
-            return p;
+            var p = v == null ? false : parseIntHtml(v);
+            if (p !== false && p <= maxInt && p >= minInt) { return p; }
+            return typeof dflt === "function" ? dflt(el) : dflt;
           },
           set: function (v) { io.s(String(toLong(v))); }
         };
@@ -5533,10 +5531,25 @@
     };
   })();
 
+  // HTML's tabIndex getter uses a historical element list independent of focusability.
+  // A summary can gain or lose its default when its siblings change.
+  function defaultTabIndex(el) {
+    var html = "http://www.w3.org/1999/xhtml";
+    if (el.namespaceURI !== html) {
+      return el.localName === "a" && (el.namespaceURI === "http://www.w3.org/2000/svg" ||
+        el.namespaceURI === "http://www.w3.org/1998/Math/MathML") ? 0 : -1;
+    }
+    if (/^(a|area|button|frame|iframe|input|object|select|textarea)$/.test(el.localName)) { return 0; }
+    if (el.localName !== "summary") { return -1; }
+    var parent = el.parentElement;
+    if (!parent || parent.namespaceURI !== html || parent.localName !== "details") { return -1; }
+    for (var prev = el.previousElementSibling; prev; prev = prev.previousElementSibling) {
+      if (prev.namespaceURI === html && prev.localName === "summary") { return -1; }
+    }
+    return 0;
+  }
+
   // Global attributes reflected on every HTML element (HTMLElement + a couple on Element).
-  // These are tested for *every* element type by the reflection harness, so they dominate the
-  // subtest count. `dir` is enumerated; `tabIndex` is a long with an element-specific default we
-  // leave unspecified (the harness skips the default check when defaultVal is null).
   var __reflGlobals = {
     title: "string", lang: "string", accessKey: "string", translate: "string", nonce: "nonce",
     slot: { type: "string", domAttrName: "slot" },
@@ -5545,7 +5558,7 @@
     enterKeyHint: { type: "enum", keywords: ["enter", "done", "go", "next", "previous", "search", "send"] },
     inputMode: { type: "enum", keywords: ["none", "text", "tel", "url", "email", "numeric", "decimal", "search"] },
     autofocus: "boolean",
-    tabIndex: { type: "long", defaultVal: null }
+    tabIndex: { type: "long", defaultVal: defaultTabIndex }
   };
 
   // ARIA reflection: every `ariaXxx` IDL attribute reflects the `aria-xxx` content attribute as a
@@ -5582,7 +5595,7 @@
     // Reflection functions are shared across nodes. Build the small attribute adapter only on
     // access; eagerly retaining six closures per reflected attribute overwhelms large DOMs.
     shared = {
-      get: function () { return factory(__refl.mk(this.__node, contentAttr), data).get(); },
+      get: function () { return factory(__refl.mk(this.__node, contentAttr), data).get(this); },
       set: function (value) { factory(__refl.mk(this.__node, contentAttr), data).set(value); },
       enumerable: true, configurable: true
     };
