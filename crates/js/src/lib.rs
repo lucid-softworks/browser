@@ -7882,6 +7882,37 @@ mod tests {
     }
 
     #[test]
+    fn fetch_inherits_request_options_before_applying_overrides() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const sent = [];
+            globalThis.__startFetch = function(method, url, body, headers) {
+                sent.push([method, body, JSON.parse(headers)["x-test"]].join(":"));
+                return sent.length;
+            };
+            const controller = new AbortController();
+            const req = new Request("/submit", {
+                method: "POST", body: "first", headers: {"X-Test": "old"}, signal: controller.signal
+            });
+            fetch(req.clone());
+            fetch(req.clone(), {method: "PUT", body: "second", headers: {"X-Test": "new"}});
+            controller.abort();
+            fetch(req).catch(() => {});
+            sent.join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("POST:first:old|PUT:second:new")
+        );
+    }
+
+    #[test]
     fn fetch_post_forwards_method_and_body() {
         // A custom request_fetcher records the method + body and returns a canned envelope; the
         // Response's text()/status must reach the page (proving the round trip + Promise drain).
