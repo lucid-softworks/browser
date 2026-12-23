@@ -669,11 +669,12 @@ mod tests {
                 constructor() { super(); events.push("new"); }
                 connectedCallback() { events.push("connected"); }
             }
+            const second = document.createElement("div");
+            second.innerHTML = "<x-late></x-late>";
             customElements.define("x-late", Child);
             const t = document.createElement("template");
             t.innerHTML = "<div><x-late></x-late><template><x-late></x-late></template></div>";
             const first = t.content.cloneNode(true);
-            const second = t.content.cloneNode(true);
             events.push("insert");
             document.body.appendChild(first);
             events.push(document.querySelector("x-late") instanceof Child);
