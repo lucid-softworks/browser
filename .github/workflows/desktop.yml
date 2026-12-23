@@ -10,10 +10,6 @@ on:
       - '.cargo/**'
       - 'rust-toolchain*'
       - '.github/actions/finish-cargo/**'
-      - 'LICENSE'
-      - 'scripts/package-macos.sh'
-      - 'scripts/dmg-*'
-      - 'scripts/macos-dmg-requirements.txt'
       - '.github/workflows/desktop.yml'
       - '!**/*.md'
   push:
@@ -37,10 +33,8 @@ env:
   KACHE_NATIVE_RUNTIME_WARMUP: '0'
 
 jobs:
-  # Run tests and packaging independently. The single desktop binary is compiled
-  # in test and production configurations, covering the former cargo check pass.
   test:
-    if: &run-desktop >-
+    if: >-
       !(github.event.pull_request.head.repo.full_name == github.repository &&
         github.base_ref == 'main' &&
         startsWith(github.head_ref, 'release-plz-') &&
@@ -82,7 +76,7 @@ jobs:
           # Compressing a cold Intel test archive at the default level took 56s.
           ZSTD_CLEVEL: '1'
         with:
-          key: ${{ matrix.platform }}-${{ github.job == 'package' && github.event_name == 'pull_request' && 'preview-v2' || 'default' }}
+          key: ${{ matrix.platform }}-default
           cache-bin: false
       - &cache
         name: Cache Rust compilations
@@ -116,7 +110,7 @@ jobs:
           label: desktop-test-${{ matrix.platform }}
 
   package:
-    if: *run-desktop
+    if: github.event_name != 'pull_request'
     name: Package desktop (${{ matrix.platform }})
     strategy: *platforms
     runs-on: ${{ matrix.os }}
@@ -130,22 +124,8 @@ jobs:
       - name: Build release workspace including desktop
         if: runner.os == 'Linux'
         run: cargo build --locked --workspace --release --timings
-      # PR installers exercise the same native packaging and launch checks.
-      # Keep the full release profile for main, tags and manual builds.
-      - name: Build macOS PR executable
-        if: runner.os == 'macOS' && github.event_name == 'pull_request'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '13.0'
-          CARGO_PROFILE_RELEASE_LTO: 'off'
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
-        # Avoid optimizing the GPU and codec stacks for a packaging check.
-        # Keep the browser workspace and the JS interpreter at level 1.
-        run: |
-          cargo build --locked --release -p browser-desktop --timings \
-            --config 'profile.release.package."*".opt-level=0' \
-            --config profile.release.package.lumen.opt-level=1
       - name: Build desktop executable
-        if: runner.os == 'Windows' || (runner.os == 'macOS' && github.event_name != 'pull_request')
+        if: runner.os == 'Windows' || runner.os == 'macOS'
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: cargo build --locked --release -p browser-desktop --timings
