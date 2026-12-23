@@ -4518,6 +4518,25 @@ mod tests {
     }
 
     #[test]
+    fn quirks_cell_discards_only_trailing_default_paragraph_spacing() {
+        for (doctype, content, gap) in [
+            ("", "<font>before<p>after</p></font>", "0"),
+            ("", "before<p style='margin-bottom:16px'>after</p>", "16"),
+            ("", "before<p style='margin-block-end:12px'>after</p>", "12"),
+            ("<!doctype html>", "before<p>after</p>", "16"),
+            (
+                "",
+                "before<p>after</p><div style='height:10px'></div>",
+                "26",
+            ),
+        ] {
+            let html = format!("{doctype}<table cellpadding=0><tr><td>{content}</td></tr></table>");
+            let mut e = load_rendered(&html, "cell-tail-margin.html", 400, 200);
+            assert_eq!(e.console_eval("document.querySelector('td').getBoundingClientRect().bottom - document.querySelector('p').getBoundingClientRect().bottom"),gap,"{html}");
+        }
+    }
+
+    #[test]
     fn table_cells_align_content_within_spare_row_height() {
         for (attrs, offset) in [
             ("", "40"),
