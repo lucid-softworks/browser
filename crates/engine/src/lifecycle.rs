@@ -566,21 +566,27 @@ impl Engine {
             }
             let sheet_base = ff.base_url.as_deref().unwrap_or(doc_base);
             for src in &ff.src {
-                let Some(abs) = resolve_url(sheet_base, src) else {
+                let bytes = if src
+                    .get(..5)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+                {
+                    data_payload(src).map(|(_, bytes)| bytes)
+                } else {
+                    resolve_url(sheet_base, src)
+                        .and_then(|url| net::fetch(&url).ok())
+                        .map(|resp| resp.body)
+                };
+                let Some(face) = bytes.and_then(SystemFont::from_bytes) else {
                     continue;
                 };
-                if let Ok(resp) = net::fetch(&abs) {
-                    if let Some(face) = SystemFont::from_bytes(resp.body) {
-                        changed = true;
-                        let face = face.with_ranges(ff.unicode_ranges.clone());
-                        if let Some(family) = self.font_faces.get_mut(&key) {
-                            family.add_subset(face);
-                        } else {
-                            self.font_faces.insert(key.clone(), face);
-                        }
-                        break;
-                    }
+                changed = true;
+                let face = face.with_ranges(ff.unicode_ranges.clone());
+                if let Some(family) = self.font_faces.get_mut(&key) {
+                    family.add_subset(face);
+                } else {
+                    self.font_faces.insert(key.clone(), face);
                 }
+                break;
             }
         }
         if changed {

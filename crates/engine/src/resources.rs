@@ -1195,9 +1195,9 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
     Some(DecodedImage { rgba, w, h })
 }
 
-/// Build a fetch response locally. The fragment is outside the payload and
+/// The fragment is outside the payload and
 /// percent escapes are decoded before interpreting a final base64 marker.
-fn data_response(method: &str, url: &str) -> Option<String> {
+pub(crate) fn data_payload(url: &str) -> Option<(&str, Vec<u8>)> {
     let url = url.split('#').next()?;
     let (meta, payload) = url.get(5..)?.split_once(',')?;
     let mut meta = meta.trim();
@@ -1225,6 +1225,12 @@ fn data_response(method: &str, url: &str) -> Option<String> {
             bytes = base64_decode(unpadded)?;
         }
     }
+    Some((meta, bytes))
+}
+
+fn data_response(method: &str, url: &str) -> Option<String> {
+    let url = url.split('#').next()?;
+    let (meta, mut bytes) = data_payload(url)?;
     let mime = if meta.starts_with(';') {
         format!("text/plain{meta}")
     } else if meta.contains('/') && !meta.contains(['\r', '\n']) {
