@@ -1908,7 +1908,7 @@ mod tests {
                 // long (tabIndex).
                 r.push(typeof e.tabIndex);              // number
                 e.setAttribute("tabindex", "5"); r.push(e.tabIndex); // 5
-                e.setAttribute("tabindex", "x"); r.push(e.tabIndex); // 0 (invalid)
+                e.setAttribute("tabindex", "x"); r.push(e.tabIndex); // -1 (invalid)
                 r.join("|");
             "#
             .to_string()],
@@ -1917,7 +1917,45 @@ mod tests {
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(
             out[0].value.as_deref(),
-            Some("string||hi|yo|boolean|false|true|false|number|5|0")
+            Some("string||hi|yo|boolean|false|true|false|number|5|-1")
+        );
+    }
+
+    #[test]
+    fn tabindex_fallback_tracks_element_type_and_summary_order() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var make = tag => document.createElement(tag);
+                var r = ["div", "yt-dialog", "a", "button", "input", "iframe"].map(tag => make(tag).tabIndex);
+                var annotation = document.createElementNS("http://www.w3.org/1998/Math/MathML", "annotation");
+                r.push(annotation.tabIndex);
+                annotation.tabIndex = 6;
+                r.push(annotation.tabIndex);
+                annotation.setAttribute("tabindex", "");
+                r.push(annotation.tabIndex);
+                annotation.removeAttribute("tabindex");
+                r.push(annotation.tabIndex);
+                var details = make("details"), a = make("summary"), b = make("summary");
+                details.appendChild(make("div"));
+                details.appendChild(a);
+                details.appendChild(b);
+                r.push(a.tabIndex, b.tabIndex);
+                details.removeChild(a);
+                r.push(a.tabIndex, b.tabIndex);
+                b.setAttribute("tabindex", "-3");
+                r.push(b.tabIndex);
+                b.setAttribute("tabindex", "2147483648");
+                r.push(b.tabIndex);
+                r.join(",");
+            "#.to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1,-1,0,0,0,0,-1,6,-1,-1,0,-1,-1,0,-3,0")
         );
     }
 
