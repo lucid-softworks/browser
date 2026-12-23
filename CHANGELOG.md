@@ -4,6 +4,47 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.3](https://github.com/lucid-softworks/browser/compare/v0.1.2...v0.1.3) - 2026-12-23
+
+### Fixed
+
+- *(style)* let SVG presentation paint override inherited colors ([#548](https://github.com/lucid-softworks/browser/pull/548))
+- *(layout)* resolve inline SVG dimensions during synchronous layout ([#547](https://github.com/lucid-softworks/browser/pull/547))
+- *(cssom)* exclude clipped descendants from ancestor scroll ranges ([#539](https://github.com/lucid-softworks/browser/pull/539))
+- *(dom)* hit-test CSSOM points in layout paint order ([#541](https://github.com/lucid-softworks/browser/pull/541))
+- *(desktop)* route wheel scrolling to the container under the pointer ([#538](https://github.com/lucid-softworks/browser/pull/538))
+- *(layout)* stack positive fixed overlays in the nearest stacking context ([#524](https://github.com/lucid-softworks/browser/pull/524))
+- *(layout)* propagate document overflow to the viewport ([#520](https://github.com/lucid-softworks/browser/pull/520))
+- *(fetch)* preserve binary request bodies across the host boundary ([#521](https://github.com/lucid-softworks/browser/pull/521))
+- *(js)* preserve response bytes across body readers ([#556](https://github.com/lucid-softworks/browser/pull/556))
+- *(fetch)* use stored Request state when getters are shadowed ([#553](https://github.com/lucid-softworks/browser/pull/553))
+- *(dom)* expose child and sibling getters on DOM prototypes ([#543](https://github.com/lucid-softworks/browser/pull/543))
+- *(dom)* expose textContent on Node.prototype ([#536](https://github.com/lucid-softworks/browser/pull/536))
+- *(dom)* reflect hidden on HTMLElement.prototype ([#532](https://github.com/lucid-softworks/browser/pull/532))
+- *(dom)* upgrade imported custom elements before returning the copy ([#529](https://github.com/lucid-softworks/browser/pull/529))
+- *(dom)* respect Node prototype insertion hooks on elements and fragments ([#526](https://github.com/lucid-softworks/browser/pull/526))
+- *(dom)* expose subtree queries on Element and DocumentFragment prototypes ([#516](https://github.com/lucid-softworks/browser/pull/516))
+- *(dom)* expose matches and webkitMatchesSelector on Element.prototype ([#513](https://github.com/lucid-softworks/browser/pull/513))
+- *(dom)* upgrade unwrapped custom elements in inserted subtrees ([#512](https://github.com/lucid-softworks/browser/pull/512))
+- *(fetch)* preserve Request options when applying fetch overrides ([#510](https://github.com/lucid-softworks/browser/pull/510))
+- *(dom)* respect appendChild overrides on document fragments ([#505](https://github.com/lucid-softworks/browser/pull/505))
+- *(dom)* expose attribute operations on Element.prototype ([#507](https://github.com/lucid-softworks/browser/pull/507))
+- *(dom)* expose tree traversal methods on Node.prototype ([#504](https://github.com/lucid-softworks/browser/pull/504))
+- *(style)* hide script source from rendered text by default ([#501](https://github.com/lucid-softworks/browser/pull/501))
+- *(dom)* support live template insertion and nested template documents ([#500](https://github.com/lucid-softworks/browser/pull/500))
+- *(layout)* include wrapped images in intrinsic width ([#546](https://github.com/lucid-softworks/browser/pull/546))
+- *(layout)* preserve collapsed spaces before atomic inline boxes ([#540](https://github.com/lucid-softworks/browser/pull/540))
+- *(layout)* suppress soft line breaks in nowrap text ([#531](https://github.com/lucid-softworks/browser/pull/531))
+
+### Performance
+
+- *(dom)* defer element wrappers and share snapshots during list replacement ([#492](https://github.com/lucid-softworks/browser/pull/492))
+- *(js)* skip the named-property rescan for unrelated DOM changes ([#363](https://github.com/lucid-softworks/browser/pull/363))
+
+### Testing
+
+- *(js)* account for elapsed time when checking performance.timeOrigin ([#494](https://github.com/lucid-softworks/browser/pull/494))
+
 ## [0.1.2](https://github.com/lucid-softworks/browser/compare/v0.1.1...v0.1.2) - 2026-12-22
 
 ### Added
