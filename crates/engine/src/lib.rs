@@ -1933,6 +1933,24 @@ mod tests {
     }
 
     #[test]
+    fn quirks_table_percentage_height_uses_the_body_content_area() {
+        for (doctype, body, expected) in [
+            ("", "", "392"),
+            ("", "margin:10px;padding:5px", "385"),
+            ("", "height:300px", "150"),
+            ("<!doctype html>", "", "26"),
+        ] {
+            let markup = format!("{doctype}<body style='{body}'><center><table height='50%'><tr><td><div style='height:20px'></div></td></tr></table></center>");
+            let mut e = load_rendered(&markup, "quirks-table-height.html", 500, 800);
+            assert_eq!(
+                e.console_eval("document.querySelector('table').getBoundingClientRect().height"),
+                expected,
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
     fn quirks_body_fills_remaining_viewport_without_clipping_content() {
         for (markup, expected) in [
             ("<div style='height:20px'></div>", "184"),

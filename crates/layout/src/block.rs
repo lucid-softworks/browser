@@ -192,10 +192,15 @@ pub(crate) fn layout_block(
     // percentage height threads its content height in via `containing.height`; an auto-height parent
     // passes 0, so the percentage stays auto). This is what lets `height: 100%` fill a sized parent.
     let explicit_h = explicit_height(boxx, styles).or_else(|| {
-        style_of(boxx, styles)
-            .and_then(|cs| cs.height_pct)
-            .filter(|_| containing.height > 0.0)
-            .map(|p| p * containing.height)
+        let cs = style_of(boxx, styles)?;
+        let fraction = cs.height_pct?;
+        if containing.height > 0. {
+            Some(fraction * containing.height)
+        } else if cs.display == style::Display::Table {
+            ctx.quirks_table_basis.map(|basis| fraction * basis)
+        } else {
+            None
+        }
     });
 
     // Content width: containing content width minus this box's horizontal margin+border+padding,
@@ -260,6 +265,21 @@ pub(crate) fn layout_block(
     // block for its absolutely-positioned descendants. Update the context's `positioned` rect to
     // this box's padding box for children.
     let mut child_ctx = ctx.for_children(boxx, styles);
+    if boxx.style.quirks_body {
+        // Quirks tables can use the viewport minus the body's own vertical
+        // edges. Do not make the auto body definite for other descendants.
+        child_ctx.quirks_table_basis =
+            Some(definite_content_h.unwrap_or_else(|| {
+                (ctx.viewport.height - margin.top - margin.bottom - pb_v).max(0.)
+            }));
+    } else if ctx.quirks_table_basis.is_some() {
+        child_ctx.quirks_table_basis = match display_of(boxx, styles) {
+            style::Display::Block | style::Display::Inline => {
+                definite_content_h.or(ctx.quirks_table_basis)
+            }
+            _ => None,
+        };
+    }
     if !matches!(position_of(boxx, styles), style::Position::Static) {
         child_ctx.positioned = boxx.dimensions.padding_box();
     }
@@ -347,6 +367,12 @@ pub(crate) fn layout_block(
             .and_then(|cs| cs.contain_intrinsic_height)
             .unwrap_or(content_height)
     });
+    // A table height is a minimum. Rows may require more than the percentage allocation.
+    let final_height = if display_of(boxx, styles) == style::Display::Table {
+        final_height.max(content_height)
+    } else {
+        final_height
+    };
     // Clamp the used height to min-height / max-height (% against the containing block height).
     let final_height = clamp_height(boxx, final_height, containing.height, styles);
     boxx.dimensions.content.height = final_height;
