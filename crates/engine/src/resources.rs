@@ -491,14 +491,32 @@ pub fn collect_stylesheets(doc: &dom::Document, base: &str) -> (Vec<css::Stylesh
     NavigationCss::default().collect(collect_style_sources(doc, base), base)
 }
 
-/// Shared only between font discovery and final style collection for one document.
+/// Reuse downloaded styles across font discovery, navigation and later stylesheet edits.
 /// Each pass walks the current sources with its own import cycle guard and limit.
 #[derive(Default)]
 pub(crate) struct NavigationCss {
-    bodies: HashMap<String, std::rc::Rc<str>>,
+    sources: Vec<StyleSource>,
+    base: String,
+    bodies: HashMap<String, std::sync::Arc<str>>,
 }
 
 impl NavigationCss {
+    pub(crate) fn refresh(
+        &mut self,
+        doc: &dom::Document,
+        url: &str,
+        styles: &mut Vec<css::Stylesheet>,
+        console: &mut Vec<String>,
+    ) {
+        let base = base_url(doc, url);
+        let sources = collect_style_sources(doc, &base);
+        if self.base != base || self.sources != sources {
+            let (updated, messages) = self.collect(sources, &base);
+            *styles = updated;
+            console.extend(messages);
+        }
+    }
+
     pub(crate) fn fetched(&self, url: &str) -> bool {
         self.bodies.contains_key(url)
     }
@@ -514,18 +532,21 @@ impl NavigationCss {
         // URLs already fetched (across all sources) so a file imported twice isn't refetched, and
         // import cycles terminate.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for source in sources {
+        for source in &sources {
             match source {
                 StyleSource::Inline(src) => {
                     // Inline `<style>` may itself `@import` (rare, but cheap): resolve those against
                     // the page/base URL, recursively pulling them in BEFORE the inline body's rules.
-                    self.process_css_text(&src, base, &mut sheets, &mut console, &mut seen);
+                    self.process_css_text(src, base, &mut sheets, &mut console, &mut seen);
                 }
                 StyleSource::External(url) => {
-                    self.fetch_css(&url, &mut sheets, &mut console, &mut seen);
+                    self.fetch_css(url, &mut sheets, &mut console, &mut seen);
                 }
             }
         }
+        self.sources = sources;
+        self.base = base.to_owned();
+        self.bodies.retain(|url, _| seen.contains(url));
         (sheets, console)
     }
 
@@ -571,7 +592,7 @@ impl NavigationCss {
             return;
         }
         let text = if let Some(text) = self.bodies.get(url) {
-            std::rc::Rc::clone(text)
+            std::sync::Arc::clone(text)
         } else {
             let resp = match net::fetch(url) {
                 Ok(resp) => resp,
@@ -580,7 +601,7 @@ impl NavigationCss {
                     return;
                 }
             };
-            let text: std::rc::Rc<str> = String::from_utf8_lossy(&resp.body).as_ref().into();
+            let text: std::sync::Arc<str> = String::from_utf8_lossy(&resp.body).as_ref().into();
             self.bodies.insert(url.to_owned(), text.clone());
             text
         };

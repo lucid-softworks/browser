@@ -50,6 +50,7 @@ impl Engine {
             bg_sources: HashMap::new(),
             bg_bitmaps: HashMap::new(),
             canvas_bg: None,
+            navigation_css: None,
             frame_renderers: HashMap::new(),
             frame_snapshots: None,
             frame_canvas_lists: None,
@@ -232,6 +233,7 @@ impl Engine {
         self.hovered_node = None; // and nothing is hovered
         self.prev_intersecting.clear(); // observer change-tracking is per-page
         self.prev_size.clear();
+        self.navigation_css = None;
         self.frame_renderers.clear();
         self.frame_snapshots = None;
         self.frame_canvas_lists = None;
@@ -414,7 +416,7 @@ impl Engine {
                     .into_iter()
                     .map(|(id, href, url)| (id, href, navigation_css.fetched(&url)))
                     .collect();
-                drop(navigation_css);
+                self.navigation_css = Some(navigation_css);
                 let images = match &doc {
                     Some(d) => collect_images(d, &base, &mut console),
                     None => HashMap::new(),
@@ -667,6 +669,20 @@ impl Engine {
         );
         if matches!(&self.layout_cache, Some(c) if c.dw == dw && c.dh == dh) {
             return false;
+        }
+        // CSSOM edits and style nodes inserted after navigation live in the new DOM snapshot.
+        if let (
+            Some(css),
+            LoadState::Loaded {
+                doc: Some(doc),
+                url,
+                styles,
+                console,
+                ..
+            },
+        ) = (&mut self.navigation_css, &mut self.state)
+        {
+            css.refresh(doc, url, styles, console);
         }
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (
