@@ -161,6 +161,7 @@ struct HostState {
     /// `getBoundingClientRect` / `offsetWidth` / `scrollHeight` etc. The engine recomputes layout;
     /// the worker only serves what was pushed (it cannot reach the engine's layout from here).
     layout_rects: RefCell<HashMap<usize, (f32, f32, f32, f32)>>,
+    applied_scroll: RefCell<HashMap<usize, (f32, f32)>>,
     /// The `dom_version` at which `layout_rects` were last valid — either pushed by the engine
     /// (`SessionCmd::SetRects`) or recomputed in-Session ([`forced_layout::ensure_layout_fresh`]).
     /// A geometry read whose `dom_version` is ahead of this re-lays-out the dirty DOM in-Session, so
@@ -284,6 +285,7 @@ impl HostState {
             computed_cache: RefCell::new(None),
             hit_regions: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
+            applied_scroll: RefCell::default(),
             rects_dom_version: Cell::new(0),
             style_context_revision: Cell::new(0),
             used_insets: RefCell::new(HashMap::new()),
@@ -1530,6 +1532,39 @@ mod tests {
     }
 
     #[test]
+    fn check_visibility_uses_boxes_and_optional_style_checks() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var box = document.createElement("div"), child = document.createElement("div");
+                box.appendChild(child);
+                var r = [child.checkVisibility()];
+                document.body.appendChild(box);
+                child.style.cssText = "width:0;height:0";
+                r.push(child.checkVisibility());
+                box.style.display = "none";
+                r.push(child.checkVisibility());
+                box.style.cssText = "opacity:0";
+                r.push(child.checkVisibility(), child.checkVisibility({checkOpacity:true}),
+                       child.checkVisibility({opacityProperty:true}));
+                box.style.cssText = "visibility:hidden";
+                r.push(child.checkVisibility(), child.checkVisibility({visibilityProperty:true}),
+                       child.checkVisibility({checkVisibilityCSS:true}));
+                child.style.visibility = "visible";
+                r.push(child.checkVisibility({visibilityProperty:true}));
+                box.style.cssText = "content-visibility:hidden";
+                r.push(box.checkVisibility(), child.checkVisibility());
+                r.map(Number).join("");
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("010100100110"));
+    }
+
+    #[test]
     fn document_named_properties_track_only_relevant_mutations() {
         // Named properties are recomputed only when a change touches an iframe, embed, form, img or
         // object element. Unrelated inserts, removals and id changes must leave them intact, and
@@ -1906,7 +1941,7 @@ mod tests {
                 // long (tabIndex).
                 r.push(typeof e.tabIndex);              // number
                 e.setAttribute("tabindex", "5"); r.push(e.tabIndex); // 5
-                e.setAttribute("tabindex", "x"); r.push(e.tabIndex); // 0 (invalid)
+                e.setAttribute("tabindex", "x"); r.push(e.tabIndex); // -1 (invalid)
                 r.join("|");
             "#
             .to_string()],
@@ -1915,7 +1950,45 @@ mod tests {
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(
             out[0].value.as_deref(),
-            Some("string||hi|yo|boolean|false|true|false|number|5|0")
+            Some("string||hi|yo|boolean|false|true|false|number|5|-1")
+        );
+    }
+
+    #[test]
+    fn tabindex_fallback_tracks_element_type_and_summary_order() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var make = tag => document.createElement(tag);
+                var r = ["div", "yt-dialog", "a", "button", "input", "iframe"].map(tag => make(tag).tabIndex);
+                var annotation = document.createElementNS("http://www.w3.org/1998/Math/MathML", "annotation");
+                r.push(annotation.tabIndex);
+                annotation.tabIndex = 6;
+                r.push(annotation.tabIndex);
+                annotation.setAttribute("tabindex", "");
+                r.push(annotation.tabIndex);
+                annotation.removeAttribute("tabindex");
+                r.push(annotation.tabIndex);
+                var details = make("details"), a = make("summary"), b = make("summary");
+                details.appendChild(make("div"));
+                details.appendChild(a);
+                details.appendChild(b);
+                r.push(a.tabIndex, b.tabIndex);
+                details.removeChild(a);
+                r.push(a.tabIndex, b.tabIndex);
+                b.setAttribute("tabindex", "-3");
+                r.push(b.tabIndex);
+                b.setAttribute("tabindex", "2147483648");
+                r.push(b.tabIndex);
+                r.join(",");
+            "#.to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1,-1,0,0,0,0,-1,6,-1,-1,0,-1,-1,0,-3,0")
         );
     }
 
@@ -8687,6 +8760,74 @@ mod tests {
     }
 
     #[test]
+    fn fetch_stream_uploads_bytes_only_after_successful_reads() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        let fetcher: RequestFetcher = Arc::new(move |method, url, bytes, _| {
+            capture
+                .lock()
+                .unwrap()
+                .push((method.to_string(), url.to_string(), bytes.to_vec()));
+            Some(r#"{"ok":true,"status":200,"url":"https://x/echo","body":"ok"}"#.into())
+        });
+        let entry = "https://x/app.js".to_string();
+        let source = r#"
+            const data = new Uint8Array([1,0,255,2]);
+            const body = new ReadableStream({
+                start(c) { c.enqueue(data.subarray(1,3)); },
+                pull(c) { return Promise.resolve().then(() => {
+                    data.fill(9); c.enqueue(new Uint8Array([128,65])); c.close();
+                }); }
+            });
+            const req = new Request('/echo', {method:'POST',body,duplex:'half'});
+            fetch(req).then(r=>r.text()).then(t=>console.log(t));
+            fetch(req).catch(e=>console.log('reuse:'+e.name));
+            function send(source) {
+                return fetch('/fail',{method:'POST',duplex:'half',body:new ReadableStream(source)});
+            }
+            send({start(c){ c.enqueue(new Uint8Array([42])); },pull(c){ c.error('broken'); }})
+                .catch(e=>console.log('error:'+e));
+            send({start(c){ c.enqueue('wrong'); c.close(); }})
+                .catch(e=>console.log('chunk:'+e.name));
+            const abort = new AbortController();
+            fetch('/abort',{method:'POST',body:new ReadableStream({cancel(){console.log('cancelled');}}),signal:abort.signal,duplex:'half'})
+                .catch(e=>console.log('aborted'));
+            abort.abort();
+        "#;
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry.clone()],
+            std::collections::HashMap::from([(entry, source.to_string())]),
+            no_fetch(),
+            fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        let console = all_console(&out);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "POST".into(),
+                "https://x/echo".into(),
+                vec![0, 255, 128, 65]
+            )]
+        );
+        for expected in [
+            "ok",
+            "reuse:TypeError",
+            "error:broken",
+            "chunk:TypeError",
+            "aborted",
+            "cancelled",
+        ] {
+            assert!(console.iter().any(|line| line == expected), "{console:?}");
+        }
+    }
+
+    #[test]
     fn fetch_snapshots_binary_bodies_with_view_offsets() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = Arc::clone(&seen);
@@ -9397,6 +9538,41 @@ mod tests {
     }
 
     #[test]
+    fn offset_parent_tracks_positioned_boxes_and_layout_changes() {
+        let doc = html::parse(
+            r#"<body>
+            <div id="panel" style="position:relative;border:3px solid">
+              <div id="wrapper"><div id="child" style="height:20px"></div></div>
+              <div id="fixed" style="position:fixed;height:10px"></div>
+            </div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const panel = document.getElementById("panel");
+            const wrapper = document.getElementById("wrapper");
+            const child = document.getElementById("child");
+            const checks = [
+                child.offsetParent === panel, panel.offsetParent === document.body,
+                document.body.offsetParent === null, document.documentElement.offsetParent === null,
+                document.getElementById("fixed").offsetParent === null,
+                document.createElement("div").offsetParent === null
+            ];
+            panel.style.transform = "translateX(1px)";
+            checks.push(document.getElementById("fixed").offsetParent === panel);
+            wrapper.style.position = "relative";
+            checks.push(child.offsetParent === wrapper);
+            wrapper.style.display = "none";
+            checks.push(child.offsetParent === null);
+            checks.map((passed, index) => passed ? "" : String(index)).join("")
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some(""), "{out:?}");
+    }
+
+    #[test]
     fn client_dimensions_use_layout_for_auto_and_border_box_sizes() {
         let doc = html::parse("<body><div style='width:240px'><div id='auto' style='padding:5px;border:3px solid'><div style='height:40px'></div></div></div><div id='border' style='box-sizing:border-box;width:100px;height:80px;padding:7px;border:3px solid'></div></body>");
         let (_, out) = run_with_dom(
@@ -9410,6 +9586,37 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("234|50|94|74"));
+    }
+
+    #[test]
+    fn scroll_ranges_exclude_owner_borders_on_both_axes() {
+        let doc = html::parse(
+            r#"<body>
+            <div id="box" style="overflow:auto;width:100px;height:50px;border:10px solid">
+              <div id="child" style="width:100px;height:50px"></div>
+            </div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const box = document.getElementById("box"), child = document.getElementById("child");
+            function measure() {
+                box.scrollTo(500, 500);
+                return [box.scrollWidth, box.scrollHeight, box.scrollLeft, box.scrollTop].join();
+            }
+            const fit = measure();
+            child.style.width = "160px";
+            child.style.height = "90px";
+            fit + "|" + measure()
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("100,50,0,0|160,90,60,40"),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -9501,6 +9708,48 @@ mod tests {
         assert!(
             wrappers.iter().all(|weak| weak.upgrade().is_none()),
             "detached wrappers must not accumulate"
+        );
+    }
+
+    #[test]
+    fn session_keyboard_activates_buttons_unless_cancelled() {
+        let doc = html::parse(r#"<body><button id="action" type="button">Option</button></body>"#);
+        let (session, snapshot, outputs) = Session::new(
+            doc,
+            vec![r#"
+            var action = document.getElementById("action"), events = [], cancel = "";
+            for (const type of ["keydown", "keyup", "click"]) {
+                action.addEventListener(type, e => {
+                    events.push(type);
+                    if (type === cancel) e.preventDefault();
+                });
+            }
+        "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert_eq!(outputs[0].error, None, "{outputs:?}");
+        let id = find_by_id(&snapshot, snapshot.root(), "action").unwrap().0;
+        let press = |key: &str, code: &str, setup: &str| {
+            session.repl_eval(&format!("events=[];{setup}"));
+            session.dispatch_key(id, key, code);
+            session.repl_eval("events.join()").0
+        };
+        assert_eq!(press("Enter", "Enter", ""), "keydown,click,keyup");
+        assert_eq!(press(" ", "Space", ""), "keydown,keyup,click");
+        assert_eq!(press("Enter", "Enter", "cancel='keydown'"), "keydown,keyup");
+        assert_eq!(press(" ", "Space", "cancel='keyup'"), "keydown,keyup");
+        assert_eq!(
+            press("Enter", "Enter", "cancel='';action.disabled=true"),
+            "keydown,keyup"
         );
     }
 

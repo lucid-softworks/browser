@@ -879,6 +879,8 @@ pub(crate) fn compute_element_style<'a>(
         min_height: None,
         max_height: None,
         margin: Edges::default(),
+        quirky_margin_top: false,
+        quirky_margin_bottom: false,
         margin_auto: [false; 4],
         padding: Edges::default(),
         border: Edges::default(),
@@ -1226,17 +1228,20 @@ pub(crate) fn compute_element_style<'a>(
     let inherited_color = parent.color;
     // `font-size` must be resolved before any other declaration, because `em`-based values
     // (insets, line-height, edges…) compute against *this element's* font size regardless of
-    // declaration order. Apply the winning `font-size` first, then everything else.
+    // declaration order. Likewise light-dark() needs the final color-scheme.
     for important_pass in [false, true] {
         for m in &matches {
             for (prop, val) in m.decls {
-                if prop.eq_ignore_ascii_case("font-size") || prop.eq_ignore_ascii_case("font") {
+                if prop.eq_ignore_ascii_case("color-scheme")
+                    || prop.eq_ignore_ascii_case("font-size")
+                    || prop.eq_ignore_ascii_case("font")
+                {
                     let (val, important) = split_importance(val);
                     if important != important_pass {
                         continue;
                     }
                     let resolved = resolve_vars(val, &vars);
-                    // Only carry the size out: other shorthand longhands participate in their
+                    // Only carry the size and scheme out: other shorthand longhands participate in their
                     // ordinary cascade below, after the element's final size is known.
                     let mut font = style.clone();
                     let current_color = font.color;
@@ -1250,6 +1255,7 @@ pub(crate) fn compute_element_style<'a>(
                         m.base,
                     );
                     style.font_size = font.font_size;
+                    style.color_scheme = font.color_scheme;
                 }
             }
         }
@@ -1260,8 +1266,11 @@ pub(crate) fn compute_element_style<'a>(
     // Normal (non-important) declarations, in ascending cascade order (later wins).
     for m in &matches {
         for (prop, val) in m.decls {
-            if prop.starts_with("--") || prop.eq_ignore_ascii_case("font-size") {
-                continue; // custom properties are environment; font-size already applied above
+            if prop.starts_with("--")
+                || prop.eq_ignore_ascii_case("font-size")
+                || prop.eq_ignore_ascii_case("color-scheme")
+            {
+                continue; // already resolved above
             }
             let (val, important) = split_importance(val);
             if important {
@@ -1290,7 +1299,10 @@ pub(crate) fn compute_element_style<'a>(
     // cascade order so the most-specific/last important declaration takes effect.
     for m in &matches {
         for (prop, val) in m.decls {
-            if prop.starts_with("--") || prop.eq_ignore_ascii_case("font-size") {
+            if prop.starts_with("--")
+                || prop.eq_ignore_ascii_case("font-size")
+                || prop.eq_ignore_ascii_case("color-scheme")
+            {
                 continue;
             }
             let (val, important) = split_importance(val);
@@ -1315,6 +1327,38 @@ pub(crate) fn compute_element_style<'a>(
                 m.base,
             );
         }
+    }
+
+    // Keep the computed value intact. Only layout knows whether preceding siblings
+    // collapse through to the body's start. Author declarations opt out even when
+    // they specify the same value as the UA rule.
+    if doc.quirks_mode
+        && style.margin.top > 0.
+        && doc.get(node_id).parent.is_some_and(
+            |id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "body"),
+        )
+    {
+        style.quirky_margin_top = !matches.iter().any(|m| {
+            m.origin != 0
+                && m.decls.iter().any(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "margin" | "margin-top" | "margin-block" | "margin-block-start" | "all"
+                    )
+                })
+        });
+    }
+
+    if doc.quirks_mode && el.tag == "p" && style.margin.bottom > 0. {
+        style.quirky_margin_bottom = !matches.iter().any(|m| {
+            m.origin != 0
+                && m.decls.iter().any(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "margin" | "margin-bottom" | "margin-block" | "margin-block-end" | "all"
+                    )
+                })
+        });
     }
 
     // The UA stylesheet emits `display: block` for block tags; everything else defaults to

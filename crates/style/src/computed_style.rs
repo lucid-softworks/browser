@@ -64,6 +64,8 @@ impl Default for ComputedStyle {
             min_height: None,
             max_height: None,
             margin: Edges::default(),
+            quirky_margin_top: false,
+            quirky_margin_bottom: false,
             margin_auto: [false; 4],
             padding: Edges::default(),
             border: Edges::default(),
@@ -400,6 +402,7 @@ impl ComputedStyle {
             | "contain-intrinsic-size" => Some("none"),
             "contain" => Some("none"),
             "content-visibility" => Some("visible"),
+            "pointer-events" => Some("auto"),
             _ => None,
         };
         if let Some(value) = extra_initial {
@@ -606,6 +609,9 @@ impl ComputedStyle {
                 VerticalAlign::Baseline => "baseline",
                 VerticalAlign::Sub => "sub",
                 VerticalAlign::Super => "super",
+                VerticalAlign::Top => "top",
+                VerticalAlign::Middle => "middle",
+                VerticalAlign::Bottom => "bottom",
             }
             .to_string(),
 

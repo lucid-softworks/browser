@@ -12,6 +12,22 @@
   // scroll offsets were explicitly set, not a wrapper for every node in a large static page.
   var scrolledElementIds = new Set();
 
+  // Supply the current scroll translation, including clamping after layout changes.
+  // The layout snapshot already includes any movement applied at the last paint.
+  function clientRect(id) {
+    if (!scrolledElementIds.size) { return __rect(id); }
+    var x = 0, y = 0;
+    for (var p = __parent(id); p >= 0; p = __parent(p)) {
+      if (!scrolledElementIds.has(p)) { continue; }
+      var scroller = globalThis.__cachedNode(p);
+      if (scroller) {
+        x += scroller.scrollLeft;
+        y += scroller.scrollTop;
+      }
+    }
+    return __rect(id, x, y);
+  }
+
   // --- legacy / missing language polyfills the host engine lacks ---------------------------
   // String.prototype.substr (deprecated but heavily used by real-world minified code, e.g.
   // google's URL-encoding helpers). Without it `"x".substr(1)` throws "not a callable function".
@@ -480,6 +496,14 @@
     var oldURL = locationState.href;
     var p = parseURL(String(v), locationState.href || parts.href);
     if (!p || p.__invalid) { return; }
+    // The host decides whether an external mail request was user activated.
+    // It never replaces this document or changes its origin.
+    if (p.protocol === "mailto:") {
+      if ((!globalThis.top || globalThis.top === globalThis) && typeof __navigate === "function") {
+        __navigate(p.href, false);
+      }
+      return;
+    }
     __syncLocation(p);
     if (oldURL && oldURL !== p.href && oldURL.split("#")[0] === p.href.split("#")[0]) {
       __notifyFragmentTraversal(oldURL, p.href);
@@ -503,7 +527,8 @@
   var location = {
     assign: function (url) { __setLocationHref(url); },
     replace: function (url) { __setLocationHref(url, true); },
-    reload: fn,
+    // Reload the current document through the host without adding a history entry.
+    reload: function () { __setLocationHref(locationState.href, true); },
     toString: function () { return locationState.href; }
   };
   __syncLocation(parts);
@@ -682,6 +707,82 @@
     var dy = (x && typeof x === "object") ? x.top : y;
     try { __scrollSet((Number(globalThis.scrollY) || 0) + (Number(dy) || 0)); } catch (e) {}
   };
+  // CSSOM View alignment in the horizontal writing mode. For "nearest", an
+  // oversized target that spans both edges is already as visible as possible.
+  function revealDelta(start, size, edge, extent, align) {
+    var first = start - edge, last = first + size - extent;
+    if (align === "center") { return (first + last) / 2; }
+    if (align === "end") { return last; }
+    if (align !== "nearest") { return first; }
+    if (first < 0 && last < 0) { return Math.max(first, last); }
+    if (first > 0 && last > 0) { return Math.min(first, last); }
+    return 0;
+  }
+  function changeElementFocus(next) {
+    var oldId = __focusedNode();
+    var old = oldId >= 0 ? __nodeFor(oldId) : null;
+    if (old === next) { return; }
+    function fire(el, type, bubbles, related) {
+      el.dispatchEvent(new globalThis.FocusEvent(type, { bubbles: bubbles, composed: true, relatedTarget: related }));
+    }
+    if (old) {
+      __setFocusedNode(-1);
+      fire(old, "blur", false, next);
+      fire(old, "focusout", true, next);
+    }
+    // A blur handler may have focused another control or removed the target.
+    if (!next || __focusedNode() >= 0 || !next.isConnected) { return; }
+    __setFocusedNode(next.__node);
+    fire(next, "focus", false, old);
+    if (__focusedNode() === next.__node) { fire(next, "focusin", true, old); }
+  }
+  function focusElement(options) {
+    if (!this.isConnected || this.__node === __focusedNode()) { return; }
+    var tag = this.localName;
+    if (/^(button|input|select|textarea)$/.test(tag) && this.disabled) { return; }
+    if (tag === "input" && this.type === "hidden") { return; }
+    if (!this.hasAttribute("tabindex") && !/^(button|input|select|textarea|summary|iframe)$/.test(tag)
+        && !(tag === "a" && this.hasAttribute("href"))
+        && !(this.hasAttribute("contenteditable") && this.getAttribute("contenteditable") !== "false")) { return; }
+    if (this.closest("[inert]") || !this.getClientRects().length || getComputedStyle(this).visibility === "hidden") { return; }
+    changeElementFocus(this);
+    if (__focusedNode() === this.__node && !(options && options.preventScroll)) {
+      scrollElementIntoView.call(this, { block: "nearest", inline: "nearest" });
+    }
+  }
+  function blurElement() {
+    if (__focusedNode() === this.__node) { changeElementFocus(null); }
+  }
+  function scrollElementIntoView(options) {
+    if (!this.isConnected || !this.getClientRects().length) { return; }
+    var block = options === false ? "end" : (options && options.block) || "start";
+    var inline = (options && options.inline) || "nearest";
+    var rect = this.getBoundingClientRect(), x = rect.left, y = rect.top;
+    // Carry the actual clamped movement of this initial rectangle up
+    // the ancestor chain so outer containers align the newly revealed box.
+    for (var el = this; el && el !== document.documentElement; el = el.parentElement) {
+      var style = getComputedStyle(el);
+      if (el !== this && el !== document.body) {
+        var scrollX = /^(auto|scroll|hidden)$/.test(style.overflowX || style.overflow);
+        var scrollY = /^(auto|scroll|hidden)$/.test(style.overflowY || style.overflow);
+        if (scrollX || scrollY) {
+          var port = el.getBoundingClientRect(), left = el.scrollLeft, top = el.scrollTop;
+          var dx = scrollX ? revealDelta(x, rect.width, port.left + el.clientLeft, el.clientWidth, inline) : 0;
+          var dy = scrollY ? revealDelta(y, rect.height, port.top + el.clientTop, el.clientHeight, block) : 0;
+          if (dx || dy) {
+            el.scrollTo(left + dx, top + dy);
+            x -= el.scrollLeft - left;
+            y -= el.scrollTop - top;
+          }
+          if (options && options.container === "nearest") { return; }
+        }
+      }
+      if (style.position === "fixed") { return; }
+    }
+    var delta = revealDelta(y, rect.height, 0, globalThis.innerHeight, block);
+    if (delta) { globalThis.scrollBy(0, delta); }
+  }
+
   globalThis.moveTo = fn; globalThis.moveBy = fn; globalThis.resizeTo = fn; globalThis.resizeBy = fn;
   globalThis.focus = fn; globalThis.blur = fn; globalThis.print = fn;
   if (typeof globalThis.open !== "function") { globalThis.open = function () { return null; }; }
@@ -5199,14 +5300,12 @@
       },
       "long": function (io, data) {
         var dflt = (data && data.defaultVal != null) ? data.defaultVal : 0;
-        var hasDefault = !(data && data.defaultVal === null);
         return {
-          get: function () {
+          get: function (el) {
             var v = io.g();
-            if (v == null) { return hasDefault ? dflt : 0; }
-            var p = parseIntHtml(v);
-            if (p === false || p > maxInt || p < minInt) { return hasDefault ? dflt : 0; }
-            return p;
+            var p = v == null ? false : parseIntHtml(v);
+            if (p !== false && p <= maxInt && p >= minInt) { return p; }
+            return typeof dflt === "function" ? dflt(el) : dflt;
           },
           set: function (v) { io.s(String(toLong(v))); }
         };
@@ -5553,10 +5652,25 @@
     };
   })();
 
+  // HTML's tabIndex getter uses a historical element list independent of focusability.
+  // A summary can gain or lose its default when its siblings change.
+  function defaultTabIndex(el) {
+    var html = "http://www.w3.org/1999/xhtml";
+    if (el.namespaceURI !== html) {
+      return el.localName === "a" && (el.namespaceURI === "http://www.w3.org/2000/svg" ||
+        el.namespaceURI === "http://www.w3.org/1998/Math/MathML") ? 0 : -1;
+    }
+    if (/^(a|area|button|frame|iframe|input|object|select|textarea)$/.test(el.localName)) { return 0; }
+    if (el.localName !== "summary") { return -1; }
+    var parent = el.parentElement;
+    if (!parent || parent.namespaceURI !== html || parent.localName !== "details") { return -1; }
+    for (var prev = el.previousElementSibling; prev; prev = prev.previousElementSibling) {
+      if (prev.namespaceURI === html && prev.localName === "summary") { return -1; }
+    }
+    return 0;
+  }
+
   // Global attributes reflected on every HTML element (HTMLElement + a couple on Element).
-  // These are tested for *every* element type by the reflection harness, so they dominate the
-  // subtest count. `dir` is enumerated; `tabIndex` is a long with an element-specific default we
-  // leave unspecified (the harness skips the default check when defaultVal is null).
   var __reflGlobals = {
     title: "string", lang: "string", accessKey: "string", translate: "string", nonce: "nonce",
     slot: { type: "string", domAttrName: "slot" },
@@ -5565,7 +5679,7 @@
     enterKeyHint: { type: "enum", keywords: ["enter", "done", "go", "next", "previous", "search", "send"] },
     inputMode: { type: "enum", keywords: ["none", "text", "tel", "url", "email", "numeric", "decimal", "search"] },
     autofocus: "boolean",
-    tabIndex: { type: "long", defaultVal: null }
+    tabIndex: { type: "long", defaultVal: defaultTabIndex }
   };
 
   // ARIA reflection: every `ariaXxx` IDL attribute reflects the `aria-xxx` content attribute as a
@@ -5610,7 +5724,7 @@
     // (HTML attributes are stored lowercased; e.g. maxLength <-> maxlength, colSpan <-> colspan).
     var contentAttr = data.domAttrName || __asciiLower(idlName);
     Object.defineProperty(proto, idlName, {
-      get: function () { return factory(__refl.mk(__reflNode(this, proto), contentAttr), data).get(); },
+      get: function () { return factory(__refl.mk(__reflNode(this, proto), contentAttr), data).get(this); },
       set: function (value) { factory(__refl.mk(__reflNode(this, proto), contentAttr), data).set(value); },
       enumerable: true, configurable: true
     });
@@ -5878,12 +5992,12 @@
 
     var ReadableStream = function (source) {
       this._source = source || {};
-      this._reader = null; this._queue = []; this._closed = false; this._err = null; this._waiters = [];
+      this._reader = null; this._queue = []; this._closed = false; this._errored = false; this._waiters = [];
       var s = this;
       this._controller = {
         enqueue: function (c) { s._queue.push(c); s._wake(); },
         close: function () { s._closed = true; s._wake(); },
-        error: function (e) { s._err = e; s._wake(); },
+        error: function (e) { s._errored = true; s._err = e; s._queue.length = 0; s._wake(); },
         get desiredSize() { return 1; }
       };
       this._started = Promise.resolve().then(function () { return s._source.start ? s._source.start(s._controller) : undefined; });
@@ -5893,9 +6007,10 @@
       var s = this;
       return s._started.then(function step() {
         if (s._queue.length) { return { value: s._queue.shift(), done: false }; }
-        if (s._err) { throw s._err; }
+        if (s._errored) { throw s._err; }
         if (s._closed) { return { value: undefined, done: true }; }
         return Promise.resolve(s._source.pull ? s._source.pull(s._controller) : undefined).then(function () {
+          if (s._errored) { throw s._err; }
           if (s._queue.length) { return { value: s._queue.shift(), done: false }; }
           if (s._closed) { return { value: undefined, done: true }; }
           return new Promise(function (res) { s._waiters.push(res); }).then(step);
@@ -5905,7 +6020,7 @@
     ReadableStream.prototype.getReader = function () {
       if (this._reader) { throw new TypeError("locked"); }
       var s = this;
-      this._reader = { read: function () { return s._pull(); }, releaseLock: function () { s._reader = null; }, cancel: function () { s._closed = true; return Promise.resolve(); }, closed: Promise.resolve() };
+      this._reader = { read: function () { s._disturbed = true; return s._pull(); }, releaseLock: function () { s._reader = null; }, cancel: function (reason) { return s.cancel(reason); }, closed: Promise.resolve() };
       return this._reader;
     };
     Object.defineProperty(ReadableStream.prototype, "locked", { get: function () { return !!this._reader; } });
@@ -5914,7 +6029,14 @@
       return (function pump() { return reader.read().then(function (r) { if (r.done) { return writer.close(); } return Promise.resolve(writer.write(r.value)).then(pump); }); })();
     };
     ReadableStream.prototype.pipeThrough = function (tr) { this.pipeTo(tr.writable); return tr.readable; };
-    ReadableStream.prototype.cancel = function () { this._closed = true; return Promise.resolve(); };
+    ReadableStream.prototype.cancel = function (reason) {
+      this._disturbed = true;
+      this._closed = true;
+      this._queue.length = 0;
+      this._wake();
+      var source = this._source;
+      return Promise.resolve().then(function () { if (source.cancel) { return source.cancel(reason); } });
+    };
     globalThis.ReadableStream = ReadableStream;
 
     var TransformStream = function (transformer) {
@@ -6156,7 +6278,11 @@
                   var t = this.textContent;
                   return t == null ? "" : String(t);
                 },
-                set: function (v) { __setAttr(node, "value", String(v == null ? "" : v)); },
+                set: function (v) {
+                  var value = String(v == null ? "" : v), changed = value !== this.value;
+                  __setAttr(node, "value", value);
+                  if (changed) { setTextRange(this, value.length, value.length); }
+                },
                 configurable: true, enumerable: true
               });
             } else if (__formTag === "select") {
@@ -6228,11 +6354,22 @@
                   var type = String(__getAttr(node, "type") || "text").toLowerCase();
                   if (/^(hidden|submit|image|reset|button|checkbox|radio)$/.test(type)) {
                     __setAttr(node, "value", String(v == null ? "" : v));
-                  } else { __setInputValue(node, String(v == null ? "" : v)); }
+                  } else {
+                    var value = String(v == null ? "" : v), changed = value !== __inputValue(node);
+                    __setInputValue(node, value);
+                    if (changed && /^(text|search|url|tel|password)$/.test(type)) {
+                      setTextRange(this, value.length, value.length);
+                    }
+                  }
                 },
                 configurable: true, enumerable: true
               });
             }
+          }
+          if (!__hasValue && (__formTag === "textarea" || (__formTag === "input" &&
+              /^(text|search|url|tel|password)$/i.test(__getAttr(node, "type") || "text")))) {
+            var initialCaret = String(el.value || "").length;
+            setTextRange(el, initialCaret, initialCaret);
           }
           // <option>.value reflects its `value` attribute, falling back to text content;
           // <option>.selected reflects the `selected` attribute.
@@ -6618,7 +6755,7 @@
     // to the zero-rect (so they don't throw). toJSON returns the plain rect (DOMRect semantics).
     def(el, "getBoundingClientRect", function () {
       var id = nodeOf(this);
-      var r = (typeof id === "number") ? __rect(id) : null;
+      var r = (typeof id === "number") ? clientRect(id) : null;
       if (!r) { return makeRect(); }
       r.toJSON = function () { return this; };
       return r;
@@ -6642,7 +6779,7 @@
     });
     def(el, "getClientRects", function () {
       var id = nodeOf(this);
-      var r = (typeof id === "number") ? __rect(id) : null;
+      var r = (typeof id === "number") ? clientRect(id) : null;
       if (!r) { return []; }
       r.toJSON = function () { return this; };
       return [r];
@@ -6755,15 +6892,18 @@
           });
         })(__mk, __metricProps[__mk]);
       }
-      // offsetParent: simple stand-in — document.body for laid-out elements, null when detached.
+      // Resolve the same ancestor used for the layout offsets.
       Object.defineProperty(el, "offsetParent", {
-        get: function () { return __elemMetrics(nodeOf(this)) ? document.body : null; },
+        get: function () {
+          var metrics = __elemMetrics(nodeOf(this));
+          return metrics && metrics.op >= 0 ? __nodeFor(metrics.op) : null;
+        },
         configurable: true, enumerable: true
       });
     }
-    if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", function () { __scrollIntoView(nodeOf(this)); }); }
-    if (typeof el.focus !== "function") { def(el, "focus", fn); }
-    if (typeof el.blur !== "function") { def(el, "blur", fn); }
+    if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", function (options) { nodeOf(this); scrollElementIntoView.call(this, options); }); }
+    if (typeof el.focus !== "function") { def(el, "focus", function (options) { nodeOf(this); focusElement.call(this, options); }); }
+    if (typeof el.blur !== "function") { def(el, "blur", function () { nodeOf(this); blurElement.call(this); }); }
     if (typeof el.click !== "function") {
       def(el, "click", function () {
         if (this.hasAttribute && this.hasAttribute("disabled")) { return; }
@@ -6813,7 +6953,20 @@
         return this.scroll(this.scrollLeft + (Number(x) || 0), this.scrollTop + (Number(y) || 0));
       });
     }
-    if (typeof el.checkVisibility !== "function") { def(el, "checkVisibility", function () { return true; }); }
+    if (typeof el.checkVisibility !== "function") { def(el, "checkVisibility", function (options) {
+      // CSSOM View tests for a box, even if it is empty or outside the viewport.
+      if (__rect(nodeOf(this)) == null || !this.isConnected) { return false; }
+      var opacity = options && (options.opacityProperty || options.checkOpacity);
+      var visibility = options && (options.visibilityProperty || options.checkVisibilityCSS);
+      if (visibility && __computedStyleProp(this.__node, "visibility", "") !== "visible") { return false; }
+      for (var current = this; current; current = current.assignedSlot || current.parentElement ||
+          (current.parentNode && current.parentNode.nodeType === 11 && current.parentNode.host)) {
+        // A hidden content subtree still has a box for its own container.
+        if (current !== this && __computedStyleProp(current.__node, "content-visibility", "") === "hidden") { return false; }
+        if (opacity && __computedStyleProp(current.__node, "opacity", "") === "0") { return false; }
+      }
+      return true;
+    }); }
     // Popover API: maintain open state, toggle events, and actual layout visibility. The painter's
     // ordinary document order is used for now; top-layer stacking/focus dismissal remain separate
     // rendering concerns rather than inert API calls.
@@ -6924,10 +7077,7 @@
               if (!ov || ov === "visible" || ov === "clip") { return 0; }
             } catch (e) {}
             var m = __elemMetrics(self.__node);
-            // The engine pushes visually translated descendant rects after a scroll. Add the
-            // already-applied offset back when deriving the invariant scroll range.
-            var current = Number(self[backing]) || 0;
-            var max = m ? Math.max(0, (m[sizeF] || 0) - (m[clientF] || 0) + current) : 0;
+            var max = m ? Math.max(0, (m[sizeF] || 0) - (m[clientF] || 0)) : 0;
             if (v < 0) { v = 0; } else if (v > max) { v = max; }
             return v;
           };
@@ -6986,17 +7136,17 @@
         for (var k in own) { def(proto, k, own[k]); }
       });
     }
-    function setSelection(self, start, end, dir) {
-      def(self, "selectionStart", start); def(self, "selectionEnd", end);
-      if (dir) { def(self, "selectionDirection", dir); }
-    }
     install(["HTMLInputElement"], function (check) { return {
       stepUp: function (n) { check(this); var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v + s * (n == null ? 1 : n)); },
       stepDown: function (n) { check(this); var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v - s * (n == null ? 1 : n)); }
     }; });
     install(["HTMLInputElement", "HTMLTextAreaElement"], function (check) { return {
-      setSelectionRange: function (start, end, dir) { check(this); setSelection(this, start | 0, end | 0, dir || "none"); },
-      select: function () { check(this); setSelection(this, 0, this.value == null ? 0 : String(this.value).length); }
+      setSelectionRange: function (start, end, dir) {
+        check(this);
+        end = Math.min(end >>> 0, String(this.value || "").length);
+        setTextRange(this, Math.min(start >>> 0, end), end, dir);
+      },
+      select: function () { check(this); setTextRange(this, 0, String(this.value || "").length); }
     }; });
     install(["HTMLFormElement"], function (check) { return {
       submit: function () { check(this); __submitForm(this, null, false); },
@@ -7750,7 +7900,7 @@
   if (!("activeElement" in document)) { Object.defineProperty(document, "activeElement", { get: function () {
     try {
       var id = typeof __focusedNode === "function" ? __focusedNode() : -1;
-      return id >= 0 && (!globalThis.top || globalThis.top === globalThis) ? canon(__wrapNode(id)) : document.body;
+      return id >= 0 ? __nodeFor(id) : document.body;
     } catch (e) { return null; }
   }, enumerable: true, configurable: true }); }
   if (!("visibilityState" in document)) { document.visibilityState = "visible"; }
@@ -7791,7 +7941,10 @@
     try { Object.defineProperty(document, "charset", __csGetter); } catch (e) {}
     try { Object.defineProperty(document, "inputEncoding", __csGetter); } catch (e) {}
   }
-  if (!("compatMode" in document)) { document.compatMode = "CSS1Compat"; }
+  Object.defineProperty(document, "compatMode", {
+    get: function () { return __quirksMode() ? "BackCompat" : "CSS1Compat"; },
+    enumerable: true, configurable: true
+  });
   if (!("scrollingElement" in document)) { Object.defineProperty(document, "scrollingElement", { get: function () { try { return document.documentElement; } catch (e) { return null; } }, enumerable: true, configurable: true }); }
   if (typeof document.querySelectorAll === "function" && typeof document.querySelectorAll.call === "function") { /* present */ }
 
@@ -14429,9 +14582,19 @@
       statusText: env.statusText != null ? String(env.statusText) : "",
       url: env.url != null ? String(env.url) : fallbackUrl,
       body: env.body != null ? String(env.body) : "",
+      bodyBase64: Object.prototype.hasOwnProperty.call(env, "bodyBase64") ? env.bodyBase64 : null,
       headers: __exposedHeaders(raw, crossOrigin, credentialed),
       type: crossOrigin ? "cors" : "basic"
     };
+  }
+  // Decode only after CORS checks. XHR still reads the envelope's text field.
+  var decodeResponseBase64 = globalThis.atob;
+  function __fetchResponseBody(p) {
+    if (typeof p.bodyBase64 !== "string") { return p.body; }
+    var raw = decodeResponseBase64(p.bodyBase64);
+    var bytes = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); }
+    return bytes;
   }
   // Build a Response from a host JSON envelope string, applying CORS via the optional `cors` plan.
   // Returns null on a CORS network error (the caller rejects/throws).
@@ -14439,7 +14602,7 @@
     var env = JSON.parse(envelope);
     var p = __processEnvelope(env, fallbackUrl, cors);
     if (p.networkError) { return null; }
-    return new globalThis.Response(p.body, {
+    return new globalThis.Response(__fetchResponseBody(p), {
       status: p.status, statusText: p.statusText, headers: p.headers, url: p.url, type: p.type
     });
   }
@@ -14467,6 +14630,31 @@
     if (pending.rawHandler) { pending.rawHandler(null); return; }
     pending.reject(reason || new TypeError("Failed to fetch"));
   });
+
+  // The host request takes one byte buffer. Copy each view before pulling
+  // again because a producer may reuse its backing store.
+  function readUpload(reader) {
+    var chunks = [], length = 0;
+    function next(result) {
+      if (result.done) {
+        var bytes = new Uint8Array(length), offset = 0;
+        for (var i = 0; i < chunks.length; i++) {
+          bytes.set(chunks[i], offset);
+          offset += chunks[i].byteLength;
+        }
+        return bytes;
+      }
+      if (!(result.value instanceof Uint8Array)) {
+        throw new TypeError("Request body stream must yield Uint8Array chunks");
+      }
+      if (result.value.byteLength) {
+        chunks.push(result.value.slice());
+        length += result.value.byteLength;
+      }
+      return reader.read().then(next);
+    }
+    return reader.read().then(next);
+  }
 
   // fetch: starts the request via the native __startFetch primitive (which runs the host request
   // on a background thread) and returns a Promise parked in __pendingFetches, settled later by
@@ -14504,8 +14692,7 @@
         if (intercepted) { return intercepted; }
       }
 
-      // Honor an AbortSignal: a fetch on an already-aborted signal rejects with AbortError. (Our
-      // fetch is synchronous, so only pre-abort is observable.)
+      // Reject a pre-aborted request before taking a lock on its body.
       var signal = init.signal;
       if (signal && signal.aborted) {
         return Promise.reject(signal.reason || new globalThis.DOMException("The operation was aborted.", "AbortError"));
@@ -14531,7 +14718,11 @@
       // --- Body serialization (GET/HEAD carry no body). ---
       var bodyStr = "";
       var rawBody = init.body;
-      if (method !== "GET" && method !== "HEAD" && rawBody != null) {
+      var streaming = typeof globalThis.ReadableStream === "function" && rawBody instanceof globalThis.ReadableStream;
+      if (streaming && (method === "GET" || method === "HEAD" || rawBody.locked || rawBody._disturbed)) {
+        return Promise.reject(new TypeError("Unusable request body stream"));
+      }
+      if (!streaming && method !== "GET" && method !== "HEAD" && rawBody != null) {
         if (typeof rawBody === "string") {
           bodyStr = rawBody;
         } else if (rawBody instanceof ArrayBuffer) {
@@ -14569,20 +14760,36 @@
         var settled = false;
         function finish(p) {
           if (settled) { return; } settled = true;
-          resolve(new globalThis.Response(p.body, {
+          resolve(new globalThis.Response(__fetchResponseBody(p), {
             status: p.status, statusText: p.statusText, headers: p.headers, url: p.url, type: p.type, redirected: !!p.redirected
           }));
         }
         function fail() { if (settled) { return; } settled = true; reject(new TypeError("Failed to fetch")); }
+        var reader = streaming ? rawBody.getReader() : null;
         // AbortSignal: aborting forgets the request and rejects with the abort reason (a late
         // background completion is then ignored because `settled` is set).
         if (signal && typeof signal.addEventListener === "function") {
           signal.addEventListener("abort", function () {
             if (settled) { return; } settled = true;
+            if (reader) { reader.cancel(signal.reason).catch(function () {}); }
             reject(signal.reason || new globalThis.DOMException("The operation was aborted.", "AbortError"));
           });
         }
-        __corsRequestAsync(method, absUrl, bodyStr, headers, fMode, fCreds === "include", finish, fail);
+        function send(bytes) {
+          if (!settled) { __corsRequestAsync(method, absUrl, bytes, headers, fMode, fCreds === "include", finish, fail); }
+        }
+        if (reader) {
+          readUpload(reader).then(function (bytes) {
+            reader = null;
+            send(bytes);
+          }).catch(function (error) {
+            reader = null;
+            settled = true;
+            reject(error);
+          });
+        } else {
+          send(bodyStr);
+        }
       });
     });
   }
@@ -15563,9 +15770,11 @@
     }
 
     var keyboard = type === "keydown" || type === "keypress" || type === "keyup";
-    var Ctor = keyboard ? globalThis.KeyboardEvent : mouseTypes[type] ? globalThis.MouseEvent : globalThis.Event;
+    var editing = (type === "beforeinput" || type === "input") && props && props.inputType;
+    var Ctor = editing ? globalThis.InputEvent : keyboard ? globalThis.KeyboardEvent :
+      mouseTypes[type] ? globalThis.MouseEvent : globalThis.Event;
     var ev;
-    var init = { bubbles: true, cancelable: true, composed: true };
+    var init = { bubbles: true, cancelable: type !== "input", composed: true };
     if (props) { for (var member in props) { init[member] = props[member]; } }
     if (mouseTypes[type] && init.buttons === undefined) {
       init.buttons = type === "mousedown" || type === "pointerdown" ? 1 : 0;
@@ -15717,10 +15926,55 @@
   });
 
   // --- key input handler (driven from Rust on physical key presses) -------------------------
-  // Fire keydown, mutate the focused text field's value (firing input), then keyup. Returns
-  // nothing; the caller reads back the updated DOM snapshot. Text-like <input>/<textarea> only.
+  function advanceTabFocus(backward) {
+    var current = document.activeElement;
+    var candidates = Array.from(document.querySelectorAll(
+      "a[href],button,input,select,textarea,summary,iframe,[tabindex],[contenteditable]"
+    )).filter(function (node) {
+      return node === current || node.tabIndex >= 0 ||
+        (!node.hasAttribute("tabindex") && node.hasAttribute("contenteditable") && node.contentEditable !== "false");
+    });
+    // Positive tabindex values precede the normal document order. Stable sorting
+    // preserves tree order among equal priorities.
+    function priority(node) { return node.tabIndex > 0 ? node.tabIndex : Infinity; }
+    candidates.sort(function (a, b) { return priority(a) - priority(b); });
+    if (backward) { candidates.reverse(); }
+    for (var i = candidates.indexOf(current) + 1; i < candidates.length; i++) {
+      var next = candidates[i];
+      if (next.closest("[hidden]") || next.matches(":disabled") || getComputedStyle(next).display === "none") { continue; }
+      focusElement.call(next);
+      if (document.activeElement !== current) { return true; }
+    }
+    changeElementFocus(null);
+    return false;
+  }
+  // Reuse mouse activation so click cancellation and form defaults follow the
+  // same path as pointer input. A handler may disable or remove the button.
+  function activateKeyButton(el, nodeId) {
+    var tag = __activationTag(el);
+    if (tag !== "button" && !(tag === "input" && /^(button|submit|reset|image)$/.test(__activationType(el)))) { return; }
+    if (el.isConnected && !el.hasAttribute("disabled")) {
+      __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
+    }
+  }
+  // The host passes cancellation forward between each phase of the key press.
+  function setTextRange(el, start, end, direction) {
+    def(el, "selectionStart", start);
+    def(el, "selectionEnd", end);
+    def(el, "selectionDirection", direction === "forward" || direction === "backward" ? direction : "none");
+  }
+  // Selection offsets are UTF-16 indices. Avoid splitting a surrogate pair.
+  function adjacentCaret(value, pos, step) {
+    var next = Math.max(0, Math.min(value.length, pos + step));
+    if (value.charCodeAt(next - 1) >= 0xd800 && value.charCodeAt(next - 1) <= 0xdbff &&
+        value.charCodeAt(next) >= 0xdc00 && value.charCodeAt(next) <= 0xdfff) { next += step; }
+    return next;
+  }
   var textInputTypes = { text: 1, search: 1, email: 1, url: 1, tel: 1, password: 1, number: 1, "": 1 };
-  def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed) {
+  def(globalThis, "__handleKeyInput", function (nodeId, key, code, phase, allowed, shift) {
+    if (key === "Tab" && (phase === "keyup" || nodeId === document.__node)) {
+      nodeId = (document.activeElement || document.body || document.documentElement).__node;
+    }
     var el = null;
     try { el = canon(__wrapNode(nodeId)); } catch (e) { el = null; }
     if (!el) { return; }
@@ -15732,7 +15986,7 @@
     var keyCodes = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27, Delete: 46,
       ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 };
     var keyCode = keyCodes[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    var keyProps = { key: key, code: code, keyCode: keyCode, which: keyCode, charCode: 0 };
+    var keyProps = { key: key, code: code, keyCode: keyCode, which: keyCode, charCode: 0, shiftKey: !!shift };
     // Cancellation suppresses keypress and the default edit, but not keyup.
     var allowMutation = allowed !== false;
     if (!phase || phase === "keydown") {
@@ -15748,6 +16002,12 @@
     if (phase === "keypress") { return allowMutation; }
 
     if ((!phase || phase === "default") && allowMutation) {
+      if (key === "Tab") { return advanceTabFocus(shift) ? true : "leave-page"; }
+      if (key === "Enter") {
+        if (el.isConnected && __activationTag(el) === "a" && el.hasAttribute("href")) {
+          __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
+        } else { activateKeyButton(el, nodeId); }
+      }
       var tag = "";
       try { tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : ""; } catch (e2) {}
       var isTextarea = tag === "textarea";
@@ -15764,30 +16024,39 @@
       if ((isTextInput || isTextarea) && !disabled && !readonly) {
         var cur = "";
         try { cur = el.value == null ? "" : String(el.value); } catch (e6) { cur = ""; }
-        var next = cur;
-        var mutated = false;
-        if (key === "Backspace") {
-          if (cur.length > 0) { next = cur.slice(0, -1); mutated = true; }
-          else { mutated = true; }
-        } else if (key === "Delete") {
-          // Simplified: drop the last char (no caret tracking).
-          if (cur.length > 0) { next = cur.slice(0, -1); mutated = true; }
-          else { mutated = true; }
-        } else if (key === "Enter") {
-          if (isTextarea) { next = cur + "\n"; mutated = true; }
-          // <input>: Enter submits; no value change here.
-        } else if (key.length === 1) {
-          next = cur + key; mutated = true;
+        var end = el.selectionEnd == null ? cur.length : Math.min(el.selectionEnd >>> 0, cur.length);
+        var start = el.selectionStart == null ? end : Math.min(el.selectionStart >>> 0, end);
+        var caret;
+        if (key === "ArrowLeft") { caret = start === end ? adjacentCaret(cur, start, -1) : start; }
+        if (key === "ArrowRight") { caret = start === end ? adjacentCaret(cur, end, 1) : end; }
+        if (key === "Home") { caret = isTextarea ? cur.slice(0, start).lastIndexOf("\n") + 1 : 0; }
+        if (key === "End") {
+          var lineEnd = isTextarea ? cur.indexOf("\n", end) : -1;
+          caret = lineEnd < 0 ? cur.length : lineEnd;
         }
+        if (caret !== undefined) { setTextRange(el, caret, caret); }
+        var insert = key.length === 1 ? key : key === "Enter" && isTextarea ? "\n" : "";
+        if (start === end && key === "Backspace") { start = adjacentCaret(cur, start, -1); }
+        if (start === end && key === "Delete") { end = adjacentCaret(cur, end, 1); }
+        var mutated = insert !== "" || ((key === "Backspace" || key === "Delete") && start !== end);
+        var next = mutated ? cur.slice(0, start) + insert + cur.slice(end) : cur;
         if (mutated) {
+          var edit = {
+            data: key.length === 1 ? key : null,
+            inputType: key === "Backspace" ? "deleteContentBackward" :
+              key === "Delete" ? "deleteContentForward" :
+              key === "Enter" ? "insertLineBreak" : "insertText"
+          };
+          if (!__dispatchSyntheticEvent(nodeId, "beforeinput", edit)) { return false; }
           if (el.__userEditStart === undefined) { el.__userEditStart = cur; }
           // A native edit changes the control's backing value without invoking an own JS
           // setter (React installs one to distinguish programmatic writes from user input).
           try {
             if (isTextInput) { __setInputValue(nodeId, next); }
             else { __setAttr(nodeId, "value", next); }
+            setTextRange(el, start + insert.length, start + insert.length);
           } catch (e7) {}
-          __dispatchSyntheticEvent(nodeId, "input", {});
+          __dispatchSyntheticEvent(nodeId, "input", edit);
         }
         if (key === "Enter" && isTextInput) {
           if (el.__userEditStart !== undefined && el.value !== el.__userEditStart) {
@@ -15799,8 +16068,11 @@
       }
     }
 
-    // keyup always fires.
-    if (!phase || phase === "keyup") { __dispatchSyntheticEvent(nodeId, "keyup", keyProps); }
+    // Space activates on release, after keyup handlers have had a chance to cancel.
+    if (!phase || phase === "keyup") {
+      var released = __dispatchSyntheticEvent(nodeId, "keyup", keyProps);
+      if (key === " " && released && allowMutation) { activateKeyButton(el, nodeId); }
+    }
     return allowMutation;
   });
 

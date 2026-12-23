@@ -15,16 +15,44 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
             faces: self.faces,
         }
         .pick(family, weight);
-        let width: f32 = text.chars().map(|ch| font.advance(ch, px)).sum();
-        if font.synthetic_bold() {
-            width + text.chars().count() as f32
-        } else {
-            width
-        }
+        // Synthetic bold overpaints the same run at an offset. It changes ink
+        // bounds, not advances. Real weight axes are handled by the font.
+        font.shape_run(text, px, weight, 0., None)
+            .unwrap_or_else(|| text.chars().map(|ch| font.advance(ch, px)).sum())
     }
 
-    fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
-        px * 1.3
+    fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
+        Fonts {
+            system: self.font,
+            faces: self.faces,
+        }
+        .web_face(family)
+        .unwrap_or(self.font)
+        .normal_line_height(px)
+    }
+}
+
+/// Immutable font handles for the script worker, shared without borrowing the engine.
+pub(crate) struct PageMeasurer {
+    pub(crate) font: SystemFont,
+    pub(crate) faces: HashMap<String, SystemFont>,
+}
+
+impl layout::TextMeasurer for PageMeasurer {
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .text_width(text, px, weight, family)
+    }
+
+    fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
+        FontMeasurer {
+            font: &self.font,
+            faces: &self.faces,
+        }
+        .line_height(px, family)
     }
 }
 
@@ -33,13 +61,14 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
 /// searched first in reverse paint order so the deepest / topmost box wins; a box's own border box is
 /// its hit area.
 pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<dom::NodeId> {
+    let target = b.node.filter(|_| b.style.accepts_pointer_events());
     // A clipping box prevents descendants outside its padding box from receiving pointer input.
     if b.style.clips_overflow {
         let r = b.dimensions.padding_box();
         if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
             let own = b.dimensions.border_box();
             return (x >= own.x && x < own.x + own.width && y >= own.y && y < own.y + own.height)
-                .then_some(b.node)
+                .then_some(target)
                 .flatten();
         }
     }
@@ -53,7 +82,7 @@ pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<d
     let r = b.dimensions.border_box();
     let inside = x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
     if inside {
-        b.node
+        target
     } else {
         None
     }
@@ -585,6 +614,7 @@ pub(crate) fn compute_initial_rects(
         .collect();
     Some(js::LayoutSnapshot {
         rects: rect_list,
+        applied_scroll: HashMap::new(),
         naturals,
         insets: inset_list,
         margins: margin_list,

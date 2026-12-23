@@ -265,10 +265,12 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(html: &'a str) -> Self {
+        let mut doc = Document::new();
+        doc.quirks_mode = true;
         Parser {
             input: html.as_bytes(),
             pos: 0,
-            doc: Document::new(),
+            doc,
             open: Vec::new(),
             text_buf: String::new(),
             mode: InsertMode::Initial,
@@ -666,9 +668,30 @@ impl<'a> Parser<'a> {
         self.doc.append_child(parent, NodeData::Comment(content));
     }
 
+    // Unlike attributes, doctype identifiers do not expand character references.
+    fn doctype_identifier(&mut self) -> Option<String> {
+        self.skip_whitespace();
+        let quote = self.peek_at(0)?;
+        if !matches!(quote, b'\'' | b'"') {
+            return None;
+        }
+        self.consume_byte();
+        let start = self.pos;
+        while let Some(c) = self.peek_at(0) {
+            if c == quote {
+                let id = String::from_utf8_lossy(&self.input[start..self.pos]).into_owned();
+                self.consume_byte();
+                return Some(id);
+            }
+            if c == b'>' {
+                break;
+            }
+            self.consume_byte();
+        }
+        None
+    }
+
     fn parse_doctype(&mut self) {
-        // cursor on "<!doctype". Skip the keyword, capture the name token (e.g. "html"), then
-        // consume the rest up to '>'. Public/system identifiers are not parsed (left empty).
         self.pos += "<!doctype".len();
         self.skip_whitespace();
         let start = self.pos;
@@ -682,17 +705,54 @@ impl<'a> Parser<'a> {
         let name = std::str::from_utf8(&self.input[start..self.pos])
             .unwrap_or("")
             .to_ascii_lowercase();
+        self.skip_whitespace();
+        let mut public_id = String::new();
+        let mut system_id = None;
+        let mut malformed = false;
+        if self.starts_with_ci("public") {
+            self.pos += 6;
+            if let Some(id) = self.doctype_identifier() {
+                public_id = id;
+                self.skip_whitespace();
+                if self.peek_at(0) != Some(b'>') {
+                    system_id = self.doctype_identifier();
+                    malformed = system_id.is_none();
+                }
+            } else {
+                malformed = true;
+            }
+        } else if self.starts_with_ci("system") {
+            self.pos += 6;
+            system_id = self.doctype_identifier();
+            malformed = system_id.is_none();
+        } else if self.peek_at(0) != Some(b'>') {
+            malformed = true;
+        }
         self.consume_until_byte(b'>');
+        malformed |= self.peek_at(0).is_none();
         self.consume_byte();
         // A doctype is only inserted before the root element (Initial insertion mode). Append it to
         // the document root so `document.doctype` reflects it.
+        if self.mode != InsertMode::Initial {
+            return;
+        }
+        self.mode = InsertMode::BeforeHtml;
+        let public = public_id.to_ascii_lowercase();
+        self.doc.quirks_mode = malformed
+            || name != "html"
+            || public.starts_with("-//w3c//dtd html 3.")
+            || public.starts_with("-//w3c//dtd html 4.0 transitional//")
+            || public.starts_with("-//w3c//dtd html 4.0 frameset//")
+            || (system_id.is_none()
+                && (public.starts_with("-//w3c//dtd html 4.01 transitional//")
+                    || public.starts_with("-//w3c//dtd html 4.01 frameset//")));
         let root = self.doc.root();
         self.doc.append_child(
             root,
             NodeData::DocumentType(dom::DoctypeData {
                 name,
-                public_id: String::new(),
-                system_id: String::new(),
+                public_id,
+                system_id: system_id.unwrap_or_default(),
             }),
         );
     }
@@ -791,6 +851,8 @@ impl<'a> Parser<'a> {
         // heading before being inserted (so e.g. `<p>a<p>b` and `<li>a<li>b` become siblings).
         let lt = tag.as_str();
         match lt {
+            // A table start tag only implies </p> outside quirks mode.
+            "table" if self.doc.quirks_mode => {}
             "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
             | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header"
             | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "section" | "summary" | "ul"
@@ -823,6 +885,16 @@ impl<'a> Parser<'a> {
                 );
                 self.close_p_in_button_scope();
             }
+            // Cell and row end tags are optional. Stop at the current table
+            // so starting a nested row cannot close its enclosing cell.
+            "td" | "th" => self.close_to(
+                &["td", "th"],
+                &["tr", "thead", "tbody", "tfoot", "table", "template", "html"],
+            ),
+            "tr" => self.close_to(
+                &["tr"],
+                &["thead", "tbody", "tfoot", "table", "template", "html"],
+            ),
             "option" | "optgroup" => {
                 if self.open.last().map(|&n| self.tag_of(n)) == Some("option") {
                     self.open.pop();
@@ -1018,6 +1090,48 @@ impl<'a> Parser<'a> {
                 return;
             }
             _ => {}
+        }
+
+        // In body, these end tags require a matching element in scope. In
+        // particular, a stray closer in a cell must not pop the entire table.
+        if matches!(
+            tag.as_str(),
+            "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "button"
+                | "center"
+                | "details"
+                | "dialog"
+                | "dir"
+                | "div"
+                | "dl"
+                | "fieldset"
+                | "figcaption"
+                | "figure"
+                | "footer"
+                | "header"
+                | "hgroup"
+                | "listing"
+                | "main"
+                | "menu"
+                | "nav"
+                | "ol"
+                | "pre"
+                | "search"
+                | "section"
+                | "summary"
+                | "ul"
+        ) {
+            self.close_to(
+                &[&tag],
+                &[
+                    "applet", "caption", "html", "table", "td", "th", "marquee", "object",
+                    "template",
+                ],
+            );
+            return;
         }
 
         // Find nearest matching open element.
@@ -1595,6 +1709,47 @@ mod tests {
     }
 
     #[test]
+    fn doctype_identifiers_select_legacy_mode() {
+        for (markup, quirks, public, system) in [
+            (
+                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">",
+                true,
+                "-//W3C//DTD HTML 3.2 Final//EN",
+                "",
+            ),
+            (
+                "<!doctype html public '-//W3C//DTD HTML 4.01 Transitional//EN'>",
+                true,
+                "-//W3C//DTD HTML 4.01 Transitional//EN",
+                "",
+            ),
+            (
+                "<!doctype html public '-//W3C//DTD HTML 4.01 Transitional//EN' 'x&amp;y'>",
+                false,
+                "-//W3C//DTD HTML 4.01 Transitional//EN",
+                "x&amp;y",
+            ),
+            (
+                "<!doctype html SYSTEM 'about:legacy-compat'>",
+                false,
+                "",
+                "about:legacy-compat",
+            ),
+            ("<!doctype html PUBLIC 'broken>", true, "", ""),
+        ] {
+            let doc = parse(&format!("{markup}<p>content"));
+            assert_eq!(doc.quirks_mode, quirks, "{markup}");
+            let first = children(&doc, doc.root())[0];
+            let NodeData::DocumentType(d) = &doc.get(first).data else {
+                panic!("missing doctype")
+            };
+            assert_eq!(d.public_id, public);
+            assert_eq!(d.system_id, system);
+            assert_eq!(tag_of(&doc, children(&doc, body_of(&doc))[0]), "p");
+        }
+    }
+
+    #[test]
     fn doctype_produces_node() {
         let doc = parse("<!DOCTYPE html><html></html>");
         let kids = children(&doc, doc.root());
@@ -1731,6 +1886,44 @@ mod tests {
             text_of(&doc, children(&doc, pt)[0]),
             Some("<p>not</p> markup")
         );
+    }
+
+    #[test]
+    fn omitted_table_end_tags_close_cells_and_rows_in_the_nearest_table() {
+        let doc = parse(
+            "<table><tr><th>A<td><b>B<td>C<tr><td><table><tr><td>D<td>E</table><td>F</table>",
+        );
+        let table = children(&doc, body_of(&doc))[0];
+        let rows = children(&doc, table);
+        assert_eq!(rows.len(), 2);
+        let first = children(&doc, rows[0]);
+        assert_eq!(first.len(), 3);
+        assert_eq!(tag_of(&doc, first[0]), "th");
+        assert_eq!(tag_of(&doc, first[1]), "td");
+        let second = children(&doc, rows[1]);
+        assert_eq!(second.len(), 2);
+        let nested = children(&doc, second[0])[0];
+        assert_eq!(tag_of(&doc, nested), "table");
+        let inner_row = children(&doc, nested)[0];
+        assert_eq!(children(&doc, inner_row).len(), 2);
+        assert_eq!(text_of(&doc, children(&doc, second[1])[0]), Some("F"));
+    }
+
+    #[test]
+    fn block_end_tags_cannot_escape_a_table_cell() {
+        for (tag, cell, contents) in [
+            ("center", "td", "<b><center><font>mirror</b></a><br>links"),
+            ("div", "th", "header"),
+        ] {
+            let doc = parse(&format!(
+                "<{tag}><table><tr><{cell}>{contents}</{tag}></{cell}></tr></table><table></table></{tag}><p>after"
+            ));
+            let body = children(&doc, body_of(&doc));
+            let tables = children(&doc, body[0]);
+            assert_eq!(tables.len(), 2, "{tag}");
+            assert!(tables.into_iter().all(|id| tag_of(&doc, id) == "table"));
+            assert_eq!(tag_of(&doc, body[1]), "p");
+        }
     }
 
     #[test]

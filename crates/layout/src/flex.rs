@@ -123,6 +123,16 @@ fn layout_flex_with_height(
                 m.left + m.right + b.left + b.right + p.left + p.right,
             )
         };
+        // Both axes resolve an item's width against the flex container's content box.
+        // Defer intrinsic measurement when a definite flex basis already supplies the width.
+        let content_width = || {
+            let edges = p.left + p.right + b.left + b.right;
+            match resolved_width(child, styles, content.width) {
+                Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
+                Some(w) => w,
+                None => (intrinsic_width(child, styles, measurer) - edges).max(0.0),
+            }
+        };
         // Base main size (content-box): flex-basis (px, then percentage of the container main size),
         // else explicit main size, else intrinsic.
         let base_content = if let Some(fb) = ccs.flex_basis {
@@ -130,10 +140,7 @@ fn layout_flex_with_height(
         } else if let Some(pct) = ccs.flex_basis_pct.filter(|_| main_avail.is_finite()) {
             (main_avail * pct - main_edges).max(0.0)
         } else if main_horizontal {
-            ccs.width.unwrap_or_else(|| {
-                (intrinsic_width(child, styles, measurer) - (p.left + p.right + b.left + b.right))
-                    .max(0.0)
-            })
+            content_width()
         } else {
             ccs.height
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
@@ -144,12 +151,7 @@ fn layout_flex_with_height(
             ccs.height
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
         } else {
-            let edges = p.left + p.right + b.left + b.right;
-            match resolved_width(child, styles, content.width) {
-                Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
-                Some(w) => w,
-                None => (intrinsic_width(child, styles, measurer) - edges).max(0.0),
-            }
+            content_width()
         };
         metas.push(Item {
             idx: i,
@@ -252,13 +254,16 @@ fn layout_flex_with_height(
         }
 
         let used_main: f32 = sizes.iter().sum::<f32>() + total_gap;
-        let leftover = (main_box - used_main).max(0.0);
+        // Positional alignment can shift overflowing content before the start edge.
+        // Distributed alignment must not turn a deficit into negative gaps.
+        let free_space = main_box - used_main;
+        let leftover = free_space.max(0.0);
 
         // justify-content: leading offset + spacing between items.
         let (mut pos, between_extra) = match cs.justify_content {
             style::JustifyContent::FlexStart => (0.0, 0.0),
-            style::JustifyContent::FlexEnd => (leftover, 0.0),
-            style::JustifyContent::Center => (leftover / 2.0, 0.0),
+            style::JustifyContent::FlexEnd => (free_space, 0.0),
+            style::JustifyContent::Center => (free_space / 2.0, 0.0),
             style::JustifyContent::SpaceBetween => {
                 if n > 1 {
                     (0.0, leftover / (n - 1) as f32)
@@ -1073,7 +1078,9 @@ fn layout_item_contents_with_height(
         style::Display::Grid | style::Display::InlineGrid => {
             layout_grid(boxx, child_ctx, styles, measurer)
         }
-        style::Display::Table => crate::table::layout_table(boxx, child_ctx, styles, measurer),
+        style::Display::Table => {
+            crate::table::layout_table(boxx, child_ctx, styles, measurer, None)
+        }
         _ if style_of(boxx, styles)
             .and_then(|cs| cs.column_count)
             .is_some() =>

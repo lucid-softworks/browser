@@ -1,6 +1,80 @@
 use crate::{LayoutBox, Rect};
 use std::collections::HashMap;
 
+/// Move only the caret, leaving the original text runs intact for shaping and hit testing.
+/// Layout emits the focused control's caret after its value, which is also the fallback
+/// when no selection is available or the offset is past the last rendered character.
+pub fn position_control_caret(
+    root: &mut LayoutBox,
+    doc: &dom::Document,
+    id: dom::NodeId,
+    mut offset: usize,
+    measurer: &dyn crate::TextMeasurer,
+) {
+    use crate::BoxContent;
+    // Password text has one bullet per Unicode scalar, even for surrogate pairs.
+    let dom::NodeData::Element(el) = &doc.get(id).data else {
+        return;
+    };
+    if let Some(value) = el.current_value() {
+        let prefix = char_prefix(value, offset);
+        if prefix.len() == value.len() {
+            return;
+        }
+        if el
+            .attrs
+            .get("type")
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("password"))
+        {
+            offset = prefix.chars().count();
+        }
+    }
+    let mut pending = vec![root];
+    let mut position = None;
+    while let Some(b) = pending.pop() {
+        if b.node == Some(id) {
+            match &b.content {
+                BoxContent::Text(text) if position.is_none() => {
+                    let prefix = char_prefix(text, offset);
+                    if prefix.len() < text.len() {
+                        let style = &b.style;
+                        let advance = crate::run_width(
+                            measurer,
+                            prefix,
+                            style.font_size,
+                            style.font_weight,
+                            style.letter_spacing,
+                            style.font_family.as_deref(),
+                        );
+                        position = Some((b.dimensions.content.x + advance, b.dimensions.content.y));
+                    } else {
+                        offset -= text.encode_utf16().count();
+                    }
+                }
+                BoxContent::Caret => {
+                    if let Some((x, y)) = position {
+                        b.dimensions.content.x = x;
+                        b.dimensions.content.y = y + b.dimensions.margin.top;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        pending.extend(b.children.iter_mut().rev());
+    }
+}
+
+fn char_prefix(text: &str, mut units: usize) -> &str {
+    for (i, ch) in text.char_indices() {
+        if units < ch.len_utf16() {
+            return &text[..i];
+        }
+        units -= ch.len_utf16();
+    }
+    text
+}
+
 /// Fixed overlays with a positive stack level participate in their nearest
 /// stacking context. Coordinates are absolute after layout. Move the whole
 /// subtree so hit testing and painting use the same order.
@@ -103,6 +177,11 @@ pub fn node_rects(
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         out: &mut HashMap<usize, Rect>,
     ) {
+        // Outside markers share their list item's node for hit testing, but
+        // their ink is not a fragment of the item's CSS border box.
+        if matches!(boxx.content, crate::BoxContent::Marker(_)) {
+            return;
+        }
         if let Some(node) = boxx.node {
             let rect = boxx.dimensions.border_box();
             let out_of_flow = |id| {
@@ -180,7 +259,7 @@ impl HitRegions {
         let mut regions = Vec::new();
         let mut pending = vec![(root, None)];
         while let Some((b, clip)) = pending.pop() {
-            if let Some(id) = b.node {
+            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
                 let r = clipped(b.dimensions.border_box(), clip);
                 if r.width > 0. && r.height > 0. {
                     regions.push((

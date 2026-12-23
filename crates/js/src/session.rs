@@ -3,6 +3,8 @@ use crate::*;
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
     pub hit_regions: layout::HitRegions,
+    /// Element translations already applied to descendant rects, in CSS pixels.
+    pub applied_scroll: HashMap<usize, (f32, f32)>,
     /// `(node_id, x, y, width, height)` per laid-out node, CSS px, document-absolute.
     pub rects: Vec<(usize, f32, f32, f32, f32)>,
     /// `(node_id, natural_width, natural_height)` per decoded `<img>`, CSS px. Backs
@@ -22,6 +24,7 @@ pub struct LayoutSnapshot {
 impl LayoutSnapshot {
     fn install(self, state: &HostState) {
         *state.hit_regions.borrow_mut() = self.hit_regions;
+        *state.applied_scroll.borrow_mut() = self.applied_scroll;
         {
             let mut map = state.layout_rects.borrow_mut();
             map.clear();
@@ -75,7 +78,8 @@ pub(crate) enum SessionCmd {
         node_id: usize,
         key: String,
         code: String,
-        reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>)>,
+        shift: bool,
+        reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
     /// Evaluate an arbitrary JS source string against the persistent context, drain the loop,
     /// reply with the eval result (value-or-error string), snapshot + console. Used for the
@@ -92,6 +96,8 @@ pub(crate) enum SessionCmd {
     /// onto `HostState` so `getBoundingClientRect()` / `offsetWidth` / `scrollHeight` etc. can read
     /// real geometry. Fire-and-forget: no reply (the engine does not block on this).
     SetRects(LayoutSnapshot),
+    /// Cached document rects remain valid when only the viewport moves.
+    SetViewportScroll(f32),
     /// Push the engine's freshly-rasterized canvas/image pixels onto `HostState` so `getImageData`
     /// can read real RGBA. Fire-and-forget: no reply. `(node_id, width, height, rgba8)` per source.
     SetCanvasPixels {
@@ -393,17 +399,40 @@ impl Session {
         key: &str,
         code: &str,
     ) -> (dom::Document, Vec<String>) {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(dom::Document, Vec<String>)>();
+        let (doc, console, _) = self.dispatch_key_with_shift(node_id, key, code, false);
+        (doc, console)
+    }
+
+    /// The last result signals that Tab reached the document boundary.
+    pub fn dispatch_key_with_shift(
+        &self,
+        node_id: usize,
+        key: &str,
+        code: &str,
+        shift: bool,
+    ) -> (dom::Document, Vec<String>, bool) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Key {
             node_id,
             key: key.to_string(),
             code: code.to_string(),
+            shift,
             reply: reply_tx,
         };
-        if self.tx.send(cmd).is_err() {
-            return (self.snapshot(), vec![EXECUTION_STOPPED.to_string()]);
+        if self.tx.send(cmd).is_ok() {
+            if let Ok(result) =
+                reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2))
+            {
+                self.remember(&result.0);
+                return result;
+            }
+            self.execution.cancel();
         }
-        self.receive_snapshot(reply_rx)
+        (
+            self.snapshot(),
+            vec![EXECUTION_STOPPED.to_string()],
+            key == "Tab",
+        )
     }
 
     /// Push the engine's laid-out element rects (CSS px, document-absolute, top-origin) to the
@@ -413,6 +442,10 @@ impl Session {
     /// the rects on `HostState`; the next geometry read serves them.
     pub fn set_layout_rects(&self, snapshot: LayoutSnapshot) {
         let _ = self.tx.send(SessionCmd::SetRects(snapshot));
+    }
+
+    pub fn set_viewport_scroll(&self, y_css: f32) {
+        let _ = self.tx.send(SessionCmd::SetViewportScroll(y_css));
     }
 
     /// Push freshly-rasterized canvas/image RGBA pixels to the worker so `getImageData` returns real
@@ -447,6 +480,17 @@ impl Session {
     fn eval_interact(&self, source: String) -> (dom::Document, Vec<String>) {
         let (_v, doc, console) = self.eval_full(source);
         (doc, console)
+    }
+
+    /// Active end of a text control's selection, in UTF-16 code units.
+    /// Inspect the existing wrapper without running another event-loop turn.
+    pub fn caret_offset(&self, id: dom::NodeId) -> Option<usize> {
+        self.inspect(&format!(
+            "((el) => el && (el.selectionDirection === 'backward' ? el.selectionStart : el.selectionEnd))(__cachedNode({}))",
+            id.0
+        ))
+        .parse()
+        .ok()
     }
 
     /// Return the JSON list of currently-observed IntersectionObserver / ResizeObserver targets
@@ -752,6 +796,7 @@ pub(crate) fn session_thread_main(
                 node_id,
                 key,
                 code,
+                shift,
                 reply,
             } => {
                 let scope = engine.ctx();
@@ -760,22 +805,25 @@ pub(crate) fn session_thread_main(
                 // keydown update is visible to keypress and the default action.
                 let mut results = Vec::new();
                 let mut allowed = true;
+                let mut leave_page = false;
                 for phase in ["keydown", "keypress", "default", "keyup"] {
                     let source = format!(
-                        "__handleKeyInput({}, {}, {}, {}, {})",
+                        "__handleKeyInput({}, {}, {}, {}, {}, {})",
                         node_id,
                         js_string_literal(&key),
                         js_string_literal(&code),
                         js_string_literal(phase),
                         allowed,
+                        shift,
                     );
                     let result = eval_source(scope, &source, "<key>");
+                    leave_page |= result.value.as_deref() == Some("leave-page");
                     allowed = result.value.as_deref() == Some("true");
                     results.push(result);
                 }
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
-                let _ = reply.send((shared.borrow().clone(), console));
+                let _ = reply.send((shared.borrow().clone(), console, leave_page));
             }
             SessionCmd::Eval { source, reply } => {
                 let scope = engine.ctx();
@@ -806,6 +854,7 @@ pub(crate) fn session_thread_main(
                 }
             }
             SessionCmd::SetRects(snapshot) => snapshot.install(&host_state(engine.ctx())),
+            SessionCmd::SetViewportScroll(y) => host_state(engine.ctx()).viewport_scroll_y.set(y),
             SessionCmd::SetCanvasPixels { pixels } => {
                 // Store the engine's rasterized RGBA on HostState for getImageData. Re-enter the
                 // persistent context to reach the slot. Fire-and-forget: no reply.

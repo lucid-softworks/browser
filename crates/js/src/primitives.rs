@@ -663,24 +663,12 @@ pub(crate) fn prim_navigate(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     let replace = arg_str(scope, &args, 1) == "true";
     set_pending_navigation(url, replace);
 }
-pub(crate) fn prim_focused_node(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set_double(focused_node().map_or(-1.0, |id| id as f64));
+fn prim_set_focus(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
+    set_script_focus(arg_node(scope, &args, 0).map(|id| id.0));
 }
 
-/// `__scrollIntoView(id)` — request a scroll so node `id`'s top is near the viewport top.
-pub(crate) fn prim_scroll_into_view(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let id = args.get(0).number_value(scope).unwrap_or(-1.0);
-    if !id.is_finite() || id < 0.0 {
-        return;
-    }
-    let target = host_state(scope)
-        .layout_rects
-        .borrow()
-        .get(&(id as usize))
-        .map(|&(_, y, _, _)| (y - 8.0).max(0.0)); // small margin above the element
-    if let Some(t) = target {
-        set_pending_scroll(t.round());
-    }
+pub(crate) fn prim_focused_node(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
+    rv.set_double(focused_node().map_or(-1.0, |id| id as f64));
 }
 
 /// Fill bytes using the platform CSPRNG; never substitute predictable randomness.
@@ -918,11 +906,11 @@ fn prim_node_at_point(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
     rv.set_int32(node.map_or(-1, |id| id.0 as i32));
 }
 
-/// `__rect(id) -> { x, y, width, height, top, left, right, bottom } | null`
+/// `__rect(id[, scrollX, scrollY]) -> { x, y, width, height, top, left, right, bottom } | null`
 ///
 /// Looks `id` up in the engine-pushed `layout_rects`. The stored rect is document-absolute
-/// (top-origin, CSS px); this returns it **viewport-relative** by subtracting `viewport_scroll_y`
-/// vertically (there is no horizontal scroll, so `left == x_abs`). Returns `null` when the node has
+/// (top-origin, CSS px). Optional ancestor scroll totals replace the translations in the
+/// snapshot before converting to viewport coordinates. Returns `null` when the node has
 /// no laid-out box (detached / display:none / before the first push), so the JS wrapper can fall
 /// back to a zero-rect rather than throw.
 pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
@@ -939,9 +927,26 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
         }
     };
     let scroll_y = state.viewport_scroll_y.get();
-    // Viewport-relative: subtract scroll (vertical only; no horizontal scroll tracked).
-    let left = ax;
-    let top = ay - scroll_y;
+    let mut left = ax;
+    let mut top = ay - scroll_y;
+    if args.length() >= 3 {
+        left -= args.get(1).number_value(scope).unwrap_or_default() as f32;
+        top -= args.get(2).number_value(scope).unwrap_or_default() as f32;
+        // A forced layout clears applied_scroll, whereas a painted snapshot
+        // already includes translations from each scrolled ancestor.
+        let applied = state.applied_scroll.borrow();
+        if !applied.is_empty() {
+            let doc = state.doc.borrow();
+            let mut parent = node.and_then(|n| doc.get(n).parent);
+            while let Some(p) = parent {
+                if let Some(&(x, y)) = applied.get(&p.0) {
+                    left += x;
+                    top += y;
+                }
+                parent = doc.get(p).parent;
+            }
+        }
+    }
     let obj = Value::Obj(scope.new_object());
     let mut put = |k: &str, v: f32| {
         let key = k;
@@ -1123,13 +1128,12 @@ pub(crate) fn prim_detach_array_buffer(scope: &mut Ctx, args: NativeArgs, rv: &m
     rv.set(Value::Bool(detached));
 }
 
-/// `__elemMetrics(id) -> { ow, oh, ot, ol, sw, sh } | null`
+/// `__elemMetrics(id) -> { ow, oh, ot, ol, op, sw, sh } | null`
 ///
 /// Box metrics for `offsetWidth/Height/Top/Left`, `clientWidth/Height`, `scrollWidth/Height`:
 /// - `ow`/`oh` = border-box width/height (offsetWidth/Height; clientWidth/Height ≈ same — we do
 ///   not subtract borders/scrollbars).
-/// - `ot`/`ol` = document-absolute top/left (offsetTop/Left — a simplification; real offsetTop is
-///   relative to `offsetParent`, but we report absolute coordinates).
+/// - `ot`/`ol` = layout offsets, `op` = offset parent node id or -1.
 /// - `sw`/`sh` = the union of the element's client box and laid-out descendant border boxes.
 ///   The document root / `<html>` / `<body>` use the full document height.
 /// Returns `null` when the node has no laid-out box.
@@ -1144,10 +1148,12 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     let client_box = node.and_then(|n| {
         rect.map(|(_, _, w, h)| {
             with_cascade_map(&state, |_doc, map| {
-                map.get(&n).map_or((w, h), |cs| {
+                map.get(&n).map_or((w, h, 0., 0.), |cs| {
                     (
                         (w - cs.border.left - cs.border.right).max(0.0).round(),
                         (h - cs.border.top - cs.border.bottom).max(0.0).round(),
+                        cs.border.left,
+                        cs.border.top,
                     )
                 })
             })
@@ -1197,6 +1203,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             }
         })
         .unwrap_or(false);
+    let (client_w, client_h, client_left, client_top) = client_box.unwrap_or((w, h, 0., 0.));
     let (sw, sh) = if is_root {
         // Viewport width ≈ the root border-box width here; full document height for scrollHeight.
         (w, state.doc_height.get().max(h))
@@ -1204,9 +1211,20 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         // Count a clipping box itself, then propagate only the axes on which
         // its descendants can still contribute to the owner's scrolling area.
         let rects = state.layout_rects.borrow();
-        let mut right = ax + client_box.map(|v| v.0).unwrap_or(w);
-        let mut bottom = ay + client_box.map(|v| v.1).unwrap_or(h);
+        // The scrolling area starts at the padding edge, inside the owner's borders.
+        let left = ax + client_left;
+        let top = ay + client_top;
+        let mut right = left + client_w;
+        let mut bottom = top + client_h;
         if let Some(owner) = node {
+            // Undo only this owner's visual translation. Pending JS writes have
+            // not moved the rects yet, and outer offsets cancel against ax/ay.
+            let (dx, dy) = state
+                .applied_scroll
+                .borrow()
+                .get(&owner.0)
+                .copied()
+                .unwrap_or_default();
             with_cascade_map(&state, |doc, map| {
                 let mut pending = vec![(owner, true, true)];
                 while let Some((parent, x, y)) = pending.pop() {
@@ -1214,10 +1232,10 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                         let mut axes = (x, y);
                         if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
                             if x {
-                                right = right.max(rx + rw);
+                                right = right.max(rx + rw + dx);
                             }
                             if y {
-                                bottom = bottom.max(ry + rh);
+                                bottom = bottom.max(ry + rh + dy);
                             }
                             if let Some(style) = map.get(&child) {
                                 let clips = |axis: &str| {
@@ -1236,26 +1254,52 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 }
             });
         }
-        ((right - ax).max(w), (bottom - ay).max(h))
+        (right - left, bottom - top)
     };
     // `offsetTop`/`offsetLeft` are relative to the offsetParent — the nearest positioned ancestor
     // (per CSSOM-View): subtract its border-box origin and its top/left border widths
     // (clientTop/clientLeft). With no positioned ancestor we keep document-absolute coordinates
     // (offsetParent ≈ body at the origin), preserving prior behavior. `ax`/`ay` are the node's
     // document-absolute border-box origin (CSS px), the same space `layout_rects` stores.
+    let mut offset_parent = None;
     let (ol, ot) = {
         let rects = state.layout_rects.borrow();
         with_cascade_map(&state, |doc, map| {
-            let mut cur = node.and_then(|n| doc.get(n).parent);
+            let position = node.and_then(|n| map.get(&n)).map(|cs| cs.position);
+            let mut cur = node
+                .filter(|_| rect.is_some() && !is_root)
+                .and_then(|n| doc.get(n).parent);
+            let fixed = position == Some(style::Position::Fixed);
             let mut positioned = None;
+            // Client rects include visual scroll translations. Undo them through
+            // the offset parent itself. Higher ancestors move both origins alike.
+            let applied = state.applied_scroll.borrow();
+            let (mut layout_x, mut layout_y) = (ax, ay);
             while let Some(p) = cur {
+                if let Some(&(dx, dy)) = applied.get(&p.0) {
+                    layout_x += dx;
+                    layout_y += dy;
+                }
                 if matches!(doc.get(p).data, dom::NodeData::Element(_))
-                    && map
-                        .get(&p)
-                        .map(|cs| cs.position != style::Position::Static)
-                        .unwrap_or(false)
+                    && map.get(&p).is_some_and(|cs| {
+                        cs.transform.is_some()
+                            || (!fixed && cs.position != style::Position::Static)
+                            || (position == Some(style::Position::Static)
+                                && matches!(&doc.get(p).data, dom::NodeData::Element(el)
+                                    if matches!(el.tag.as_str(), "td" | "th" | "table")))
+                    })
+                    && rects.contains_key(&p.0)
                 {
+                    offset_parent = Some(p);
                     positioned = Some(p);
+                    break;
+                }
+                // A static body is the fallback parent, but its margins
+                // do not shift the document coordinate origin.
+                if !fixed
+                    && matches!(&doc.get(p).data, dom::NodeData::Element(el) if el.tag == "body")
+                {
+                    offset_parent = Some(p);
                     break;
                 }
                 cur = doc.get(p).parent;
@@ -1266,19 +1310,12 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                         .get(&p)
                         .map(|cs| (cs.border.left, cs.border.top))
                         .unwrap_or((0.0, 0.0));
-                    (ax - px - bl, ay - py - bt)
+                    (layout_x - px - bl, layout_y - py - bt)
                 }
-                None => (ax, ay),
+                None => (layout_x, layout_y),
             }
         })
     };
-    let (client_left, client_top) = node.filter(|_| rect.is_some()).map_or((0.0, 0.0), |n| {
-        with_cascade_map(&state, |_doc, map| {
-            map.get(&n).map_or((0.0, 0.0), |cs| {
-                (cs.border.left.round(), cs.border.top.round())
-            })
-        })
-    });
     let obj = Value::Obj(scope.new_object());
     let mut put = |k: &str, v: f32| {
         let key = k;
@@ -1292,18 +1329,23 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     let (cw, ch) = if is_root {
         (w, h)
     } else {
-        client_box.unwrap_or((w, h))
+        (client_w, client_h)
     };
     put("ow", w);
     put("oh", h);
     put("cw", cw);
     put("ch", ch);
-    put("cl", client_left);
-    put("ct", client_top);
+    put("cl", client_left.round());
+    put("ct", client_top.round());
     put("ot", ot);
     put("ol", ol);
     put("sw", sw.round());
     put("sh", sh.round());
+    let _ = scope.member_set(
+        &obj,
+        "op",
+        Value::Num(offset_parent.map_or(-1.0, |p| p.0 as f64)),
+    );
     rv.set(obj);
 }
 
@@ -1578,6 +1620,10 @@ pub(crate) fn prim_document_element_id(scope: &mut Ctx, _args: NativeArgs, rv: &
             .find(|&c| matches!(d.get(c).data, dom::NodeData::Element(_)))
     };
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
+}
+
+fn prim_quirks_mode(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
+    rv.set_bool(host_state(scope).doc.borrow().quirks_mode);
 }
 
 /// `__documentRootId() -> id` — the Document node itself (arena root). Always valid, even when the
@@ -2371,7 +2417,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__scrollSet", prim_scroll_set);
     set_fn(scope, global, "__navigate", prim_navigate);
     set_fn(scope, global, "__focusedNode", prim_focused_node);
-    set_fn(scope, global, "__scrollIntoView", prim_scroll_into_view);
+    set_fn(scope, global, "__setFocusedNode", prim_set_focus);
     set_fn(scope, global, "__appendChild", prim_append_child);
     set_fn(scope, global, "__insertBefore", prim_insert_before);
     set_fn(scope, global, "__removeChild", prim_remove_child);
@@ -2440,6 +2486,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         prim_document_element_id,
     );
     set_fn(scope, global, "__documentRootId", prim_document_root_id);
+    set_fn(scope, global, "__quirksMode", prim_quirks_mode);
     set_fn(scope, global, "__bodyId", prim_body_id);
     set_fn(scope, global, "__headId", prim_head_id);
     set_fn(scope, global, "__rootId", prim_root_id);

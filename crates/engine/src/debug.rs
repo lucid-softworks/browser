@@ -47,7 +47,7 @@ impl Engine {
     }
 
     /// Network activity for the current navigation, as a JSON array (for the devtools Network tab):
-    /// `[{"method","url","status","ok","ms","size","type"}, ...]`.
+    /// Failed requests include an additional `error` category such as `dns` or `connection`.
     pub fn network_log_json(&self) -> String {
         let mut s = String::from("[");
         for (i, e) in net::network_log().iter().enumerate() {
@@ -55,7 +55,7 @@ impl Engine {
                 s.push(',');
             }
             s.push_str(&format!(
-                "{{\"method\":{},\"url\":{},\"status\":{},\"ok\":{},\"ms\":{},\"size\":{},\"type\":{}}}",
+                "{{\"method\":{},\"url\":{},\"status\":{},\"ok\":{},\"ms\":{},\"size\":{},\"type\":{}",
                 json_str(&e.method),
                 json_str(&e.url),
                 e.status,
@@ -64,6 +64,11 @@ impl Engine {
                 e.size,
                 json_str(&e.content_type),
             ));
+            if let Some(category) = e.error {
+                s.push_str(",\"error\":");
+                s.push_str(&json_str(category));
+            }
+            s.push('}');
         }
         s.push(']');
         s
@@ -159,8 +164,7 @@ impl Engine {
             }
             _ => None,
         };
-        self.focused_node = found;
-        found.is_some()
+        found.is_some_and(|node| self.focus_text_field(node.0))
     }
 
     /// Test-only: the value of attribute `name` on the live document's `<body>`.

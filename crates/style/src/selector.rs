@@ -1651,14 +1651,14 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         // inherit a `:root` author color the way a real `:root` selector would; author rules still
         // override.
         "html { color: {TEXT}; font-size: 16px }
-         body { color: {TEXT}; font-size: 16px }
-         script { display: none }
-         h1 { font-size: 32px; font-weight: bold; display: block; margin: 0.67em 0 }
-         h2 { font-size: 26px; font-weight: bold; display: block; margin: 0.83em 0 }
-         h3 { font-size: 20px; font-weight: bold; display: block; margin: 1em 0 }
-         h4 { font-size: 17px; font-weight: bold; display: block; margin: 1.33em 0 }
-         h5 { font-size: 15px; font-weight: bold; display: block; margin: 1.67em 0 }
-         h6 { font-size: 13px; font-weight: bold; display: block; margin: 2.33em 0 }
+         body { color: {TEXT}; font-size: 16px; margin: 8px }
+         script, style, title { display: none }
+         h1 { font-size: 2em; font-weight: bold; display: block; margin: 0.67em 0 }
+         h2 { font-size: 1.5em; font-weight: bold; display: block; margin: 0.83em 0 }
+         h3 { font-size: 1.17em; font-weight: bold; display: block; margin: 1em 0 }
+         h4 { font-size: 1em; font-weight: bold; display: block; margin: 1.33em 0 }
+         h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
+         h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
          p { display: block; margin: 1em 0 }
          svg { forced-color-adjust: none }
          div { display: block }
@@ -1674,9 +1674,11 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          li { display: block }
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
-         table { display: table }
+         center { text-align: center }
+         center > table { margin-left: auto; margin-right: auto; text-align: start }
+         table { display: table; border-spacing: 2px }
          tr { display: table-row }
-         td, th { display: table-cell; padding: 1px }
+         td, th { display: table-cell; padding: 1px; vertical-align: middle }
          th { font-weight: bold; text-align: center }
          thead { display: table-header-group }
          tbody { display: table-row-group }

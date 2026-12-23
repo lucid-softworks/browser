@@ -307,6 +307,19 @@ pub struct GlyphBitmap {
 /// Abstraction over whatever turns text into pixels. Today this is backed by a reused
 /// crate; the eventual all-Rust rewrite swaps the implementation, not the callers.
 pub trait GlyphRasterizer {
+    /// Shape a supported run and return its width. When painting, emit glyphs at
+    /// offsets from the run's left baseline. Measurement needs no bitmaps.
+    fn shape_run(
+        &self,
+        _text: &str,
+        _px: f32,
+        _weight: f32,
+        _spacing: f32,
+        _paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
+    ) -> Option<f32> {
+        None
+    }
+
     /// Rasterize a single character at `px` pixels. Returns `None` for glyphs with no
     /// outline (e.g. space) — callers should still advance the pen by `advance`.
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap>;

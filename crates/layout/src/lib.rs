@@ -37,7 +37,7 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(64 * 1024, 1024 * 1024, f)
 }
 pub(crate) use flex::*;
-pub use geometry::{node_rects, HitRegions};
+pub use geometry::{node_rects, position_control_caret, HitRegions};
 pub(crate) use grid::*;
 pub(crate) use inline::*;
 pub(crate) use intrinsic::*;
@@ -90,6 +90,7 @@ pub fn layout_document(
     let ctx = Ctx {
         positioned: viewport,
         query_height: viewport.height,
+        quirks_table_basis: None,
         viewport,
         scrollport: None,
     };
@@ -548,6 +549,16 @@ mod tests {
         }
         let mut ms = Vec::new();
         markers(&root_box, &mut ms);
+        let rects = node_rects(&root_box, &doc, &styles);
+        for id in [li1, li2, oli1, oli2] {
+            let item = find_box(&root_box, &|b| {
+                b.node == Some(id) && matches!(b.content, BoxContent::Block)
+            })
+            .unwrap();
+            let border = item.dimensions.border_box();
+            assert_eq!(rects[&id.0].x, border.x);
+            assert_eq!(rects[&id.0].width, border.width);
+        }
         // Two bullets (•) for the ul, then "1." and "2." for the ol.
         assert!(
             ms.iter().filter(|m| *m == "\u{2022}").count() == 2,
@@ -1543,6 +1554,51 @@ mod tests {
         assert_eq!(rect(first).width, 60.);
         assert_eq!(rect(last).x, 89.);
         assert_eq!(rect(last).width, 80.);
+    }
+
+    #[test]
+    fn flex_overflow_keeps_alignment_offsets_but_not_negative_gaps() {
+        use style::JustifyContent::*;
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let first = doc.append_element(row, "div");
+        let second = doc.append_element(row, "div");
+        let mut styles = HashMap::new();
+        for id in [first, second] {
+            styles.insert(
+                id,
+                style::ComputedStyle {
+                    width: Some(26.0),
+                    height: Some(20.0),
+                    flex_shrink: 0.0,
+                    ..block_style(true)
+                },
+            );
+        }
+        // 56px of content in a 24px wrapper, including the explicit 4px gap.
+        for (alignment, start) in [
+            (Center, -16.0),
+            (FlexEnd, -32.0),
+            (FlexStart, 0.0),
+            (SpaceBetween, 0.0),
+            (SpaceAround, 0.0),
+            (SpaceEvenly, 0.0),
+        ] {
+            styles.insert(
+                row,
+                style::ComputedStyle {
+                    display: style::Display::Flex,
+                    width: Some(24.0),
+                    column_gap: 4.0,
+                    justify_content: alignment,
+                    ..block_style(true)
+                },
+            );
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let x = rect_of(&root, row).x;
+            assert_eq!(rect_of(&root, first).x - x, start, "{alignment:?}");
+            assert_eq!(rect_of(&root, second).x - x, start + 30., "{alignment:?}");
+        }
     }
 
     #[test]
@@ -4069,6 +4125,39 @@ mod tests {
             0,
             "unfocused input must not have a caret bar box"
         );
+    }
+
+    #[test]
+    fn password_caret_maps_utf16_offsets_to_masked_characters() {
+        let mut doc = dom::Document::new();
+        let input = doc.append_element(doc.root(), "input");
+        set_attr(&mut doc, input, "type", "password");
+        set_attr(&mut doc, input, "value", "a😀b");
+        let styles = HashMap::from([(input, style::ComputedStyle::default())]);
+        let mut root = layout_document(
+            &doc,
+            &styles,
+            400.0,
+            100.0,
+            &Stub,
+            &HashMap::new(),
+            Some(input),
+        );
+        let caret_x = |tree: &LayoutBox| {
+            find_box(tree, &|b| matches!(b.content, BoxContent::Caret))
+                .unwrap()
+                .dimensions
+                .content
+                .x
+        };
+        let end = caret_x(&root);
+        position_control_caret(&mut root, &doc, input, 0, &Stub);
+        let start = caret_x(&root);
+        // Three UTF-16 units represent the first two of the three bullets.
+        position_control_caret(&mut root, &doc, input, 3, &Stub);
+        assert!(end > start);
+        assert!((caret_x(&root) - start - (end - start) * 2.0 / 3.0).abs() < 0.01);
+        assert!(has_text(&root, "•••"));
     }
 
     #[test]
