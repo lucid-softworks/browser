@@ -50,6 +50,25 @@ const FONT_CANDIDATES: &[&str] = &[
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const FONT_CANDIDATES: &[&str] = &[];
 
+#[test]
+fn default_font_prefers_proportional_faces() {
+    // The first readable candidate becomes every page's default font, so a monospace face listed
+    // before a proportional one renders ordinary pages fixed-width.
+    let is_monospace = |path: &&&str| {
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let file = file.to_ascii_lowercase();
+        file.contains("mono") || file.starts_with("consola") || file.starts_with("lucon")
+    };
+    let late = FONT_CANDIDATES
+        .iter()
+        .skip_while(|path| !is_monospace(path))
+        .find(|path| !is_monospace(path));
+    assert!(
+        late.is_none(),
+        "proportional {late:?} is listed after a monospace face"
+    );
+}
+
 /// Broad-coverage fonts consulted, in order, for glyphs the primary font lacks (CJK, Cyrillic,
 /// Greek, Arabic, Hebrew, symbols, …). Without this, non-Latin text on e.g. wikipedia.org renders
 /// as blanks/`.notdef`, since the primary monospace/Latin face has no glyphs for those scripts.
@@ -202,34 +221,5 @@ impl GlyphRasterizer for SystemFont {
 
     fn advance(&self, ch: char, px: f32) -> f32 {
         self.font_for(ch).metrics(ch, px).advance_width
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FONT_CANDIDATES;
-
-    fn is_monospace(path: &str) -> bool {
-        let file = path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(path)
-            .to_ascii_lowercase();
-        file.contains("mono") || file.starts_with("consola") || file.starts_with("lucon")
-    }
-
-    #[test]
-    fn default_font_prefers_proportional_faces() {
-        // The first readable candidate becomes every page's default font, so a monospace face
-        // listed before a proportional one renders ordinary pages fixed-width.
-        if let Some(first_mono) = FONT_CANDIDATES.iter().position(|p| is_monospace(p)) {
-            let late = FONT_CANDIDATES[first_mono..]
-                .iter()
-                .find(|p| !is_monospace(p));
-            assert!(
-                late.is_none(),
-                "proportional {late:?} is listed after a monospace face"
-            );
-        }
     }
 }
