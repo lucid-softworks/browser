@@ -1720,6 +1720,110 @@ mod tests {
     }
 
     #[test]
+    fn listeners_work_on_non_extensible_nodes() {
+        // Nodes get their listener and handler maps on first use, which may come after a page has
+        // made the wrapper non-extensible.
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    [document.createElement("div"), document.createTextNode("t")].forEach(function (node) {
+                        Object.preventExtensions(node);
+                        var calls = [];
+                        function note(ev) { calls.push(ev.type + (ev.currentTarget === node && this === node)); }
+                        node.addEventListener("a", note);
+                        node.addEventListener("b", note, { once: true });
+                        ["a", "b", "b"].forEach(function (type) { node.dispatchEvent(new Event(type)); });
+                        node.removeEventListener("a", note);
+                        node.dispatchEvent(new Event("a"));
+                        r.push(calls.join(" "));
+                    });
+                    var el = Object.preventExtensions(document.createElement("div")), clicks = 0;
+                    function handler() { clicks++; }
+                    r.push(el.onclick === null);
+                    el.onclick = handler;
+                    el.click();
+                    r.push(el.onclick === handler && clicks === 1);
+                    el.onclick = null;
+                    el.click();
+                    r.push(el.onclick === null && clicks === 1);
+                    r.push(Object.isExtensible(el));
+                    return r.join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("atrue btrue|atrue btrue|true|true|true|false"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn style_class_list_and_dataset_work_on_non_extensible_elements() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var el = Object.preventExtensions(document.createElement("div"));
+                    el.style.color = "red"; el.classList.add("a"); el.dataset.kind = "k";
+                    return [el.style === el.style, el.classList === el.classList, el.dataset === el.dataset,
+                      el.style.color, el.className, el.getAttribute("data-kind")].join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|red|a|k"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn element_members_refuse_receivers_of_other_interfaces() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    function get(proto, name, o) { return Object.getOwnPropertyDescriptor(proto, name).get.call(o); }
+                    var text = document.createTextNode("x"), div = document.createElement("div");
+                    var input = document.createElement("input"), sent = 0;
+                    div.value = "1"; input.value = "1";
+                    document.body.addEventListener("submit", function () { sent++; });
+                    return [
+                      refuses(function () { Element.prototype.getBoundingClientRect.call(text); }),
+                      refuses(function () { get(Element.prototype, "classList", text); }),
+                      refuses(function () { get(Element.prototype, "clientWidth", document); }),
+                      refuses(function () { HTMLInputElement.prototype.stepUp.call(div); }) && div.value === "1",
+                      refuses(function () { HTMLFormElement.prototype.requestSubmit.call(document.body.appendChild(div)); }) && sent === 0,
+                      refuses(function () { EventTarget.prototype.addEventListener.call({}, "a", function () {}); }),
+                      (HTMLInputElement.prototype.stepUp.call(input), input.value)
+                    ].join("|");
+                })();
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true|true|2"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn elements_keep_their_interface_when_a_page_reuses_its_name() {
         let doc = html::parse("<html><body></body></html>");
         let (_d, out) = run_with_dom(

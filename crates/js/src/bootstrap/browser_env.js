@@ -935,27 +935,25 @@
   function __handlerPropForEventType(type) {
     return __eventTypeToHandlerProp[type] || ("on" + type);
   }
-  // The listener registry ("__listeners") or handler map ("__eventHandlers") of an event target.
-  // Nodes get theirs on first use, since most never have a listener; installEvents creates them up
-  // front for every other target.
-  function __eventState(target, key) {
-    var state = target == null ? null : target[key];
-    if (!state) {
-      __reflNode(target);
-      state = Object.create(null);
-      def(target, key, state);
-    }
-    return state;
+  // Where an event target keeps its listener registry ("__listeners") and its map of on<type>
+  // handlers ("__eventHandlers"): a node in its hidden state, any other target on itself.
+  function eventStore(target) { return target.__nodeState || target; }
+  // One of the two for writing. A node gets it on first use, since most never have a listener;
+  // installEvents made it for every other target.
+  function eventMap(target, key) {
+    var store = target == null ? null : eventStore(target);
+    if (store && !store[key] && store !== target) { store[key] = Object.create(null); }
+    if (!store || !store[key]) { throw new TypeError("Illegal invocation"); }
+    return store[key];
   }
   var __eventHandlerDescriptors = __eventHandlerProps.map(function (prop) {
     return {
       get: function () {
-        // Read by every dispatch, so don't create the map here.
-        var handlers = this.__eventHandlers;
-        if (!handlers) { __reflNode(this); return null; }
-        return handlers[prop] || null;
+        // Read by every dispatch, so a node without handlers gets no map here.
+        if (this && this.__nodeState && !this.__nodeState.__eventHandlers) { return null; }
+        return eventMap(this, "__eventHandlers")[prop] || null;
       },
-      set: function (value) { __eventState(this, "__eventHandlers")[prop] = (typeof value === "function") ? value : null; },
+      set: function (value) { eventMap(this, "__eventHandlers")[prop] = (typeof value === "function") ? value : null; },
       enumerable: true,
       configurable: true
     };
@@ -971,9 +969,10 @@
   // Give a target that is not a node its own event methods. Nodes inherit them instead.
   function installEvents(target) {
     if (!target || typeof target !== "object") { return; }
-    if (target.__listeners) { return; } // already installed
-    def(target, "__listeners", Object.create(null));
-    if (!target.__eventHandlers) { def(target, "__eventHandlers", Object.create(null)); }
+    var store = eventStore(target);
+    if (store.__listeners) { return; } // already installed
+    def(store, "__listeners", Object.create(null));
+    if (!store.__eventHandlers) { def(store, "__eventHandlers", Object.create(null)); }
     __installEventHandlerProps(target);
     __installEventMethods(target, target);
   }
@@ -981,7 +980,7 @@
   // target is bound (EventTarget.prototype).
   function __installEventMethods(holder, bound) {
     def(holder, "addEventListener", function (type, cb, options) {
-      var registry = __eventState(bound || this, "__listeners"); // type -> [ {cb, capture, once} ]
+      var registry = eventMap(bound || this, "__listeners"); // type -> [ {cb, capture, once} ]
       if (cb == null) { return; }
       if (typeof cb !== "function" && typeof cb !== "object") { throw new TypeError("Event listener must be an object"); }
       type = String(type);
@@ -1003,7 +1002,7 @@
       }
     });
     def(holder, "removeEventListener", function (type, cb, options) {
-      var registry = __eventState(bound || this, "__listeners");
+      var registry = eventMap(bound || this, "__listeners");
       type = String(type);
       var capture = __captureFlag(options);
       var list = registry[type];
@@ -1012,7 +1011,7 @@
     });
     def(holder, "dispatchEvent", function (ev) {
       var target = bound || this;
-      __eventState(target, "__listeners");
+      eventMap(target, "__listeners");
       if (!isEvent(ev) || !ev.__ev) {
         throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
       }
@@ -1036,7 +1035,7 @@
   def(globalThis, "__runListeners", function (target, type, ev, wantCapture, includeOn) {
     if (!target) { return; }
     var s = ev && ev.__ev ? ev.__ev : null;
-    var reg = target.__listeners;
+    var reg = eventStore(target).__listeners;
     var list = reg ? reg[type] : null;
     if (list) {
       var copy = list.slice();
@@ -5060,7 +5059,7 @@
   // wrapper another prototype, and whatever a member creates on first use. It is made together with
   // the wrapper, so it also works for a wrapper that script has made non-extensible since.
   function nodeStateOf(wrapper) {
-    if (!wrapper.__nodeState) { def(wrapper, "__nodeState", { iface: null }); }
+    if (!wrapper.__nodeState) { def(wrapper, "__nodeState", { __proto__: null, iface: null }); }
     return wrapper.__nodeState;
   }
 
@@ -6599,27 +6598,31 @@
   // `el` is that prototype, or else a facade that inherits from none (see enrichElement).
   function installElementMembers(el) {
     var isProto = el === globalThis.Element.prototype;
+    // The receiver's node id. On the prototype a receiver that is no element is a TypeError; a facade
+    // has no node.
+    function nodeOf(self) { return isProto ? __reflNode(self, el) : self.__node; }
+    function stateOf(self) { nodeOf(self); return self.__nodeState; }
     if (isProto) {
       // The per-node CSSStyleDeclaration behind the `style` accessor ([SameObject]).
       Object.defineProperty(el, "__styleObj", {
-        get: function () { var value = makeStyle(__reflNode(this)); def(this, "__styleObj", value); return value; },
+        get: function () { var state = stateOf(this); return state.style || (state.style = makeStyle(this.__node)); },
         configurable: true
       });
       // classList is [SameObject, PutForwards=value]: a per-element cached DOMTokenList whose
       // getter always returns the same object, and assigning `el.classList = x` forwards to
       // `el.classList.value = x` (so it never replaces the object and never throws in strict mode).
       Object.defineProperty(el, "classList", {
-        get: function () {
-          var node = __reflNode(this);
-          if (!this.__classListObj) { def(this, "__classListObj", makeClassList(node)); }
-          return this.__classListObj;
-        },
+        get: function () { var state = stateOf(this); return state.classList || (state.classList = makeClassList(this.__node)); },
         set: function (v) { this.classList.value = v; },
         enumerable: true, configurable: true
       });
       Object.defineProperty(el, "dataset", {
-        get: function () { var value = makeDataset(__reflNode(this)); def(this, "dataset", value); return value; },
-        set: function (value) { def(this, "dataset", value); },
+        get: function () {
+          var state = stateOf(this);
+          if (!("dataset" in state)) { state.dataset = makeDataset(this.__node); }
+          return state.dataset;
+        },
+        set: function (value) { stateOf(this).dataset = value; },
         configurable: true
       });
     }
@@ -6627,7 +6630,7 @@
     // (viewport-relative CSS px). Detached / not-laid-out nodes get __rect()===null, so fall back
     // to the zero-rect (so they don't throw). toJSON returns the plain rect (DOMRect semantics).
     def(el, "getBoundingClientRect", function () {
-      var id = this.__node;
+      var id = nodeOf(this);
       var r = (typeof id === "number") ? __rect(id) : null;
       if (!r) { return makeRect(); }
       r.toJSON = function () { return this; };
@@ -6638,7 +6641,7 @@
     def(el, "computedStyleMap", function () {
       // Report the COMPUTED value (4th arg true), not the resolved value getComputedStyle returns —
       // they differ for colors the forced-colors override replaced at used-value time.
-      var id = this.__node;
+      var id = nodeOf(this);
       function computed(prop) {
         try { return __computedStyleProp(id, String(prop).toLowerCase(), "", true); } catch (e) { return ""; }
       }
@@ -6651,7 +6654,7 @@
       };
     });
     def(el, "getClientRects", function () {
-      var id = this.__node;
+      var id = nodeOf(this);
       var r = (typeof id === "number") ? __rect(id) : null;
       if (!r) { return []; }
       r.toJSON = function () { return this; };
@@ -6746,7 +6749,7 @@
         (function (prop, field) {
           Object.defineProperty(el, prop, {
             get: function () {
-              var m = __elemMetrics(__reflNode(this));
+              var m = __elemMetrics(nodeOf(this));
               var v = m ? m[field] : 0;
               if (field === "ot" || field === "ol") { v = __stickyOffset(this, field, v); }
               // The document root (<html>) often has no pushed box, so its width/height metrics read
@@ -6767,11 +6770,11 @@
       }
       // offsetParent: simple stand-in — document.body for laid-out elements, null when detached.
       Object.defineProperty(el, "offsetParent", {
-        get: function () { return __elemMetrics(__reflNode(this)) ? document.body : null; },
+        get: function () { return __elemMetrics(nodeOf(this)) ? document.body : null; },
         configurable: true, enumerable: true
       });
     }
-    if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", function () { try { __scrollIntoView(this.__node); } catch (e) {} }); }
+    if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", function () { __scrollIntoView(nodeOf(this)); }); }
     if (typeof el.focus !== "function") { def(el, "focus", fn); }
     if (typeof el.blur !== "function") { def(el, "blur", fn); }
     if (typeof el.click !== "function") {
@@ -6942,9 +6945,9 @@
             return v;
           };
           Object.defineProperty(el, prop, {
-            get: function () { __reflNode(this); return clamp(this, this[backing] || 0); },
+            get: function () { nodeOf(this); return clamp(this, this[backing] || 0); },
             set: function (v) {
-              var node = __reflNode(this);
+              var node = nodeOf(this);
               Object.defineProperty(this, backing,
                 { value: clamp(this, v), writable: true, configurable: true, enumerable: false });
               scrolledElementIds.add(node);
@@ -6992,41 +6995,47 @@
   // submit/requestSubmit support GET navigation. <audio>/<video>: no media pipeline, so playback
   // methods are accepted (play resolves immediately).
   function installFormAndMediaMembers() {
+    // `members` takes the receiver check of the interface it is installed on.
     function install(interfaces, members) {
       interfaces.forEach(function (name) {
-        for (var k in members) { def(globalThis[name].prototype, k, members[k]); }
+        var proto = globalThis[name].prototype, own = members(function (self) { __reflNode(self, proto); });
+        for (var k in own) { def(proto, k, own[k]); }
       });
     }
-    install(["HTMLInputElement"], {
-      stepUp: function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v + s * (n == null ? 1 : n)); },
-      stepDown: function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v - s * (n == null ? 1 : n)); }
-    });
-    install(["HTMLInputElement", "HTMLTextAreaElement"], {
-      setSelectionRange: function (start, end, dir) { def(this, "selectionStart", start | 0); def(this, "selectionEnd", end | 0); def(this, "selectionDirection", dir || "none"); },
-      select: function () { var v = this.value == null ? "" : String(this.value); def(this, "selectionStart", 0); def(this, "selectionEnd", v.length); }
-    });
-    install(["HTMLFormElement"], {
-      submit: function () { __submitForm(this, null, false); },
-      requestSubmit: function (submitter) { __submitForm(this, submitter || null, true); }
-    });
-    install(["HTMLDialogElement"], {
-      requestClose: function () { try { this.open = false; this.removeAttribute("open"); } catch (e) {} }
-    });
+    function setSelection(self, start, end, dir) {
+      def(self, "selectionStart", start); def(self, "selectionEnd", end);
+      if (dir) { def(self, "selectionDirection", dir); }
+    }
+    install(["HTMLInputElement"], function (check) { return {
+      stepUp: function (n) { check(this); var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v + s * (n == null ? 1 : n)); },
+      stepDown: function (n) { check(this); var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v - s * (n == null ? 1 : n)); }
+    }; });
+    install(["HTMLInputElement", "HTMLTextAreaElement"], function (check) { return {
+      setSelectionRange: function (start, end, dir) { check(this); setSelection(this, start | 0, end | 0, dir || "none"); },
+      select: function () { check(this); setSelection(this, 0, this.value == null ? 0 : String(this.value).length); }
+    }; });
+    install(["HTMLFormElement"], function (check) { return {
+      submit: function () { check(this); __submitForm(this, null, false); },
+      requestSubmit: function (submitter) { check(this); __submitForm(this, submitter || null, true); }
+    }; });
+    install(["HTMLDialogElement"], function (check) { return {
+      requestClose: function () { check(this); try { this.open = false; this.removeAttribute("open"); } catch (e) {} }
+    }; });
     // SVGSVGElement / SVGAnimationElement timeline controls are provided on the SVG interface
     // prototypes by svg.js; HTML elements get inert fallbacks.
-    install(["HTMLElement"], {
+    install(["HTMLElement"], function () { return {
       pauseAnimations: fn,
       unpauseAnimations: fn,
       setCurrentTime: fn,
       getCurrentTime: function () { return 0; }
-    });
-    install(["HTMLMediaElement", "HTMLAudioElement", "HTMLVideoElement"], {
+    }; });
+    install(["HTMLMediaElement", "HTMLAudioElement", "HTMLVideoElement"], function () { return {
       play: function () { return Promise.resolve(); },
       pause: fn,
       load: fn,
       canPlayType: function () { return ""; },
       addTextTrack: function (kind) { return { kind: kind || "", mode: "disabled", cues: [], activeCues: [], addCue: fn, removeCue: fn, addEventListener: fn, removeEventListener: fn }; }
-    });
+    }; });
   }
   // Called by the engine between layout and paint. Include zero-valued entries once an element
   // has been scrolled so resetting scrollTop/Left translates its subtree back to the origin.
