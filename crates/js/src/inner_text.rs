@@ -432,9 +432,13 @@ fn collect_element(
 
     // Table cell: separate from the following cell in its row with a tab.
     if matches!(display, Display::TableCell) {
+        // Each cell trims collapsible whitespace independently. A zero-count
+        // break bounds whitespace without emitting a newline or losing tabs.
+        out.push(Tok::Break(0));
         for &c in &children {
             collect(doc, map, c, out);
         }
+        out.push(Tok::Break(0));
         if !top_level && !is_last_table_cell(doc, map, id) {
             out.push(Tok::Char('\t'));
         }

@@ -350,6 +350,22 @@ mod tests {
     }
 
     #[test]
+    fn table_inner_text_trims_cell_edges_and_keeps_quirks_paragraph_breaks() {
+        for (doctype, expected) in [
+            ("", "before\n\n\t\t\nA\tB C\tD\n\nafter"),
+            ("<!doctype html>", "before\n\n\t\t\nA\tB C\tD\nafter"),
+        ] {
+            let markup = format!("{doctype}before<p><table><tr><td> <img> </td><td> </td><td> <img> </td></tr><tr><td> A </td><td> B  C </td><td> D </td></tr></table></p>after");
+            let mut e = load_rendered(&markup, "cell-inner-text.html", 400, 200);
+            assert_eq!(
+                e.console_eval("document.body.innerText"),
+                expected,
+                "{doctype}"
+            );
+        }
+    }
+
+    #[test]
     fn title_inside_body_is_metadata_by_default() {
         let mut e = load_rendered(
             "<body><header><title>Page name</title></header><h1>Visible</h1></body>",

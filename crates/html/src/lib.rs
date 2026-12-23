@@ -851,6 +851,8 @@ impl<'a> Parser<'a> {
         // heading before being inserted (so e.g. `<p>a<p>b` and `<li>a<li>b` become siblings).
         let lt = tag.as_str();
         match lt {
+            // A table start tag only implies </p> outside quirks mode.
+            "table" if self.doc.quirks_mode => {}
             "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
             | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header"
             | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "section" | "summary" | "ul"
