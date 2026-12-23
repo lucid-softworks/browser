@@ -11238,9 +11238,13 @@
     function __ceWalk(nodeId) {
       if (nodeId == null || nodeId < 0) { return; }
       try {
-        var el = (typeof globalThis.__nodeById === "function" && globalThis.__nodeById(nodeId)) ||
-                 (typeof globalThis.__canonNode === "function" ? globalThis.__canonNode(nodeId) : null);
-        if (el && el.tagName) { __ceConnect(el); }
+        // Cloning or parsing a subtree need not create JS wrappers for descendants.
+        // Materialize only registered elements, leaving template contents inert.
+        if (__nodeType(nodeId) === 1 && __namespaceUri(nodeId) === "http://www.w3.org/1999/xhtml") {
+          var tag = __tag(nodeId);
+          if (tag === "template") { return; }
+          if (Object.prototype.hasOwnProperty.call(__ceReg, tag)) { __ceConnect(__nodeFor(nodeId)); }
+        }
         var kids = __children(nodeId);
         for (var i = 0; i < kids.length; i++) { __ceWalk(kids[i]); }
       } catch (e) {}
@@ -11251,7 +11255,15 @@
       try { var kids = __children(nodeId); for (var i = 0; i < kids.length; i++) { __ceCollect(kids[i], acc); } } catch (e) {}
     }
     // Called from insertNode. Cheap no-op until at least one custom element is defined.
-    def(globalThis, "__ceOnInsert", function (nodeId) { if (__ceAny) { __ceWalk(nodeId); } });
+    def(globalThis, "__ceOnInsert", function (nodeId) {
+      if (!__ceAny) { return; }
+      // Insertion into a detached fragment is not an upgrade request. An explicit
+      // customElements.upgrade() can still walk that fragment directly.
+      for (var id = nodeId; id >= 0; id = __parent(id)) {
+        if (id === document.__node) { __ceWalk(nodeId); return; }
+        if (__tag(id) === "template") { return; }
+      }
+    });
     ["createElement", "createElementNS"].forEach(function (method) {
       var create = document[method];
       document[method] = function () {
