@@ -9173,6 +9173,10 @@
       });
     });
     def(proto, "appendChild", function (node) {
+      var id = this && this.__node;
+      if (typeof id === "number" && __nodeType(id) === 11 && this.__templateSource === undefined) {
+        return globalThis.__appendDomChild(id, node);
+      }
       nodeArg(node, "appendChild"); var self = this, args = arguments;
       return own(self, "appendChild", args, function () {
         throw new globalThis.DOMException("This node type cannot contain children.", "HierarchyRequestError");

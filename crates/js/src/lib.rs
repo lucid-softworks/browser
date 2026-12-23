@@ -5095,6 +5095,38 @@ mod tests {
     }
 
     #[test]
+    fn fragment_append_child_respects_prototype_overrides_and_native_cycle_checks() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const fragment = document.createDocumentFragment();
+            const append = Node.prototype.appendChild;
+            const proto = Object.create(DocumentFragment.prototype);
+            let called = false;
+            proto.appendChild = function(child) {
+                if (child === this) { called = true; return; }
+                return append.call(this, child);
+            };
+            Object.setPrototypeOf(fragment, proto);
+            fragment.appendChild(fragment);
+            const child = document.createElement("b");
+            const inserted = fragment.appendChild(child);
+            let error;
+            try { append.call(fragment, fragment); } catch (e) { error = e.name; }
+            [called, inserted === child, fragment.firstChild === child, error].join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|HierarchyRequestError")
+        );
+    }
+
+    #[test]
     fn create_text_node_and_fragment_present() {
         let out = env_eval(
             "https://example.com/",
