@@ -1804,6 +1804,41 @@ mod tests {
     // --- HTML IDL attribute reflection ---------------------------------------------------------
 
     #[test]
+    fn hidden_reflection_supports_until_found_and_custom_accessors() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const el = document.createElement("div");
+            const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "hidden");
+            const results = [el.hasOwnProperty("hidden"), el.hidden];
+            el.setAttribute("hidden", "UNTIL-FOUND");
+            results.push(el.hidden);
+            el.hidden = "false";
+            results.push(el.hidden, el.getAttribute("hidden") === "");
+            el.hidden = "";
+            results.push(el.hasAttribute("hidden"));
+            class Box extends HTMLElement {
+                static get observedAttributes() { return ["hidden"]; }
+                attributeChangedCallback(name, old, value) { results.push("attr=" + value); }
+                set hidden(value) { results.push("custom=" + value); }
+            }
+            customElements.define("x-box", Box);
+            const box = document.createElement("x-box");
+            box.hidden = true;
+            results.push(box.hasAttribute("hidden"));
+            descriptor.set.call(box, "Until-Found");
+            descriptor.set.call(box, false);
+            results.join("|")
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("false|false|until-found|true|true|false|custom=true|false|attr=until-found|attr=null"));
+    }
+
+    #[test]
     fn reflection_global_string_boolean_long_attributes() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(

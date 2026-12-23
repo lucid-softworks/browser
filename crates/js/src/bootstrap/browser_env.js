@@ -5495,8 +5495,7 @@
   // Global attributes reflected on every HTML element (HTMLElement + a couple on Element).
   // These are tested for *every* element type by the reflection harness, so they dominate the
   // subtest count. `dir` is enumerated; `tabIndex` is a long with an element-specific default we
-  // leave unspecified (the harness skips the default check when defaultVal is null); `hidden`/
-  // `autofocus` are booleans; the rest are DOMStrings or enumerated.
+  // leave unspecified (the harness skips the default check when defaultVal is null).
   var __reflGlobals = {
     title: "string", lang: "string", accessKey: "string", translate: "string", nonce: "nonce",
     slot: { type: "string", domAttrName: "slot" },
@@ -5504,7 +5503,7 @@
     autocapitalize: { type: "enum", keywords: ["off", "none", "on", "sentences", "words", "characters"], defaultVal: "" },
     enterKeyHint: { type: "enum", keywords: ["enter", "done", "go", "next", "previous", "search", "send"] },
     inputMode: { type: "enum", keywords: ["none", "text", "tel", "url", "email", "numeric", "decimal", "search"] },
-    autofocus: "boolean", hidden: "boolean",
+    autofocus: "boolean",
     tabIndex: { type: "long", defaultVal: null }
   };
 
@@ -9285,6 +9284,23 @@
   globalThis.__installSubtreeQueries(DocumentFragmentCtor.prototype, 11);
   delete globalThis.__installSubtreeQueries;
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
+  // Keep hidden inherited so custom elements can override it. Use the original
+  // attribute operations to preserve reactions without calling page overrides.
+  (function (get, set, remove) {
+    Object.defineProperty(HTMLElementCtor.prototype, "hidden", {
+      configurable: true, enumerable: true,
+      get: function () {
+        var value = get.call(this, "hidden");
+        if (value === null) { return false; }
+        return __asciiLower(value) === "until-found" ? "until-found" : true;
+      },
+      set: function (value) {
+        if (!value) { remove.call(this, "hidden"); return; }
+        var untilFound = typeof value === "string" && __asciiLower(value) === "until-found";
+        set.call(this, "hidden", untilFound ? "until-found" : "");
+      }
+    });
+  })(ElementCtor.prototype.getAttribute, ElementCtor.prototype.setAttribute, ElementCtor.prototype.removeAttribute);
   defClass("SVGElement", ElementCtor);
   defClass("SVGSVGElement", globalThis.SVGElement);
   defClass("SVGGraphicsElement", globalThis.SVGElement);
