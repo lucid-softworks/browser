@@ -345,6 +345,7 @@ impl Engine {
                 } else {
                     None
                 };
+                let mut navigation_css = NavigationCss::default();
                 let doc = if scriptable {
                     // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
                     // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
@@ -354,7 +355,7 @@ impl Engine {
                     // Load @font-face web fonts before scripts so the seed layout measures text in
                     // the right font (the inline cascade below names the family; the face is loaded
                     // here from the page's stylesheets, including external ones like WPT's ahem.css).
-                    self.load_web_fonts_early(&final_doc, &base);
+                    self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
                     let initial_rects = {
                         let inline_styles = collect_inline_stylesheets(&final_doc, &base);
                         let no_images: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
@@ -384,15 +385,17 @@ impl Engine {
                 };
 
                 // Collect stylesheets AFTER scripts run (runtime-injected CSS is included), and
-                // images after that (script-inserted/mutated `src` are seen). Full external fetches.
+                // images after that (script-inserted/mutated `src` are seen). Reuse CSS fetched for font discovery.
                 let styles = match &doc {
                     Some(d) => {
-                        let (s, style_console) = collect_stylesheets(d, &base);
+                        let (s, style_console) =
+                            navigation_css.collect(collect_style_sources(d, &base), &base);
                         console.extend(style_console);
                         s
                     }
                     None => Vec::new(),
                 };
+                drop(navigation_css);
                 let images = match &doc {
                     Some(d) => collect_images(d, &base, &mut console),
                     None => HashMap::new(),
@@ -468,10 +471,13 @@ impl Engine {
     /// Load `@font-face` web fonts BEFORE the page's scripts run, so the script-visible seed layout
     /// (and `getBoundingClientRect`/`offsetWidth` reads in `document.fonts.ready.then(...)`) reflect
     /// web-font metrics. Gated: only fetches external CSS when the page actually has external
-    /// stylesheets or an inline `@font-face`, so font-free inline-only pages pay nothing. (When it
-    /// does fetch, those sheets are fetched again for the post-script authoritative layout — a small
-    /// cost paid only by pages that ship CSS, in exchange for correct first-layout font metrics.)
-    pub(crate) fn load_web_fonts_early(&mut self, doc: &dom::Document, base: &str) {
+    /// stylesheets or an inline `@font-face`, so font-free inline-only pages pay nothing.
+    pub(crate) fn load_web_fonts_early(
+        &mut self,
+        doc: &dom::Document,
+        base: &str,
+        navigation_css: &mut NavigationCss,
+    ) {
         let sources = collect_style_sources(doc, base);
         let has_external = sources
             .iter()
@@ -482,7 +488,7 @@ impl Engine {
         if !has_external && !inline_font_face {
             return;
         }
-        let (styles, _console) = collect_stylesheets(doc, base);
+        let (styles, _console) = navigation_css.collect(sources, base);
         self.load_web_fonts(&styles, base, doc);
     }
 

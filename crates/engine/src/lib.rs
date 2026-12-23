@@ -2069,6 +2069,43 @@ mod tests {
     }
 
     #[test]
+    fn navigation_css_reuses_imports_but_rechecks_sources_and_failures() {
+        let dir = std::env::temp_dir().join(format!("engine_nav_css_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = format!("file://{}/page.html", dir.display());
+        let main = dir.join("main.css");
+        let child = dir.join("child.css");
+        let late = dir.join("late.css");
+        let _ = std::fs::remove_file(&late);
+        std::fs::write(&main, "@import 'child.css'; main { color: red }").unwrap();
+        std::fs::write(&child, "p { color: blue }").unwrap();
+        let sources = |inline: &str| {
+            let doc = html::parse(&format!(
+                r#"<link rel="stylesheet" href="main.css"><style>{inline}</style><link rel="stylesheet" href="late.css">"#
+            ));
+            collect_style_sources(&doc, &base)
+        };
+        let mut nav = NavigationCss::default();
+        let (early, notes) = nav.collect(sources("div { color: red }"), &base);
+        assert_eq!(early.len(), 3);
+        assert_eq!(notes.len(), 1);
+        // Neither successful request can be repeated. A new navigation must see the deletion.
+        std::fs::remove_file(main).unwrap();
+        std::fs::remove_file(child).unwrap();
+        std::fs::write(&late, "aside { color: green }").unwrap();
+        let (sheets, notes) = nav.collect(sources("span { color: blue }"), &base);
+        assert!(notes.is_empty(), "{notes:?}");
+        let selectors: Vec<_> = sheets
+            .iter()
+            .map(|s| s.rules[0].selectors[0].as_str())
+            .collect();
+        assert_eq!(selectors, ["p", "main", "span", "aside"]);
+        let (_, notes) = NavigationCss::default().collect(sources(""), &base);
+        assert_eq!(notes.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn external_stylesheet_at_import_is_followed_in_order() {
         // A `<link>` CSS file that `@import`s another CSS file (both via file://). The imported
         // sheet's rules must be collected BEFORE the importer's own rules (CSS precedence), with
