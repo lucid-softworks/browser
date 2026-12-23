@@ -14351,9 +14351,19 @@
       statusText: env.statusText != null ? String(env.statusText) : "",
       url: env.url != null ? String(env.url) : fallbackUrl,
       body: env.body != null ? String(env.body) : "",
+      bodyBase64: Object.prototype.hasOwnProperty.call(env, "bodyBase64") ? env.bodyBase64 : null,
       headers: __exposedHeaders(raw, crossOrigin, credentialed),
       type: crossOrigin ? "cors" : "basic"
     };
+  }
+  // Decode only after CORS checks. XHR still reads the envelope's text field.
+  var decodeResponseBase64 = globalThis.atob;
+  function __fetchResponseBody(p) {
+    if (typeof p.bodyBase64 !== "string") { return p.body; }
+    var raw = decodeResponseBase64(p.bodyBase64);
+    var bytes = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); }
+    return bytes;
   }
   // Build a Response from a host JSON envelope string, applying CORS via the optional `cors` plan.
   // Returns null on a CORS network error (the caller rejects/throws).
@@ -14361,7 +14371,7 @@
     var env = JSON.parse(envelope);
     var p = __processEnvelope(env, fallbackUrl, cors);
     if (p.networkError) { return null; }
-    return new globalThis.Response(p.body, {
+    return new globalThis.Response(__fetchResponseBody(p), {
       status: p.status, statusText: p.statusText, headers: p.headers, url: p.url, type: p.type
     });
   }
@@ -14519,7 +14529,7 @@
         var settled = false;
         function finish(p) {
           if (settled) { return; } settled = true;
-          resolve(new globalThis.Response(p.body, {
+          resolve(new globalThis.Response(__fetchResponseBody(p), {
             status: p.status, statusText: p.statusText, headers: p.headers, url: p.url, type: p.type, redirected: !!p.redirected
           }));
         }

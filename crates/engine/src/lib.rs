@@ -1742,36 +1742,40 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    fn base64_encode(data: &[u8]) -> String {
-        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in data.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-            out.push(A[(n >> 18 & 63) as usize] as char);
-            out.push(A[(n >> 12 & 63) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                A[(n >> 6 & 63) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                A[(n & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
     #[test]
     fn base64_decode_known_strings() {
         assert_eq!(base64_decode("SGVsbG8h").unwrap(), b"Hello!");
         assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn fetch_preserves_binary_data_and_host_response_bytes() {
+        let file = std::env::temp_dir().join(format!("browser-fetch-{}.bin", std::process::id()));
+        std::fs::write(&file, [0, 255, 128, 65]).unwrap();
+        let mut e = load_rendered(
+            &format!(
+                r#"<script>
+                var results = [];
+                for (const url of ["data:application/octet-stream;base64,AP+AQQ==", {}]) {{
+                    fetch(url).then(async r => {{
+                        const copy = r.clone();
+                        const bytes = new Uint8Array(await r.arrayBuffer());
+                        const blob = await copy.blob();
+                        results.push(bytes.join(",") + ":" + blob.size);
+                    }}).catch(e => results.push(String(e)));
+                }}
+            </script>"#,
+                json_str(&format!("file://{}", file.display()))
+            ),
+            "browser_binary_response.html",
+            200,
+            100,
+        );
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            "0,255,128,65:4|0,255,128,65:4"
+        );
     }
 
     #[test]
@@ -1808,7 +1812,8 @@ mod tests {
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let url = format!("data:image/png;base64,{}", base64_encode(&png));
+        let mut url = String::from("data:image/png;base64,");
+        append_base64(&png, &mut url);
         let bytes = decode_data_url(&url).expect("data url decodes");
         let decoded = decode_image(&bytes).expect("png decodes");
         assert_eq!((decoded.w, decoded.h), (3, 2));
