@@ -190,12 +190,14 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
             primary: crate::host_context::font(),
             fonts: font_cache(),
         };
+        let page = crate::host_context::page_measurer();
         let root = layout::layout_document(
             doc,
             styles,
             vw as f32,
             vh as f32,
-            &measurer,
+            page.as_deref()
+                .map_or(&measurer as &dyn layout::TextMeasurer, |m| m),
             &intrinsics,
             None,
         );

@@ -289,6 +289,41 @@ mod tests {
     }
 
     #[test]
+    fn forced_layout_uses_the_painted_web_font() {
+        let dir = std::env::temp_dir().join(format!("browser_web_font_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(
+            dir.join("face.ttf"),
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf"),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            r#"<style>
+          @font-face { font-family: TestFace; src: url('face.ttf') }
+          #label { display:inline-block; font-family: TestFace; font-size:20px; font-weight:700 }
+          </style><body><span id="label">YouTube settings and controls</span></body>"#,
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(800, 600, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        assert!(e.font_faces.contains_key("testface"));
+        e.render();
+        let forced = e.console_eval(
+            "label.textContent='Privacy settings and controls';label.getBoundingClientRect().width",
+        );
+        e.render();
+        let painted = e.console_eval("label.getBoundingClientRect().width");
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(painted.parse::<f32>().unwrap() > 0.);
+        assert_eq!(forced, painted);
+        assert_eq!(e.load_url("about:blank"), 0);
+        assert!(e.font_faces.is_empty());
+    }
+
+    #[test]
     fn fragment_navigation_compares_normalized_urls() {
         assert!(Engine::is_fragment_navigation(
             r"file://C:\Users\runneradmin\Temp\page.html",

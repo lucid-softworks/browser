@@ -75,6 +75,7 @@ impl Engine {
         };
         js::set_font_data(bytes);
         self.font = Some(font);
+        self.sync_page_measurer();
         self.frame_renderers.clear();
         self.layout_cache = None;
         self.framebuffer = None;
@@ -214,6 +215,10 @@ impl Engine {
 
     pub fn load_url(&mut self, url: &str) -> i32 {
         let _host = self.js_context.enter();
+        if !self.font_faces.is_empty() {
+            self.font_faces.clear();
+            self.js_context.set_page_measurer(None);
+        }
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
         self.layout_cache = None; // invalidate cached layout for the previous page
@@ -504,6 +509,7 @@ impl Engine {
         doc_base: &str,
         doc: &dom::Document,
     ) {
+        let mut changed = false;
         // Avoid fetching every script subset on pages that use only one alphabet.
         let codepoints = std::cell::OnceCell::new();
         let document_chars = || {
@@ -541,6 +547,7 @@ impl Engine {
                 };
                 if let Ok(resp) = net::fetch(&abs) {
                     if let Some(face) = SystemFont::from_bytes(resp.body) {
+                        changed = true;
                         let face = face.with_ranges(ff.unicode_ranges.clone());
                         if let Some(family) = self.font_faces.get_mut(&key) {
                             family.add_subset(face);
@@ -551,6 +558,19 @@ impl Engine {
                     }
                 }
             }
+        }
+        if changed {
+            self.sync_page_measurer();
+        }
+    }
+
+    fn sync_page_measurer(&self) {
+        if let Some(font) = &self.font {
+            self.js_context
+                .set_page_measurer(Some(std::sync::Arc::new(PageMeasurer {
+                    font: font.clone(),
+                    faces: self.font_faces.clone(),
+                })));
         }
     }
 
