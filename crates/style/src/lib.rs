@@ -3191,6 +3191,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_font_size_uses_a_clamped_absolute_scale() {
+        for (value, px) in [
+            ("1", 10.),
+            ("2", 13.),
+            ("3", 16.),
+            ("4", 18.),
+            ("+2", 24.),
+            ("6", 32.),
+            ("7", 48.),
+            ("-1", 13.),
+            ("-999", 10.),
+            ("99999999999999", 48.),
+            ("invalid", 31.),
+        ] {
+            let html = format!("<div style='font-size:31px'><font size='{value}'>x</font></div>");
+            assert_eq!(
+                cs_of(&html, "", |e| e.tag == "font").font_size,
+                px,
+                "{value}"
+            );
+            assert_eq!(
+                cs_of(&html, "font {font-size:15px}", |e| e.tag == "font").font_size,
+                15.
+            );
+        }
+    }
+
+    #[test]
     fn mask_shorthand_extracts_url_and_size() {
         // `mask: url(...) no-repeat center / contain` → url + Contain size, parsing past the rest.
         let cs = cs_of(

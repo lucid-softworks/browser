@@ -1004,7 +1004,7 @@ fn set_grid_end(slot: &mut Option<GridPlacement>, val: &str) {
 /// - `width`/`height` (`N` px or `N%`) on `table`/`td`/`th` → `width`/`height` (px only; `%` is
 ///   mapped to a `%` string which the length parser drops — a documented gap for table/cell `%`).
 ///   `<img>` width/height are handled in the replaced-element path, so they are NOT emitted here.
-/// - `<font color>` → `color`; `<font size>` is skipped (the legacy 1–7 scale is awkward) — gap.
+/// - `<font color>` → `color`; `<font size>` → absolute CSS font-size keyword.
 pub(crate) fn presentational_hints(
     doc: &dom::Document,
     node_id: dom::NodeId,
@@ -1127,11 +1127,39 @@ pub(crate) fn presentational_hints(
             if let Some(c) = attr("color") {
                 out.push(("color".into(), c));
             }
+            if let Some(size) = attr("size").as_deref().and_then(legacy_font_size) {
+                out.push(("font-size".into(), size.into()));
+            }
             // `size` (the legacy 1..7 / relative scale) is intentionally skipped.
         }
         _ => {}
     }
     out
+}
+
+/// Signed HTML font sizes are offsets from size 3, independent of the parent.
+fn legacy_font_size(value: &str) -> Option<&'static str> {
+    let (base, sign, digits) = match value.as_bytes().first()? {
+        b'+' => (3, 1, &value[1..]),
+        b'-' => (3, -1, &value[1..]),
+        _ => (0, 1, value),
+    };
+    let mut digits = digits.bytes().take_while(u8::is_ascii_digit).peekable();
+    digits.peek()?;
+    // Once at the upper bound further digits cannot change the clamped result.
+    let number = digits.fold(0, |n, digit| (10 * n + i32::from(digit - b'0')).min(7));
+    let index = (base + sign * number).clamp(1, 7) - 1;
+    Some(
+        [
+            "x-small",
+            "small",
+            "medium",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+        ][index as usize],
+    )
 }
 
 /// Walk up from `node_id` to the nearest ancestor `<table>` element, returning its element data
