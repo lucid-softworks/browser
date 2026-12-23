@@ -682,6 +682,47 @@
     var dy = (x && typeof x === "object") ? x.top : y;
     try { __scrollSet((Number(globalThis.scrollY) || 0) + (Number(dy) || 0)); } catch (e) {}
   };
+  // CSSOM View alignment in the horizontal writing mode. For "nearest", an
+  // oversized target that spans both edges is already as visible as possible.
+  function revealDelta(start, size, edge, extent, align) {
+    var first = start - edge, last = first + size - extent;
+    if (align === "center") { return (first + last) / 2; }
+    if (align === "end") { return last; }
+    if (align !== "nearest") { return first; }
+    if (first < 0 && last < 0) { return Math.max(first, last); }
+    if (first > 0 && last > 0) { return Math.min(first, last); }
+    return 0;
+  }
+  function scrollElementIntoView(options) {
+    if (!this.isConnected || !this.getClientRects().length) { return; }
+    var block = options === false ? "end" : (options && options.block) || "start";
+    var inline = (options && options.inline) || "nearest";
+    var rect = this.getBoundingClientRect(), x = rect.left, y = rect.top;
+    // Rectangles are updated at paint. Carry the actual clamped movement up
+    // the ancestor chain so outer containers align the newly revealed box.
+    for (var el = this; el && el !== document.documentElement; el = el.parentElement) {
+      var style = getComputedStyle(el);
+      if (el !== this && el !== document.body) {
+        var scrollX = /^(auto|scroll|hidden)$/.test(style.overflowX || style.overflow);
+        var scrollY = /^(auto|scroll|hidden)$/.test(style.overflowY || style.overflow);
+        if (scrollX || scrollY) {
+          var port = el.getBoundingClientRect(), left = el.scrollLeft, top = el.scrollTop;
+          var dx = scrollX ? revealDelta(x, rect.width, port.left + el.clientLeft, el.clientWidth, inline) : 0;
+          var dy = scrollY ? revealDelta(y, rect.height, port.top + el.clientTop, el.clientHeight, block) : 0;
+          if (dx || dy) {
+            el.scrollTo(left + dx, top + dy);
+            x -= el.scrollLeft - left;
+            y -= el.scrollTop - top;
+          }
+          if (options && options.container === "nearest") { return; }
+        }
+      }
+      if (style.position === "fixed") { return; }
+    }
+    var delta = revealDelta(y, rect.height, 0, globalThis.innerHeight, block);
+    if (delta) { globalThis.scrollBy(0, delta); }
+  }
+
   globalThis.moveTo = fn; globalThis.moveBy = fn; globalThis.resizeTo = fn; globalThis.resizeBy = fn;
   globalThis.focus = fn; globalThis.blur = fn; globalThis.print = fn;
   if (typeof globalThis.open !== "function") { globalThis.open = function () { return null; }; }
@@ -6626,7 +6667,7 @@
         });
       }
     }
-    if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", function () { try { __scrollIntoView(this.__node); } catch (e) {} }); }
+    if (typeof el.scrollIntoView !== "function") { def(el, "scrollIntoView", scrollElementIntoView); }
     if (typeof el.focus !== "function") { def(el, "focus", fn); }
     if (typeof el.blur !== "function") { def(el, "blur", fn); }
     if (typeof el.click !== "function") {

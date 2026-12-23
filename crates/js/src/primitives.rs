@@ -667,22 +667,6 @@ pub(crate) fn prim_focused_node(_scope: &mut Ctx, _args: NativeArgs, rv: &mut Na
     rv.set_double(focused_node().map_or(-1.0, |id| id as f64));
 }
 
-/// `__scrollIntoView(id)` — request a scroll so node `id`'s top is near the viewport top.
-pub(crate) fn prim_scroll_into_view(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let id = args.get(0).number_value(scope).unwrap_or(-1.0);
-    if !id.is_finite() || id < 0.0 {
-        return;
-    }
-    let target = host_state(scope)
-        .layout_rects
-        .borrow()
-        .get(&(id as usize))
-        .map(|&(_, y, _, _)| (y - 8.0).max(0.0)); // small margin above the element
-    if let Some(t) = target {
-        set_pending_scroll(t.round());
-    }
-}
-
 /// Fill bytes using the platform CSPRNG; never substitute predictable randomness.
 pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), getrandom::Error> {
     getrandom::fill(buf)
@@ -2371,7 +2355,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__scrollSet", prim_scroll_set);
     set_fn(scope, global, "__navigate", prim_navigate);
     set_fn(scope, global, "__focusedNode", prim_focused_node);
-    set_fn(scope, global, "__scrollIntoView", prim_scroll_into_view);
     set_fn(scope, global, "__appendChild", prim_append_child);
     set_fn(scope, global, "__insertBefore", prim_insert_before);
     set_fn(scope, global, "__removeChild", prim_remove_child);
