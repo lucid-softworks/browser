@@ -1128,10 +1128,12 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     let client_box = node.and_then(|n| {
         rect.map(|(_, _, w, h)| {
             with_cascade_map(&state, |_doc, map| {
-                map.get(&n).map_or((w, h), |cs| {
+                map.get(&n).map_or((w, h, 0., 0.), |cs| {
                     (
                         (w - cs.border.left - cs.border.right).max(0.0).round(),
                         (h - cs.border.top - cs.border.bottom).max(0.0).round(),
+                        cs.border.left,
+                        cs.border.top,
                     )
                 })
             })
@@ -1181,6 +1183,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             }
         })
         .unwrap_or(false);
+    let (client_w, client_h, client_left, client_top) = client_box.unwrap_or((w, h, 0., 0.));
     let (sw, sh) = if is_root {
         // Viewport width ≈ the root border-box width here; full document height for scrollHeight.
         (w, state.doc_height.get().max(h))
@@ -1188,8 +1191,11 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         // Count a clipping box itself, then propagate only the axes on which
         // its descendants can still contribute to the owner's scrolling area.
         let rects = state.layout_rects.borrow();
-        let mut right = ax + client_box.map(|v| v.0).unwrap_or(w);
-        let mut bottom = ay + client_box.map(|v| v.1).unwrap_or(h);
+        // The scrolling area starts at the padding edge, inside the owner's borders.
+        let left = ax + client_left;
+        let top = ay + client_top;
+        let mut right = left + client_w;
+        let mut bottom = top + client_h;
         if let Some(owner) = node {
             // Undo only this owner's visual translation. Pending JS writes have
             // not moved the rects yet, and outer offsets cancel against ax/ay.
@@ -1228,7 +1234,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 }
             });
         }
-        ((right - ax).max(w), (bottom - ay).max(h))
+        (right - left, bottom - top)
     };
     // `offsetTop`/`offsetLeft` are relative to the offsetParent — the nearest positioned ancestor
     // (per CSSOM-View): subtract its border-box origin and its top/left border widths
@@ -1272,13 +1278,6 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             }
         })
     };
-    let (client_left, client_top) = node.filter(|_| rect.is_some()).map_or((0.0, 0.0), |n| {
-        with_cascade_map(&state, |_doc, map| {
-            map.get(&n).map_or((0.0, 0.0), |cs| {
-                (cs.border.left.round(), cs.border.top.round())
-            })
-        })
-    });
     let obj = Value::Obj(scope.new_object());
     let mut put = |k: &str, v: f32| {
         let key = k;
@@ -1292,14 +1291,14 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     let (cw, ch) = if is_root {
         (w, h)
     } else {
-        client_box.unwrap_or((w, h))
+        (client_w, client_h)
     };
     put("ow", w);
     put("oh", h);
     put("cw", cw);
     put("ch", ch);
-    put("cl", client_left);
-    put("ct", client_top);
+    put("cl", client_left.round());
+    put("ct", client_top.round());
     put("ot", ot);
     put("ol", ol);
     put("sw", sw.round());

@@ -9087,6 +9087,37 @@ mod tests {
     }
 
     #[test]
+    fn scroll_ranges_exclude_owner_borders_on_both_axes() {
+        let doc = html::parse(
+            r#"<body>
+            <div id="box" style="overflow:auto;width:100px;height:50px;border:10px solid">
+              <div id="child" style="width:100px;height:50px"></div>
+            </div></body>"#,
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const box = document.getElementById("box"), child = document.getElementById("child");
+            function measure() {
+                box.scrollTo(500, 500);
+                return [box.scrollWidth, box.scrollHeight, box.scrollLeft, box.scrollTop].join();
+            }
+            const fit = measure();
+            child.style.width = "160px";
+            child.style.height = "90px";
+            fit + "|" + measure()
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("100,50,0,0|160,90,60,40"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn client_border_offsets_are_numeric_for_html_and_svg() {
         let doc = html::parse("<body><div style='border-left:3px solid; border-top:5px solid'>x</div><svg><rect width='20' height='20'/></svg></body>");
         let (_, out) = run_with_dom(
