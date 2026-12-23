@@ -350,6 +350,36 @@ mod tests {
     }
 
     #[test]
+    fn title_inside_body_is_metadata_by_default() {
+        let mut e = load_rendered(
+            "<body><header><title>Page name</title></header><h1>Visible</h1></body>",
+            "browser_title_in_header.html",
+            390,
+            844,
+        );
+        assert_eq!(e.console_eval("document.body.innerText"), "Visible");
+        assert_eq!(e.console_eval("document.title"), "Page name");
+        assert_eq!(
+            e.console_eval("document.body.textContent"),
+            "Page nameVisible"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('title')).display"),
+            "none"
+        );
+        e.console_eval("document.querySelector('title').style.display = 'block'");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.body.innerText"),
+            "Page name\nVisible"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('title').offsetHeight > 0"),
+            "true"
+        );
+    }
+
+    #[test]
     fn body_style_source_is_hidden_until_displayed() {
         let mut e = load_rendered(
             "<body><style id='rules'>p{color:red}</style><p>Visible</p></body>",

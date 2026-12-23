@@ -1652,7 +1652,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         // override.
         "html { color: {TEXT}; font-size: 16px }
          body { color: {TEXT}; font-size: 16px }
-         script, style { display: none }
+         script, style, title { display: none }
          h1 { font-size: 32px; font-weight: bold; display: block; margin: 0.67em 0 }
          h2 { font-size: 26px; font-weight: bold; display: block; margin: 0.83em 0 }
          h3 { font-size: 20px; font-weight: bold; display: block; margin: 1em 0 }
