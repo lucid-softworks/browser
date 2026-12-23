@@ -647,9 +647,6 @@ impl Engine {
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
-            // Inline <svg> is a replaced element too: its intrinsic size is its width/height attrs
-            // (or its viewBox w/h, else 300x150). The engine rasterizes the SVG subtree to a bitmap.
-            collect_svg_intrinsics(d, &mut intrinsic_sizes);
             let (computed, root_scheme_dark) =
                 style::cascade_with_root_scheme(d, styles, self.is_dark);
             let mut root = layout::layout_document(

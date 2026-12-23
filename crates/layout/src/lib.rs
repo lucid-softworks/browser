@@ -17,6 +17,7 @@ mod inline;
 mod intrinsic;
 mod linebreak;
 mod sizing;
+pub mod svg;
 mod table;
 mod text_units;
 mod types;

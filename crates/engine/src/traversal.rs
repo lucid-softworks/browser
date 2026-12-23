@@ -561,7 +561,6 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, img)| (id, (img.w as f32, img.h as f32)))
         .collect();
     collect_canvas_intrinsics(doc, &mut intrinsic_sizes);
-    collect_svg_intrinsics(doc, &mut intrinsic_sizes);
     let (computed, _root_scheme_dark) = style::cascade_with_root_scheme(doc, styles, is_dark);
     let mut root =
         layout::layout_document(doc, &computed, vw, vh, &measurer, &intrinsic_sizes, None);
@@ -985,23 +984,6 @@ pub(crate) fn collect_canvas_intrinsics(
                     .and_then(|v| v.trim().parse::<f32>().ok())
                     .unwrap_or(150.0);
                 out.insert(id, (w.max(1.0), h.max(1.0)));
-            }
-        }
-    }
-}
-
-/// Seed `out` with the intrinsic size of every inline `<svg>` element: its `width`/`height` attrs,
-/// else its `viewBox` width/height, else the spec default 300×150. Layout treats `<svg>` as a
-/// replaced element and uses this for sizing (the same way an `<img>`'s decoded size is used).
-pub(crate) fn collect_svg_intrinsics(
-    doc: &dom::Document,
-    out: &mut HashMap<dom::NodeId, (f32, f32)>,
-) {
-    for i in 0..doc.len() {
-        let id = dom::NodeId(i);
-        if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag.eq_ignore_ascii_case("svg") {
-                out.insert(id, svg::intrinsic_size(e));
             }
         }
     }
