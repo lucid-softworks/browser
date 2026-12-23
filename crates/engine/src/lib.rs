@@ -695,6 +695,34 @@ mod tests {
     }
 
     #[test]
+    fn element_scroll_ranges_survive_repeated_writes_and_paint() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+          <div id="box" style="width:100px;height:50px;overflow:auto">
+            <div id="child" style="width:180px;height:150px"></div>
+          </div></body>"#,
+            "browser_scroll_ranges.html",
+            300,
+            200,
+        );
+        let metrics = "[box.scrollLeft,box.scrollTop,box.scrollWidth,box.scrollHeight].join()";
+        assert_eq!(
+            e.console_eval(&format!(
+                "box.scrollTo(999,999);box.scrollTo(999,999);{metrics}"
+            )),
+            "80,100,180,150"
+        );
+        e.render();
+        assert_eq!(e.console_eval(metrics), "80,100,180,150");
+        assert_eq!(
+            e.console_eval(&format!("child.style.height='70px';{metrics}")),
+            "80,20,180,70"
+        );
+        e.render();
+        assert_eq!(e.console_eval(metrics), "80,20,180,70");
+    }
+
+    #[test]
     fn nested_scroll_container_clamps_and_translates_content() {
         let html = r#"<html><body style="margin:0">
           <div id="box" style="width:100px;height:50px;overflow:auto">

@@ -1001,6 +1001,11 @@ impl Engine {
         let doc_height_css = cache.content_h * inv;
         session.set_layout_rects(js::LayoutSnapshot {
             rects: list,
+            applied_scroll: self
+                .element_scroll_offsets
+                .iter()
+                .map(|(id, &(x, y))| (id.0, (x * inv, y * inv)))
+                .collect(),
             naturals,
             insets: inset_list,
             margins: margin_list,

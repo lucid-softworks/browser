@@ -585,6 +585,7 @@ pub(crate) fn compute_initial_rects(
         .collect();
     Some(js::LayoutSnapshot {
         rects: rect_list,
+        applied_scroll: HashMap::new(),
         naturals,
         insets: inset_list,
         margins: margin_list,

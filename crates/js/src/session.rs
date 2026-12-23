@@ -3,6 +3,8 @@ use crate::*;
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
     pub hit_regions: layout::HitRegions,
+    /// Element translations already applied to descendant rects, in CSS pixels.
+    pub applied_scroll: HashMap<usize, (f32, f32)>,
     /// `(node_id, x, y, width, height)` per laid-out node, CSS px, document-absolute.
     pub rects: Vec<(usize, f32, f32, f32, f32)>,
     /// `(node_id, natural_width, natural_height)` per decoded `<img>`, CSS px. Backs
@@ -22,6 +24,7 @@ pub struct LayoutSnapshot {
 impl LayoutSnapshot {
     fn install(self, state: &HostState) {
         *state.hit_regions.borrow_mut() = self.hit_regions;
+        *state.applied_scroll.borrow_mut() = self.applied_scroll;
         {
             let mut map = state.layout_rects.borrow_mut();
             map.clear();

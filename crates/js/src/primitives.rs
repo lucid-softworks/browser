@@ -1207,6 +1207,14 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         let mut right = ax + client_box.map(|v| v.0).unwrap_or(w);
         let mut bottom = ay + client_box.map(|v| v.1).unwrap_or(h);
         if let Some(owner) = node {
+            // Undo only this owner's visual translation. Pending JS writes have
+            // not moved the rects yet, and outer offsets cancel against ax/ay.
+            let (dx, dy) = state
+                .applied_scroll
+                .borrow()
+                .get(&owner.0)
+                .copied()
+                .unwrap_or_default();
             with_cascade_map(&state, |doc, map| {
                 let mut pending = vec![(owner, true, true)];
                 while let Some((parent, x, y)) = pending.pop() {
@@ -1214,10 +1222,10 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                         let mut axes = (x, y);
                         if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
                             if x {
-                                right = right.max(rx + rw);
+                                right = right.max(rx + rw + dx);
                             }
                             if y {
-                                bottom = bottom.max(ry + rh);
+                                bottom = bottom.max(ry + rh + dy);
                             }
                             if let Some(style) = map.get(&child) {
                                 let clips = |axis: &str| {
