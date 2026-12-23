@@ -324,6 +324,37 @@ mod tests {
     }
 
     #[test]
+    fn body_style_source_is_hidden_until_displayed() {
+        let mut e = load_rendered(
+            "<body><style id='rules'>p{color:red}</style><p>Visible</p></body>",
+            "browser_body_style_text.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("document.body.innerText"), "Visible");
+        assert_eq!(e.console_eval("rules.innerText"), "p{color:red}");
+        assert_eq!(
+            e.console_eval("document.body.textContent"),
+            "p{color:red}Visible"
+        );
+        assert_eq!(e.console_eval("getComputedStyle(rules).display"), "none");
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('p')).color"),
+            "rgb(255, 0, 0)"
+        );
+        e.console_eval("rules.style.display = 'block'");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.body.innerText"),
+            "p{color:red}\n\nVisible"
+        );
+        assert_eq!(
+            e.console_eval("rules.getBoundingClientRect().height > 0"),
+            "true"
+        );
+    }
+
+    #[test]
     fn animation_frames_progress_despite_a_live_timer_backlog() {
         let mut e = load_rendered(
             "<body><script>window.eventsSeen = []</script></body>",

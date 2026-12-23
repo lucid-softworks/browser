@@ -9,7 +9,7 @@ use std::collections::HashMap;
 pub(crate) fn is_non_rendered_tag(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),
-        "script" | "style" | "head" | "title" | "noscript" | "template" | "meta" | "link"
+        "script" | "head" | "title" | "noscript" | "template" | "meta" | "link"
     )
 }
 
