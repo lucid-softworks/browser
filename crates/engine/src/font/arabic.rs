@@ -84,6 +84,7 @@ mod tests {
             return;
         }
         let mut positions = Vec::new();
+        let mut ink = Vec::new();
         let text = "بَب";
         let painted = font
             .shape_run(
@@ -94,13 +95,16 @@ mod tests {
                 Some(&mut |x, y, g| {
                     assert!(g.coverage.iter().any(|a| *a != 0));
                     positions.push((x, y));
+                    ink.push(g.coverage);
                 }),
             )
             .unwrap();
         assert_eq!(font.shape_run(text, 24., 400., 0., None), Some(painted));
         assert_eq!(positions.len(), 3);
         assert!(positions[0].0 > positions[2].0, "{positions:?}");
-        assert!(painted < 2. * font.advance('ب', 24.));
+        // Initial and final beh have different outlines even when a monospace
+        // font gives both the same advance as the isolated letter.
+        assert!(ink[0] != ink[2], "expected distinct contextual forms");
         let spaced = font.shape_run(text, 24., 400., 1., None).unwrap();
         assert!((spaced - painted - 3.).abs() < 0.01);
     }
