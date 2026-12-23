@@ -4930,18 +4930,6 @@
     canon(document);
   } catch (e) {}
 
-  function nodeContains(root, other) {
-    if (other == null) { return false; }
-    if (other === root) { return true; }
-    var rootId = root && root.__node;
-    var cur = other && other.__node;
-    if (typeof rootId !== "number" || typeof cur !== "number") { return false; }
-    while (cur >= 0) {
-      if (cur === rootId) { return true; }
-      cur = __parent(cur);
-    }
-    return false;
-  }
   // Look up the canonical wrapper for a node id, if one was already created (createElement / a prior
   // lookup). Returns null if the node was never wrapped. Lets out-of-scope code resolve a node id.
   def(globalThis, "__nodeById", function (id) { return __cachedNode(id) || null; });
@@ -7159,7 +7147,6 @@
       Object.defineProperty(doc, "nextSibling", { get: function () { return null; }, configurable: true, enumerable: true });
       Object.defineProperty(doc, "ownerDocument", { get: function () { return null; }, configurable: true, enumerable: true });
       Object.defineProperty(doc, "isConnected", { get: function () { return true; }, configurable: true, enumerable: true });
-      def(doc, "contains", function (other) { return nodeContains(doc, other); });
       def(doc, "isSameNode", function (other) { return other === doc; });
       def(doc, "isEqualNode", function (other) { return globalThis.__nodesEqual(doc, other); });
       def(doc, "normalize", function () { globalThis.__normalizeNode(docId); });
@@ -7496,9 +7483,6 @@
         return out;
       }, true);
     });
-  }
-  if (typeof document.contains !== "function") {
-    def(document, "contains", function (node) { return nodeContains(document, node); });
   }
   if (typeof document.isConnected === "undefined") { Object.defineProperty(document, "isConnected", { get: function () { return true; }, configurable: true, enumerable: true }); }
   if (typeof document.isSameNode !== "function") { def(document, "isSameNode", function (other) { return other === document; }); }
@@ -9115,27 +9099,46 @@
   // WebIDL accessor functions must be named "get <attr>" / "set <attr>" (idlharness checks .name).
   function __named(n, f) { try { Object.defineProperty(f, "name", { value: n, writable: false, enumerable: false, configurable: true }); } catch (e) {} return f; }
   var NodeCtor = defClass("Node");
-  // Walk the native tree so a library can safely capture this method before patching
-  // parentNode. The arena keeps shadow roots under their hosts for layout.
-  def(NodeCtor.prototype, "getRootNode", function getRootNode() {
-    if (!(this instanceof NodeCtor)) { throw new TypeError("Illegal invocation"); }
-    var options = arguments[0], composed = options && options.composed;
-    var id = this.__node;
-    if (typeof id !== "number") { return this; }
-    while (true) {
-      if (!composed && globalThis.__shadowRootIds && globalThis.__shadowRootIds[id]) {
-        return __nodeFor(id);
-      }
-      var parent = __parent(id);
-      if (parent < 0) { return __nodeFor(id); }
-      // Template children live under their host in the arena, but their logical
-      // root is the content fragment even when composed traversal is requested.
-      if (__tag(parent) === "template") {
-        var content = __nodeFor(parent).content;
-        if (content) { return content; }
-      }
-      id = parent;
+  // Walk the native tree so libraries can capture these methods before patching
+  // parentNode. The arena keeps shadow roots and template contents under their hosts.
+  function treeParent(id, composed) {
+    if (!composed && globalThis.__shadowRootIds && globalThis.__shadowRootIds[id]) { return -1; }
+    var parent = __parent(id);
+    if (parent >= 0 && __tag(parent) === "template") {
+      var content = __nodeFor(parent).content;
+      if (content) { return content.__node; }
     }
+    return parent;
+  }
+  function treeRoot(node, composed) {
+    var id = node.__node;
+    if (typeof id !== "number") { return node; }
+    for (var p = treeParent(id, composed); p >= 0; p = treeParent(id, composed)) { id = p; }
+    return __nodeFor(id);
+  }
+  // Upgrades and polyfills can replace a wrapper's prototype without changing its
+  // identity. Use the canonical wrapper for arena nodes, including across that change.
+  function isTreeNode(node) {
+    if (!node) { return false; }
+    var id = node.__node;
+    return typeof id === "number" ? __cachedNode(id) === node : node instanceof NodeCtor;
+  }
+  def(NodeCtor.prototype, "getRootNode", function getRootNode() {
+    if (!isTreeNode(this)) { throw new TypeError("Illegal invocation"); }
+    var options = arguments[0];
+    return treeRoot(this, options && options.composed);
+  });
+  def(NodeCtor.prototype, "contains", function contains(other) {
+    if (!isTreeNode(this)) { throw new TypeError("Illegal invocation"); }
+    if (!arguments.length || (other != null && !isTreeNode(other))) {
+      throw new TypeError("Expected a Node or null");
+    }
+    if (other == null || other === this) { return other === this; }
+    var root = this.__node;
+    for (var id = other.__node; id >= 0; id = treeParent(id, false)) {
+      if (id === root) { return true; }
+    }
+    return false;
   });
   // Node type constants live on both the constructor and the prototype, so `Node.ELEMENT_NODE` and
   // `someNode.ELEMENT_NODE` (instance access, used by WPT) both resolve.
@@ -11175,7 +11178,7 @@
       return element;
     });
     function __ceConnected(el) {
-      try { return !!(document.documentElement && document.documentElement.contains(el)); } catch (e) { return false; }
+      try { return treeRoot(el, true) === document; } catch (e) { return false; }
     }
     function __ceName(el) { return ((el && el.tagName) || "").toLowerCase(); }
     function __ceFireAttr(el, name, oldV, newV) {

@@ -630,22 +630,27 @@ mod tests {
             doc,
             vec![r#"
             const root = Node.prototype.getRootNode;
+            const contains = Node.prototype.contains;
             function check(ok, msg) { if (!ok) throw new Error(msg); }
             const host = document.querySelector("div");
             check(root.call(host) === document && document.getRootNode() === document, "connected");
+            check(contains.call(document, host) && !contains.call(host, null), "contains");
             const frag = document.createDocumentFragment();
             const text = frag.appendChild(document.createTextNode("text"));
             check(root.call(text) === frag, "fragment");
+            check(contains.call(frag, text) && contains.call(text, text), "inclusive");
             const outer = host.attachShadow({mode: "open"});
             const inner = outer.appendChild(document.createElement("div")).attachShadow({mode: "closed"});
             inner.appendChild(text);
             check(text.getRootNode() === inner && root.call(inner) === inner, "shadow");
+            check(inner.contains(text) && !outer.contains(text) && !host.contains(text), "shadow scope");
             check(root.call(text, {composed: true}) === document, "composed");
             host.remove();
             check(text.getRootNode({composed: true}) === host, "detached");
             const t = document.createElement("template");
             t.innerHTML = "<span></span>";
             check(t.content.firstChild.getRootNode({composed:true}) === t.content, "template");
+            check(t.content.contains(t.content.firstChild) && !t.contains(t.content.firstChild), "template scope");
             let rejected = false;
             try { root.call({}); } catch (e) { rejected = e instanceof TypeError; }
             rejected
