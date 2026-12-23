@@ -1021,12 +1021,17 @@
     "onclick", "ondblclick", "onmousedown", "onmouseup", "onmousemove",
     "onmouseover", "onmouseout", "onmouseenter", "onmouseleave", "oncontextmenu",
     "onpointerdown", "onpointerup", "onpointermove", "onpointerover", "onpointerout",
-    "ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel", "onwheel",
+    "onwheel",
     "onfocus", "onblur", "onfocusin", "onfocusout", "onsubmit",
     "onanimationstart", "onanimationend", "onanimationiteration", "ontransitionend",
     "onwebkitanimationstart", "onwebkitanimationend", "onwebkitanimationiteration",
     "onwebkittransitionend"
   ];
+  // Sites use the presence of these handlers to detect a touchscreen.
+  // TouchEvent and addEventListener remain available on pointer-only desktops.
+  if (globalThis.navigator.maxTouchPoints > 0) {
+    __eventHandlerProps.push("ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel");
+  }
   var __eventTypeToHandlerProp = {
     webkitAnimationStart: "onwebkitanimationstart",
     webkitAnimationEnd: "onwebkitanimationend",
