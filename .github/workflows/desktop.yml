@@ -40,27 +40,26 @@ jobs:
         startsWith(github.head_ref, 'release-plz-') &&
         github.event.pull_request.user.login == 'lumen-releases[bot]')
     name: Desktop (${{ matrix.platform }})
-    strategy: &platforms
+    strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - &linux
+            os: ubuntu-latest
             platform: linux
             binary: browser
-          - os: windows-latest
+          - &windows
+            os: windows-latest
             platform: windows
             binary: browser.exe
-          # Tagged releases reuse this matrix and stay on GitHub-hosted macOS.
-          - os: ${{ github.ref_type == 'tag' && 'macos-15' || 'pulsar-macos' }}
+          # Tagged releases stay on GitHub-hosted macOS.
+          - &macos-arm64
+            os: ${{ github.ref_type == 'tag' && 'macos-15' || 'pulsar-macos' }}
             platform: macos-arm64
             arch: arm64
             binary: browser
-          - os: macos-15-intel
-            platform: macos-x86_64
-            arch: x86_64
-            binary: browser
     runs-on: ${{ matrix.os }}
-    steps:
+    steps: &desktop-tests
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - &toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -109,10 +108,27 @@ jobs:
         with:
           label: desktop-test-${{ matrix.platform }}
 
+  test-intel:
+    if: github.event_name != 'pull_request'
+    name: Desktop (${{ matrix.platform }})
+    strategy:
+      matrix:
+        include:
+          - &macos-intel
+            os: macos-15-intel
+            platform: macos-x86_64
+            arch: x86_64
+            binary: browser
+    runs-on: ${{ matrix.os }}
+    steps: *desktop-tests
+
   package:
     if: github.event_name != 'pull_request'
     name: Package desktop (${{ matrix.platform }})
-    strategy: *platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [*linux, *windows, *macos-arm64, *macos-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
