@@ -57,13 +57,14 @@ impl layout::TextMeasurer for PageMeasurer {
 /// searched first in reverse paint order so the deepest / topmost box wins; a box's own border box is
 /// its hit area.
 pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<dom::NodeId> {
+    let target = b.node.filter(|_| !b.style.pointer_events_none);
     // A clipping box prevents descendants outside its padding box from receiving pointer input.
     if b.style.clips_overflow {
         let r = b.dimensions.padding_box();
         if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
             let own = b.dimensions.border_box();
             return (x >= own.x && x < own.x + own.width && y >= own.y && y < own.y + own.height)
-                .then_some(b.node)
+                .then_some(target)
                 .flatten();
         }
     }
@@ -77,7 +78,7 @@ pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<d
     let r = b.dimensions.border_box();
     let inside = x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
     if inside {
-        b.node
+        target
     } else {
         None
     }

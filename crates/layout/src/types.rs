@@ -107,6 +107,8 @@ pub struct PaintStyle {
     /// inherits, descendants are `false` too unless one opts back in with `visibility: visible` —
     /// so the painter still recurses into children rather than culling the subtree.
     pub visible: bool,
+    /// Skip this box in pointer hit tests. Descendants may opt back in.
+    pub pointer_events_none: bool,
     /// A visited link in forced colors mode: the painter maps its LinkText to VisitedText (kept out
     /// of the computed style so getComputedStyle can't leak visited state).
     pub visited_link: bool,
@@ -178,6 +180,7 @@ impl Default for PaintStyle {
             word_break: style::WordBreak::Normal,
             opacity: 1.0,
             visible: true,
+            pointer_events_none: false,
             visited_link: false,
             display_block: false,
             clips_overflow: false,
