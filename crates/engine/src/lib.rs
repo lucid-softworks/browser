@@ -1543,6 +1543,62 @@ mod tests {
     }
 
     #[test]
+    fn tab_order_cancellation_and_reverse_traversal() {
+        let mut e = load_rendered(
+            r#"<body><a href="/" id="last">Last</a><input tabindex="-1">
+            <button id="second" tabindex="2">Second</button>
+            <button id="first" tabindex="1">First</button>
+            <script>document.addEventListener('keydown',e=>e.preventDefault(),{once:true})</script>"#,
+            "browser_reverse_tab.html",
+            390,
+            200,
+        );
+        assert!(e.dispatch_tab(false));
+        assert_eq!(e.console_eval("document.activeElement.localName"), "body");
+        for (backward, expected) in [
+            (false, "first"),
+            (false, "second"),
+            (false, "last"),
+            (true, "second"),
+            (true, "first"),
+        ] {
+            assert!(e.dispatch_tab(backward));
+            assert_eq!(e.console_eval("document.activeElement.id"), expected);
+        }
+        assert!(!e.dispatch_tab(true));
+        assert_eq!(e.console_eval("document.activeElement.localName"), "body");
+        assert!(e.dispatch_tab(true));
+        assert_eq!(e.console_eval("document.activeElement.id"), "last");
+        assert!(!e.dispatch_tab(false));
+    }
+
+    #[test]
+    fn tab_from_body_focuses_link_and_enter_uses_click_activation() {
+        let mut e = load_rendered(
+            r#"<body><a>placeholder</a><button disabled>skip</button>
+            <a hidden href="/hidden">hidden</a><div inert><input></div>
+            <div style="height:500px"></div><a id="learn" href="https://iana.org/help/example-domains">Learn more</a>
+            <script>var events=[];for(const name of ["keydown","keyup","click"])document.addEventListener(name,e=>events.push(name+":"+e.target.localName))</script>"#,
+            "browser_tab_to_link.html",
+            390,
+            200,
+        );
+        assert!(e.dispatch_key("Tab", "Tab"));
+        assert_eq!(e.console_eval("document.activeElement.id"), "learn");
+        assert_eq!(e.console_eval("events.join()"), "keydown:body,keyup:a");
+        e.render();
+        assert!(e.scroll_y > 0.);
+        e.console_eval("learn.addEventListener('click',e=>e.preventDefault(),{once:true})");
+        assert!(e.dispatch_key("Enter", "Enter"));
+        assert!(e.take_navigation_request().is_none());
+        assert!(e.dispatch_key("Enter", "Enter"));
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://iana.org/help/example-domains".into(), false))
+        );
+    }
+
+    #[test]
     fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><script>

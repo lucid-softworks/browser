@@ -243,6 +243,9 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
         }
         for event in events {
             match event {
+                Event::LeavePage if index == state.active && tx.focused() == Some("page") => {
+                    tx.focus("address", true);
+                }
                 Event::Clipboard(value) => tx.copy(value),
                 Event::Select(hit) if index == state.active => state.select = Some(hit),
                 Event::Console { document_id, line } => tab.record_console(document_id, line),
@@ -565,6 +568,12 @@ fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts(state, event, tx) {
+        return true;
+    }
+    if matches!(event.key, Key::Tab) && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt {
+        state.send(Command::Tab {
+            backward: event.mods.shift,
+        });
         return true;
     }
     if event.is_command('c') {
