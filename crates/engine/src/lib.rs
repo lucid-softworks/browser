@@ -667,41 +667,6 @@ mod tests {
     }
 
     #[test]
-    fn clipped_descendants_do_not_extend_ancestor_scroll_ranges() {
-        for (overflow, width, height) in [
-            ("hidden", 150, 150),
-            ("auto", 150, 150),
-            ("scroll", 150, 150),
-            ("visible", 300, 300),
-            ("visible clip", 300, 150),
-            ("clip visible", 150, 300),
-        ] {
-            let html = format!(
-                r#"<html><body style="margin:0">
-              <div id="outer" style="width:50px;height:50px;overflow:auto">
-                <div style="width:150px;height:150px;overflow:{overflow}">
-                  <div style="width:300px;height:300px"></div>
-                </div>
-              </div>
-            </body></html>"#
-            );
-            let mut e = load_rendered(&html, "browser_clipped_scroll.html", 400, 400);
-            assert_eq!(
-                e.console_eval("outer.scrollWidth+','+outer.scrollHeight"),
-                format!("{width},{height}"),
-                "{overflow}"
-            );
-            e.console_eval("outer.scrollTo(80,80)");
-            e.render();
-            assert_eq!(
-                e.console_eval("outer.scrollTo(999,999); outer.scrollLeft+','+outer.scrollTop"),
-                format!("{},{}", width - 50, height - 50),
-                "{overflow}"
-            );
-        }
-    }
-
-    #[test]
     fn nested_scroll_container_clamps_and_translates_content() {
         let html = r#"<html><body style="margin:0">
           <div id="box" style="width:100px;height:50px;overflow:auto">
@@ -745,6 +710,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clipped_descendants_do_not_extend_ancestor_scroll_ranges() {
+        for (overflow, width, height) in [
+            ("hidden", 150, 150),
+            ("auto", 150, 150),
+            ("scroll", 150, 150),
+            ("visible", 300, 300),
+            ("visible clip", 300, 150),
+            ("clip visible", 150, 300),
+        ] {
+            let html = format!(
+                r#"<html><body style="margin:0">
+              <div id="outer" style="width:50px;height:50px;overflow:auto">
+                <div style="width:150px;height:150px;overflow:{overflow}">
+                  <div style="width:300px;height:300px"></div>
+                </div>
+              </div>
+            </body></html>"#
+            );
+            let mut e = load_rendered(&html, "browser_clipped_scroll.html", 400, 400);
+            assert_eq!(
+                e.console_eval("outer.scrollWidth+','+outer.scrollHeight"),
+                format!("{width},{height}"),
+                "{overflow}"
+            );
+            e.console_eval("outer.scrollTo(80,80)");
+            e.render();
+            assert_eq!(
+                e.console_eval("outer.scrollTo(999,999); outer.scrollLeft+','+outer.scrollTop"),
+                format!("{},{}", width - 50, height - 50),
+                "{overflow}"
+            );
+        }
     }
 
     #[test]
