@@ -324,6 +324,21 @@ mod tests {
     }
 
     #[test]
+    fn location_reload_requests_current_url_without_appending_history() {
+        let mut e = load_rendered(
+            "<body><script>window.ready = true</script></body>",
+            "browser_location_reload.html",
+            320,
+            200,
+        );
+        let url = e.console_eval("location.href");
+        assert_eq!(e.take_navigation_request(), None);
+        assert_eq!(e.console_eval("location.reload(); location.href"), url);
+        assert_eq!(e.take_navigation_request(), Some((url, true)));
+        assert_eq!(e.take_navigation_request(), None);
+    }
+
+    #[test]
     fn fragment_navigation_compares_normalized_urls() {
         assert!(Engine::is_fragment_navigation(
             r"file://C:\Users\runneradmin\Temp\page.html",

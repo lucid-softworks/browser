@@ -503,7 +503,8 @@
   var location = {
     assign: function (url) { __setLocationHref(url); },
     replace: function (url) { __setLocationHref(url, true); },
-    reload: fn,
+    // Reload the current document through the host without adding a history entry.
+    reload: function () { __setLocationHref(locationState.href, true); },
     toString: function () { return locationState.href; }
   };
   __syncLocation(parts);
