@@ -452,6 +452,17 @@ impl Session {
         (doc, console)
     }
 
+    /// Active end of a text control's selection, in UTF-16 code units.
+    /// Inspect the existing wrapper without running another event-loop turn.
+    pub fn caret_offset(&self, id: dom::NodeId) -> Option<usize> {
+        self.inspect(&format!(
+            "((el) => el && (el.selectionDirection === 'backward' ? el.selectionStart : el.selectionEnd))(__cachedNode({}))",
+            id.0
+        ))
+        .parse()
+        .ok()
+    }
+
     /// Return the JSON list of currently-observed IntersectionObserver / ResizeObserver targets
     /// (`[{kind:"io"|"ro", observerId, nodeId}, ...]`). Empty `[]` when no such observers exist —
     /// the engine uses this to skip geometry work entirely on pages without observers.

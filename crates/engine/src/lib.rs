@@ -2073,6 +2073,43 @@ mod tests {
     }
 
     #[test]
+    fn focused_input_caret_tracks_selection_without_moving_value_text() {
+        fn geometry(e: &mut Engine, start: usize, end: usize, direction: &str) -> (f32, f32, f32) {
+            e.console_eval(&format!(
+                "field.setSelectionRange({start},{end},'{direction}')"
+            ));
+            e.render();
+            let mut boxes = vec![&e.layout_cache.as_ref().unwrap().root];
+            let mut caret = None;
+            let mut value = None;
+            while let Some(b) = boxes.pop() {
+                match &b.content {
+                    layout::BoxContent::Caret => caret = Some(b.dimensions.content.x),
+                    layout::BoxContent::Text(t) if t == "axb" => value = Some(b.dimensions.content),
+                    _ => {}
+                }
+                boxes.extend(&b.children);
+            }
+            let text = value.unwrap();
+            (caret.unwrap(), text.x, text.width)
+        }
+        let mut e = load_rendered(
+            r#"<body><input id="field" type="search" value="axb"><script>field.focus()</script></body>"#,
+            "browser_search_caret.html",
+            320,
+            180,
+        );
+        let (first, x, width) = geometry(&mut e, 0, 0, "none");
+        let (middle, mx, mw) = geometry(&mut e, 2, 2, "none");
+        let (last, lx, lw) = geometry(&mut e, 3, 3, "none");
+        assert_eq!((mx, mw), (x, width));
+        assert_eq!((lx, lw), (x, width));
+        assert_eq!(first, x);
+        assert!(first < middle && middle < last);
+        assert_eq!(geometry(&mut e, 2, 3, "backward").0, middle);
+    }
+
+    #[test]
     fn link_at_returns_resolved_url_for_anchor_text() {
         // A page with a single anchor. The engine needs a font to lay text out; if none is
         // available in this environment, skip (layout produces no text boxes).

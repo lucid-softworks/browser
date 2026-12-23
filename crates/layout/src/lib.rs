@@ -37,7 +37,7 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(64 * 1024, 1024 * 1024, f)
 }
 pub(crate) use flex::*;
-pub use geometry::{node_rects, HitRegions};
+pub use geometry::{node_rects, position_control_caret, HitRegions};
 pub(crate) use grid::*;
 pub(crate) use inline::*;
 pub(crate) use intrinsic::*;
@@ -4069,6 +4069,39 @@ mod tests {
             0,
             "unfocused input must not have a caret bar box"
         );
+    }
+
+    #[test]
+    fn password_caret_maps_utf16_offsets_to_masked_characters() {
+        let mut doc = dom::Document::new();
+        let input = doc.append_element(doc.root(), "input");
+        set_attr(&mut doc, input, "type", "password");
+        set_attr(&mut doc, input, "value", "a😀b");
+        let styles = HashMap::from([(input, style::ComputedStyle::default())]);
+        let mut root = layout_document(
+            &doc,
+            &styles,
+            400.0,
+            100.0,
+            &Stub,
+            &HashMap::new(),
+            Some(input),
+        );
+        let caret_x = |tree: &LayoutBox| {
+            find_box(tree, &|b| matches!(b.content, BoxContent::Caret))
+                .unwrap()
+                .dimensions
+                .content
+                .x
+        };
+        let end = caret_x(&root);
+        position_control_caret(&mut root, &doc, input, 0, &Stub);
+        let start = caret_x(&root);
+        // Three UTF-16 units represent the first two of the three bullets.
+        position_control_caret(&mut root, &doc, input, 3, &Stub);
+        assert!(end > start);
+        assert!((caret_x(&root) - start - (end - start) * 2.0 / 3.0).abs() < 0.01);
+        assert!(has_text(&root, "•••"));
     }
 
     #[test]
