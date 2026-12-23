@@ -3232,6 +3232,21 @@ mod tests {
     }
 
     #[test]
+    fn code_elements_default_to_monospace() {
+        for tag in ["pre", "code", "kbd", "samp", "tt", "textarea"] {
+            let html = format!("<{tag}>text</{tag}>");
+            let family = |css| cs_of(&html, css, |e| e.tag == tag).get_property("font-family");
+            assert_eq!(family(""), "monospace", "{tag}");
+            assert_eq!(family("* { font-family: serif }"), "serif", "{tag}");
+        }
+        let html = "<pre><span>text</span></pre>";
+        assert_eq!(
+            cs_of(html, "", |e| e.tag == "span").get_property("font-family"),
+            "monospace"
+        );
+    }
+
+    #[test]
     fn legacy_font_size_uses_a_clamped_absolute_scale() {
         for (value, px) in [
             ("1", 10.),
