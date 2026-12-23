@@ -1701,6 +1701,7 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "display" => match val.trim().to_ascii_lowercase().as_str() {
+            "inherit" => style.display = parent.display,
             "none" => style.display = Display::None,
             "block" => style.display = Display::Block,
             "inline" => style.display = Display::Inline,
