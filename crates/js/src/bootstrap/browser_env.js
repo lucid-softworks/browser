@@ -5014,12 +5014,24 @@
     tfoot: "HTMLTableSectionElement", thead: "HTMLTableSectionElement", time: "HTMLTimeElement",
     track: "HTMLTrackElement"
   };
+  // The prototype of the interface `name`. Pages reuse these names, as in `var Text = ...`, and later
+  // nodes still have to inherit the real one, so keepInterfaceProtos stores them before scripts run.
+  var interfaceProtos = null;
+  function interfaceProto(name) {
+    if (interfaceProtos) { return interfaceProtos[name] || null; }
+    var ctor = name && globalThis[name];
+    return (typeof ctor === "function" && ctor.prototype) || null;
+  }
+  function keepInterfaceProtos() {
+    var protos = Object.create(null);
+    ["Element", "HTMLElement", "SVGElement", "MathMLElement", "Text", "CDATASection", "Comment",
+      "ProcessingInstruction", "DocumentType", "DocumentFragment"].concat(Object.values(tagIface))
+      .forEach(function (name) { protos[name] = interfaceProto(name); });
+    interfaceProtos = protos;
+  }
   function ifaceProtoForTag(localName) {
     // Case-sensitive: createElementNS can make an HTML-namespace "SPAN", which is an unknown element.
-    var name = tagIface[localName];
-    var ctor = name && globalThis[name];
-    if (typeof ctor === "function" && ctor.prototype) { return ctor.prototype; }
-    return (globalThis.HTMLElement && globalThis.HTMLElement.prototype) || null;
+    return interfaceProto(tagIface[localName]) || interfaceProto("HTMLElement");
   }
   function applyNodePrototype(wrapper, node) {
     if (!wrapper || typeof node !== "number") { return; }
@@ -5031,18 +5043,25 @@
       var ns = wrapper.namespaceURI;
       if (ns === "http://www.w3.org/1999/xhtml") { proto = ifaceProtoForTag(wrapper.localName); }
       else {
-        var family = ns === "http://www.w3.org/2000/svg" ? globalThis.SVGElement
-          : ns === "http://www.w3.org/1998/Math/MathML" ? globalThis.MathMLElement : globalThis.Element;
-        proto = family && family.prototype;
+        proto = interfaceProto(ns === "http://www.w3.org/2000/svg" ? "SVGElement"
+          : ns === "http://www.w3.org/1998/Math/MathML" ? "MathMLElement" : "Element");
       }
     }
-    else if (type === 3) { proto = globalThis.Text && globalThis.Text.prototype; }
-    else if (type === 4) { proto = globalThis.CDATASection && globalThis.CDATASection.prototype; }
-    else if (type === 7) { proto = globalThis.ProcessingInstruction && globalThis.ProcessingInstruction.prototype; }
-    else if (type === 8) { proto = globalThis.Comment && globalThis.Comment.prototype; }
-    else if (type === 10) { proto = globalThis.DocumentType && globalThis.DocumentType.prototype; }
-    else if (type === 11) { proto = globalThis.DocumentFragment && globalThis.DocumentFragment.prototype; }
+    else if (type === 3) { proto = interfaceProto("Text"); }
+    else if (type === 4) { proto = interfaceProto("CDATASection"); }
+    else if (type === 7) { proto = interfaceProto("ProcessingInstruction"); }
+    else if (type === 8) { proto = interfaceProto("Comment"); }
+    else if (type === 10) { proto = interfaceProto("DocumentType"); }
+    else if (type === 11) { proto = interfaceProto("DocumentFragment"); }
+    nodeStateOf(wrapper).iface = proto;
     if (proto && Object.getPrototypeOf(wrapper) !== proto) { Object.setPrototypeOf(wrapper, proto); }
+  }
+  // A node's hidden state: the interface it was created with, which stays true when script gives the
+  // wrapper another prototype, and whatever a member creates on first use. It is made together with
+  // the wrapper, so it also works for a wrapper that script has made non-extensible since.
+  function nodeStateOf(wrapper) {
+    if (!wrapper.__nodeState) { def(wrapper, "__nodeState", { iface: null }); }
+    return wrapper.__nodeState;
   }
 
   // ============================================================================================
@@ -5576,16 +5595,17 @@
       return { idl: "aria" + nm, data: { type: "nullable string", domAttrName: "aria-" + __asciiLower(nm) } };
     });
 
-  // The node behind a reflected accessor's receiver. Calling one on anything but an element, such as
-  // reading `HTMLElement.prototype.title`, is a TypeError per WebIDL. So is another realm's element
-  // here: its id names a different node in this realm's arena.
-  var __nodeRealm = globalThis.__nodeRealmToken;
-  function __reflNode(receiver) {
-    var node = receiver == null ? undefined : receiver.__node;
-    if (typeof node !== "number" || (receiver.__nodeRealmToken || __nodeRealm) !== __nodeRealm) {
+  // The node behind the receiver of a member that `proto` declares. Per WebIDL a receiver that does
+  // not implement that interface is a TypeError: a <div> for HTMLTableCellElement's colSpan, or the
+  // prototype itself in `HTMLElement.prototype.title`. So is another realm's element here, whose
+  // interfaces are that realm's: its id names a different node in this realm's arena.
+  var __isPrototypeOf = Object.prototype.isPrototypeOf;
+  function __reflNode(receiver, proto) {
+    var state = receiver == null ? null : receiver.__nodeState;
+    if (!state || (state.iface !== proto && !__isPrototypeOf.call(proto, state.iface))) {
       throw new TypeError("Illegal invocation");
     }
-    return node;
+    return receiver.__node;
   }
   // Define one reflected accessor on an interface prototype. The attribute adapter is built on
   // access, so nothing is retained per element.
@@ -5604,8 +5624,8 @@
     // (HTML attributes are stored lowercased; e.g. maxLength <-> maxlength, colSpan <-> colspan).
     var contentAttr = data.domAttrName || __asciiLower(idlName);
     Object.defineProperty(proto, idlName, {
-      get: function () { return factory(__refl.mk(__reflNode(this), contentAttr), data).get(); },
-      set: function (value) { factory(__refl.mk(__reflNode(this), contentAttr), data).set(value); },
+      get: function () { return factory(__refl.mk(__reflNode(this, proto), contentAttr), data).get(); },
+      set: function (value) { factory(__refl.mk(__reflNode(this, proto), contentAttr), data).set(value); },
       enumerable: true, configurable: true
     });
   }
@@ -5614,19 +5634,19 @@
   // inherit them, the same way svg.js exposes SVG reflection. enrichElement's bespoke accessors
   // (form control values, URLs, image sizes, dialog.open) are own properties, so they still win.
   function installReflection() {
-    var html = globalThis.HTMLElement.prototype, element = globalThis.Element.prototype;
+    var html = interfaceProto("HTMLElement"), element = interfaceProto("Element");
     for (var gk in __reflGlobals) { defineReflected(html, gk, __reflGlobals[gk]); }
     // SVG and MathML elements get only the HTMLOrSVGElement/HTMLOrForeignElement subset.
-    [globalThis.SVGElement, globalThis.MathMLElement].forEach(function (ctor) {
-      ["nonce", "autofocus", "tabIndex"].forEach(function (name) { defineReflected(ctor.prototype, name, __reflGlobals[name]); });
+    ["SVGElement", "MathMLElement"].forEach(function (family) {
+      ["nonce", "autofocus", "tabIndex"].forEach(function (name) { defineReflected(interfaceProto(family), name, __reflGlobals[name]); });
     });
     // ARIAMixin: nullable strings, then element references.
     defineReflected(element, "role", { type: "nullable string", domAttrName: "role" });
     __reflAria.forEach(function (aria) { defineReflected(element, aria.idl, aria.data); });
     installAomElementReflection(element);
     for (var tag in __reflTables) {
-      var ctor = globalThis[tagIface[tag]], tbl = __reflTables[tag];
-      for (var k in tbl) { defineReflected(ctor.prototype, k, tbl[k]); }
+      var proto = interfaceProto(tagIface[tag]), tbl = __reflTables[tag];
+      for (var k in tbl) { defineReflected(proto, k, tbl[k]); }
     }
   }
 
@@ -5738,14 +5758,14 @@
   def(globalThis, "__aomNoteAttrChange", function (el, attrLower) {
     var info = __aomAttrToIdl[attrLower];
     if (!info || !el) { return; }
-    if (el.__aomRefs) { delete el.__aomRefs[info.idl]; }
-    if (el.__aomCache) { delete el.__aomCache[info.idl]; }
+    var slots = el.__nodeState && el.__nodeState.aom;
+    if (slots) { delete slots.refs[info.idl]; delete slots.cache[info.idl]; }
   });
 
-  // The explicitly-set references and the cached arrays are per element, created on first use.
-  function __aomSlots(el, name) {
-    if (!el[name]) { def(el, name, Object.create(null)); }
-    return el[name];
+  // An element's explicitly-set references and cached arrays, created on first use.
+  function __aomSlots(el) {
+    var state = nodeStateOf(el);
+    return state.aom || (state.aom = { refs: Object.create(null), cache: Object.create(null) });
   }
   function installAomElementReflection(proto) {
     for (var ei = 0; ei < __aomElemAttrs.length; ei++) {
@@ -5754,7 +5774,7 @@
         if (info.multi) {
           Object.defineProperty(proto, idl, {
             get: function () {
-              var node = __reflNode(this), refs = __aomSlots(this, "__aomRefs"), cache = __aomSlots(this, "__aomCache");
+              var node = __reflNode(this, proto), slots = __aomSlots(this), refs = slots.refs, cache = slots.cache;
               var ids;
               if (Object.prototype.hasOwnProperty.call(refs, idl)) {
                 // Explicitly set: expose only the members that are currently in a valid scope.
@@ -5793,7 +5813,7 @@
               return frozen;
             },
             set: function (value) {
-              var node = __reflNode(this), refs = __aomSlots(this, "__aomRefs"), cache = __aomSlots(this, "__aomCache");
+              var node = __reflNode(this, proto), slots = __aomSlots(this), refs = slots.refs, cache = slots.cache;
               if (value === null || value === undefined) {
                 delete refs[idl]; delete cache[idl];
                 __removeAttr(node, attr);
@@ -5809,7 +5829,7 @@
         } else {
           Object.defineProperty(proto, idl, {
             get: function () {
-              var node = __reflNode(this), refs = __aomSlots(this, "__aomRefs");
+              var node = __reflNode(this, proto), refs = __aomSlots(this).refs;
               if (Object.prototype.hasOwnProperty.call(refs, idl)) {
                 var cand = refs[idl];
                 var cid = cand && cand.__node;
@@ -5822,7 +5842,7 @@
               return fid >= 0 ? globalThis.__nodeFor(fid) : null;
             },
             set: function (value) {
-              var node = __reflNode(this), refs = __aomSlots(this, "__aomRefs"), cache = __aomSlots(this, "__aomCache");
+              var node = __reflNode(this, proto), slots = __aomSlots(this), refs = slots.refs, cache = slots.cache;
               if (value === null || value === undefined) {
                 delete refs[idl]; delete cache[idl];
                 __removeAttr(node, attr);
@@ -9310,6 +9330,7 @@
   // for simplicity except a couple that pages explicitly chain.
   for (var hi = 0; hi < htmlSubclasses.length; hi++) { defClass(htmlSubclasses[hi], HTMLElementCtor); }
 
+  keepInterfaceProtos();
   installNodeMembers(NodeCtor.prototype);
   installElementMembers(ElementCtor.prototype);
   installFormAndMediaMembers();
@@ -11519,7 +11540,7 @@
       globalThis.Image.prototype = proto;
       // Complete once there is nothing to load or the engine has decoded the image.
       Object.defineProperty(proto, "complete", {
-        get: function () { return !__getAttr(__reflNode(this), "src") || this.naturalWidth > 0; },
+        get: function () { return !__getAttr(__reflNode(this, proto), "src") || this.naturalWidth > 0; },
         enumerable: true, configurable: true
       });
       def(proto, "decode", function () { return Promise.resolve(); });
