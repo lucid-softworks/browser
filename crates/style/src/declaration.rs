@@ -1008,7 +1008,7 @@ fn legacy_color(mut value: String) -> String {
 /// - `bgcolor` on `table`/`tr`/`td`/`th`/`body` → `background-color` (named, `#rgb`, `#rrggbb`).
 /// - `align=left|center|right` on `td`/`th`/`tr` → `text-align`. On `table`/`img` it is skipped
 ///   (float/box alignment isn't modeled) — documented as a gap.
-/// - `valign` on `td`/`th`/`tr` → `vertical-align` (the value is mapped; layout only honors `top`).
+/// - `valign` on `td`/`th`/`tr` → `vertical-align`.
 /// - `width`/`height` (`N` px or `N%`) on `table`/`td`/`th` → `width`/`height` (px only; `%` is
 ///   mapped to a `%` string which the length parser drops — a documented gap for table/cell `%`).
 ///   `<img>` width/height are handled in the replaced-element path, so they are NOT emitted here.
@@ -1763,6 +1763,9 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "vertical-align" => match val.trim().to_ascii_lowercase().as_str() {
+            "top" => style.vertical_align = VerticalAlign::Top,
+            "middle" => style.vertical_align = VerticalAlign::Middle,
+            "bottom" => style.vertical_align = VerticalAlign::Bottom,
             "sub" => style.vertical_align = VerticalAlign::Sub,
             "super" => style.vertical_align = VerticalAlign::Super,
             "baseline" => style.vertical_align = VerticalAlign::Baseline,

@@ -1676,7 +1676,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          pre { display: block; margin: 1em 0; white-space: pre }
          table { display: table; border-spacing: 2px }
          tr { display: table-row }
-         td, th { display: table-cell; padding: 1px }
+         td, th { display: table-cell; padding: 1px; vertical-align: middle }
          th { font-weight: bold; text-align: center }
          thead { display: table-header-group }
          tbody { display: table-row-group }

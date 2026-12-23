@@ -575,10 +575,22 @@ pub(crate) fn layout_table(
             width: cw,
             height: ch,
         };
-        // Re-lay the content into the (now taller) cell box. vertical-align defaults to top, so
-        // content starts at the cell's content-box top (a documented simplification — middle/bottom
-        // are not implemented).
-        layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer);
+        // Align the contents within the final row allocation. The cell's
+        // border, background and hit area still span the whole track.
+        let laid = layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer);
+        let spare = (ch - laid).max(0.);
+        let offset = match cell.boxx.style.vertical_align {
+            style::VerticalAlign::Middle => spare / 2.,
+            style::VerticalAlign::Bottom => spare,
+            _ => 0.,
+        };
+        if offset > 0. {
+            for child in &mut cell.boxx.children {
+                if !is_out_of_flow(child, styles) {
+                    shift_subtree(child, 0., offset);
+                }
+            }
+        }
     }
 
     // The table box is at least as wide as its columns. Record the used width.

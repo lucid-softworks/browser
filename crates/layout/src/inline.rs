@@ -300,7 +300,7 @@ pub(crate) fn layout_inline_children(
                 let voff = match r.style.vertical_align {
                     style::VerticalAlign::Super => -run_fs * 0.3,
                     style::VerticalAlign::Sub => run_fs * 0.3,
-                    style::VerticalAlign::Baseline => 0.0,
+                    _ => 0.0,
                 };
                 let measure_fs = if run_fs > 0.0 { run_fs } else { line_font };
                 let mut tb = LayoutBox::new(BoxContent::Text(text), r.style, r.node);

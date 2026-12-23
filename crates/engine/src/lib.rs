@@ -4476,6 +4476,30 @@ mod tests {
     }
 
     #[test]
+    fn table_cells_align_content_within_spare_row_height() {
+        for (attrs, offset) in [
+            ("", "40"),
+            ("valign=top", "0"),
+            ("valign=bottom", "80"),
+            ("valign=top style='vertical-align:middle'", "40"),
+        ] {
+            let html = format!("<style>td {{padding:0}}</style><table style='height:100px;border-spacing:0'><tr><td {attrs}><div style='height:20px'></div></td></tr></table>");
+            let mut e = load_rendered(&html, "cell-vertical-align.html", 320, 240);
+            assert_eq!(
+                e.console_eval(
+                    r#"(() => {
+                const td = document.querySelector('td').getBoundingClientRect();
+                const div = document.querySelector('div').getBoundingClientRect();
+                return [td.height,div.y-td.y].join();
+            })()"#
+                ),
+                format!("100,{offset}"),
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
     fn table_border_attr_paints_visible_borders() {
         // <table border="2"> gives the table a visible border (dark pixels near the table frame).
         let html = "<html><body style='margin:0'>\
