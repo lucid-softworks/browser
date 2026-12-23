@@ -123,38 +123,43 @@ pub(crate) fn intrinsic_width(
         max_inline = line_w;
     }
 
-    // Reserve room for a focused-field caret bar (an inline atomic) so a shrink-to-fit control
-    // doesn't clip the caret that sits right after its value text.
-    for c in &boxx.children {
-        if matches!(c.content, BoxContent::Caret) {
-            max_inline += c.dimensions.margin_box().width;
-        }
-    }
-
-    // Inline-level atomic children (inline-block / inline-flex / inline-grid) sit on the inline line
-    // but carry no text, so `collect_inline_words` misses them — add their own intrinsic widths
-    // (max-content, so a single unwrapped line). Without this a box whose only content is an
-    // inline-block (e.g. a `<span style="display:inline-block">` placeholder) measures as 0 wide.
-    let mut inline_atomic = 0.0f32;
-    for c in &boxx.children {
-        if matches!(
-            style_of(c, styles).map(|s| s.display),
-            Some(
-                style::Display::InlineBlock
-                    | style::Display::InlineFlex
-                    | style::Display::InlineGrid
-            )
-        ) {
-            inline_atomic += intrinsic_width(c, styles, measurer);
-        }
-    }
-    max_inline += inline_atomic;
-
-    // Block children: the box is at least as wide as its widest block child.
+    // Word collection skips images and other atomic boxes. Look through
+    // ordinary inline wrappers, stopping at independently sized boxes so
+    // their descendants are counted only once.
     let mut max_block = 0.0f32;
-    for c in &boxx.children {
-        if matches!(c.content, BoxContent::Block | BoxContent::Anonymous) {
-            max_block = max_block.max(intrinsic_width(c, styles, measurer));
+    let mut pending = vec![boxx.children.as_slice()];
+    while let Some(children) = pending.pop() {
+        for child in children {
+            if is_out_of_flow(child, styles) {
+                continue;
+            }
+            match child.content {
+                BoxContent::Image(_) => {
+                    let width = child.dimensions.margin_box().width;
+                    if image_is_block(child, styles) {
+                        max_block = max_block.max(width);
+                    } else {
+                        max_inline += width;
+                    }
+                }
+                BoxContent::Caret => max_inline += child.dimensions.margin_box().width,
+                _ if matches!(
+                    style_of(child, styles).map(|s| s.display),
+                    Some(
+                        style::Display::InlineBlock
+                            | style::Display::InlineFlex
+                            | style::Display::InlineGrid
+                    )
+                ) =>
+                {
+                    max_inline += intrinsic_width(child, styles, measurer);
+                }
+                BoxContent::Inline => pending.push(&child.children),
+                BoxContent::Block | BoxContent::Anonymous => {
+                    max_block = max_block.max(intrinsic_width(child, styles, measurer));
+                }
+                _ => {}
+            }
         }
     }
 
