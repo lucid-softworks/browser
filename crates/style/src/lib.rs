@@ -498,6 +498,24 @@ mod tests {
     }
 
     #[test]
+    fn ua_heading_sizes_follow_the_parent_font_size() {
+        for size in [16., 20.] {
+            let doc = html::parse(&format!(
+                "<div style='font-size:{size}px'><h1>A</h1><h2>B</h2><h3>C</h3><h4>D</h4><h5>E</h5><h6>F</h6></div>"
+            ));
+            let map = cascade(&doc, &[]);
+            for (level, scale) in [2., 1.5, 1.17, 1., 0.83, 0.67].into_iter().enumerate() {
+                let tag = format!("h{}", level + 1);
+                let id = elem(&doc, |e| e.tag == tag);
+                assert!(
+                    (map[&id].font_size - size * scale).abs() < 0.01,
+                    "{tag} at {size}px"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ua_em_margin_scales_with_heading_font_size() {
         // h1 has font-size 32px and `margin: 0.67em 0` → 0.67 * 32 ≈ 21.44px (resolved against the
         // element's OWN font size, not the 16px default).
