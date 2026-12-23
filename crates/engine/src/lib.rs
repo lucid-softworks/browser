@@ -684,6 +684,28 @@ mod tests {
     }
 
     #[test]
+    fn flex_auto_basis_resolves_percentage_widths_and_box_sizing() {
+        let mut e = load_rendered(
+            r#"<body><div id="row" style="display:flex;width:600px;padding:10px">
+                <div id="wrapper" style="width:50%;padding:4px;box-sizing:border-box;margin-right:10px">Search</div>
+                <div id="control" style="width:40px;box-sizing:border-box;padding:8px"></div>
+                <div id="content" style="width:25%;padding:5px;box-sizing:content-box"></div>
+                <div id="rest" style="flex:1"></div>
+            </div></body>"#,
+            "browser_flex_auto_basis_width.html",
+            900,
+            200,
+        );
+        let widths =
+            "[wrapper,control,content,rest].map(n=>n.getBoundingClientRect().width).join()";
+        assert_eq!(e.console_eval(widths), "300,40,160,90");
+        e.console_eval("row.style.width='400px'");
+        assert_eq!(e.console_eval(widths), "200,40,110,40");
+        e.console_eval("content.style.flexBasis='50px'");
+        assert_eq!(e.console_eval("content.offsetWidth"), "60");
+    }
+
+    #[test]
     fn bounding_client_rect_and_metrics_report_real_geometry() {
         // A div with an explicit 200x80 box. After load+layout the engine pushes the laid-out rects
         // to the JS session, so getBoundingClientRect / offsetWidth / offsetHeight read real values
