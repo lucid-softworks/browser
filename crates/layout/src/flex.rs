@@ -5,6 +5,25 @@ use std::collections::HashMap;
 // Flexbox layout
 // ---------------------------------------------------------------------------------------------
 
+/// One entry per nested flex container, scoped to this layout_document call.
+/// The style map, viewport, and source tree are fixed during the call. Retain
+/// only scalar measurements: final placement always lays out the real subtree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ProbeConstraints {
+    dimensions: Dimensions,
+    positioned: Rect,
+    query_height: f32,
+    quirks_table_basis: Option<f32>,
+    scrollport: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlexProbe {
+    constraints: ProbeConstraints,
+    height: f32,
+    outer_width: f32,
+}
+
 /// Lay out the flex items of `boxx` (a flex container whose content rect is already positioned
 /// and width-sized). Returns the container's content height. Supports row/column (+ reverse),
 /// wrap, gap, flex-grow/shrink/basis, justify-content, align-items/align-self.
@@ -280,20 +299,63 @@ fn layout_flex_with_height(
         for &mi in line {
             let item_main = size_of(mi);
             let meta = &metas[mi];
-            // The final pass needs the original structure (not already-flattened table rows
-            // or inline fragments). Measure and read baselines from a scratch subtree.
-            let mut probe = boxx.children[meta.idx].clone();
-            let child = &mut probe;
-            // Tentatively size the content box so contents lay out at the right main extent.
-            let content_main = (item_main - meta.main_edges).max(0.0);
-            if main_horizontal {
-                child.dimensions.content.width = content_main;
-                child.dimensions.content.height = (meta.cross - meta.cross_edges).max(0.0);
+            let child = &boxx.children[meta.idx];
+            let mut dimensions = child.dimensions;
+            let main = (item_main - meta.main_edges).max(0.);
+            let cross = (meta.cross - meta.cross_edges).max(0.);
+            (dimensions.content.width, dimensions.content.height) = if main_horizontal {
+                (main, cross)
             } else {
-                child.dimensions.content.height = content_main;
-                child.dimensions.content.width = (meta.cross - meta.cross_edges).max(0.0);
-            }
-            let laid = layout_flex_item_contents(child, ctx, styles, measurer);
+                (cross, main)
+            };
+            let resolved = match meta.align {
+                style::AlignSelf::Auto => align_items_to_self(cs.align_items),
+                other => other,
+            };
+            let baseline = main_horizontal
+                && matches!(
+                    resolved,
+                    style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
+                );
+            // A baseline needs the actual fragments. Anonymous boxes and
+            // generated inline content do not have a unique element key.
+            let key = child.node.filter(|_| {
+                !baseline
+                    && matches!(child.content, BoxContent::Block)
+                    && matches!(
+                        display_of(child, styles),
+                        style::Display::Flex | style::Display::InlineFlex
+                    )
+            });
+            let constraints = ProbeConstraints {
+                dimensions,
+                positioned: ctx.positioned,
+                query_height: ctx.query_height,
+                quirks_table_basis: ctx.quirks_table_basis,
+                scrollport: ctx.scrollport,
+            };
+            let cached = key
+                .and_then(|id| ctx.flex_probes.borrow().get(&id).copied())
+                .filter(|entry| entry.constraints == constraints);
+            let measured = cached.unwrap_or_else(|| {
+                let mut probe = child.clone();
+                probe.dimensions = dimensions;
+                let height = layout_flex_item_contents(&mut probe, ctx, styles, measurer);
+                if baseline {
+                    let last = resolved == style::AlignSelf::LastBaseline;
+                    item_baseline[mi] = Some(flex_item_baseline(&probe, last, vertical_wm, styles));
+                }
+                let result = FlexProbe {
+                    constraints,
+                    height,
+                    outer_width: probe.dimensions.margin_box().width,
+                };
+                if let Some(id) = key {
+                    ctx.flex_probes.borrow_mut().insert(id, result);
+                }
+                result
+            });
+            let laid = measured.height;
             // For column flex the main extent is the laid-out height (so the next item clears it).
             extents[mi] = if main_horizontal {
                 item_main
@@ -326,31 +388,13 @@ fn layout_flex_with_height(
                 // Vertical container: cross is the width. The intrinsic estimate (`meta.cross`) misses
                 // inline-block / atomic content (`intrinsic_width` only counts text + block children),
                 // so fall back to the actually laid-out margin-box width.
-                child.dimensions.margin_box().width.max(meta.cross)
+                measured.outer_width.max(meta.cross)
             };
             actual_cross[mi] = if main_horizontal {
                 row_cross_size(child, styles, cross_extent, definite_height)
             } else {
                 cross_extent
             };
-
-            // Record the item's baseline if it participates in baseline alignment. Only meaningful
-            // when the item's baseline is parallel to the cross axis — for a ROW container that's the
-            // usual case; for a COLUMN container the baseline is perpendicular to the cross axis and
-            // the spec falls back to start alignment, so we leave it `None`.
-            let resolved = match metas[mi].align {
-                style::AlignSelf::Auto => align_items_to_self(cs.align_items),
-                other => other,
-            };
-            if main_horizontal
-                && matches!(
-                    resolved,
-                    style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
-                )
-            {
-                let last = matches!(resolved, style::AlignSelf::LastBaseline);
-                item_baseline[mi] = Some(flex_item_baseline(child, last, vertical_wm, styles));
-            }
         }
 
         // The line's reference baseline = the largest item baseline; baseline-aligned items then
