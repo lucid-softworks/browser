@@ -659,6 +659,41 @@ mod tests {
     }
 
     #[test]
+    fn custom_elements_upgrade_unwrapped_clone_descendants_on_connection() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const events = [];
+            class Child extends HTMLElement {
+                constructor() { super(); events.push("new"); }
+                connectedCallback() { events.push("connected"); }
+            }
+            customElements.define("x-late", Child);
+            const t = document.createElement("template");
+            t.innerHTML = "<div><x-late></x-late><template><x-late></x-late></template></div>";
+            const first = t.content.cloneNode(true);
+            const second = t.content.cloneNode(true);
+            events.push("insert");
+            document.body.appendChild(first);
+            events.push(document.querySelector("x-late") instanceof Child);
+            events.push("upgrade");
+            customElements.upgrade(second);
+            events.push("attach");
+            document.body.appendChild(second);
+            events.join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("insert|new|connected|true|upgrade|new|attach|connected")
+        );
+    }
+
+    #[test]
     fn live_template_content_moves_children_on_insertion() {
         let doc = html::parse("<html><head></head><body></body></html>");
         let (_, out) = run_with_dom(
