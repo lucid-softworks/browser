@@ -91,17 +91,33 @@ pub(crate) fn layout_inline_children(
         let (w, fs, h, leads_space) = item.metrics(measurer);
         // A collapsed space advances the same amount whether the following
         // word continues this paint run or starts a differently colored span.
-        let space_w = match &item {
-            InlineItem::Word { style, .. } if !cur.is_empty() && leads_space => run_width(
+        let space_style = match (&item, cur.last()) {
+            (InlineItem::Word { style, .. }, Some(_)) if leads_space => Some(style),
+            // Atomic boxes have no leading text run. Measure a pending source
+            // space with the preceding text's font before deciding whether to wrap.
+            (
+                InlineItem::Atomic(_),
+                Some((
+                    InlineItem::Word {
+                        style,
+                        ends_space: true,
+                        ..
+                    },
+                    _,
+                )),
+            ) => Some(style),
+            _ => None,
+        };
+        let space_w = space_style.map_or(0., |style| {
+            run_width(
                 measurer,
                 " ",
-                fs,
+                style.font_size,
                 style.font_weight,
                 style.letter_spacing,
                 style.font_family.as_deref(),
-            ),
-            _ => 0.,
-        };
+            )
+        });
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
         let line_avail = if lines.is_empty() {
@@ -313,6 +329,7 @@ pub(crate) fn layout_inline_children(
                     style,
                     node,
                     leads_space,
+                    ..
                 } => {
                     match &mut run {
                         // Continue the current run only if the node matches.
@@ -420,6 +437,7 @@ pub(crate) enum InlineItem {
         style: PaintStyle,
         node: Option<dom::NodeId>,
         leads_space: bool,
+        ends_space: bool,
     },
     /// An atomic box (inline-block / inline-flex / inline-grid) already laid out at a tentative
     /// origin; it advances the pen by its margin-box width and is repositioned on its line.
@@ -551,6 +569,7 @@ pub(crate) fn collect_inline_items(
                             style: child.style.clone(),
                             node,
                             leads_space: false,
+                            ends_space: false,
                         });
                         rest = &rest[end..];
                     }
@@ -564,6 +583,7 @@ pub(crate) fn collect_inline_items(
                             style: child.style.clone(),
                             node,
                             leads_space: false,
+                            ends_space: false,
                         });
                     }
                 } else {
@@ -573,6 +593,7 @@ pub(crate) fn collect_inline_items(
                     // Unicode spaces (e.g. U+2001 EM QUAD) remain line-break opportunities. Empty
                     // splits (leading/trailing/consecutive separators) are dropped, like
                     // `split_whitespace`.
+                    let start = out.len();
                     for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
                         // A word is the atomic unit the line-filling loop wraps between, so any
                         // break opportunity *inside* it has to be expressed by emitting several
@@ -588,7 +609,13 @@ pub(crate) fn collect_inline_items(
                                 style: child.style.clone(),
                                 node,
                                 leads_space: i == 0,
+                                ends_space: false,
                             });
+                        }
+                    }
+                    if text.ends_with(is_breaking_space) {
+                        if let Some(InlineItem::Word { ends_space, .. }) = out[start..].last_mut() {
+                            *ends_space = true;
                         }
                     }
                 }
