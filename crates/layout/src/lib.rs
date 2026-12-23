@@ -5039,6 +5039,46 @@ mod tests {
     }
 
     #[test]
+    fn flex_column_intrinsic_width_uses_widest_inline_item() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let row = doc.append_element(body, "div");
+        let column = doc.append_element(row, "div");
+        let mut styles = HashMap::new();
+        styles.insert(body, block_style(true));
+        styles.insert(
+            row,
+            style::ComputedStyle {
+                display: style::Display::Flex,
+                ..Default::default()
+            },
+        );
+        styles.insert(
+            column,
+            style::ComputedStyle {
+                display: style::Display::Flex,
+                flex_direction: style::FlexDirection::Column,
+                ..Default::default()
+            },
+        );
+        for label in ["short", "longest"] {
+            let link = doc.append_element(column, "a");
+            doc.append_child(link, dom::NodeData::Text(label.into()));
+            styles.insert(
+                link,
+                style::ComputedStyle {
+                    display: style::Display::Inline,
+                    font_size: 10.,
+                    ..Default::default()
+                },
+            );
+        }
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let width = rect_of(&tree, column).width;
+        assert!((width - 42.).abs() < 0.01, "{width}");
+    }
+
+    #[test]
     fn flex_shrink_is_weighted_by_base_size() {
         // Items 300 + 100 (shrink 1 each) in a 200px flex row: the deficit (-200) is split by scaled
         // shrink (flex-shrink × base), so the larger item gives up more → 150 and 50, not 100 and 0.
