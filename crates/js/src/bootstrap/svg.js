@@ -190,6 +190,8 @@
     fefuncb: "SVGFEFuncBElement", fefunca: "SVGFEFuncAElement", fepointlight: "SVGFEPointLightElement",
     fespotlight: "SVGFESpotLightElement", fedistantlight: "SVGFEDistantLightElement"
   };
+  // The prototypes behind these names, stored before a page script can reuse one of them.
+  var TAG_PROTO = Object.create(null);
 
   var UNIT_TYPE = { "": 1, "px": 5, "%": 2, "em": 3, "ex": 4, "cm": 6, "mm": 7, "in": 8, "pt": 9, "pc": 10 };
   function unitToPx(n, u) {
@@ -686,9 +688,9 @@
     // Set the specific SVG element interface prototype (so `instanceof SVGRectElement` works); its
     // chain ends at SVGElement.prototype set by browser-env's applyNodePrototype. All reflected IDL
     // members live on the interface prototypes (see installSvgProtos), inherited from here.
-    var ifaceName = TAG_IFACE[ln];
-    if (ifaceName) {
-      try { if (Object.getPrototypeOf(el) !== globalThis[ifaceName].prototype) { Object.setPrototypeOf(el, globalThis[ifaceName].prototype); } } catch (e) {}
+    var proto = TAG_PROTO[ln];
+    if (proto) {
+      try { if (Object.getPrototypeOf(el) !== proto) { Object.setPrototypeOf(el, proto); } } catch (e) {}
     }
   }
   // -------------------------------------------------------------------------------------------
@@ -1969,6 +1971,7 @@
   installValueProtos();
   installGeometryProtos();
   installSvgProtos();
+  for (var ifaceTag in TAG_IFACE) { TAG_PROTO[ifaceTag] = globalThis[TAG_IFACE[ifaceTag]].prototype; }
   finalizeInterfaces();
   enumerateProtoMembers();
   // ShadowAnimation has a 2-argument constructor; restore its length after the finalize rebuild.
