@@ -5431,6 +5431,38 @@ mod tests {
     }
 
     #[test]
+    fn insertion_hooks_observe_elements_and_fragments() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const host = document.createElement('div');
+            const frag = document.createDocumentFragment();
+            const calls = [];
+            for (const name of ['appendChild', 'insertBefore']) {
+                const original = Node.prototype[name];
+                Node.prototype[name] = function(...args) {
+                    calls.push(this.nodeType + ':' + name);
+                    return original.apply(this, args);
+                };
+            }
+            const last = host.appendChild(document.createElement('i'));
+            const first = frag.insertBefore(document.createElement('b'), null);
+            if (host.insertBefore(frag, last) !== frag || host.firstChild !== first ||
+                first.nextSibling !== last || frag.firstChild) throw Error('wrong insertion');
+            calls.join(',')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("1:appendChild,11:insertBefore,1:insertBefore")
+        );
+    }
+
+    #[test]
     fn fragment_append_child_respects_prototype_overrides_and_native_cycle_checks() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(

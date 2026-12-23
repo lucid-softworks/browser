@@ -9183,8 +9183,19 @@
       }
       return fallback();
     }
+    // Ordinary elements and fragments inherit the insertion methods so a
+    // prototype wrapper can observe the call and delegate to the original.
+    // Template contents and document facades have their own backing stores.
+    function insertionParent(self) {
+      var id = self && self.__node;
+      if (typeof id !== "number" || self.__templateSource !== undefined) { return -1; }
+      var type = __nodeType(id);
+      return type === 1 || type === 11 ? id : -1;
+    }
     def(proto, "insertBefore", function (node, child) {
       if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertBefore': 2 arguments required."); }
+      var id = insertionParent(this);
+      if (id >= 0) { return globalThis.__insertDomBefore(id, node, child); }
       nodeArg(node, "insertBefore");
       if (child !== null && child !== undefined) { nodeArg(child, "insertBefore"); }
       var self = this, args = arguments;
@@ -9193,8 +9204,8 @@
       });
     });
     def(proto, "appendChild", function (node) {
-      var id = this && this.__node;
-      if (typeof id === "number" && __nodeType(id) === 11 && this.__templateSource === undefined) {
+      var id = insertionParent(this);
+      if (id >= 0) {
         return globalThis.__appendDomChild(id, node);
       }
       nodeArg(node, "appendChild"); var self = this, args = arguments;
