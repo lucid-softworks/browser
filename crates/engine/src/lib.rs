@@ -1869,6 +1869,30 @@ mod tests {
     // --- Form-widget rendering -----------------------------------------------------------------
 
     #[test]
+    fn quirks_leading_margin_only_suppresses_body_child_ua_spacing() {
+        for (markup, expected) in [
+            ("<header><title>T</title></header><h1>First</h1>", "8"),
+            ("<h1 style='margin-top:13px'>First</h1>", "21"),
+            (
+                "<style>h1 { margin-block-start: 14px !important }</style><h1>First</h1>",
+                "22",
+            ),
+            ("<!doctype html><h1>First</h1>", "29"),
+            ("<div style='height:10px'></div><h1>Second</h1>", "39"),
+            ("<body style='padding-top:5px'><h1>First</h1>", "34"),
+        ] {
+            let mut e = load_rendered(markup, "quirks-leading.html", 390, 844);
+            assert_eq!(
+                e.console_eval(
+                    "Math.round(document.querySelector('h1').getBoundingClientRect().top)"
+                ),
+                expected,
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
     fn body_defaults_to_eight_pixel_margins_unless_overridden() {
         for (markup, expected) in [
             ("<p>quirks", "8,8,8,8,374"),

@@ -359,6 +359,9 @@ pub(crate) fn layout_block_children(
         content_offset = (lh - boxx.dimensions.border.top).max(0.0);
     }
     let mut collapse_anchor = content.y + content_offset;
+    let mut at_start = content_offset == 0.
+        && boxx.dimensions.padding.top == 0.
+        && boxx.dimensions.border.top == 0.;
     let mut pending_margin = CollapsingMargin::default();
     let mut cursor_y = collapse_anchor;
     // Floats placed by this container (its own block formatting context). Empty for the common
@@ -403,7 +406,11 @@ pub(crate) fn layout_block_children(
             && clear == style::Clear::None;
         let child_top_margin = child.dimensions.margin.top;
         if collapsible {
-            pending_margin.add(child_top_margin);
+            // The child still applies its own margin during positioning. Omit
+            // only its contribution to the leading collapsed margin.
+            if !at_start || !style_of(child, styles).is_some_and(|s| s.quirky_margin_top) {
+                pending_margin.add(child_top_margin);
+            }
             cursor_y = collapse_anchor + pending_margin.value() - child_top_margin;
         } else {
             cursor_y = collapse_anchor + pending_margin.value();
@@ -487,12 +494,14 @@ pub(crate) fn layout_block_children(
             pending_margin.add(child.dimensions.margin.bottom);
             cursor_y = collapse_anchor + pending_margin.value();
         } else if collapsible {
+            at_start = false;
             // Use the normal-flow position, not the box's final y: relative/sticky positioning may
             // have visually shifted its geometry but must not move following siblings.
             collapse_anchor = cursor_y + child_top_margin + child.dimensions.border_box().height;
             pending_margin.replace(child.dimensions.margin.bottom);
             cursor_y = collapse_anchor + pending_margin.value();
         } else {
+            at_start = false;
             collapse_anchor = cursor_y + child.dimensions.margin_box().height;
             pending_margin = CollapsingMargin::default();
             cursor_y = collapse_anchor;

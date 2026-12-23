@@ -64,6 +64,7 @@ impl Default for ComputedStyle {
             min_height: None,
             max_height: None,
             margin: Edges::default(),
+            quirky_margin_top: false,
             margin_auto: [false; 4],
             padding: Edges::default(),
             border: Edges::default(),
