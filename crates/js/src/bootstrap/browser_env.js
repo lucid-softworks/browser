@@ -7078,6 +7078,7 @@
   // document.implementation.createHTMLDocument — used to build/parse HTML off to the side (e.g.
   // sanitizers, template parsing). We back it with real (detached) arena nodes so innerHTML /
   // appendChild / querySelector work on the returned document's tree.
+  var createTemplateDocument;
   if (typeof document.implementation === "undefined" || !document.implementation) {
     // Build a real (arena-backed) DocumentType whose ownerDocument is `ownerDoc`. The arena node is
     // created via the validating factory; we override its ownerDocument to the requested document.
@@ -7354,6 +7355,21 @@
       if (ctor && ctor.prototype) { try { Object.setPrototypeOf(doc, ctor.prototype); } catch (e) {} }
       return doc;
     }
+    // Capture the factories before the active document installs its custom element
+    // registry. Creating a node in template contents must not run page constructors.
+    var inertCreateElement = document.createElement;
+    var inertCreateElementNS = document.createElementNS;
+    createTemplateDocument = function () {
+      var doc = buildBareDocument("html", HTML_NS, "text/html");
+      doc.createElement = function (tag) {
+        return markCreationDocument(doc, inertCreateElement.call(document, tag));
+      };
+      doc.createElementNS = function (ns, name) {
+        return markCreationDocument(doc, inertCreateElementNS.call(document, ns, name));
+      };
+      def(doc, "defaultView", null);
+      return doc;
+    };
     def(document, "implementation", {
       hasFeature: function () { return true; },
       createDocumentType: function (name, pub, sys) { return makeDoctypeFor(document, name, pub, sys); },
@@ -11343,13 +11359,18 @@
       if (!w) { return null; }
       return (typeof globalThis.__canonNode === "function") ? globalThis.__canonNode(w) : w;
     });
-    // Stable contents-document object for a template element (lazily created).
+    // Templates in one document share an inert HTML document. Nested templates already
+    // belong to that document and must not create another one.
+    var templateDocuments = new WeakMap();
     function __templateDocFor(tpl) {
-      if (!tpl.__contentDoc) {
-        try { def(tpl, "__contentDoc", { __isTemplateContentsDoc: true, nodeType: 9, defaultView: null }); }
-        catch (e) { tpl.__contentDoc = { __isTemplateContentsDoc: true, nodeType: 9, defaultView: null }; }
+      var owner = tpl.ownerDocument || document;
+      var contents = templateDocuments.get(owner);
+      if (!contents) {
+        contents = createTemplateDocument();
+        templateDocuments.set(owner, contents);
+        templateDocuments.set(contents, contents);
       }
-      return tpl.__contentDoc;
+      return contents;
     }
     def(globalThis, "__ownerDocumentOf", function (node) {
       try {
@@ -11408,6 +11429,11 @@
             },
           };
           Object.setPrototypeOf(frag, globalThis.DocumentFragment.prototype);
+          // Give the live fragment its own identity for Node arguments. The parser and
+          // innerHTML still store its children on the template, even after first access.
+          def(frag, "__node", __createDocumentFragment());
+          def(frag, "__templateSource", tplNode);
+          __cacheNode(frag.__node, frag);
           try { def(tpl, "__contentFrag", frag); } catch (e) { tpl.__contentFrag = frag; }
           return frag;
         },
