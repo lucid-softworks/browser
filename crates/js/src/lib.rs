@@ -2193,6 +2193,9 @@ mod tests {
                     Object.setPrototypeOf(row.firstChild, null);
                     span.call(row.firstChild, 4);
                     r.push(row.innerHTML);
+                    // Neither is an object that inherits from an element that element.
+                    var td = document.createElement("td");
+                    r.push("heir:" + refuses(function () { span.call(Object.create(td), 3); }) + ":" + td.hasAttribute("colspan"));
                     // An element implements the interfaces its own one inherits from, and no others.
                     var svg = document.createElementNS("http://www.w3.org/2000/svg", "a");
                     var title = accessor(HTMLElement, "title").get, label = accessor(Element, "ariaLabel").get;
@@ -2217,7 +2220,7 @@ mod tests {
             out[0].value.as_deref(),
             Some(
                 "div:true:false|<td colspan=\"3\"></td><th colspan=\"3\"></th>|as td:true:false|\
-                 <td colspan=\"4\"></td><th colspan=\"3\"></th>|title::true|ariaLabel:null:null|\
+                 <td colspan=\"4\"></td><th colspan=\"3\"></th>|heir:true:false|title::true|ariaLabel:null:null|\
                  others:true|found:5|found p:true"
             ),
             "err: {:?}",
@@ -2402,6 +2405,45 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("atrue btrue|atrue btrue|true|true|true|false"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn listeners_are_refused_for_objects_that_inherit_from_a_target() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    var proto = EventTarget.prototype, onclick = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onclick");
+                    // A node without listeners, one that may have some, and targets that are no nodes.
+                    return [document.createElement("div"), document.body, new EventTarget(), window].map(function (target) {
+                        var calls = 0, heir = Object.create(target);
+                        function cb() { calls++; }
+                        var refused = refuses(function () { proto.addEventListener.call(heir, "x", cb); });
+                        target.dispatchEvent(new Event("x"));
+                        var early = calls;
+                        target.addEventListener("x", cb);
+                        refused = refused && refuses(function () { proto.removeEventListener.call(heir, "x", cb); }) &&
+                          refuses(function () { proto.dispatchEvent.call(heir, new Event("x")); });
+                        target.dispatchEvent(new Event("x"));
+                        target.removeEventListener("x", cb);
+                        return [refused, early, calls].join(":");
+                    }).concat([
+                        refuses(function () { onclick.get.call(Object.create(document.body)); }),
+                        refuses(function () { onclick.set.call(Object.create(document.body), function () {}); }) && document.body.onclick === null
+                    ]).join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true:0:1|true:0:1|true:0:1|true:0:1|true|true"),
             "err: {:?}",
             out[0].error
         );

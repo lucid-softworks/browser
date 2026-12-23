@@ -1037,21 +1037,28 @@
     return __eventTypeToHandlerProp[type] || ("on" + type);
   }
   // Where an event target keeps its listener registry ("__listeners") and its map of on<type>
-  // handlers ("__eventHandlers"): a node in its hidden state, any other target on itself.
-  function eventStore(target) { return target.__nodeState || target; }
+  // handlers ("__eventHandlers"): a node in its hidden state, any other target on itself. An object
+  // that only inherits from a target would find that target's, but it is no EventTarget itself.
+  var ownsProperty = Object.prototype.hasOwnProperty;
+  function eventStore(target) {
+    var state = target.__nodeState;
+    if (!state) { return target; }
+    if (!ownsProperty.call(target, "__nodeState")) { throw new TypeError("Illegal invocation"); }
+    return state;
+  }
   // One of the two for writing. A node gets it on first use, since most never have a listener;
   // installEvents made it for every other target.
   function eventMap(target, key) {
     var store = target == null ? null : eventStore(target);
     if (store && !store[key] && store !== target) { store[key] = Object.create(null); }
-    if (!store || !store[key]) { throw new TypeError("Illegal invocation"); }
+    if (!store || !ownsProperty.call(store, key)) { throw new TypeError("Illegal invocation"); }
     return store[key];
   }
   var __eventHandlerDescriptors = __eventHandlerProps.map(function (prop) {
     return {
       get: function () {
         // Read by every dispatch, so a node without handlers gets no map here.
-        if (this && this.__nodeState && !this.__nodeState.__eventHandlers) { return null; }
+        if (this && this.__nodeState && !eventStore(this).__eventHandlers) { return null; }
         return eventMap(this, "__eventHandlers")[prop] || null;
       },
       set: function (value) { eventMap(this, "__eventHandlers")[prop] = (typeof value === "function") ? value : null; },
@@ -5690,10 +5697,11 @@
   // The node behind the receiver of a member that `proto` declares. Per WebIDL a receiver that does
   // not implement that interface is a TypeError: a <div> for HTMLTableCellElement's colSpan, or the
   // prototype itself in `HTMLElement.prototype.title`. So is another realm's element here, whose
-  // interfaces are that realm's: its id names a different node in this realm's arena.
-  var __isPrototypeOf = Object.prototype.isPrototypeOf;
+  // interfaces are that realm's: its id names a different node in this realm's arena. And so is an
+  // object that only inherits from an element, which finds that element's state through its prototype.
+  var __isPrototypeOf = Object.prototype.isPrototypeOf, __hasOwn = Object.prototype.hasOwnProperty;
   function __reflNode(receiver, proto) {
-    var state = receiver == null ? null : receiver.__nodeState;
+    var state = receiver != null && __hasOwn.call(receiver, "__nodeState") ? receiver.__nodeState : null;
     if (!state || (state.iface !== proto && !__isPrototypeOf.call(proto, state.iface))) {
       throw new TypeError("Illegal invocation");
     }
