@@ -4452,6 +4452,30 @@ mod tests {
     }
 
     #[test]
+    fn html_tables_have_default_cell_spacing_unless_overridden() {
+        for (attrs, expected) in [
+            ("", "2,2"),
+            ("cellspacing=5", "5,5"),
+            ("cellspacing=5 style='border-spacing:3px'", "3,3"),
+            ("style='border-collapse:collapse'", "0,0"),
+        ] {
+            let markup = format!("<table {attrs}><tr><td>x</td></tr></table>");
+            let mut e = load_rendered(&markup, "html-cell-spacing.html", 320, 240);
+            assert_eq!(
+                e.console_eval(
+                    r#"(() => {
+                const table = document.querySelector('table').getBoundingClientRect();
+                const cell = document.querySelector('td').getBoundingClientRect();
+                return [cell.x - table.x, cell.y - table.y].join();
+            })()"#
+                ),
+                expected,
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
     fn table_border_attr_paints_visible_borders() {
         // <table border="2"> gives the table a visible border (dark pixels near the table frame).
         let html = "<html><body style='margin:0'>\
