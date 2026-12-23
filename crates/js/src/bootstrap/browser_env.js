@@ -9172,17 +9172,24 @@
   // hasChildNodes() on the shared Node prototype, so non-element nodes (document, text, comment,
   // doctype, …) answer it too. Element wrappers install their own faster override in enrichElement.
   def(NodeCtor.prototype, "hasChildNodes", function () { var c = this.childNodes; return !!(c && c.length); });
-  ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode"].forEach(function (name) {
-    Object.defineProperty(NodeCtor.prototype, name, {
-      get: function () {
-        if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this))) {
-          throw new TypeError("Illegal invocation");
-        }
-        var descriptor = Object.getOwnPropertyDescriptor(this, name);
-        return descriptor && descriptor.get ? descriptor.get.call(this) : null;
-      }, configurable: true, enumerable: true
+  // Libraries capture these native getters before installing DOM wrappers.
+  // Delegate to the same per-node accessors so live collections keep their identity.
+  function installNavigationGetters(proto, names, nodeType) {
+    names.forEach(function (name) {
+      Object.defineProperty(proto, name, {
+        get: function () {
+          if (!this || (typeof this.__node !== "number" && !(this.host && this.host.__contentFrag === this)) ||
+              (nodeType && __nodeType(this.__node) !== nodeType)) {
+            throw new TypeError("Illegal invocation");
+          }
+          var descriptor = Object.getOwnPropertyDescriptor(this, name);
+          return descriptor && descriptor.get ? descriptor.get.call(this) : null;
+        }, configurable: true, enumerable: true
+      });
     });
-  });
+  }
+  installNavigationGetters(NodeCtor.prototype,
+    ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode", "childNodes"]);
   (function (proto) {
     function nodeArg(value, method) {
       if (!value || typeof value.nodeType !== "number") {
@@ -9292,6 +9299,10 @@
   defClass("DocumentType", NodeCtor);
   defClass("Attr", NodeCtor);
   var ElementCtor = defClass("Element", NodeCtor);
+  installNavigationGetters(ElementCtor.prototype, [
+    "children", "firstElementChild", "lastElementChild", "childElementCount",
+    "nextElementSibling", "previousElementSibling"
+  ], 1);
   globalThis.__installAttributeMethods(ElementCtor.prototype);
   delete globalThis.__installAttributeMethods;
   globalThis.__installSubtreeQueries(ElementCtor.prototype, 1);

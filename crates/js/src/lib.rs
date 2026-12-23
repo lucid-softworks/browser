@@ -877,6 +877,38 @@ mod tests {
     }
 
     #[test]
+    fn prototype_child_getters_support_repeated_toolbar_updates() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto,name).get;
+            const nodes = getter(Node.prototype,'childNodes');
+            const children = getter(Element.prototype,'children');
+            const first = getter(Element.prototype,'firstElementChild');
+            const last = getter(Element.prototype,'lastElementChild');
+            const next = getter(Element.prototype,'nextElementSibling');
+            const bar = document.createElement('div');
+            const list = children.call(bar), all = nodes.call(bar);
+            bar.appendChild(document.createTextNode(' '));
+            for (let i=0;i<2;i++) {
+                while (children.call(bar)[0]) bar.removeChild(last.call(bar));
+                bar.appendChild(document.createElement('span'));
+                bar.appendChild(document.createElement('button'));
+            }
+            let bad = false;
+            try { children.call(bar.firstChild); } catch(e) { bad = e instanceof TypeError; }
+            [list === bar.children, all === bar.childNodes, list.length, all.length,
+             next.call(first.call(bar)) === last.call(bar), bad].join('|')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true|true|2|3|true|true"));
+    }
+
+    #[test]
     fn selectors_do_not_cross_shadow_roots() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
