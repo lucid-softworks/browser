@@ -4559,6 +4559,28 @@ mod tests {
     }
 
     #[test]
+    fn flex_row_group_keeps_cells_in_shared_columns() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let table = doc.append_element(body, "table");
+        let group = doc.append_element(table, "tbody");
+        let mut styles = HashMap::new();
+        styles.insert(body, block_style(true));
+        styles.insert(table, disp(style::Display::Flex));
+        styles.insert(group, disp(style::Display::TableRowGroup));
+        let a = build_row(&mut doc, &mut styles, group, "td", &["Wednesday", "1"]);
+        let b = build_row(&mut doc, &mut styles, group, "td", &["2", "Thursday"]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let first = rect_of(&tree, a[0]);
+        let second = rect_of(&tree, a[1]);
+        assert_eq!(first.y, second.y);
+        assert!(second.x >= first.x + first.width);
+        assert_eq!(rect_of(&tree, b[1]).x, second.x);
+        assert!(rect_of(&tree, b[0]).y > first.y);
+        assert!(rect_of(&tree, group).width >= first.width + second.width);
+    }
+
+    #[test]
     fn table_thead_tbody_renders_all_cells() {
         // A table whose rows live inside <thead>/<tbody> must render every cell (regression: row
         // groups used to be inline and their rows vanished).

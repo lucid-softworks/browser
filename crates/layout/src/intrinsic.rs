@@ -88,6 +88,17 @@ pub(crate) fn intrinsic_width(
         }
     }
 
+    // A row group sized independently (e.g. as a flex item) contains rows
+    // whose cells sit side by side. Reserve each column's widest contribution.
+    if matches!(
+        display_of(boxx, styles),
+        style::Display::TableRowGroup
+            | style::Display::TableHeaderGroup
+            | style::Display::TableFooterGroup
+    ) {
+        return edges + crate::table::row_group_width(boxx, styles, measurer);
+    }
+
     // Gather all words in the subtree; the intrinsic (max-content) inline width is the sum of
     // word widths on a single unwrapped line for the longest text run. We approximate with the
     // widest single contiguous run of text.
