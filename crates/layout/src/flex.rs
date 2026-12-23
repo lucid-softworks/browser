@@ -252,13 +252,16 @@ fn layout_flex_with_height(
         }
 
         let used_main: f32 = sizes.iter().sum::<f32>() + total_gap;
-        let leftover = (main_box - used_main).max(0.0);
+        // Positional alignment can shift overflowing content before the start edge.
+        // Distributed alignment must not turn a deficit into negative gaps.
+        let free_space = main_box - used_main;
+        let leftover = free_space.max(0.0);
 
         // justify-content: leading offset + spacing between items.
         let (mut pos, between_extra) = match cs.justify_content {
             style::JustifyContent::FlexStart => (0.0, 0.0),
-            style::JustifyContent::FlexEnd => (leftover, 0.0),
-            style::JustifyContent::Center => (leftover / 2.0, 0.0),
+            style::JustifyContent::FlexEnd => (free_space, 0.0),
+            style::JustifyContent::Center => (free_space / 2.0, 0.0),
             style::JustifyContent::SpaceBetween => {
                 if n > 1 {
                     (0.0, leftover / (n - 1) as f32)

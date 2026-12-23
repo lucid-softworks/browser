@@ -1546,6 +1546,51 @@ mod tests {
     }
 
     #[test]
+    fn flex_overflow_keeps_alignment_offsets_but_not_negative_gaps() {
+        use style::JustifyContent::*;
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let first = doc.append_element(row, "div");
+        let second = doc.append_element(row, "div");
+        let mut styles = HashMap::new();
+        for id in [first, second] {
+            styles.insert(
+                id,
+                style::ComputedStyle {
+                    width: Some(26.0),
+                    height: Some(20.0),
+                    flex_shrink: 0.0,
+                    ..block_style(true)
+                },
+            );
+        }
+        // 56px of content in a 24px wrapper, including the explicit 4px gap.
+        for (alignment, start) in [
+            (Center, -16.0),
+            (FlexEnd, -32.0),
+            (FlexStart, 0.0),
+            (SpaceBetween, 0.0),
+            (SpaceAround, 0.0),
+            (SpaceEvenly, 0.0),
+        ] {
+            styles.insert(
+                row,
+                style::ComputedStyle {
+                    display: style::Display::Flex,
+                    width: Some(24.0),
+                    column_gap: 4.0,
+                    justify_content: alignment,
+                    ..block_style(true)
+                },
+            );
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let x = rect_of(&root, row).x;
+            assert_eq!(rect_of(&root, first).x - x, start, "{alignment:?}");
+            assert_eq!(rect_of(&root, second).x - x, start + 30., "{alignment:?}");
+        }
+    }
+
+    #[test]
     fn flex_row_space_between_anchors_first_and_last() {
         let mut doc = dom::Document::new();
         let root = doc.root();
