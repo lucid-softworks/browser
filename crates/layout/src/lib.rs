@@ -572,6 +572,31 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_space_before_inline_block_is_measured_and_wraps() {
+        for (text, width, expected_x) in [("a", 100., 12.), ("a   ", 100., 24.), ("a ", 33., 0.)] {
+            let mut doc = dom::Document::new();
+            let body = doc.append_element(doc.root(), "body");
+            let span = doc.append_element(body, "span");
+            doc.append_child(span, dom::NodeData::Text(text.into()));
+            let link = doc.append_element(body, "a");
+            let mut source = block_style(false);
+            source.font_size = 20.;
+            let styles = HashMap::from([
+                (body, block_style(true)),
+                (span, source),
+                (link, inline_block(10., 10.)),
+            ]);
+            let root = layout_document(&doc, &styles, width, 100., &Stub, &HashMap::new(), None);
+            let rect = find_box(&root, &|b| b.node == Some(link))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!(rect.x, expected_x, "{text:?} at {width}");
+            assert_eq!(rect.y > 0., width == 33.);
+        }
+    }
+
+    #[test]
     fn space_between_styled_runs_uses_the_same_spacing_as_text() {
         let mut doc = dom::Document::new();
         let body = doc.append_element(doc.root(), "body");

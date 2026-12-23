@@ -865,7 +865,12 @@ pub(crate) fn build_box(
             // Apply text-transform (inherited from the nearest element) to the rendered string so
             // the transformed text is what gets measured + painted.
             let transform = nearest_element_text_transform(doc, id, styles);
-            let transformed = apply_text_transform(&collapsed, transform);
+            let mut transformed = apply_text_transform(&collapsed, transform);
+            // Keep one pending separator for inline layout. Only a following item
+            // on the same line can consume it.
+            if text.ends_with(|c: char| c.is_ascii_whitespace()) {
+                transformed.push(' ');
+            }
             let tb = LayoutBox::new(BoxContent::Text(transformed), ps, Some(id));
             out.push(tb);
         }
