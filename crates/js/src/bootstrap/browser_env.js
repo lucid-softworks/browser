@@ -7564,15 +7564,8 @@
 
   // --- hit-testing: elementFromPoint / caretPositionFromPoint / caretRangeFromPoint -----------
   //
-  // The engine lays out the page and pushes every box's border-box rect (CSS px, document-absolute,
-  // top-origin) to this worker as `layout_rects`, read here via `__rect(id)` (which already returns
-  // the rect VIEWPORT-relative, i.e. with the vertical scroll subtracted). We cannot reach the
-  // engine's live layout tree synchronously from the JS thread, so the hit-test runs here against
-  // those pushed rects, using the live DOM (`__children`/`__parent`/`__nodeType`) for tree depth.
-  //
-  // `__elementAtPoint(x, y)` — x/y are CSS px, viewport-relative — returns the deepest ELEMENT node
-  // id whose laid-out box contains the point, or -1 when the point is outside the viewport or hits
-  // no box. It is the native primitive the three public methods are built on.
+  // __deepestNodeAtPoint reads individual clipped fragments in reverse paint
+  // order from the same layout snapshot that supplies CSSOM geometry.
   function __viewportClientWidth() {
     var w = Number(globalThis.innerWidth) || 0;
     if (w > 0) { return w; }
@@ -7584,57 +7577,6 @@
     if (h > 0) { return h; }
     try { var c = document.documentElement && document.documentElement.clientHeight; if (typeof c === "number" && c > 0) { return c; } } catch (e) {}
     return 0;
-  }
-  // Deepest node (element OR text) whose engine-pushed rect contains the viewport point. Walks the
-  // DOM tree; a child hit wins over its ancestor (deepest box on top). Ignores pointer-events (the
-  // pushed rects carry no paint/pointer metadata) — adequate for the WPT cases, which only need the
-  // node the point geometrically lands in. The pushed rects are the UNTRANSFORMED border boxes, so
-  // hit-testing through CSS transforms (translate/rotate/scale) uses the pre-transform box — an
-  // approximation that matches the painter only for the identity transform. Returns a node id or -1.
-  function __deepestNodeAtPoint(x, y) {
-    function rectOf(nodeId) {
-      var r = null;
-      try { r = __rect(nodeId); } catch (e) {}
-      return r;
-    }
-    function contains(r) { return r && x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
-    // Depth-first; recurse into children first so deeper boxes take precedence, matching the
-    // engine's `deepest_node_at`. Returns the deepest descendant-or-self node that contains the
-    // point, or -1.
-    function visit(nodeId) {
-      var kids;
-      try { kids = __children(nodeId); } catch (e) { kids = []; }
-      // Match layout's sibling paint ordering: positioned boxes sit above in-flow siblings,
-      // with negative stack levels below them. Equal levels retain tree order.
-      var ordered = [];
-      for (var k = 0; k < kids.length; k++) {
-        var group = 1, z = 0;
-        if (__nodeType(kids[k]) === 1) {
-          try {
-            var cs = getComputedStyle(__nodeFor(kids[k]));
-            if (cs.position && cs.position !== "static") {
-              z = parseInt(cs.getPropertyValue("z-index"), 10) || 0;
-              group = z < 0 ? 0 : 2;
-            }
-          } catch (e2) {}
-        }
-        ordered.push({ id: kids[k], group: group, z: z, index: k });
-      }
-      ordered.sort(function (a, b) { return a.group - b.group || a.z - b.z || a.index - b.index; });
-      kids = ordered.map(function (item) { return item.id; });
-      for (var i = kids.length - 1; i >= 0; i--) {
-        var hit = visit(kids[i]);
-        if (hit >= 0) { return hit; }
-      }
-      var t = __nodeType(nodeId);
-      // Only element (1) and text (3) boxes are candidates; skip comments / others.
-      if (t === 1 || t === 3) {
-        if (contains(rectOf(nodeId))) { return nodeId; }
-      }
-      return -1;
-    }
-    var rootId = __documentRootId();
-    return visit(rootId);
   }
   // Public native: deepest ELEMENT at the viewport point (text hits climb to their element parent),
   // or -1 when outside the viewport / no box.
@@ -7659,8 +7601,7 @@
     });
   }
   if (typeof document.elementsFromPoint !== "function") {
-    // Best-effort: the topmost element, then its ancestor chain (the engine pushes no z-order, so we
-    // approximate the stack by the ancestor chain of the deepest hit).
+    // Best-effort: the topmost element, then its ancestor chain.
     def(document, "elementsFromPoint", function (x, y) {
       var out = [];
       var id = globalThis.__elementAtPoint(x, y);

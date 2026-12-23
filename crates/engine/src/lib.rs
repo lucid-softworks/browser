@@ -1339,6 +1339,27 @@ mod tests {
     }
 
     #[test]
+    fn point_queries_follow_clipping_before_and_after_script_layout() {
+        let html = r#"<body style="margin:0">
+        <div id="under" style="height:120px"></div>
+        <div id="clipper" style="position:absolute;top:0;left:0;width:100px;height:40px;overflow:hidden">
+          <div id="child" style="height:100px"></div>
+        </div>
+        <script>var initialHit=document.elementFromPoint(20,60).id;</script></body>"#;
+        let mut e = load_rendered(html, "browser_point_clip.html", 200, 150);
+        assert_eq!(e.console_eval("initialHit"), "under");
+        e.set_viewport(200, 150, 2.);
+        e.render();
+        assert_eq!(
+            e.console_eval(
+                "[document.elementFromPoint(20,20).id,document.elementFromPoint(20,60).id].join()"
+            ),
+            "child,under"
+        );
+        assert_eq!(e.console_eval("document.getElementById('clipper').style.overflow='visible';document.elementFromPoint(20,60).id"),"child");
+    }
+
+    #[test]
     fn nested_fixed_dialog_stacks_in_nearest_context() {
         for (name, wrapper, level, expected) in [
             ("auto", "", 3, "dialog"),
@@ -1355,6 +1376,12 @@ mod tests {
                 (0, 0, 255)
             };
             assert_eq!(px_at(&e, 30, 110), color, "{name}");
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(30,110).id"),
+                expected,
+                "{name}"
+            );
+            e.render();
             e.dispatch_click(30., 110.);
             assert_eq!(e.console_eval("hit"), expected, "{name}");
         }

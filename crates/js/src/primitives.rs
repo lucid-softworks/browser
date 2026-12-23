@@ -891,6 +891,19 @@ pub(crate) fn prim_node_type(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeR
     rv.set_int32(ty);
 }
 
+/// Return the frontmost painted fragment at a viewport-relative CSS point.
+fn prim_node_at_point(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
+    let x = scope.coerce_number(&args.get(0)).unwrap_or(f64::NAN) as f32;
+    let y = scope.coerce_number(&args.get(1)).unwrap_or(f64::NAN) as f32;
+    let state = host_state(scope);
+    crate::forced_layout::ensure_layout_fresh(&state);
+    let node = state
+        .hit_regions
+        .borrow()
+        .node_at(x, y + state.viewport_scroll_y.get());
+    rv.set_int32(node.map_or(-1, |id| id.0 as i32));
+}
+
 /// `__rect(id) -> { x, y, width, height, top, left, right, bottom } | null`
 ///
 /// Looks `id` up in the engine-pushed `layout_rects`. The stored rect is document-absolute
@@ -2346,6 +2359,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__tag", prim_tag);
     set_fn(scope, global, "__namespaceUri", prim_namespace_uri);
     set_fn(scope, global, "__nodeType", prim_node_type);
+    set_fn(scope, global, "__deepestNodeAtPoint", prim_node_at_point);
     set_fn(scope, global, "__rect", prim_rect);
     set_fn(scope, global, "__naturalSize", prim_natural_size);
     set_fn(

@@ -996,14 +996,15 @@ impl Engine {
             .collect();
         let scroll_y_css = self.scroll_y * inv;
         let doc_height_css = cache.content_h * inv;
-        session.set_layout_rects(
-            list,
+        session.set_layout_rects(js::LayoutSnapshot {
+            rects: list,
             naturals,
-            inset_list,
-            margin_list,
+            insets: inset_list,
+            margins: margin_list,
             scroll_y_css,
             doc_height_css,
-        );
+            hit_regions: layout::HitRegions::from_layout(&cache.root, inv),
+        });
     }
 
     /// Pull CSSOM element scroll offsets from the live JS context and apply their delta to the

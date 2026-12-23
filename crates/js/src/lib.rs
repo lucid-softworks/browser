@@ -151,6 +151,8 @@ struct HostState {
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
     /// blocked, so we cannot reach the engine's cascade — we run `style::cascade` here ourselves).
     computed_cache: RefCell<Option<(u64, HashMap<dom::NodeId, style::ComputedStyle>)>>,
+    /// Individual clipped fragments in paint order, in document CSS pixels.
+    hit_regions: RefCell<layout::HitRegions>,
     /// Element border-box rects pushed by the engine after each (re)layout, keyed by node id.
     /// `(x, y, width, height)` in **CSS px**, document-absolute, top-origin. Empty until the first
     /// `SessionCmd::SetRects`. Read by the `__rect` / `__elemMetrics` primitives that back
@@ -268,6 +270,7 @@ impl HostState {
             dom_version: Cell::new(0),
             document_names_version: Cell::new(0),
             computed_cache: RefCell::new(None),
+            hit_regions: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
             rects_dom_version: Cell::new(0),
             style_context_revision: Cell::new(0),
