@@ -43,16 +43,17 @@ pub(crate) fn intrinsic_width(
         return edges + vertical_block_size(boxx, measurer);
     }
 
-    // A row flex container's unwrapped width includes every in-flow
-    // item's outer contribution, even when the items are block-level.
+    // Flex items contribute separately, even when their original display
+    // was inline. A column stacks them instead of concatenating their text.
     if let Some(cs) = style_of(boxx, styles) {
         if matches!(
             cs.display,
             style::Display::Flex | style::Display::InlineFlex
-        ) && matches!(
-            cs.flex_direction,
-            style::FlexDirection::Row | style::FlexDirection::RowReverse
         ) {
+            let row = matches!(
+                cs.flex_direction,
+                style::FlexDirection::Row | style::FlexDirection::RowReverse
+            );
             let mut width = edges;
             let mut first = true;
             for item in &boxx.children {
@@ -77,12 +78,17 @@ pub(crate) fn intrinsic_width(
                     }
                     _ => intrinsic_width(item, styles, measurer),
                 };
+                let margin = item.dimensions.margin;
+                let outer = contribution + margin.left + margin.right;
+                if !row {
+                    width = width.max(edges + outer);
+                    continue;
+                }
                 if !first {
                     width += cs.column_gap;
                 }
                 first = false;
-                let margin = item.dimensions.margin;
-                width += contribution + margin.left + margin.right;
+                width += outer;
             }
             return width;
         }
