@@ -107,6 +107,8 @@ pub struct PaintStyle {
     /// inherits, descendants are `false` too unless one opts back in with `visibility: visible` —
     /// so the painter still recurses into children rather than culling the subtree.
     pub visible: bool,
+    /// Skip this box in pointer hit tests. Descendants may opt back in.
+    pub pointer_events_none: bool,
     /// A visited link in forced colors mode: the painter maps its LinkText to VisitedText (kept out
     /// of the computed style so getComputedStyle can't leak visited state).
     pub visited_link: bool,
@@ -178,6 +180,7 @@ impl Default for PaintStyle {
             word_break: style::WordBreak::Normal,
             opacity: 1.0,
             visible: true,
+            pointer_events_none: false,
             visited_link: false,
             display_block: false,
             clips_overflow: false,
@@ -190,6 +193,11 @@ impl Default for PaintStyle {
 }
 
 impl PaintStyle {
+    /// Test this box only. A descendant can override either inherited property.
+    pub fn accepts_pointer_events(&self) -> bool {
+        self.visible && !self.pointer_events_none
+    }
+
     /// The uniform corner radius (px); 0 when no `border-radius` is set (it lives in [`PaintExtras`]
     /// to keep the common `PaintStyle` small).
     pub fn border_radius_for(&self, width: f32, height: f32) -> f32 {

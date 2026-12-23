@@ -1012,6 +1012,11 @@ pub(crate) fn presentational_hints(
 ) -> Vec<(String, String)> {
     let tag = el.tag.to_ascii_lowercase();
     let mut out: Vec<(String, String)> = Vec::new();
+    if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
+        if let Some(value) = el.attrs.get("pointer-events") {
+            out.push(("pointer-events".into(), value.clone()));
+        }
+    }
     let attr = |name: &str| el.attrs.get(name).map(|s| s.trim().to_string());
 
     // A length attribute value: bare number → px; `N%` → percent string (length parser ignores %).
@@ -2412,6 +2417,22 @@ pub(crate) fn apply_declaration(
             // `break-word` is a deprecated alias whose effect belongs to `overflow-wrap`, and
             // `auto-phrase` needs phrase analysis we don't have — both fall back to `normal`, which
             // is the closest defined behaviour.
+            _ => {}
+        },
+        "pointer-events" => match val.trim().to_ascii_lowercase().as_str() {
+            "none" => {
+                style.extra_properties.insert(prop.into(), "none".into());
+            }
+            "initial" | "auto" => {
+                style.extra_properties.remove(prop);
+            }
+            "inherit" | "unset" => {
+                if let Some(value) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), value.clone());
+                } else {
+                    style.extra_properties.remove(prop);
+                }
+            }
             _ => {}
         },
         "visibility" => match val.trim().to_ascii_lowercase().as_str() {

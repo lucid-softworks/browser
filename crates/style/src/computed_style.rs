@@ -400,6 +400,7 @@ impl ComputedStyle {
             | "contain-intrinsic-size" => Some("none"),
             "contain" => Some("none"),
             "content-visibility" => Some("visible"),
+            "pointer-events" => Some("auto"),
             _ => None,
         };
         if let Some(value) = extra_initial {

@@ -254,7 +254,7 @@ impl HitRegions {
         let mut regions = Vec::new();
         let mut pending = vec![(root, None)];
         while let Some((b, clip)) = pending.pop() {
-            if let Some(id) = b.node {
+            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
                 let r = clipped(b.dimensions.border_box(), clip);
                 if r.width > 0. && r.height > 0. {
                     regions.push((

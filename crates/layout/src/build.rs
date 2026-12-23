@@ -309,6 +309,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         word_break: cs.word_break,
         opacity: cs.opacity,
         visible: cs.visibility == style::Visibility::Visible,
+        pointer_events_none: cs
+            .extra_properties
+            .get("pointer-events")
+            .is_some_and(|v| v == "none"),
         visited_link: cs.visited_link,
         display_block: cs.display_block,
         clips_overflow: cs.overflow_scrollport,

@@ -1107,6 +1107,63 @@ mod tests {
     }
 
     #[test]
+    fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+            <div id="under" style="width:200px;height:80px"></div>
+            <div style="position:fixed;left:0;top:0;width:200px;height:80px;visibility:hidden">
+              <div id="scrim" style="width:200px;height:40px"></div>
+              <div id="shown" style="width:40px;height:40px;margin-left:100px;visibility:visible"></div>
+            </div>
+            <div id="overlay" style="position:fixed;left:0;top:0;width:200px;height:80px;opacity:0;pointer-events:none">
+              <div id="child" style="width:100px;height:40px"></div>
+              <div id="active" style="width:100px;height:40px;pointer-events:auto"></div>
+            </div>
+            <script>document.addEventListener('click', e => document.body.dataset.hit = e.target.id)</script>
+            </body>"#,
+            "browser_pointer_events_overlay.html",
+            300,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(10,10).id"),
+            "under"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(child).pointerEvents"),
+            "none"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(10,60).id"),
+            "active"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(110,60).id"),
+            "shown"
+        );
+        for (x, y, expected) in [
+            (10., 10., "under"),
+            (10., 60., "active"),
+            (110., 60., "shown"),
+            (160., 70., "under"),
+        ] {
+            e.render();
+            assert!(e.dispatch_click(x, y));
+            assert_eq!(e.body_attr("data-hit").as_deref(), Some(expected));
+        }
+        // Opacity alone must not disable a transparent overlay when reopened.
+        assert_eq!(
+            e.console_eval(
+                "overlay.style.pointerEvents='auto'; document.elementFromPoint(10,10).id"
+            ),
+            "child"
+        );
+        e.render();
+        assert!(e.dispatch_click(10., 10.));
+        assert_eq!(e.body_attr("data-hit").as_deref(), Some("child"));
+    }
+
+    #[test]
     fn hit_testing_apis_element_and_caret_from_point() {
         // A div with an explicit 200x80 box flush at the top-left. The engine lays it out and seeds
         // the JS session's rect table, so the hit-testing APIs resolve against real geometry.
