@@ -1080,6 +1080,48 @@ impl<'a> Parser<'a> {
             _ => {}
         }
 
+        // In body, these end tags require a matching element in scope. In
+        // particular, a stray closer in a cell must not pop the entire table.
+        if matches!(
+            tag.as_str(),
+            "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "button"
+                | "center"
+                | "details"
+                | "dialog"
+                | "dir"
+                | "div"
+                | "dl"
+                | "fieldset"
+                | "figcaption"
+                | "figure"
+                | "footer"
+                | "header"
+                | "hgroup"
+                | "listing"
+                | "main"
+                | "menu"
+                | "nav"
+                | "ol"
+                | "pre"
+                | "search"
+                | "section"
+                | "summary"
+                | "ul"
+        ) {
+            self.close_to(
+                &[&tag],
+                &[
+                    "applet", "caption", "html", "table", "td", "th", "marquee", "object",
+                    "template",
+                ],
+            );
+            return;
+        }
+
         // Find nearest matching open element.
         if let Some(idx) = self
             .open
@@ -1832,6 +1874,23 @@ mod tests {
             text_of(&doc, children(&doc, pt)[0]),
             Some("<p>not</p> markup")
         );
+    }
+
+    #[test]
+    fn block_end_tags_cannot_escape_a_table_cell() {
+        for (tag, cell, contents) in [
+            ("center", "td", "<b><center><font>mirror</b></a><br>links"),
+            ("div", "th", "header"),
+        ] {
+            let doc = parse(&format!(
+                "<{tag}><table><tr><{cell}>{contents}</{tag}></{cell}></tr></table><table></table></{tag}><p>after"
+            ));
+            let body = children(&doc, body_of(&doc));
+            let tables = children(&doc, body[0]);
+            assert_eq!(tables.len(), 2, "{tag}");
+            assert!(tables.into_iter().all(|id| tag_of(&doc, id) == "table"));
+            assert_eq!(tag_of(&doc, body[1]), "p");
+        }
     }
 
     #[test]
