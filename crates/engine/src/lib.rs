@@ -1339,6 +1339,28 @@ mod tests {
     }
 
     #[test]
+    fn nested_fixed_dialog_stacks_in_nearest_context() {
+        for (name, wrapper, level, expected) in [
+            ("auto", "", 3, "dialog"),
+            ("lower", "", 1, "backdrop"),
+            ("equal", "", 2, "backdrop"),
+            ("local", "z-index:0", 3, "backdrop"),
+            ("opacity", "opacity:0.8", 3, "backdrop"),
+        ] {
+            let html = format!("<style>main{{position:absolute;inset:0;background:white;{wrapper}}}section{{position:fixed;top:100px;left:20px;width:160px;height:80px;z-index:{level};background:lime;display:flex}}aside{{position:fixed;inset:0;background:blue;z-index:2}}</style><main><x-host><section id=dialog></section></x-host></main><aside id=backdrop></aside><script>var hit='';document.addEventListener('click', e=>hit=e.target.id)</script>");
+            let mut e = load_rendered(&html, &format!("browser_overlay_{name}.html"), 300, 220);
+            let color = if expected == "dialog" {
+                (0, 255, 0)
+            } else {
+                (0, 0, 255)
+            };
+            assert_eq!(px_at(&e, 30, 110), color, "{name}");
+            e.dispatch_click(30., 110.);
+            assert_eq!(e.console_eval("hit"), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn positioned_checkbox_hits_above_later_in_flow_label() {
         let html = r#"<html><body style="margin:0"><div style="position:relative">
           <input id="toggle" type="checkbox" style="position:absolute;left:0;top:0;width:40px;height:40px;opacity:0">
