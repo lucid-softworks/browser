@@ -1015,6 +1015,15 @@ pub(crate) fn build_box(
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
             bx.children = children;
+            if !doc.quirks_mode
+                && node.parent.is_some_and(|parent| {
+                    styles
+                        .get(&parent)
+                        .is_some_and(|s| s.display == style::Display::Block)
+                })
+            {
+                collapse_block_edges(&mut bx, cs, styles);
+            }
             out.push(bx);
         }
         _ => {
