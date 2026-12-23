@@ -324,6 +324,41 @@ mod tests {
     }
 
     #[test]
+    fn animation_frames_progress_despite_a_live_timer_backlog() {
+        let mut e = load_rendered(
+            "<body><script>window.eventsSeen = []</script></body>",
+            "browser_live_frame_backlog.html",
+            320,
+            200,
+        );
+        e.console_eval(
+            r#"
+            let now = Date.now();
+            Date.now = () => now;
+            for (let i = 0; i < 120; i++) setTimeout(() => eventsSeen.push("timer"), 0);
+            requestAnimationFrame(t => {
+                eventsSeen.push("first");
+                window.firstTime = t;
+                queueMicrotask(() => cancelAnimationFrame(window.cancelMe));
+                requestAnimationFrame(() => eventsSeen.push("next"));
+            });
+            window.cancelMe = requestAnimationFrame(() => eventsSeen.push("cancelled"));
+            requestAnimationFrame(t => eventsSeen.push(t === firstTime ? "same" : "different"));
+            now += 40;
+        "#,
+        );
+        // Each console evaluation returns its value before draining one live turn.
+        assert_eq!(
+            e.console_eval("now += 40; eventsSeen.join()"),
+            "timer,first,same"
+        );
+        assert_eq!(
+            e.console_eval("eventsSeen.join()"),
+            "timer,first,same,timer,next"
+        );
+    }
+
+    #[test]
     fn location_reload_requests_current_url_without_appending_history() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",
