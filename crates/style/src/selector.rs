@@ -1651,7 +1651,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         // inherit a `:root` author color the way a real `:root` selector would; author rules still
         // override.
         "html { color: {TEXT}; font-size: 16px }
-         body { color: {TEXT}; font-size: 16px }
+         body { color: {TEXT}; font-size: 16px; margin: 8px }
          script, style, title { display: none }
          h1 { font-size: 32px; font-weight: bold; display: block; margin: 0.67em 0 }
          h2 { font-size: 26px; font-weight: bold; display: block; margin: 0.83em 0 }

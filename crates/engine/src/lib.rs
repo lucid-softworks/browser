@@ -1450,7 +1450,7 @@ mod tests {
         // had never re-run. `#half` resolves against the viewport, so its rect only reads 320 if it
         // was laid out at the new 640px width before dispatch — it reads 500, the pre-resize value,
         // if the stale rect table is still in place.
-        let html = "<html><body><div id=half style='width:50%;height:10px'></div><script>\
+        let html = "<html><body style='margin:0'><div id=half style='width:50%;height:10px'></div><script>\
                     window.__seen = [];\
                     addEventListener('resize', function () {\
                       window.__seen.push(innerWidth + 'x' + innerHeight\
@@ -1867,6 +1867,29 @@ mod tests {
     }
 
     // --- Form-widget rendering -----------------------------------------------------------------
+
+    #[test]
+    fn body_defaults_to_eight_pixel_margins_unless_overridden() {
+        for (markup, expected) in [
+            ("<p>quirks", "8,8,8,8,374"),
+            ("<!doctype html><p>standards", "8,8,8,8,374"),
+            ("<style>body { margin: 0 }</style><p>reset", "0,0,0,0,390"),
+            ("<body style='margin-left:20px'>partial", "8,8,8,20,362"),
+        ] {
+            let mut e = load_rendered(markup, "body-margin.html", 390, 844);
+            assert_eq!(
+                e.console_eval(
+                    r#"(() => {
+                    const body = document.body, s = getComputedStyle(body);
+                    return [s.marginTop, s.marginRight, s.marginBottom, s.marginLeft]
+                        .map(parseFloat).concat(body.getBoundingClientRect().width).join(',');
+                })()"#
+                ),
+                expected,
+                "{markup}"
+            );
+        }
+    }
 
     #[test]
     fn compat_mode_tracks_initial_doctype_only() {
@@ -3260,7 +3283,7 @@ mod tests {
         // A full-width div with a left-to-right black→white gradient: left edge ≈ black, right ≈
         // white.
         let fb = render_html(
-            r#"<html><body><div style="height:60px; background: linear-gradient(to right, rgb(0,0,0), rgb(255,255,255))"></div></body></html>"#,
+            r#"<html><body style="margin:0"><div style="height:60px; background: linear-gradient(to right, rgb(0,0,0), rgb(255,255,255))"></div></body></html>"#,
             200,
             80,
         );
@@ -3363,7 +3386,7 @@ mod tests {
         // just outside the box's lower-right should be non-background (shadow), while the far
         // top-left corner stays background-black.
         let fb = render_html(
-            r#"<html><body><div style="width:40px; height:40px; margin:20px; background:rgb(0,0,255); box-shadow: 12px 12px 0px rgb(255,0,0)"></div></body></html>"#,
+            r#"<html><body style="margin:0"><div style="width:40px; height:40px; margin:20px; background:rgb(0,0,255); box-shadow: 12px 12px 0px rgb(255,0,0)"></div></body></html>"#,
             120,
             120,
         );
