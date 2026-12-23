@@ -479,8 +479,20 @@
     }
     if (ids.length === 1) { return ids[0]; }
     var frag = __createDocumentFragment();
-    for (var j = 0; j < ids.length; j++) { __appendChild(frag, ids[j]); }
+    for (var j = 0; j < ids.length; j++) {
+      if (__nodeType(ids[j]) === 11) {
+        var children = __children(fragmentSource(ids[j])).slice();
+        for (var k = 0; k < children.length; k++) { __appendChild(frag, children[k]); }
+      } else { __appendChild(frag, ids[j]); }
+    }
     return frag;
+  }
+
+  // Template contents share the template's child list. Resolve it only for fragments,
+  // keeping the host itself out of the list of nodes to move.
+  function fragmentSource(id) {
+    var frag = __cachedNode(id);
+    return frag && typeof frag.__templateSource === "number" ? frag.__templateSource : id;
   }
 
   // True if `ancestorId` is an inclusive ancestor of `nodeId` (would create a cycle on insert).
@@ -497,13 +509,14 @@
     if (pt !== 1 && pt !== 9 && pt !== 11) {
       hierarchyRequestError("Cannot insert into a node that is not a Document, DocumentFragment, or Element.");
     }
-    if (nodeId >= 0 && isInclusiveAncestor(nodeId, parentId)) {
+    var nt = nodeId >= 0 ? __nodeType(nodeId) : -1;
+    var source = nt === 11 ? fragmentSource(nodeId) : nodeId;
+    if (nodeId >= 0 && isInclusiveAncestor(source, parentId)) {
       hierarchyRequestError("The new child element contains the parent.");
     }
     if (refId >= 0 && __parent(refId) !== parentId) {
       notFoundError("The reference child is not a child of this node.");
     }
-    var nt = nodeId >= 0 ? __nodeType(nodeId) : -1;
     if (nt === 9) { hierarchyRequestError("Nodes of type Document may not be inserted."); }
     // A DocumentType may only live in a Document; a Text node may not be a child of a Document.
     if (nt === 10 && pt !== 9) { hierarchyRequestError("Only a Document may contain a DocumentType."); }
@@ -517,7 +530,7 @@
       });
       var insertion = refId < 0 ? sequence.length : sequence.indexOf(refId);
       if (insertion < 0) { insertion = sequence.length; }
-      var incoming = nt === 11 ? __children(nodeId).slice() : [nodeId];
+      var incoming = nt === 11 ? __children(source).slice() : [nodeId];
       sequence.splice.apply(sequence, [insertion, 0].concat(incoming));
       var elements = 0, doctypes = 0, elementIndex = -1, doctypeIndex = -1;
       for (var si = 0; si < sequence.length; si++) {
@@ -539,7 +552,7 @@
     if (nodeId < 0) { return nodeId; }
     if (nodeId === refId) { return nodeId; }
     if (__nodeType(nodeId) === 11) {
-      var moving = __children(nodeId).slice();
+      var moving = __children(fragmentSource(nodeId)).slice();
       for (var i = 0; i < moving.length; i++) { __insertBefore(parentId, moving[i], refId); }
       if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
       if (globalThis.__ceOnInsert) { for (var k = 0; k < moving.length; k++) { try { globalThis.__ceOnInsert(moving[k]); } catch (e) {} } }
@@ -622,7 +635,7 @@
     }
     for (var i = 0; i < args.length; i++) {
       var n = nodeIdOf(args[i]);
-      if (n >= 0 && isInclusiveAncestor(n, parentId)) {
+      if (n >= 0 && isInclusiveAncestor(__nodeType(n) === 11 ? fragmentSource(n) : n, parentId)) {
         hierarchyRequestError("The new child element contains the parent.");
       }
     }

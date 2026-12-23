@@ -624,6 +624,73 @@ mod tests {
     }
 
     #[test]
+    fn nested_templates_share_an_inert_document_with_node_factories() {
+        let doc = html::parse("<body></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const t = document.createElement("template");
+            t.innerHTML = '<div><template is="x-wrapper"></template></div>';
+            const nested = t.content.firstChild.firstChild;
+            const owner = nested.ownerDocument;
+            let constructed = 0;
+            customElements.define("x-wrapper", class extends HTMLElement {
+                constructor() { super(); constructed++; }
+            });
+            const wrapper = owner.createElement(nested.getAttribute("is"));
+            const inert = constructed === 0 && wrapper.ownerDocument === owner;
+            nested.parentNode.replaceChild(wrapper, nested);
+            wrapper.appendChild(nested);
+            const other = document.createElement("template");
+            const foreign = document.implementation.createHTMLDocument().createElement("template");
+            [inert, owner !== document, owner.defaultView === null, owner.documentElement === null,
+             owner === t.content.ownerDocument, owner === nested.content.ownerDocument,
+             owner === other.content.ownerDocument, owner !== foreign.content.ownerDocument,
+             wrapper.localName, wrapper.firstChild === nested].join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true|true|true|true|x-wrapper|true")
+        );
+    }
+
+    #[test]
+    fn live_template_content_moves_children_on_insertion() {
+        let doc = html::parse("<html><head></head><body></body></html>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const t = document.createElement('template');
+            t.innerHTML = '<style>body { color: blue }</style><!--end-->';
+            const f = t.content, first = f.firstChild, last = f.lastChild;
+            function check(ok, message) { if (!ok) throw new Error(message); }
+            check(document.head.appendChild(f) === f, 'return value');
+            check(t.content === f && !f.childNodes.length, 'empty live fragment');
+            check(document.head.lastChild === last && last.previousSibling === first, 'order');
+            check(first.ownerDocument === document, 'adoption');
+            t.innerHTML = '<b>new</b>';
+            const b = f.firstChild;
+            let error;
+            try { b.appendChild(f); } catch (e) { error = e.name; }
+            check(error === 'HierarchyRequestError' && f.firstChild === b, 'cycle');
+            check(document.head.insertBefore(f, first) === f && first.previousSibling === b, 'ref');
+            t.innerHTML = '<i>middle</i>';
+            document.body.append('before', f, 'after');
+            check(document.body.textContent === 'beforemiddleafter' && !f.childNodes.length, 'append');
+            true
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn custom_elements_construct_before_reactions_and_templates_clone() {
         let doc = html::parse("<body><x-ready id=existing></x-ready></body>");
         let (_, out) = run_with_dom(
