@@ -5141,6 +5141,47 @@ mod tests {
     }
 
     #[test]
+    fn column_justification_uses_laid_out_item_heights() {
+        for (align, start, end) in [
+            (style::JustifyContent::SpaceBetween, 0., 70.),
+            (style::JustifyContent::Center, 20., 50.),
+        ] {
+            let mut doc = dom::Document::new();
+            let body = doc.append_element(doc.root(), "body");
+            let column = doc.append_element(body, "div");
+            let mut styles = HashMap::new();
+            styles.insert(body, block_style(true));
+            styles.insert(
+                column,
+                style::ComputedStyle {
+                    display: style::Display::Flex,
+                    flex_direction: style::FlexDirection::Column,
+                    height: Some(100.),
+                    justify_content: align,
+                    ..Default::default()
+                },
+            );
+            let items = [0, 1].map(|_| {
+                let item = doc.append_element(column, "div");
+                let child = doc.append_element(item, "div");
+                styles.insert(item, block_style(true));
+                styles.insert(
+                    child,
+                    style::ComputedStyle {
+                        height: Some(30.),
+                        ..block_style(true)
+                    },
+                );
+                item
+            });
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let top = rect_of(&tree, column).y;
+            assert_eq!(rect_of(&tree, items[0]).y - top, start);
+            assert_eq!(rect_of(&tree, items[1]).y - top, end);
+        }
+    }
+
+    #[test]
     fn flex_basis_percentage_resolves_against_container() {
         // `flex: 1 1 50%` items in a 400px flex row each get 200px (basis = 50% of the container).
         let mut doc = dom::Document::new();

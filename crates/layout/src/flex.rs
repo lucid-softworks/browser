@@ -253,34 +253,6 @@ fn layout_flex_with_height(
             }
         }
 
-        let used_main: f32 = sizes.iter().sum::<f32>() + total_gap;
-        // Positional alignment can shift overflowing content before the start edge.
-        // Distributed alignment must not turn a deficit into negative gaps.
-        let free_space = main_box - used_main;
-        let leftover = free_space.max(0.0);
-
-        // justify-content: leading offset + spacing between items.
-        let (mut pos, between_extra) = match cs.justify_content {
-            style::JustifyContent::FlexStart => (0.0, 0.0),
-            style::JustifyContent::FlexEnd => (free_space, 0.0),
-            style::JustifyContent::Center => (free_space / 2.0, 0.0),
-            style::JustifyContent::SpaceBetween => {
-                if n > 1 {
-                    (0.0, leftover / (n - 1) as f32)
-                } else {
-                    (0.0, 0.0)
-                }
-            }
-            style::JustifyContent::SpaceAround => {
-                let each = if n > 0 { leftover / n as f32 } else { 0.0 };
-                (each / 2.0, each)
-            }
-            style::JustifyContent::SpaceEvenly => {
-                let each = leftover / (n + 1) as f32;
-                (each, each)
-            }
-        };
-
         // Order items along main axis (reverse handled by iterating in reverse).
         let order_iter: Vec<usize> = if reverse {
             line.iter().rev().cloned().collect()
@@ -301,9 +273,9 @@ fn layout_flex_with_height(
         // item that reported one line but wrapped to three would let the following sibling sit on
         // top of it (the observed vertical overlap).
         let mut actual_cross: Vec<f32> = vec![0.0; metas.len()]; // per-meta, item margin-box cross
-        let mut actual_laid: Vec<f32> = vec![0.0; metas.len()]; // per-meta, content height laid out
-                                                                // For `align-*: [first|last] baseline`: each participating item's baseline as an offset from
-                                                                // its cross-start margin edge. Only well-defined for a (horizontal) row container — see below.
+        let mut extents: Vec<f32> = vec![0.0; metas.len()]; // per-meta, used main extent
+                                                            // For `align-*: [first|last] baseline`: each participating item's baseline as an offset from
+                                                            // its cross-start margin edge. Only well-defined for a (horizontal) row container — see below.
         let mut item_baseline: Vec<Option<f32>> = vec![None; metas.len()];
         for &mi in line {
             let item_main = size_of(mi);
@@ -322,7 +294,23 @@ fn layout_flex_with_height(
                 child.dimensions.content.width = (meta.cross - meta.cross_edges).max(0.0);
             }
             let laid = layout_flex_item_contents(child, ctx, styles, measurer);
-            actual_laid[mi] = laid;
+            // For column flex the main extent is the laid-out height (so the next item clears it).
+            extents[mi] = if main_horizontal {
+                item_main
+            } else {
+                let has_explicit_main = explicit_height(&boxx.children[meta.idx], styles).is_some();
+                if has_explicit_main
+                    || (main_avail.is_finite()
+                        && style_of(&boxx.children[meta.idx], styles)
+                            .is_some_and(|cs| cs.overflow_scrollport))
+                {
+                    item_main
+                } else {
+                    let laid_main = laid + meta.main_edges;
+                    laid_main.max(item_main)
+                }
+            };
+
             // The item's cross-axis margin-box extent: explicit cross size if set, else the
             // greater of the single-line estimate and what the contents actually needed.
             let has_explicit_cross = if main_horizontal {
@@ -380,6 +368,39 @@ fn layout_flex_with_height(
             Some(c) if !wrap => c,
             Some(c) if lines.len() == 1 => c.max(content_cross),
             _ => content_cross,
+        };
+
+        let used_main: f32 = line.iter().map(|&mi| extents[mi]).sum::<f32>() + total_gap;
+        // Positional alignment can shift overflowing content before the start edge.
+        // Distributed alignment must not turn a deficit into negative gaps.
+        // An auto-height column grows with its contents.
+        let free_space = if main_avail.is_finite() {
+            main_box - used_main
+        } else {
+            0.
+        };
+        let leftover = free_space.max(0.0);
+
+        // justify-content: leading offset + spacing between items.
+        let (mut pos, between_extra) = match cs.justify_content {
+            style::JustifyContent::FlexStart => (0.0, 0.0),
+            style::JustifyContent::FlexEnd => (free_space, 0.0),
+            style::JustifyContent::Center => (free_space / 2.0, 0.0),
+            style::JustifyContent::SpaceBetween => {
+                if n > 1 {
+                    (0.0, leftover / (n - 1) as f32)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            style::JustifyContent::SpaceAround => {
+                let each = if n > 0 { leftover / n as f32 } else { 0.0 };
+                (each / 2.0, each)
+            }
+            style::JustifyContent::SpaceEvenly => {
+                let each = leftover / (n + 1) as f32;
+                (each, each)
+            }
         };
 
         // ---- Pass B: position each item now that the line cross size is known. For column flex
@@ -441,23 +462,7 @@ fn layout_flex_with_height(
                 cross_off
             };
 
-            // For column flex the main extent is the laid-out height (so the next item clears it).
-            let main_extent = if main_horizontal {
-                item_main
-            } else {
-                let has_explicit_main = explicit_height(&boxx.children[meta.idx], styles).is_some();
-                if has_explicit_main
-                    || (main_avail.is_finite()
-                        && style_of(&boxx.children[meta.idx], styles)
-                            .is_some_and(|cs| cs.overflow_scrollport))
-                {
-                    item_main
-                } else {
-                    let laid_main = actual_laid[mi] + meta.main_edges;
-                    laid_main.max(item_main)
-                }
-            };
-
+            let main_extent = extents[mi];
             // Compute the child's margin-box origin in (main, cross) then map to (x, y).
             let cur_main = if main_horizontal { pos } else { col_pos };
             let main_origin = main_start + cur_main;
