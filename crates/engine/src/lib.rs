@@ -1451,6 +1451,42 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_svg_geometry_tracks_live_dimensions() {
+        let mut e = load_rendered(
+            r#"<html><body>
+            <svg id="mark" width="93" height="20" viewBox="0 0 93 20"></svg>
+            <script>var mark = document.getElementById("mark");</script>
+        </body></html>"#,
+            "browser_svg_geometry.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            function size() {
+                const r = mark.getBoundingClientRect();
+                return r.width + 'x' + r.height;
+            }
+            document.body.setAttribute('data-test','1');
+            const initial = size();
+            mark.setAttribute('width','120px');
+            const changed = size();
+            mark.removeAttribute('width');
+            mark.removeAttribute('height');
+            mark.setAttribute('viewBox','0,0,60,30');
+            const fromViewBox = size();
+            mark.style.width='40px';
+            [initial,changed,fromViewBox,size()].join(',')
+        "#
+            ),
+            "93x20,120x20,60x30,40x20"
+        );
+        e.render();
+        assert_eq!(e.console_eval("size()"), "40x20");
+    }
+
+    #[test]
     fn positioned_checkbox_hits_above_later_in_flow_label() {
         let html = r#"<html><body style="margin:0"><div style="position:relative">
           <input id="toggle" type="checkbox" style="position:absolute;left:0;top:0;width:40px;height:40px;opacity:0">
