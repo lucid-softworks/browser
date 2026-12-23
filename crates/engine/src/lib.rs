@@ -4351,6 +4351,33 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn navigation_delivers_stylesheet_events_after_layout() {
+        let dir = std::env::temp_dir().join(format!("browser-css-events-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(dir.join("ready.css"), "#target { width: 137px }").unwrap();
+        std::fs::write(&path,r#"<html><body><div id="target"></div><script>
+            window.events = [];
+            for (const href of ['ready.css','missing.css','ready.css']) {
+                const link = document.createElement('link');
+                link.rel = 'stylesheet';
+                link.href = href;
+                link.onload = e => events.push([e.type, e.bubbles, document.getElementById('target').offsetWidth].join('/'));
+                link.onerror = e => events.push(e.type);
+                document.head.appendChild(link);
+            }
+        </script></body></html>"#).unwrap();
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        e.tick();
+        assert_eq!(
+            e.console_eval("events.join(',')"),
+            "load/false/137,error,load/false/137"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Render a canvas page at 1x and return the framebuffer pixel (r,g,b,a) at device (x,y).
     fn canvas_render_px(
         html: &str,
