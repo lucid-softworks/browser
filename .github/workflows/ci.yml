@@ -2,6 +2,20 @@ name: CI
 
 on:
   pull_request:
+    paths:
+      - 'crates/**'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - '.github/actions/finish-cargo/**'
+      - 'rustfmt.toml'
+      - '.rustfmt.toml'
+      - 'clippy.toml'
+      - '.clippy.toml'
+      - '.github/workflows/ci.yml'
+      - '!**/*.md'
   push:
     branches: [main]
     # Release tags are validated by the cross-platform desktop workflow.
@@ -27,7 +41,12 @@ jobs:
   # Fast lint pass (one OS): formatting + clippy. Fails the PR on warnings. PRs + main only — the
   # tags use the cross-platform desktop workflow, so skip lint here.
   lint:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    if: &run-ci >-
+      !startsWith(github.ref, 'refs/tags/') &&
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -36,6 +55,9 @@ jobs:
           toolchain: '1.99.1'
           components: rustfmt, clippy
       - run: cargo fmt --all --check
+      # PRs test these scripts separately so they can skip the Rust workspace.
+      - if: github.event_name == 'push'
+        run: bash scripts/release-notes.test.sh
       - name: Cache Rust compilations
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
@@ -52,11 +74,11 @@ jobs:
         with:
           label: lint
 
-  # The Rust engine + all unit tests build and pass on Linux. Runs on PRs and main as a per-push
+  # The Rust engine + all unit tests build and pass on Linux. Runs on workspace PRs and main as a
   # gate so test regressions surface before merge. Desktop builds also run on Windows and macOS
-  # in desktop.yml; the optional Swift/AppKit shell has a separate release workflow.
+  # in desktop.yml.
   test:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    if: *run-ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -87,25 +109,3 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           label: release-tests
-
-  lumen:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.99.1'
-      - name: Test Lumen property-cache and native interruption regressions
-        run: |
-          # Upstream's unit-test module includes these benchmark fixtures at compile time.
-          # Pin the same source used by Lumen's scripts/run-v8bench.sh.
-          mkdir -p v8-v7
-          fixture_source="https://raw.githubusercontent.com/mozilla/arewefastyet/0e2160885d0ca693577d54f1bbbe572f052282c6/benchmarks/v8-v7"
-          curl -fL --retry 3 "$fixture_source/base.js" -o v8-v7/base.js
-          curl -fL --retry 3 "$fixture_source/richards.js" -o v8-v7/richards.js
-          cargo test --config profile.test.package.lumen.opt-level=0 --locked -p lumen --lib --timings -- stub_cache_ native_interrupt
-      - uses: ./.github/actions/finish-cargo
-        if: ${{ !cancelled() }}
-        with:
-          label: lumen

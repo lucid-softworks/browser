@@ -1,5 +1,10 @@
 //! WebDriver server binary. Usage: `cargo run -p webdriver -- --port 4444`.
 
+// Reuse small, short-lived allocations across script calls on each worker.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[global_allocator]
+static ALLOCATOR: engine::ScriptAllocator = engine::ScriptAllocator;
+
 fn main() {
     // Automation must never serve stale resources: WPT (and any test runner) regenerates pages and
     // endpoints per run, so the engine's opt-in on-disk HTTP cache would poison results by replaying

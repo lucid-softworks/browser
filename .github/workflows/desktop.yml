@@ -2,9 +2,19 @@ name: Desktop
 
 on:
   pull_request:
+    paths:
+      - 'crates/**'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - '.github/actions/finish-cargo/**'
+      - '.github/workflows/desktop.yml'
+      - '!**/*.md'
   push:
     branches: [main]
-    tags: ['v*']
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -23,9 +33,12 @@ env:
   KACHE_NATIVE_RUNTIME_WARMUP: '0'
 
 jobs:
-  # Run tests and packaging independently. The single desktop binary is compiled
-  # in test and production configurations, covering the former cargo check pass.
   test:
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     name: Desktop (${{ matrix.platform }})
     strategy: &platforms
       fail-fast: false
@@ -37,7 +50,8 @@ jobs:
           - os: windows-latest
             platform: windows
             binary: browser.exe
-          - os: macos-15
+          # Tagged releases reuse this matrix and stay on GitHub-hosted macOS.
+          - os: ${{ github.ref_type == 'tag' && 'macos-15' || 'pulsar-macos' }}
             platform: macos-arm64
             arch: arm64
             binary: browser
@@ -47,9 +61,9 @@ jobs:
             binary: browser
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - &toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: '1.99.1'
       # Reuse Cargo's compiled dependencies directly on macOS. A cold PR
@@ -62,15 +76,8 @@ jobs:
           # Compressing a cold Intel test archive at the default level took 56s.
           ZSTD_CLEVEL: '1'
         with:
-          key: ${{ matrix.platform }}-${{ github.job == 'package' && github.event_name == 'pull_request' && 'preview-v2' || 'default' }}
+          key: ${{ matrix.platform }}-default
           cache-bin: false
-      # Register after rust-cache so this archive is saved before its cleanup.
-      - &lumen-cache
-        name: Cache vendored Lumen on macOS
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/cache-lumen
-        with:
-          profile: ${{ github.job == 'test' && 'test' || github.event_name == 'pull_request' && 'preview' || 'release' }}
       - &cache
         name: Cache Rust compilations
         if: runner.os != 'macOS'
@@ -103,36 +110,22 @@ jobs:
           label: desktop-test-${{ matrix.platform }}
 
   package:
+    if: github.event_name != 'pull_request'
     name: Package desktop (${{ matrix.platform }})
     strategy: *platforms
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *toolchain
       - *mac-cache
-      - *lumen-cache
       - *cache
       - *linux-libraries
       # This also builds the FFI libraries and WebDriver previously built in CI.
       - name: Build release workspace including desktop
         if: runner.os == 'Linux'
         run: cargo build --locked --workspace --release --timings
-      # PR installers exercise the same native packaging and launch checks.
-      # Keep the full release profile for main, tags and manual builds.
-      - name: Build macOS PR executable
-        if: runner.os == 'macOS' && github.event_name == 'pull_request'
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '13.0'
-          CARGO_PROFILE_RELEASE_LTO: 'off'
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
-        # Avoid optimizing the GPU and codec stacks for a packaging check.
-        # Keep the browser workspace and the JS interpreter at level 1.
-        run: |
-          cargo build --locked --release -p browser-desktop --timings \
-            --config 'profile.release.package."*".opt-level=0' \
-            --config profile.release.package.lumen.opt-level=1
       - name: Build desktop executable
-        if: runner.os == 'Windows' || (runner.os == 'macOS' && github.event_name != 'pull_request')
+        if: runner.os == 'Windows' || runner.os == 'macOS'
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: cargo build --locked --release -p browser-desktop --timings
@@ -157,7 +150,7 @@ jobs:
           export DMG_LAYOUT_PYTHON="$RUNNER_TEMP/dmg-tools/bin/python"
           version="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "browser-desktop"))')"
           scripts/package-macos.sh target/release/browser "dist/browser-${{ matrix.platform }}" "$version" "$PACKAGE_ARCH" "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: package
         with:
           name: browser-${{ matrix.platform }}

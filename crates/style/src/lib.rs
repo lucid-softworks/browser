@@ -302,6 +302,16 @@ mod tests {
     }
 
     #[test]
+    fn logical_padding_preserves_math_arguments() {
+        let doc = html::parse(
+            r#"<div style="font-size:20px;padding-block:clamp(48px, 56px, 80px);padding-inline:calc(1em + 4px) 8px;padding-block:10px invalid;padding-inline:1px 2px 3px"></div>"#,
+        );
+        let map = cascade(&doc, &[]);
+        let p = map[&elem(&doc, |e| e.tag == "div")].padding;
+        assert_eq!((p.top, p.bottom, p.left, p.right), (56., 56., 24., 8.));
+    }
+
+    #[test]
     fn logical_size_longhands_map_to_physical_width_height() {
         // inline-size/block-size (and their min/max) resolve to physical width/height under the
         // engine's LTR horizontal-tb assumption — incl. percentages routed through the width arm.
@@ -328,6 +338,33 @@ mod tests {
             (map[&div].font_size - 16.0).abs() < 0.5,
             "1.6rem against a 10px root should be 16px, got {}",
             map[&div].font_size
+        );
+    }
+
+    #[test]
+    fn background_shorthand_resets_only_after_successful_parse() {
+        let doc = html::parse("<button>Menu</button><div></div><p></p><span></span><i></i>");
+        let sheet = css::parse(
+            "button { background: 0 0 }
+            div, p, span, i { background-color: red }
+            div { background: center no-repeat }
+            p { background: 0 0 invalid; background: left right; background: blue green; background: 0 0 / -1px; background: red, blue }
+            span { background: url(icon.png) 0 0/cover no-repeat repeat, #00ff0080 }
+            i { background: transparent }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let style = |tag: &str| &map[&elem(&doc, |e| e.tag == tag)];
+        for tag in ["button", "div", "i"] {
+            assert_eq!(style(tag).background_color, None);
+            assert_eq!(style(tag).background_alpha, 0);
+        }
+        assert_eq!(style("p").background_color, Some((255, 0, 0)));
+        assert_eq!(style("span").background_color, Some((0, 255, 0)));
+        assert_eq!(style("span").background_alpha, 128);
+        assert_eq!(style("span").background_repeat, BgRepeat::RepeatY);
+        assert_eq!(
+            style("span").background_image_url.as_deref(),
+            Some("icon.png")
         );
     }
 
@@ -424,7 +461,7 @@ mod tests {
         let h1 = elem(&doc, |e| e.tag == "h1");
         let s = &map[&h1];
         assert_eq!(s.font_size, 32.0);
-        assert!(s.bold);
+        assert!(s.is_bold());
         assert!(s.display_block);
     }
 
@@ -518,6 +555,22 @@ mod tests {
             (map[&span].font_size - 99.0).abs() > 0.5,
             ":lang(tr) must not match"
         );
+    }
+
+    #[test]
+    fn em_letter_spacing_uses_computed_size_and_inherits_as_a_length() {
+        let css = "div{letter-spacing:-.0625em;font-size:64px}span{font-size:12px}";
+        for tag in ["div", "span"] {
+            let s = cs_of("<div><span>x</span></div>", css, |e| e.tag == tag);
+            assert_eq!(s.letter_spacing, -4.);
+            assert_eq!(s.get_property("letter-spacing"), "-4px");
+        }
+        let reset = cs_of(
+            "<div><span>x</span></div>",
+            &format!("{css}span{{letter-spacing:initial}}"),
+            |e| e.tag == "span",
+        );
+        assert_eq!(reset.letter_spacing, 0.);
     }
 
     #[test]
@@ -711,6 +764,46 @@ mod tests {
     }
 
     #[test]
+    fn numeric_and_relative_font_weights() {
+        for (specified, expected) in [
+            ("1", "1"),
+            ("150.25", "150.25"),
+            ("1000", "1000"),
+            ("calc(0)", "1"),
+            ("calc(900 + 300)", "1000"),
+            ("calc(100 + (sign(20cqw - 10px) * 5))", "95"),
+            ("lighter", "400"),
+            ("bolder", "900"),
+            ("inherit", "550"),
+            ("initial", "400"),
+            ("0", "550"),
+            ("1001", "550"),
+            ("calc(500px)", "550"),
+        ] {
+            let s = cs_of(
+                "<div><p>x</p></div>",
+                &format!("div {{width:10px;font-weight:550}} p{{font-weight:{specified}}}"),
+                |e| e.tag == "p",
+            );
+            assert_eq!(s.get_property("font-weight"), expected, "{specified}");
+        }
+        for (parent, lighter, bolder) in [
+            (1., 1., 400.),
+            (349., 100., 400.),
+            (350., 100., 700.),
+            (549., 100., 700.),
+            (550., 400., 900.),
+            (750., 700., 900.),
+            (950., 700., 950.),
+        ] {
+            assert_eq!(parse_font_weight("lighter", parent), Some(lighter));
+            assert_eq!(parse_font_weight("bolder", parent), Some(bolder));
+        }
+        let s = cs_of("<p>x</p>", "p{font: 542.5 20px serif}", |e| e.tag == "p");
+        assert_eq!(s.font_weight, 542.5);
+    }
+
+    #[test]
     fn font_shorthand_prefix_categories_and_math() {
         for prefix in ["bold normal", "normal bold", "normal normal bold normal"] {
             let cs = cs_of(
@@ -718,7 +811,7 @@ mod tests {
                 &format!("div {{ font:{prefix} calc(10px + 2px)/calc(1em + 2px) serif }}"),
                 |e| e.tag == "div",
             );
-            assert!(cs.bold, "{prefix}");
+            assert!(cs.is_bold(), "{prefix}");
             assert_eq!(cs.font_size, 12.0);
             assert_eq!(cs.line_height, Some(14.0));
         }
@@ -746,7 +839,7 @@ mod tests {
                 |e| e.tag == "div",
             );
             assert_eq!(
-                (cs.font_size, cs.line_height, cs.bold, cs.italic),
+                (cs.font_size, cs.line_height, cs.is_bold(), cs.italic),
                 (18.0, Some(36.0), true, true),
                 "{value}"
             );
@@ -779,19 +872,19 @@ mod tests {
         let map = cascade(&doc, &[sheet]);
 
         let a = &map[&elem(&doc, |e| e.id() == Some("a"))];
-        assert_eq!((a.font_size, a.bold, a.italic), (12.0, true, true));
+        assert_eq!((a.font_size, a.is_bold(), a.italic), (12.0, true, true));
 
         // Prefixes in any order, a numeric weight, an unmodelled stretch keyword, `em` size and a
         // percentage line-height all in one; the quoted family keeps its case.
         let b = &map[&elem(&doc, |e| e.id() == Some("b"))];
         assert_eq!(b.font_size, 32.0);
-        assert!(b.bold);
+        assert!(b.is_bold());
         assert_eq!(b.font_family.as_deref(), Some("Some Font, sans-serif"));
         assert_eq!(b.line_height, Some(48.0));
 
         // No prefixes and no line-height: both must come out at their initial values.
         let c = &map[&elem(&doc, |e| e.id() == Some("c"))];
-        assert_eq!((c.bold, c.italic, c.line_height), (false, false, None));
+        assert_eq!((c.is_bold(), c.italic, c.line_height), (false, false, None));
     }
 
     #[test]
@@ -804,7 +897,7 @@ mod tests {
         let doc = html::parse("<html><body><p>t</p></body></html>");
         let map = cascade(&doc, &[sheet]);
         let p = &map[&elem(&doc, |e| e.tag == "p")];
-        assert!(!p.bold, "font shorthand should reset font-weight");
+        assert!(!p.is_bold(), "font shorthand should reset font-weight");
         assert!(!p.italic, "font shorthand should reset font-style");
         assert_eq!(
             p.line_height, None,
@@ -814,7 +907,7 @@ mod tests {
         // A longhand after the shorthand still wins.
         let sheet = css::parse("p { font: 20px serif; font-weight: bold }");
         let map = cascade(&doc, &[sheet]);
-        assert!(map[&elem(&doc, |e| e.tag == "p")].bold);
+        assert!(map[&elem(&doc, |e| e.tag == "p")].is_bold());
     }
 
     #[test]
@@ -836,7 +929,7 @@ mod tests {
             let map = cascade(&doc, &[sheet]);
             let p = &map[&elem(&doc, |e| e.tag == "p")];
             assert_eq!(p.font_size, 30.0, "{bad:?} should not change font-size");
-            assert!(p.bold, "{bad:?} should not reset font-weight");
+            assert!(p.is_bold(), "{bad:?} should not reset font-weight");
         }
     }
 
@@ -1006,7 +1099,7 @@ mod tests {
         assert_eq!(d("col"), Display::TableColumn);
         // <th> defaults: bold + centered + 1px padding (the cells get a little padding).
         let th = map[&elem(&doc, |e| e.tag == "th")].clone();
-        assert!(th.bold, "th should be bold");
+        assert!(th.is_bold(), "th should be bold");
         assert_eq!(th.text_align, TextAlign::Center);
         assert_eq!(th.padding, Edges::all(1.0));
         // getComputedStyle reports the table display string.
@@ -1376,6 +1469,24 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_initial_custom_properties_select_one_fallback() {
+        let sheet = css::parse(
+            ":root { --light: initial; --dark: ; --bg: var(--light,#fffbf4)var(--dark,#100f12) }
+             section { --light:; --dark: INITIAL }
+             div, p { background-color: var(--bg) }
+             section { --bg: var(--light,#fffbf4)var(--dark,#100f12) }",
+        );
+        let doc = html::parse("<html><body><div></div><section><p></p></section></body></html>");
+        let map = cascade(&doc, &[sheet]);
+        let light = &map[&elem(&doc, |e| e.tag == "div")];
+        let dark = &map[&elem(&doc, |e| e.tag == "p")];
+        assert_eq!(light.background_color, Some((255, 251, 244)));
+        assert_eq!(dark.background_color, Some((16, 15, 18)));
+        assert!(!dark.custom_props.contains_key("--dark"));
+        assert_eq!(dark.custom_props["--light"], "");
+    }
+
+    #[test]
     fn var_fallback_used_when_undefined() {
         let sheet = css::parse("p { color: var(--missing, #00ff00) }");
         let doc = html::parse(r#"<html><body><p>t</p></body></html>"#);
@@ -1656,14 +1767,33 @@ mod tests {
     }
 
     #[test]
-    fn line_height_inherits_resolved_px() {
+    fn line_height_recomputes_only_unitless_values() {
+        let doc = html::parse("<div><span>label</span></div>");
+        for (declaration, expected) in [
+            ("font: 20px/1.5 sans-serif", 15.),
+            ("font-size:20px;line-height:1.5", 15.),
+            ("font-size:20px;line-height:150%", 30.),
+            ("font-size:20px;line-height:30px", 30.),
+        ] {
+            let sheet = css::parse(&format!("div {{ {declaration} }} span {{font-size:10px}}"));
+            let map = cascade(&doc, &[sheet]);
+            assert_eq!(
+                map[&elem(&doc, |e| e.tag == "span")].line_height,
+                Some(expected),
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_height_inherits_at_same_font_size() {
         let sheet = css::parse("#wrap { font-size: 20px; line-height: 1.5 }");
         let doc = html::parse(r#"<html><body><div id="wrap"><span>t</span></div></body></html>"#);
         let map = cascade(&doc, &[sheet]);
         let wrap = elem(&doc, |e| e.id() == Some("wrap"));
         let span = elem(&doc, |e| e.tag == "span");
         assert_eq!(map[&wrap].line_height, Some(30.0)); // 1.5 × 20
-        assert_eq!(map[&span].line_height, Some(30.0)); // inherited resolved px
+        assert_eq!(map[&span].line_height, Some(30.0)); // inherited ratio at the same size
     }
 
     #[test]
@@ -2123,7 +2253,7 @@ mod tests {
         let hero = elem(&doc, |e| e.id() == Some("hero"));
         assert_eq!(map[&hero].color, (10, 11, 12));
         assert_eq!(map[&hero].font_size, 21.0);
-        assert!(map[&hero].bold);
+        assert!(map[&hero].is_bold());
         // <div class="foo">: div.foo doesn't match (needs tag div — it does), wait it's a div
         // so div.foo matches → #0a0b0c too.
         // <span class="bar">: only `*` and `.foo.bar` (no, needs foo) — none color it, so it
@@ -2135,7 +2265,7 @@ mod tests {
 
     fn span_is_bold(map: &HashMap<dom::NodeId, ComputedStyle>, doc: &dom::Document) -> bool {
         let span = elem(doc, |e| e.tag == "span");
-        map[&span].bold
+        map[&span].is_bold()
     }
 
     // ====================================================================================
@@ -2251,7 +2381,7 @@ mod tests {
         let li2 = elem_nth(&doc, 1, |e| e.tag == "li");
         let li3 = elem_nth(&doc, 2, |e| e.tag == "li");
         assert_eq!(map[&li2].color, red()); // nth-child(2)
-        assert!(map[&li1].bold); // first-child
+        assert!(map[&li1].is_bold()); // first-child
         assert!(map[&li3].italic); // last-child
         assert_eq!(map[&li1].letter_spacing, 3.0); // odd → 1
         assert_eq!(map[&li3].letter_spacing, 3.0); // odd → 3
@@ -2278,8 +2408,8 @@ mod tests {
         assert_ne!(map[&paired].color, red());
         let s1 = elem_nth(&doc, 0, |e| e.tag == "span");
         let s2 = elem_nth(&doc, 1, |e| e.tag == "span");
-        assert!(map[&s1].bold);
-        assert!(!map[&s2].bold);
+        assert!(map[&s1].is_bold());
+        assert!(!map[&s2].is_bold());
     }
 
     #[test]
@@ -2305,7 +2435,7 @@ mod tests {
         let dx = elem_nth(&doc, 0, |e| e.attrs.contains_key("data-x"));
         assert_eq!(map[&dx].color, red());
         let inp = elem_nth(&doc, 0, |e| e.tag == "input");
-        assert!(map[&inp].bold);
+        assert!(map[&inp].is_bold());
         let a_https = elem_nth(&doc, 0, |e| e.tag == "a");
         let a_http = elem_nth(&doc, 1, |e| e.tag == "a");
         assert!(map[&a_https].italic);
@@ -2339,7 +2469,7 @@ mod tests {
         assert_ne!(map[&unchecked].color, red());
         assert!(map[&unchecked].italic); // :enabled (no disabled attr)
         let btn = elem_nth(&doc, 0, |e| e.tag == "button");
-        assert!(map[&btn].bold);
+        assert!(map[&btn].is_bold());
     }
 
     #[test]
@@ -2366,13 +2496,33 @@ mod tests {
         // Focus the field.
         set_interaction_state(None, Some(field.0));
         let map = cascade(&doc, std::slice::from_ref(&sheet));
-        assert!(map[&field].bold);
+        assert!(map[&field].is_bold());
 
         // Clear state: neither matches.
         set_interaction_state(None, None);
         let map = cascade(&doc, &[sheet]);
         assert_ne!(map[&btn].color, red());
-        assert!(!map[&field].bold);
+        assert!(!map[&field].is_bold());
+    }
+
+    #[test]
+    fn escaped_identifiers_in_author_rules() {
+        let sheet = css::parse(
+            r".row:not(#\#):not(#\#) { display: flex }
+            .row { display: block }
+            .a\:b.\31 23.x\+y.c\,d { color: red }",
+        );
+        let doc =
+            html::parse(r##"<div class="row a:b 123 x+y c,d"></div><p class="row" id="#"></p>"##);
+        let styles = cascade(&doc, &[sheet]);
+        let row = &styles[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(row.display, Display::Flex);
+        assert_eq!(row.color, (255, 0, 0));
+        assert_eq!(
+            styles[&elem(&doc, |e| e.tag == "p")].display,
+            Display::Block
+        );
+        assert!(compile_selector(".bad\\").is_none());
     }
 
     #[test]
@@ -2397,7 +2547,7 @@ mod tests {
         let wherec = elem(&doc, |e| e.classes().any(|c| c == "c"));
         assert_eq!(map[&plain].color, red()); // :not(.x) matches a plain div
         assert_ne!(map[&excluded].color, red()); // .x excluded
-        assert!(map[&isa].bold); // :is(.a, .b)
+        assert!(map[&isa].is_bold()); // :is(.a, .b)
         assert!(map[&wherec].italic); // :where(.c)
     }
 

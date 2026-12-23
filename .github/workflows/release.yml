@@ -1,90 +1,56 @@
 name: Release
 
-# Pushing a version tag (e.g. v0.1.0 — release-plz creates these) builds, signs, notarizes, and
-# publishes the app.
-#
-# CURRENTLY macOS ONLY. The engine is cross-platform, but only the macOS app *shell* (Swift/AppKit)
-# exists today. Linux (GTK4) and Windows (Win32) shells are planned; when they land, add `linux`
-# and `windows` jobs here (build the shell → package as .AppImage/.deb and a signed .msi/.exe →
-# attach to the same release). The CI workflow already builds+tests the engine on all three OSes.
-#
-# Requires these repo secrets:
-#   DEVELOPER_ID_P12_BASE64   base64 of the exported Developer ID Application .p12
-#   DEVELOPER_ID_P12_PASSWORD password set when exporting the .p12
-#   NOTARY_APPLE_ID           luna@lucidsoft.works
-#   NOTARY_TEAM_ID            3TH63SHTY2
-#   NOTARY_PASSWORD           an app-specific password (appleid.apple.com)
+# GITHUB_TOKEN pushes don't trigger other workflows, so release-plz
+# dispatches this workflow at the new tag. Manual tag pushes also work.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
-  contents: write   # create the GitHub release + upload assets
+  contents: read
 
 jobs:
-  # Gate: only attempt a signed release if the signing + notarization secrets are configured.
-  # Otherwise the build job is skipped (not failed), so tagging before secrets are set is harmless.
-  check-secrets:
+  desktop:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    uses: ./.github/workflows/desktop.yml
+
+  publish:
+    needs: desktop
+    permissions:
+      contents: write
+      pull-requests: read
     runs-on: ubuntu-latest
-    outputs:
-      ready: ${{ steps.check.outputs.ready }}
     steps:
-      - id: check
-        env:
-          CERT: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
-          NOTARY: ${{ secrets.NOTARY_PASSWORD }}
-        run: |
-          if [ -n "$CERT" ] && [ -n "$NOTARY" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Release secrets not configured — skipping the signed macOS build. Add DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD, and NOTARY_* to enable."
-          fi
-
-  macos:
-    needs: check-secrets
-    if: needs.check-secrets.outputs.ready == 'true'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust compilations
-        uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: '2.1.1'
-          cache-key-prefix: kache-swift-release
-          max-size: '2GiB'
-          pr-comment: false
-
-      - name: Import Developer ID certificate into a temporary keychain
+          persist-credentials: false
+      - name: Validate the version and extract the tagged changelog
+        shell: bash
         env:
-          CERT_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
-          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
-          KEYCHAIN_PW="$(uuidgen)"
-          echo "$CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
-
-      - name: Build, sign, and notarize Browser.app
-        env:
-          SIGN_ID: "Developer ID Application: Lucid Softworks limited (3TH63SHTY2)"
-          NOTARIZE: "1"
-          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
-          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
-          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
-        run: ./scripts/build.sh release-app
-
-      - name: Zip the app
-        run: ditto -c -k --keepParent dist/Browser.app "dist/Browser-${{ github.ref_name }}-macos.zip"
-
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "browser-desktop").version')"
+          test "$GITHUB_REF_NAME" = "v$version"
+          bash scripts/release-notes.sh "$GITHUB_REF_NAME" < CHANGELOG.md |
+            python3 scripts/release-credits.py > release-notes.md
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: browser-*
+          path: artifacts
+      - name: Collect release assets
+        run: |
+          mkdir dist
+          # Artifact downloads lose executable permissions.
+          chmod +x artifacts/browser-linux/browser
+          tar -C artifacts/browser-linux -czf dist/browser-linux.tar.gz browser LICENSE Inter-LICENSE.txt
+          (cd artifacts/browser-windows && zip ../../dist/browser-windows.zip browser.exe LICENSE Inter-LICENSE.txt)
+          for arch in arm64 x86_64; do
+            mv "artifacts/browser-macos-$arch/"*.dmg{,.sha256} dist/
+          done
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@aa9b70174f03a7f4ac043d379809f662e5231d03 # v3
         with:
-          files: dist/Browser-*-macos.zip
-          generate_release_notes: true
+          files: dist/*
+          body_path: release-notes.md
+          fail_on_unmatched_files: true

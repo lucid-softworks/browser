@@ -22,6 +22,8 @@ pub(crate) use std::rc::Rc;
 pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use std::sync::mpsc::{Receiver, Sender};
 pub(crate) use std::sync::Arc;
+/// Host request callback receiving method, URL, body bytes and JSON headers.
+pub type RequestFetcher = Arc<dyn Fn(&str, &str, &[u8], &str) -> Option<String> + Send + Sync>;
 
 /// A completion delivered from a background request thread back to the worker: `(request id,
 /// response-envelope JSON or None on transport error)`. Drained on the worker thread inside
@@ -103,7 +105,7 @@ struct HostState {
     /// `Arc<... + Send + Sync>` (not `Rc`) because `__startFetch` clones this and hands the clone
     /// to a **background request thread** which runs it off the worker thread. `net::request` is
     /// stateless + shares an agent, so it is `Send + Sync`-safe.
-    request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+    request_fetcher: crate::RequestFetcher,
     /// Channel sender background request threads use to deliver completions back to this worker.
     /// `Sender` is `Send`; it is only ever cloned/touched on the worker thread (in `__startFetch`),
     /// so storing it in the (non-`Send`) `HostState` is fine. The matching `Receiver` is owned by
@@ -140,6 +142,10 @@ struct HostState {
     /// inline style on a probe element and immediately reads it back via `getComputedStyle`, so
     /// invalidate-on-mutation is essential for the read to reflect the write.
     dom_version: Cell<u64>,
+    /// Moves with every change that may alter the names `document` exposes: a subtree holding a
+    /// named iframe, embed, form, img or object came, went or moved, or one of those got another
+    /// `id` or `name`. `__documentNamedInvalidate` scans the document again only when it moved.
+    document_names_version: Cell<u64>,
     /// Cached cascade for `getComputedStyle`, tagged with the `dom_version` it was computed at.
     /// `None` until the first `getComputedStyle` call. Recomputed lazily when the tag != the current
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
@@ -236,7 +242,7 @@ impl HostState {
     fn with_fetcher(
         doc: SharedDoc,
         fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
-        request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+        request_fetcher: crate::RequestFetcher,
         fetch_tx: Sender<FetchCompletion>,
         ws_connector: WsConnector,
         ws_evt_tx: Sender<WsEvent>,
@@ -260,6 +266,7 @@ impl HostState {
             mutations: RefCell::new(Vec::new()),
             observers_active: Cell::new(false),
             dom_version: Cell::new(0),
+            document_names_version: Cell::new(0),
             computed_cache: RefCell::new(None),
             layout_rects: RefCell::new(HashMap::new()),
             rects_dom_version: Cell::new(0),
@@ -282,6 +289,19 @@ impl HostState {
         self.dom_version.set(self.dom_version.get().wrapping_add(1));
     }
 
+    fn bump_document_names(&self) {
+        self.document_names_version
+            .set(self.document_names_version.get().wrapping_add(1));
+    }
+
+    /// Note that the subtree at `id` is inserted, removed or replaced. Call it before children go
+    /// and after new ones arrive.
+    fn note_document_names(&self, id: dom::NodeId) {
+        if subtree_names_document(&self.doc.borrow(), id) {
+            self.bump_document_names();
+        }
+    }
+
     /// Record a mutation if any `MutationObserver` is registered. Cheap no-op otherwise.
     fn record_mutation(&self, rec: MutationRec) {
         if self.observers_active.get() {
@@ -301,6 +321,10 @@ mod forced_layout;
 mod host_context;
 mod iframe;
 pub use iframe::{FramePixels, FrameSnapshot};
+/// Optional allocator for binaries hosting allocation-heavy JS workloads.
+/// Libraries leave the process-wide choice to the executable.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
 mod modules;
 mod primitives;
 mod runtime;
@@ -616,6 +640,169 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("connected|attr:data-x:null:1|attr:data-x:1:2|attr:data-x:2:null|disconnected")
+        );
+    }
+
+    #[test]
+    fn node_prototype_get_root_node_tracks_real_and_composed_roots() {
+        let doc = html::parse("<body><div></div></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const root = Node.prototype.getRootNode;
+            const contains = Node.prototype.contains;
+            function check(ok, msg) { if (!ok) throw new Error(msg); }
+            const host = document.querySelector("div");
+            check(root.call(host) === document && document.getRootNode() === document, "connected");
+            check(contains.call(document, host) && !contains.call(host, null), "contains");
+            const frag = document.createDocumentFragment();
+            const text = frag.appendChild(document.createTextNode("text"));
+            check(root.call(text) === frag, "fragment");
+            check(contains.call(frag, text) && contains.call(text, text), "inclusive");
+            const outer = host.attachShadow({mode: "open"});
+            const inner = outer.appendChild(document.createElement("div")).attachShadow({mode: "closed"});
+            inner.appendChild(text);
+            check(text.getRootNode() === inner && root.call(inner) === inner, "shadow");
+            check(inner.contains(text) && !outer.contains(text) && !host.contains(text), "shadow scope");
+            check(root.call(text, {composed: true}) === document, "composed");
+            host.remove();
+            check(text.getRootNode({composed: true}) === host, "detached");
+            const t = document.createElement("template");
+            t.innerHTML = "<span></span>";
+            check(t.content.firstChild.getRootNode({composed:true}) === t.content, "template");
+            check(t.content.contains(t.content.firstChild) && !t.contains(t.content.firstChild), "template scope");
+            let rejected = false;
+            try { root.call({}); } catch (e) { rejected = e instanceof TypeError; }
+            rejected
+            "#.into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn nested_templates_share_an_inert_document_with_node_factories() {
+        let doc = html::parse("<body></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const t = document.createElement("template");
+            t.innerHTML = '<div><template is="x-wrapper"></template></div>';
+            const nested = t.content.firstChild.firstChild;
+            const owner = nested.ownerDocument;
+            let constructed = 0;
+            customElements.define("x-wrapper", class extends HTMLElement {
+                constructor() { super(); constructed++; }
+            });
+            const wrapper = owner.createElement(nested.getAttribute("is"));
+            const inert = constructed === 0 && wrapper.ownerDocument === owner;
+            nested.parentNode.replaceChild(wrapper, nested);
+            wrapper.appendChild(nested);
+            const other = document.createElement("template");
+            const foreign = document.implementation.createHTMLDocument().createElement("template");
+            [inert, owner !== document, owner.defaultView === null, owner.documentElement === null,
+             owner === t.content.ownerDocument, owner === nested.content.ownerDocument,
+             owner === other.content.ownerDocument, owner !== foreign.content.ownerDocument,
+             wrapper.localName, wrapper.firstChild === nested].join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true|true|true|true|x-wrapper|true")
+        );
+    }
+
+    #[test]
+    fn custom_elements_upgrade_unwrapped_clone_descendants_on_connection() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const events = [];
+            class Child extends HTMLElement {
+                constructor() { super(); events.push("new"); }
+                connectedCallback() { events.push("connected"); }
+            }
+            const second = document.createElement("div");
+            second.innerHTML = "<x-late></x-late>";
+            customElements.define("x-late", Child);
+            const t = document.createElement("template");
+            t.innerHTML = "<div><x-late></x-late><template><x-late></x-late></template></div>";
+            const first = t.content.cloneNode(true);
+            events.push("insert");
+            document.body.appendChild(first);
+            events.push(document.querySelector("x-late") instanceof Child);
+            events.push("upgrade");
+            customElements.upgrade(second);
+            events.push("attach");
+            document.body.appendChild(second);
+            events.join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("insert|new|connected|true|upgrade|new|attach|connected")
+        );
+    }
+
+    #[test]
+    fn live_template_content_moves_children_on_insertion() {
+        let doc = html::parse("<html><head></head><body></body></html>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const t = document.createElement('template');
+            t.innerHTML = '<style>body { color: blue }</style><!--end-->';
+            const f = t.content, first = f.firstChild, last = f.lastChild;
+            function check(ok, message) { if (!ok) throw new Error(message); }
+            check(document.head.appendChild(f) === f, 'return value');
+            check(t.content === f && !f.childNodes.length, 'empty live fragment');
+            check(document.head.lastChild === last && last.previousSibling === first, 'order');
+            check(first.ownerDocument === document, 'adoption');
+            t.innerHTML = '<b>new</b>';
+            const b = f.firstChild;
+            let error;
+            try { b.appendChild(f); } catch (e) { error = e.name; }
+            check(error === 'HierarchyRequestError' && f.firstChild === b, 'cycle');
+            check(document.head.insertBefore(f, first) === f && first.previousSibling === b, 'ref');
+            t.innerHTML = '<i>middle</i>';
+            document.body.append('before', f, 'after');
+            check(document.body.textContent === 'beforemiddleafter' && !f.childNodes.length, 'append');
+            true
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn rendered_text_excludes_default_hidden_script_source() {
+        let doc = html::parse("<body><span>Visible</span><script>/* source */</script></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const s = document.querySelector('script');
+            const before = [document.body.innerText, document.body.outerText, s.innerText,
+                document.body.textContent, getComputedStyle(s).display];
+            s.style.display = 'inline';
+            before.concat(document.body.innerText).join('|')
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("Visible|Visible|/* source */|Visible/* source */|none|Visible/* source */")
         );
     }
 
@@ -1257,6 +1444,135 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("root:true|same:true:false|move:true|vis:true|toggle:true|exec:false|anims:0|svt:function|sup256:true|supMd5:false|supAes:true|sel:hel")
+        );
+    }
+
+    #[test]
+    fn document_named_properties_track_only_relevant_mutations() {
+        // Named properties are recomputed only when a change touches an iframe, embed, form, img or
+        // object element. Unrelated inserts, removals and id changes must leave them intact, and
+        // relevant ones (nested, renamed, removed, via a fragment) must still update them.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var f = document.createElement("form"); f.setAttribute("name", "pay");
+                    document.body.appendChild(f);
+                    r.push("form:" + (document.pay === f));
+                    var d = document.createElement("div"); document.body.appendChild(d);
+                    r.push("keep:" + (document.pay === f));
+                    var box = document.createElement("div"), img = document.createElement("img");
+                    img.setAttribute("id", "logo"); box.appendChild(img); document.body.appendChild(box);
+                    r.push("nested:" + (document.logo === img));
+                    img.setAttribute("id", "mark");
+                    r.push("rename:" + (document.logo === undefined) + ":" + (document.mark === img));
+                    d.setAttribute("id", "plain");
+                    r.push("plain:" + (document.plain === undefined));
+                    document.body.removeChild(d);
+                    r.push("still:" + (document.pay === f) + ":" + (document.mark === img));
+                    box.remove();
+                    r.push("removed:" + (document.mark === undefined));
+                    document.body.removeChild(f);
+                    r.push("gone:" + (document.pay === undefined));
+                    var frag = document.createDocumentFragment(), o = document.createElement("object");
+                    o.setAttribute("name", "obj"); frag.appendChild(o); document.body.appendChild(frag);
+                    r.push("frag:" + (document.obj === o));
+                    var old = document.body.appendChild(document.createElement("span"));
+                    var e = document.createElement("embed"); e.setAttribute("name", "swap");
+                    document.body.replaceChild(e, old);
+                    r.push("replace:" + (document.swap === e));
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("form:true|keep:true|nested:true|rename:true:true|plain:true|still:true:true|removed:true|gone:true|frag:true|replace:true")
+        );
+    }
+
+    #[test]
+    fn replacing_children_drops_the_named_properties_they_gave() {
+        // The old children leave without an insertion of their own, so the replacement alone (a
+        // plain span, or nothing at all) must not decide whether document's names are read again.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var container = document.body.appendChild(document.createElement("div"));
+                    var f = document.createElement("form"); f.setAttribute("name", "pay");
+                    function put() { container.replaceChildren(f); return document.pay === f; }
+                    r.push("form:" + put());
+                    container.replaceChildren(document.createElement("span"));
+                    r.push("span:" + (document.pay === undefined));
+                    r.push("back:" + put());
+                    container.replaceChildren();
+                    r.push("empty:" + (document.pay === undefined));
+                    put(); f.replaceWith(document.createElement("span"));
+                    r.push("with:" + (document.pay === undefined));
+                    put(); f.replaceWith();
+                    r.push("without:" + (document.pay === undefined));
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("form:true|span:true|back:true|empty:true|with:true|without:true")
+        );
+    }
+
+    #[test]
+    fn document_named_properties_see_every_kind_of_change() {
+        // Markup, text and property setters write to the arena directly. The next insertion reads
+        // the names again after each of them, and only after those that concern a named element.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var box = document.body.appendChild(document.createElement("div"));
+                    function next() { document.body.appendChild(document.createElement("b")); }
+                    function step(label, change, want) {
+                      change(); next();
+                      var got = document.pay ? document.pay.tagName : "none";
+                      r.push(label + ":" + (got === want ? "ok" : got));
+                    }
+                    function markup() { box.innerHTML = "<p><img name=pay></p>"; }
+                    var kept;
+                    step("innerHTML", markup, "IMG");
+                    step("textContent", function () { box.textContent = "t"; }, "none");
+                    step("adjacent", function () { box.insertAdjacentHTML("beforeend", "<form id=pay></form>"); }, "FORM");
+                    step("innerText", function () { box.innerText = "t"; }, "none");
+                    step("again", markup, "IMG");
+                    step("outerText", function () { box.firstChild.firstChild.outerText = "t"; }, "none");
+                    step("setHTMLUnsafe", function () { box.setHTMLUnsafe("<object name=pay></object>"); }, "OBJECT");
+                    step("id", function () { box.innerHTML = "<form></form>"; box.firstChild.id = "pay"; }, "FORM");
+                    step("other id", function () { box.firstChild.id = "else"; }, "none");
+                    step("name", function () { box.firstChild.setAttributeNS(null, "name", "pay"); }, "FORM");
+                    step("no name", function () { box.firstChild.removeAttributeNS(null, "name"); }, "none");
+                    step("iframe id", function () { box.innerHTML = "<iframe id=pay></iframe>"; }, "none");
+                    step("adopted", function () { markup(); next(); kept = document.adoptNode(box.firstChild); }, "none");
+                    step("fragment", function () { var f = document.createDocumentFragment(); f.appendChild(kept); box.appendChild(f); }, "IMG");
+                    step("range", function () { var g = document.createRange(); g.selectNodeContents(box); g.deleteContents(); }, "none");
+
+                    var before = __documentNamesVersion();
+                    for (var i = 0; i < 50; i++) {
+                      var row = document.createElement("div"); row.id = "row" + i;
+                      row.innerHTML = "<img src=a.png><form></form><a name=pay>x</a>";
+                      box.appendChild(row);
+                    }
+                    box.replaceChildren();
+                    r.push("unnamed rows scan nothing:" + (__documentNamesVersion() === before));
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("innerHTML:ok|textContent:ok|adjacent:ok|innerText:ok|again:ok|outerText:ok|setHTMLUnsafe:ok|id:ok|other id:ok|name:ok|no name:ok|iframe id:ok|adopted:ok|fragment:ok|range:ok|unnamed rows scan nothing:true")
         );
     }
 
@@ -2124,6 +2440,40 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("http://www.w3.org/1999/xhtml|body|BODY|")
+        );
+    }
+
+    #[test]
+    fn captured_element_attribute_methods_bypass_overrides_and_preserve_reactions() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const {getAttribute, setAttribute, removeAttribute, hasAttribute} = Element.prototype;
+            const changes = [];
+            class Item extends HTMLElement {
+                static get observedAttributes() { return ["data-v"]; }
+                attributeChangedCallback(k, old, value) { changes.push(old + ">" + value); }
+                setAttribute() { throw new Error("unexpected override"); }
+            }
+            customElements.define("x-item", Item);
+            const el = document.createElement("x-item");
+            setAttribute.call(el, "DATA-V", 42);
+            const value = getAttribute.call(el, "data-v");
+            removeAttribute.call(el, "data-v");
+            let rejected = false;
+            try { getAttribute.call(document.createTextNode(""), "id"); }
+            catch (e) { rejected = e instanceof TypeError; }
+            [Object.hasOwn(el, "setAttribute"), value, hasAttribute.call(el, "data-v"),
+             changes.join(","), rejected].join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("false|42|false|null>42,42>null|true")
         );
     }
 
@@ -5253,6 +5603,35 @@ mod tests {
     }
 
     #[test]
+    fn subtree_queries_are_borrowable_and_preserve_static_results() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc, vec![r#"
+            const template = document.createElement('template');
+            for (const root of [document.createElement('div'), document.createDocumentFragment(), template.content]) {
+                const proto = root.nodeType === 1 ? Element.prototype : DocumentFragment.prototype;
+                const all = proto.querySelectorAll;
+                const span = document.createElement('span');
+                root.appendChild(span);
+                const snapshot = all.call(root, '*');
+                if (proto.querySelector.call(root, 'span') !== span || snapshot[0] !== span) throw Error('identity');
+                root.appendChild(document.createElement('i'));
+                if (snapshot.length !== 1 || all.call(root, '*').length !== 2) throw Error('snapshot');
+                try {
+                    proto.querySelectorAll = function(sel) { return all.call(this, 'span'); };
+                    if (root.querySelectorAll('*').length !== 1) throw Error('override');
+                } finally { proto.querySelectorAll = all; }
+                for (const method of [all, proto.querySelector]) {
+                    try { method.call(root); throw Error('missing selector'); }
+                    catch (e) { if (!(e instanceof TypeError)) throw e; }
+                }
+            }
+            true
+        "#.into()], "https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn query_selector_all_returns_multiple() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -5303,6 +5682,34 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("3,2"));
+    }
+
+    #[test]
+    fn element_matches_on_detached_subtrees() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc, vec![r#"
+            const parent = document.createElement('section');
+            const el = document.createElement('span');
+            parent.appendChild(el);
+            el.setAttribute('data-key', 'a,b');
+            for (const name of ['matches', 'webkitMatchesSelector']) {
+                const match = Element.prototype[name];
+                if (el[name] !== match || !match.call(el, 'div, section > span[data-key="a,b"]')
+                    || el[name]('body span') || el[name]('span::before')
+                    || !match.call(document.body, 'body')) throw Error(name);
+                for (const bad of ['', '[', 'span,', 'span, [', 'span >', '> span']) {
+                    try { el[name](bad); throw Error('accepted ' + bad); }
+                    catch (e) { if (e.name !== 'SyntaxError' || !(e instanceof DOMException)) throw e; }
+                }
+                for (const invoke of [() => el[name](), () => match.call(document, '*')]) {
+                    try { invoke(); throw Error('missing TypeError'); }
+                    catch (e) { if (!(e instanceof TypeError)) throw e; }
+                }
+            }
+            el.closest('section') === parent
+        "#.into()], "https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
     }
 
     #[test]
@@ -5417,6 +5824,70 @@ mod tests {
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("1|2"));
         assert_eq!(attr_of(&doc, body, "data-foo-bar").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn insertion_hooks_observe_elements_and_fragments() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const host = document.createElement('div');
+            const frag = document.createDocumentFragment();
+            const calls = [];
+            for (const name of ['appendChild', 'insertBefore']) {
+                const original = Node.prototype[name];
+                Node.prototype[name] = function(...args) {
+                    calls.push(this.nodeType + ':' + name);
+                    return original.apply(this, args);
+                };
+            }
+            const last = host.appendChild(document.createElement('i'));
+            const first = frag.insertBefore(document.createElement('b'), null);
+            if (host.insertBefore(frag, last) !== frag || host.firstChild !== first ||
+                first.nextSibling !== last || frag.firstChild) throw Error('wrong insertion');
+            calls.join(',')
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("1:appendChild,11:insertBefore,1:insertBefore")
+        );
+    }
+
+    #[test]
+    fn fragment_append_child_respects_prototype_overrides_and_native_cycle_checks() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const fragment = document.createDocumentFragment();
+            const append = Node.prototype.appendChild;
+            const proto = Object.create(DocumentFragment.prototype);
+            let called = false;
+            proto.appendChild = function(child) {
+                if (child === this) { called = true; return; }
+                return append.call(this, child);
+            };
+            Object.setPrototypeOf(fragment, proto);
+            fragment.appendChild(fragment);
+            const child = document.createElement("b");
+            const inserted = fragment.appendChild(child);
+            let error;
+            try { append.call(fragment, fragment); } catch (e) { error = e.name; }
+            [called, inserted === child, fragment.firstChild === child, error].join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|HierarchyRequestError")
+        );
     }
 
     #[test]
@@ -5681,6 +6152,60 @@ mod tests {
     }
 
     #[test]
+    fn nth_child_queries_select_distinct_descendants_after_replacement() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+                var list = document.createElement("ul");
+                document.body.appendChild(list);
+                var selected = [];
+                for (var i = 1; i <= 3; i++) {
+                    list.innerHTML = 'text<li><input id="a"></li><!--skip--><li><input id="b"></li><li><input id="c"></li>';
+                    selected.push(document.querySelector("li:nth-child(" + i + ") input").id);
+                }
+                selected.push(list.querySelectorAll("li:nth-child(2n + 1) input").length);
+                selected.push(list.querySelector("li:nth-child(even) input").id);
+                selected.push(list.querySelector("li:nth-child(0) input") === null);
+                selected.join("|")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("a|b|c|2|b|true"));
+    }
+
+    #[test]
+    fn live_tag_collection_preserves_identity_across_cleanup_and_replacement() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+                var host = document.createElement("div");
+                host.innerHTML = '<span></span><span id="old" name="named">before</span>';
+                var all = host.getElementsByTagName("*");
+                var before = all.length;
+                var first = all[0], held = all.item(1);
+                var checks = [before === 2, held.nodeType === 1, held.missing === undefined,
+                    held instanceof HTMLSpanElement, held === host.lastChild,
+                    held === Object.getOwnPropertyDescriptor(all, "1").value,
+                    held === Array.from(all)[1], held === all.namedItem("named"), held === all.old];
+                held.marker = 42;
+                var calls = 0;
+                function listener() { calls++; }
+                held.addEventListener("probe", listener);
+                host.lastChild.dispatchEvent(new Event("probe"));
+                all[1].removeEventListener("probe", listener);
+                host.innerHTML = '<span id="new"></span>';
+                held.dispatchEvent(new Event("probe"));
+                checks.push(calls === 1, held.marker === 42, held.textContent === "before",
+                    held.parentNode === null, all.length === 1, all.item(1) === null,
+                    all.old === undefined, all.new === host.firstChild, all[0] !== first);
+                checks.join("|")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value, Some(["true"; 18].join("|")));
+    }
+
+    #[test]
     fn html_collection_item_converts_nonnumeric_index_for_parsed_elements() {
         let doc = html::parse(
             r#"<!doctype html><html><head></head><body><div id="host"><img><img id="foo"></div></body></html>"#,
@@ -5830,7 +6355,7 @@ mod tests {
     }
 
     /// A request fetcher that never serves anything (default for tests not exercising `fetch`).
-    fn no_request() -> Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> {
+    fn no_request() -> crate::RequestFetcher {
         Arc::new(|_m, _u, _b, _h| None)
     }
 
@@ -6018,18 +6543,17 @@ mod tests {
 
         // fetch() now routes through the request fetcher (method/url/body/headers) and parses the
         // host's JSON envelope. The URL is resolved against the page URL before it reaches us.
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|method, u, _b, _h| {
-                assert_eq!(method, "GET");
-                assert_eq!(
-                    u, "https://x/data.json",
-                    "fetch should resolve relative URLs"
-                );
-                Some(
+        let request_fetcher: crate::RequestFetcher = Arc::new(|method, u, _b, _h| {
+            assert_eq!(method, "GET");
+            assert_eq!(
+                u, "https://x/data.json",
+                "fetch should resolve relative URLs"
+            );
+            Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/data.json","contentType":"application/json","body":"{\"score\": 99}"}"#
                         .to_string(),
                 )
-            });
+        });
 
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_modules(
@@ -6098,14 +6622,13 @@ mod tests {
         );
         // Test request fetcher: sleep ~50ms then return a canned envelope. Arc + Send + Sync so the
         // background request thread can run it.
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, _u, _b, _h| {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                Some(
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, _u, _b, _h| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/a","contentType":"text/plain","body":"AA"}"#
                         .to_string(),
                 )
-            });
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6159,12 +6682,11 @@ mod tests {
             .to_string(),
         );
         // Serve any requested URL as a JavaScript resource (echoing the URL into the envelope).
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"// worker"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"// worker"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6215,12 +6737,11 @@ mod tests {
         );
         // The worker script (JSON-escaped into the envelope body): reply via event.source.postMessage.
         let worker_body = "self.skipWaiting();\\nself.addEventListener('message', function (e) { e.source.postMessage('pong:' + e.data); });";
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |_m, u, _b, _h| {
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{worker_body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{worker_body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6261,19 +6782,18 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                let body = if u.ends_with("helper.js") {
-                    "self.tag = function (s) { return 'pong:' + s; };"
-                } else if u.ends_with("worker.js") {
-                    "importScripts('helper.js'); self.onmessage = function (e) { postMessage(tag(e.data)); };"
-                } else {
-                    ""
-                };
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            let body = if u.ends_with("helper.js") {
+                "self.tag = function (s) { return 'pong:' + s; };"
+            } else if u.ends_with("worker.js") {
+                "importScripts('helper.js'); self.onmessage = function (e) { postMessage(tag(e.data)); };"
+            } else {
+                ""
+            };
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6313,20 +6833,19 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                let body = if u.ends_with("helper.js") {
-                    // Bare top-level declarations (no `self.` / `var x =` on globalThis).
-                    "function helperFn(s) { return 'fn:' + s; } var helperVar = 'V';"
-                } else if u.ends_with("worker.js") {
-                    "importScripts('helper.js'); postMessage(helperFn(helperVar));"
-                } else {
-                    ""
-                };
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            let body = if u.ends_with("helper.js") {
+                // Bare top-level declarations (no `self.` / `var x =` on globalThis).
+                "function helperFn(s) { return 'fn:' + s; } var helperVar = 'V';"
+            } else if u.ends_with("worker.js") {
+                "importScripts('helper.js'); postMessage(helperFn(helperVar));"
+            } else {
+                ""
+            };
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6902,17 +7421,16 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("frame.html") {
-                    let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { parent.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("frame.html") {
+                let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { parent.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6963,24 +7481,23 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("frame.html") {
-                    // The cross-origin frame echoes the object's `key` back with the fetched body, so
-                    // a lost/garbled cross-realm clone (key === undefined) fails the assertion.
-                    let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { var k = e.data.key; var x = new XMLHttpRequest(); x.open('GET', 'https://x/data.txt', true); x.onload = function(){ parent.postMessage('got:' + k + ':' + x.responseText, '*'); }; x.onerror = function(){ parent.postMessage('err', '*'); }; x.send(); });<\\/script></body></html>";
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                    ))
-                } else if u.ends_with("data.txt") {
-                    // ACAO:* so the cross-origin fetch passes the CORS check.
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","headers":[["access-control-allow-origin","*"]],"body":"HELLO"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("frame.html") {
+                // The cross-origin frame echoes the object's `key` back with the fetched body, so
+                // a lost/garbled cross-realm clone (key === undefined) fails the assertion.
+                let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { var k = e.data.key; var x = new XMLHttpRequest(); x.open('GET', 'https://x/data.txt', true); x.onload = function(){ parent.postMessage('got:' + k + ':' + x.responseText, '*'); }; x.onerror = function(){ parent.postMessage('err', '*'); }; x.send(); });<\\/script></body></html>";
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
+                ))
+            } else if u.ends_with("data.txt") {
+                // ACAO:* so the cross-origin fetch passes the CORS check.
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","headers":[["access-control-allow-origin","*"]],"body":"HELLO"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7025,17 +7542,16 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("child.html") {
-                    let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { e.source.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("child.html") {
+                let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { e.source.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7132,17 +7648,17 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("page.html") {
-                    let body = "<!doctype html><html><body><a href='http://h/p?q=1#frag'>x</a></body></html>";
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("page.html") {
+                let body =
+                    "<!doctype html><html><body><a href='http://h/p?q=1#frag'>x</a></body></html>";
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7301,17 +7817,16 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("frame.html") {
-                    let frame = r#"<!doctype html><title>Range test iframe</title><body><p id='marker' data-value='copied'>inside</p><script>window.readImported = function () { var n = document.querySelector('#marker'); return n && n.getAttribute('data-value') + ':' + n.textContent; }; window.exportedRange = document.createRange(); window.makeRange = function () { var n = document.querySelector('#marker').firstChild; var r = document.createRange(); r.setStart(n, window.rangeStart); r.setEnd(n, window.rangeStart + 1); window.testRange = r; };</script></body>"#;
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{frame}"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("frame.html") {
+                let frame = r#"<!doctype html><title>Range test iframe</title><body><p id='marker' data-value='copied'>inside</p><script>window.readImported = function () { var n = document.querySelector('#marker'); return n && n.getAttribute('data-value') + ':' + n.textContent; }; window.exportedRange = document.createRange(); window.makeRange = function () { var n = document.querySelector('#marker').firstChild; var r = document.createRange(); r.setStart(n, window.rangeStart); r.setEnd(n, window.rangeStart + 1); window.testRange = r; };</script></body>"#;
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{frame}"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7371,23 +7886,22 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                let body = if u.ends_with("worker.js") {
-                    "fetch('data.txt').then(function (r) { return r.text(); }).then(function (t) { postMessage('got:' + t); });".to_string()
-                } else if u.ends_with("data.txt") {
-                    r#"{"ok":true,"status":200,"statusText":"OK","url":"x","contentType":"text/plain","body":"HELLO"}"#.to_string()
-                } else {
-                    return None;
-                };
-                if u.ends_with("data.txt") {
-                    Some(body)
-                } else {
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                    ))
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            let body = if u.ends_with("worker.js") {
+                "fetch('data.txt').then(function (r) { return r.text(); }).then(function (t) { postMessage('got:' + t); });".to_string()
+            } else if u.ends_with("data.txt") {
+                r#"{"ok":true,"status":200,"statusText":"OK","url":"x","contentType":"text/plain","body":"HELLO"}"#.to_string()
+            } else {
+                return None;
+            };
+            if u.ends_with("data.txt") {
+                Some(body)
+            } else {
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+                ))
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7464,17 +7978,16 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                let body = if u.ends_with("worker.js") {
-                    "postMessage('w:' + self.crossOriginIsolated)"
-                } else {
-                    ""
-                };
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            let body = if u.ends_with("worker.js") {
+                "postMessage('w:' + self.crossOriginIsolated)"
+            } else {
+                ""
+            };
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7500,8 +8013,7 @@ mod tests {
 
     #[test]
     fn performance_timeorigin_now_and_crossoriginisolated() {
-        // hr-time: performance.now() is a positive number, timeOrigin is a real epoch close to
-        // Date.now(), toJSON().timeOrigin matches, and crossOriginIsolated is a boolean.
+        // timeOrigin + now() should track wall time even if session startup takes seconds.
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();
         let mut modules = std::collections::HashMap::new();
@@ -7509,8 +8021,12 @@ mod tests {
             entry.clone(),
             r#"
                 var b = document.body;
-                b.setAttribute('data-now-pos', String(performance.now() > 0));
-                b.setAttribute('data-origin-close', String(Math.abs(Date.now() - performance.timeOrigin) < 1000));
+                var before = Date.now();
+                var elapsed = performance.now();
+                var epoch = performance.timeOrigin + elapsed;
+                var after = Date.now();
+                b.setAttribute('data-now-pos', String(elapsed > 0));
+                b.setAttribute('data-origin-close', String(epoch > before - 1000 && epoch < after + 1000));
                 b.setAttribute('data-tojson', String(performance.toJSON().timeOrigin === performance.timeOrigin));
                 b.setAttribute('data-coi', typeof self.crossOriginIsolated);
                 var n1 = performance.now(), n2 = performance.now();
@@ -7553,7 +8069,7 @@ mod tests {
         assert_eq!(
             attr("data-origin-close").as_deref(),
             Some("true"),
-            "timeOrigin close to Date.now()"
+            "timeOrigin + now() should track Date.now()"
         );
         assert_eq!(
             attr("data-tojson").as_deref(),
@@ -7633,18 +8149,17 @@ mod tests {
             .to_string(),
         );
         let worker_body = "self.addEventListener('install', function (e) { self.skipWaiting(); });\\nself.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });\\nself.addEventListener('fetch', function (e) { if (e.request.url.indexOf('magic') >= 0) { e.respondWith(new Response('intercepted')); } });";
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |_m, u, _b, _h| {
-                // Serve the worker script as JS; anything else (shouldn't be hit) as a marker.
-                let body = if u.ends_with("sw.js") {
-                    worker_body
-                } else {
-                    "NETWORK"
-                };
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            // Serve the worker script as JS; anything else (shouldn't be hit) as a marker.
+            let body = if u.ends_with("sw.js") {
+                worker_body
+            } else {
+                "NETWORK"
+            };
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7686,25 +8201,24 @@ mod tests {
         let overlapped = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let arrivals_host = arrivals.clone();
         let overlapped_host = overlapped.clone();
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |_m, u, _b, _h| {
-                let (lock, ready) = &*arrivals_host;
-                let mut count = lock.lock().unwrap();
-                *count += 1;
-                ready.notify_all();
-                let (count, _) = ready
-                    .wait_timeout_while(count, std::time::Duration::from_secs(2), |n| *n < 5)
-                    .unwrap();
-                if *count < 5 {
-                    overlapped_host.store(false, Ordering::Relaxed);
-                }
-                drop(count);
-                // Echo the last path segment back as the body so we can verify all five resolved.
-                let seg = u.rsplit('/').next().unwrap_or("");
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","body":"{seg}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            let (lock, ready) = &*arrivals_host;
+            let mut count = lock.lock().unwrap();
+            *count += 1;
+            ready.notify_all();
+            let (count, _) = ready
+                .wait_timeout_while(count, std::time::Duration::from_secs(2), |n| *n < 5)
+                .unwrap();
+            if *count < 5 {
+                overlapped_host.store(false, Ordering::Relaxed);
+            }
+            drop(count);
+            // Echo the last path segment back as the body so we can verify all five resolved.
+            let seg = u.rsplit('/').next().unwrap_or("");
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","body":"{seg}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7746,11 +8260,10 @@ mod tests {
             r#"fetch('https://x/nope').catch(function(e){ console.log('caught:' + e.name + ':' + e.message); });"#
                 .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, _u, _b, _h| {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                None
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, _u, _b, _h| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            None
+        });
         let (_session, _snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7877,6 +8390,78 @@ mod tests {
     }
 
     #[test]
+    fn fetch_inherits_request_options_before_applying_overrides() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const sent = [];
+            globalThis.__startFetch = function(method, url, body, headers) {
+                sent.push([method, body, JSON.parse(headers)["x-test"]].join(":"));
+                return sent.length;
+            };
+            const controller = new AbortController();
+            const req = new Request("/submit", {
+                method: "POST", body: "first", headers: {"X-Test": "old"}, signal: controller.signal
+            });
+            fetch(req.clone());
+            fetch(req.clone(), {method: "PUT", body: "second", headers: {"X-Test": "new"}});
+            controller.abort();
+            fetch(req).catch(() => {});
+            sent.join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("POST:first:old|PUT:second:new")
+        );
+    }
+
+    #[test]
+    fn fetch_snapshots_binary_bodies_with_view_offsets() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        let fetcher: RequestFetcher = Arc::new(move |_, _, bytes, _| {
+            capture.lock().unwrap().push(bytes.to_vec());
+            Some(r#"{"ok":true,"status":200,"url":"https://x/","body":""}"#.into())
+        });
+        let entry = "https://x/app.js".to_string();
+        let source = r#"
+            const data = new Uint8Array([8, 0, 255, 128, 9]);
+            for (const body of [data.buffer, data.subarray(1,4), new DataView(data.buffer,2,2), 'é']) {
+                fetch(new Request('https://x/', {method:'POST',body}));
+            }
+            data.fill(1);
+        "#;
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry.clone()],
+            std::collections::HashMap::from([(entry, source.to_string())]),
+            no_fetch(),
+            fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        let mut bodies = seen.lock().unwrap();
+        bodies.sort();
+        assert_eq!(
+            *bodies,
+            [
+                vec![0, 255, 128],
+                vec![8, 0, 255, 128, 9],
+                vec![195, 169],
+                vec![255, 128]
+            ]
+        );
+    }
+
+    #[test]
     fn fetch_post_forwards_method_and_body() {
         // A custom request_fetcher records the method + body and returns a canned envelope; the
         // Response's text()/status must reach the page (proving the round trip + Promise drain).
@@ -7895,16 +8480,18 @@ mod tests {
         let seen: Arc<Mutex<(String, String, String)>> =
             Arc::new(Mutex::new((String::new(), String::new(), String::new())));
         let seen2 = Arc::clone(&seen);
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |method, url, body, headers| {
-                *seen2.lock().unwrap() =
-                    (method.to_string(), body.to_string(), headers.to_string());
-                assert_eq!(url, "https://x/submit");
-                Some(
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |method, url, body, headers| {
+            *seen2.lock().unwrap() = (
+                method.to_string(),
+                std::str::from_utf8(body).unwrap().to_owned(),
+                headers.to_string(),
+            );
+            assert_eq!(url, "https://x/submit");
+            Some(
                     r#"{"ok":true,"status":201,"statusText":"Created","url":"https://x/submit","contentType":"text/plain","body":"done"}"#
                         .to_string(),
                 )
-            });
+        });
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_modules(
             doc,
@@ -7949,14 +8536,18 @@ mod tests {
         let seen: Arc<Mutex<(String, String)>> =
             Arc::new(Mutex::new((String::new(), String::new())));
         let seen2 = Arc::clone(&seen);
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |_method, _url, body, headers| {
-                *seen2.lock().unwrap() = (body.to_string(), headers.to_string());
+        let request_fetcher: crate::RequestFetcher = Arc::new(
+            move |_method, _url, body, headers| {
+                *seen2.lock().unwrap() = (
+                    std::str::from_utf8(body).unwrap().to_owned(),
+                    headers.to_string(),
+                );
                 Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/u","contentType":"text/plain","body":"ok"}"#
                         .to_string(),
                 )
-            });
+            },
+        );
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_modules(
             doc,
@@ -8617,8 +9208,12 @@ mod tests {
             (function () {
                 for (var i = 0; i < 300; i++) {
                     var parent = document.createElement('div');
-                    parent.innerHTML = '<span></span>';
+                    parent.innerHTML = '<span></span><span></span>';
                     parent.firstChild.parentExpando = parent;
+                    // Also leave a collection wrapper uninitialized. Its identity
+                    // cache entry must not keep a detached tree alive.
+                    var spans = parent.getElementsByTagName("span");
+                    if (spans[1].nodeType !== 1) { throw new Error("missing span"); }
                     document.body.appendChild(parent);
                     parent.remove();
                 }

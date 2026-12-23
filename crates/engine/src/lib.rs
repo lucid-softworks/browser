@@ -154,7 +154,7 @@ pub struct Engine {
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
-    /// Whether the effective OS appearance is Dark. Pushed by the host (Swift) on launch and on
+    /// Whether the effective OS appearance is Dark. Pushed by the host on launch and on
     /// every Light/Dark toggle; surfaced to page JS (`matchMedia('(prefers-color-scheme: dark)')`)
     /// and the CSS cascade (`@media (prefers-color-scheme)`).
     is_dark: bool,
@@ -259,6 +259,8 @@ mod scripting;
 mod text_helpers;
 mod traversal;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use js::ScriptAllocator;
 pub(crate) use painter::*;
 pub use resources::*;
 pub use scripting::*;
@@ -433,6 +435,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gradient_masks_composite_nested_descendants() {
+        let path = std::env::temp_dir().join("browser_gradient_masks.html");
+        std::fs::write(&path,"<body style='margin:0;background:white'><div style='width:100px;mask-image:linear-gradient(90deg,#0000 20%,#000 80%)'><div style='height:100px;background:red;-webkit-mask-image:linear-gradient(#0000 20%,#000 80%)'></div></div></body>").unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(100, 100, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        let fb = e.render();
+        let green = |x: usize, y: usize| fb.pixels[y * fb.stride as usize + x * 4 + 1];
+        assert_eq!(green(5, 95), 255);
+        assert_eq!(green(95, 5), 255);
+        assert_eq!(green(95, 95), 0);
+        assert!((180..200).contains(&green(50, 50)));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1321,6 +1339,28 @@ mod tests {
     }
 
     #[test]
+    fn nested_fixed_dialog_stacks_in_nearest_context() {
+        for (name, wrapper, level, expected) in [
+            ("auto", "", 3, "dialog"),
+            ("lower", "", 1, "backdrop"),
+            ("equal", "", 2, "backdrop"),
+            ("local", "z-index:0", 3, "backdrop"),
+            ("opacity", "opacity:0.8", 3, "backdrop"),
+        ] {
+            let html = format!("<style>main{{position:absolute;inset:0;background:white;{wrapper}}}section{{position:fixed;top:100px;left:20px;width:160px;height:80px;z-index:{level};background:lime;display:flex}}aside{{position:fixed;inset:0;background:blue;z-index:2}}</style><main><x-host><section id=dialog></section></x-host></main><aside id=backdrop></aside><script>var hit='';document.addEventListener('click', e=>hit=e.target.id)</script>");
+            let mut e = load_rendered(&html, &format!("browser_overlay_{name}.html"), 300, 220);
+            let color = if expected == "dialog" {
+                (0, 255, 0)
+            } else {
+                (0, 0, 255)
+            };
+            assert_eq!(px_at(&e, 30, 110), color, "{name}");
+            e.dispatch_click(30., 110.);
+            assert_eq!(e.console_eval("hit"), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn positioned_checkbox_hits_above_later_in_flow_label() {
         let html = r#"<html><body style="margin:0"><div style="position:relative">
           <input id="toggle" type="checkbox" style="position:absolute;left:0;top:0;width:40px;height:40px;opacity:0">
@@ -2072,11 +2112,11 @@ mod tests {
         // #x (id) beats h1 (type): red, 24px overrides the UA h1 size.
         assert_eq!(computed[&h1].color, (255, 0, 0));
         assert_eq!(computed[&h1].font_size, 24.0);
-        assert!(computed[&h1].bold); // UA h1 is bold
+        assert!(computed[&h1].is_bold()); // UA h1 is bold
 
         // Inline style on <p>: green + bold.
         assert_eq!(computed[&p].color, (0, 128, 0));
-        assert!(computed[&p].bold);
+        assert!(computed[&p].is_bold());
         assert!(computed[&p].display_block);
     }
 
@@ -2087,9 +2127,9 @@ mod tests {
         // implemented in parallel; we only assert the layout+paint path runs without panicking.
         struct TestMeasurer;
         impl layout::TextMeasurer for TestMeasurer {
-            fn text_width(&self, text: &str, px: f32, bold: bool, _family: Option<&str>) -> f32 {
+            fn text_width(&self, text: &str, px: f32, weight: f32, _family: Option<&str>) -> f32 {
                 let mut w = text.chars().count() as f32 * px * 0.5;
-                if bold {
+                if weight >= 600. {
                     w += text.chars().count() as f32;
                 }
                 w
@@ -2159,7 +2199,7 @@ mod tests {
         // half-opacity pixel is between the gradient and full white.
         struct M;
         impl layout::TextMeasurer for M {
-            fn text_width(&self, t: &str, px: f32, _b: bool, _family: Option<&str>) -> f32 {
+            fn text_width(&self, t: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
                 t.chars().count() as f32 * px * 0.5
             }
             fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
@@ -2237,7 +2277,7 @@ mod tests {
     // A no-op text measurer/font used by the paint render tests below.
     struct TM;
     impl layout::TextMeasurer for TM {
-        fn text_width(&self, t: &str, px: f32, _b: bool, _family: Option<&str>) -> f32 {
+        fn text_width(&self, t: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
             t.chars().count() as f32 * px * 0.5
         }
         fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
@@ -2302,6 +2342,22 @@ mod tests {
     }
 
     #[test]
+    fn authored_underline_geometry_and_color() {
+        if SystemFont::load().is_none() {
+            return;
+        }
+        let rows = |offset: i32| {
+            let e=load_rendered(&format!("<body style='margin:0;background:white'><a style='color:black;font-size:20px;line-height:40px;text-decoration:underline;text-decoration-color:red;text-decoration-thickness:2px;text-underline-offset:{offset}px'><span>Test</span></a></body>"),"browser_underline_geometry.html",120,80);
+            (0..80)
+                .filter(|&y| px_at(&e, 4, y) == (255, 0, 0))
+                .collect::<Vec<_>>()
+        };
+        let first = rows(1);
+        assert_eq!(first.len(), 2);
+        assert_eq!(rows(6), [first[0] + 5, first[1] + 5]);
+    }
+
+    #[test]
     fn linear_gradient_left_dark_right_light() {
         // A full-width div with a left-to-right black→white gradient: left edge ≈ black, right ≈
         // white.
@@ -2351,6 +2407,16 @@ mod tests {
     }
 
     #[test]
+    fn rounded_alpha_borders_preserve_corners_and_side_colors() {
+        let e = load_rendered("<body style='margin:0;background:white'><div style='width:36px;height:16px;border:2px solid red;border-radius:10px;border-color:color-mix(in srgb,red 24%,transparent)'></div><div style='width:36px;height:16px;border:2px solid #0000;border-left-color:blue'></div></body>", "browser_border_edges.html",80,80);
+        assert_eq!(px_at(&e, 0, 0), (255, 255, 255));
+        assert_eq!(px_at(&e, 20, 0), (255, 194, 194));
+        assert_eq!(px_at(&e, 20, 5), (255, 255, 255));
+        assert_eq!(px_at(&e, 20, 20), (255, 255, 255));
+        assert_eq!(px_at(&e, 0, 30), (0, 0, 255));
+    }
+
+    #[test]
     fn percentage_border_radius_resolves_from_box_size() {
         let fb = render_html(
             r#"<html><body style="margin:0"><div style="width:100px;height:40px;background:#ff0000;border-radius:50%"></div></body></html>"#,
@@ -2359,6 +2425,38 @@ mod tests {
         );
         assert_eq!(px_rgb(&fb, 1, 1), [0, 0, 0]);
         assert_eq!(px_rgb(&fb, 50, 20), [255, 0, 0]);
+    }
+
+    #[test]
+    fn viewport_overflow_does_not_clip_overlays_to_short_document_boxes() {
+        for (name, selector) in [("root", "html"), ("body", "body")] {
+            let mut e = load_rendered(
+                &format!("<!doctype html><style>html,body{{margin:0;height:40px}}{selector}{{overflow:hidden}}main{{position:fixed;inset:0;background:blue}}section{{position:fixed;top:100px;left:20px;width:160px;height:80px;background:lime}}</style><body><main></main><section id='dialog'></section><script>void 0</script>"),
+                &format!("browser_viewport_overflow_{name}.html"), 300, 220);
+            assert_eq!(px_at(&e, 10, 210), (0, 0, 255));
+            assert_eq!(px_at(&e, 30, 110), (0, 255, 0));
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(30,110)?.id"),
+                "dialog"
+            );
+        }
+    }
+
+    #[test]
+    fn body_keeps_its_clip_when_root_overflow_is_not_visible() {
+        let e = load_rendered("<html style='overflow:auto'><body style='margin:0;height:20px;overflow:hidden'><div style='height:60px;background:red'></div></body></html>", "browser_body_clip.html", 80, 80);
+        assert_eq!(px_at(&e, 5, 5), (255, 0, 0));
+        assert_ne!(px_at(&e, 5, 40), (255, 0, 0));
+    }
+
+    #[test]
+    fn rounded_overflow_clips_child_background() {
+        let e=load_rendered("<body style='margin:0;background:white'><div style='width:40px;height:20px;border-radius:10px;overflow:hidden'><div style='height:40px;background:red'></div></div></body>","browser_rounded_overflow.html",80,80);
+        for (x, y) in [(0, 0), (39, 0), (39, 19), (0, 19), (20, 20)] {
+            assert_eq!(px_at(&e, x, y), (255, 255, 255));
+        }
+        assert_eq!(px_at(&e, 20, 0), (255, 0, 0));
+        assert_eq!(px_at(&e, 2, 10), (255, 0, 0));
     }
 
     #[test]
@@ -2495,6 +2593,21 @@ mod tests {
     }
 
     #[test]
+    fn line_height_splits_leading_around_glyphs() {
+        if SystemFont::load().is_none() {
+            return;
+        }
+        let first_ink = |height: u32| {
+            let html=format!("<body style='margin:0;background:white;color:black;font-size:16px;line-height:{height}px'>Hello</body>");
+            let e = load_rendered(&html, "browser_line_leading.html", 100, 60);
+            (0..60)
+                .find(|&y| (0..100).any(|x| px_at(&e, x, y).0 < 128))
+                .unwrap()
+        };
+        assert_eq!(first_ink(36), first_ink(16) + 10);
+    }
+
+    #[test]
     fn mark_paints_yellow_behind_the_text() {
         let fb = render_html(
             r#"<html><body style="margin:0"><mark>hi</mark></body></html>"#,
@@ -2560,8 +2673,8 @@ mod tests {
                 font: &font,
                 faces: &faces,
             };
-            let plain = m.text_width("abc", 16.0, false, None);
-            let bold = m.text_width("abc", 16.0, true, None);
+            let plain = m.text_width("abc", 16.0, 400., None);
+            let bold = m.text_width("abc", 16.0, 700., None);
             assert!(bold > plain, "bold {bold} should exceed plain {plain}");
             assert_eq!(m.line_height(10.0, None), 13.0);
         }
@@ -2622,7 +2735,7 @@ mod tests {
 
         struct M;
         impl layout::TextMeasurer for M {
-            fn text_width(&self, t: &str, px: f32, _b: bool, _family: Option<&str>) -> f32 {
+            fn text_width(&self, t: &str, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
                 t.chars().count() as f32 * px * 0.5
             }
             fn line_height(&self, px: f32, _family: Option<&str>) -> f32 {
@@ -3197,6 +3310,17 @@ mod tests {
             !(outside[0] > 200 && outside[1] < 60 && outside[2] < 60),
             "outside must not be red, got {outside:?}"
         );
+    }
+
+    #[test]
+    fn centered_grid_and_stretched_nested_flex_align_children() {
+        let html="<body style='margin:0;background:white'><div style='display:grid;place-items:center;width:44px;height:44px'><div style='width:20px;height:20px;background:red'></div></div><div style='display:flex'><div style='display:flex;width:44px;align-items:center'><div style='width:20px;height:20px;background:blue'></div></div><div style='height:44px;width:20px'></div></div></body>";
+        let e = load_rendered(html, "browser_nested_center.html", 100, 100);
+        assert_eq!(px_at(&e, 12, 12), (255, 0, 0));
+        assert_eq!(px_at(&e, 11, 12), (255, 255, 255));
+        assert_eq!(px_at(&e, 12, 11), (255, 255, 255));
+        assert_eq!(px_at(&e, 4, 55), (255, 255, 255));
+        assert_eq!(px_at(&e, 4, 56), (0, 0, 255));
     }
 
     #[test]

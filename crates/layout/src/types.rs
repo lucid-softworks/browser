@@ -64,12 +64,13 @@ pub struct GridGeometry {
 pub struct PaintStyle {
     pub color: (u8, u8, u8),
     pub font_size: f32,
-    pub bold: bool,
+    pub font_weight: f32,
     pub italic: bool,
     pub background_color: Option<(u8, u8, u8)>,
     /// Background alpha is independent of the opacity of the whole element.
     pub background_alpha: u8,
     pub border_color: (u8, u8, u8),
+    pub border_colors: Option<[style::Rgba; 4]>,
     /// `border-collapse` (inherited from the table). On a collapsed table the painter draws cell
     /// borders as single shared 1px lines (top+left of each cell, plus the table's right/bottom
     /// rim) instead of per-box 4-edge fills, so adjacent cells don't double up. Read by the painter.
@@ -80,10 +81,12 @@ pub struct PaintStyle {
     /// True for a `<legend>` element. Its fieldset parent lays it out inside the block-start border
     /// (rather than as a normal in-flow child) and offsets the following content by the legend height.
     pub is_legend: bool,
+    pub is_button: bool,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
     /// Draw an underline under text runs (`text-decoration: underline`).
     pub underline: bool,
+    pub underline_style: style::UnderlineStyle,
     /// Draw a strike-through line over text runs (`text-decoration: line-through`).
     pub line_through: bool,
     /// Draw an overline above text runs (`text-decoration: overline`).
@@ -144,6 +147,7 @@ pub struct PaintExtras {
     /// A `mask-image` source (the icon technique), if any. When set, the painter composites the
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,
+    pub mask_gradient: Option<Box<style::Gradient>>,
     /// A `background-image: url(...)` layer, if any. The engine fetches/decodes it and composes a
     /// per-box bitmap (honoring size/repeat/position) the painter blits as the background.
     pub background_image: Option<style::BgImage>,
@@ -154,16 +158,19 @@ impl Default for PaintStyle {
         PaintStyle {
             color: (0, 0, 0),
             font_size: 0.0,
-            bold: false,
+            font_weight: 400.,
             italic: false,
             background_color: None,
             background_alpha: 255,
+            border_colors: None,
             border_color: (0, 0, 0),
             border_collapse: style::BorderCollapse::Separate,
             is_table_cell: false,
             is_legend: false,
+            is_button: false,
             is_iframe: false,
             underline: false,
+            underline_style: Default::default(),
             line_through: false,
             overline: false,
             vertical_align: style::VerticalAlign::Baseline,
@@ -288,10 +295,10 @@ impl LayoutBox {
 /// How the layout engine measures text. Implemented by the engine over its font so layout
 /// stays decoupled from font rasterization.
 pub trait TextMeasurer {
-    /// Advance width (px) of `text` rendered at `px` size (with optional faux-bold). `family` is the
+    /// Advance width (px) of `text` rendered at `px` size and CSS weight. `family` is the
     /// computed `font-family` list (e.g. `"Ahem"`, `"Arial, sans-serif"`); the measurer selects the
     /// first matching loaded face, falling back to the system font when `None` / unmatched.
-    fn text_width(&self, text: &str, px: f32, bold: bool, family: Option<&str>) -> f32;
+    fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32;
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;
 }

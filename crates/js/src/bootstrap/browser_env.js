@@ -4954,18 +4954,6 @@
     canon(document);
   } catch (e) {}
 
-  function nodeContains(root, other) {
-    if (other == null) { return false; }
-    if (other === root) { return true; }
-    var rootId = root && root.__node;
-    var cur = other && other.__node;
-    if (typeof rootId !== "number" || typeof cur !== "number") { return false; }
-    while (cur >= 0) {
-      if (cur === rootId) { return true; }
-      cur = __parent(cur);
-    }
-    return false;
-  }
   // Look up the canonical wrapper for a node id, if one was already created (createElement / a prior
   // lookup). Returns null if the node was never wrapped. Lets out-of-scope code resolve a node id.
   def(globalThis, "__nodeById", function (id) { return __cachedNode(id) || null; });
@@ -6475,14 +6463,14 @@
     if (typeof node !== "number") {
     // Element-returning native methods hand back un-enriched wrappers; wrap them so the result
     // is enriched (gets style/classList/dataset) before page code touches it.
-    var elemMethods = ["querySelector", "closest"];
+    var elemMethods = ["closest"];
     for (var mi = 0; mi < elemMethods.length; mi++) {
       (function (mn) {
         var orig = el[mn];
         if (typeof orig === "function") { def(el, mn, function () { return canon(orig.apply(this, arguments)); }); }
       })(elemMethods[mi]);
     }
-    var listMethods = ["querySelectorAll", "getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"];
+    var listMethods = ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"];
     for (var li = 0; li < listMethods.length; li++) {
       (function (mn) {
         var orig = el[mn];
@@ -6970,10 +6958,7 @@
     var isProto = el === globalThis.Node.prototype;
     if (!isProto && typeof el.cloneNode !== "function") { def(el, "cloneNode", function () { return this; }); }
     if (typeof el.isEqualNode !== "function") { def(el, "isEqualNode", function (other) { return globalThis.__nodesEqual(this, other); }); }
-    // getRootNode walks to the topmost ancestor (the document for a connected node; no shadow trees,
-    // so the `composed` option is a no-op). isSameNode is identity (compare by node id, since one node
-    // can have several wrappers). moveBefore is an atomic move — we model it as insertBefore.
-    if (typeof el.getRootNode !== "function") { def(el, "getRootNode", function () { var n = this; while (n && n.parentNode) { n = n.parentNode; } return n; }); }
+    // Compare by node id since one node can have several wrappers.
     if (typeof el.isSameNode !== "function") { def(el, "isSameNode", function (other) { if (this === other) { return true; } try { return other != null && this.__node != null && this.__node === other.__node; } catch (e) { return false; } }); }
     if (typeof el.moveBefore !== "function") { def(el, "moveBefore", function (node, ref) { return this.insertBefore(node, ref); }); }
     if (typeof el.hasChildNodes !== "function") { def(el, "hasChildNodes", function () { try { return (this.childNodes || []).length > 0; } catch (e) { return false; } }); }
@@ -7157,6 +7142,7 @@
   // document.implementation.createHTMLDocument — used to build/parse HTML off to the side (e.g.
   // sanitizers, template parsing). We back it with real (detached) arena nodes so innerHTML /
   // appendChild / querySelector work on the returned document's tree.
+  var createTemplateDocument;
   if (typeof document.implementation === "undefined" || !document.implementation) {
     // Build a real (arena-backed) DocumentType whose ownerDocument is `ownerDoc`. The arena node is
     // created via the validating factory; we override its ownerDocument to the requested document.
@@ -7240,7 +7226,6 @@
       Object.defineProperty(doc, "nextSibling", { get: function () { return null; }, configurable: true, enumerable: true });
       Object.defineProperty(doc, "ownerDocument", { get: function () { return null; }, configurable: true, enumerable: true });
       Object.defineProperty(doc, "isConnected", { get: function () { return true; }, configurable: true, enumerable: true });
-      def(doc, "contains", function (other) { return nodeContains(doc, other); });
       def(doc, "isSameNode", function (other) { return other === doc; });
       def(doc, "isEqualNode", function (other) { return globalThis.__nodesEqual(doc, other); });
       def(doc, "normalize", function () { globalThis.__normalizeNode(docId); });
@@ -7433,6 +7418,21 @@
       if (ctor && ctor.prototype) { try { Object.setPrototypeOf(doc, ctor.prototype); } catch (e) {} }
       return doc;
     }
+    // Capture the factories before the active document installs its custom element
+    // registry. Creating a node in template contents must not run page constructors.
+    var inertCreateElement = document.createElement;
+    var inertCreateElementNS = document.createElementNS;
+    createTemplateDocument = function () {
+      var doc = buildBareDocument("html", HTML_NS, "text/html");
+      doc.createElement = function (tag) {
+        return markCreationDocument(doc, inertCreateElement.call(document, tag));
+      };
+      doc.createElementNS = function (ns, name) {
+        return markCreationDocument(doc, inertCreateElementNS.call(document, ns, name));
+      };
+      def(doc, "defaultView", null);
+      return doc;
+    };
     def(document, "implementation", {
       hasFeature: function () { return true; },
       createDocumentType: function (name, pub, sys) { return makeDoctypeFor(document, name, pub, sys); },
@@ -7563,11 +7563,6 @@
       }, true);
     });
   }
-  if (typeof document.contains !== "function") {
-    def(document, "contains", function (node) { return nodeContains(document, node); });
-  }
-  // The document is itself the root of its tree; getRootNode returns it, isSameNode is identity.
-  if (typeof document.getRootNode !== "function") { def(document, "getRootNode", function () { return document; }); }
   if (typeof document.isConnected === "undefined") { Object.defineProperty(document, "isConnected", { get: function () { return true; }, configurable: true, enumerable: true }); }
   if (typeof document.isSameNode !== "function") { def(document, "isSameNode", function (other) { return other === document; }); }
   if (typeof document.isEqualNode !== "function") { def(document, "isEqualNode", function (other) { return globalThis.__nodesEqual(document, other); }); }
@@ -9190,6 +9185,47 @@
   // WebIDL accessor functions must be named "get <attr>" / "set <attr>" (idlharness checks .name).
   function __named(n, f) { try { Object.defineProperty(f, "name", { value: n, writable: false, enumerable: false, configurable: true }); } catch (e) {} return f; }
   var NodeCtor = defClass("Node");
+  // Walk the native tree so libraries can capture these methods before patching
+  // parentNode. The arena keeps shadow roots and template contents under their hosts.
+  function treeParent(id, composed) {
+    if (!composed && globalThis.__shadowRootIds && globalThis.__shadowRootIds[id]) { return -1; }
+    var parent = __parent(id);
+    if (parent >= 0 && __tag(parent) === "template") {
+      var content = __nodeFor(parent).content;
+      if (content) { return content.__node; }
+    }
+    return parent;
+  }
+  function treeRoot(node, composed) {
+    var id = node.__node;
+    if (typeof id !== "number") { return node; }
+    for (var p = treeParent(id, composed); p >= 0; p = treeParent(id, composed)) { id = p; }
+    return __nodeFor(id);
+  }
+  // Upgrades and polyfills can replace a wrapper's prototype without changing its
+  // identity. Use the canonical wrapper for arena nodes, including across that change.
+  function isTreeNode(node) {
+    if (!node) { return false; }
+    var id = node.__node;
+    return typeof id === "number" ? __cachedNode(id) === node : node instanceof NodeCtor;
+  }
+  def(NodeCtor.prototype, "getRootNode", function getRootNode() {
+    if (!isTreeNode(this)) { throw new TypeError("Illegal invocation"); }
+    var options = arguments[0];
+    return treeRoot(this, options && options.composed);
+  });
+  def(NodeCtor.prototype, "contains", function contains(other) {
+    if (!isTreeNode(this)) { throw new TypeError("Illegal invocation"); }
+    if (!arguments.length || (other != null && !isTreeNode(other))) {
+      throw new TypeError("Expected a Node or null");
+    }
+    if (other == null || other === this) { return other === this; }
+    var root = this.__node;
+    for (var id = other.__node; id >= 0; id = treeParent(id, false)) {
+      if (id === root) { return true; }
+    }
+    return false;
+  });
   // Node type constants live on both the constructor and the prototype, so `Node.ELEMENT_NODE` and
   // `someNode.ELEMENT_NODE` (instance access, used by WPT) both resolve.
   (function (proto) {
@@ -9233,8 +9269,19 @@
       }
       return fallback();
     }
+    // Ordinary elements and fragments inherit the insertion methods so a
+    // prototype wrapper can observe the call and delegate to the original.
+    // Template contents and document facades have their own backing stores.
+    function insertionParent(self) {
+      var id = self && self.__node;
+      if (typeof id !== "number" || self.__templateSource !== undefined) { return -1; }
+      var type = __nodeType(id);
+      return type === 1 || type === 11 ? id : -1;
+    }
     def(proto, "insertBefore", function (node, child) {
       if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertBefore': 2 arguments required."); }
+      var id = insertionParent(this);
+      if (id >= 0) { return globalThis.__insertDomBefore(id, node, child); }
       nodeArg(node, "insertBefore");
       if (child !== null && child !== undefined) { nodeArg(child, "insertBefore"); }
       var self = this, args = arguments;
@@ -9243,6 +9290,10 @@
       });
     });
     def(proto, "appendChild", function (node) {
+      var id = insertionParent(this);
+      if (id >= 0) {
+        return globalThis.__appendDomChild(id, node);
+      }
       nodeArg(node, "appendChild"); var self = this, args = arguments;
       return own(self, "appendChild", args, function () {
         throw new globalThis.DOMException("This node type cannot contain children.", "HierarchyRequestError");
@@ -9309,6 +9360,11 @@
   defClass("DocumentType", NodeCtor);
   defClass("Attr", NodeCtor);
   var ElementCtor = defClass("Element", NodeCtor);
+  globalThis.__installAttributeMethods(ElementCtor.prototype);
+  delete globalThis.__installAttributeMethods;
+  globalThis.__installSubtreeQueries(ElementCtor.prototype, 1);
+  globalThis.__installSubtreeQueries(DocumentFragmentCtor.prototype, 11);
+  delete globalThis.__installSubtreeQueries;
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
   defClass("SVGElement", ElementCtor);
   defClass("SVGSVGElement", globalThis.SVGElement);
@@ -9356,6 +9412,20 @@
   __cachedNodeIds().forEach(function (cachedNode) {
     try { applyNodePrototype(__cachedNode(cachedNode), cachedNode); } catch (e) {}
   });
+
+  // Libraries capture these methods before patching the DOM prototypes.
+  function matches(selectors) {
+    if (!this || typeof this.__node !== "number" || this.nodeType !== 1 || !arguments.length) {
+      throw new TypeError("Element.matches requires an element and a selector");
+    }
+    var result = __elementMatches(this.__node, String(selectors));
+    if (result === null) {
+      throw new globalThis.DOMException("Invalid selector", "SyntaxError");
+    }
+    return result;
+  }
+  def(ElementCtor.prototype, "matches", matches);
+  def(ElementCtor.prototype, "webkitMatchesSelector", matches);
 
   // ElementCSSInlineStyle: `style` on the prototype chain (so assert_idl_attribute passes — it must
   // NOT be an own property). Returns the per-element cached CSSStyleDeclaration stashed by
@@ -9434,6 +9504,7 @@
   // instanceof checks don't throw ReferenceError.
   var DocumentCtor = defClass("Document", NodeCtor);
   defClass("HTMLDocument", DocumentCtor);
+  Object.setPrototypeOf(document, globalThis.HTMLDocument.prototype);
   defClass("XMLDocument", DocumentCtor);
 
   // Re-apply XDocument -> Document wiring now that the global Document interface exists.
@@ -11238,7 +11309,7 @@
       return element;
     });
     function __ceConnected(el) {
-      try { return !!(document.documentElement && document.documentElement.contains(el)); } catch (e) { return false; }
+      try { return treeRoot(el, true) === document; } catch (e) { return false; }
     }
     function __ceName(el) { return ((el && el.tagName) || "").toLowerCase(); }
     function __ceFireAttr(el, name, oldV, newV) {
@@ -11291,9 +11362,13 @@
     function __ceWalk(nodeId) {
       if (nodeId == null || nodeId < 0) { return; }
       try {
-        var el = (typeof globalThis.__nodeById === "function" && globalThis.__nodeById(nodeId)) ||
-                 (typeof globalThis.__canonNode === "function" ? globalThis.__canonNode(nodeId) : null);
-        if (el && el.tagName) { __ceConnect(el); }
+        // Cloning or parsing a subtree need not create JS wrappers for descendants.
+        // Materialize only registered elements, leaving template contents inert.
+        if (__nodeType(nodeId) === 1 && __namespaceUri(nodeId) === "http://www.w3.org/1999/xhtml") {
+          var tag = __tag(nodeId);
+          if (tag === "template") { return; }
+          if (Object.prototype.hasOwnProperty.call(__ceReg, tag)) { __ceConnect(__nodeFor(nodeId)); }
+        }
         var kids = __children(nodeId);
         for (var i = 0; i < kids.length; i++) { __ceWalk(kids[i]); }
       } catch (e) {}
@@ -11304,7 +11379,15 @@
       try { var kids = __children(nodeId); for (var i = 0; i < kids.length; i++) { __ceCollect(kids[i], acc); } } catch (e) {}
     }
     // Called from insertNode. Cheap no-op until at least one custom element is defined.
-    def(globalThis, "__ceOnInsert", function (nodeId) { if (__ceAny) { __ceWalk(nodeId); } });
+    def(globalThis, "__ceOnInsert", function (nodeId) {
+      if (!__ceAny) { return; }
+      // Insertion into a detached fragment is not an upgrade request. An explicit
+      // customElements.upgrade() can still walk that fragment directly.
+      for (var id = nodeId; id >= 0; id = __parent(id)) {
+        if (id === document.__node) { __ceWalk(nodeId); return; }
+        if (__tag(id) === "template") { return; }
+      }
+    });
     ["createElement", "createElementNS"].forEach(function (method) {
       var create = document[method];
       document[method] = function () {
@@ -11439,13 +11522,18 @@
       if (!w) { return null; }
       return (typeof globalThis.__canonNode === "function") ? globalThis.__canonNode(w) : w;
     });
-    // Stable contents-document object for a template element (lazily created).
+    // Templates in one document share an inert HTML document. Nested templates already
+    // belong to that document and must not create another one.
+    var templateDocuments = new WeakMap();
     function __templateDocFor(tpl) {
-      if (!tpl.__contentDoc) {
-        try { def(tpl, "__contentDoc", { __isTemplateContentsDoc: true, nodeType: 9, defaultView: null }); }
-        catch (e) { tpl.__contentDoc = { __isTemplateContentsDoc: true, nodeType: 9, defaultView: null }; }
+      var owner = tpl.ownerDocument || document;
+      var contents = templateDocuments.get(owner);
+      if (!contents) {
+        contents = createTemplateDocument();
+        templateDocuments.set(owner, contents);
+        templateDocuments.set(contents, contents);
       }
-      return tpl.__contentDoc;
+      return contents;
     }
     def(globalThis, "__ownerDocumentOf", function (node) {
       try {
@@ -11491,8 +11579,6 @@
             get firstChild() { var k = __children(tplNode); return k.length ? nodeAt(k[0]) : null; },
             get firstElementChild() { var k = __children(tplNode); for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { return nodeAt(k[i]); } } return null; },
             get childElementCount() { var k = __children(tplNode), n = 0; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { n++; } } return n; },
-            querySelector: function (s) { try { return tpl.querySelector(s); } catch (e) { return null; } },
-            querySelectorAll: function (s) { try { return tpl.querySelectorAll(s); } catch (e) { return []; } },
             getElementById: function (gid) { var found = globalThis.__findElementByIdWithin(tplNode, String(gid)); return found >= 0 ? nodeAt(found) : null; },
             cloneNode: function (deep) {
               var copy = document.createDocumentFragment();
@@ -11504,6 +11590,11 @@
             },
           };
           Object.setPrototypeOf(frag, globalThis.DocumentFragment.prototype);
+          // Give the live fragment its own identity for Node arguments. The parser and
+          // innerHTML still store its children on the template, even after first access.
+          def(frag, "__node", __createDocumentFragment());
+          def(frag, "__templateSource", tplNode);
+          __cacheNode(frag.__node, frag);
           try { def(tpl, "__contentFrag", frag); } catch (e) { tpl.__contentFrag = frag; }
           return frag;
         },
@@ -12480,12 +12571,12 @@
       this.method = String(init.method || (fromReq && input.method) || "GET").toUpperCase();
       this.headers = new globalThis.Headers(init.headers || (fromReq ? input.headers : null) || {});
       this.body = init.body !== undefined ? init.body : (fromReq ? input.body : null);
-      this.credentials = init.credentials || "same-origin";
-      this.mode = init.mode || "cors";
-      this.cache = init.cache || "default";
-      this.redirect = init.redirect || "follow";
-      this.referrer = init.referrer || "about:client";
-      this.signal = init.signal || (fromReq ? input.signal : null) || null;
+      this.credentials = init.credentials || (fromReq && input.credentials) || "same-origin";
+      this.mode = init.mode || (fromReq && input.mode) || "cors";
+      this.cache = init.cache || (fromReq && input.cache) || "default";
+      this.redirect = init.redirect || (fromReq && input.redirect) || "follow";
+      this.referrer = init.referrer !== undefined ? init.referrer : (fromReq ? input.referrer : "about:client");
+      this.signal = init.signal !== undefined ? init.signal : (fromReq ? input.signal : null);
       this.__isRequest = true;
     };
     RequestCtor.prototype.clone = function () { return new globalThis.Request(this.url, this); };
@@ -14322,6 +14413,15 @@
   if (typeof globalThis.fetch !== "function") {
     def(globalThis, "fetch", function (input, init) {
       init = init || {};
+      // Resolve RequestInit overrides once, before both service worker interception
+      // and the network path. A Request carries more than its URL.
+      if (input && input.__isRequest) {
+        try { init = new RequestCtor(input, init); }
+        catch (error) { return Promise.reject(error); }
+        if ((init.method === "GET" || init.method === "HEAD") && init.body != null) {
+          return Promise.reject(new TypeError("GET and HEAD requests cannot have a body"));
+        }
+      }
       var url;
       try { url = (input && input.url) ? String(input.url) : String(input); }
       catch (e) { url = String(input); }
@@ -14369,6 +14469,10 @@
       if (method !== "GET" && method !== "HEAD" && rawBody != null) {
         if (typeof rawBody === "string") {
           bodyStr = rawBody;
+        } else if (rawBody instanceof ArrayBuffer) {
+          bodyStr = new Uint8Array(rawBody).slice();
+        } else if (ArrayBuffer.isView(rawBody)) {
+          bodyStr = new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength).slice();
         } else if (rawBody.__isFormData || (typeof globalThis.FormData === "function" && rawBody instanceof globalThis.FormData)) {
           // FormData: encoded as urlencoded (real multipart/form-data is NOT implemented).
           bodyStr = __formDataToUrlEncoded(rawBody);

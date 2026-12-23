@@ -1,8 +1,17 @@
-# release-plz configuration. The crates are internal (path dependencies for one app), so we never
-# publish to crates.io — release-plz only manages versions + CHANGELOGs from Conventional Commits.
+# All crates contribute commits and inherit one version. Only engine writes the tag and changelog.
 [workspace]
-publish = false              # do not push any crate to crates.io
-git_release_enable = false   # the signed-app GitHub release is created by release.yml on the tag
-git_tag_name = "v{{ version }}"   # so the Release workflow's `v*` trigger fires
-# Treat the workspace as one product: all crates share a version and a single tag.
-dependencies_update = true
+git_tag_enable = false
+changelog_update = false
+semver_check = false
+git_only = true
+git_release_enable = false
+git_tag_name = "v{{ version }}"
+changelog_config = "cliff.toml"
+dependencies_update = false
+
+[[package]]
+name = "engine"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = ["css", "dom", "browser-desktop", "ffi", "html", "js", "layout", "net", "paint", "style", "webdriver", "wurl"]

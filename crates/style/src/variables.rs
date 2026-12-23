@@ -1,6 +1,16 @@
 use crate::*;
 use std::collections::HashMap;
 
+/// An explicit initial value masks inherited values. Registered properties
+/// with an initial value are seeded after the declarations have cascaded.
+pub(crate) fn set_custom_property(vars: &mut HashMap<String, String>, name: &str, value: &str) {
+    if value.eq_ignore_ascii_case("initial") {
+        vars.remove(name);
+    } else {
+        vars.insert(name.to_owned(), value.to_owned());
+    }
+}
+
 /// Rebuild an element's custom-property (`--name`) environment by cascading its own matching
 /// declarations. Used to give a pseudo-element the same `var()` environment as its originating
 /// element (the cascade keeps the map internally and doesn't expose it on `ComputedStyle`).
@@ -30,16 +40,13 @@ pub(crate) fn element_vars(
 
     entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut vars = HashMap::new();
-    for (_, _, _, decls) in &entries {
-        for (prop, val) in *decls {
-            if let Some(name) = prop.strip_prefix("--") {
-                vars.insert(format!("--{name}"), val.clone());
-            }
-        }
-    }
-    for (prop, val) in &inline_decls {
-        if let Some(name) = prop.strip_prefix("--") {
-            vars.insert(format!("--{name}"), val.clone());
+    for (prop, val) in entries
+        .iter()
+        .flat_map(|entry| entry.3)
+        .chain(&inline_decls)
+    {
+        if prop.starts_with("--") {
+            set_custom_property(&mut vars, prop, val);
         }
     }
     vars

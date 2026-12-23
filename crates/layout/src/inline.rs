@@ -89,10 +89,18 @@ pub(crate) fn layout_inline_children(
             continue;
         }
         let (w, fs, h, leads_space) = item.metrics(measurer);
-        let space_w = if cur.is_empty() || !leads_space {
-            0.0
-        } else {
-            measurer.text_width(" ", fs, false, item.family())
+        // A collapsed space advances the same amount whether the following
+        // word continues this paint run or starts a differently colored span.
+        let space_w = match &item {
+            InlineItem::Word { style, .. } if !cur.is_empty() && leads_space => run_width(
+                measurer,
+                " ",
+                fs,
+                style.font_weight,
+                style.letter_spacing,
+                style.font_family.as_deref(),
+            ),
+            _ => 0.,
         };
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
@@ -101,7 +109,22 @@ pub(crate) fn layout_inline_children(
         } else {
             avail
         };
-        if !cur.is_empty() && cursor_x + space_w + w > line_avail {
+        // Preserved spaces hang at the end of a pre-wrap line. Only
+        // break after the space run, even across inline element boundaries.
+        let can_wrap = match &item {
+            InlineItem::Word { text, style, .. }
+                if style.white_space == style::WhiteSpace::PreWrap =>
+            {
+                !text.starts_with([' ', '\t'])
+                    && match cur.last() {
+                        Some((InlineItem::Word { text, .. }, _)) => text.ends_with([' ', '\t']),
+                        _ => true,
+                    }
+            }
+            InlineItem::Word { style, .. } => style.white_space != style::WhiteSpace::Pre,
+            _ => true,
+        };
+        if can_wrap && !cur.is_empty() && cursor_x + space_w + w > line_avail {
             lines.push(PlacedLine {
                 items: std::mem::take(&mut cur),
                 width: cursor_x,
@@ -200,6 +223,10 @@ pub(crate) fn layout_inline_children(
     // Emit positioned boxes per line.
     let mut new_children: Vec<LayoutBox> = Vec::new();
     let mut y = content.y;
+    if boxx.style.is_button {
+        let lines_height = lines.iter().map(|line| line.height).sum::<f32>();
+        y += (content.height - lines_height).max(0.) / 2.;
+    }
     let mut total_h = 0.0f32;
     for (line_idx, line) in lines.iter().enumerate() {
         let line_font = if line.max_font_size > 0.0 {
@@ -263,7 +290,7 @@ pub(crate) fn layout_inline_children(
                     measurer,
                     &tb_text(&tb),
                     measure_fs,
-                    false,
+                    tb.style.font_weight,
                     ls,
                     fam.as_deref(),
                 );
@@ -350,11 +377,11 @@ pub(crate) fn run_width(
     measurer: &dyn TextMeasurer,
     text: &str,
     px: f32,
-    bold: bool,
+    weight: f32,
     letter_spacing: f32,
     family: Option<&str>,
 ) -> f32 {
-    let base = measurer.text_width(text, px, bold, family);
+    let base = measurer.text_width(text, px, weight, family);
     if letter_spacing != 0.0 {
         base + letter_spacing * text.chars().count() as f32
     } else {
@@ -405,14 +432,6 @@ pub(crate) enum InlineItem {
 }
 
 impl InlineItem {
-    /// The computed `font-family` of this item's text (for web-font selection), if it has any.
-    fn family(&self) -> Option<&str> {
-        match self {
-            InlineItem::Word { style, .. } => style.font_family.as_deref(),
-            _ => None,
-        }
-    }
-
     /// Returns (advance_width, font_size, height, leads_with_space). `height` is the item's
     /// preferred line advance: the element's computed `line-height` if set, else the font metric.
     fn metrics(&self, measurer: &dyn TextMeasurer) -> (f32, f32, f32, bool) {
@@ -427,7 +446,7 @@ impl InlineItem {
                     measurer,
                     text,
                     style.font_size,
-                    style.bold,
+                    style.font_weight,
                     style.letter_spacing,
                     style.font_family.as_deref(),
                 );
@@ -515,8 +534,25 @@ pub(crate) fn collect_inline_items(
                 // Carry the source text box's DOM node onto each word so emitted line `Text`
                 // boxes can be traced back to their element for hit-testing.
                 let node = child.node;
-                if child.style.white_space.preserves_spaces() {
-                    // `white-space: pre`/`pre-wrap`: the run is atomic — spaces are PRESERVED (no
+                if child.style.white_space == style::WhiteSpace::PreWrap {
+                    // Keep whitespace as real text for painting and selection.
+                    // Newlines are already explicit breaks from the box builder.
+                    let mut rest = text.as_str();
+                    while !rest.is_empty() {
+                        let space = rest.starts_with([' ', '\t']);
+                        let end = rest
+                            .find(|c| matches!(c, ' ' | '\t') != space)
+                            .unwrap_or(rest.len());
+                        out.push(InlineItem::Word {
+                            text: rest[..end].to_owned(),
+                            style: child.style.clone(),
+                            node,
+                            leads_space: false,
+                        });
+                        rest = &rest[end..];
+                    }
+                } else if child.style.white_space.preserves_spaces() {
+                    // `white-space: pre`: the run is atomic — spaces are PRESERVED (no
                     // split) and no inter-word space precedes it (its spaces are inside `text`).
                     // Newlines were already split into separate runs + `LineBreak`s at build time.
                     if !text.is_empty() {
