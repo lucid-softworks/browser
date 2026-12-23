@@ -231,6 +231,7 @@ pub struct Engine {
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
     canvas_bg: Option<DecodedImage>,
+    navigation_css: Option<NavigationCss>,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,
     frame_canvas_lists: Option<String>,
@@ -2964,6 +2965,30 @@ mod tests {
             sheets[1]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cssom_edits_after_navigation_resize_gallery_cards() {
+        let mut e = load_rendered(
+            "<style>.card { width: 90px }</style><body><div id='box' class='card'>item</div>",
+            "browser-dynamic-gallery-style.html",
+            800,
+            600,
+        );
+        let id = e.node_by_attr_id("box").unwrap();
+        let width = |engine: &mut Engine| {
+            engine.render();
+            engine.node_device_rect(id).unwrap().width
+        };
+        assert_eq!(width(&mut e), 90.0);
+        e.console_eval("window.s = document.createElement('style'); document.head.appendChild(s); s.sheet.insertRule('.card {width:344px}',0)");
+        assert_eq!(width(&mut e), 344.0);
+        e.console_eval("s.sheet.deleteRule(0)");
+        assert_eq!(width(&mut e), 90.0);
+        e.console_eval("s.textContent = '.card {width:240px}'");
+        assert_eq!(width(&mut e), 240.0);
+        e.console_eval("s.remove()");
+        assert_eq!(width(&mut e), 90.0);
     }
 
     #[test]
