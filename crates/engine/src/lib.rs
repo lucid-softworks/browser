@@ -1351,6 +1351,34 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
+        let mut e = load_rendered(
+            r#"<body><input id="query" type="search"><script>
+                let edits = [];
+                for (let name of ["beforeinput", "input"]) {
+                    document.addEventListener(name, event => {
+                        edits.push([event.type, event instanceof InputEvent, event.cancelable,
+                            event.inputType, event.data, event.target.value].join(":"));
+                        if (event.data === "x") event.preventDefault();
+                    });
+                }
+            </script></body>"#,
+            "browser_keyboard_input_events.html",
+            320,
+            200,
+        );
+        e.console_eval("query.focus()");
+        for (key, code) in [("x", "KeyX"), ("a", "KeyA"), ("Backspace", "Backspace")] {
+            assert!(e.dispatch_key(key, code));
+        }
+        assert_eq!(e.console_eval("edits.join('|')"), concat!(
+            "beforeinput:true:true:insertText:x:|",
+            "beforeinput:true:true:insertText:a:|input:true:false:insertText:a:a|",
+            "beforeinput:true:true:deleteContentBackward::a|input:true:false:deleteContentBackward::"
+        ));
+    }
+
+    #[test]
     fn typing_into_focused_input_updates_value() {
         // A page with a text input and a trivial inline script (so a JS session is started).
         let html = "<html><body><input id=f>\
