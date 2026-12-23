@@ -121,7 +121,10 @@ pub(crate) fn layout_inline_children(
                         _ => true,
                     }
             }
-            InlineItem::Word { style, .. } => style.white_space != style::WhiteSpace::Pre,
+            InlineItem::Word { style, .. } => !matches!(
+                style.white_space,
+                style::WhiteSpace::Pre | style::WhiteSpace::Nowrap
+            ),
             _ => true,
         };
         if can_wrap && !cur.is_empty() && cursor_x + space_w + w > line_avail {

@@ -386,6 +386,33 @@ mod tests {
     }
 
     #[test]
+    fn nowrap_collapses_spaces_and_only_breaks_at_br() {
+        let mut doc = dom::Document::new();
+        let label = doc.append_element(doc.root(), "div");
+        doc.append_child(label, dom::NodeData::Text("More   options".into()));
+        let span = doc.append_element(label, "span");
+        doc.append_child(span, dom::NodeData::Text("today".into()));
+        doc.append_element(label, "br");
+        doc.append_child(label, dom::NodeData::Text("Next".into()));
+        set_attr(
+            &mut doc,
+            label,
+            "style",
+            "width:30px;white-space:nowrap;font-size:10px;line-height:12px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        assert_eq!(tb_text(runs[0]), "More options");
+        assert!(runs[0].dimensions.content.width > 30.);
+        assert_eq!(runs[1].dimensions.content.y, runs[0].dimensions.content.y);
+        assert_eq!(
+            runs[2].dimensions.content.y,
+            runs[0].dimensions.content.y + 12.
+        );
+    }
+
+    #[test]
     fn pre_wrap_breaks_after_preserved_spaces_across_spans() {
         let mut doc = dom::Document::new();
         let pre = doc.append_element(doc.root(), "pre");
