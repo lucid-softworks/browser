@@ -2451,6 +2451,10 @@ mod tests {
                       refuses(function () { HTMLInputElement.prototype.stepUp.call(div); }) && div.value === "1",
                       refuses(function () { HTMLFormElement.prototype.requestSubmit.call(document.body.appendChild(div)); }) && sent === 0,
                       refuses(function () { EventTarget.prototype.addEventListener.call({}, "a", function () {}); }),
+                      ["focus", "blur", "scrollIntoView", "checkVisibility"].filter(function (name) {
+                        return !refuses(function () { Element.prototype[name].call(text); });
+                      }).join(),
+                      refuses(function () { HTMLInputElement.prototype.setSelectionRange.call(div, 0, 1); }) && !("selectionStart" in div),
                       (HTMLInputElement.prototype.stepUp.call(input), input.value)
                     ].join("|");
                 })();
@@ -2460,7 +2464,7 @@ mod tests {
         );
         assert_eq!(
             out[0].value.as_deref(),
-            Some("true|true|true|true|true|true|2"),
+            Some("true|true|true|true|true|true||true|2"),
             "err: {:?}",
             out[0].error
         );
