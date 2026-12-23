@@ -2406,6 +2406,28 @@ mod tests {
     }
 
     #[test]
+    fn viewport_overflow_does_not_clip_overlays_to_short_document_boxes() {
+        for (name, selector) in [("root", "html"), ("body", "body")] {
+            let mut e = load_rendered(
+                &format!("<!doctype html><style>html,body{{margin:0;height:40px}}{selector}{{overflow:hidden}}main{{position:fixed;inset:0;background:blue}}section{{position:fixed;top:100px;left:20px;width:160px;height:80px;background:lime}}</style><body><main></main><section id='dialog'></section><script>void 0</script>"),
+                &format!("browser_viewport_overflow_{name}.html"), 300, 220);
+            assert_eq!(px_at(&e, 10, 210), (0, 0, 255));
+            assert_eq!(px_at(&e, 30, 110), (0, 255, 0));
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(30,110)?.id"),
+                "dialog"
+            );
+        }
+    }
+
+    #[test]
+    fn body_keeps_its_clip_when_root_overflow_is_not_visible() {
+        let e = load_rendered("<html style='overflow:auto'><body style='margin:0;height:20px;overflow:hidden'><div style='height:60px;background:red'></div></body></html>", "browser_body_clip.html", 80, 80);
+        assert_eq!(px_at(&e, 5, 5), (255, 0, 0));
+        assert_ne!(px_at(&e, 5, 40), (255, 0, 0));
+    }
+
+    #[test]
     fn rounded_overflow_clips_child_background() {
         let e=load_rendered("<body style='margin:0;background:white'><div style='width:40px;height:20px;border-radius:10px;overflow:hidden'><div style='height:40px;background:red'></div></div></body>","browser_rounded_overflow.html",80,80);
         for (x, y) in [(0, 0), (39, 0), (39, 19), (0, 19), (20, 20)] {
