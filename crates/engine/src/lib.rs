@@ -2614,6 +2614,24 @@ mod tests {
     }
 
     #[test]
+    fn email_anchor_keeps_the_page_location_and_is_not_fetchable() {
+        let mut e = load_rendered(
+            "<a href='mailto:hello@example.test?subject=Hi'>Email</a>",
+            "mail-link.html",
+            320,
+            240,
+        );
+        let page = e.console_eval("location.href");
+        e.render();
+        let mail = "mailto:hello@example.test?subject=Hi";
+        assert!(resolve_url(&page, mail).is_none());
+        assert_eq!(e.link_at(12., 14.).as_deref(), Some(mail));
+        assert!(e.dispatch_click(12., 14.));
+        assert_eq!(e.take_navigation_request(), Some((mail.into(), false)));
+        assert_eq!(e.console_eval("location.href"), page);
+    }
+
+    #[test]
     fn link_at_returns_resolved_url_for_anchor_text() {
         // A page with a single anchor. The engine needs a font to lay text out; if none is
         // available in this environment, skip (layout produces no text boxes).

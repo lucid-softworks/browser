@@ -247,6 +247,11 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
                     tx.focus("address", true);
                 }
                 Event::Clipboard(value) => tx.copy(value),
+                Event::OpenMail(url) if index == state.active => {
+                    if let Err(error) = tx.open_url(&url) {
+                        tab.record_console(tab.snapshot.document_id, error.to_string());
+                    }
+                }
                 Event::Select(hit) if index == state.active => state.select = Some(hit),
                 Event::Console { document_id, line } => tab.record_console(document_id, line),
                 _ => {}

@@ -496,6 +496,14 @@
     var oldURL = locationState.href;
     var p = parseURL(String(v), locationState.href || parts.href);
     if (!p || p.__invalid) { return; }
+    // The host decides whether an external mail request was user activated.
+    // It never replaces this document or changes its origin.
+    if (p.protocol === "mailto:") {
+      if ((!globalThis.top || globalThis.top === globalThis) && typeof __navigate === "function") {
+        __navigate(p.href, false);
+      }
+      return;
+    }
     __syncLocation(p);
     if (oldURL && oldURL !== p.href && oldURL.split("#")[0] === p.href.split("#")[0]) {
       __notifyFragmentTraversal(oldURL, p.href);
