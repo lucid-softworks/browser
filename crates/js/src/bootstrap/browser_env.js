@@ -15658,9 +15658,11 @@
     }
 
     var keyboard = type === "keydown" || type === "keypress" || type === "keyup";
-    var Ctor = keyboard ? globalThis.KeyboardEvent : mouseTypes[type] ? globalThis.MouseEvent : globalThis.Event;
+    var editing = (type === "beforeinput" || type === "input") && props && props.inputType;
+    var Ctor = editing ? globalThis.InputEvent : keyboard ? globalThis.KeyboardEvent :
+      mouseTypes[type] ? globalThis.MouseEvent : globalThis.Event;
     var ev;
-    var init = { bubbles: true, cancelable: true, composed: true };
+    var init = { bubbles: true, cancelable: type !== "input", composed: true };
     if (props) { for (var member in props) { init[member] = props[member]; } }
     if (mouseTypes[type] && init.buttons === undefined) {
       init.buttons = type === "mousedown" || type === "pointerdown" ? 1 : 0;
@@ -15884,6 +15886,13 @@
           next = cur + key; mutated = true;
         }
         if (mutated) {
+          var edit = {
+            data: key.length === 1 ? key : null,
+            inputType: key === "Backspace" ? "deleteContentBackward" :
+              key === "Delete" ? "deleteContentForward" :
+              key === "Enter" ? "insertLineBreak" : "insertText"
+          };
+          if (!__dispatchSyntheticEvent(nodeId, "beforeinput", edit)) { return false; }
           if (el.__userEditStart === undefined) { el.__userEditStart = cur; }
           // A native edit changes the control's backing value without invoking an own JS
           // setter (React installs one to distinguish programmatic writes from user input).
@@ -15891,7 +15900,7 @@
             if (isTextInput) { __setInputValue(nodeId, next); }
             else { __setAttr(nodeId, "value", next); }
           } catch (e7) {}
-          __dispatchSyntheticEvent(nodeId, "input", {});
+          __dispatchSyntheticEvent(nodeId, "input", edit);
         }
         if (key === "Enter" && isTextInput) {
           if (el.__userEditStart !== undefined && el.value !== el.__userEditStart) {
