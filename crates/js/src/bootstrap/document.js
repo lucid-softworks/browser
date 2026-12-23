@@ -15,14 +15,31 @@
     return resolver();
   }
   function arrayIndex(prop) {
-    if (typeof prop !== "string" || !/^(0|[1-9][0-9]*)$/.test(prop)) { return -1; }
-    var n = Number(prop);
-    return n >= 0 && n < 4294967295 ? n : -1;
+    if (typeof prop !== "string") { return -1; }
+    var n = prop >>> 0;
+    return n !== 4294967295 && String(n) === prop ? n : -1;
+  }
+  // A collection can keep arena IDs until an element is actually requested. Other
+  // resolvers (including static NodeLists) already return canonical wrappers.
+  function collectionItem(items, index) {
+    var value = items[index];
+    return typeof value === "number" ? collectionElement(value) : value;
   }
   function collectionNamedItems(items) {
     var names = Object.create(null);
     for (var i = 0; i < items.length; i++) {
       var item = items[i];
+      // Name discovery needs only content attributes. Avoid initializing
+      // every anonymous element during a single named lookup.
+      if (typeof item === "number") {
+        var nodeId = __getAttr(item, "id");
+        var nodeName = __getAttr(item, "name");
+        if (nodeId && !(nodeId in names)) { names[nodeId] = collectionItem(items, i); }
+        if (nodeName && !(nodeName in names) && elNamespace(item) === HTML_NS) {
+          names[nodeName] = collectionItem(items, i);
+        }
+        continue;
+      }
       if (!item) { continue; }
       var id = item.id == null ? "" : String(item.id);
       if (id && !(id in names)) { names[id] = item; }
@@ -49,7 +66,7 @@
     var proxy = new Proxy(target, {
       get: function (obj, prop, receiver) {
         var index = arrayIndex(prop);
-        if (index >= 0) { return resolve()[index]; }
+        if (index >= 0) { return collectionItem(resolve(), index); }
         if (Ctor === HTMLCollection && typeof prop === "string" && !(prop in obj)) {
           var named = collectionNamedItems(resolve());
           if (prop in named) { return named[prop]; }
@@ -81,7 +98,7 @@
       getOwnPropertyDescriptor: function (obj, prop) {
         var index = arrayIndex(prop), items = resolve();
         if (index >= 0 && index < items.length) {
-          return { value: items[index], writable: false, enumerable: true, configurable: true };
+          return { value: collectionItem(items, index), writable: false, enumerable: true, configurable: true };
         }
         if (Ctor === HTMLCollection && typeof prop === "string") {
           var named = collectionNamedItems(items);
@@ -110,7 +127,7 @@
     get: function () { return collectionItems(this).length; }, enumerable: true, configurable: true
   });
   def(NodeList.prototype, "item", function (index) {
-    var item = collectionItems(this)[Number(index) >>> 0];
+    var item = collectionItem(collectionItems(this), Number(index) >>> 0);
     return item === undefined ? null : item;
   });
   def(HTMLCollection.prototype, "item", NodeList.prototype.item);
@@ -130,7 +147,7 @@
       var iterator = { next: function () {
         var items = collectionItems(collection);
         if (index >= items.length) { return { value: undefined, done: true }; }
-        var value = kind === "keys" ? index : (kind === "entries" ? [index, items[index]] : items[index]);
+        var value = kind === "keys" ? index : (kind === "entries" ? [index, collectionItem(items, index)] : collectionItem(items, index));
         index++;
         return { value: value, done: false };
       } };
@@ -306,15 +323,22 @@
   }
   // Collect element-node descendants of `rootId` (excluding root) in tree order, matched by `pred`.
   function collectDescendants(rootId, pred) {
+    return descendantIds(rootId, pred).map(wrap);
+  }
+  function descendantIds(rootId, pred) {
     var out = [];
     function visit(nid, isRoot) {
       if (!isRoot && globalThis.__shadowRootIds && globalThis.__shadowRootIds[nid]) { return; }
-      if (!isRoot && __nodeType(nid) === 1 && pred(nid)) { out.push(wrap(nid)); }
+      if (!isRoot && __nodeType(nid) === 1 && pred(nid)) { out.push(nid); }
       var kids = __children(nid);
       for (var i = 0; i < kids.length; i++) { visit(kids[i], false); }
     }
     visit(rootId, true);
     return out;
+  }
+  function tagIds(rootId, qn) {
+    if (qn === "*") { return treeScoped(__getElementsByTagNameWithin(rootId, "*"), rootId); }
+    return descendantIds(rootId, function (eid) { return matchesTagName(eid, qn); });
   }
   function findElementByIdWithin(rootId, idStr) {
     var target = String(idStr);
@@ -455,8 +479,20 @@
     }
     if (ids.length === 1) { return ids[0]; }
     var frag = __createDocumentFragment();
-    for (var j = 0; j < ids.length; j++) { __appendChild(frag, ids[j]); }
+    for (var j = 0; j < ids.length; j++) {
+      if (__nodeType(ids[j]) === 11) {
+        var children = __children(fragmentSource(ids[j])).slice();
+        for (var k = 0; k < children.length; k++) { __appendChild(frag, children[k]); }
+      } else { __appendChild(frag, ids[j]); }
+    }
     return frag;
+  }
+
+  // Template contents share the template's child list. Resolve it only for fragments,
+  // keeping the host itself out of the list of nodes to move.
+  function fragmentSource(id) {
+    var frag = __cachedNode(id);
+    return frag && typeof frag.__templateSource === "number" ? frag.__templateSource : id;
   }
 
   // True if `ancestorId` is an inclusive ancestor of `nodeId` (would create a cycle on insert).
@@ -473,13 +509,14 @@
     if (pt !== 1 && pt !== 9 && pt !== 11) {
       hierarchyRequestError("Cannot insert into a node that is not a Document, DocumentFragment, or Element.");
     }
-    if (nodeId >= 0 && isInclusiveAncestor(nodeId, parentId)) {
+    var nt = nodeId >= 0 ? __nodeType(nodeId) : -1;
+    var source = nt === 11 ? fragmentSource(nodeId) : nodeId;
+    if (nodeId >= 0 && isInclusiveAncestor(source, parentId)) {
       hierarchyRequestError("The new child element contains the parent.");
     }
     if (refId >= 0 && __parent(refId) !== parentId) {
       notFoundError("The reference child is not a child of this node.");
     }
-    var nt = nodeId >= 0 ? __nodeType(nodeId) : -1;
     if (nt === 9) { hierarchyRequestError("Nodes of type Document may not be inserted."); }
     // A DocumentType may only live in a Document; a Text node may not be a child of a Document.
     if (nt === 10 && pt !== 9) { hierarchyRequestError("Only a Document may contain a DocumentType."); }
@@ -493,7 +530,7 @@
       });
       var insertion = refId < 0 ? sequence.length : sequence.indexOf(refId);
       if (insertion < 0) { insertion = sequence.length; }
-      var incoming = nt === 11 ? __children(nodeId).slice() : [nodeId];
+      var incoming = nt === 11 ? __children(source).slice() : [nodeId];
       sequence.splice.apply(sequence, [insertion, 0].concat(incoming));
       var elements = 0, doctypes = 0, elementIndex = -1, doctypeIndex = -1;
       for (var si = 0; si < sequence.length; si++) {
@@ -515,7 +552,7 @@
     if (nodeId < 0) { return nodeId; }
     if (nodeId === refId) { return nodeId; }
     if (__nodeType(nodeId) === 11) {
-      var moving = __children(nodeId).slice();
+      var moving = __children(fragmentSource(nodeId)).slice();
       for (var i = 0; i < moving.length; i++) { __insertBefore(parentId, moving[i], refId); }
       if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
       if (globalThis.__ceOnInsert) { for (var k = 0; k < moving.length; k++) { try { globalThis.__ceOnInsert(moving[k]); } catch (e) {} } }
@@ -536,6 +573,20 @@
     return nodeId;
   }
   def(globalThis, "__insertDomNode", insertNode);
+  def(globalThis, "__insertDomBefore", function (id, newNode, refNode) {
+    var cid = requireNodeArg(newNode, "insertBefore");
+    var refId = (refNode == null) ? -1 : nodeIdOf(refNode);
+    if (refNode != null && refId < 0) { throw new TypeError("Failed to execute 'insertBefore': parameter 2 is not of type 'Node'."); }
+    ensurePreInsertValid(id, cid, refId);
+    insertNode(id, cid, refId);
+    return newNode;
+  });
+  def(globalThis, "__appendDomChild", function (id, child) {
+    var cid = requireNodeArg(child, "appendChild");
+    ensurePreInsertValid(id, cid, -1);
+    insertNode(id, cid, -1);
+    return child;
+  });
 
   // The set of arg node-ids (used to skip them when picking a viable reference sibling).
   function argNodeIdSet(args) {
@@ -598,7 +649,7 @@
     }
     for (var i = 0; i < args.length; i++) {
       var n = nodeIdOf(args[i]);
-      if (n >= 0 && isInclusiveAncestor(n, parentId)) {
+      if (n >= 0 && isInclusiveAncestor(__nodeType(n) === 11 ? fragmentSource(n) : n, parentId)) {
         hierarchyRequestError("The new child element contains the parent.");
       }
     }
@@ -718,6 +769,81 @@
   }
   def(globalThis, "__normalizeNode", normalizeNode);
 
+  // Each wrapper owns its attribute storage. Captured prototype methods must
+  // access that storage without dispatching through an author's method override.
+  var getAttributeKey = Symbol("getAttribute"), setAttributeKey = Symbol("setAttribute");
+  var removeAttributeKey = Symbol("removeAttribute"), hasAttributeKey = Symbol("hasAttribute");
+  function attributeOp(receiver, key, args, required) {
+    if (!receiver || typeof receiver[key] !== "function" || __nodeType(receiver.__node) !== 1) {
+      throw new TypeError("Illegal invocation");
+    }
+    if (args.length < required) { throw new TypeError("Missing required attribute argument"); }
+    return receiver[key].apply(receiver, args);
+  }
+  def(globalThis, "__installAttributeMethods", function (proto) {
+    def(proto, "getAttribute", function getAttribute(name) { return attributeOp(this, getAttributeKey, arguments, 1); });
+    def(proto, "setAttribute", function setAttribute(name, value) { return attributeOp(this, setAttributeKey, arguments, 2); });
+    def(proto, "removeAttribute", function removeAttribute(name) { return attributeOp(this, removeAttributeKey, arguments, 1); });
+    def(proto, "hasAttribute", function hasAttribute(name) { return attributeOp(this, hasAttributeKey, arguments, 1); });
+  });
+
+  // Collection scans often inspect nodeType and look for expandos on thousands of
+  // otherwise untouched elements. Learn the interface's own keys once per HTML
+  // tag. Keep only the keys and prototype, never a reference to the sample node.
+  var collectionHandlers = Object.create(null);
+  var pendingWrapper = Symbol("pending wrapper");
+  function collectionElement(id) {
+    var tag = __collectionEntry(id);
+    if (typeof tag !== "string") { return tag || wrap(id); }
+    if (!globalThis.__enrichElement || __nsMeta[id]) { return wrap(id); }
+    var entry = collectionHandlers[tag];
+    if (!entry) {
+      var sample = wrap(id);
+      collectionHandlers[tag] = deferredHandler(Object.getOwnPropertyNames(sample), Object.getPrototypeOf(sample));
+      return sample;
+    }
+    var target = { __node: id, __nodeRealmToken: __nodeRealmToken, [pendingWrapper]: true };
+    var proxy = new Proxy(target, entry);
+    __cacheNode(id, proxy);
+    return proxy;
+  }
+  function deferredHandler(keys, proto) {
+    var names = Object.create(null);
+    for (var i = 0; i < keys.length; i++) { names[keys[i]] = true; }
+    function ready(obj) {
+      if (obj[pendingWrapper]) {
+        var proxy = __cachedNode(obj[NODE]);
+        delete obj[pendingWrapper];
+        def(obj, NODE, obj[NODE]);
+        def(obj, "__nodeRealmToken", __nodeRealmToken);
+        initializeNode(proxy, obj[NODE]);
+        globalThis.__enrichElement(proxy);
+      }
+      return obj;
+    }
+    return {
+      get: function (obj, key, receiver) {
+        if (obj[pendingWrapper]) {
+          if (key === "nodeType") { return 1; }
+          if (key === NODE || key === "__nodeRealmToken") { return obj[key]; }
+          if (typeof key === "string" && !names[key] && !(key in proto) &&
+              !key.startsWith("on") && !key.startsWith("__")) { return undefined; }
+          ready(obj);
+        }
+        return Reflect.get(obj, key, receiver);
+      },
+      set: function (obj, key, value, receiver) { return Reflect.set(ready(obj), key, value, receiver); },
+      has: function (obj, key) { return key in ready(obj); },
+      ownKeys: function (obj) { return Reflect.ownKeys(ready(obj)); },
+      getOwnPropertyDescriptor: function (obj, key) { return Reflect.getOwnPropertyDescriptor(ready(obj), key); },
+      defineProperty: function (obj, key, desc) { return Reflect.defineProperty(ready(obj), key, desc); },
+      deleteProperty: function (obj, key) { return Reflect.deleteProperty(ready(obj), key); },
+      getPrototypeOf: function (obj) { return obj[pendingWrapper] ? proto : Reflect.getPrototypeOf(obj); },
+      setPrototypeOf: function (obj, next) { return Reflect.setPrototypeOf(ready(obj), next); },
+      preventExtensions: function (obj) { return Reflect.preventExtensions(ready(obj)); }
+    };
+  }
+
   function wrap(id) {
     if (typeof id !== "number" || id < 0) { return null; }
     // Reuse a live wrapper before allocating its accessors and methods. Canonicalizing only
@@ -730,6 +856,10 @@
     def(el, NODE, id);
     def(el, "__nodeRealmToken", __nodeRealmToken);
 
+    initializeNode(el, id);
+    return globalThis.__canonNode ? globalThis.__canonNode(el) : el;
+  }
+  function initializeNode(el, id) {
     function uc(s) { return String(s == null ? "" : s).toUpperCase(); }
 
     // tagName resolution, honouring createElementNS metadata. HTML-namespace elements uppercase
@@ -818,24 +948,6 @@
         : false;
     });
 
-    Object.defineProperty(el, "textContent", {
-      // Per spec: null for Document (9) and DocumentType (10); for everything else (Element,
-      // DocumentFragment, Text, Comment, PI) the concatenation / data computed natively.
-      get: function () { var t = __nodeType(id); return (t === 9 || t === 10) ? null : __textContent(id); },
-      // Setter is a no-op on Document/DocumentType (textContent is null there).
-      set: function (v) {
-        var t = __nodeType(id); if (t === 9 || t === 10) { return; }
-        var s = v == null ? "" : String(v);
-        // On a CharacterData node this is "replace data" over the whole node (adjusts live ranges);
-        // on an Element it replaces children, which the native handles.
-        if (t === 3 || t === 4 || t === 7 || t === 8) {
-          var old = __textContent(id).length;
-          __setTextContent(id, s);
-          if (globalThis.__rangesReplaceData) { globalThis.__rangesReplaceData(id, 0, old, s.length); }
-        } else { __setTextContent(id, s); }
-      },
-      enumerable: true, configurable: true
-    });
     // `data` mirrors textContent — used by Vue when patching text/comment anchors. This is a
     // CharacterData property, so only install it on Text/Comment/ProcessingInstruction nodes; on
     // element nodes `data` is a reflected content attribute (e.g. <object>.data is a URL), so leave
@@ -1029,14 +1141,14 @@
       do { key = qualifiedName + "\uE000" + (++__attrStorageSerial); } while (__getAttr(id, key) != null);
       return key;
     }
-    def(el, "getAttribute", function (name) {
+    def(el, getAttributeKey, function (name) {
       // HTML elements ASCII-lowercase the qualified name before matching (stored lowercased).
       var nm = String(name);
       if (elIsHtml()) { nm = asciiLower(nm); }
       var key = attrKeyByQualifiedName(nm);
       return key == null ? null : __getAttr(id, key);
     });
-    def(el, "setAttribute", function (name, value) {
+    def(el, setAttributeKey, function (name, value) {
       var nm = String(name);
       // "validate" the qualified name: reject the empty string and any name containing whitespace
       // or '>' (matching the lenient Name production browsers/WPT accept).
@@ -1061,7 +1173,7 @@
       if (typeof globalThis.__aomNoteAttrChange === "function") { globalThis.__aomNoteAttrChange(el, nm); }
       if (typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, newVal); }
     });
-    def(el, "removeAttribute", function (name) {
+    def(el, removeAttributeKey, function (name) {
       var nm = String(name);
       if (elIsHtml()) { nm = asciiLower(nm); }
       var key = attrKeyByQualifiedName(nm);
@@ -1072,7 +1184,7 @@
       // Only a real removal is a mutation; removing an absent attribute is a no-op (oldValue null).
       if (ceOld != null && typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, null); }
     });
-    def(el, "hasAttribute", function (name) {
+    def(el, hasAttributeKey, function (name) {
       var nm = String(name);
       if (elIsHtml()) { nm = asciiLower(nm); }
       return attrKeyByQualifiedName(nm) != null;
@@ -1354,12 +1466,6 @@
       return true;
     });
 
-    def(el, "appendChild", function (child) {
-      var cid = requireNodeArg(child, "appendChild");
-      ensurePreInsertValid(id, cid, -1);
-      insertNode(id, cid, -1);
-      return child;
-    });
     def(el, "removeChild", function (child) {
       var cid = nodeIdOf(child);
       // Lightweight frame documents are still Nodes even though they do not occupy an arena slot.
@@ -1373,15 +1479,6 @@
       return child;
     });
     def(el, "normalize", function () { normalizeNode(id); });
-    def(el, "insertBefore", function (newNode, refNode) {
-      if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertBefore': 2 arguments required."); }
-      var cid = requireNodeArg(newNode, "insertBefore");
-      var refId = (refNode == null) ? -1 : nodeIdOf(refNode);
-      if (refNode != null && refId < 0) { throw new TypeError("Failed to execute 'insertBefore': parameter 2 is not of type 'Node'."); }
-      ensurePreInsertValid(id, cid, refId);
-      insertNode(id, cid, refId);
-      return newNode;
-    });
     def(el, "replaceChild", function (newNode, oldNode) {
       var nid = requireNodeArg(newNode, "replaceChild"), oid = requireNodeArg(oldNode, "replaceChild");
       var pt = __nodeType(id);
@@ -1470,13 +1567,6 @@
       return el.insertAdjacentElement(position, t);
     });
 
-    def(el, "contains", function (other) {
-      if (!other || typeof other.__node !== "number") { return false; }
-      var cur = other.__node;
-      while (cur >= 0) { if (cur === id) { return true; } cur = __parent(cur); }
-      return false;
-    });
-
     def(el, "compareDocumentPosition", function (other) {
       if (!other || typeof other.__node !== "number") {
         throw new TypeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.");
@@ -1484,22 +1574,17 @@
       return __cmpDocPos(id, other.__node);
     });
 
-    def(el, "querySelector", function (sel) { var r = treeScoped(__querySelectorAllWithin(id, String(sel)), id); return r.length ? wrap(r[0]) : null; });
-    def(el, "querySelectorAll", function (sel) {
-      var ids = treeScoped(__querySelectorAllWithin(id, String(sel)), id);
-      return globalThis.__makeNodeList(function () { return ids.map(wrap); }, false);
-    });
     def(el, "getElementsByTagName", function (tag) {
       var qn = String(tag);
       return globalThis.__makeHTMLCollection(function () {
-        return collectDescendants(id, function (eid) { return matchesTagName(eid, qn); });
+        return tagIds(id, qn);
       });
     });
     def(el, "getElementsByTagNameNS", function (ns, localName) {
       var n = ns === "*" ? "*" : (ns == null || ns === "" ? null : String(ns));
       var ln = (localName === "*" || localName == null) ? "*" : String(localName);
       return globalThis.__makeHTMLCollection(function () {
-        return collectDescendants(id, function (eid) { return matchesTagNameNS(eid, n, ln); });
+        return descendantIds(id, function (eid) { return matchesTagNameNS(eid, n, ln); });
       });
     });
     def(el, "getElementsByClassName", function (cls) {
@@ -1517,12 +1602,6 @@
       });
     });
 
-    def(el, "matches", function (sel) {
-      // An element matches `sel` if it appears in the document-wide result set.
-      var r = __querySelectorAll(String(sel));
-      for (var i = 0; i < r.length; i++) { if (r[i] === id) { return true; } }
-      return false;
-    });
     def(el, "closest", function (sel) {
       var cur = id;
       while (cur >= 0) {
@@ -1584,14 +1663,6 @@
     def(el, "lookupNamespaceURI", function (prefix) { return nodeLookupNamespaceURI(id, prefix); });
     def(el, "lookupPrefix", function (ns) { return nodeLookupPrefix(id, ns); });
     def(el, "isDefaultNamespace", function (ns) { return nodeIsDefaultNamespace(id, ns); });
-
-    // Return the CANONICAL wrapper for this node so identity is stable: every wrap(id) — whether
-    // from createElement, a traversal getter, or __nodeFor — yields the same object for one node.
-    // Without this each call mints a distinct object, breaking `===` and the WPT identity loops
-    // (`while (node.parentNode.childNodes[i] != node) i++`). canon caches before enriching, so the
-    // re-entrant lookup during enrichment is safe. Guarded because __canonNode (and its cache) is
-    // installed after wrap is defined; the few wraps before then are re-canonicalized on next access.
-    return globalThis.__canonNode ? globalThis.__canonNode(el) : el;
   }
   def(globalThis, "__wrapNode", wrap);
 
@@ -1608,12 +1679,31 @@
   def(document, "getElementsByTagName", function (tag) {
     var qn = String(tag);
     return globalThis.__makeHTMLCollection(function () {
-      return collectDescendants(0, function (eid) { return matchesTagName(eid, qn); });
+      return tagIds(0, qn);
     });
   });
   def(document, "getElementsByClassName", function (cls) {
     var classNames = String(cls);
     return globalThis.__makeHTMLCollection(function () { return treeScoped(__getElementsByClassName(classNames), 0).map(wrap); });
+  });
+  def(globalThis, "__installSubtreeQueries", function (proto, type) {
+    function query(root, args) {
+      if (!root || typeof root.__node !== "number" || __nodeType(root.__node) !== type) {
+        throw new TypeError("Illegal invocation");
+      }
+      if (!args.length) { throw new TypeError("Missing required selector argument"); }
+      // Template contents have a fragment identity but store children on the template.
+      var id = type === 11 && typeof root.__templateSource === "number" ? root.__templateSource : root.__node;
+      return treeScoped(__querySelectorAllWithin(id, String(args[0])), id);
+    }
+    def(proto, "querySelector", function querySelector(sel) {
+      var ids = query(this, arguments);
+      return ids.length ? wrap(ids[0]) : null;
+    });
+    def(proto, "querySelectorAll", function querySelectorAll(sel) {
+      var ids = query(this, arguments);
+      return globalThis.__makeNodeList(function () { return ids.map(wrap); }, false);
+    });
   });
   // Shadow roots share the layout arena, but DOM queries stop at their boundary.
   function treeScoped(ids, scope) {
@@ -1837,7 +1927,7 @@
     var ns = namespace === "*" ? "*" : (namespace == null || namespace === "" ? null : String(namespace));
     var ln = (localName === "*" || localName == null) ? "*" : String(localName);
     return globalThis.__makeHTMLCollection(function () {
-      return collectDescendants(0, function (eid) { return matchesTagNameNS(eid, ns, ln); });
+      return descendantIds(0, function (eid) { return matchesTagNameNS(eid, ns, ln); });
     });
   });
   // adoptNode(node): change `node`'s owner document to this document, first removing it from its
@@ -1912,11 +2002,15 @@
   // importNode(node, deep): return a clone belonging to this document. Same-realm nodes use the
   // native arena clone; foreign iframe nodes are serialized into this realm first.
   def(document, "importNode", function (node, deep) {
+    var copy;
     if (node && node.__nodeRealmToken && node.__nodeRealmToken !== __nodeRealmToken) {
-      return importForeignNode(node, !!deep);
+      copy = importForeignNode(node, !!deep);
+    } else {
+      if (node == null || typeof node.cloneNode !== "function") { return node; }
+      copy = node.cloneNode(!!deep);
     }
-    if (node == null || typeof node.cloneNode !== "function") { return node; }
-    return node.cloneNode(!!deep);
+    if (copy && globalThis.__ceOnImport) { globalThis.__ceOnImport(copy.__node); }
+    return copy;
   });
   // Node-id-keyed attribute helpers the browser-env bootstrap uses for style/classList/dataset.
   def(document, "__getAttr", function (node, name) { return __getAttr(node, String(name)); });
@@ -2051,7 +2145,13 @@
 
   var documentNamedCache = Object.create(null);
   var documentNamedInstalled = Object.create(null);
+  var documentNamesVersion = -1;
   def(globalThis, "__documentNamedInvalidate", function () {
+    // Only named iframe, embed, form, img and object elements matter here. The arena counts the
+    // changes that involve one, so every other change skips this scan of the whole document.
+    var version = __documentNamesVersion();
+    if (version === documentNamesVersion) { return; }
+    documentNamesVersion = version;
     documentNamedCache = Object.create(null);
     for (var name in documentNamedInstalled) {
       try {

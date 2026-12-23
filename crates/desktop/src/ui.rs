@@ -10,6 +10,8 @@ use rune::{
 
 use crate::worker::{Command, Event, Snapshot, Worker};
 
+mod chrome;
+
 struct Tab {
     id: u64,
     worker: Option<Worker>,
@@ -45,6 +47,7 @@ pub struct Browser {
     active: usize,
     next_id: u64,
     address: TextEdit,
+    sidebar_open: bool,
     console_open: bool,
     select: Option<engine::SelectHit>,
     waker: Option<Waker>,
@@ -63,6 +66,7 @@ impl Browser {
             active: 0,
             next_id: 1,
             address: TextEdit::new(&url),
+            sidebar_open: true,
             console_open: false,
             select: None,
             waker: None,
@@ -84,6 +88,16 @@ impl Browser {
                 self.status = Some("The page is busy. Try again, or open a new tab.".into());
             }
         }
+    }
+    fn reveal_tab(&self, tx: &mut Tx) {
+        if let Some(tab) = self.tab().filter(|_| self.sidebar_open) {
+            tx.scroll_into_view(format!("tab-{}", tab.id));
+        }
+    }
+    fn new_tab(&mut self, tx: &mut Tx) {
+        self.add_tab("about:blank".into());
+        self.focus_address(tx);
+        self.reveal_tab(tx);
     }
     fn add_tab(&mut self, url: String) {
         let worker = self
@@ -229,7 +243,15 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
         }
         for event in events {
             match event {
+                Event::LeavePage if index == state.active && tx.focused() == Some("page") => {
+                    tx.focus("address", true);
+                }
                 Event::Clipboard(value) => tx.copy(value),
+                Event::OpenMail(url) if index == state.active => {
+                    if let Err(error) = tx.open_url(&url) {
+                        tab.record_console(tab.snapshot.document_id, error.to_string());
+                    }
+                }
                 Event::Select(hit) if index == state.active => state.select = Some(hit),
                 Event::Console { document_id, line } => tab.record_console(document_id, line),
                 _ => {}
@@ -274,122 +296,15 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
     let dark = env.system_dark;
     let theme = tok::theme(dark);
     let snapshot = state.tab().map(|tab| &tab.snapshot);
-    let mut tabs = row()
-        .key("tabs")
-        .w_full()
-        .h(38.0)
-        .gap(4.0)
-        .px(8.0)
-        .center_y()
-        .fill(theme.bg);
-    for (index, tab) in state.tabs.iter().enumerate() {
-        let id = tab.id;
-        let title = if tab.snapshot.title.is_empty() {
-            "New tab"
-        } else {
-            &tab.snapshot.title
-        };
-        tabs = tabs.child(
-            row()
-                .key(format!("tab-{id}"))
-                .h(30.0)
-                .w(180.0)
-                .min_w(70.0)
-                .radius(6.0)
-                .gap(4.0)
-                .px(6.0)
-                .center_y()
-                .fill(if index == state.active {
-                    theme.card
-                } else {
-                    theme.bg
-                })
-                .child(
-                    text(title)
-                        .key(format!("activate-{id}"))
-                        .font(type_::LABEL)
-                        .color(theme.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .role("tab")
-                        .label(title)
-                        .focusable(true)
-                        .on_press(move |s: &mut Browser| {
-                            if let Some(i) = s.tabs.iter().position(|t| t.id == id) {
-                                s.activate(i);
-                            }
-                        }),
-                )
-                .child(button(
-                    format!("close-{id}"),
-                    "×",
-                    true,
-                    dark,
-                    move |s, _| s.close_tab(id),
-                )),
-        );
-    }
-    tabs = tabs.child(button("new-tab", "+", true, dark, |s, tx| {
-        s.add_tab("about:blank".into());
-        s.focus_address(tx);
-    }));
-    let address = text_input(&state.address, type_::BODY)
-        .key("address")
-        .role("textbox")
-        .label("Address")
-        .single_line()
-        .placeholder("Enter a URL", theme.text_secondary)
-        .h(34.0)
-        .grow(1.0)
-        .min_w(80.0)
-        .px(10.0)
-        .radius(6.0)
-        .fill(theme.bg)
-        .color(theme.text)
-        .on_edit(|s: &mut Browser| &mut s.address)
-        .on_input_key(shortcuts)
-        .on_submit(|s: &mut Browser, tx| s.navigate(tx));
-    let toolbar = row()
-        .key("navigation")
-        .w_full()
-        .h(48.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .fill(theme.card)
-        .child(button(
-            "back",
-            "Back",
-            snapshot.is_some_and(|s| s.can_back),
-            dark,
-            |s, _| s.send(Command::Back),
-        ))
-        .child(button(
-            "forward",
-            "Forward",
-            snapshot.is_some_and(|s| s.can_forward),
-            dark,
-            |s, _| s.send(Command::Forward),
-        ))
-        .child(button("reload", "Reload", true, dark, |s, _| {
-            s.send(Command::Reload)
-        }))
-        .child(address)
-        .child(button("go", "Go", true, dark, |s, tx| s.navigate(tx)))
-        .child(button("console-toggle", "Console", true, dark, |s, _| {
-            s.console_open = !s.console_open
-        }));
+    let chrome = chrome::Chrome::new(dark);
     let mut page = el()
         .key("page")
         .role("document")
         .label("Web page")
         .focusable(true)
-        .w_full()
-        .grow(1.0)
         .min_h(1.0)
         .fill(rune::Color::WHITE)
-        .clip_rounded(0.0)
+        .clip_rounded(11.0)
         .ime_cursor()
         .on_layout_tx(move |s: &mut Browser, rect, tx| {
             let size = (
@@ -457,7 +372,12 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
             });
         })
         .on_wheel(|s: &mut Browser, event, tx| {
-            s.send(Command::Scroll(-event.dy * s.environment.get().0));
+            let scale = s.environment.get().0;
+            s.send(Command::Wheel {
+                x: event.x * scale,
+                y: event.y * scale,
+                dy: -event.dy * scale,
+            });
             tx.live_only();
             true
         })
@@ -475,6 +395,10 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         } else {
             "Ready"
         });
+    let mut content = row().w_full().min_h(0.0).grow(1.0).gap(10.0);
+    if state.sidebar_open {
+        content = content.child(chrome.sidebar(state));
+    }
     let mut root = col()
         .key("browser")
         .w_full()
@@ -487,10 +411,10 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
                 s.send(Command::Text(value.into()));
             }
         })
-        .fill(theme.bg)
-        .child(tabs)
-        .child(toolbar)
-        .child(page);
+        .gradient(chrome.top, chrome.bottom)
+        .px(8.0)
+        .child(chrome.toolbar(state))
+        .child(content.child(page.min_w(0.0).grow(1.0).h_full()));
     if let Some(select) = &state.select {
         let node_id = select.node_id;
         let mut options = row()
@@ -575,13 +499,13 @@ fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if event.is_command('t') {
-        state.add_tab("about:blank".into());
-        state.focus_address(tx);
+        state.new_tab(tx);
         return true;
     }
     if event.is_command('w') {
         if let Some(id) = state.tab().map(|t| t.id) {
             state.close_tab(id);
+            state.reveal_tab(tx);
         }
         return true;
     }
@@ -600,6 +524,7 @@ fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
             1
         };
         state.activate((state.active + step) % state.tabs.len());
+        state.reveal_tab(tx);
         return true;
     }
     // macOS Option+Arrow belongs to word editing. Browser history uses Command+brackets
@@ -650,6 +575,12 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts(state, event, tx) {
         return true;
     }
+    if matches!(event.key, Key::Tab) && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt {
+        state.send(Command::Tab {
+            backward: event.mods.shift,
+        });
+        return true;
+    }
     if event.is_command('c') {
         state.send(Command::CopySelection);
         return true;
@@ -679,7 +610,8 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::PageDown => "PageDown",
         _ => return false,
     };
-    if !state.tab().is_some_and(|t| t.snapshot.text_focus) {
+    // Enter also activates a focused button. The engine ignores it without a target.
+    if !matches!(event.key, Key::Enter) && !state.tab().is_some_and(|t| t.snapshot.text_focus) {
         let dy = match event.key {
             Key::Down => 40.0,
             Key::Up => -40.0,

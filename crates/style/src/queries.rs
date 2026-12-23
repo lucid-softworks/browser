@@ -2,8 +2,8 @@ use crate::*;
 
 /// Decide whether a rule with the given raw `@media` query applies at the assumed desktop
 /// viewport ([`assumed_viewport_width()`]). `None` (no media) always applies. We parse the
-/// common Tailwind shapes: `screen`/`all` match, `print` does not, and single
-/// `min-width`/`max-width` px thresholds are compared against the assumed width. Multiple
+/// common Tailwind shapes: `screen`/`all` match, `print` does not, and
+/// width and height constraints use the current viewport. Multiple
 /// `and`-joined conditions must all pass. Unrecognized features are treated as matching
 /// (best-effort, so we don't drop rules we can't fully parse).
 pub(crate) fn media_applies(media: Option<&str>) -> bool {
@@ -105,6 +105,8 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                     // Unrecognized features (other prefers-*, hover, …): treat as matching.
                     _ => {}
                 }
+            } else if viewport_range_matches(inner) == Some(false) {
+                return false;
             }
             continue;
         }
@@ -115,6 +117,55 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
         }
     }
     true
+}
+
+/// Split off one comparison without treating the equals sign in <= or >= as a second operator.
+fn split_comparison(input: &str) -> Option<(&str, &str, &str)> {
+    let pos = input.find(['<', '>', '='])?;
+    let (left, rest) = input.split_at(pos);
+    let len = if rest.starts_with("<=") || rest.starts_with(">=") {
+        2
+    } else {
+        1
+    };
+    Some((left.trim(), &rest[..len], rest[len..].trim()))
+}
+
+/// Recognize dimension comparisons in either order and bounded ranges such as
+/// `400px < width <= 60em`. Leave unrelated features to the existing fallback.
+fn viewport_range_matches(input: &str) -> Option<bool> {
+    fn dimension(name: &str) -> Option<f32> {
+        match name {
+            "width" => Some(assumed_viewport_width()),
+            "height" => Some(assumed_viewport_height()),
+            _ => None,
+        }
+    }
+    fn compare(left: f32, op: &str, right: f32) -> bool {
+        match op {
+            "<" => left < right,
+            "<=" => left <= right,
+            "=" => left == right,
+            ">=" => left >= right,
+            ">" => left > right,
+            _ => false,
+        }
+    }
+    let (left, op, right) = split_comparison(input)?;
+    if let Some(value) = dimension(left) {
+        return Some(length_px(right).is_some_and(|px| compare(value, op, px)));
+    }
+    if let Some((middle, second, end)) = split_comparison(right) {
+        let value = dimension(middle)?;
+        return Some(
+            op != "="
+                && op.as_bytes()[0] == second.as_bytes()[0]
+                && length_px(left).is_some_and(|px| compare(px, op, value))
+                && length_px(end).is_some_and(|px| compare(value, second, px)),
+        );
+    }
+    let value = dimension(right)?;
+    Some(length_px(left).is_some_and(|px| compare(px, op, value)))
 }
 
 /// Decide whether a rule with the given raw `@container` condition applies, evaluated against an
@@ -265,4 +316,37 @@ pub(crate) fn is_block_tag(tag: &str) -> bool {
             | "address"
             | "hr"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_ranges_follow_resize() {
+        let saved = viewport_metrics();
+        let doc = html::parse("<button>Menu</button>");
+        let sheet = css::parse(
+            "button { display:block } @media (width >= 800px) { button { display:none } }",
+        );
+        for width in [390., 799., 800., 1120., 390.] {
+            set_viewport_metrics(width, 600., 1.);
+            let styles = cascade(&doc, std::slice::from_ref(&sheet));
+            let button = styles.iter().find(|(id,_)| matches!(&doc.get(**id).data, dom::NodeData::Element(e) if e.tag == "button")).unwrap().1;
+            assert_eq!(button.display_none, width >= 800.);
+            assert_eq!(media_applies(Some("(50em < width)")), width > 800.);
+            assert_eq!(
+                media_applies(Some("(390px <= width < 800px)")),
+                width < 800.
+            );
+            assert_eq!(
+                media_applies(Some("(1120px >= width > 799px)")),
+                width >= 800.
+            );
+            assert!(media_applies(Some("(height=600px)")));
+            assert!(!media_applies(Some("(height>600px)")));
+            assert!(!media_applies(Some("(400px < height > 500px)")));
+        }
+        set_viewport_metrics(saved.0, saved.1, saved.2);
+    }
 }

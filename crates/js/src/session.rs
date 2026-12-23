@@ -1,5 +1,66 @@
 use crate::*;
 
+/// Geometry from one layout pass, shared by initial script execution and later renders.
+pub struct LayoutSnapshot {
+    pub hit_regions: layout::HitRegions,
+    /// Element translations already applied to descendant rects, in CSS pixels.
+    pub applied_scroll: HashMap<usize, (f32, f32)>,
+    /// `(node_id, x, y, width, height)` per laid-out node, CSS px, document-absolute.
+    pub rects: Vec<(usize, f32, f32, f32, f32)>,
+    /// `(node_id, natural_width, natural_height)` per decoded `<img>`, CSS px. Backs
+    /// `img.naturalWidth`/`naturalHeight`.
+    pub naturals: Vec<(usize, f32, f32)>,
+    /// `(node_id, top, right, bottom, left)` per positioned box: the CSSOM *used* inset values
+    /// in CSS px. Backs `getComputedStyle(el).top` etc. when the element has a box.
+    pub insets: Vec<(usize, f32, f32, f32, f32)>,
+    /// `(node_id, top, right, bottom, left)` per box: the CSSOM *used* margin values in CSS px.
+    /// Backs `getComputedStyle(el).margin*` so resolved `auto` margins report their used value.
+    pub margins: Vec<(usize, f32, f32, f32, f32)>,
+    /// Vertical scroll offset in CSS px (subtracted to make rects viewport-relative).
+    pub scroll_y_css: f32,
+    /// Full document content height in CSS px (reported as documentElement/body scrollHeight).
+    pub doc_height_css: f32,
+}
+impl LayoutSnapshot {
+    fn install(self, state: &HostState) {
+        *state.hit_regions.borrow_mut() = self.hit_regions;
+        *state.applied_scroll.borrow_mut() = self.applied_scroll;
+        {
+            let mut map = state.layout_rects.borrow_mut();
+            map.clear();
+            for (id, x, y, w, h) in self.rects {
+                map.insert(id, (x, y, w, h));
+            }
+        }
+        {
+            let mut ins = state.used_insets.borrow_mut();
+            ins.clear();
+            for (id, t, r, b, l) in self.insets {
+                ins.insert(id, (t, r, b, l));
+            }
+        }
+        {
+            let mut mar = state.used_margins.borrow_mut();
+            mar.clear();
+            for (id, t, r, b, l) in self.margins {
+                mar.insert(id, (t, r, b, l));
+            }
+        }
+        {
+            let mut nat = state.image_natural.borrow_mut();
+            nat.clear();
+            for (id, w, h) in self.naturals {
+                nat.insert(id, (w, h));
+            }
+        }
+        state.viewport_scroll_y.set(self.scroll_y_css);
+        state.doc_height.set(self.doc_height_css);
+        // The engine's rects reflect the current DOM: mark layout clean so reads don't re-lay-out
+        // in-Session until the next script mutation bumps dom_version.
+        state.rects_dom_version.set(state.dom_version.get());
+    }
+}
+
 /// Commands sent to the session's runtime thread. Each variant that produces a result carries a
 /// one-shot reply channel (a fresh `mpsc` per call) so callers block on exactly their own answer.
 pub(crate) enum SessionCmd {
@@ -17,7 +78,8 @@ pub(crate) enum SessionCmd {
         node_id: usize,
         key: String,
         code: String,
-        reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>)>,
+        shift: bool,
+        reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
     /// Evaluate an arbitrary JS source string against the persistent context, drain the loop,
     /// reply with the eval result (value-or-error string), snapshot + console. Used for the
@@ -33,23 +95,9 @@ pub(crate) enum SessionCmd {
     /// Push the engine's freshly-laid-out element rects (CSS px, document-absolute, top-origin)
     /// onto `HostState` so `getBoundingClientRect()` / `offsetWidth` / `scrollHeight` etc. can read
     /// real geometry. Fire-and-forget: no reply (the engine does not block on this).
-    SetRects {
-        /// `(node_id, x, y, width, height)` per laid-out node, CSS px, document-absolute.
-        rects: Vec<(usize, f32, f32, f32, f32)>,
-        /// `(node_id, natural_width, natural_height)` per decoded `<img>`, CSS px. Backs
-        /// `img.naturalWidth`/`naturalHeight`.
-        naturals: Vec<(usize, f32, f32)>,
-        /// `(node_id, top, right, bottom, left)` per positioned box: the CSSOM *used* inset values
-        /// in CSS px. Backs `getComputedStyle(el).top` etc. when the element has a box.
-        insets: Vec<(usize, f32, f32, f32, f32)>,
-        /// `(node_id, top, right, bottom, left)` per box: the CSSOM *used* margin values in CSS px.
-        /// Backs `getComputedStyle(el).margin*` so resolved `auto` margins report their used value.
-        margins: Vec<(usize, f32, f32, f32, f32)>,
-        /// Vertical scroll offset in CSS px (subtracted to make rects viewport-relative).
-        scroll_y_css: f32,
-        /// Full document content height in CSS px (reported as documentElement/body scrollHeight).
-        doc_height_css: f32,
-    },
+    SetRects(LayoutSnapshot),
+    /// Cached document rects remain valid when only the viewport moves.
+    SetViewportScroll(f32),
     /// Push the engine's freshly-rasterized canvas/image pixels onto `HostState` so `getImageData`
     /// can read real RGBA. Fire-and-forget: no reply. `(node_id, width, height, rgba8)` per source.
     SetCanvasPixels {
@@ -185,21 +233,13 @@ impl Session {
         modules: HashMap<String, String>,
         url: &str,
         fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
-        request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+        request_fetcher: crate::RequestFetcher,
         ws_connector: WsConnector,
         cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
         cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
         // Layout rects to seed into HostState BEFORE the page's scripts run, so synchronous
-        // layout-dependent reads during load see real geometry. `(rects, naturals, insets,
-        // margins, scroll_y_css, doc_height_css)` (CSS px). `None` to seed nothing.
-        initial_rects: Option<(
-            Vec<(usize, f32, f32, f32, f32)>,
-            Vec<(usize, f32, f32)>,
-            Vec<(usize, f32, f32, f32, f32)>,
-            Vec<(usize, f32, f32, f32, f32)>,
-            f32,
-            f32,
-        )>,
+        // layout-dependent reads during load see real geometry.
+        initial_rects: Option<LayoutSnapshot>,
     ) -> (Session, dom::Document, Vec<EvalOutput>) {
         Self::new_with_script_nodes(
             doc,
@@ -225,21 +265,14 @@ impl Session {
         modules: HashMap<String, String>,
         url: &str,
         fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
-        request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+        request_fetcher: crate::RequestFetcher,
         ws_connector: WsConnector,
         cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
         cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
         // Layout rects to seed into HostState BEFORE the page's scripts run, so synchronous
         // layout-dependent reads during load see real geometry. `(rects, naturals, insets,
         // margins, scroll_y_css, doc_height_css)` (CSS px). `None` to seed nothing.
-        initial_rects: Option<(
-            Vec<(usize, f32, f32, f32, f32)>,
-            Vec<(usize, f32, f32)>,
-            Vec<(usize, f32, f32, f32, f32)>,
-            Vec<(usize, f32, f32, f32, f32)>,
-            f32,
-            f32,
-        )>,
+        initial_rects: Option<LayoutSnapshot>,
     ) -> (Session, dom::Document, Vec<EvalOutput>) {
         let url = url.to_string();
         let fallback = doc.clone();
@@ -366,17 +399,40 @@ impl Session {
         key: &str,
         code: &str,
     ) -> (dom::Document, Vec<String>) {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(dom::Document, Vec<String>)>();
+        let (doc, console, _) = self.dispatch_key_with_shift(node_id, key, code, false);
+        (doc, console)
+    }
+
+    /// The last result signals that Tab reached the document boundary.
+    pub fn dispatch_key_with_shift(
+        &self,
+        node_id: usize,
+        key: &str,
+        code: &str,
+        shift: bool,
+    ) -> (dom::Document, Vec<String>, bool) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Key {
             node_id,
             key: key.to_string(),
             code: code.to_string(),
+            shift,
             reply: reply_tx,
         };
-        if self.tx.send(cmd).is_err() {
-            return (self.snapshot(), vec![EXECUTION_STOPPED.to_string()]);
+        if self.tx.send(cmd).is_ok() {
+            if let Ok(result) =
+                reply_rx.recv_timeout(execution_budget() + std::time::Duration::from_secs(2))
+            {
+                self.remember(&result.0);
+                return result;
+            }
+            self.execution.cancel();
         }
-        self.receive_snapshot(reply_rx)
+        (
+            self.snapshot(),
+            vec![EXECUTION_STOPPED.to_string()],
+            key == "Tab",
+        )
     }
 
     /// Push the engine's laid-out element rects (CSS px, document-absolute, top-origin) to the
@@ -384,23 +440,12 @@ impl Session {
     /// return real values. Fire-and-forget: does not block on a reply, so the engine (which holds
     /// the DOM while the worker is idle between commands) never stalls on this. The worker stores
     /// the rects on `HostState`; the next geometry read serves them.
-    pub fn set_layout_rects(
-        &self,
-        rects: Vec<(usize, f32, f32, f32, f32)>,
-        naturals: Vec<(usize, f32, f32)>,
-        insets: Vec<(usize, f32, f32, f32, f32)>,
-        margins: Vec<(usize, f32, f32, f32, f32)>,
-        scroll_y_css: f32,
-        doc_height_css: f32,
-    ) {
-        let _ = self.tx.send(SessionCmd::SetRects {
-            rects,
-            naturals,
-            insets,
-            margins,
-            scroll_y_css,
-            doc_height_css,
-        });
+    pub fn set_layout_rects(&self, snapshot: LayoutSnapshot) {
+        let _ = self.tx.send(SessionCmd::SetRects(snapshot));
+    }
+
+    pub fn set_viewport_scroll(&self, y_css: f32) {
+        let _ = self.tx.send(SessionCmd::SetViewportScroll(y_css));
     }
 
     /// Push freshly-rasterized canvas/image RGBA pixels to the worker so `getImageData` returns real
@@ -437,6 +482,38 @@ impl Session {
         (doc, console)
     }
 
+    /// Deliver the navigation loader's results in one turn. An earlier handler
+    /// can detach, disable or retarget a later link before its event.
+    pub fn stylesheet_events(
+        &self,
+        events: &[(usize, String, bool)],
+    ) -> (dom::Document, Vec<String>) {
+        let entries = events
+            .iter()
+            .map(|(id, href, ok)| format!("[{id},{},{ok}]", js_string_literal(href)))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.eval_interact(format!(r#"
+            for (const [id, href, ok] of [{entries}]) {{
+                const link = __canonNode(__wrapNode(id));
+                if (link && document.documentElement.contains(link) && !link.disabled &&
+                    link.getAttribute('href') === href && /(?:^|\s)stylesheet(?:\s|$)/i.test(link.getAttribute('rel'))) {{
+                    link.dispatchEvent(new Event(ok ? 'load' : 'error'));
+                }}
+            }}"#))
+    }
+
+    /// Active end of a text control's selection, in UTF-16 code units.
+    /// Inspect the existing wrapper without running another event-loop turn.
+    pub fn caret_offset(&self, id: dom::NodeId) -> Option<usize> {
+        self.inspect(&format!(
+            "((el) => el && (el.selectionDirection === 'backward' ? el.selectionStart : el.selectionEnd))(__cachedNode({}))",
+            id.0
+        ))
+        .parse()
+        .ok()
+    }
+
     /// Return the JSON list of currently-observed IntersectionObserver / ResizeObserver targets
     /// (`[{kind:"io"|"ro", observerId, nodeId}, ...]`). Empty `[]` when no such observers exist —
     /// the engine uses this to skip geometry work entirely on pages without observers.
@@ -449,6 +526,12 @@ impl Session {
     /// context. The engine gates this on the DOM actually containing a `<canvas>`.
     pub fn canvas_lists(&self) -> String {
         self.inspect("JSON.stringify((globalThis.__canvasLists||function(){return[]})())")
+    }
+
+    /// Try the hit element and its scrollable ancestors in order, retaining scroll listener edits.
+    pub fn scroll_elements(&self, ids: &[usize], dy: f32) -> (bool, dom::Document, Vec<String>) {
+        let (out, doc, console) = self.eval_full(format!("__scrollElements({ids:?}, {dy})"));
+        (out.value.as_deref() == Some("true"), doc, console)
     }
 
     /// Return element scroll offsets as `node:left:top;...`. Only elements whose scrolling
@@ -600,20 +683,13 @@ pub(crate) fn session_thread_main(
     modules: HashMap<String, String>,
     url: String,
     fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
-    request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+    request_fetcher: crate::RequestFetcher,
     ws_connector: WsConnector,
     cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
     cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     init_tx: std::sync::mpsc::Sender<(dom::Document, Vec<EvalOutput>)>,
     cmd_rx: std::sync::mpsc::Receiver<SessionCmd>,
-    initial_rects: Option<(
-        Vec<(usize, f32, f32, f32, f32)>,
-        Vec<(usize, f32, f32)>,
-        Vec<(usize, f32, f32, f32, f32)>,
-        Vec<(usize, f32, f32, f32, f32)>,
-        f32,
-        f32,
-    )>,
+    initial_rects: Option<LayoutSnapshot>,
     stats: Arc<TabStats>,
     execution: ExecutionControl,
 ) {
@@ -665,43 +741,8 @@ pub(crate) fn session_thread_main(
         // Seed the engine-computed layout rects BEFORE scripts run, so synchronous
         // getBoundingClientRect / elementFromPoint / caret*FromPoint reads during page load see real
         // geometry (the rect table is otherwise empty until the engine's first post-load push).
-        if let Some((rects, naturals, insets, margins, scroll_y_css, doc_height_css)) =
-            initial_rects
-        {
-            let state = host_state(scope);
-            {
-                let mut map = state.layout_rects.borrow_mut();
-                map.clear();
-                for (id, x, y, w, h) in rects {
-                    map.insert(id, (x, y, w, h));
-                }
-            }
-            {
-                let mut ins = state.used_insets.borrow_mut();
-                ins.clear();
-                for (id, t, r, b, l) in insets {
-                    ins.insert(id, (t, r, b, l));
-                }
-            }
-            {
-                let mut mar = state.used_margins.borrow_mut();
-                mar.clear();
-                for (id, t, r, b, l) in margins {
-                    mar.insert(id, (t, r, b, l));
-                }
-            }
-            {
-                let mut nat = state.image_natural.borrow_mut();
-                nat.clear();
-                for (id, w, h) in naturals {
-                    nat.insert(id, (w, h));
-                }
-            }
-            state.viewport_scroll_y.set(scroll_y_css);
-            state.doc_height.set(doc_height_css);
-            // The engine's rects reflect the current DOM: mark layout clean so reads don't re-lay-out
-            // in-Session until the next script mutation bumps dom_version.
-            state.rects_dom_version.set(state.dom_version.get());
+        if let Some(snapshot) = initial_rects {
+            snapshot.install(&host_state(scope));
         }
 
         // Run initial classic scripts in order, then the module graph, exactly as the load path.
@@ -776,6 +817,7 @@ pub(crate) fn session_thread_main(
                 node_id,
                 key,
                 code,
+                shift,
                 reply,
             } => {
                 let scope = engine.ctx();
@@ -784,22 +826,25 @@ pub(crate) fn session_thread_main(
                 // keydown update is visible to keypress and the default action.
                 let mut results = Vec::new();
                 let mut allowed = true;
+                let mut leave_page = false;
                 for phase in ["keydown", "keypress", "default", "keyup"] {
                     let source = format!(
-                        "__handleKeyInput({}, {}, {}, {}, {})",
+                        "__handleKeyInput({}, {}, {}, {}, {}, {})",
                         node_id,
                         js_string_literal(&key),
                         js_string_literal(&code),
                         js_string_literal(phase),
                         allowed,
+                        shift,
                     );
                     let result = eval_source(scope, &source, "<key>");
+                    leave_page |= result.value.as_deref() == Some("leave-page");
                     allowed = result.value.as_deref() == Some("true");
                     results.push(result);
                 }
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
-                let _ = reply.send((shared.borrow().clone(), console));
+                let _ = reply.send((shared.borrow().clone(), console, leave_page));
             }
             SessionCmd::Eval { source, reply } => {
                 let scope = engine.ctx();
@@ -829,47 +874,8 @@ pub(crate) fn session_thread_main(
                     let _ = reply.send(None);
                 }
             }
-            SessionCmd::SetRects {
-                rects,
-                naturals,
-                insets,
-                margins,
-                scroll_y_css,
-                doc_height_css,
-            } => {
-                // Store on HostState (no JS run needed — just update the geometry tables). Re-enter
-                // the persistent context to reach the slot. Fire-and-forget: no reply.
-                let scope = engine.ctx();
-                let state = host_state(scope);
-                let mut map = state.layout_rects.borrow_mut();
-                map.clear();
-                for (id, x, y, w, h) in rects {
-                    map.insert(id, (x, y, w, h));
-                }
-                drop(map);
-                let mut ins = state.used_insets.borrow_mut();
-                ins.clear();
-                for (id, t, r, b, l) in insets {
-                    ins.insert(id, (t, r, b, l));
-                }
-                drop(ins);
-                let mut mar = state.used_margins.borrow_mut();
-                mar.clear();
-                for (id, t, r, b, l) in margins {
-                    mar.insert(id, (t, r, b, l));
-                }
-                drop(mar);
-                let mut nat = state.image_natural.borrow_mut();
-                nat.clear();
-                for (id, w, h) in naturals {
-                    nat.insert(id, (w, h));
-                }
-                drop(nat);
-                state.viewport_scroll_y.set(scroll_y_css);
-                state.doc_height.set(doc_height_css);
-                // Engine rects reflect the current DOM: mark layout clean (see initial-rects path).
-                state.rects_dom_version.set(state.dom_version.get());
-            }
+            SessionCmd::SetRects(snapshot) => snapshot.install(&host_state(engine.ctx())),
+            SessionCmd::SetViewportScroll(y) => host_state(engine.ctx()).viewport_scroll_y.set(y),
             SessionCmd::SetCanvasPixels { pixels } => {
                 // Store the engine's rasterized RGBA on HostState for getImageData. Re-enter the
                 // persistent context to reach the slot. Fire-and-forget: no reply.

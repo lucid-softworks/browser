@@ -26,6 +26,36 @@ pub(crate) fn text_content(doc: &dom::Document, id: dom::NodeId) -> String {
     out
 }
 
+/// Whether the content attribute `attr` of `e` gives `document` a named property: `name` on an
+/// iframe, embed, form, img or object, and `id` on all of those but iframe. Keep it in step with
+/// `documentSupportedNames` in `bootstrap/document.js`.
+pub(crate) fn attr_names_document(e: &dom::ElementData, attr: &str) -> bool {
+    let is = |tag: &&str| e.tag.eq_ignore_ascii_case(tag);
+    match attr {
+        "name" => ["iframe", "embed", "form", "img", "object"].iter().any(is),
+        "id" => ["embed", "form", "img", "object"].iter().any(is),
+        _ => false,
+    }
+}
+
+/// Whether `id` or one of its descendants gives `document` a named property.
+pub(crate) fn subtree_names_document(doc: &dom::Document, id: dom::NodeId) -> bool {
+    let mut stack = vec![id];
+    while let Some(id) = stack.pop() {
+        let node = doc.get(id);
+        if let dom::NodeData::Element(e) = &node.data {
+            let named = |attr: &&str| {
+                attr_names_document(e, attr) && e.attrs.get(*attr).is_some_and(|v| !v.is_empty())
+            };
+            if ["name", "id"].iter().any(named) {
+                return true;
+            }
+        }
+        stack.extend(&node.children);
+    }
+    false
+}
+
 /// Serialize the children of `id` back to an HTML string (the `innerHTML` of `id`).
 pub(crate) fn inner_html(doc: &dom::Document, id: dom::NodeId) -> String {
     html_markup(doc, id, false)
@@ -185,7 +215,7 @@ pub(crate) fn set_inner_html(doc: &mut dom::Document, target: dom::NodeId, html:
     // Fragment content is already in a body-like insertion context. Parsing it as a
     // complete document drops leading/inter-comment whitespace in before-body mode,
     // which changes the sibling anchors used by compiled templates.
-    let frag = if target_is_html {
+    let mut frag = if target_is_html {
         html::parse(html)
     } else {
         html::parse(&format!("<body>{html}"))
@@ -199,7 +229,7 @@ pub(crate) fn set_inner_html(doc: &mut dom::Document, target: dom::NodeId, html:
             return;
         }
     }
-    copy_children_into(doc, target, &frag, frag_root);
+    move_children_into(doc, target, &mut frag, frag_root);
 }
 
 /// Copy `src_node` and all descendants without flattening structural HTML elements.
@@ -215,24 +245,27 @@ fn copy_subtree_into(
     }
 }
 
-/// Recursively copy the children of `src_node` (in `frag`) as children of `dst_parent` in `doc`.
-/// Synthesized structural wrappers (`html`/`head`/`body`) are transparently descended into.
-pub(crate) fn copy_children_into(
+/// Transfer a disposable parse tree without cloning text or attribute maps.
+/// Synthesized structural wrappers are flattened as before. The source tree
+/// must be private to the parser, never a live document with JS references.
+fn move_children_into(
     doc: &mut dom::Document,
     dst_parent: dom::NodeId,
-    frag: &dom::Document,
+    frag: &mut dom::Document,
     src_node: dom::NodeId,
 ) {
-    for &child in &frag.get(src_node).children {
-        match &frag.get(child).data {
+    for child in std::mem::take(&mut frag.get_mut(src_node).children) {
+        let data = std::mem::replace(
+            &mut frag.get_mut(child).data,
+            dom::NodeData::DocumentFragment,
+        );
+        let parent = match data {
             dom::NodeData::Element(e) if matches!(e.tag.as_str(), "html" | "head" | "body") => {
-                copy_children_into(doc, dst_parent, frag, child);
+                dst_parent
             }
-            data => {
-                let new_id = doc.append_child(dst_parent, data.clone());
-                copy_children_into(doc, new_id, frag, child);
-            }
-        }
+            data => doc.append_child(dst_parent, data),
+        };
+        move_children_into(doc, parent, frag, child);
     }
 }
 
@@ -246,13 +279,13 @@ pub(crate) fn parse_html_into_sections(
     body: Option<dom::NodeId>,
     html: &str,
 ) {
-    let frag = html::parse(html);
+    let mut frag = html::parse(html);
     let frag_root = frag.root();
     if let (Some(h), Some(fh)) = (head, find_by_tag(&frag, frag_root, "head")) {
-        copy_children_into(doc, h, &frag, fh);
+        move_children_into(doc, h, &mut frag, fh);
     }
     if let (Some(b), Some(fb)) = (body, find_by_tag(&frag, frag_root, "body")) {
-        copy_children_into(doc, b, &frag, fb);
+        move_children_into(doc, b, &mut frag, fb);
     }
 }
 
@@ -283,12 +316,11 @@ pub(crate) fn collect_by_tag(
     out: &mut Vec<dom::NodeId>,
 ) {
     if let dom::NodeData::Element(e) = &doc.get(root).data {
-        if e.tag.eq_ignore_ascii_case(tag) {
+        if tag == "*" || e.tag.eq_ignore_ascii_case(tag) {
             out.push(root);
         }
     }
-    let children = doc.get(root).children.clone();
-    for child in children {
+    for &child in &doc.get(root).children {
         collect_by_tag(doc, child, tag, out);
     }
 }

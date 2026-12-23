@@ -126,19 +126,20 @@ pub(crate) enum Pseudo {
 
 /// An `An+B` argument for `:nth-*`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct NthArg {
+pub struct NthArg {
     a: i32,
     b: i32,
 }
 
 impl NthArg {
     /// Does a 1-based index `n` satisfy `An+B`? i.e. exists k>=0 with n == a*k + b.
-    fn matches(&self, n: i32) -> bool {
+    pub fn matches(&self, n: i32) -> bool {
         if self.a == 0 {
             return n == self.b;
         }
-        let diff = n - self.b;
-        diff % self.a == 0 && diff / self.a >= 0
+        let diff = i64::from(n) - i64::from(self.b);
+        let a = i64::from(self.a);
+        diff % a == 0 && diff / a >= 0
     }
 }
 
@@ -316,6 +317,13 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
         };
     while i < n {
         let c = chars[i];
+        // Keep escaped combinators and hex terminators inside the compound.
+        if c == '\\' {
+            let start = i;
+            consume_escape(&chars, &mut i)?;
+            cur.extend(&chars[start..i]);
+            continue;
+        }
         if let Some(q) = quote {
             cur.push(c);
             if c == q {
@@ -357,6 +365,9 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
                 }
             }
             '>' | '+' | '~' => {
+                if cur.is_empty() && !matches!(pending_comb, Combinator::Descendant) {
+                    return None;
+                }
                 // Explicit combinator relates the NEXT compound to the previous one. Flush the
                 // current compound first (handles the no-whitespace case `a>b`).
                 flush(&mut cur, &mut pending_comb, &mut parts);
@@ -373,10 +384,10 @@ pub(crate) fn parse_complex(sel: &str) -> Option<ComplexSelector> {
         }
         i += 1;
     }
-    flush(&mut cur, &mut pending_comb, &mut parts);
-    if parts.is_empty() {
+    if cur.is_empty() {
         return None;
     }
+    flush(&mut cur, &mut pending_comb, &mut parts);
     // `parts[i].0` is the combinator BEFORE compound i (linking it to compound i-1) in source
     // order. We want each compound to carry the combinator linking it to its RIGHT neighbor:
     //   right_link[i] = before[i+1]   (and the last compound's right_link = Subject).
@@ -504,31 +515,28 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
 
     while i < n {
         match chars[i] {
-            '.' => {
+            '.' | '#' => {
+                let is_id = chars[i] == '#';
                 i += 1;
-                let start = i;
+                let mut name = String::new();
                 while i < n && is_name_char(chars[i]) {
-                    i += 1;
+                    if chars[i] == '\\' {
+                        name.push(consume_escape(&chars, &mut i)?);
+                    } else {
+                        name.push(chars[i]);
+                        i += 1;
+                    }
                 }
-                let name: String = chars[start..i].iter().collect();
                 if name.is_empty() {
                     return None;
                 }
-                compound.classes.push(name);
-                spec.b += 1;
-            }
-            '#' => {
-                i += 1;
-                let start = i;
-                while i < n && is_name_char(chars[i]) {
-                    i += 1;
+                if is_id {
+                    compound.ids.push(name);
+                    spec.a += 1;
+                } else {
+                    compound.classes.push(name);
+                    spec.b += 1;
                 }
-                let name: String = chars[start..i].iter().collect();
-                if name.is_empty() {
-                    return None;
-                }
-                compound.ids.push(name);
-                spec.a += 1;
             }
             '[' => {
                 // Read up to the matching ']' (no nested brackets in attribute selectors).
@@ -578,6 +586,10 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     let mut depth = 1i32;
                     let mut k = astart;
                     while k < n && depth > 0 {
+                        if chars[k] == '\\' {
+                            consume_escape(&chars, &mut k)?;
+                            continue;
+                        }
                         match chars[k] {
                             '(' => depth += 1,
                             ')' => {
@@ -645,6 +657,10 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     let mut j = astart;
                     let mut quote: Option<char> = None;
                     while j < n && depth > 0 {
+                        if chars[j] == '\\' {
+                            consume_escape(&chars, &mut j)?;
+                            continue;
+                        }
                         let c = chars[j];
                         if let Some(q) = quote {
                             if c == q {
@@ -764,6 +780,38 @@ pub(crate) fn is_css_ident(s: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
 }
 
+/// Consume one escape, including the optional whitespace terminating a hex escape.
+fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
+    *i += 1;
+    let first = *chars.get(*i)?;
+    if !first.is_ascii_hexdigit() {
+        *i += 1;
+        return match first {
+            '\n' | '\r' | '\x0c' => None,
+            '\0' => Some(char::REPLACEMENT_CHARACTER),
+            c => Some(c),
+        };
+    }
+    let mut code = 0;
+    for _ in 0..6 {
+        let Some(digit) = chars.get(*i).and_then(|c| c.to_digit(16)) else {
+            break;
+        };
+        code = code * 16 + digit;
+        *i += 1;
+    }
+    if chars.get(*i..*i + 2) == Some(&['\r', '\n']) {
+        *i += 2;
+    } else if chars.get(*i).is_some_and(char::is_ascii_whitespace) {
+        *i += 1;
+    }
+    Some(
+        char::from_u32(code)
+            .filter(|&c| c != '\0')
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+    )
+}
+
 /// Decode a CSS identifier that may contain escapes (`\61`, `\ `, …). Returns `None` if the input
 /// isn't a valid identifier (contains a raw delimiter, etc.). Used to normalize pseudo-element
 /// names and functional arguments coming from `getComputedStyle`'s string argument.
@@ -774,30 +822,7 @@ pub(crate) fn decode_css_ident(s: &str) -> Option<String> {
     while i < chars.len() {
         let c = chars[i];
         if c == '\\' {
-            // CSS escape: either a hex sequence (1-6 hex digits, optional trailing whitespace) or
-            // a literal escaped character.
-            if i + 1 >= chars.len() {
-                return None; // trailing backslash
-            }
-            let next = chars[i + 1];
-            if next.is_ascii_hexdigit() {
-                let mut hex = String::new();
-                let mut k = i + 1;
-                while k < chars.len() && hex.len() < 6 && chars[k].is_ascii_hexdigit() {
-                    hex.push(chars[k]);
-                    k += 1;
-                }
-                // One optional whitespace terminates the hex escape.
-                if k < chars.len() && chars[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                let cp = u32::from_str_radix(&hex, 16).ok()?;
-                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                i = k;
-            } else {
-                out.push(next);
-                i += 2;
-            }
+            out.push(consume_escape(&chars, &mut i)?);
         } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
             out.push(c);
             i += 1;
@@ -1086,7 +1111,13 @@ pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
     let mut brk = 0i32;
     let mut par = 0i32;
     let mut quote: Option<char> = None;
-    for c in s.chars() {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            cur.push(c);
+            cur.extend(chars.next());
+            continue;
+        }
         if let Some(q) = quote {
             cur.push(c);
             if c == q {
@@ -1126,7 +1157,7 @@ pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
 }
 
 /// Parse an `An+B` micro-syntax (`odd`, `even`, `3`, `2n`, `2n+1`, `-n+3`, `n`).
-pub(crate) fn parse_nth(arg: &str) -> Option<NthArg> {
+pub fn parse_nth(arg: &str) -> Option<NthArg> {
     let s: String = arg
         .trim()
         .to_ascii_lowercase()
@@ -1221,6 +1252,19 @@ pub(crate) fn prev_element_siblings(doc: &dom::Document, id: dom::NodeId) -> Vec
         .copied()
         .filter(|&c| el_of(doc, c).is_some())
         .collect()
+}
+
+/// Match Element.matches() against the receiver, even outside the document tree.
+/// Validate every group, including those after an earlier match.
+pub fn element_matches(doc: &dom::Document, id: dom::NodeId, selectors: &str) -> Option<bool> {
+    let mut matched = false;
+    for group in split_selector_list(selectors) {
+        let selector = parse_complex(&group)?;
+        if !matched && selector.pseudo_element.is_none() {
+            matched = complex_matches(doc, id, &selector);
+        }
+    }
+    Some(matched)
 }
 
 /// Match a full complex selector against node `id` (right-to-left with backtracking).
@@ -1607,13 +1651,14 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         // inherit a `:root` author color the way a real `:root` selector would; author rules still
         // override.
         "html { color: {TEXT}; font-size: 16px }
-         body { color: {TEXT}; font-size: 16px }
-         h1 { font-size: 32px; font-weight: bold; display: block; margin: 0.67em 0 }
-         h2 { font-size: 26px; font-weight: bold; display: block; margin: 0.83em 0 }
-         h3 { font-size: 20px; font-weight: bold; display: block; margin: 1em 0 }
-         h4 { font-size: 17px; font-weight: bold; display: block; margin: 1.33em 0 }
-         h5 { font-size: 15px; font-weight: bold; display: block; margin: 1.67em 0 }
-         h6 { font-size: 13px; font-weight: bold; display: block; margin: 2.33em 0 }
+         body { color: {TEXT}; font-size: 16px; margin: 8px }
+         script, style, title { display: none }
+         h1 { font-size: 2em; font-weight: bold; display: block; margin: 0.67em 0 }
+         h2 { font-size: 1.5em; font-weight: bold; display: block; margin: 0.83em 0 }
+         h3 { font-size: 1.17em; font-weight: bold; display: block; margin: 1em 0 }
+         h4 { font-size: 1em; font-weight: bold; display: block; margin: 1.33em 0 }
+         h5 { font-size: 0.83em; font-weight: bold; display: block; margin: 1.67em 0 }
+         h6 { font-size: 0.67em; font-weight: bold; display: block; margin: 2.33em 0 }
          p { display: block; margin: 1em 0 }
          svg { forced-color-adjust: none }
          div { display: block }
@@ -1629,9 +1674,11 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          li { display: block }
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
-         table { display: table }
+         center { text-align: center }
+         center > table { margin-left: auto; margin-right: auto; text-align: start }
+         table { display: table; border-spacing: 2px }
          tr { display: table-row }
-         td, th { display: table-cell; padding: 1px }
+         td, th { display: table-cell; padding: 1px; vertical-align: middle }
          th { font-weight: bold; text-align: center }
          thead { display: table-header-group }
          tbody { display: table-row-group }
@@ -1673,6 +1720,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          q::before { content: \"\\201C\" }
          q::after { content: \"\\201D\" }
          input, textarea, select, button { display: inline-block; border: 1px solid #767676; color: #000000; background-color: #ffffff; padding: 1px 2px }
+         button { text-align: center }
          input[type=submit], input[type=reset], input[type=button], button { background-color: #efefef; padding: 2px 8px }
          input[type=file] { background-color: #efefef; padding: 1px 2px }
          input[type=checkbox], input[type=radio], input[type=range], input[type=color], progress, meter { border: 0; padding: 0; background-color: transparent }

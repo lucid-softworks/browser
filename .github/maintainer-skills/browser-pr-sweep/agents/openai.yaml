@@ -1,0 +1,6 @@
+interface:
+  display_name: "Browser PR Sweep"
+  short_description: "Review Browser PRs oldest first and merge green fixes"
+
+policy:
+  allow_implicit_invocation: false

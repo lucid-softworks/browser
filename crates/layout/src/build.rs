@@ -9,7 +9,7 @@ use std::collections::HashMap;
 pub(crate) fn is_non_rendered_tag(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),
-        "script" | "style" | "head" | "title" | "noscript" | "template" | "meta" | "link"
+        "script" | "head" | "noscript" | "template" | "meta" | "link"
     )
 }
 
@@ -289,16 +289,20 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
     PaintStyle {
         color: cs.color,
         font_size: cs.font_size,
-        bold: cs.bold,
+        font_weight: cs.font_weight,
         italic: cs.italic,
         background_color: cs.background_color,
         background_alpha: cs.background_alpha,
+        border_colors: cs.border_colors,
         border_color: cs.border_color,
         border_collapse: cs.border_collapse,
         is_table_cell: cs.display == style::Display::TableCell,
         is_legend: false,
+        quirks_body: false,
+        is_button: false,
         is_iframe: false,
         underline: cs.underline,
+        underline_style: cs.underline_style,
         line_through: cs.line_through,
         overline: cs.overline,
         vertical_align: cs.vertical_align,
@@ -306,6 +310,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         word_break: cs.word_break,
         opacity: cs.opacity,
         visible: cs.visibility == style::Visibility::Visible,
+        pointer_events_none: cs
+            .extra_properties
+            .get("pointer-events")
+            .is_some_and(|v| v == "none"),
         visited_link: cs.visited_link,
         display_block: cs.display_block,
         clips_overflow: cs.overflow_scrollport,
@@ -320,6 +328,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.border_radius != 0.0
             || cs.border_radius_pct.is_some()
             || cs.mask_image.is_some()
+            || cs.mask_gradient.is_some()
             || cs.background_image_url.is_some()
         {
             Some(Box::new(PaintExtras {
@@ -330,6 +339,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,
                 mask_image: cs.mask_image.clone(),
+                mask_gradient: cs.mask_gradient.clone(),
                 background_image: cs.background_image_url.as_ref().map(|url| style::BgImage {
                     url: url.clone(),
                     size: cs.background_size,
@@ -378,6 +388,42 @@ pub(crate) fn build_children(
             continue;
         }
         build_box(doc, child, bx, &mut flat);
+    }
+
+    // Each element is a flex item, including inline and replaced elements.
+    // Only consecutive text runs need an anonymous item for line layout.
+    if matches!(
+        styles.get(&parent_id).map(|s| s.display),
+        Some(style::Display::Flex | style::Display::InlineFlex)
+    ) {
+        let mut items = Vec::new();
+        let mut run = Vec::new();
+        let flush = |items: &mut Vec<LayoutBox>, run: &mut Vec<LayoutBox>| {
+            if run.iter().any(|b| match &b.content {
+                BoxContent::Text(t) => {
+                    b.style.white_space.preserves_spaces()
+                        || !t.bytes().all(|c| c.is_ascii_whitespace())
+                }
+                _ => true,
+            }) {
+                let mut item = make_anonymous(std::mem::take(run));
+                item.style.font_size = item.children[0].style.font_size;
+                item.style.line_height = item.children[0].style.line_height;
+                items.push(item);
+            } else {
+                run.clear();
+            }
+        };
+        for child in flat {
+            if matches!(child.content, BoxContent::Text(_) | BoxContent::LineBreak) {
+                run.push(child);
+            } else {
+                flush(&mut items, &mut run);
+                items.push(child);
+            }
+        }
+        flush(&mut items, &mut run);
+        return items;
     }
 
     // Classify each box as block-level for flow purposes. A block-level Image counts as a block;
@@ -454,8 +500,8 @@ pub(crate) fn build_replaced_or_control(
     // <img> / <canvas> / <svg>: a replaced box sized from CSS width/height and/or intrinsic dims.
     // <canvas> is a replaced element whose intrinsic size is its width/height attributes (default
     // 300x150); the engine rasterizes its display list into a bitmap and composites it like an img.
-    // Inline <svg>'s intrinsic size is seeded into `intrinsic_sizes` by the engine (width/height
-    // attrs, else its viewBox, else 300x150); the engine rasterizes the SVG subtree to a bitmap.
+    // Resolve inline SVG attributes during box construction so synchronous script layout
+    // sees live dimensions before the next engine render.
     if el.tag.eq_ignore_ascii_case("img")
         || el.tag.eq_ignore_ascii_case("canvas")
         || el.tag.eq_ignore_ascii_case("svg")
@@ -485,7 +531,11 @@ pub(crate) fn build_replaced_or_control(
                 .and_then(|v| v.trim().parse::<f32>().ok());
             Some((aw.unwrap_or(300.0).max(1.0), ah.unwrap_or(150.0).max(1.0)))
         } else {
-            intrinsic_sizes.get(&id).copied()
+            intrinsic_sizes.get(&id).copied().or_else(|| {
+                el.tag
+                    .eq_ignore_ascii_case("svg")
+                    .then(|| crate::svg::intrinsic_size(el))
+            })
         };
         // Presentational width/height HTML attributes on <img> set the used size (plain numbers →
         // CSS px). CSS still wins when present: only fill in a dimension the cascade left unset.
@@ -824,7 +874,12 @@ pub(crate) fn build_box(
             // Apply text-transform (inherited from the nearest element) to the rendered string so
             // the transformed text is what gets measured + painted.
             let transform = nearest_element_text_transform(doc, id, styles);
-            let transformed = apply_text_transform(&collapsed, transform);
+            let mut transformed = apply_text_transform(&collapsed, transform);
+            // Keep one pending separator for inline layout. Only a following item
+            // on the same line can consume it.
+            if text.ends_with(|c: char| c.is_ascii_whitespace()) {
+                transformed.push(' ');
+            }
             let tb = LayoutBox::new(BoxContent::Text(transformed), ps, Some(id));
             out.push(tb);
         }
@@ -928,12 +983,69 @@ pub(crate) fn build_box(
             };
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
+            // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
+            // propagated overflow again at a short root/body would cut off overlays
+            // and exclude them from pointer hit testing.
+            if ps.clips_overflow || doc.quirks_mode {
+                let at_root = node.parent == Some(doc.root());
+                let primary_body = el.tag.eq_ignore_ascii_case("body")
+                    && node.parent.is_some_and(|parent| {
+                        let root = doc.get(parent);
+                        root.parent == Some(doc.root())
+                            && matches!(&root.data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("html"))
+                            && root.children.iter().find(|&&child| {
+                                matches!(&doc.get(child).data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("body"))
+                            }) == Some(&id)
+                    });
+                ps.quirks_body = doc.quirks_mode && primary_body;
+                let propagated_body = primary_body
+                    && ps.clips_overflow
+                    && node
+                        .parent
+                        .and_then(|id| styles.get(&id))
+                        .is_some_and(|s| s.get_property("overflow") == "visible");
+                if at_root || propagated_body {
+                    ps.clips_overflow = false;
+                }
+            }
+            ps.is_button = el.tag.eq_ignore_ascii_case("button");
             ps.is_legend = el.tag.eq_ignore_ascii_case("legend");
             let mut bx = LayoutBox::new(content, ps, Some(id));
             bx.dimensions.margin = edges_of(cs.margin);
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
             bx.children = children;
+            if doc.quirks_mode && cs.display == style::Display::TableCell {
+                // Inline wrappers containing blocks (e.g. legacy <font>) are
+                // blockified above. Look through them, but stop at real blocks.
+                let mut container = &mut bx;
+                while let Some(last) = container.children.iter_mut().rev().find(|child| {
+                    !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+                }) {
+                    let Some(s) = style_of(last, styles) else {
+                        break;
+                    };
+                    if s.quirky_margin_bottom && s.display == style::Display::Block {
+                        last.dimensions.margin.bottom = 0.;
+                        break;
+                    }
+                    if s.display != style::Display::Inline
+                        || !matches!(last.content, BoxContent::Block)
+                    {
+                        break;
+                    }
+                    container = last;
+                }
+            }
+            if !doc.quirks_mode
+                && node.parent.is_some_and(|parent| {
+                    styles
+                        .get(&parent)
+                        .is_some_and(|s| s.display == style::Display::Block)
+                })
+            {
+                collapse_block_edges(&mut bx, cs, styles);
+            }
             out.push(bx);
         }
         _ => {
@@ -1039,7 +1151,23 @@ pub(crate) fn nearest_element_style(
     // The text node itself has no style entry; climb parents.
     while let Some(parent) = doc.get(id).parent {
         if let Some(cs) = styles.get(&parent) {
-            return paint_style_of(cs);
+            let mut run = paint_style_of(cs);
+            // Ordinary inline ancestors are flattened into their runs, so a
+            // span's background must stay. Block and atomic boxes paint their
+            // own effects once, independently of the number of text runs.
+            if cs.display != style::Display::Inline
+                || cs.display_block
+                || matches!(
+                    cs.position,
+                    style::Position::Absolute | style::Position::Fixed
+                )
+            {
+                run.background_color = None;
+                run.extras = None;
+                run.opacity = 1.;
+                run.clips_overflow = false;
+            }
+            return run;
         }
         id = parent;
     }

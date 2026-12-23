@@ -297,6 +297,14 @@ impl WritingMode {
     }
 }
 
+/// Authored underline geometry in CSS pixels. None keeps the automatic value.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UnderlineStyle {
+    pub offset: Option<f32>,
+    pub thickness: Option<f32>,
+    pub color: Option<Rgba>,
+}
+
 /// The computed style for a single element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
@@ -356,7 +364,8 @@ pub struct ComputedStyle {
     /// The specified `font-family` list, serialized to CSSOM canonical form (quoting normalized).
     /// `None` = the UA/initial default (reported as the empty string). Inherited.
     pub font_family: Option<String>,
-    pub bold: bool,
+    /// Computed CSS weight, independent of the weights installed for the selected family.
+    pub font_weight: f32,
     pub italic: bool,
     pub text_align: TextAlign,
     /// `display: none` hides the element and its subtree. Derived from [`display`](Self::display).
@@ -426,6 +435,10 @@ pub struct ComputedStyle {
     pub max_height: Option<SizeConstraint>,
     /// Margin thicknesses (px). Not inherited. `auto` margins resolve to 0 here; see `margin_auto`.
     pub margin: Edges,
+    /// A UA top margin eligible for suppression at the start of a quirks body.
+    pub quirky_margin_top: bool,
+    /// A default paragraph margin that can be discarded at a quirks cell's end.
+    pub quirky_margin_bottom: bool,
     /// Which margins were specified as `auto` ([top, right, bottom, left]) — needed for the layout to
     /// resolve them (centering / over-constrained boxes) and for `getComputedStyle`'s used value.
     pub margin_auto: [bool; 4],
@@ -435,6 +448,8 @@ pub struct ComputedStyle {
     pub border: Edges,
     /// Border color (r, g, b).
     pub border_color: (u8, u8, u8),
+    /// Overrides for transparent and independently colored edges in TRBL order.
+    pub border_colors: Option<[Rgba; 4]>,
     /// Whether `overflow` (x or y) is anything other than `visible` (i.e. `hidden`/`scroll`/`auto`/
     /// `clip`). Such a box is a *scroll container* / scrollport — the containing block against which a
     /// `position: sticky` descendant's inset percentages resolve (CSSOM resolved value). Not inherited.
@@ -509,6 +524,8 @@ pub struct ComputedStyle {
     // --- Text / typography extras ---
     /// Resolved `line-height` in px (`None` = use the font metric default). Inherits.
     pub line_height: Option<f32>,
+    /// Unitless values inherit as a ratio, even through a zero-sized font.
+    pub line_height_ratio: Option<f32>,
     /// `-webkit-line-clamp` line count (`None` = unset). Truncates the box to N lines; here used so a
     /// clamped box's *last* baseline comes from its Nth line rather than its true final line.
     pub line_clamp: Option<u32>,
@@ -529,6 +546,7 @@ pub struct ComputedStyle {
     // --- Paint extras ---
     /// `text-decoration` underline flag. Inherits.
     pub underline: bool,
+    pub underline_style: UnderlineStyle,
     /// `text-decoration` line-through flag. Inherits.
     pub line_through: bool,
     /// `text-decoration` overline flag (line above the text). Inherits.
@@ -569,6 +587,8 @@ pub struct ComputedStyle {
     /// mask. When set, the painter composites the box's background/content only through the mask's
     /// opaque pixels. Not inherited.
     pub mask_image: Option<MaskImage>,
+    /// Gradient alpha mask for the element and its descendants.
+    pub mask_gradient: Option<Box<Gradient>>,
 
     /// The resolved `content` string for a generated pseudo-element box. `None` for ordinary
     /// elements and for pseudo-elements whose `content` is `none`/`normal`/unsupported (no box).
@@ -672,14 +692,16 @@ pub enum BorderCollapse {
     Collapse,
 }
 
-/// `vertical-align` for inline-level content. Only the `sub`/`super` keywords (subscript /
-/// superscript) are modeled; everything else is treated as `Baseline`.
+/// Vertical alignment for inline runs and table cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerticalAlign {
     #[default]
     Baseline,
     Sub,
     Super,
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// An RGBA color used by gradients and shadows (where alpha is significant, unlike the opaque

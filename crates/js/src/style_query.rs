@@ -15,7 +15,7 @@ pub(crate) fn with_computed_style<R>(
         let fresh = matches!(&*cache, Some((v, _)) if *v == version);
         if !fresh {
             let doc = state.doc.borrow();
-            let sheets = collect_author_sheets(&doc, &state.fetcher, &state.page_url.borrow());
+            let sheets = state.author_sheets(&doc);
             let map = style::cascade(&doc, &sheets);
             *cache = Some((version, map));
         }
@@ -219,7 +219,7 @@ pub(crate) fn with_cascade_map<R>(
         let fresh = matches!(&*cache, Some((v, _)) if *v == version);
         if !fresh {
             let doc = state.doc.borrow();
-            let sheets = collect_author_sheets(&doc, &state.fetcher, &state.page_url.borrow());
+            let sheets = state.author_sheets(&doc);
             let map = style::cascade(&doc, &sheets);
             *cache = Some((version, map));
         }
@@ -251,7 +251,7 @@ pub(crate) fn with_pseudo_style<R>(
         let fresh = matches!(&*cache, Some((v, _)) if *v == version);
         if !fresh {
             let doc = state.doc.borrow();
-            let sheets = collect_author_sheets(&doc, &state.fetcher, &state.page_url.borrow());
+            let sheets = state.author_sheets(&doc);
             let map = style::cascade(&doc, &sheets);
             *cache = Some((version, map));
         }
@@ -264,7 +264,7 @@ pub(crate) fn with_pseudo_style<R>(
     let doc = state.doc.borrow();
     let element_style = map.get(&id);
     let pseudo = element_style.and_then(|es| {
-        let sheets = collect_author_sheets(&doc, &state.fetcher, &state.page_url.borrow());
+        let sheets = state.author_sheets(&doc);
         style::compute_pseudo_style(&doc, &sheets, id, es, pseudo_key)
     });
     f(pseudo.as_ref())
@@ -936,6 +936,9 @@ pub(crate) fn prim_set_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
             None
         };
         if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
+            if attr_names_document(e, &name) {
+                state.bump_document_names();
+            }
             e.attrs.insert(name.clone(), value);
         }
         state.record_mutation(MutationRec {
@@ -965,6 +968,9 @@ pub(crate) fn prim_remove_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nati
             None
         };
         if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
+            if attr_names_document(e, &name) {
+                state.bump_document_names();
+            }
             // shift_remove preserves the insertion order of the remaining attributes (swap_remove,
             // the `remove` alias on IndexMap, would not — the DOM exposes attributes in order).
             e.attrs.shift_remove(&name);

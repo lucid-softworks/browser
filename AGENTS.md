@@ -14,8 +14,9 @@ quick, actionable contract; see `README.md` for architecture and the PR template
     `chore`, `revert`.
   - **Scope** is optional but preferred; use the crate name (`engine`, `dom`, `css`, `url`, …).
   - Keep one PR to one logical change so the squashed title describes it honestly.
-- Note which model/tooling produced the PR (this project is **LLM-first** — prefer changes authored
-  by a capable coding model and reviewed by a human).
+- LLMs must generate the change, including all code and tests. Have a human review the result.
+  Under `## Disclosure`, check the template’s authorship confirmation and list every model on
+  one `**Model used:**` line, including versions when available.
 
 ## Before you open a PR
 
@@ -38,16 +39,11 @@ adding a dependency, keep it behind such a boundary and prefer pure-Rust crates.
 
 - **Never edit WPT tests to make them pass — fix the engine.** The vendored tests are the spec
   oracle; changing them defeats the purpose. (Engine *unit* tests may change freely.)
-- Run the suite locally the way other browsers are tested — the real `wpt run` harness driving the
-  engine over WebDriver:
-  ```sh
-  scripts/run-wpt.sh dom/nodes        # an area, dir, or single test file
-  ```
-  See [`docs/running-wpt.md`](docs/running-wpt.md) for one-time setup (WPT checkout + hosts).
-- CI runs the WPT conformance suite on PRs that can affect it; don't regress it.
+- CI runs WPT smoke tests on relevant PRs. Contributors do not need to run WPT locally or
+  provide a report. For optional local debugging, see [Running WPT](docs/running-wpt.md).
 
 ## Layout
 
 Engine crates live under `crates/` (`net`, `html`, `css`, `dom`, `js`, `style`, `layout`, `paint`,
-`engine`, `ffi`, `webdriver`). The native app shell is under `swift/`. Keep platform-agnostic engine
-code free of OS/shell concerns.
+`engine`, `ffi`, `webdriver`). The Rust/Rune desktop shell is under `crates/desktop/`. Keep
+platform-agnostic engine code free of OS/shell concerns.
