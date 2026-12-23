@@ -1256,7 +1256,15 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         with_cascade_map(&state, |doc, map| {
             let mut cur = node.and_then(|n| doc.get(n).parent);
             let mut positioned = None;
+            // Client rects include visual scroll translations. Undo them through
+            // the offset parent itself. Higher ancestors move both origins alike.
+            let applied = state.applied_scroll.borrow();
+            let (mut layout_x, mut layout_y) = (ax, ay);
             while let Some(p) = cur {
+                if let Some(&(dx, dy)) = applied.get(&p.0) {
+                    layout_x += dx;
+                    layout_y += dy;
+                }
                 if matches!(doc.get(p).data, dom::NodeData::Element(_))
                     && map
                         .get(&p)
@@ -1274,9 +1282,9 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                         .get(&p)
                         .map(|cs| (cs.border.left, cs.border.top))
                         .unwrap_or((0.0, 0.0));
-                    (ax - px - bl, ay - py - bt)
+                    (layout_x - px - bl, layout_y - py - bt)
                 }
-                None => (ax, ay),
+                None => (layout_x, layout_y),
             }
         })
     };
