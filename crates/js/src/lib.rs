@@ -8291,6 +8291,74 @@ mod tests {
     }
 
     #[test]
+    fn fetch_stream_uploads_bytes_only_after_successful_reads() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        let fetcher: RequestFetcher = Arc::new(move |method, url, bytes, _| {
+            capture
+                .lock()
+                .unwrap()
+                .push((method.to_string(), url.to_string(), bytes.to_vec()));
+            Some(r#"{"ok":true,"status":200,"url":"https://x/echo","body":"ok"}"#.into())
+        });
+        let entry = "https://x/app.js".to_string();
+        let source = r#"
+            const data = new Uint8Array([1,0,255,2]);
+            const body = new ReadableStream({
+                start(c) { c.enqueue(data.subarray(1,3)); },
+                pull(c) { return Promise.resolve().then(() => {
+                    data.fill(9); c.enqueue(new Uint8Array([128,65])); c.close();
+                }); }
+            });
+            const req = new Request('/echo', {method:'POST',body,duplex:'half'});
+            fetch(req).then(r=>r.text()).then(t=>console.log(t));
+            fetch(req).catch(e=>console.log('reuse:'+e.name));
+            function send(source) {
+                return fetch('/fail',{method:'POST',duplex:'half',body:new ReadableStream(source)});
+            }
+            send({start(c){ c.enqueue(new Uint8Array([42])); },pull(c){ c.error('broken'); }})
+                .catch(e=>console.log('error:'+e));
+            send({start(c){ c.enqueue('wrong'); c.close(); }})
+                .catch(e=>console.log('chunk:'+e.name));
+            const abort = new AbortController();
+            fetch('/abort',{method:'POST',body:new ReadableStream({cancel(){console.log('cancelled');}}),signal:abort.signal,duplex:'half'})
+                .catch(e=>console.log('aborted'));
+            abort.abort();
+        "#;
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry.clone()],
+            std::collections::HashMap::from([(entry, source.to_string())]),
+            no_fetch(),
+            fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        let console = all_console(&out);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                "POST".into(),
+                "https://x/echo".into(),
+                vec![0, 255, 128, 65]
+            )]
+        );
+        for expected in [
+            "ok",
+            "reuse:TypeError",
+            "error:broken",
+            "chunk:TypeError",
+            "aborted",
+            "cancelled",
+        ] {
+            assert!(console.iter().any(|line| line == expected), "{console:?}");
+        }
+    }
+
+    #[test]
     fn fetch_snapshots_binary_bodies_with_view_offsets() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = Arc::clone(&seen);
