@@ -177,6 +177,11 @@ pub fn node_rects(
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         out: &mut HashMap<usize, Rect>,
     ) {
+        // Outside markers share their list item's node for hit testing, but
+        // their ink is not a fragment of the item's CSS border box.
+        if matches!(boxx.content, crate::BoxContent::Marker(_)) {
+            return;
+        }
         if let Some(node) = boxx.node {
             let rect = boxx.dimensions.border_box();
             let out_of_flow = |id| {

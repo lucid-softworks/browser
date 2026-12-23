@@ -548,6 +548,16 @@ mod tests {
         }
         let mut ms = Vec::new();
         markers(&root_box, &mut ms);
+        let rects = node_rects(&root_box, &doc, &styles);
+        for id in [li1, li2, oli1, oli2] {
+            let item = find_box(&root_box, &|b| {
+                b.node == Some(id) && matches!(b.content, BoxContent::Block)
+            })
+            .unwrap();
+            let border = item.dimensions.border_box();
+            assert_eq!(rects[&id.0].x, border.x);
+            assert_eq!(rects[&id.0].width, border.width);
+        }
         // Two bullets (•) for the ul, then "1." and "2." for the ol.
         assert!(
             ms.iter().filter(|m| *m == "\u{2022}").count() == 2,
