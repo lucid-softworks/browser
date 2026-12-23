@@ -1012,7 +1012,8 @@ fn legacy_color(mut value: String) -> String {
 /// - `width`/`height` (`N` px or `N%`) on `table`/`td`/`th` → `width`/`height` (px only; `%` is
 ///   mapped to a `%` string which the length parser drops — a documented gap for table/cell `%`).
 ///   `<img>` width/height are handled in the replaced-element path, so they are NOT emitted here.
-/// - `<font color>` → `color`; `<font size>` → absolute CSS font-size keyword.
+/// - `<font color>` → `color`; `<font size>` → absolute CSS font-size keyword;
+///   `<font face>` → `font-family`.
 pub(crate) fn presentational_hints(
     doc: &dom::Document,
     node_id: dom::NodeId,
@@ -1147,6 +1148,9 @@ pub(crate) fn presentational_hints(
             }
         }
         "font" => {
+            if let Some(family) = attr("face").filter(|value| !value.is_empty()) {
+                out.push(("font-family".into(), family));
+            }
             if let Some(c) = attr("color").map(legacy_color) {
                 out.push(("color".into(), c));
             }
