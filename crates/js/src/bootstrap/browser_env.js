@@ -4930,18 +4930,6 @@
     canon(document);
   } catch (e) {}
 
-  function nodeContains(root, other) {
-    if (other == null) { return false; }
-    if (other === root) { return true; }
-    var rootId = root && root.__node;
-    var cur = other && other.__node;
-    if (typeof rootId !== "number" || typeof cur !== "number") { return false; }
-    while (cur >= 0) {
-      if (cur === rootId) { return true; }
-      cur = __parent(cur);
-    }
-    return false;
-  }
   // Look up the canonical wrapper for a node id, if one was already created (createElement / a prior
   // lookup). Returns null if the node was never wrapped. Lets out-of-scope code resolve a node id.
   def(globalThis, "__nodeById", function (id) { return __cachedNode(id) || null; });
@@ -6660,10 +6648,7 @@
       return (globalThis.__activeAnimations || []).filter(function (a) { return a.__target === el; });
     }); }
     if (typeof el.isEqualNode !== "function") { def(el, "isEqualNode", function (other) { return globalThis.__nodesEqual(this, other); }); }
-    // getRootNode walks to the topmost ancestor (the document for a connected node; no shadow trees,
-    // so the `composed` option is a no-op). isSameNode is identity (compare by node id, since one node
-    // can have several wrappers). moveBefore is an atomic move — we model it as insertBefore.
-    if (typeof el.getRootNode !== "function") { def(el, "getRootNode", function () { var n = this; while (n && n.parentNode) { n = n.parentNode; } return n; }); }
+    // Compare by node id since one node can have several wrappers.
     if (typeof el.isSameNode !== "function") { def(el, "isSameNode", function (other) { if (this === other) { return true; } try { return other != null && this.__node != null && this.__node === other.__node; } catch (e) { return false; } }); }
     if (typeof el.moveBefore !== "function") { def(el, "moveBefore", function (node, ref) { return this.insertBefore(node, ref); }); }
     // CSSOM View element scrolling. The accessors below clamp against the laid-out scrolling area;
@@ -7162,7 +7147,6 @@
       Object.defineProperty(doc, "nextSibling", { get: function () { return null; }, configurable: true, enumerable: true });
       Object.defineProperty(doc, "ownerDocument", { get: function () { return null; }, configurable: true, enumerable: true });
       Object.defineProperty(doc, "isConnected", { get: function () { return true; }, configurable: true, enumerable: true });
-      def(doc, "contains", function (other) { return nodeContains(doc, other); });
       def(doc, "isSameNode", function (other) { return other === doc; });
       def(doc, "isEqualNode", function (other) { return globalThis.__nodesEqual(doc, other); });
       def(doc, "normalize", function () { globalThis.__normalizeNode(docId); });
@@ -7500,11 +7484,6 @@
       }, true);
     });
   }
-  if (typeof document.contains !== "function") {
-    def(document, "contains", function (node) { return nodeContains(document, node); });
-  }
-  // The document is itself the root of its tree; getRootNode returns it, isSameNode is identity.
-  if (typeof document.getRootNode !== "function") { def(document, "getRootNode", function () { return document; }); }
   if (typeof document.isConnected === "undefined") { Object.defineProperty(document, "isConnected", { get: function () { return true; }, configurable: true, enumerable: true }); }
   if (typeof document.isSameNode !== "function") { def(document, "isSameNode", function (other) { return other === document; }); }
   if (typeof document.isEqualNode !== "function") { def(document, "isEqualNode", function (other) { return globalThis.__nodesEqual(document, other); }); }
@@ -9120,6 +9099,47 @@
   // WebIDL accessor functions must be named "get <attr>" / "set <attr>" (idlharness checks .name).
   function __named(n, f) { try { Object.defineProperty(f, "name", { value: n, writable: false, enumerable: false, configurable: true }); } catch (e) {} return f; }
   var NodeCtor = defClass("Node");
+  // Walk the native tree so libraries can capture these methods before patching
+  // parentNode. The arena keeps shadow roots and template contents under their hosts.
+  function treeParent(id, composed) {
+    if (!composed && globalThis.__shadowRootIds && globalThis.__shadowRootIds[id]) { return -1; }
+    var parent = __parent(id);
+    if (parent >= 0 && __tag(parent) === "template") {
+      var content = __nodeFor(parent).content;
+      if (content) { return content.__node; }
+    }
+    return parent;
+  }
+  function treeRoot(node, composed) {
+    var id = node.__node;
+    if (typeof id !== "number") { return node; }
+    for (var p = treeParent(id, composed); p >= 0; p = treeParent(id, composed)) { id = p; }
+    return __nodeFor(id);
+  }
+  // Upgrades and polyfills can replace a wrapper's prototype without changing its
+  // identity. Use the canonical wrapper for arena nodes, including across that change.
+  function isTreeNode(node) {
+    if (!node) { return false; }
+    var id = node.__node;
+    return typeof id === "number" ? __cachedNode(id) === node : node instanceof NodeCtor;
+  }
+  def(NodeCtor.prototype, "getRootNode", function getRootNode() {
+    if (!isTreeNode(this)) { throw new TypeError("Illegal invocation"); }
+    var options = arguments[0];
+    return treeRoot(this, options && options.composed);
+  });
+  def(NodeCtor.prototype, "contains", function contains(other) {
+    if (!isTreeNode(this)) { throw new TypeError("Illegal invocation"); }
+    if (!arguments.length || (other != null && !isTreeNode(other))) {
+      throw new TypeError("Expected a Node or null");
+    }
+    if (other == null || other === this) { return other === this; }
+    var root = this.__node;
+    for (var id = other.__node; id >= 0; id = treeParent(id, false)) {
+      if (id === root) { return true; }
+    }
+    return false;
+  });
   // Node type constants live on both the constructor and the prototype, so `Node.ELEMENT_NODE` and
   // `someNode.ELEMENT_NODE` (instance access, used by WPT) both resolve.
   (function (proto) {
@@ -9356,6 +9376,7 @@
   // instanceof checks don't throw ReferenceError.
   var DocumentCtor = defClass("Document", NodeCtor);
   defClass("HTMLDocument", DocumentCtor);
+  Object.setPrototypeOf(document, globalThis.HTMLDocument.prototype);
   defClass("XMLDocument", DocumentCtor);
 
   // Re-apply XDocument -> Document wiring now that the global Document interface exists.
@@ -11157,7 +11178,7 @@
       return element;
     });
     function __ceConnected(el) {
-      try { return !!(document.documentElement && document.documentElement.contains(el)); } catch (e) { return false; }
+      try { return treeRoot(el, true) === document; } catch (e) { return false; }
     }
     function __ceName(el) { return ((el && el.tagName) || "").toLowerCase(); }
     function __ceFireAttr(el, name, oldV, newV) {

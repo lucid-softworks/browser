@@ -1568,13 +1568,6 @@
       return el.insertAdjacentElement(position, t);
     });
 
-    def(el, "contains", function (other) {
-      if (!other || typeof other.__node !== "number") { return false; }
-      var cur = other.__node;
-      while (cur >= 0) { if (cur === id) { return true; } cur = __parent(cur); }
-      return false;
-    });
-
     def(el, "compareDocumentPosition", function (other) {
       if (!other || typeof other.__node !== "number") {
         throw new TypeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.");
