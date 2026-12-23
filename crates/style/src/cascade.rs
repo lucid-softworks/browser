@@ -879,6 +879,7 @@ pub(crate) fn compute_element_style<'a>(
         min_height: None,
         max_height: None,
         margin: Edges::default(),
+        quirky_margin_top: false,
         margin_auto: [false; 4],
         padding: Edges::default(),
         border: Edges::default(),
@@ -1325,6 +1326,26 @@ pub(crate) fn compute_element_style<'a>(
                 m.base,
             );
         }
+    }
+
+    // Keep the computed value intact. Only layout knows whether preceding siblings
+    // collapse through to the body's start. Author declarations opt out even when
+    // they specify the same value as the UA rule.
+    if doc.quirks_mode
+        && style.margin.top > 0.
+        && doc.get(node_id).parent.is_some_and(
+            |id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "body"),
+        )
+    {
+        style.quirky_margin_top = !matches.iter().any(|m| {
+            m.origin != 0
+                && m.decls.iter().any(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "margin" | "margin-top" | "margin-block" | "margin-block-start" | "all"
+                    )
+                })
+        });
     }
 
     // The UA stylesheet emits `display: block` for block tags; everything else defaults to

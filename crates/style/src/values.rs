@@ -435,6 +435,8 @@ pub struct ComputedStyle {
     pub max_height: Option<SizeConstraint>,
     /// Margin thicknesses (px). Not inherited. `auto` margins resolve to 0 here; see `margin_auto`.
     pub margin: Edges,
+    /// A UA top margin eligible for suppression at the start of a quirks body.
+    pub quirky_margin_top: bool,
     /// Which margins were specified as `auto` ([top, right, bottom, left]) — needed for the layout to
     /// resolve them (centering / over-constrained boxes) and for `getComputedStyle`'s used value.
     pub margin_auto: [bool; 4],
