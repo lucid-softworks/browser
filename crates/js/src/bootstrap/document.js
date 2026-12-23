@@ -792,6 +792,9 @@
     if ((self.__nodeRealmToken || __nodeRealmToken) !== __nodeRealmToken) { return -1; }
     return typeof self.__templateSource === "number" ? self.__templateSource : id;
   }
+  // The type of a member's receiver. Not __nodeType(nodeOf(self)): a template's content is a fragment
+  // whose id here is the template's.
+  function typeOf(self) { nodeOf(self); return stateOf(self).type; }
   // localNodeOf for the methods that insert children. Nodes kept outside the arena (Attr) have none.
   function parentOf(self) {
     if (self && typeof self.__node !== "number" && typeof self.nodeType === "number") {
@@ -827,8 +830,7 @@
     }
     Object.defineProperty(elementProto, "tagName", { get: function () { return elTagName(nodeOf(this, ELEMENT)); }, enumerable: true, configurable: true });
     Object.defineProperty(nodeProto, "nodeName", { get: function () {
-      var id = nodeOf(this);
-      var t = __nodeType(id);
+      var id = nodeOf(this), t = typeOf(this);
       if (t === 3) { return "#text"; }
       if (t === 8) { return "#comment"; }
       if (t === 9) { return "#document"; }
@@ -859,10 +861,7 @@
       if (m) { return m.localName; }
       return __nodeType(id) === 1 ? __tag(id) : null;
     }, enumerable: true, configurable: true });
-    Object.defineProperty(nodeProto, "nodeType", { get: function () {
-      var id = nodeOf(this), state = this.__nodeState;
-      return state !== undefined ? state.type : __nodeType(id);
-    }, enumerable: true, configurable: true });
+    Object.defineProperty(nodeProto, "nodeType", { get: function () { return typeOf(this); }, enumerable: true, configurable: true });
     Object.defineProperty(nodeProto, "baseURI", {
       get: function () {
         var el = this; nodeOf(el);
@@ -910,11 +909,11 @@
     Object.defineProperty(nodeProto, "textContent", {
       // Per spec: null for Document (9) and DocumentType (10); for everything else (Element,
       // DocumentFragment, Text, Comment, PI) the concatenation / data computed natively.
-      get: function () { var id = nodeOf(this); var t = __nodeType(id); return (t === 9 || t === 10) ? null : __textContent(id); },
+      get: function () { var id = nodeOf(this), t = typeOf(this); return (t === 9 || t === 10) ? null : __textContent(id); },
       // Setter is a no-op on Document/DocumentType (textContent is null there).
       set: function (v) {
-        var id = nodeOf(this);
-        var t = __nodeType(id); if (t === 9 || t === 10) { return; }
+        var id = nodeOf(this), t = typeOf(this);
+        if (t === 9 || t === 10) { return; }
         var s = v == null ? "" : String(v);
         // On a CharacterData node this is "replace data" over the whole node (adjusts live ranges);
         // on an Element it replaces children, which the native handles.
@@ -1012,10 +1011,9 @@
     Object.defineProperty(nodeProto, "nodeValue", {
       // nodeValue is the data for the CharacterData kinds (Text=3, CDATASection=4, PI=7, Comment=8);
       // null for everything else.
-      get: function () { var id = nodeOf(this); var t = __nodeType(id); return (t === 3 || t === 4 || t === 7 || t === 8) ? __textContent(id) : null; },
+      get: function () { var id = nodeOf(this), t = typeOf(this); return (t === 3 || t === 4 || t === 7 || t === 8) ? __textContent(id) : null; },
       set: function (v) {
-        var id = nodeOf(this);
-        var t = __nodeType(id);
+        var id = nodeOf(this), t = typeOf(this);
         var s = v == null ? "" : String(v);
         // "Replace data" over the whole node for CharacterData kinds (adjusts live ranges).
         if (t === 3 || t === 4 || t === 7 || t === 8) {

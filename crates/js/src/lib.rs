@@ -1893,6 +1893,41 @@ mod tests {
     }
 
     #[test]
+    fn template_content_inherits_members_that_act_on_the_template_children() {
+        // The content fragment is not made by wrap, and its children are kept on the template.
+        let doc = html::parse("<html><body><template><p>a</p>b</template></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r##"
+                (function () {
+                    var template = document.querySelector("template"), content = template.content;
+                    function inherited(name) {
+                        return (Object.getOwnPropertyDescriptor(Node.prototype, name) ||
+                            Object.getOwnPropertyDescriptor(DocumentFragment.prototype, name)).get.call(content);
+                    }
+                    var r = [inherited("nodeType") === 11 && inherited("nodeName") === "#document-fragment"];
+                    r.push(inherited("childNodes").length === 2 && inherited("textContent") === "ab");
+                    r.push(inherited("firstChild") === content.firstChild, inherited("children").length === 1);
+                    r.push(content.contains(content.lastChild), content.hasChildNodes());
+                    content.replaceChildren(document.createElement("i"));
+                    r.push(template.innerHTML === "<i></i>" && content.childNodes.length === 1);
+                    document.body.appendChild(content);
+                    r.push(document.body.lastChild.tagName === "I" && !content.hasChildNodes());
+                    return r.join("|");
+                })();
+            "##
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 8].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn listeners_work_on_non_extensible_nodes() {
         // Nodes get their listener and handler maps on first use, which may come after a page has
         // made the wrapper non-extensible.
