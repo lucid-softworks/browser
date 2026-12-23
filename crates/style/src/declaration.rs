@@ -987,6 +987,14 @@ fn set_grid_end(slot: &mut Option<GridPlacement>, val: &str) {
     normalize_grid_placement(slot);
 }
 
+// Hashless RRGGBB is common in HTML attributes but is not a CSS color token.
+fn legacy_color(mut value: String) -> String {
+    if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        value.insert(0, '#');
+    }
+    value
+}
+
 /// Map legacy HTML presentational attributes to CSS declarations ("presentational hints", per the
 /// HTML spec). The returned declarations are injected into the cascade at the very end of the UA
 /// origin — above the UA stylesheet, below all author CSS — so author rules always win while these
@@ -1051,7 +1059,7 @@ pub(crate) fn presentational_hints(
                     out.push(("border-spacing".into(), format!("{n}px")));
                 }
             }
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(w) = attr("width") {
@@ -1085,7 +1093,7 @@ pub(crate) fn presentational_hints(
             if let Some(v) = attr("valign").map(|v| v.to_ascii_lowercase()) {
                 out.push(("vertical-align".into(), v));
             }
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(w) = attr("width") {
@@ -1103,7 +1111,7 @@ pub(crate) fn presentational_hints(
             }
         }
         "tr" => {
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
             if let Some(a) = attr("align").map(|a| a.to_ascii_lowercase()) {
@@ -1115,16 +1123,31 @@ pub(crate) fn presentational_hints(
                 out.push(("vertical-align".into(), v));
             }
         }
+        "a" if el.attrs.contains_key("href") => {
+            let mut parent = doc.get(node_id).parent;
+            while let Some(id) = parent {
+                let node = doc.get(id);
+                if let dom::NodeData::Element(body) = &node.data {
+                    if body.tag == "body" {
+                        if let Some(color) = body.attrs.get("link") {
+                            out.push(("color".into(), legacy_color(color.trim().to_string())));
+                        }
+                        break;
+                    }
+                }
+                parent = node.parent;
+            }
+        }
         "body" => {
-            if let Some(c) = attr("bgcolor") {
+            if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
             }
-            if let Some(c) = attr("text") {
+            if let Some(c) = attr("text").map(legacy_color) {
                 out.push(("color".into(), c));
             }
         }
         "font" => {
-            if let Some(c) = attr("color") {
+            if let Some(c) = attr("color").map(legacy_color) {
                 out.push(("color".into(), c));
             }
             if let Some(size) = attr("size").as_deref().and_then(legacy_font_size) {
