@@ -608,6 +608,9 @@ impl ComputedStyle {
                 VerticalAlign::Baseline => "baseline",
                 VerticalAlign::Sub => "sub",
                 VerticalAlign::Super => "super",
+                VerticalAlign::Top => "top",
+                VerticalAlign::Middle => "middle",
+                VerticalAlign::Bottom => "bottom",
             }
             .to_string(),
 

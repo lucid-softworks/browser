@@ -690,14 +690,16 @@ pub enum BorderCollapse {
     Collapse,
 }
 
-/// `vertical-align` for inline-level content. Only the `sub`/`super` keywords (subscript /
-/// superscript) are modeled; everything else is treated as `Baseline`.
+/// Vertical alignment for inline runs and table cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerticalAlign {
     #[default]
     Baseline,
     Sub,
     Super,
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// An RGBA color used by gradients and shadows (where alpha is significant, unlike the opaque
