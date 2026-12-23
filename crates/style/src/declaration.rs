@@ -1533,6 +1533,33 @@ pub(crate) fn apply_declaration(
             }
         }
         "background-color" | "background" => {
+            let val = val.trim();
+            let val = if val
+                .get(..11)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("light-dark("))
+            {
+                let Some(args) = val[11..].strip_suffix(')') else {
+                    return;
+                };
+                let (light, Some(dark)) = split_first_comma(args) else {
+                    return;
+                };
+                // Validate both branches before allowing the shorthand to reset other layers.
+                if split_first_comma(dark).1.is_some()
+                    || [light, dark]
+                        .iter()
+                        .any(|c| parse_rgba_ctx(c, current_color, inherited_color).is_none())
+                {
+                    return;
+                }
+                if style.color_scheme.resolves_dark(color_scheme_dark()) {
+                    dark.trim()
+                } else {
+                    light.trim()
+                }
+            } else {
+                val
+            };
             let shorthand_color;
             let color = if prop == "background" {
                 let Some(bg) = parse_background_shorthand(val, current_color, inherited_color)
