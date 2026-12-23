@@ -131,7 +131,7 @@ pub fn run_modules(
     entries: Vec<String>,
     modules: HashMap<String, String>,
     fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
-    request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+    request_fetcher: crate::RequestFetcher,
     cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
     cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
 ) -> (dom::Document, Vec<EvalOutput>) {

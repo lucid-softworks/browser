@@ -506,7 +506,7 @@ fn build_browsing_context(
             } else {
                 // Fetch the document HTML via the host fetcher (envelope JSON: {ok,status,body,...}).
                 // The envelope's `url` is the post-redirect final URL — use it as the frame's base.
-                match request_fetcher("GET", url, "", "{}") {
+                match request_fetcher("GET", url, b"", "{}") {
                     Some(env) => match extract_envelope_body(&env) {
                         Some(body) => {
                             let final_u = extract_envelope_url(&env).filter(|u| !u.is_empty());
@@ -626,7 +626,7 @@ fn build_browsing_context(
         ctx.set_import_base_for_host(&frame_url);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {
-                let Some(body) = request_fetcher("GET", &source, "", "{}")
+                let Some(body) = request_fetcher("GET", &source, b"", "{}")
                     .and_then(|envelope| extract_envelope_body(&envelope))
                 else {
                     continue;

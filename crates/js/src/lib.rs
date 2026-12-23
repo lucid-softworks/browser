@@ -22,6 +22,8 @@ pub(crate) use std::rc::Rc;
 pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use std::sync::mpsc::{Receiver, Sender};
 pub(crate) use std::sync::Arc;
+/// Host request callback receiving method, URL, body bytes and JSON headers.
+pub type RequestFetcher = Arc<dyn Fn(&str, &str, &[u8], &str) -> Option<String> + Send + Sync>;
 
 /// A completion delivered from a background request thread back to the worker: `(request id,
 /// response-envelope JSON or None on transport error)`. Drained on the worker thread inside
@@ -103,7 +105,7 @@ struct HostState {
     /// `Arc<... + Send + Sync>` (not `Rc`) because `__startFetch` clones this and hands the clone
     /// to a **background request thread** which runs it off the worker thread. `net::request` is
     /// stateless + shares an agent, so it is `Send + Sync`-safe.
-    request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+    request_fetcher: crate::RequestFetcher,
     /// Channel sender background request threads use to deliver completions back to this worker.
     /// `Sender` is `Send`; it is only ever cloned/touched on the worker thread (in `__startFetch`),
     /// so storing it in the (non-`Send`) `HostState` is fine. The matching `Receiver` is owned by
@@ -240,7 +242,7 @@ impl HostState {
     fn with_fetcher(
         doc: SharedDoc,
         fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
-        request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+        request_fetcher: crate::RequestFetcher,
         fetch_tx: Sender<FetchCompletion>,
         ws_connector: WsConnector,
         ws_evt_tx: Sender<WsEvent>,
@@ -5832,7 +5834,7 @@ mod tests {
     }
 
     /// A request fetcher that never serves anything (default for tests not exercising `fetch`).
-    fn no_request() -> Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> {
+    fn no_request() -> crate::RequestFetcher {
         Arc::new(|_m, _u, _b, _h| None)
     }
 
@@ -6020,18 +6022,17 @@ mod tests {
 
         // fetch() now routes through the request fetcher (method/url/body/headers) and parses the
         // host's JSON envelope. The URL is resolved against the page URL before it reaches us.
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|method, u, _b, _h| {
-                assert_eq!(method, "GET");
-                assert_eq!(
-                    u, "https://x/data.json",
-                    "fetch should resolve relative URLs"
-                );
-                Some(
+        let request_fetcher: crate::RequestFetcher = Arc::new(|method, u, _b, _h| {
+            assert_eq!(method, "GET");
+            assert_eq!(
+                u, "https://x/data.json",
+                "fetch should resolve relative URLs"
+            );
+            Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/data.json","contentType":"application/json","body":"{\"score\": 99}"}"#
                         .to_string(),
                 )
-            });
+        });
 
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_modules(
@@ -6100,14 +6101,13 @@ mod tests {
         );
         // Test request fetcher: sleep ~50ms then return a canned envelope. Arc + Send + Sync so the
         // background request thread can run it.
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, _u, _b, _h| {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                Some(
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, _u, _b, _h| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/a","contentType":"text/plain","body":"AA"}"#
                         .to_string(),
                 )
-            });
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6161,12 +6161,11 @@ mod tests {
             .to_string(),
         );
         // Serve any requested URL as a JavaScript resource (echoing the URL into the envelope).
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"// worker"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"// worker"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6217,12 +6216,11 @@ mod tests {
         );
         // The worker script (JSON-escaped into the envelope body): reply via event.source.postMessage.
         let worker_body = "self.skipWaiting();\\nself.addEventListener('message', function (e) { e.source.postMessage('pong:' + e.data); });";
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |_m, u, _b, _h| {
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{worker_body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{worker_body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6263,19 +6261,18 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                let body = if u.ends_with("helper.js") {
-                    "self.tag = function (s) { return 'pong:' + s; };"
-                } else if u.ends_with("worker.js") {
-                    "importScripts('helper.js'); self.onmessage = function (e) { postMessage(tag(e.data)); };"
-                } else {
-                    ""
-                };
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            let body = if u.ends_with("helper.js") {
+                "self.tag = function (s) { return 'pong:' + s; };"
+            } else if u.ends_with("worker.js") {
+                "importScripts('helper.js'); self.onmessage = function (e) { postMessage(tag(e.data)); };"
+            } else {
+                ""
+            };
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6315,20 +6312,19 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                let body = if u.ends_with("helper.js") {
-                    // Bare top-level declarations (no `self.` / `var x =` on globalThis).
-                    "function helperFn(s) { return 'fn:' + s; } var helperVar = 'V';"
-                } else if u.ends_with("worker.js") {
-                    "importScripts('helper.js'); postMessage(helperFn(helperVar));"
-                } else {
-                    ""
-                };
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            let body = if u.ends_with("helper.js") {
+                // Bare top-level declarations (no `self.` / `var x =` on globalThis).
+                "function helperFn(s) { return 'fn:' + s; } var helperVar = 'V';"
+            } else if u.ends_with("worker.js") {
+                "importScripts('helper.js'); postMessage(helperFn(helperVar));"
+            } else {
+                ""
+            };
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6904,17 +6900,16 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("frame.html") {
-                    let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { parent.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("frame.html") {
+                let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { parent.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -6965,24 +6960,23 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("frame.html") {
-                    // The cross-origin frame echoes the object's `key` back with the fetched body, so
-                    // a lost/garbled cross-realm clone (key === undefined) fails the assertion.
-                    let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { var k = e.data.key; var x = new XMLHttpRequest(); x.open('GET', 'https://x/data.txt', true); x.onload = function(){ parent.postMessage('got:' + k + ':' + x.responseText, '*'); }; x.onerror = function(){ parent.postMessage('err', '*'); }; x.send(); });<\\/script></body></html>";
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                    ))
-                } else if u.ends_with("data.txt") {
-                    // ACAO:* so the cross-origin fetch passes the CORS check.
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","headers":[["access-control-allow-origin","*"]],"body":"HELLO"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("frame.html") {
+                // The cross-origin frame echoes the object's `key` back with the fetched body, so
+                // a lost/garbled cross-realm clone (key === undefined) fails the assertion.
+                let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { var k = e.data.key; var x = new XMLHttpRequest(); x.open('GET', 'https://x/data.txt', true); x.onload = function(){ parent.postMessage('got:' + k + ':' + x.responseText, '*'); }; x.onerror = function(){ parent.postMessage('err', '*'); }; x.send(); });<\\/script></body></html>";
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
+                ))
+            } else if u.ends_with("data.txt") {
+                // ACAO:* so the cross-origin fetch passes the CORS check.
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","headers":[["access-control-allow-origin","*"]],"body":"HELLO"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7027,17 +7021,16 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("child.html") {
-                    let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { e.source.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("child.html") {
+                let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { e.source.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7134,17 +7127,17 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("page.html") {
-                    let body = "<!doctype html><html><body><a href='http://h/p?q=1#frag'>x</a></body></html>";
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("page.html") {
+                let body =
+                    "<!doctype html><html><body><a href='http://h/p?q=1#frag'>x</a></body></html>";
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7303,17 +7296,16 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                if u.ends_with("frame.html") {
-                    let frame = r#"<!doctype html><title>Range test iframe</title><body><p id='marker' data-value='copied'>inside</p><script>window.readImported = function () { var n = document.querySelector('#marker'); return n && n.getAttribute('data-value') + ':' + n.textContent; }; window.exportedRange = document.createRange(); window.makeRange = function () { var n = document.querySelector('#marker').firstChild; var r = document.createRange(); r.setStart(n, window.rangeStart); r.setEnd(n, window.rangeStart + 1); window.testRange = r; };</script></body>"#;
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{frame}"}}"#
-                    ))
-                } else {
-                    None
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            if u.ends_with("frame.html") {
+                let frame = r#"<!doctype html><title>Range test iframe</title><body><p id='marker' data-value='copied'>inside</p><script>window.readImported = function () { var n = document.querySelector('#marker'); return n && n.getAttribute('data-value') + ':' + n.textContent; }; window.exportedRange = document.createRange(); window.makeRange = function () { var n = document.querySelector('#marker').firstChild; var r = document.createRange(); r.setStart(n, window.rangeStart); r.setEnd(n, window.rangeStart + 1); window.testRange = r; };</script></body>"#;
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{frame}"}}"#
+                ))
+            } else {
+                None
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7373,23 +7365,22 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                let body = if u.ends_with("worker.js") {
-                    "fetch('data.txt').then(function (r) { return r.text(); }).then(function (t) { postMessage('got:' + t); });".to_string()
-                } else if u.ends_with("data.txt") {
-                    r#"{"ok":true,"status":200,"statusText":"OK","url":"x","contentType":"text/plain","body":"HELLO"}"#.to_string()
-                } else {
-                    return None;
-                };
-                if u.ends_with("data.txt") {
-                    Some(body)
-                } else {
-                    Some(format!(
-                        r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                    ))
-                }
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            let body = if u.ends_with("worker.js") {
+                "fetch('data.txt').then(function (r) { return r.text(); }).then(function (t) { postMessage('got:' + t); });".to_string()
+            } else if u.ends_with("data.txt") {
+                r#"{"ok":true,"status":200,"statusText":"OK","url":"x","contentType":"text/plain","body":"HELLO"}"#.to_string()
+            } else {
+                return None;
+            };
+            if u.ends_with("data.txt") {
+                Some(body)
+            } else {
+                Some(format!(
+                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+                ))
+            }
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7466,17 +7457,16 @@ mod tests {
             "#
             .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, u, _b, _h| {
-                let body = if u.ends_with("worker.js") {
-                    "postMessage('w:' + self.crossOriginIsolated)"
-                } else {
-                    ""
-                };
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            let body = if u.ends_with("worker.js") {
+                "postMessage('w:' + self.crossOriginIsolated)"
+            } else {
+                ""
+            };
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7638,18 +7628,17 @@ mod tests {
             .to_string(),
         );
         let worker_body = "self.addEventListener('install', function (e) { self.skipWaiting(); });\\nself.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });\\nself.addEventListener('fetch', function (e) { if (e.request.url.indexOf('magic') >= 0) { e.respondWith(new Response('intercepted')); } });";
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |_m, u, _b, _h| {
-                // Serve the worker script as JS; anything else (shouldn't be hit) as a marker.
-                let body = if u.ends_with("sw.js") {
-                    worker_body
-                } else {
-                    "NETWORK"
-                };
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            // Serve the worker script as JS; anything else (shouldn't be hit) as a marker.
+            let body = if u.ends_with("sw.js") {
+                worker_body
+            } else {
+                "NETWORK"
+            };
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7691,25 +7680,24 @@ mod tests {
         let overlapped = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let arrivals_host = arrivals.clone();
         let overlapped_host = overlapped.clone();
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |_m, u, _b, _h| {
-                let (lock, ready) = &*arrivals_host;
-                let mut count = lock.lock().unwrap();
-                *count += 1;
-                ready.notify_all();
-                let (count, _) = ready
-                    .wait_timeout_while(count, std::time::Duration::from_secs(2), |n| *n < 5)
-                    .unwrap();
-                if *count < 5 {
-                    overlapped_host.store(false, Ordering::Relaxed);
-                }
-                drop(count);
-                // Echo the last path segment back as the body so we can verify all five resolved.
-                let seg = u.rsplit('/').next().unwrap_or("");
-                Some(format!(
-                    r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","body":"{seg}"}}"#
-                ))
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            let (lock, ready) = &*arrivals_host;
+            let mut count = lock.lock().unwrap();
+            *count += 1;
+            ready.notify_all();
+            let (count, _) = ready
+                .wait_timeout_while(count, std::time::Duration::from_secs(2), |n| *n < 5)
+                .unwrap();
+            if *count < 5 {
+                overlapped_host.store(false, Ordering::Relaxed);
+            }
+            drop(count);
+            // Echo the last path segment back as the body so we can verify all five resolved.
+            let seg = u.rsplit('/').next().unwrap_or("");
+            Some(format!(
+                r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","body":"{seg}"}}"#
+            ))
+        });
         let (_session, snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7751,11 +7739,10 @@ mod tests {
             r#"fetch('https://x/nope').catch(function(e){ console.log('caught:' + e.name + ':' + e.message); });"#
                 .to_string(),
         );
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(|_m, _u, _b, _h| {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                None
-            });
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, _u, _b, _h| {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            None
+        });
         let (_session, _snapshot, out) = Session::new(
             doc,
             vec![],
@@ -7913,6 +7900,47 @@ mod tests {
     }
 
     #[test]
+    fn fetch_snapshots_binary_bodies_with_view_offsets() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen);
+        let fetcher: RequestFetcher = Arc::new(move |_, _, bytes, _| {
+            capture.lock().unwrap().push(bytes.to_vec());
+            Some(r#"{"ok":true,"status":200,"url":"https://x/","body":""}"#.into())
+        });
+        let entry = "https://x/app.js".to_string();
+        let source = r#"
+            const data = new Uint8Array([8, 0, 255, 128, 9]);
+            for (const body of [data.buffer, data.subarray(1,4), new DataView(data.buffer,2,2), 'é']) {
+                fetch(new Request('https://x/', {method:'POST',body}));
+            }
+            data.fill(1);
+        "#;
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry.clone()],
+            std::collections::HashMap::from([(entry, source.to_string())]),
+            no_fetch(),
+            fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        let mut bodies = seen.lock().unwrap();
+        bodies.sort();
+        assert_eq!(
+            *bodies,
+            [
+                vec![0, 255, 128],
+                vec![8, 0, 255, 128, 9],
+                vec![195, 169],
+                vec![255, 128]
+            ]
+        );
+    }
+
+    #[test]
     fn fetch_post_forwards_method_and_body() {
         // A custom request_fetcher records the method + body and returns a canned envelope; the
         // Response's text()/status must reach the page (proving the round trip + Promise drain).
@@ -7931,16 +7959,18 @@ mod tests {
         let seen: Arc<Mutex<(String, String, String)>> =
             Arc::new(Mutex::new((String::new(), String::new(), String::new())));
         let seen2 = Arc::clone(&seen);
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |method, url, body, headers| {
-                *seen2.lock().unwrap() =
-                    (method.to_string(), body.to_string(), headers.to_string());
-                assert_eq!(url, "https://x/submit");
-                Some(
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |method, url, body, headers| {
+            *seen2.lock().unwrap() = (
+                method.to_string(),
+                std::str::from_utf8(body).unwrap().to_owned(),
+                headers.to_string(),
+            );
+            assert_eq!(url, "https://x/submit");
+            Some(
                     r#"{"ok":true,"status":201,"statusText":"Created","url":"https://x/submit","contentType":"text/plain","body":"done"}"#
                         .to_string(),
                 )
-            });
+        });
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_modules(
             doc,
@@ -7985,14 +8015,18 @@ mod tests {
         let seen: Arc<Mutex<(String, String)>> =
             Arc::new(Mutex::new((String::new(), String::new())));
         let seen2 = Arc::clone(&seen);
-        let request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> =
-            Arc::new(move |_method, _url, body, headers| {
-                *seen2.lock().unwrap() = (body.to_string(), headers.to_string());
+        let request_fetcher: crate::RequestFetcher = Arc::new(
+            move |_method, _url, body, headers| {
+                *seen2.lock().unwrap() = (
+                    std::str::from_utf8(body).unwrap().to_owned(),
+                    headers.to_string(),
+                );
                 Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/u","contentType":"text/plain","body":"ok"}"#
                         .to_string(),
                 )
-            });
+            },
+        );
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_modules(
             doc,

@@ -14335,6 +14335,10 @@
       if (method !== "GET" && method !== "HEAD" && rawBody != null) {
         if (typeof rawBody === "string") {
           bodyStr = rawBody;
+        } else if (rawBody instanceof ArrayBuffer) {
+          bodyStr = new Uint8Array(rawBody).slice();
+        } else if (ArrayBuffer.isView(rawBody)) {
+          bodyStr = new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength).slice();
         } else if (rawBody.__isFormData || (typeof globalThis.FormData === "function" && rawBody instanceof globalThis.FormData)) {
           // FormData: encoded as urlencoded (real multipart/form-data is NOT implemented).
           bodyStr = __formDataToUrlEncoded(rawBody);

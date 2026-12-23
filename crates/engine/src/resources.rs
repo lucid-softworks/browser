@@ -43,15 +43,10 @@ pub enum StyleSource {
 /// returns a JSON *envelope* string the JS side parses into a `Response`. Returns `None` on
 /// transport error (→ `fetch` rejects with `TypeError`). Runs on the JS worker thread; blocking is
 /// fine there.
-pub(crate) fn build_request_fetcher(
-) -> std::sync::Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> {
-    std::sync::Arc::new(|method: &str, url: &str, body: &str, headers_json: &str| {
+pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
+    std::sync::Arc::new(|method: &str, url: &str, body: &[u8], headers_json: &str| {
         let mut headers = parse_headers_json(headers_json);
-        let body_opt: Option<&[u8]> = if body.is_empty() {
-            None
-        } else {
-            Some(body.as_bytes())
-        };
+        let body_opt: Option<&[u8]> = if body.is_empty() { None } else { Some(body) };
         // The CORS layer follows redirects itself (per-hop CORS checks), so it marks requests that
         // must NOT be auto-followed with an internal `X-Lucid-No-Redirect` sentinel. Strip it here so
         // it never reaches the network, and use it to disable redirect-following for that request.
