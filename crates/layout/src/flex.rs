@@ -123,6 +123,16 @@ fn layout_flex_with_height(
                 m.left + m.right + b.left + b.right + p.left + p.right,
             )
         };
+        // Both axes resolve an item's width against the flex container's content box.
+        // Defer intrinsic measurement when a definite flex basis already supplies the width.
+        let content_width = || {
+            let edges = p.left + p.right + b.left + b.right;
+            match resolved_width(child, styles, content.width) {
+                Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
+                Some(w) => w,
+                None => (intrinsic_width(child, styles, measurer) - edges).max(0.0),
+            }
+        };
         // Base main size (content-box): flex-basis (px, then percentage of the container main size),
         // else explicit main size, else intrinsic.
         let base_content = if let Some(fb) = ccs.flex_basis {
@@ -130,10 +140,7 @@ fn layout_flex_with_height(
         } else if let Some(pct) = ccs.flex_basis_pct.filter(|_| main_avail.is_finite()) {
             (main_avail * pct - main_edges).max(0.0)
         } else if main_horizontal {
-            ccs.width.unwrap_or_else(|| {
-                (intrinsic_width(child, styles, measurer) - (p.left + p.right + b.left + b.right))
-                    .max(0.0)
-            })
+            content_width()
         } else {
             ccs.height
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
@@ -144,12 +151,7 @@ fn layout_flex_with_height(
             ccs.height
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
         } else {
-            let edges = p.left + p.right + b.left + b.right;
-            match resolved_width(child, styles, content.width) {
-                Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
-                Some(w) => w,
-                None => (intrinsic_width(child, styles, measurer) - edges).max(0.0),
-            }
+            content_width()
         };
         metas.push(Item {
             idx: i,
