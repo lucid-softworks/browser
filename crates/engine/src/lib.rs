@@ -3595,6 +3595,24 @@ mod tests {
     }
 
     #[test]
+    fn outer_shadows_leave_transparent_cards_clear() {
+        for shadow in ["8px 0 0", "0 0 7px", "0 0 0 4px"] {
+            let fb = render_html(
+                &format!(
+                    r#"<body style="margin:0;background:rgb(0,0,255)"><div style="width:40px;height:40px;margin:20px;border-radius:10px;box-shadow:{shadow} rgb(255,0,0)"></div>"#
+                ),
+                100,
+                100,
+            );
+            assert_eq!(px_rgb(&fb, 40, 40), [0, 0, 255], "{shadow}");
+            assert_eq!(px_rgb(&fb, 59, 40), [0, 0, 255], "{shadow}");
+            assert!(px_rgb(&fb, 61, 40)[0] > 0, "{shadow}");
+            // The top-right rounded cutout remains outside the border.
+            assert!(px_rgb(&fb, 58, 22)[0] > 0, "{shadow}");
+        }
+    }
+
+    #[test]
     fn box_shadow_paints_outside_the_box() {
         // A small box offset from the top-left with a box-shadow toward the bottom-right. Pixels
         // just outside the box's lower-right should be non-background (shadow), while the far
