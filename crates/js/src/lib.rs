@@ -1803,6 +1803,40 @@ mod tests {
     }
 
     #[test]
+    fn captured_element_attribute_methods_bypass_overrides_and_preserve_reactions() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const {getAttribute, setAttribute, removeAttribute, hasAttribute} = Element.prototype;
+            const changes = [];
+            class Item extends HTMLElement {
+                static get observedAttributes() { return ["data-v"]; }
+                attributeChangedCallback(k, old, value) { changes.push(old + ">" + value); }
+                setAttribute() { throw new Error("unexpected override"); }
+            }
+            customElements.define("x-item", Item);
+            const el = document.createElement("x-item");
+            setAttribute.call(el, "DATA-V", 42);
+            const value = getAttribute.call(el, "data-v");
+            removeAttribute.call(el, "data-v");
+            let rejected = false;
+            try { getAttribute.call(document.createTextNode(""), "id"); }
+            catch (e) { rejected = e instanceof TypeError; }
+            [Object.hasOwn(el, "setAttribute"), value, hasAttribute.call(el, "data-v"),
+             changes.join(","), rejected].join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("false|42|false|null>42,42>null|true")
+        );
+    }
+
+    #[test]
     fn set_attribute_lowercases_name_on_html_element() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(

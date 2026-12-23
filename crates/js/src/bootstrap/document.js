@@ -755,6 +755,24 @@
   }
   def(globalThis, "__normalizeNode", normalizeNode);
 
+  // Each wrapper owns its attribute storage. Captured prototype methods must
+  // access that storage without dispatching through an author's method override.
+  var getAttributeKey = Symbol("getAttribute"), setAttributeKey = Symbol("setAttribute");
+  var removeAttributeKey = Symbol("removeAttribute"), hasAttributeKey = Symbol("hasAttribute");
+  function attributeOp(receiver, key, args, required) {
+    if (!receiver || typeof receiver[key] !== "function" || __nodeType(receiver.__node) !== 1) {
+      throw new TypeError("Illegal invocation");
+    }
+    if (args.length < required) { throw new TypeError("Missing required attribute argument"); }
+    return receiver[key].apply(receiver, args);
+  }
+  def(globalThis, "__installAttributeMethods", function (proto) {
+    def(proto, "getAttribute", function getAttribute(name) { return attributeOp(this, getAttributeKey, arguments, 1); });
+    def(proto, "setAttribute", function setAttribute(name, value) { return attributeOp(this, setAttributeKey, arguments, 2); });
+    def(proto, "removeAttribute", function removeAttribute(name) { return attributeOp(this, removeAttributeKey, arguments, 1); });
+    def(proto, "hasAttribute", function hasAttribute(name) { return attributeOp(this, hasAttributeKey, arguments, 1); });
+  });
+
   // Collection scans often inspect nodeType and look for expandos on thousands of
   // otherwise untouched elements. Learn the interface's own keys once per HTML
   // tag. Keep only the keys and prototype, never a reference to the sample node.
@@ -1127,14 +1145,14 @@
       do { key = qualifiedName + "\uE000" + (++__attrStorageSerial); } while (__getAttr(id, key) != null);
       return key;
     }
-    def(el, "getAttribute", function (name) {
+    def(el, getAttributeKey, function (name) {
       // HTML elements ASCII-lowercase the qualified name before matching (stored lowercased).
       var nm = String(name);
       if (elIsHtml()) { nm = asciiLower(nm); }
       var key = attrKeyByQualifiedName(nm);
       return key == null ? null : __getAttr(id, key);
     });
-    def(el, "setAttribute", function (name, value) {
+    def(el, setAttributeKey, function (name, value) {
       var nm = String(name);
       // "validate" the qualified name: reject the empty string and any name containing whitespace
       // or '>' (matching the lenient Name production browsers/WPT accept).
@@ -1159,7 +1177,7 @@
       if (typeof globalThis.__aomNoteAttrChange === "function") { globalThis.__aomNoteAttrChange(el, nm); }
       if (typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, newVal); }
     });
-    def(el, "removeAttribute", function (name) {
+    def(el, removeAttributeKey, function (name) {
       var nm = String(name);
       if (elIsHtml()) { nm = asciiLower(nm); }
       var key = attrKeyByQualifiedName(nm);
@@ -1170,7 +1188,7 @@
       // Only a real removal is a mutation; removing an absent attribute is a no-op (oldValue null).
       if (ceOld != null && typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, null); }
     });
-    def(el, "hasAttribute", function (name) {
+    def(el, hasAttributeKey, function (name) {
       var nm = String(name);
       if (elIsHtml()) { nm = asciiLower(nm); }
       return attrKeyByQualifiedName(nm) != null;
