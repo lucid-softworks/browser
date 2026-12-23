@@ -1713,6 +1713,67 @@ mod tests {
     }
 
     #[test]
+    fn flex_item_reserves_space_for_wrapped_svg() {
+        for nested in [false, true] {
+            let mut doc = dom::Document::new();
+            let bar = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, bar, "style", "display:flex;gap:8px");
+            let logo = doc.append_element(bar, "div");
+            let host = if nested {
+                doc.append_element(logo, "span")
+            } else {
+                logo
+            };
+            let svg = doc.append_element(host, "svg");
+            let label = doc.append_element(bar, "div");
+            doc.append_child(label, dom::NodeData::Text("Company".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(
+                &doc,
+                &styles,
+                400.,
+                100.,
+                &Stub,
+                &HashMap::from([(svg, (90., 20.))]),
+                None,
+            );
+            let rect = |id| {
+                find_box(&tree, &|b| b.node == Some(id))
+                    .unwrap()
+                    .dimensions
+                    .content
+            };
+            assert_eq!(rect(logo).width, 90., "nested={nested}");
+            assert_eq!(rect(label).x, rect(svg).x + 98., "nested={nested}");
+        }
+    }
+
+    #[test]
+    fn image_contributions_follow_flow_and_include_margins() {
+        for (display, expected) in [("inline", 58.), ("inline-block", 58.), ("block", 29.)] {
+            let mut doc = dom::Document::new();
+            let bar = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, bar, "style", "display:flex");
+            let group = doc.append_element(bar, "div");
+            let mut sizes = HashMap::new();
+            for position in ["static", "static", "absolute"] {
+                let img = doc.append_element(group, "img");
+                set_attr(
+                    &mut doc,
+                    img,
+                    "style",
+                    &format!("display:{display};position:{position};margin-right:5px"),
+                );
+                sizes.insert(img, (24., 24.));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 100., &Stub, &sizes, None);
+            let item = find_box(&tree, &|b| b.node == Some(group)).unwrap();
+            assert_eq!(item.dimensions.content.width, expected, "{display}");
+        }
+    }
+
+    #[test]
     fn flex_button_centers_text_and_intrinsic_icon_as_separate_items() {
         let mut doc = dom::Document::new();
         let link = doc.append_element(doc.root(), "a");
