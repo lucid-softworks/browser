@@ -719,6 +719,42 @@ mod tests {
     }
 
     #[test]
+    fn explicit_display_inherit_keeps_nested_flex_items_in_a_row() {
+        let mut e = load_rendered(
+            r#"<body><div id="row" style="display:flex">
+                <div id="optionBox" style="display:inherit;width:200px">
+                    <span id="icon" style="display:inline-flex;width:20px;height:20px;margin-right:14px"></span>
+                    <div id="labelBox" style="display:flex;flex-direction:column">Result</div>
+                </div>
+            </div></body>"#,
+            "browser_display_inherit_flex.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(optionBox).display"),
+            "flex"
+        );
+        assert_eq!(
+            e.console_eval(
+                "labelBox.getBoundingClientRect().left - icon.getBoundingClientRect().left"
+            ),
+            "34"
+        );
+        assert_eq!(
+            e.console_eval(
+                "labelBox.getBoundingClientRect().top === icon.getBoundingClientRect().top"
+            ),
+            "true"
+        );
+        e.console_eval("row.style.display='block'");
+        assert_eq!(
+            e.console_eval("getComputedStyle(optionBox).display"),
+            "block"
+        );
+    }
+
+    #[test]
     fn flex_auto_basis_resolves_percentage_widths_and_box_sizing() {
         let mut e = load_rendered(
             r#"<body><div id="row" style="display:flex;width:600px;padding:10px">
