@@ -2280,6 +2280,7 @@ mod tests {
                     function accessor(ctor, name) { return Object.getOwnPropertyDescriptor(ctor.prototype, name); }
                     var text = document.createTextNode("x"), div = document.createElement("div");
                     var fragment = document.createDocumentFragment();
+                    var content = document.createElement("template").content, other = document.implementation.createHTMLDocument("t");
                     return [
                       refuses(function () { accessor(Element, "innerHTML").set.call(text, "<b></b>"); }) && !text.hasChildNodes(),
                       refuses(function () { accessor(Element, "attributes").get.call(text); }),
@@ -2289,6 +2290,11 @@ mod tests {
                       refuses(function () { accessor(DocumentType, "name").get.call(div); }),
                       refuses(function () { DocumentFragment.prototype.append.call(text, "y"); }) && text.data === "x",
                       refuses(function () { Node.prototype.contains.call({}, div); }),
+                      // An object that inherits from a node is not that node, whether wrap made it or not.
+                      refuses(function () { Element.prototype.setAttribute.call(Object.create(div), "id", "changed"); }) && !div.hasAttribute("id"),
+                      refuses(function () { accessor(Node, "textContent").set.call(Object.create(div), "x"); }) && div.innerHTML === "",
+                      refuses(function () { Node.prototype.appendChild.call(Object.create(content), text); }) && !content.hasChildNodes(),
+                      refuses(function () { accessor(Node, "childNodes").get.call(Object.create(other)); }) && other.childNodes.length > 0,
                       // Node's own members take every node, documents included.
                       Node.prototype.contains.call(document, document.body),
                       accessor(Node, "nodeType").get.call(document) === 9,
@@ -2301,7 +2307,7 @@ mod tests {
         );
         assert_eq!(
             out[0].value,
-            Some(["true"; 11].join("|")),
+            Some(["true"; 15].join("|")),
             "err: {:?}",
             out[0].error
         );

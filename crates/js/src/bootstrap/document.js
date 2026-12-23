@@ -771,9 +771,13 @@
   // The node id of a member's receiver. Per WebIDL a receiver that does not implement the member's
   // interface is a TypeError. So is another realm's node here: ids are per realm. This runs on every
   // DOM access, so it needs only the state that wrap gave the node.
+  //
+  // An object that only inherits from a node finds that node's state or id through its prototype. It
+  // is not the node: the state names the wrapper it belongs to, and an id has to be the object's own.
+  var ownsProperty = Object.prototype.hasOwnProperty;
   function nodeOf(self, types) {
     var state = self == null ? undefined : self.__nodeState;
-    if (state !== undefined && state.realm === __nodeRealmToken && (types === undefined || types >> state.type & 1)) {
+    if (state !== undefined && state.wrapper === self && state.realm === __nodeRealmToken && (types === undefined || types >> state.type & 1)) {
       return state.id;
     }
     var id = localNodeOf(self);
@@ -784,11 +788,14 @@
   // through that node's own members instead.
   function localNodeOf(self) {
     var state = self == null ? undefined : self.__nodeState;
-    if (state !== undefined) { return state.realm === __nodeRealmToken ? state.id : -1; }
+    if (state !== undefined) {
+      if (state.wrapper !== self) { throw new TypeError("Illegal invocation"); }
+      return state.realm === __nodeRealmToken ? state.id : -1;
+    }
     // Not made by wrap: a document from document.implementation, or a template's content, whose
     // children are kept on the template.
     var id = self == null ? undefined : self.__node;
-    if (typeof id !== "number") { throw new TypeError("Illegal invocation"); }
+    if (typeof id !== "number" || !ownsProperty.call(self, "__node")) { throw new TypeError("Illegal invocation"); }
     if ((self.__nodeRealmToken || __nodeRealmToken) !== __nodeRealmToken) { return -1; }
     return typeof self.__templateSource === "number" ? self.__templateSource : id;
   }
