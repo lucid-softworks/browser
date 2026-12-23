@@ -315,6 +315,25 @@ mod tests {
     }
 
     #[test]
+    fn embedded_web_font_skips_invalid_candidates() {
+        let mut data = String::from("data:application/x-font-ttf;charset=utf-8;base64,");
+        append_base64(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf"),
+            &mut data,
+        );
+        let sheet = css::parse(&format!(
+            "@font-face {{font-family: Embedded; src: url('data:;base64,X'), url('data:,bad'), url('{data}#face')}}"
+        ));
+        let mut engine = Engine::new();
+        engine.load_web_fonts(
+            &[sheet],
+            "https://example.com/",
+            &html::parse("<p>Test</p>"),
+        );
+        assert!(engine.font_faces.contains_key("embedded"));
+    }
+
+    #[test]
     fn forced_layout_uses_the_painted_web_font() {
         let dir = std::env::temp_dir().join(format!("browser_web_font_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
