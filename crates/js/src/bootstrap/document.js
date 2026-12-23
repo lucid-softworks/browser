@@ -573,6 +573,14 @@
     return nodeId;
   }
   def(globalThis, "__insertDomNode", insertNode);
+  def(globalThis, "__insertDomBefore", function (id, newNode, refNode) {
+    var cid = requireNodeArg(newNode, "insertBefore");
+    var refId = (refNode == null) ? -1 : nodeIdOf(refNode);
+    if (refNode != null && refId < 0) { throw new TypeError("Failed to execute 'insertBefore': parameter 2 is not of type 'Node'."); }
+    ensurePreInsertValid(id, cid, refId);
+    insertNode(id, cid, refId);
+    return newNode;
+  });
   def(globalThis, "__appendDomChild", function (id, child) {
     var cid = requireNodeArg(child, "appendChild");
     ensurePreInsertValid(id, cid, -1);
@@ -1476,11 +1484,6 @@
       return true;
     });
 
-    // A fragment can be upgraded by replacing its prototype. An own method would
-    // mask the upgraded prototype's appendChild implementation.
-    if (__nodeType(id) !== 11) {
-      def(el, "appendChild", function (child) { return __appendDomChild(id, child); });
-    }
     def(el, "removeChild", function (child) {
       var cid = nodeIdOf(child);
       // Lightweight frame documents are still Nodes even though they do not occupy an arena slot.
@@ -1494,15 +1497,6 @@
       return child;
     });
     def(el, "normalize", function () { normalizeNode(id); });
-    def(el, "insertBefore", function (newNode, refNode) {
-      if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertBefore': 2 arguments required."); }
-      var cid = requireNodeArg(newNode, "insertBefore");
-      var refId = (refNode == null) ? -1 : nodeIdOf(refNode);
-      if (refNode != null && refId < 0) { throw new TypeError("Failed to execute 'insertBefore': parameter 2 is not of type 'Node'."); }
-      ensurePreInsertValid(id, cid, refId);
-      insertNode(id, cid, refId);
-      return newNode;
-    });
     def(el, "replaceChild", function (newNode, oldNode) {
       var nid = requireNodeArg(newNode, "replaceChild"), oid = requireNodeArg(oldNode, "replaceChild");
       var pt = __nodeType(id);
