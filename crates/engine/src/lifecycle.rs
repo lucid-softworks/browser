@@ -685,6 +685,14 @@ impl Engine {
                 &intrinsic_sizes,
                 self.focused_node,
             );
+            if let Some(id) = self
+                .focused_node
+                .filter(|id| id.0 < d.len() && is_editable_text_field(d, *id))
+            {
+                if let Some(offset) = self.session.as_ref().and_then(|s| s.caret_offset(id)) {
+                    layout::position_control_caret(&mut root, d, id, offset, &measurer);
+                }
+            }
             // CSS px → device px: bake the backing scale into the box tree so every downstream
             // consumer keeps working in device px (the painter blits 1:1, hit-testing matches the
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
