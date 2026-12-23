@@ -6665,12 +6665,15 @@
           });
         })(__mk, __metricProps[__mk]);
       }
-      // offsetParent: simple stand-in — document.body for laid-out elements, null when detached.
+      // Resolve the same ancestor used for the layout offsets.
       var __opd = null;
       try { __opd = Object.getOwnPropertyDescriptor(el, "offsetParent"); } catch (eO) {}
       if (!(__opd && (__opd.get || __opd.set))) {
         Object.defineProperty(el, "offsetParent", {
-          get: function () { return __elemMetrics(this.__node) ? document.body : null; },
+          get: function () {
+            var metrics = __elemMetrics(this.__node);
+            return metrics && metrics.op >= 0 ? __nodeFor(metrics.op) : null;
+          },
           configurable: true, enumerable: true
         });
       }
