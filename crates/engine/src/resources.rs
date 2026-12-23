@@ -84,7 +84,6 @@ pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
         } else {
             resp.status_text.clone()
         };
-        let body_str = String::from_utf8_lossy(&resp.body);
         Some(build_response_envelope(
             ok,
             resp.status,
@@ -92,7 +91,7 @@ pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
             &resp.final_url,
             &resp.content_type,
             &resp.headers,
-            &body_str,
+            &resp.body,
         ))
     })
 }
@@ -255,6 +254,31 @@ pub(crate) fn json_escape(s: &str, out: &mut String) {
     }
 }
 
+pub(crate) fn append_base64(data: &[u8], out: &mut String) {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out.reserve(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(A[(n >> 18 & 63) as usize] as char);
+        out.push(A[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            A[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            A[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+}
+
 /// Build the JSON response envelope the JS `fetch()` parses into a `Response`. `headers` is the full
 /// response header block (lowercased names, combined values); it is emitted as a `headers` array of
 /// `[name, value]` pairs so the JS side can populate `Response.headers` / XHR `getResponseHeader`
@@ -266,7 +290,7 @@ pub(crate) fn build_response_envelope(
     url: &str,
     content_type: &str,
     headers: &[(String, String)],
-    body: &str,
+    body: &[u8],
 ) -> String {
     let mut s = String::with_capacity(body.len() + 256);
     s.push_str("{\"ok\":");
@@ -291,7 +315,14 @@ pub(crate) fn build_response_envelope(
         s.push(']');
     }
     s.push_str("],\"body\":\"");
-    json_escape(body, &mut s);
+    // Keep the text field for XHR and frame/script consumers. Fetch only needs
+    // a separate byte representation when UTF-8 decoding would lose data.
+    let text = String::from_utf8_lossy(body);
+    json_escape(&text, &mut s);
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        s.push_str("\",\"bodyBase64\":\"");
+        append_base64(body, &mut s);
+    }
     s.push_str("\"}");
     s
 }
@@ -1171,7 +1202,7 @@ fn data_response(method: &str, url: &str) -> Option<String> {
         url,
         &mime,
         &[],
-        &String::from_utf8_lossy(&bytes),
+        &bytes,
     ))
 }
 
