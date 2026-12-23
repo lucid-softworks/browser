@@ -495,8 +495,8 @@ pub(crate) fn build_replaced_or_control(
     // <img> / <canvas> / <svg>: a replaced box sized from CSS width/height and/or intrinsic dims.
     // <canvas> is a replaced element whose intrinsic size is its width/height attributes (default
     // 300x150); the engine rasterizes its display list into a bitmap and composites it like an img.
-    // Inline <svg>'s intrinsic size is seeded into `intrinsic_sizes` by the engine (width/height
-    // attrs, else its viewBox, else 300x150); the engine rasterizes the SVG subtree to a bitmap.
+    // Resolve inline SVG attributes during box construction so synchronous script layout
+    // sees live dimensions before the next engine render.
     if el.tag.eq_ignore_ascii_case("img")
         || el.tag.eq_ignore_ascii_case("canvas")
         || el.tag.eq_ignore_ascii_case("svg")
@@ -526,7 +526,11 @@ pub(crate) fn build_replaced_or_control(
                 .and_then(|v| v.trim().parse::<f32>().ok());
             Some((aw.unwrap_or(300.0).max(1.0), ah.unwrap_or(150.0).max(1.0)))
         } else {
-            intrinsic_sizes.get(&id).copied()
+            intrinsic_sizes.get(&id).copied().or_else(|| {
+                el.tag
+                    .eq_ignore_ascii_case("svg")
+                    .then(|| crate::svg::intrinsic_size(el))
+            })
         };
         // Presentational width/height HTML attributes on <img> set the used size (plain numbers →
         // CSS px). CSS still wins when present: only fill in a dimension the cascade left unset.
@@ -865,7 +869,12 @@ pub(crate) fn build_box(
             // Apply text-transform (inherited from the nearest element) to the rendered string so
             // the transformed text is what gets measured + painted.
             let transform = nearest_element_text_transform(doc, id, styles);
-            let transformed = apply_text_transform(&collapsed, transform);
+            let mut transformed = apply_text_transform(&collapsed, transform);
+            // Keep one pending separator for inline layout. Only a following item
+            // on the same line can consume it.
+            if text.ends_with(|c: char| c.is_ascii_whitespace()) {
+                transformed.push(' ');
+            }
             let tb = LayoutBox::new(BoxContent::Text(transformed), ps, Some(id));
             out.push(tb);
         }

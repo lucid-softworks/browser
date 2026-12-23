@@ -647,9 +647,6 @@ impl Engine {
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
-            // Inline <svg> is a replaced element too: its intrinsic size is its width/height attrs
-            // (or its viewBox w/h, else 300x150). The engine rasterizes the SVG subtree to a bitmap.
-            collect_svg_intrinsics(d, &mut intrinsic_sizes);
             let (computed, root_scheme_dark) =
                 style::cascade_with_root_scheme(d, styles, self.is_dark);
             let mut root = layout::layout_document(
@@ -996,14 +993,15 @@ impl Engine {
             .collect();
         let scroll_y_css = self.scroll_y * inv;
         let doc_height_css = cache.content_h * inv;
-        session.set_layout_rects(
-            list,
+        session.set_layout_rects(js::LayoutSnapshot {
+            rects: list,
             naturals,
-            inset_list,
-            margin_list,
+            insets: inset_list,
+            margins: margin_list,
             scroll_y_css,
             doc_height_css,
-        );
+            hit_regions: layout::HitRegions::from_layout(&cache.root, inv),
+        });
     }
 
     /// Pull CSSOM element scroll offsets from the live JS context and apply their delta to the

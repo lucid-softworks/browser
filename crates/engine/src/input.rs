@@ -94,6 +94,54 @@ impl Engine {
         Some(id)
     }
 
+    /// Scroll the innermost movable container under the pointer, chaining to the
+    /// viewport at its limits. Coordinates and delta are in device pixels.
+    pub fn scroll_at(&mut self, x: f32, y: f32, dy: f32) {
+        if !dy.is_finite() || dy == 0.0 {
+            return;
+        }
+        // Input can arrive in batches before the next paint.
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        let _host = self.js_context.enter();
+        let mut ids = Vec::new();
+        if let (Some(target), Some(cache), LoadState::Loaded { doc: Some(doc), .. }) = (
+            self.mouse_target(x, y),
+            self.layout_cache.as_ref(),
+            &self.state,
+        ) {
+            let mut cur = Some(target);
+            while let Some(id) = cur {
+                let node = doc.get(id);
+                if matches!(&node.data,dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("body") || el.tag.eq_ignore_ascii_case("html"))
+                {
+                    break;
+                }
+                if cache.styles.get(&id).is_some_and(|style| {
+                    style.overflow_scrollport
+                        && matches!(style.get_property("overflow-y").as_str(), "auto" | "scroll")
+                }) {
+                    ids.push(id.0);
+                }
+                cur = node.parent;
+            }
+        }
+        if let Some(session) = self.session.as_ref().filter(|_| !ids.is_empty()) {
+            let (moved, mut snapshot, lines) = session.scroll_elements(&ids, dy / self.scale);
+            if moved {
+                snapshot.prune_invalid();
+                if let LoadState::Loaded { doc, console, .. } = &mut self.state {
+                    *doc = Some(snapshot);
+                    console.extend(lines);
+                    self.layout_cache = None;
+                }
+                return;
+            }
+        }
+        self.scroll_by(dy);
+    }
+
     /// Dispatch a synthetic `click` (device pixel coords, viewport-relative) into the live page
     /// JS: hit-tests the cached layout for the deepest node, fires the page's `click` handlers
     /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated

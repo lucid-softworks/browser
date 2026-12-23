@@ -685,14 +685,7 @@ pub fn run_scripts(doc: dom::Document, base: &str) -> (dom::Document, Vec<String
 pub(crate) fn start_session(
     doc: dom::Document,
     base: &str,
-    initial_rects: Option<(
-        Vec<(usize, f32, f32, f32, f32)>,
-        Vec<(usize, f32, f32)>,
-        Vec<(usize, f32, f32, f32, f32)>,
-        Vec<(usize, f32, f32, f32, f32)>,
-        f32,
-        f32,
-    )>,
+    initial_rects: Option<js::LayoutSnapshot>,
 ) -> (Option<js::Session>, dom::Document, Vec<String>) {
     let mut notes: Vec<String> = Vec::new();
 

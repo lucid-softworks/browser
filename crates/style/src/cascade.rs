@@ -984,6 +984,31 @@ pub(crate) fn compute_element_style<'a>(
     ] {
         style.extra_properties.remove(property);
     }
+    // The SVG painter carries presentation paint (including gradients and
+    // none) down the subtree. A local attribute replaces inherited CSS paint
+    // before author rules and inline declarations are applied to this element.
+    if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
+        for property in ["fill", "stroke"] {
+            let Some(value) = el.attrs.get(property) else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty()
+                || value.eq_ignore_ascii_case("inherit")
+                || value.eq_ignore_ascii_case("unset")
+            {
+                continue;
+            }
+            if let Some(colors) = style.extra_colors.as_mut() {
+                colors.remove(property);
+            }
+            if property == "fill" {
+                style.svg_fill_current = false;
+            } else {
+                style.svg_stroke_current = false;
+            }
+        }
+    }
     if parent_hidden {
         style.display_none = true;
         style.display = Display::None;

@@ -29,6 +29,8 @@
 //! and `preserveAspectRatio` keywords other than the default uniform fit.
 
 use dom::{Document, NodeData, NodeId};
+pub(crate) use layout::svg::intrinsic_size;
+use layout::svg::{attr, parse_len, parse_numbers};
 use paint::{Color, GlyphRasterizer};
 
 use crate::canvas::parse_css_color_pub as parse_css_color;
@@ -452,46 +454,6 @@ fn parse_transform(s: &str) -> Affine {
         m = m.then(t);
     }
     m
-}
-
-/// Parse a whitespace/comma separated number list (used by transforms, points, viewBox).
-fn parse_numbers(s: &str) -> Vec<f32> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // skip separators
-        while i < bytes.len() && matches!(bytes[i], b' ' | b',' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        }
-        let start = i;
-        if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
-            i += 1;
-        }
-        let mut seen = false;
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-            i += 1;
-            seen = true;
-        }
-        // exponent
-        if seen && i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-            i += 1;
-            if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
-                i += 1;
-            }
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        if seen {
-            if let Ok(n) = s[start..i].parse::<f32>() {
-                out.push(n);
-            }
-        } else if i == start {
-            i += 1; // no progress; force advance past unknown byte
-        }
-    }
-    out
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -942,30 +904,11 @@ fn flatten_rect(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32, m: &Affine) ->
 // Attribute helpers.
 // ----------------------------------------------------------------------------------------------
 
-fn attr<'a>(el: &'a dom::ElementData, name: &str) -> Option<&'a str> {
-    if let Some(s) = el.attrs.get(name) {
-        return Some(s.as_str());
-    }
-    // SVG keeps camelCase attribute names (viewBox, gradientUnits, …) in their canonical case, but
-    // the rasterizer asks for them in lowercase; fall back to a case-insensitive match. SVG has no
-    // attributes that differ only by case, so this is unambiguous.
-    el.attrs
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
-}
-
 /// Number attribute (strips a trailing `px`); default `d`.
 fn num_attr(el: &dom::ElementData, name: &str, d: f32) -> f32 {
     attr(el, name)
         .map(|s| parse_len(s).unwrap_or(d))
         .unwrap_or(d)
-}
-
-fn parse_len(s: &str) -> Option<f32> {
-    let s = s.trim();
-    let s = s.strip_suffix("px").unwrap_or(s);
-    s.trim().parse::<f32>().ok()
 }
 
 /// Look up a presentation property: inline `style="..."` wins over the attribute of the same name.
@@ -1146,24 +1089,6 @@ fn apply_paint(
 // ----------------------------------------------------------------------------------------------
 // Recursive renderer over the SVG DOM subtree.
 // ----------------------------------------------------------------------------------------------
-
-/// Compute an inline `<svg>`'s intrinsic pixel size from `width`/`height` attrs, else the `viewBox`
-/// w/h, else the spec default 300×150. Returns `(w, h)` (both ≥ 1).
-pub fn intrinsic_size(el: &dom::ElementData) -> (f32, f32) {
-    let w = attr(el, "width").and_then(parse_len);
-    let h = attr(el, "height").and_then(parse_len);
-    if let (Some(w), Some(h)) = (w, h) {
-        return (w.max(1.0), h.max(1.0));
-    }
-    if let Some(vb) = attr(el, "viewbox").map(parse_numbers) {
-        if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
-            let vw = vb[2];
-            let vh = vb[3];
-            return (w.unwrap_or(vw).max(1.0), h.unwrap_or(vh).max(1.0));
-        }
-    }
-    (w.unwrap_or(300.0).max(1.0), h.unwrap_or(150.0).max(1.0))
-}
 
 /// Rasterize an inline `<svg>` DOM subtree into an RGBA [`DecodedImage`] of `out_w`×`out_h` device
 /// pixels (the box's content size). Walks the subtree directly; honors `viewBox`, transforms, and
