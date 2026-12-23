@@ -1868,6 +1868,24 @@ mod tests {
 
     // --- Form-widget rendering -----------------------------------------------------------------
 
+    #[test]
+    fn compat_mode_tracks_initial_doctype_only() {
+        for (markup, expected) in [
+            ("<p>no declaration", "BackCompat"),
+            ("<p>late<!doctype html>", "BackCompat"),
+            ("<!DOCTYPE other><!DOCTYPE html><p>duplicate", "BackCompat"),
+            (" <!-- comment --><!DOCTYPE HTML><p>modern", "CSS1Compat"),
+        ] {
+            let mut e = load_rendered(markup, "compat-mode.html", 320, 240);
+            assert_eq!(e.console_eval("document.compatMode"), expected, "{markup}");
+            assert_eq!(e.console_eval("if(document.doctype) document.removeChild(document.doctype); document.compatMode='changed'; document.compatMode"), expected);
+            assert_eq!(
+                e.console_eval("document.implementation.createHTMLDocument('').compatMode"),
+                "CSS1Compat"
+            );
+        }
+    }
+
     /// Load `html`, size the viewport, render, and return the engine (with a built layout cache).
     #[cfg(test)]
     fn load_rendered(html: &str, name: &str, w: u32, h: u32) -> Engine {

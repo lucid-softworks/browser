@@ -7859,7 +7859,10 @@
     try { Object.defineProperty(document, "charset", __csGetter); } catch (e) {}
     try { Object.defineProperty(document, "inputEncoding", __csGetter); } catch (e) {}
   }
-  if (!("compatMode" in document)) { document.compatMode = "CSS1Compat"; }
+  Object.defineProperty(document, "compatMode", {
+    get: function () { return __quirksMode() ? "BackCompat" : "CSS1Compat"; },
+    enumerable: true, configurable: true
+  });
   if (!("scrollingElement" in document)) { Object.defineProperty(document, "scrollingElement", { get: function () { try { return document.documentElement; } catch (e) { return null; } }, enumerable: true, configurable: true }); }
   if (typeof document.querySelectorAll === "function" && typeof document.querySelectorAll.call === "function") { /* present */ }
 
