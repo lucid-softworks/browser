@@ -103,7 +103,66 @@ pub(crate) fn resolve_block_margins(
         distribute_auto_margins(&mut margin, margin_auto, free);
         boxx.dimensions.margin = margin;
     }
-    boxx.used_margins = Some([margin.top, margin.right, margin.bottom, margin.left]);
+    // Collapsing changes the spacing in the box tree, not the CSSOM margins.
+    let vertical = style_of(boxx, styles)
+        .map(|cs| (cs.margin.top, cs.margin.bottom))
+        .unwrap_or((margin.top, margin.bottom));
+    boxx.used_margins = Some([vertical.0, margin.right, vertical.1, margin.left]);
+}
+
+/// Fold adjoining positive margins while building boxes bottom-up. This lets
+/// a first child's margin pass through several ancestors before sibling layout.
+pub(crate) fn collapse_block_edges(
+    parent: &mut LayoutBox,
+    cs: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    if cs.display != style::Display::Block
+        || cs.overflow_scrollport
+        || cs.column_count.is_some()
+        || cs.contain_height
+        || cs.contain_width
+        || cs.float != style::Float::None
+        || is_out_of_flow(parent, styles)
+    {
+        return;
+    }
+    let in_flow = |child: &&mut LayoutBox| {
+        !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+    };
+    let adjoining = |child: &&mut LayoutBox| {
+        matches!(child.content, BoxContent::Block)
+            && clear_of(child, styles) == style::Clear::None
+            && !child_is_inline_level(child, styles)
+    };
+    let fold = |outer: &mut f32, inner: &mut f32| {
+        if *outer >= 0. && *inner > 0. {
+            *outer = outer.max(*inner);
+            *inner = 0.;
+        }
+    };
+    let d = &mut parent.dimensions;
+    if d.border.top == 0. && d.padding.top == 0. {
+        if let Some(child) = parent.children.iter_mut().find(in_flow).filter(adjoining) {
+            fold(&mut d.margin.top, &mut child.dimensions.margin.top);
+        }
+    }
+    if d.border.bottom == 0.
+        && d.padding.bottom == 0.
+        && cs.height.is_none()
+        && cs.height_pct.is_none()
+        && cs.min_height.is_none()
+    {
+        if let Some(child) = parent
+            .children
+            .iter_mut()
+            .rev()
+            .find(in_flow)
+            .filter(adjoining)
+        {
+            fold(&mut d.margin.bottom, &mut child.dimensions.margin.bottom);
+        }
+    }
 }
 
 pub(crate) fn layout_block(

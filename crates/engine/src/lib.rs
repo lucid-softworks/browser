@@ -1877,7 +1877,7 @@ mod tests {
                 "<style>h1 { margin-block-start: 14px !important }</style><h1>First</h1>",
                 "22",
             ),
-            ("<!doctype html><h1>First</h1>", "29"),
+            ("<!doctype html><h1>First</h1>", "21"),
             ("<div style='height:10px'></div><h1>Second</h1>", "39"),
             ("<body style='padding-top:5px'><h1>First</h1>", "34"),
         ] {
@@ -1912,6 +1912,23 @@ mod tests {
                 expected,
                 "{markup}"
             );
+        }
+    }
+
+    #[test]
+    fn standards_block_edges_collapse_through_nested_containers() {
+        for (style, expected) in [
+            ("", "24,24,24,20,20,24px"),
+            ("padding:2px", "8,8,34,84,84,24px"),
+            ("border:2px solid", "8,8,34,84,84,24px"),
+            ("overflow:hidden", "8,8,32,80,80,24px"),
+        ] {
+            let html = format!("<!doctype html><header style='{style}'><div style='margin:24px 0 36px;height:20px'></div></header>");
+            let mut e = load_rendered(&html, "standards-edges.html", 320, 200);
+            assert_eq!(e.console_eval(r#"(() => {
+                const [body, header, div] = Array.from(document.querySelectorAll('body,header,div'), el => el.getBoundingClientRect());
+                return [body.y,header.y,div.y,body.height,header.height,getComputedStyle(document.querySelector('div')).marginTop].join();
+            })()"#), expected, "{style}");
         }
     }
 
