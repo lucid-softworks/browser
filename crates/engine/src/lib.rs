@@ -1892,6 +1892,26 @@ mod tests {
     }
 
     #[test]
+    fn quirks_body_fills_remaining_viewport_without_clipping_content() {
+        for (markup, expected) in [
+            ("<div style='height:20px'></div>", "184"),
+            ("<ul><li>item</li></ul>", "176"),
+            ("<body style='padding:5px;border:2px solid'>text", "184"),
+            ("<body style='height:42px'>text", "42"),
+            ("<body style='max-height:50px'>text", "50"),
+            ("<div style='height:300px'></div>", "300"),
+            ("<!doctype html><div style='height:20px'></div>", "20"),
+        ] {
+            let mut e = load_rendered(markup, "quirks-body-height.html", 320, 200);
+            assert_eq!(
+                e.console_eval("document.body.getBoundingClientRect().height"),
+                expected,
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
     fn compat_mode_tracks_initial_doctype_only() {
         for (markup, expected) in [
             ("<p>no declaration", "BackCompat"),
