@@ -702,6 +702,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
         state.bump_dom_version(); // invalidate getComputedStyle cache
+        state.note_document_names(child);
         let old_parent = {
             let mut d = state.doc.borrow_mut();
             let old_parent = d.get(child).parent;
@@ -747,6 +748,7 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
         state.bump_dom_version(); // invalidate getComputedStyle cache
+        state.note_document_names(child);
         let old_parent = {
             let mut d = state.doc.borrow_mut();
             let old_parent = d.get(child).parent;
@@ -793,6 +795,7 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
         state.bump_dom_version(); // invalidate getComputedStyle cache
+        state.note_document_names(child);
         let removed = {
             let mut d = state.doc.borrow_mut();
             let was_child = d.get(parent).children.contains(&child);
@@ -1301,6 +1304,7 @@ pub(crate) fn prim_set_text_content(scope: &mut Ctx, args: NativeArgs, _rv: &mut
             None
         };
         crate::iframe::detach_subtree(scope, n, false);
+        state.note_document_names(n);
         set_text_content(&mut state.doc.borrow_mut(), n, &text);
         if let Some((_, old)) = char_old {
             state.record_mutation(MutationRec {
@@ -1345,7 +1349,9 @@ pub(crate) fn prim_set_inner_html(scope: &mut Ctx, args: NativeArgs, _rv: &mut N
     if let Some(n) = node {
         crate::iframe::detach_subtree(scope, n, false);
         state.bump_dom_version(); // invalidate getComputedStyle cache (subtree replaced)
+        state.note_document_names(n);
         set_inner_html(&mut state.doc.borrow_mut(), n, &html);
+        state.note_document_names(n);
     }
 }
 
@@ -1360,6 +1366,9 @@ pub(crate) fn prim_parse_html_sections(scope: &mut Ctx, args: NativeArgs, _rv: &
     let state = host_state(scope);
     state.bump_dom_version();
     parse_html_into_sections(&mut state.doc.borrow_mut(), head, body, &html);
+    for section in [head, body].into_iter().flatten() {
+        state.note_document_names(section);
+    }
 }
 
 /// `__innerText(id) -> string` — the `innerText`/`outerText` getter (rendered-text algorithm).
@@ -1389,6 +1398,7 @@ pub(crate) fn prim_set_inner_text(scope: &mut Ctx, args: NativeArgs, _rv: &mut N
             return;
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache (subtree replaced)
+        state.note_document_names(n);
         inner_text::set_inner_text(&mut state.doc.borrow_mut(), n, &text);
     }
 }
@@ -1404,6 +1414,7 @@ pub(crate) fn prim_set_outer_text(scope: &mut Ctx, args: NativeArgs, rv: &mut Na
         Some(n) if !inner_text::is_html_element(&state.doc.borrow(), n) => true,
         Some(n) => {
             state.bump_dom_version();
+            state.note_document_names(n);
             inner_text::set_outer_text(&mut state.doc.borrow_mut(), n, &text)
         }
         None => false,
@@ -1420,6 +1431,16 @@ pub(crate) fn prim_get_element_by_id(scope: &mut Ctx, args: NativeArgs, rv: &mut
         find_by_id(&d, d.root(), &id)
     };
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
+}
+
+fn prim_element_matches(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
+    let node = arg_node(scope, &args, 0);
+    let selectors = arg_str(scope, &args, 1);
+    let state = host_state(scope);
+    match node.and_then(|id| style::element_matches(&state.doc.borrow(), id, &selectors)) {
+        Some(matched) => rv.set_bool(matched),
+        None => rv.set_null(),
+    }
 }
 
 /// `__querySelectorAll(sel) -> [id...]`
@@ -1762,7 +1783,9 @@ pub(crate) fn prim_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRetur
 pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let method = arg_str(scope, &args, 0);
     let raw = arg_str(scope, &args, 1);
-    let body = arg_str(scope, &args, 2);
+    let body = scope
+        .typed_array_bytes(&args.get(2))
+        .unwrap_or_else(|| arg_str(scope, &args, 2).into_bytes());
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
@@ -1801,7 +1824,9 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
 pub(crate) fn prim_start_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let method = arg_str(scope, &args, 0);
     let raw = arg_str(scope, &args, 1);
-    let body = arg_str(scope, &args, 2);
+    let body = scope
+        .typed_array_bytes(&args.get(2))
+        .unwrap_or_else(|| arg_str(scope, &args, 2).into_bytes());
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
@@ -2121,6 +2146,13 @@ fn prim_monotonic_now(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn)
     rv.set(Value::Num(elapsed));
 }
 
+/// `__documentNamesVersion()` — see `HostState::document_names_version`.
+fn prim_document_names_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
+    rv.set(Value::Num(
+        host_state(scope).document_names_version.get() as f64
+    ));
+}
+
 fn prim_dom_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     rv.set(Value::Num(host_state(scope).dom_version.get() as f64));
 }
@@ -2211,6 +2243,12 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__cachedNodeIds", prim_cached_node_ids);
     set_fn(scope, global, "__monotonicNow", prim_monotonic_now);
     set_fn(scope, global, "__domVersion", prim_dom_version);
+    set_fn(
+        scope,
+        global,
+        "__documentNamesVersion",
+        prim_document_names_version,
+    );
     set_fn(scope, global, "__inputValue", prim_input_value);
     set_fn(scope, global, "__setInputValue", prim_set_input_value);
     if scope
@@ -2334,6 +2372,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__setInnerText", prim_set_inner_text);
     set_fn(scope, global, "__setOuterText", prim_set_outer_text);
     set_fn(scope, global, "__getElementById", prim_get_element_by_id);
+    set_fn(scope, global, "__elementMatches", prim_element_matches);
     set_fn(scope, global, "__querySelectorAll", prim_query_selector_all);
     set_fn(
         scope,

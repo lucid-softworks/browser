@@ -795,6 +795,9 @@
   // The type of a member's receiver. Not __nodeType(nodeOf(self)): a template's content is a fragment
   // whose id here is the template's.
   function typeOf(self) { nodeOf(self); return stateOf(self).type; }
+  function requireArgs(args, required) {
+    if (args.length < required) { throw new TypeError("Missing required argument"); }
+  }
   // localNodeOf for the methods that insert children. Nodes kept outside the arena (Attr) have none.
   function parentOf(self) {
     if (self && typeof self.__node !== "number" && typeof self.nodeType === "number") {
@@ -1133,16 +1136,18 @@
       do { key = qualifiedName + "\uE000" + (++state.serial); } while (__getAttr(id, key) != null);
       return key;
     }
-    def(attributeMixin, "getAttribute", function (name) {
+    def(attributeMixin, "getAttribute", function getAttribute(name) {
       var el = this, id = nodeOf(this, ELEMENT | PI);
+      requireArgs(arguments, 1);
       // HTML elements ASCII-lowercase the qualified name before matching (stored lowercased).
       var nm = String(name);
       if (elIsHtml(id)) { nm = asciiLower(nm); }
       var key = attrKeyByQualifiedName(el, nm);
       return key == null ? null : __getAttr(id, key);
     });
-    def(attributeMixin, "setAttribute", function (name, value) {
+    def(attributeMixin, "setAttribute", function setAttribute(name, value) {
       var el = this, id = nodeOf(this, ELEMENT | PI);
+      requireArgs(arguments, 2);
       var nm = String(name);
       // "validate" the qualified name: reject the empty string and any name containing whitespace
       // or '>' (matching the lenient Name production browsers/WPT accept).
@@ -1167,8 +1172,9 @@
       if (typeof globalThis.__aomNoteAttrChange === "function") { globalThis.__aomNoteAttrChange(el, nm); }
       if (typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, newVal); }
     });
-    def(attributeMixin, "removeAttribute", function (name) {
+    def(attributeMixin, "removeAttribute", function removeAttribute(name) {
       var el = this, id = nodeOf(this, ELEMENT | PI);
+      requireArgs(arguments, 1);
       var nm = String(name);
       if (elIsHtml(id)) { nm = asciiLower(nm); }
       var key = attrKeyByQualifiedName(el, nm);
@@ -1179,8 +1185,9 @@
       // Only a real removal is a mutation; removing an absent attribute is a no-op (oldValue null).
       if (ceOld != null && typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, null); }
     });
-    def(attributeMixin, "hasAttribute", function (name) {
+    def(attributeMixin, "hasAttribute", function hasAttribute(name) {
       var el = this, id = nodeOf(this, ELEMENT | PI);
+      requireArgs(arguments, 1);
       var nm = String(name);
       if (elIsHtml(id)) { nm = asciiLower(nm); }
       return attrKeyByQualifiedName(el, nm) != null;
@@ -1607,14 +1614,6 @@
       return el.insertAdjacentElement(position, t);
     });
 
-    def(nodeProto, "contains", function (other) {
-      var id = nodeOf(this);
-      if (!other || typeof other.__node !== "number") { return false; }
-      var cur = other.__node;
-      while (cur >= 0) { if (cur === id) { return true; } cur = __parent(cur); }
-      return false;
-    });
-
     def(nodeProto, "compareDocumentPosition", function (other) {
       var id = nodeOf(this);
       if (!other || typeof other.__node !== "number") {
@@ -1623,12 +1622,6 @@
       return __cmpDocPos(id, other.__node);
     });
 
-    def(parentNodeMixin, "querySelector", function (sel) { var id = nodeOf(this, ELEMENT | FRAGMENT); var r = treeScoped(__querySelectorAllWithin(id, String(sel)), id); return r.length ? wrap(r[0]) : null; });
-    def(parentNodeMixin, "querySelectorAll", function (sel) {
-      var id = nodeOf(this, ELEMENT | FRAGMENT);
-      var ids = treeScoped(__querySelectorAllWithin(id, String(sel)), id);
-      return globalThis.__makeNodeList(function () { return ids.map(wrap); }, false);
-    });
     def(elementProto, "getElementsByTagName", function (tag) {
       var id = nodeOf(this, ELEMENT);
       var qn = String(tag);
@@ -1660,13 +1653,6 @@
       });
     });
 
-    def(elementProto, "matches", function (sel) {
-      var id = nodeOf(this, ELEMENT);
-      // An element matches `sel` if it appears in the document-wide result set.
-      var r = __querySelectorAll(String(sel));
-      for (var i = 0; i < r.length; i++) { if (r[i] === id) { return true; } }
-      return false;
-    });
     def(elementProto, "closest", function (sel) {
       var id = nodeOf(this, ELEMENT);
       var cur = id;
@@ -1861,6 +1847,25 @@
   def(document, "getElementsByClassName", function (cls) {
     var classNames = String(cls);
     return globalThis.__makeHTMLCollection(function () { return treeScoped(__getElementsByClassName(classNames), 0).map(wrap); });
+  });
+  def(globalThis, "__installSubtreeQueries", function (proto, type) {
+    function query(root, args) {
+      if (!root || typeof root.__node !== "number" || __nodeType(root.__node) !== type) {
+        throw new TypeError("Illegal invocation");
+      }
+      if (!args.length) { throw new TypeError("Missing required selector argument"); }
+      // Template contents have a fragment identity but store children on the template.
+      var id = type === 11 && typeof root.__templateSource === "number" ? root.__templateSource : root.__node;
+      return treeScoped(__querySelectorAllWithin(id, String(args[0])), id);
+    }
+    def(proto, "querySelector", function querySelector(sel) {
+      var ids = query(this, arguments);
+      return ids.length ? wrap(ids[0]) : null;
+    });
+    def(proto, "querySelectorAll", function querySelectorAll(sel) {
+      var ids = query(this, arguments);
+      return globalThis.__makeNodeList(function () { return ids.map(wrap); }, false);
+    });
   });
   // Shadow roots share the layout arena, but DOM queries stop at their boundary.
   function treeScoped(ids, scope) {
@@ -2300,7 +2305,13 @@
 
   var documentNamedCache = Object.create(null);
   var documentNamedInstalled = Object.create(null);
+  var documentNamesVersion = -1;
   def(globalThis, "__documentNamedInvalidate", function () {
+    // Only named iframe, embed, form, img and object elements matter here. The arena counts the
+    // changes that involve one, so every other change skips this scan of the whole document.
+    var version = __documentNamesVersion();
+    if (version === documentNamesVersion) { return; }
+    documentNamesVersion = version;
     documentNamedCache = Object.create(null);
     for (var name in documentNamedInstalled) {
       try {

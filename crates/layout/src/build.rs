@@ -969,6 +969,25 @@ pub(crate) fn build_box(
             };
             // Assemble this element's box after recursion unwinds.
             let mut ps = paint_style_of(cs);
+            // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
+            // propagated overflow again at a short root/body would cut off overlays
+            // and exclude them from pointer hit testing.
+            if ps.clips_overflow {
+                let at_root = node.parent == Some(doc.root());
+                let propagated_body = el.tag.eq_ignore_ascii_case("body")
+                    && node.parent.is_some_and(|parent| {
+                        let root = doc.get(parent);
+                        root.parent == Some(doc.root())
+                            && matches!(&root.data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("html"))
+                            && styles.get(&parent).is_some_and(|s| s.get_property("overflow") == "visible")
+                            && root.children.iter().find(|&&child| {
+                                matches!(&doc.get(child).data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("body"))
+                            }) == Some(&id)
+                    });
+                if at_root || propagated_body {
+                    ps.clips_overflow = false;
+                }
+            }
             ps.is_button = el.tag.eq_ignore_ascii_case("button");
             ps.is_legend = el.tag.eq_ignore_ascii_case("legend");
             let mut bx = LayoutBox::new(content, ps, Some(id));
