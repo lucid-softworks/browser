@@ -1436,6 +1436,32 @@ mod tests {
     }
 
     #[test]
+    fn svg_local_paint_overrides_inherited_css_but_yields_to_author_rules() {
+        let e = load_rendered(
+            r##"<style>body{margin:0;fill:currentColor;stroke:blue;color:black}
+            .override{fill:lime;stroke:none}</style>
+            <svg width="100" height="30" viewBox="0 0 100 30">
+              <g fill="#ff0033" stroke="none">
+                <rect width="40" height="30"/>
+                <path fill="white" d="M10 5H30V25H10Z"/>
+              </g>
+              <rect class="override" x="40" width="20" height="30" fill="red"/>
+              <rect x="60" width="20" height="30" fill="none" stroke="red" stroke-width="6"/>
+              <rect x="80" width="20" height="30"/>
+            </svg>"##,
+            "browser_svg_paint_inheritance.html",
+            160,
+            80,
+        );
+        assert_eq!(px_at(&e, 5, 15), (255, 0, 51));
+        assert_eq!(px_at(&e, 20, 15), (255, 255, 255));
+        assert_eq!(px_at(&e, 50, 15), (0, 255, 0));
+        assert_eq!(px_at(&e, 61, 15), (255, 0, 0));
+        assert_eq!(px_at(&e, 70, 15), (255, 255, 255));
+        assert_eq!(px_at(&e, 90, 15), (0, 0, 0));
+    }
+
+    #[test]
     fn translucent_background_blends_without_dimming_children() {
         let html = r#"<html><body style="margin:0;background:white">
           <div style="width:100px;height:80px;background:rgba(0,0,0,.1)">
