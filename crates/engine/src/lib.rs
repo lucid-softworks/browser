@@ -3585,6 +3585,29 @@ mod tests {
     }
 
     #[test]
+    fn normal_line_height_uses_font_metrics() {
+        use layout::TextMeasurer;
+        let font = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let faces = HashMap::from([("inter".to_string(), font.clone())]);
+        let system = SystemFont::load().unwrap_or_else(|| font.clone());
+        let m = FontMeasurer {
+            font: &system,
+            faces: &faces,
+        };
+        assert_eq!(m.line_height(16., Some("Inter")), 19.);
+        for px in [16., 32.] {
+            assert_eq!(
+                m.line_height(px, Some("missing, 'Inter'")),
+                font.normal_line_height(px)
+            );
+            assert_eq!(m.line_height(px, None), system.normal_line_height(px));
+        }
+    }
+
+    #[test]
     fn font_measurer_bold_is_wider() {
         // FontMeasurer needs a real font; skip gracefully when none is present.
         use layout::TextMeasurer;
@@ -3597,7 +3620,7 @@ mod tests {
             let plain = m.text_width("abc", 16.0, 400., None);
             let bold = m.text_width("abc", 16.0, 700., None);
             assert!(bold > plain, "bold {bold} should exceed plain {plain}");
-            assert_eq!(m.line_height(10.0, None), 13.0);
+            assert_eq!(m.line_height(10.0, None), font.normal_line_height(10.));
         }
     }
 

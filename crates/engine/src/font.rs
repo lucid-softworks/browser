@@ -184,25 +184,20 @@ pub(crate) struct Fonts<'a> {
 }
 
 impl<'a> Fonts<'a> {
+    pub(crate) fn web_face(&self, family: Option<&str>) -> Option<&'a SystemFont> {
+        family?.split(',').find_map(|fam| {
+            let name = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+            self.faces.get(&name)
+        })
+    }
+
     /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
     /// names a loaded `@font-face` web font, else the system font.
     pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
-        if let Some(list) = family {
-            for fam in list.split(',') {
-                let name = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-                if let Some(face) = self.faces.get(&name) {
-                    return RunFont {
-                        fallback: face,
-                        web: Some(face),
-                        coords: Default::default(),
-                        weight,
-                    };
-                }
-            }
-        }
+        let web = self.web_face(family);
         RunFont {
-            fallback: self.system,
-            web: None,
+            fallback: web.map_or(self.system, |face| face as &dyn GlyphRasterizer),
+            web,
             coords: Default::default(),
             weight,
         }
@@ -210,6 +205,18 @@ impl<'a> Fonts<'a> {
 }
 
 impl SystemFont {
+    pub(crate) fn normal_line_height(&self, px: f32) -> f32 {
+        // Use the face's ascent, descent and line gap. Keep the previous fallback
+        // for fonts without usable horizontal metrics.
+        self.font
+            .base
+            .horizontal_line_metrics(px)
+            .map(|metrics| metrics.new_line_size)
+            .filter(|height| height.is_finite() && *height > 0.)
+            .map(|height| height.round().max(1.))
+            .unwrap_or(px * 1.3)
+    }
+
     /// Load the first available system font. Returns `None` if none could be read/parsed.
     pub fn load() -> Option<Self> {
         for path in FONT_CANDIDATES {
