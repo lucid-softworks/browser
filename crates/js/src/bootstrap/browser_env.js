@@ -12410,12 +12410,12 @@
       this.method = String(init.method || (fromReq && input.method) || "GET").toUpperCase();
       this.headers = new globalThis.Headers(init.headers || (fromReq ? input.headers : null) || {});
       this.body = init.body !== undefined ? init.body : (fromReq ? input.body : null);
-      this.credentials = init.credentials || "same-origin";
-      this.mode = init.mode || "cors";
-      this.cache = init.cache || "default";
-      this.redirect = init.redirect || "follow";
-      this.referrer = init.referrer || "about:client";
-      this.signal = init.signal || (fromReq ? input.signal : null) || null;
+      this.credentials = init.credentials || (fromReq && input.credentials) || "same-origin";
+      this.mode = init.mode || (fromReq && input.mode) || "cors";
+      this.cache = init.cache || (fromReq && input.cache) || "default";
+      this.redirect = init.redirect || (fromReq && input.redirect) || "follow";
+      this.referrer = init.referrer !== undefined ? init.referrer : (fromReq ? input.referrer : "about:client");
+      this.signal = init.signal !== undefined ? init.signal : (fromReq ? input.signal : null);
       this.__isRequest = true;
     };
     RequestCtor.prototype.clone = function () { return new globalThis.Request(this.url, this); };
@@ -14252,6 +14252,15 @@
   if (typeof globalThis.fetch !== "function") {
     def(globalThis, "fetch", function (input, init) {
       init = init || {};
+      // Resolve RequestInit overrides once, before both service worker interception
+      // and the network path. A Request carries more than its URL.
+      if (input && input.__isRequest) {
+        try { init = new RequestCtor(input, init); }
+        catch (error) { return Promise.reject(error); }
+        if ((init.method === "GET" || init.method === "HEAD") && init.body != null) {
+          return Promise.reject(new TypeError("GET and HEAD requests cannot have a body"));
+        }
+      }
       var url;
       try { url = (input && input.url) ? String(input.url) : String(input); }
       catch (e) { url = String(input); }
