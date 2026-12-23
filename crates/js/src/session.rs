@@ -482,6 +482,27 @@ impl Session {
         (doc, console)
     }
 
+    /// Deliver the navigation loader's results in one turn. An earlier handler
+    /// can detach, disable or retarget a later link before its event.
+    pub fn stylesheet_events(
+        &self,
+        events: &[(usize, String, bool)],
+    ) -> (dom::Document, Vec<String>) {
+        let entries = events
+            .iter()
+            .map(|(id, href, ok)| format!("[{id},{},{ok}]", js_string_literal(href)))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.eval_interact(format!(r#"
+            for (const [id, href, ok] of [{entries}]) {{
+                const link = __canonNode(__wrapNode(id));
+                if (link && document.documentElement.contains(link) && !link.disabled &&
+                    link.getAttribute('href') === href && /(?:^|\s)stylesheet(?:\s|$)/i.test(link.getAttribute('rel'))) {{
+                    link.dispatchEvent(new Event(ok ? 'load' : 'error'));
+                }}
+            }}"#))
+    }
+
     /// Active end of a text control's selection, in UTF-16 code units.
     /// Inspect the existing wrapper without running another event-loop turn.
     pub fn caret_offset(&self, id: dom::NodeId) -> Option<usize> {

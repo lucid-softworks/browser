@@ -396,15 +396,24 @@ impl Engine {
 
                 // Collect stylesheets AFTER scripts run (runtime-injected CSS is included), and
                 // images after that (script-inserted/mutated `src` are seen). Reuse CSS fetched for font discovery.
+                let mut links = Vec::new();
                 let styles = match &doc {
                     Some(d) => {
-                        let (s, style_console) =
-                            navigation_css.collect(collect_style_sources(d, &base), &base);
+                        let (s, style_console) = navigation_css.collect(
+                            style_sources_with_links(d, &base, |id, href, url| {
+                                links.push((id.0, href.to_owned(), url.to_owned()))
+                            }),
+                            &base,
+                        );
                         console.extend(style_console);
                         s
                     }
                     None => Vec::new(),
                 };
+                let events: Vec<_> = links
+                    .into_iter()
+                    .map(|(id, href, url)| (id, href, navigation_css.fetched(&url)))
+                    .collect();
                 drop(navigation_css);
                 let images = match &doc {
                     Some(d) => collect_images(d, &base, &mut console),
@@ -438,6 +447,16 @@ impl Engine {
                     // Compose background-image bitmaps now so the first paint shows them (render's
                     // own ensure_layout sees a valid cache and won't recompose them).
                     self.update_bg_image_bitmaps();
+                }
+                // The sheet is now applied and handlers can measure the updated layout.
+                if let Some(session) = self.session.as_ref().filter(|_| !events.is_empty()) {
+                    let (mut snapshot, lines) = session.stylesheet_events(&events);
+                    snapshot.prune_invalid();
+                    if let LoadState::Loaded { doc, console, .. } = &mut self.state {
+                        *doc = Some(snapshot);
+                        console.extend(lines);
+                        self.layout_cache = None;
+                    }
                 }
                 // Fire the initial IntersectionObserver/ResizeObserver observations.
                 self.deliver_observations();

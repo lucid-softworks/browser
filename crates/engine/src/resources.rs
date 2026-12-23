@@ -429,7 +429,21 @@ pub(crate) fn raw_text_content(doc: &dom::Document, id: dom::NodeId) -> String {
 }
 
 pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource> {
-    fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<StyleSource>) {
+    style_sources_with_links(doc, base, |_, _, _| {})
+}
+
+pub(crate) fn style_sources_with_links(
+    doc: &dom::Document,
+    base: &str,
+    mut link: impl FnMut(dom::NodeId, &str, &str),
+) -> Vec<StyleSource> {
+    fn walk(
+        doc: &dom::Document,
+        id: dom::NodeId,
+        base: &str,
+        out: &mut Vec<StyleSource>,
+        link: &mut impl FnMut(dom::NodeId, &str, &str),
+    ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             match e.tag.as_str() {
                 "style" => {
@@ -444,6 +458,12 @@ pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource
                     if is_sheet {
                         if let Some(href) = e.attrs.get("href") {
                             if let Some(abs) = resolve_url(base, href) {
+                                if !e.attrs.contains_key("disabled")
+                                    && !abs.starts_with("data:")
+                                    && !href.trim().is_empty()
+                                {
+                                    link(id, href, &abs);
+                                }
                                 out.push(StyleSource::External(abs));
                             }
                         }
@@ -454,11 +474,11 @@ pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource
             }
         }
         for &child in &doc.get(id).children {
-            walk(doc, child, base, out);
+            walk(doc, child, base, out, link);
         }
     }
     let mut out = Vec::new();
-    walk(doc, doc.root(), base, &mut out);
+    walk(doc, doc.root(), base, &mut out, &mut link);
     out
 }
 
@@ -479,6 +499,10 @@ pub(crate) struct NavigationCss {
 }
 
 impl NavigationCss {
+    pub(crate) fn fetched(&self, url: &str) -> bool {
+        self.bodies.contains_key(url)
+    }
+
     pub(crate) fn collect(
         &mut self,
         sources: Vec<StyleSource>,
