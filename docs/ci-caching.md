@@ -1,23 +1,18 @@
 # CI build caches
 
-Desktop tests and packaging run in parallel, with separate caches per job, OS and
-architecture. Restoring an archive still runs Cargo, the tests and the packaging checks.
+The Desktop workflow runs only tests on PRs. When packaging runs alongside tests,
+each job uses a separate cache per OS and architecture.
 
 ## macOS desktop
 
 [Rust Cache](https://github.com/Swatinem/rust-cache) restores Cargo downloads and compiled
 dependencies directly into Cargo's directories. This avoids wrapping every compiler invocation
 and archiving large test binaries. A PR can populate a missing cache for later pushes to that
-PR. The two macOS architectures each have separate caches for tests, PR installers and
-fully optimized installers.
+PR. Test caches from `main` can serve other PRs.
 
 Cargo fetches Lumen from the release tag in [the JS crate](../crates/js/Cargo.toml).
 Rust Cache handles it alongside other Git dependencies. Cargo checks the locked
 revision, enabled features and compiler settings before reusing compiled artifacts.
-
-Test caches from `main` can serve other PRs. The lighter macOS installer profile runs
-only on PRs, so the first installer build on a new PR starts cold. Subsequent pushes to
-that PR can reuse the saved dependencies.
 
 ## Linux and Windows
 

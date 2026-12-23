@@ -67,7 +67,7 @@ containers, and CI can still run the headless tools below when a Vulkan adapter 
 To test without installing Rust, download a build from
 [Desktop Actions on main](https://github.com/lucid-softworks/browser/actions/workflows/desktop.yml?query=branch%3Amain):
 
-1. Open the newest successful **push to main** run. PR runs contain unmerged code.
+1. Open the newest successful **push to main** run.
 2. Under **Artifacts**, download `browser-macos-arm64` for an Apple Silicon Mac
    (M1 or later), or `browser-macos-x86_64` for an Intel Mac. GitHub requires you to sign in
    to download Actions artifacts. Both require macOS 13 or newer.
@@ -108,19 +108,16 @@ Omit this flag during ordinary interactive browsing so the UI never waits for a 
 
 ## Validation and scope
 
-`.github/workflows/desktop.yml` checks, tests, and builds the desktop package on Windows,
-Linux, Apple Silicon macOS, and Intel macOS. It runs on PRs that change workspace or packaging inputs,
-every push to `main`, version tags and manual dispatch.
-Workspace tests and release packaging run in parallel on each platform.
+`.github/workflows/desktop.yml` runs workspace tests on Windows, Linux, Apple Silicon macOS,
+and Intel macOS for PRs that change workspace inputs or the workflow itself. PR runs do
+not produce desktop packages. To build a package before merging, manually run the Desktop
+workflow on the branch.
+
+On pushes to `main`, tagged releases and manual runs, packaging runs alongside tests on
+each platform using the release profile with optimization level 3 and thin LTO.
 Check both jobs before using a build, since an artifact can be uploaded while tests are still
 running. macOS jobs create and verify an app bundle and a drag-to-Applications
 DMG. Windows and Linux jobs upload portable executables.
-
-macOS PR installers use the release profile without link-time optimization. The workspace
-and Lumen use optimization level 1. Other dependencies, including the graphics and image
-libraries, use level 0 to reduce compilation time. These previews can be larger and slower.
-Use a manual build of the same commit for performance measurements.
-Manual, main and tagged builds retain optimization level 3 and thin LTO.
 
 These build checks do not replace manual checks of windowing, GPU drivers, input methods, and display scaling on each
 OS. macOS packaging verifies the executable architecture, bundle metadata, ad-hoc signature,
