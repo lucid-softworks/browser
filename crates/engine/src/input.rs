@@ -180,6 +180,7 @@ impl Engine {
         let Some(node) = self.mouse_target(x, y) else {
             return false;
         };
+        self.sync_script_focus();
         let session = match &self.session {
             Some(s) => s,
             None => return false,
@@ -193,7 +194,15 @@ impl Engine {
         // New text focus: the nearest ancestor-or-self of the hit node that is an editable text
         // field (text-like <input> / <textarea>), else clear focus. Computed against the new
         // snapshot so the node ids are valid in the doc we're about to store.
-        let new_focus = editable_text_ancestor(&snapshot, node);
+        // A click handler can move focus itself. Its events have already run.
+        let script_focus = self.js_context.focus_id().map(dom::NodeId);
+        let new_focus = if script_focus != self.focused_node {
+            self.focused_node = script_focus;
+            self.focus_value = script_focus.and_then(|id| node_value(&snapshot, id));
+            script_focus
+        } else {
+            editable_text_ancestor(&snapshot, node)
+        };
         js::set_interaction_state(self.hovered_node.map(|n| n.0), new_focus.map(|n| n.0));
         let session = self.session.as_ref().unwrap();
 
@@ -462,6 +471,7 @@ impl Engine {
     /// one, adopts the updated snapshot, and invalidates the layout cache. Returns `true` if the
     /// hovered node changed (a re-render may be warranted); `false` (cheap no-op) if unchanged.
     pub fn dispatch_move(&mut self, x: f32, y: f32) -> bool {
+        self.sync_script_focus();
         let _host = self.js_context.enter();
         let node = match self.layout_cache.as_ref() {
             Some(cache) => deepest_node_at(&cache.root, x, y + self.scroll_y),
@@ -527,6 +537,7 @@ impl Engine {
     /// Focus an editable text field without generating a pointer click. Used by keyboard
     /// automation; subsequent keys follow the same path as the native desktop shell.
     pub fn focus_text_field(&mut self, node_id: usize) -> bool {
+        self.sync_script_focus();
         let _host = self.js_context.enter();
         let node = dom::NodeId(node_id);
         let valid = matches!(&self.state, LoadState::Loaded { doc: Some(d), .. }
@@ -575,11 +586,30 @@ impl Engine {
         true
     }
 
+    pub(crate) fn sync_script_focus(&mut self) {
+        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+            return;
+        };
+        let next = self
+            .js_context
+            .focus_id()
+            .filter(|&id| id < doc.len())
+            .map(dom::NodeId);
+        if self.focused_node != next {
+            self.focused_node = next;
+            self.focus_value = next
+                .filter(|&n| is_editable_text_field(doc, n))
+                .and_then(|n| node_value(doc, n));
+            self.layout_cache = None;
+        }
+    }
+
     /// Deliver a physical key press to the focused text field, if any. Routes through the live JS
     /// session (fires keydown → value mutation + input → keyup), adopts the updated DOM snapshot,
     /// and invalidates the layout cache. Returns `true` if a focused field consumed the key (a
     /// re-render is warranted), `false` if there was no focused field or no session.
     pub fn dispatch_key(&mut self, key: &str, code: &str) -> bool {
+        self.sync_script_focus();
         let node = match self.focused_node {
             Some(n) => n,
             None => return false,
@@ -611,7 +641,7 @@ impl Engine {
     /// focused in the live document. The platform layer can use this to decide whether to forward
     /// key events to the page (vs. treating them as browser shortcuts).
     pub fn has_text_focus(&self) -> bool {
-        let node = match self.focused_node {
+        let node = match self.js_context.focus_id().map(dom::NodeId) {
             Some(n) => n,
             None => return false,
         };

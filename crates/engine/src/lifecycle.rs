@@ -609,6 +609,7 @@ impl Engine {
         // is fed to the cascade via `cascade_with_root_scheme(.., self.is_dark)` below — set there
         // under the cascade lock so it's atomic with the cascade (no separate global write here,
         // which would race a concurrent cascade reading the flag).
+        self.sync_script_focus();
         // Feed pointer/keyboard interaction state to the cascade so `:hover`/`:focus`/… match.
         style::set_interaction_state(
             self.hovered_node.map(|n| n.0),

@@ -159,8 +159,7 @@ impl Engine {
             }
             _ => None,
         };
-        self.focused_node = found;
-        found.is_some()
+        found.is_some_and(|node| self.focus_text_field(node.0))
     }
 
     /// Test-only: the value of attribute `name` on the live document's `<body>`.

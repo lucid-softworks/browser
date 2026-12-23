@@ -76,6 +76,15 @@ impl HostContext {
         child
     }
 
+    /// Current focus shared with this document's script worker.
+    pub fn focus_id(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .interaction
+            .1
+    }
+
     /// Cancel the current page execution from any thread. A new Session installs a fresh control.
     pub fn cancel_execution(&self) {
         self.0
@@ -197,6 +206,11 @@ pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
         }
     });
 }
+pub(crate) fn set_script_focus(id: Option<usize>) {
+    let hover = with_data(|d| d.interaction.0);
+    set_interaction_state(hover, id);
+}
+
 pub(crate) fn focused_node() -> Option<usize> {
     with_data(|d| d.interaction.1)
 }

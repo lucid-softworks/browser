@@ -1283,6 +1283,39 @@ mod tests {
     }
 
     #[test]
+    fn script_focus_reveals_controls_and_routes_keyboard_input() {
+        let mut e = load_rendered(
+            r#"<body>
+          <div id="panel" style="height:60px;overflow:auto">
+            <div style="height:180px"></div><button id="action">Option</button>
+          </div>
+          <input id="field"><button disabled id="blocked">Disabled</button>
+          <script>
+            var log = [];
+            for (const type of ['focus','focusin','blur','focusout']) {
+                action.addEventListener(type, e => log.push(type));
+            }
+          </script></body>"#,
+            "browser_script_focus.html",
+            300,
+            200,
+        );
+        assert_eq!(e.console_eval("action.focus({preventScroll:true});action.focus();blocked.focus();[document.activeElement.id,panel.scrollTop,log].join()"), "action,0,focus,focusin");
+        assert_eq!(
+            e.console_eval("action.blur();[document.activeElement===document.body,log].join()"),
+            "true,focus,focusin,blur,focusout"
+        );
+        assert_eq!(e.console_eval("action.focus();panel.scrollTop>0"), "true");
+        e.console_eval("field.focus()");
+        assert!(e.has_text_focus());
+        assert!(e.dispatch_key("a", "KeyA"));
+        assert_eq!(e.console_eval("field.value"), "a");
+        e.console_eval("field.blur()");
+        assert!(!e.has_text_focus());
+        assert!(!e.dispatch_key("b", "KeyB"));
+    }
+
+    #[test]
     fn typing_into_focused_input_updates_value() {
         // A page with a text input and a trivial inline script (so a JS session is started).
         let html = "<html><body><input id=f>\
