@@ -755,6 +755,24 @@ mod tests {
     }
 
     #[test]
+    fn auto_margins_center_constrained_blocks_and_replaced_children() {
+        let mut e = load_rendered(
+            r#"<body style="margin:auto;max-width:416px;padding:0 32px">
+            <svg width="44" height="44" style="display:block;margin:0 auto"></svg>
+            <img width="40" height="20" style="display:block;margin-left:auto;margin-right:10px">
+            </body>"#,
+            "browser_constrained_auto_margins.html",
+            1280,
+            800,
+        );
+        let lefts = "Array.from(document.querySelectorAll('body,svg,img'), n=>n.getBoundingClientRect().left).join()";
+        assert_eq!(e.console_eval(lefts), "400,618,798");
+        e.set_viewport(390, 844, 1.0);
+        e.render();
+        assert_eq!(e.console_eval(lefts), "0,173,308");
+    }
+
+    #[test]
     fn flex_auto_basis_resolves_percentage_widths_and_box_sizing() {
         let mut e = load_rendered(
             r#"<body><div id="row" style="display:flex;width:600px;padding:10px">
