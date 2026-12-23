@@ -417,10 +417,11 @@ impl Engine {
                     .map(|(id, href, url)| (id, href, navigation_css.fetched(&url)))
                     .collect();
                 self.navigation_css = Some(navigation_css);
-                let images = match &doc {
-                    Some(d) => collect_images(d, &base, &mut console),
-                    None => HashMap::new(),
-                };
+                let mut images = HashMap::new();
+                let mut sources = ImageSources::new();
+                if let Some(d) = &doc {
+                    refresh_images(d, &base, &mut console, &mut sources, &mut images);
+                }
 
                 // Pick up any @font-face declared in runtime-injected stylesheets (most are already
                 // loaded by `load_web_fonts_early` before scripts; this catches script-added ones).
@@ -436,6 +437,7 @@ impl Engine {
                     styles,
                     console,
                     images,
+                    image_sources: Some(sources),
                 };
                 self.layout_cache = None; // partial frames left a stale (inline-only) cache
                                           // Build the initial layout and push the rects to the JS Session so the first
@@ -495,6 +497,7 @@ impl Engine {
             styles,
             console: Vec::new(),
             images: HashMap::new(),
+            image_sources: None,
         };
         self.layout_cache = None;
     }
@@ -670,19 +673,21 @@ impl Engine {
         if matches!(&self.layout_cache, Some(c) if c.dw == dw && c.dh == dh) {
             return false;
         }
-        // CSSOM edits and style nodes inserted after navigation live in the new DOM snapshot.
-        if let (
-            Some(css),
-            LoadState::Loaded {
-                doc: Some(doc),
-                url,
-                styles,
-                console,
-                ..
-            },
-        ) = (&mut self.navigation_css, &mut self.state)
+        // Both CSSOM edits and new image sources can arrive in a later DOM snapshot.
+        if let LoadState::Loaded {
+            doc: Some(doc),
+            url,
+            styles,
+            console,
+            images,
+            image_sources: Some(sources),
+        } = &mut self.state
         {
-            css.refresh(doc, url, styles, console);
+            let base = base_url(doc, url);
+            if let Some(css) = &mut self.navigation_css {
+                css.refresh(doc, &base, styles, console);
+            }
+            refresh_images(doc, &base, console, sources, images);
         }
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (

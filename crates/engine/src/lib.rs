@@ -69,8 +69,10 @@ enum LoadState {
         styles: Vec<css::Stylesheet>,
         /// Console output (and error lines) produced by running the page's inline scripts.
         console: Vec<String>,
-        /// Decoded `<img>` images keyed by their DOM node, fetched on the last navigation.
+        /// Decoded `<img>` images keyed by their DOM node, including script updates.
         images: HashMap<dom::NodeId, DecodedImage>,
+        /// Only final top-level documents track source changes. Child frames manage their own resources.
+        image_sources: Option<ImageSources>,
     },
     Failed {
         url: String,
@@ -2592,6 +2594,50 @@ mod tests {
             "200:application/json:1|200:application/json:2|bad"
         );
         assert!(!e.network_log_json().contains("data:application/json"));
+    }
+
+    #[test]
+    fn script_changes_refresh_image_bitmaps_after_navigation() {
+        fn png(width: u32) -> String {
+            let mut bytes = Vec::new();
+            image::DynamicImage::new_rgba8(width, 2)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            let mut url = String::from("data:image/png;base64,");
+            append_base64(&bytes, &mut url);
+            url
+        }
+        let mut e = load_rendered(
+            "<body><script>window.photo = document.createElement('img')</script></body>",
+            "dynamic-image-source.html",
+            320,
+            200,
+        );
+        e.console_eval(&format!(
+            "photo.src = '{}'; document.body.appendChild(photo)",
+            png(3)
+        ));
+        e.render();
+        assert_eq!(e.first_decoded_image_size(), Some((3, 2)));
+        e.console_eval(&format!("photo.src = '{}'", png(7)));
+        e.render();
+        assert_eq!(e.first_decoded_image_size(), Some((7, 2)));
+        e.console_eval("photo.src = 'data:image/png;base64,bad'");
+        e.render();
+        assert_eq!(e.decoded_image_count(), 0);
+        let lines = e.console_lines().len();
+        e.console_eval("photo.alt = 'still broken'");
+        e.render();
+        assert_eq!(e.console_lines().len(), lines);
+        e.console_eval(&format!("photo.src = '{}'", png(4)));
+        e.render();
+        assert_eq!(e.first_decoded_image_size(), Some((4, 2)));
+        e.console_eval("photo.remove()");
+        e.render();
+        assert_eq!(e.decoded_image_count(), 0);
     }
 
     #[test]

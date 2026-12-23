@@ -504,14 +504,13 @@ impl NavigationCss {
     pub(crate) fn refresh(
         &mut self,
         doc: &dom::Document,
-        url: &str,
+        base: &str,
         styles: &mut Vec<css::Stylesheet>,
         console: &mut Vec<String>,
     ) {
-        let base = base_url(doc, url);
-        let sources = collect_style_sources(doc, &base);
+        let sources = collect_style_sources(doc, base);
         if self.base != base || self.sources != sources {
-            let (updated, messages) = self.collect(sources, &base);
+            let (updated, messages) = self.collect(sources, base);
             *styles = updated;
             console.extend(messages);
         }
@@ -659,6 +658,20 @@ pub(crate) fn collect_images(
     base: &str,
     console: &mut Vec<String>,
 ) -> HashMap<dom::NodeId, DecodedImage> {
+    let mut images = HashMap::new();
+    refresh_images(doc, base, console, &mut ImageSources::new(), &mut images);
+    images
+}
+
+pub(crate) type ImageSources = HashMap<dom::NodeId, (String, bool)>;
+
+pub(crate) fn refresh_images(
+    doc: &dom::Document,
+    base: &str,
+    console: &mut Vec<String>,
+    sources: &mut ImageSources,
+    images: &mut HashMap<dom::NodeId, DecodedImage>,
+) {
     // Gather (node, absolute-url) pairs in document order.
     fn walk(
         doc: &dom::Document,
@@ -693,12 +706,39 @@ pub(crate) fn collect_images(
     }
     let mut targets = Vec::new();
     walk(doc, doc.root(), base, &mut targets);
-    if targets.len() > MAX_IMAGES {
+    if targets.len() > MAX_IMAGES && sources.is_empty() {
         for (_, url, _) in targets.drain(MAX_IMAGES..) {
             console.push(format!(
                 "[skipped image (limit {MAX_IMAGES} reached): {url}]"
             ));
         }
+    }
+
+    targets.truncate(MAX_IMAGES);
+    if targets.len() == sources.len()
+        && targets.iter().all(|(id, url, object)| {
+            sources
+                .get(id)
+                .is_some_and(|(old, kind)| old == url && kind == object)
+        })
+    {
+        return;
+    }
+    // Keep failed attempts too, so unrelated layout changes don't retry broken URLs.
+    // Remove only managed entries: the same bitmap table also holds child frames.
+    let next: ImageSources = targets
+        .iter()
+        .map(|(id, url, object)| (*id, (url.clone(), *object)))
+        .collect();
+    for (id, old) in sources.iter() {
+        if next.get(id) != Some(old) {
+            images.remove(id);
+        }
+    }
+    targets.retain(|(id, _, _)| sources.get(id) != next.get(id));
+    *sources = next;
+    if targets.is_empty() {
+        return;
     }
 
     // An object/embed SVG (vs a raster/img source) is decoded with its background applied.
@@ -780,7 +820,6 @@ pub(crate) fn collect_images(
         });
     }
 
-    let mut images = HashMap::new();
     for (node, url, r) in results {
         match r {
             Ok(img) => {
@@ -796,7 +835,6 @@ pub(crate) fn collect_images(
             }
         }
     }
-    images
 }
 
 /// Decode raster image bytes into straight-alpha RGBA8. Returns `None` on decode failure or if
