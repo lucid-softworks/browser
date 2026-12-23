@@ -284,7 +284,9 @@ pub(crate) fn layout_block(
             style::Display::Grid | style::Display::InlineGrid => {
                 layout_grid(boxx, child_ctx, styles, measurer)
             }
-            style::Display::Table => layout_table(boxx, child_ctx, styles, measurer),
+            style::Display::Table => {
+                layout_table(boxx, child_ctx, styles, measurer, Some(containing.width))
+            }
             _ if style_of(boxx, styles)
                 .and_then(|cs| cs.column_count)
                 .is_some() =>

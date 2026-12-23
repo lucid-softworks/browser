@@ -4452,6 +4452,30 @@ mod tests {
     }
 
     #[test]
+    fn auto_tables_shrink_and_center_after_sizing_their_columns() {
+        for (attrs, width, expected) in [
+            ("", 320, "107,106,109"),
+            ("style='margin:0'", 320, "8,106,10"),
+            ("width='100%'", 320, "8,304,10"),
+            ("", 90, "8,106,10"),
+        ] {
+            let markup = format!("<center><table {attrs}><tr><td><div style='width:100px;height:10px'></div></td></tr></table></center>");
+            let mut e = load_rendered(&markup, "centered-auto-table.html", width, 200);
+            assert_eq!(
+                e.console_eval(
+                    r#"(() => {
+                const table = document.querySelector('table').getBoundingClientRect();
+                const cell = document.querySelector('td').getBoundingClientRect();
+                return [table.x,table.width,cell.x].join();
+            })()"#
+                ),
+                expected,
+                "{attrs} at {width}"
+            );
+        }
+    }
+
+    #[test]
     fn html_tables_have_default_cell_spacing_unless_overridden() {
         for (attrs, expected) in [
             ("", "2,2"),

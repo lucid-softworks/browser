@@ -1078,7 +1078,9 @@ fn layout_item_contents_with_height(
         style::Display::Grid | style::Display::InlineGrid => {
             layout_grid(boxx, child_ctx, styles, measurer)
         }
-        style::Display::Table => crate::table::layout_table(boxx, child_ctx, styles, measurer),
+        style::Display::Table => {
+            crate::table::layout_table(boxx, child_ctx, styles, measurer, None)
+        }
         _ if style_of(boxx, styles)
             .and_then(|cs| cs.column_count)
             .is_some() =>
