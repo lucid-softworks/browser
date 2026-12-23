@@ -8462,7 +8462,15 @@
     var XML_NS = "http://www.w3.org/XML/1998/namespace";
     var XMLNS_NS = "http://www.w3.org/2000/xmlns/";
 
-    function XNode(type, doc) { this.nodeType = type; this.ownerDocument = doc; this.childNodes = []; this.parentNode = null; }
+    function XNode(type, doc) {
+      this.nodeType = type;
+      this.ownerDocument = doc;
+      // XDocument inherits the read-only Node getters but owns its XML tree.
+      Object.defineProperties(this, {
+        childNodes: { value: [], writable: true, enumerable: true, configurable: true },
+        parentNode: { value: null, writable: true, enumerable: true, configurable: true }
+      });
+    }
     XNode.prototype.appendChild = function (c) { if (c.parentNode) { c.parentNode.removeChild(c); } c.parentNode = this; this.childNodes.push(c); return c; };
     XNode.prototype.insertBefore = function (c, ref) { if (ref == null) { return this.appendChild(c); } if (c.parentNode) { c.parentNode.removeChild(c); } var i = this.childNodes.indexOf(ref); if (i < 0) { return this.appendChild(c); } c.parentNode = this; this.childNodes.splice(i, 0, c); return c; };
     XNode.prototype.removeChild = function (c) { var i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; } return c; };
