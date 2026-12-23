@@ -9264,6 +9264,8 @@
   defClass("DocumentType", NodeCtor);
   defClass("Attr", NodeCtor);
   var ElementCtor = defClass("Element", NodeCtor);
+  globalThis.__installAttributeMethods(ElementCtor.prototype);
+  delete globalThis.__installAttributeMethods;
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
   defClass("SVGElement", ElementCtor);
   defClass("SVGSVGElement", globalThis.SVGElement);
