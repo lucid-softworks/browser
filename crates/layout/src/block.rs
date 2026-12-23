@@ -85,7 +85,7 @@ pub(crate) fn resolve_block_margins(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     containing_width: f32,
     content_width: f32,
-    has_explicit_width: bool,
+    distribute_space: bool,
 ) {
     let border = boxx.dimensions.border;
     let padding = boxx.dimensions.padding;
@@ -93,7 +93,7 @@ pub(crate) fn resolve_block_margins(
     let margin_auto = style_of(boxx, styles)
         .map(|cs| cs.margin_auto)
         .unwrap_or([false; 4]);
-    if has_explicit_width {
+    if distribute_space {
         let free = containing_width
             - content_width
             - border.left
@@ -117,8 +117,7 @@ pub(crate) fn layout_block(
     // an image (origin inside the containing block) and don't run block/inline formatting (which
     // would zero its pre-set height).
     if matches!(boxx.content, BoxContent::Widget(_) | BoxContent::Image(_)) {
-        size_iframe(boxx, containing, styles);
-        layout_image_box(boxx, containing);
+        layout_replaced_block(boxx, containing, styles);
         return;
     }
 
@@ -147,13 +146,13 @@ pub(crate) fn layout_block(
         margin.left + margin.right + border.left + border.right + padding.left + padding.right;
     let border_box = box_sizing_of(boxx, styles) == style::BoxSizing::BorderBox;
     let pb_h = padding.left + padding.right + border.left + border.right;
-    let content_width = match explicit_w {
+    let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
         None => (containing.width - horizontal).max(0.0),
     };
     // Clamp the used width to min-width / max-width (resolved against the containing block).
-    let content_width = clamp_width(boxx, content_width, containing.width, styles);
+    let content_width = clamp_width(boxx, tentative_width, containing.width, styles);
 
     // Resolve `auto` horizontal margins now the used width is known (in a non-inlined helper so this
     // recursive frame stays small). Re-read the (possibly centered) margin for positioning.
@@ -162,7 +161,7 @@ pub(crate) fn layout_block(
         styles,
         containing.width,
         content_width,
-        explicit_w.is_some(),
+        explicit_w.is_some() || content_width != tentative_width,
     );
     margin = boxx.dimensions.margin;
 
@@ -445,8 +444,7 @@ pub(crate) fn layout_block_children(
                 grow_stack(|| layout_block(child, containing, ctx, styles, measurer))
             }
             BoxContent::Image(_) | BoxContent::Widget(_) => {
-                size_iframe(child, containing, styles);
-                layout_image_box(child, containing)
+                layout_replaced_block(child, containing, styles)
             }
             BoxContent::Anonymous => {
                 // Anonymous blocks inherit the establishing block's text-align; the first one also
@@ -658,6 +656,23 @@ pub(crate) fn size_iframe(
         };
         boxx.dimensions.content.height = (containing.height * pct - edges).max(0.0);
     }
+}
+
+fn layout_replaced_block(
+    boxx: &mut LayoutBox,
+    containing: Rect,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    size_iframe(boxx, containing, styles);
+    // Replaced blocks have a used width even when their CSS width is auto.
+    resolve_block_margins(
+        boxx,
+        styles,
+        containing.width,
+        boxx.dimensions.content.width,
+        true,
+    );
+    layout_image_box(boxx, containing);
 }
 
 /// Position a replaced (image) box within `containing`. The content size was pre-computed at
