@@ -255,6 +255,34 @@ pub(crate) fn layout_block(
     // A definite height (explicit px or resolved percentage, box-sizing already applied) wins over the
     // content-derived height.
     let final_height = definite_content_h.unwrap_or_else(|| {
+        if boxx.style.quirks_body
+            && !is_out_of_flow(boxx, styles)
+            && float_of(boxx, styles) == style::Float::None
+        {
+            // Stretch a short auto body without giving its children a definite
+            // percentage basis. Reserve the collapsed trailing margin only once.
+            let mut bottom = CollapsingMargin::default();
+            bottom.add(margin.bottom);
+            if padding.bottom == 0.
+                && border.bottom == 0.
+                && style_of(boxx, styles).is_some_and(|s| s.display == style::Display::Block)
+            {
+                if let Some(last) = boxx
+                    .children
+                    .iter()
+                    .rev()
+                    .find(|c| {
+                        !is_out_of_flow(c, styles) && float_of(c, styles) == style::Float::None
+                    })
+                    .filter(|c| matches!(c.content, BoxContent::Block))
+                {
+                    bottom.add(last.dimensions.margin.bottom);
+                }
+            }
+            let available =
+                ctx.viewport.height - y - padding.bottom - border.bottom - bottom.value();
+            return content_height.max(available);
+        }
         style_of(boxx, styles)
             .filter(|cs| cs.contain_height)
             .and_then(|cs| cs.contain_intrinsic_height)

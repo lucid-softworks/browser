@@ -298,6 +298,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         border_collapse: cs.border_collapse,
         is_table_cell: cs.display == style::Display::TableCell,
         is_legend: false,
+        quirks_body: false,
         is_button: false,
         is_iframe: false,
         underline: cs.underline,
@@ -985,18 +986,24 @@ pub(crate) fn build_box(
             // CSS Overflow §3.3: the viewport already clips the rendered page. Applying
             // propagated overflow again at a short root/body would cut off overlays
             // and exclude them from pointer hit testing.
-            if ps.clips_overflow {
+            if ps.clips_overflow || doc.quirks_mode {
                 let at_root = node.parent == Some(doc.root());
-                let propagated_body = el.tag.eq_ignore_ascii_case("body")
+                let primary_body = el.tag.eq_ignore_ascii_case("body")
                     && node.parent.is_some_and(|parent| {
                         let root = doc.get(parent);
                         root.parent == Some(doc.root())
                             && matches!(&root.data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("html"))
-                            && styles.get(&parent).is_some_and(|s| s.get_property("overflow") == "visible")
                             && root.children.iter().find(|&&child| {
                                 matches!(&doc.get(child).data, dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("body"))
                             }) == Some(&id)
                     });
+                ps.quirks_body = doc.quirks_mode && primary_body;
+                let propagated_body = primary_body
+                    && ps.clips_overflow
+                    && node
+                        .parent
+                        .and_then(|id| styles.get(&id))
+                        .is_some_and(|s| s.get_property("overflow") == "visible");
                 if at_root || propagated_body {
                     ps.clips_overflow = false;
                 }
