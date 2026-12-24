@@ -495,6 +495,22 @@ fn build_browsing_context(
         }
     };
 
+    // Only opt in to the explicit origin policies supported here. Do not
+    // infer a policy from a missing attribute without the response policy.
+    let page_url = page_state.page_url.borrow().clone();
+    let mut referrer = String::new();
+    if !is_aux && srcdoc.is_none() {
+        let doc = page_state.doc.borrow();
+        if let dom::NodeData::Element(el) = &doc.get(dom::NodeId(node_id as usize)).data {
+            let policy = el
+                .attrs
+                .get("referrerpolicy")
+                .map(String::as_str)
+                .unwrap_or("");
+            referrer = frame_origin_referrer(&page_url, url, policy).unwrap_or_default();
+        }
+    }
+
     // Resolve the frame's document HTML + its base URL (+ the response's charset, if any).
     let (html_src, frame_url, frame_charset) = match &srcdoc {
         Some(s) => (s.clone(), url.to_string(), None),
@@ -506,7 +522,15 @@ fn build_browsing_context(
             } else {
                 // Fetch the document HTML via the host fetcher (envelope JSON: {ok,status,body,...}).
                 // The envelope's `url` is the post-redirect final URL — use it as the frame's base.
-                match request_fetcher("GET", url, b"", "{}") {
+                let headers = if referrer.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    let mut headers = String::from(r#"{"Referer":"#);
+                    crate::primitives::json_escape_into(&referrer, &mut headers);
+                    headers.push('}');
+                    headers
+                };
+                match request_fetcher("GET", url, b"", &headers) {
                     Some(env) => match extract_envelope_body(&env) {
                         Some(body) => {
                             let final_u = extract_envelope_url(&env).filter(|u| !u.is_empty());
@@ -533,7 +557,9 @@ fn build_browsing_context(
 
     let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
     let (ws_tx, ws_evt_rx) = std::sync::mpsc::channel();
-    let page_url = page_state.page_url.borrow().clone();
+    if frame_url != url {
+        referrer.clear();
+    }
     let same_origin_parent = !opaque_origin
         && (srcdoc.is_some() || frame_url == "about:blank" || same_origin(&page_url, &frame_url));
     let ctx_global = match Realm::new(scope) {
@@ -616,6 +642,12 @@ fn build_browsing_context(
         if let Err(error) = install_browser_environment(ctx, &frame_url) {
             host_state(ctx).console.borrow_mut().push(error.into());
             return false;
+        }
+        if !referrer.is_empty() {
+            if let Ok(document) = ctx.member_get(&global, "document") {
+                let value = js_str(ctx, &referrer);
+                let _ = ctx.member_set(&document, "referrer", value);
+            }
         }
         let _ = ctx.member_set(&global, "__frameNodeId", Value::Num(node_id as f64));
         let _ = ctx.member_set(&global, "__frameIsAuxWindow", Value::Bool(is_aux));
@@ -934,6 +966,25 @@ fn extract_envelope_body(env: &str) -> Option<String> {
     extract_envelope_string(env, "\"body\"")
 }
 
+/// The serialized origin never includes credentials, a path, query or fragment.
+fn frame_origin_referrer(page: &str, dest: &str, policy: &str) -> Option<String> {
+    let from = wurl::Url::parse(page).ok()?;
+    let to = wurl::Url::parse(dest).ok()?;
+    if !matches!(from.scheme(), "http" | "https")
+        || !matches!(to.scheme(), "http" | "https")
+        || (from.scheme() == "https" && to.scheme() == "http")
+    {
+        return None;
+    }
+    let origin = from.origin();
+    match policy.trim().to_ascii_lowercase().as_str() {
+        "strict-origin" | "origin" => {}
+        "strict-origin-when-cross-origin" if origin != to.origin() => {}
+        _ => return None,
+    }
+    Some(format!("{origin}/"))
+}
+
 /// Whether two URLs share an origin (scheme + authority), for the redirect-timing same-origin check.
 fn same_origin(a: &str, b: &str) -> bool {
     match (wurl::Url::parse(a), wurl::Url::parse(b)) {
@@ -1009,6 +1060,30 @@ fn extract_envelope_string(env: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn frame_origin_disclosure_is_limited_to_requested_web_origins() {
+        let source = "https://user:pw@parent.test:8443/private?q=secret#fragment";
+        let policy = "strict-origin-when-cross-origin";
+        assert_eq!(
+            super::frame_origin_referrer(source, "https://child.test/embed", policy).as_deref(),
+            Some("https://parent.test:8443/")
+        );
+        for dest in [
+            "http://child.test/",
+            "data:text/html,test",
+            "file:///tmp/a",
+            "about:blank",
+        ] {
+            assert_eq!(super::frame_origin_referrer(source, dest, policy), None);
+        }
+        for policy in ["", "no-referrer", "same-origin", "invalid"] {
+            assert_eq!(
+                super::frame_origin_referrer(source, "https://child.test/", policy),
+                None
+            );
+        }
+    }
 
     #[test]
     fn frame_native_access_respects_opaque_origins() {
