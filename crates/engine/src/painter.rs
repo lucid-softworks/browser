@@ -533,6 +533,30 @@ pub(crate) fn paint_box_opacity(
                 bc,
                 axis,
             );
+        } else if radius == 0. && colors.iter().any(|c| *c != bc) {
+            // Adjacent differently colored borders meet along the diagonal between
+            // outer and inner corners. A zero-size box collapses each side into a
+            // triangle, as used for dropdown arrows with transparent side borders.
+            let (x, y) = (border.x, border.y);
+            let (right, bottom) = (x + border.width, y + border.height);
+            let outer = [
+                xf.apply(x, y),
+                xf.apply(right, y),
+                xf.apply(right, bottom),
+                xf.apply(x, bottom),
+            ];
+            let inner = [
+                xf.apply(x + e.left, y + e.top),
+                xf.apply(right - e.right, y + e.top),
+                xf.apply(right - e.right, bottom - e.bottom),
+                xf.apply(x + e.left, bottom - e.bottom),
+            ];
+            for (i, thickness) in [e.top, e.right, e.bottom, e.left].into_iter().enumerate() {
+                if thickness > 0. && colors[i].a != 0 {
+                    let j = (i + 1) % 4;
+                    fill_quad(fb, [outer[i], outer[j], inner[j], inner[i]], colors[i]);
+                }
+            }
         } else if axis
             && radius > 0.
             && e.top > 0.
@@ -1601,8 +1625,8 @@ pub(crate) fn paint_widget(
 
 /// Rasterize a (convex) quadrilateral given its 4 device-space corners (in order), source-over at
 /// `c`. Used to paint rotated/skewed backgrounds and borders. Scanline fill over the bounding box,
-/// testing each pixel center for inclusion (consistent winding). Used only off the no-transform
-/// fast path.
+/// testing each pixel center for inclusion (consistent winding). Also handles diagonal
+/// joins between differently colored border sides.
 pub(crate) fn fill_quad(fb: &mut Framebuffer, pts: [(f32, f32); 4], c: Color) {
     let xs = [pts[0].0, pts[1].0, pts[2].0, pts[3].0];
     let ys = [pts[0].1, pts[1].1, pts[2].1, pts[3].1];
