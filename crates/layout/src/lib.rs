@@ -586,6 +586,58 @@ mod tests {
     }
 
     #[test]
+    fn inline_block_with_block_children_stays_beside_icon_button() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let field = doc.append_element(body, "div");
+        let label = doc.append_element(field, "label");
+        let button = doc.append_element(body, "button");
+        let icon = doc.append_element(button, "i");
+        doc.append_child(icon, dom::NodeData::Text("Search".into()));
+        let styles = HashMap::from([
+            (body, block_style(true)),
+            (field, inline_block(394., 44.)),
+            (label, block_style(true)),
+            (
+                button,
+                style::ComputedStyle {
+                    display: style::Display::InlineBlock,
+                    padding: style::Edges::all(8.),
+                    box_sizing: style::BoxSizing::BorderBox,
+                    min_height: Some(style::SizeConstraint::Px(44.)),
+                    ..Default::default()
+                },
+            ),
+            (icon, inline_block(22., 22.)),
+        ]);
+        let root = layout_document(&doc, &styles, 450., 600., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&root, button);
+        assert_eq!((rect.x, rect.y), (394., 0.));
+        assert_eq!((rect.width, rect.height), (38., 44.));
+    }
+
+    #[test]
+    fn border_box_constraints_include_padding_on_both_axes() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let styles = HashMap::from([(
+            body,
+            style::ComputedStyle {
+                display_block: true,
+                padding: style::Edges::all(5.),
+                box_sizing: style::BoxSizing::BorderBox,
+                min_width: Some(style::SizeConstraint::Px(80.)),
+                max_height: Some(style::SizeConstraint::Px(60.)),
+                width: Some(20.),
+                height: Some(120.),
+                ..Default::default()
+            },
+        )]);
+        let root = layout_document(&doc, &styles, 450., 600., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&root, body);
+        assert_eq!((rect.width, rect.height), (80., 60.));
+    }
+    #[test]
     fn collapsed_space_before_inline_block_is_measured_and_wraps() {
         for (text, width, expected_x) in [("a", 100., 12.), ("a   ", 100., 24.), ("a ", 33., 0.)] {
             let mut doc = dom::Document::new();
