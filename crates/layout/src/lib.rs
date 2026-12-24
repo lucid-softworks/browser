@@ -1981,6 +1981,42 @@ mod tests {
     }
 
     #[test]
+    fn nested_flex_image_percentage_height_transfers_to_auto_width() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let brand = doc.append_element(row, "div");
+        let logo = doc.append_element(brand, "img");
+        let next = doc.append_element(row, "div");
+        set_attr(&mut doc, row, "style", "display:flex;align-items:center");
+        set_attr(
+            &mut doc,
+            brand,
+            "style",
+            "display:flex;box-sizing:border-box;height:64px;padding:8px 0;align-items:center",
+        );
+        set_attr(
+            &mut doc,
+            logo,
+            "style",
+            "height:100%;width:auto;max-width:100%",
+        );
+        set_attr(&mut doc, next, "style", "width:40px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(
+            &doc,
+            &styles,
+            800.,
+            600.,
+            &Stub,
+            &HashMap::from([(logo, (512., 256.))]),
+            None,
+        );
+        let r = rect_of(&root, logo);
+        assert_eq!((r.width, r.height, r.y), (96., 48., 8.));
+        assert_eq!(rect_of(&root, next).x, 96.);
+    }
+
+    #[test]
     fn flex_row_respects_button_minimum_and_border_box_height() {
         let mut doc = dom::Document::new();
         let row = doc.append_element(doc.root(), "div");

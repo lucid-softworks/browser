@@ -694,7 +694,10 @@ pub(crate) fn build_replaced_or_control(
         }
         let mut bx = LayoutBox::new(BoxContent::Image(id), paint_style_of(cs), Some(id));
         bx.style.is_iframe = is_frame;
-        if el.tag.eq_ignore_ascii_case("img") && css_h.is_none() && cs.width_pct.is_some() {
+        if el.tag.eq_ignore_ascii_case("img")
+            && ((css_h.is_none() && cs.width_pct.is_some())
+                || (css_w.is_none() && cs.width_pct.is_none() && cs.height_pct.is_some()))
+        {
             bx.style.auto_image_ratio = Some(if cs.aspect_ratio_auto {
                 cw / ch
             } else {

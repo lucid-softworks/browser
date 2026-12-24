@@ -80,6 +80,14 @@ pub(crate) fn intrinsic_width(
                 cs.flex_direction,
                 style::FlexDirection::Row | style::FlexDirection::RowReverse
             );
+            let height = cs.height.filter(|_| row).map(|h| {
+                let d = boxx.dimensions;
+                if cs.box_sizing == style::BoxSizing::BorderBox {
+                    (h - d.padding.top - d.padding.bottom - d.border.top - d.border.bottom).max(0.)
+                } else {
+                    h
+                }
+            });
             let mut width = edges;
             let mut first = true;
             for item in &boxx.children {
@@ -102,7 +110,19 @@ pub(crate) fn intrinsic_width(
                             s.font_family.as_deref(),
                         )
                     }
-                    _ => intrinsic_width(item, styles, measurer),
+                    _ => {
+                        if let Some((width, _)) = crate::flex::flex_image_size(item, styles, height)
+                        {
+                            let d = item.dimensions;
+                            width
+                                + d.padding.left
+                                + d.padding.right
+                                + d.border.left
+                                + d.border.right
+                        } else {
+                            intrinsic_width(item, styles, measurer)
+                        }
+                    }
                 };
                 let margin = item.dimensions.margin;
                 let outer = contribution + margin.left + margin.right;
