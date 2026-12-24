@@ -4301,6 +4301,29 @@ mod tests {
     }
 
     #[test]
+    fn transparent_side_borders_form_a_dropdown_arrow() {
+        let e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0;background:white}
+            div {width:0;height:0;border-style:solid;border-width:10px 10px 0;
+                 border-color:rgb(255, 0, 0) transparent transparent}
+            section {width:10px;height:10px;border:5px solid;border-color:red blue green black}
+            </style><div></div><section></section>"#,
+            "browser_diagonal_border_joins.html",
+            100,
+            100,
+        );
+        assert_eq!(px_at(&e, 2, 0), (255, 0, 0));
+        assert_eq!(px_at(&e, 9, 8), (255, 0, 0));
+        assert_eq!(px_at(&e, 2, 8), (255, 255, 255));
+        assert_eq!(px_at(&e, 17, 8), (255, 255, 255));
+        assert_eq!(px_at(&e, 3, 10), (255, 0, 0));
+        assert_eq!(px_at(&e, 0, 13), (0, 0, 0));
+        assert_eq!(px_at(&e, 19, 13), (0, 0, 255));
+        assert_eq!(px_at(&e, 10, 29), (0, 128, 0));
+    }
+
+    #[test]
     fn rounded_alpha_borders_preserve_corners_and_side_colors() {
         let e = load_rendered("<body style='margin:0;background:white'><div style='width:36px;height:16px;border:2px solid red;border-radius:10px;border-color:color-mix(in srgb,red 24%,transparent)'></div><div style='width:36px;height:16px;border:2px solid #0000;border-left-color:blue'></div></body>", "browser_border_edges.html",80,80);
         assert_eq!(px_at(&e, 0, 0), (255, 255, 255));

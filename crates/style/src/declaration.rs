@@ -2458,8 +2458,37 @@ pub(crate) fn apply_declaration(
                 style.border.bottom = px;
             }
         }
-        "border-color"
-        | "border-top-color"
+        "border-color" => {
+            // Split only at top-level whitespace so rgb() and color-mix() remain intact.
+            let tokens = tokens_with_offsets(val);
+            if !(1..=4).contains(&tokens.len()) {
+                return;
+            }
+            let mut sides = [Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            }; 4];
+            for (slot, (_, token)) in sides.iter_mut().zip(&tokens) {
+                let Some(c) = parse_border_color(token, current_color, inherited_color) else {
+                    return;
+                };
+                *slot = c;
+            }
+            set_border_color(style, EdgeSide::All, sides[0]);
+            if tokens.len() > 1 {
+                if tokens.len() == 2 {
+                    sides[2] = sides[0];
+                }
+                if tokens.len() < 4 {
+                    sides[3] = sides[1];
+                }
+                style.border_colors = Some(sides);
+            }
+            style.border_is_system = has_system_color(val);
+        }
+        "border-top-color"
         | "border-right-color"
         | "border-bottom-color"
         | "border-left-color"
