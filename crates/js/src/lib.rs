@@ -356,6 +356,7 @@ pub use iframe::{FramePixels, FrameSnapshot};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
 mod aria;
+mod collections;
 mod computed;
 mod creation;
 mod encoding;

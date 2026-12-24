@@ -2184,30 +2184,6 @@ fn prim_dom_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     rv.set(Value::Num(host_state(scope).dom_version.get() as f64));
 }
 
-// A collection lookup needs either the existing wrapper or the interface
-// for a new one. Avoid crossing the JS boundary again for namespace and tag.
-fn prim_collection_entry(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let Some(id) = arg_node(scope, &args, 0) else {
-        return;
-    };
-    let state = host_state(scope);
-    if let Some(wrapper) = state
-        .node_wrappers
-        .borrow()
-        .get(&id)
-        .and_then(|w| w.upgrade())
-    {
-        rv.set(wrapper);
-        return;
-    }
-    let doc = state.doc.borrow();
-    if let dom::NodeData::Element(el) = &doc.get(id).data {
-        if el.namespace.is_none() && !el.tag.contains('-') {
-            rv.set(js_str(scope, &el.tag));
-        }
-    }
-}
-
 fn prim_cached_node(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     if let Some(node) = arg_node(scope, &args, 0) {
         if let Some(value) = host_state(scope)
@@ -2269,7 +2245,6 @@ pub(crate) fn install_wrapper_gc(scope: &mut Ctx, global: &Value) {
 pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     install_wrapper_gc(scope, global);
     set_fn(scope, global, "__cachedNode", prim_cached_node);
-    set_fn(scope, global, "__collectionEntry", prim_collection_entry);
     set_fn(scope, global, "__cacheNode", prim_cache_node);
     set_fn(scope, global, "__cachedNodeIds", prim_cached_node_ids);
     set_fn(scope, global, "__monotonicNow", prim_monotonic_now);

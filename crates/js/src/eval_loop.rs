@@ -100,6 +100,7 @@ pub(crate) fn prepare_environment(
     install_console_sink(scope, &global).map_err(|_| "console installation")?;
     install_dom_primitives(scope, &global);
     wrappers::install(scope, &global).map_err(|_| "DOM wrappers")?;
+    collections::install(scope).map_err(|_| "DOM collections")?;
     tree::install(scope, &global).map_err(|_| "DOM tree operations")?;
     // Test harness host operations are retained privately, never exposed to page scripts.
     remove_globals(scope, &["$262"]).map_err(|_| "hide host")?;

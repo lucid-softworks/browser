@@ -87,7 +87,7 @@ fn position(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     Ok(Num(flags.into()))
 }
 
-fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
+pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let first = op == "__findElementByIdWithin";
     let Some(root) = args.first().and_then(|v| wrappers::node_id(ctx, v)) else {
         return Ok(if first {

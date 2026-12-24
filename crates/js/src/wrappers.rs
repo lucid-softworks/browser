@@ -593,8 +593,6 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let anchor = ctx.invoke(symbol, Value::Undefined, &[])?;
     ctx.set_realm_value_for_host(global, "browser.wrapperAnchor", anchor);
     creation::install(ctx, global)?;
-    let wrap = ctx.new_native_fn("__makeNode", 2, Rc::new(wrap));
-    ctx.member_set(global, "__makeNode", wrap)?;
     let apply = ctx.new_native_fn(
         "__applyNodePrototype",
         2,
@@ -619,6 +617,10 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             let element = ctx.member_get(&interfaces.global, "Element")?;
             let proto = ctx.member_get(&element, "prototype")?;
             aria::install(ctx, &proto);
+            collections::queries::install_methods(ctx, &proto, 1)?;
+            let frag = ctx.member_get(&interfaces.global, "DocumentFragment")?;
+            let frag = ctx.member_get(&frag, "prototype")?;
+            collections::queries::install_methods(ctx, &frag, 11)?;
             for (group, targets) in [
                 ("__nodeMethods", &["Node"][..]),
                 ("__characterMethods", &["CharacterData"]),

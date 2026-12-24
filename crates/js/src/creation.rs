@@ -1,5 +1,7 @@
 //! DOM name validation and arena allocation for Document element factories.
 use super::*;
+pub(super) mod document;
+mod transfer;
 
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -116,6 +118,9 @@ fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Valu
             qualified,
         }
     };
+    allocate(ctx, name)
+}
+fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
     let global = ctx.global_this();
     let meta = name.metadata(ctx, true)?;
     let mut tag = decode_lumen_string(&name.local);
@@ -145,33 +150,17 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
         Rc::new(|ctx, _, args| Name::extract(ctx, args)?.metadata(ctx, false)),
     );
     ctx.member_set(global, "__validateAndExtractName", validate)?;
-    let valid = ctx.new_native_fn(
-        "isValidName",
-        1,
-        Rc::new(|ctx, _, args| Ok(Value::Bool(valid_name(&text(ctx, args.first())?, false)))),
-    );
-    ctx.member_set(global, "__validName", valid)?;
+    document::install(ctx, global)?;
     let install = ctx.new_native_fn(
         "__installFactories",
-        5,
+        2,
         Rc::new(|ctx, _, args| {
-            let [doc, names, token, replace, lookup] = args else {
+            let [replace, lookup] = args else {
                 return Err(ctx.make_error("TypeError", "Missing document factory state"));
             };
-            let global = ctx.global_this();
-            ctx.set_realm_value_for_host(&global, "browser.names", names.clone());
-            ctx.set_realm_value_for_host(&global, "browser.attributeKey", lookup.clone());
-            ctx.set_realm_value_for_host(&global, "browser.nodeToken", token.clone());
-            ctx.set_realm_value_for_host(&global, "browser.replaceData", replace.clone());
-            document_nodes(ctx, doc)?;
-            for (key, ns) in [("createElement", false), ("createElementNS", true)] {
-                let factory = ctx.new_native_fn(
-                    key,
-                    if ns { 2 } else { 1 },
-                    Rc::new(move |ctx, _, args| create(ctx, args, ns)),
-                );
-                ctx.member_set(doc, key, factory)?;
-            }
+            let g = ctx.global_this();
+            ctx.set_realm_value_for_host(&g, "browser.attributeKey", lookup.clone());
+            ctx.set_realm_value_for_host(&g, "browser.replaceData", replace.clone());
             Ok(Value::Undefined)
         }),
     );

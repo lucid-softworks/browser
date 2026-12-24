@@ -7554,9 +7554,6 @@
     get: globalThis.__attributeMap, configurable: true, enumerable: true
   });
   delete globalThis.__attributeMap;
-  globalThis.__installSubtreeQueries(ElementCtor.prototype, 1);
-  globalThis.__installSubtreeQueries(DocumentFragmentCtor.prototype, 11);
-  delete globalThis.__installSubtreeQueries;
   def(globalThis, "HTMLElement", function HTMLElement() { return globalThis.__ceConstruct(new.target); });
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
   // Install shared methods before the reflection accessors capture them.
