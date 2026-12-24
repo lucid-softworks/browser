@@ -698,9 +698,23 @@ pub(crate) fn parse_color_scheme(val: &str) -> Option<ColorScheme> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
+    Start,
+    End,
     Left,
     Center,
     Right,
+}
+
+impl TextAlign {
+    /// Logical alignment inherits as a keyword. Resolve it in the direction of
+    /// the block formatting the line, which can differ from its parent's.
+    pub fn resolve(self, direction: Direction) -> Self {
+        match (self, direction) {
+            (Self::Start, Direction::Ltr) | (Self::End, Direction::Rtl) => Self::Left,
+            (Self::Start, Direction::Rtl) | (Self::End, Direction::Ltr) => Self::Right,
+            _ => self,
+        }
+    }
 }
 
 /// CSS `border-collapse`. `Separate` (default) keeps the classic spaced/double-bordered model;

@@ -29,7 +29,7 @@ impl Default for ComputedStyle {
             font_family: None,
             font_weight: 400.,
             italic: false,
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
             display_none: false,
             display_block: false,
             display: Display::Inline,
@@ -542,6 +542,8 @@ impl ComputedStyle {
                 WritingMode::VerticalLr => "vertical-lr".to_string(),
             },
             "text-align" => match self.text_align {
+                TextAlign::Start => "start",
+                TextAlign::End => "end",
                 TextAlign::Left => "left",
                 TextAlign::Center => "center",
                 TextAlign::Right => "right",

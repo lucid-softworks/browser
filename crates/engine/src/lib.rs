@@ -2311,6 +2311,45 @@ mod tests {
     }
 
     #[test]
+    fn centered_table_resets_inherited_alignment_to_start() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0}</style>
+            <center><table><tr><td><span id="headline">Story</span></td></tr></table></center>"#,
+            "browser_center_table_alignment.html",
+            400,
+            100,
+        );
+        assert_eq!(
+            e.console_eval("headline.getBoundingClientRect().left"),
+            "100"
+        );
+    }
+
+    #[test]
+    fn logical_text_alignment_uses_the_direction_of_each_block() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;text-align:start}div{width:200px}.rtl{direction:rtl}
+            .end{text-align:end}span{display:inline-block;width:20px;height:10px}
+            </style><div><span></span></div><div class="rtl"><span></span></div>
+            <div class="end"><span></span></div><div class="rtl end"><span></span></div>
+            <div class="rtl" style="text-align:match-parent"><span></span></div>
+            <div class="rtl" style="text-align:left"><span></span></div>"#,
+            "browser_logical_alignment.html",
+            400,
+            180,
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('span'),s=>s.getBoundingClientRect().left).join()"),
+            "0,180,180,0,0,0"
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('div'),d=>getComputedStyle(d).textAlign).join()"),
+            "start,start,end,end,left,left"
+        );
+    }
+
+    #[test]
     fn center_element_centers_controls_across_the_containing_block() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
