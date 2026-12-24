@@ -53,6 +53,7 @@ fn expand(r: Rect, e: Edges) -> Rect {
 /// Resolved grid line geometry for a laid-out grid container, in physical coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GridGeometry {
+    pub tracks: [Vec<f32>; 2],
     pub column_lines: Vec<f32>,
     pub row_lines: Vec<f32>,
     pub direction: style::Direction,

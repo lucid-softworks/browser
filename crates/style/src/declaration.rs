@@ -920,12 +920,18 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = inner.split_once(',')?;
         if parse_length(min.trim())? == 0. {
+            if let Some(limit) = parse_length(max.trim()) {
+                return (limit.is_finite() && limit >= 0.).then_some(TrackSize::Capped(limit));
+            }
             let fr = max.trim().strip_suffix("fr")?.parse::<f32>().ok()?;
             return (fr.is_finite() && fr >= 0.).then_some(TrackSize::Fr(fr));
         }
         return None;
     }
-    if matches!(t, "auto" | "min-content" | "max-content") {
+    if t == "min-content" {
+        return Some(TrackSize::MinContent);
+    }
+    if matches!(t, "auto" | "max-content") {
         return Some(TrackSize::Auto);
     }
     if let Some(fr) = t.strip_suffix("fr") {

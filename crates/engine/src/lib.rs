@@ -2005,6 +2005,22 @@ mod tests {
     }
 
     #[test]
+    fn capped_grid_columns_reserve_min_content_before_expanding() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}main{display:grid;column-gap:24px;grid-template:min-content 1fr / minmax(0,59.25rem) min-content;
+            grid-template-areas:"heading rail" "article rail"}
+            aside{grid-area:rail;width:12.25rem}article{grid-area:article}
+            </style><main id="small" style="width:972px"><article></article><aside></aside></main>
+            <main id="large" style="width:1300px"><article></article><aside></aside></main>"#,
+            "browser_capped_grid.html",
+            1400,
+            600,
+        );
+        assert_eq!(e.console_eval("[small,large].map(n=>[n.firstChild.getBoundingClientRect().width,n.lastChild.getBoundingClientRect().x,getComputedStyle(n).gridTemplateColumns].join()).join('|')"),"752,776,752px 196px|948,972,948px 196px");
+    }
+
+    #[test]
     fn named_grid_areas_place_content_in_the_flexible_column() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

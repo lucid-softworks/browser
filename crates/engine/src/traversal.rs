@@ -529,15 +529,26 @@ pub(crate) fn collect_used_insets(b: &layout::LayoutBox, out: &mut HashMap<usize
     }
 }
 
-/// Like `collect_used_insets`, but for each box's resolved margins `[top, right, bottom, left]`
-/// (device px). Pushed to the JS Session so `getComputedStyle(el).margin*` reports the used value
-/// (e.g. an `auto` margin resolved to a centering offset).
-pub(crate) fn collect_used_margins(b: &layout::LayoutBox, out: &mut HashMap<usize, [f32; 4]>) {
+/// Gather used margins and measured grid tracks for CSSOM in one traversal.
+pub(crate) fn collect_used_geometry(
+    b: &layout::LayoutBox,
+    out: &mut HashMap<usize, [f32; 4]>,
+    tracks: &mut HashMap<usize, [Vec<f32>; 2]>,
+    inv: f32,
+) {
+    if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
+        tracks.insert(
+            node.0,
+            grid.tracks
+                .each_ref()
+                .map(|axis| axis.iter().map(|size| size * inv).collect()),
+        );
+    }
     if let (Some(node), Some(margins)) = (b.node, b.used_margins) {
         out.entry(node.0).or_insert(margins);
     }
     for c in &b.children {
-        collect_used_margins(c, out);
+        collect_used_geometry(c, out, tracks, inv);
     }
 }
 
@@ -602,7 +613,8 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
         .collect();
     let mut margins: HashMap<usize, [f32; 4]> = HashMap::new();
-    collect_used_margins(&root, &mut margins);
+    let mut grid_tracks = HashMap::new();
+    collect_used_geometry(&root, &mut margins, &mut grid_tracks, inv);
     let margin_list: Vec<(usize, f32, f32, f32, f32)> = margins
         .iter()
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
@@ -613,6 +625,7 @@ pub(crate) fn compute_initial_rects(
         naturals,
         insets: inset_list,
         margins: margin_list,
+        grid_tracks,
         scroll_y_css: 0.,
         doc_height_css: content_h * inv,
         hit_regions: layout::HitRegions::from_layout(&root, inv),
