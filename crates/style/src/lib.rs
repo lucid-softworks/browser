@@ -1643,6 +1643,30 @@ mod tests {
     }
 
     #[test]
+    fn forced_colors_media_queries_follow_the_device_mode() {
+        let previous = forced_colors_active();
+        let doc = html::parse("<button>Go</button>");
+        let button = elem(&doc, |e| e.tag == "button");
+        let sheets = [css::parse("button {border:0} @media (forced-colors: active) {button {border:1px solid CanvasText}}")];
+        for active in [false, true] {
+            set_forced_colors(active);
+            let active = forced_colors_active();
+            assert_eq!(media_applies(Some("(forced-colors)")), active);
+            assert_eq!(
+                media_applies(Some("screen and (FORCED-COLORS: ACTIVE)")),
+                active
+            );
+            assert_eq!(media_applies(Some("(forced-colors: none)")), !active);
+            assert!(!media_applies(Some("(forced-colors: unknown)")));
+            assert_eq!(
+                cascade(&doc, &sheets)[&button].border.left,
+                if active { 1. } else { 0. }
+            );
+        }
+        set_forced_colors(previous);
+    }
+
+    #[test]
     fn forced_colors_maps_to_system_colors() {
         // Drive the override directly (not via the process-global flag) so this doesn't race other
         // colour-asserting tests run in parallel.
