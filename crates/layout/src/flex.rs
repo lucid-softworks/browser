@@ -117,6 +117,13 @@ fn layout_flex_with_height(
     }
     let mut metas: Vec<Item> = Vec::new();
     for &i in &items {
+        if boxx.children[i].style.is_svg {
+            let containing = Rect {
+                height: definite_height.unwrap_or(0.),
+                ..content
+            };
+            size_replaced_viewport(&mut boxx.children[i], containing, styles);
+        }
         let child = &boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
         // Previous layout passes can leave used auto margins on the box.
