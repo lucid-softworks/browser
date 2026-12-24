@@ -1040,9 +1040,17 @@ pub fn request_ext(
     opts: RequestOpts,
 ) -> Result<Response, String> {
     let mut buf = Vec::new();
-    let meta = request_streaming_core(method, url, body, headers, true, opts, &mut |chunk| {
-        buf.extend_from_slice(chunk);
-    })
+    let meta = request_streaming_core(
+        method,
+        url,
+        body,
+        headers,
+        RequestKind::Resource,
+        opts,
+        &mut |chunk| {
+            buf.extend_from_slice(chunk);
+        },
+    )
     .map_err(|err| err.message)?;
     Ok(Response {
         status: meta.status,
@@ -1078,7 +1086,16 @@ pub fn request(
 /// called with each block of bytes as it is read from the socket (do not buffer the whole body
 /// first). Returns the response metadata once the body is fully read, or Err on failure.
 pub fn fetch_streaming(url: &str, on_chunk: &mut dyn FnMut(&[u8])) -> Result<ResponseMeta, String> {
-    fetch_navigation(url, on_chunk).map_err(|err| err.message)
+    request_streaming_core(
+        "GET",
+        url,
+        None,
+        &[],
+        RequestKind::Resource,
+        RequestOpts::default(),
+        on_chunk,
+    )
+    .map_err(|err| err.message)
 }
 
 /// Stream a navigation while retaining the status and safe diagnostic category.
@@ -1092,52 +1109,66 @@ pub fn fetch_navigation(
         url,
         None,
         &[],
-        true,
+        RequestKind::Navigation,
         RequestOpts::default(),
         on_chunk,
     )
 }
 
-/// The single shared request path. Builds + sends the request (with the retry loop), then streams
-/// the response body chunk-by-chunk through `on_chunk` (without buffering the whole body here).
-/// When `log` is true, records exactly one network-log entry for this logical request. Returns the
-/// response metadata, with `final_url` always set to the requested `url`.
+#[derive(Clone, Copy, PartialEq)]
+enum RequestKind {
+    Resource,
+    Navigation,
+}
+
+/// Stream the response and record one network log entry per logical request.
 fn request_streaming_core(
     method: &str,
     url: &str,
     body: Option<&[u8]>,
     headers: &[(String, String)],
-    log: bool,
+    kind: RequestKind,
     opts: RequestOpts,
     on_chunk: &mut dyn FnMut(&[u8]),
 ) -> Result<ResponseMeta, RequestFailure> {
     let start = std::time::Instant::now();
     // Count the total bytes streamed (sum of chunk lengths) for the network log.
     let mut total: usize = 0;
-    let result = request_streaming_inner(method, url, body, headers, opts, &mut |chunk| {
-        total += chunk.len();
-        on_chunk(chunk);
-    });
-    if log {
-        let (status, ok, ct) = match &result {
-            Ok(m) => (
-                m.status,
-                (200..300).contains(&m.status),
-                m.content_type.clone(),
-            ),
-            Err(err) => (err.status, false, String::new()),
-        };
-        record_net(NetEntry {
-            method: method.to_ascii_uppercase(),
-            url: url.to_string(),
-            status,
-            error: result.as_ref().err().map(|err| err.category),
-            ok,
-            duration_ms: start.elapsed().as_millis() as u64,
-            size: total,
-            content_type: ct,
+    let mut result =
+        request_streaming_inner(method, url, body, headers, kind, opts, &mut |chunk| {
+            total += chunk.len();
+            on_chunk(chunk);
         });
+    // Keep the local error page for a denial with no document to render.
+    if kind == RequestKind::Navigation && total == 0 {
+        if let Ok(meta) = &result {
+            if meta.status >= 400 {
+                result = Err(RequestFailure {
+                    status: meta.status,
+                    category: "http",
+                    message: format!("HTTP error status {} for {url}", meta.status),
+                });
+            }
+        }
     }
+    let (status, ok, ct) = match &result {
+        Ok(m) => (
+            m.status,
+            (200..300).contains(&m.status),
+            m.content_type.clone(),
+        ),
+        Err(err) => (err.status, false, String::new()),
+    };
+    record_net(NetEntry {
+        method: method.to_ascii_uppercase(),
+        url: url.to_string(),
+        status,
+        error: result.as_ref().err().map(|err| err.category),
+        ok,
+        duration_ms: start.elapsed().as_millis() as u64,
+        size: total,
+        content_type: ct,
+    });
     result
 }
 
@@ -1192,6 +1223,7 @@ fn request_streaming_inner(
     url: &str,
     body: Option<&[u8]>,
     headers: &[(String, String)],
+    kind: RequestKind,
     opts: RequestOpts,
     on_chunk: &mut dyn FnMut(&[u8]),
 ) -> Result<ResponseMeta, RequestFailure> {
@@ -1337,7 +1369,18 @@ fn request_streaming_inner(
             // verbatim, no status-based retry. Other callers keep the historical Err mapping (with a
             // backoff retry for rate-limit/server statuses).
             Err(ureq::Error::Status(code, resp)) => {
-                if opts.allow_error_status {
+                // HTML error documents belong to the responding site. Allow
+                // navigation to display them without retrying or treating the
+                // same response as a successful subresource.
+                let error_document = kind == RequestKind::Navigation
+                    && resp.header("Content-Type").is_some_and(|ct| {
+                        ct.split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case("text/html")
+                    });
+                if opts.allow_error_status || error_document {
                     break resp;
                 }
                 if (code == 429 || code >= 500) && attempt < 3 {
@@ -2207,6 +2250,38 @@ mod tests {
         });
         fetch(&url).unwrap();
         request("GET", &url, None, &[("uSeR-aGeNt".into(), "Test/1".into())]).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_streams_html_errors_but_subresources_still_fail() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/error-document", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for body in ["<h1>Missing</h1>", "<h1>Missing</h1>", ""] {
+                let (mut stream, _) = listener.accept().unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Type: Text/HTML; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut html = Vec::new();
+        let meta = fetch_navigation(&url, &mut |chunk| html.extend_from_slice(chunk)).unwrap();
+        assert_eq!(meta.status, 404);
+        assert_eq!(meta.final_url, url);
+        assert_eq!(html, b"<h1>Missing</h1>");
+        let row = network_log().into_iter().find(|e| e.url == url).unwrap();
+        assert_eq!(row.status, 404);
+        assert!(!row.ok);
+        assert!(fetch_streaming(&url, &mut |_| panic!("error body leaked")).is_err());
+        assert_eq!(
+            fetch_navigation(&url, &mut |_| {}).err().unwrap().status,
+            404
+        );
         server.join().unwrap();
     }
 
