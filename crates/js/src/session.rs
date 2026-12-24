@@ -234,7 +234,7 @@ impl Session {
         doc: dom::Document,
         scripts: Vec<String>,
         entries: Vec<String>,
-        modules: HashMap<String, String>,
+        modules: impl Into<ModuleSources>,
         url: &str,
         fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
         request_fetcher: crate::RequestFetcher,
@@ -266,7 +266,7 @@ impl Session {
         doc: dom::Document,
         scripts: Vec<(Option<usize>, String)>,
         entries: Vec<String>,
-        modules: HashMap<String, String>,
+        modules: impl Into<ModuleSources>,
         url: &str,
         fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
         request_fetcher: crate::RequestFetcher,
@@ -279,6 +279,7 @@ impl Session {
         initial_rects: Option<LayoutSnapshot>,
     ) -> (Session, dom::Document, Vec<EvalOutput>) {
         let url = url.to_string();
+        let modules = modules.into();
         let fallback = doc.clone();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SessionCmd>();
         // One-shot channel for the initial snapshot + per-source outputs.
@@ -684,7 +685,7 @@ pub(crate) fn session_thread_main(
     doc: dom::Document,
     scripts: Vec<(Option<usize>, String)>,
     entries: Vec<String>,
-    modules: HashMap<String, String>,
+    modules: ModuleSources,
     url: String,
     fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
     request_fetcher: crate::RequestFetcher,
