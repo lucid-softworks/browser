@@ -464,6 +464,18 @@ impl Engine {
                 }
                 // Fire the initial IntersectionObserver/ResizeObserver observations.
                 self.deliver_observations();
+                if looks_html {
+                    if let LoadState::Loaded {
+                        doc: Some(doc),
+                        url,
+                        ..
+                    } = &self.state
+                    {
+                        if let Some(target) = immediate_refresh(doc, &base, url) {
+                            js::queue_document_refresh(target);
+                        }
+                    }
+                }
                 // Paint the FINAL frame and emit it (identical to the non-streaming render).
                 if self.frame_cb.is_some() {
                     self.emit_final_frame();

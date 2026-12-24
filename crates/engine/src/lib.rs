@@ -503,6 +503,48 @@ mod tests {
     }
 
     #[test]
+    fn immediate_meta_refresh_replaces_history_once() {
+        let mut e = load_rendered(
+            r#"<base href="https://example.org/sub/"><meta http-equiv="Refresh" content="0; URL = '../wiki?q=1'">"#,
+            "browser_meta_refresh.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/wiki?q=1".into(), true))
+        );
+        e.tick();
+        assert_eq!(e.take_navigation_request(), None);
+    }
+
+    #[test]
+    fn immediate_meta_refresh_filters_targets_and_inert_content() {
+        let base = "https://example.org/";
+        for content in [
+            "1;url=/later",
+            "0;url=javascript:alert(1)",
+            "0;url=file:///private",
+            "0;url=/",
+            "0;url=",
+            "0",
+            "invalid;url=/bad",
+        ] {
+            let doc = html::parse(&format!(
+                r#"<meta http-equiv="refresh" content="{content}">"#
+            ));
+            assert_eq!(immediate_refresh(&doc, base, base), None, "{content}");
+        }
+        let doc = html::parse(
+            r#"<template><meta http-equiv="refresh" content="0;url=/inert"></template><meta http-equiv="refresh" content="0;/first"><meta http-equiv="refresh" content="0;/last">"#,
+        );
+        assert_eq!(
+            immediate_refresh(&doc, base, base).as_deref(),
+            Some("https://example.org/first")
+        );
+    }
+
+    #[test]
     fn location_reload_requests_current_url_without_appending_history() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",
