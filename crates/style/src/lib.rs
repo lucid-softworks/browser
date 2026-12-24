@@ -1752,6 +1752,27 @@ mod tests {
     }
 
     #[test]
+    fn media_math_respects_breakpoints_and_nested_commas() {
+        let (w, h, dpr) = viewport_metrics();
+        let doc = html::parse("<p>panel</p>");
+        let p = elem(&doc, |e| e.tag == "p");
+        let sheets = [css::parse(
+            "@media screen and (max-width: calc(1120px - 1px)) {p {display:none}}",
+        )];
+        for width in [1119., 1120., 1280.] {
+            set_viewport_metrics(width, 800., 1.);
+            assert_eq!(cascade(&doc, &sheets)[&p].display_none, width <= 1119.);
+            assert!(!media_applies(Some(
+                "print, (max-width: min(60em, 1500px))"
+            )));
+            assert!(media_applies(Some(
+                "(max-width: min(60em, 1500px)), screen"
+            )));
+        }
+        set_viewport_metrics(w, h, dpr);
+    }
+
+    #[test]
     fn media_max_width_below_viewport_does_not_apply() {
         let sheet =
             css::parse("p { color: #ff0000 } @media (max-width: 600px) { p { color: #00ff00 } }");
