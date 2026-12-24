@@ -7497,6 +7497,57 @@ mod tests {
     }
 
     #[test]
+    fn iframe_explicit_origin_policy_reaches_request_and_child_document() {
+        let (doc, body) = doc_with_body("");
+        let entry = "https://parent.test/app.js".to_string();
+        let modules = std::collections::HashMap::from([(
+            entry.clone(),
+            r#"
+          addEventListener('message', function(e){document.body.setAttribute('data-ref',e.data)});
+          var f=document.createElement('iframe');
+          f.setAttribute('referrerpolicy','strict-origin-when-cross-origin');
+          f.src='https://child.test/embed';
+          document.body.appendChild(f);
+        "#
+            .to_owned(),
+        )]);
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let fetch: crate::RequestFetcher = Arc::new(move |_, url, _, headers| {
+            if url != "https://child.test/embed" {
+                return None;
+            }
+            seen.lock().unwrap().push(headers.to_owned());
+            Some(r#"{"ok":true,"status":200,"url":"https://child.test/embed","contentType":"text/html","body":"<body><script>parent.postMessage(document.referrer,'*');</script></body>"}"#.into())
+        });
+        let (_session, snapshot, out) = Session::new(
+            doc,
+            vec![],
+            vec![entry],
+            modules,
+            "https://parent.test/a?q=private#secret",
+            no_fetch(),
+            fetch,
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [r#"{"Referer":"https://parent.test/"}"#]
+        );
+        let dom::NodeData::Element(e) = &snapshot.get(body).data else {
+            panic!()
+        };
+        assert_eq!(
+            e.attrs.get("data-ref").map(String::as_str),
+            Some("https://parent.test/")
+        );
+    }
+
+    #[test]
     fn iframe_loads_runs_scripts_and_cross_frame_postmessage() {
         // An <iframe src> loads as a real nested realm: its script runs, the element fires `load`,
         // and cross-frame postMessage works both ways. The frame's script posts to parent on a

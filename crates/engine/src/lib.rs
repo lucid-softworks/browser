@@ -3387,6 +3387,51 @@ mod tests {
     }
 
     #[test]
+    fn frame_origin_header_is_not_forwarded_on_redirect() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for redirect in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let lines = BufReader::new(&stream)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|s| !s.is_empty())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    lines
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case("Referer: https://example.org/")),
+                    redirect
+                );
+                let status = if redirect {
+                    "302 Found\r\nLocation: /final"
+                } else {
+                    "200 OK"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let response = build_request_fetcher()(
+            "GET",
+            &format!("http://{addr}/start"),
+            b"",
+            r#"{"Referer":"https://example.org/"}"#,
+        )
+        .unwrap();
+        assert!(
+            response.contains(&format!("http://{addr}/final")),
+            "{response}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn fetch_data_urls_decode_json_without_network_requests() {
         let mut e = load_rendered(
             r#"<html><body><script>

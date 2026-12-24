@@ -76,7 +76,38 @@ pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
             follow_redirects: !no_redirect && !method.eq_ignore_ascii_case("OPTIONS"),
             credentials: !no_credentials && !method.eq_ignore_ascii_case("OPTIONS"),
         };
-        let resp = net::request_ext(method, url, body_opt, &headers, opts).ok()?;
+        // The transport forwards custom headers on redirects. Never forward
+        // a frame referrer to an unexamined target (including a downgrade).
+        let resp = if opts.follow_redirects
+            && method == "GET"
+            && matches!(headers.as_slice(),[(name,_)] if name.eq_ignore_ascii_case("referer"))
+        {
+            let first = net::request_ext(
+                method,
+                url,
+                body_opt,
+                &headers,
+                net::RequestOpts {
+                    follow_redirects: false,
+                    ..opts
+                },
+            )
+            .ok()?;
+            if let Some((_, location)) = first.headers.iter().find(|(k, _)| {
+                k.eq_ignore_ascii_case("location")
+                    && matches!(first.status, 301 | 302 | 303 | 307 | 308)
+            }) {
+                let next = wurl::resolve(location, url)?;
+                if !matches!(wurl::Url::parse(&next).ok()?.scheme(), "http" | "https") {
+                    return None;
+                }
+                net::request_ext("GET", &next, None, &[], opts).ok()?
+            } else {
+                first
+            }
+        } else {
+            net::request_ext(method, url, body_opt, &headers, opts).ok()?
+        };
         let ok = (200..300).contains(&resp.status);
         // The server's verbatim reason phrase; fall back to a synthesized one only when absent.
         let status_text = if resp.status_text.is_empty() {

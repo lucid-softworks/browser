@@ -1764,7 +1764,7 @@ fn json_field(out: &mut String, key: &str, value: &str) {
 }
 
 /// Append a JSON string literal (with surrounding quotes) for `s` to `out`.
-fn json_escape_into(s: &str, out: &mut String) {
+pub(crate) fn json_escape_into(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
