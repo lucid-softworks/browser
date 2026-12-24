@@ -762,8 +762,8 @@ pub struct GradientStop {
     pub px: f32,
 }
 
-/// A `background-image` gradient. Simplifications: `radial-gradient` is always a centered circle
-/// whose radius is the box's half-diagonal (size keywords and `at <position>` are ignored);
+/// A `background-image` gradient. Explicit percentage ellipses use box-relative radii and centers.
+/// Other radial sizes fall back to a centered circle;
 /// `repeating-linear-gradient` is treated as a plain `linear-gradient`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Gradient {
@@ -773,8 +773,11 @@ pub enum Gradient {
         angle_deg: f32,
         stops: Vec<GradientStop>,
     },
-    /// A radial gradient (centered circle, half-diagonal radius). Stops sorted by `pos`.
-    Radial { stops: Vec<GradientStop> },
+    /// Fractions of box width and height for the radii and center, respectively.
+    Radial {
+        stops: Vec<GradientStop>,
+        ellipse: Option<([f32; 2], [f32; 2])>,
+    },
 }
 
 /// How a `mask-image` is scaled to the box. Parsed from the `/ <size>` part of the `mask`

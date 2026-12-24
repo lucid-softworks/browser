@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn radial_gradient_parses() {
         match grad("radial-gradient(red, blue)") {
-            Gradient::Radial { stops } => {
+            Gradient::Radial { stops, .. } => {
                 assert_eq!(stops.len(), 2);
                 assert_eq!(
                     stops[0].color,
