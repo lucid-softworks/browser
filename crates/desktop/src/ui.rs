@@ -14,6 +14,8 @@ mod chrome;
 
 struct Tab {
     id: u64,
+    starts_here: bool,
+    search: TextEdit,
     worker: Option<Worker>,
     snapshot: Snapshot,
     pixels: Pixels,
@@ -24,6 +26,21 @@ struct Tab {
 }
 
 impl Tab {
+    // Only the first history entry of a shell-created tab hosts the start page.
+    fn is_start(&self, snapshot: &Snapshot) -> bool {
+        self.starts_here
+            && !snapshot.can_back
+            && matches!(snapshot.url.as_str(), "" | "about:blank")
+    }
+
+    fn display_url<'a>(&self, snapshot: &'a Snapshot) -> &'a str {
+        if self.is_start(snapshot) {
+            ""
+        } else {
+            &snapshot.url
+        }
+    }
+
     fn begin_console_document(&mut self, document_id: u64) {
         if document_id > self.console_document_id {
             self.console.clear();
@@ -95,7 +112,7 @@ impl Browser {
         }
     }
     fn new_tab(&mut self, tx: &mut Tx) {
-        self.add_tab("about:blank".into());
+        self.add_tab(String::new());
         self.focus_address(tx);
         self.reveal_tab(tx);
     }
@@ -114,6 +131,8 @@ impl Browser {
         self.next_id += 1;
         self.tabs.push(Tab {
             id,
+            starts_here: url.is_empty(),
+            search: TextEdit::default(),
             worker,
             snapshot: Snapshot::default(),
             pixels: Pixels::default(),
@@ -124,7 +143,11 @@ impl Browser {
         });
         self.activate(self.tabs.len() - 1);
         self.configure_active();
-        self.send(Command::Navigate(url.clone()));
+        self.send(Command::Navigate(if url.is_empty() {
+            "about:blank".into()
+        } else {
+            url.clone()
+        }));
         self.address.replace_text(url);
     }
     fn activate(&mut self, index: usize) {
@@ -136,7 +159,8 @@ impl Browser {
             }
         }
         if let Some(tab) = self.tab() {
-            self.address.replace_text(tab.snapshot.url.clone());
+            self.address
+                .replace_text(tab.display_url(&tab.snapshot).to_owned());
         }
         self.configure_active();
     }
@@ -144,7 +168,7 @@ impl Browser {
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
             self.tabs.remove(index);
             if self.tabs.is_empty() {
-                self.add_tab("about:blank".into());
+                self.add_tab(String::new());
             } else {
                 let active = if index < self.active {
                     self.active - 1
@@ -167,6 +191,9 @@ impl Browser {
     }
     fn navigate(&mut self, tx: &mut Tx) {
         let url = self.address.text.trim().to_string();
+        self.open(url, tx);
+    }
+    fn open(&mut self, url: String, tx: &mut Tx) {
         if !url.is_empty() {
             self.select = None;
             self.status = None;
@@ -187,7 +214,7 @@ fn init() -> Browser {
         .windows(2)
         .find(|a| a[0] == "--url")
         .map(|a| a[1].clone())
-        .unwrap_or_else(|| "about:blank".into());
+        .unwrap_or_default();
     Browser::new(url, args.iter().any(|a| a == "--wait-for-page"))
 }
 
@@ -229,8 +256,10 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
                 }
             }
             if index == state.active {
-                if snapshot.url != tab.snapshot.url && !state.address.focused {
-                    state.address.replace_text(&snapshot.url);
+                if tab.display_url(&snapshot) != tab.display_url(&tab.snapshot)
+                    && !state.address.focused
+                {
+                    state.address.replace_text(tab.display_url(&snapshot));
                 }
                 tx.set_title(if snapshot.title.is_empty() {
                     "Browser".into()
@@ -306,17 +335,6 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         .fill(rune::Color::WHITE)
         .clip_rounded(11.0)
         .ime_cursor()
-        .on_layout_tx(move |s: &mut Browser, rect, tx| {
-            let size = (
-                rect[2].round().max(1.0) as u32,
-                rect[3].round().max(1.0) as u32,
-            );
-            if size != s.viewport || s.environment.get() != s.applied_environment {
-                s.viewport = size;
-                s.configure_active();
-            }
-            tx.live_only();
-        })
         .on_drag(|s: &mut Browser, drag, tx| {
             let scale = s.environment.get().0;
             let (x, y) = (drag.x * scale, drag.y * scale);
@@ -383,8 +401,23 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         })
         .on_key(page_key);
     if let Some(tab) = state.tab() {
-        page = page.pixels(&tab.pixels);
+        page = if tab.is_start(&tab.snapshot) {
+            chrome.start_page(tab)
+        } else {
+            page.pixels(&tab.pixels)
+        };
     }
+    page = page.on_layout_tx(move |s: &mut Browser, rect, tx| {
+        let size = (
+            rect[2].round().max(1.0) as u32,
+            rect[3].round().max(1.0) as u32,
+        );
+        if size != s.viewport || s.environment.get() != s.applied_environment {
+            s.viewport = size;
+            s.configure_active();
+        }
+        tx.live_only();
+    });
     let status = state
         .status
         .as_deref()
