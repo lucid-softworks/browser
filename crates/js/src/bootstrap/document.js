@@ -2063,9 +2063,8 @@
       throw new globalThis.DOMException("The data must not contain '?>'.", "InvalidCharacterError");
     }
     var __pi = wrap(__createProcessingInstruction(t, String(data)));
-    // Canonicalize (cache the wrapper) so navigation preserves node identity, and graft on methods.
+    // Canonicalize (cache the wrapper) so navigation preserves node identity.
     try { __pi = globalThis.__canonNode(__pi); } catch (e) {}
-    try { globalThis.__addPartialMethods(__pi); } catch (e) {}
     return __pi;
   });
   def(document, "createDocumentType", function (qualifiedName, publicId, systemId) {
