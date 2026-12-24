@@ -52,21 +52,26 @@ pub(crate) fn element_vars(
     vars
 }
 
-/// Resolve `var(--name, fallback)` references in `value` against `vars`, recursively (vars can
-/// reference vars). Bounded against cyclic references by a recursion-depth cap.
+/// Cyclic variables are invalid. Only a reference outside the cycle may use a fallback.
 pub(crate) fn resolve_vars(value: &str, vars: &HashMap<String, String>) -> String {
-    resolve_vars_depth(value, vars, 0)
+    resolve_vars_depth(value, vars, &mut Vec::new(), 0).unwrap_or_default()
 }
 
-pub(crate) const VAR_MAX_DEPTH: usize = 32;
+const VAR_MAX_DEPTH: usize = 32;
 
-pub(crate) fn resolve_vars_depth(
+/// Errors identify the first active variable in a cycle, so a fallback inside
+/// the cycle cannot disguise it. Other invalid values fail at the current level.
+fn resolve_vars_depth<'a>(
     value: &str,
-    vars: &HashMap<String, String>,
+    vars: &'a HashMap<String, String>,
+    active: &mut Vec<&'a str>,
     depth: usize,
-) -> String {
-    if depth >= VAR_MAX_DEPTH || !value.contains("var(") {
-        return value.to_string();
+) -> Result<String, usize> {
+    if !value.contains("var(") {
+        return Ok(value.to_string());
+    }
+    if depth >= VAR_MAX_DEPTH {
+        return Err(active.len());
     }
     let chars: Vec<char> = value.chars().collect();
     let mut out = String::with_capacity(value.len());
@@ -96,7 +101,7 @@ pub(crate) fn resolve_vars_depth(
             }
             // chars[j] is the matching ')'.
             let args: String = chars[args_start..j].iter().collect();
-            let replacement = resolve_one_var(&args, vars, depth);
+            let replacement = resolve_one_var(&args, vars, active, depth)?;
             out.push_str(&replacement);
             i = j + 1; // skip past ')'
             continue;
@@ -104,23 +109,31 @@ pub(crate) fn resolve_vars_depth(
         out.push(chars[i]);
         i += 1;
     }
-    out
+    Ok(out)
 }
 
-/// Resolve the args of a single `var(...)`: `--name` or `--name, fallback`. Returns the
-/// resolved (and recursively var-expanded) value, or the (expanded) fallback, or empty.
-pub(crate) fn resolve_one_var(args: &str, vars: &HashMap<String, String>, depth: usize) -> String {
-    // Split into name and optional fallback at the first top-level comma.
+fn resolve_one_var<'a>(
+    args: &str,
+    vars: &'a HashMap<String, String>,
+    active: &mut Vec<&'a str>,
+    depth: usize,
+) -> Result<String, usize> {
     let (name, fallback) = split_first_comma(args);
-    let name = name.trim();
-    if let Some(v) = vars.get(name) {
-        // The looked-up value may itself contain var() references.
-        return resolve_vars_depth(v, vars, depth + 1);
+    if let Some((key, value)) = vars.get_key_value(name.trim()) {
+        if let Some(start) = active.iter().position(|&k| k == key) {
+            return Err(start);
+        }
+        active.push(key);
+        let result = resolve_vars_depth(value, vars, active, depth + 1);
+        active.pop();
+        match result {
+            Ok(resolved) => return Ok(resolved),
+            Err(start) if start < active.len() => return Err(start),
+            Err(_) => {}
+        }
     }
-    match fallback {
-        Some(fb) => resolve_vars_depth(fb.trim(), vars, depth + 1),
-        None => String::new(),
-    }
+    let fallback = fallback.ok_or(active.len())?;
+    resolve_vars_depth(fallback.trim(), vars, active, depth + 1)
 }
 
 /// Split `s` at the first top-level comma (not inside nested parens). Returns `(before, after)`.
