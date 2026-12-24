@@ -945,7 +945,7 @@ fn decode_data_url(url: &str) -> Option<(String, Option<String>)> {
         })
         .filter(|s| !s.is_empty());
     let bytes = if meta_l.trim_end().ends_with(";base64") {
-        base64_decode(data)?
+        crate::primitives::base64_decode(data)?
     } else {
         // application/x-www-form-urlencoded-style spaces aren't special here; just percent-decode.
         percent_decode_bytes(data)
@@ -973,35 +973,6 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
         }
     }
     out
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for &c in input.as_bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = val(c)?;
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// Pull `charset=<label>` out of the envelope's `contentType` field (e.g. "text/html;charset=big5").

@@ -355,6 +355,7 @@ pub use iframe::{FramePixels, FrameSnapshot};
 pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
 mod aria;
 mod creation;
+mod indexeddb;
 mod interfaces;
 mod modules;
 mod navigation;
@@ -364,9 +365,11 @@ mod runtime;
 mod scripts;
 mod selector;
 mod session;
+mod storage;
 mod style_query;
 mod svg_interfaces;
 mod timers;
+mod webcrypto;
 mod worker;
 mod wrappers;
 
@@ -1439,6 +1442,63 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_ranges_and_key_ordering() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            var r = IDBKeyRange.bound([1], [2], true, false), log = [
+                r.includes([1]), r.includes([1,0]), r.includes([2]),
+                indexedDB.cmp(new Date(1), "a"), indexedDB.cmp([2], [1,3])
+            ];
+            var cycle = []; cycle.push(cycle);
+            for (var bad of [cycle, NaN, null, new Date(NaN)]) {
+                try { indexedDB.cmp(bad, 0); } catch(e) { log.push(e.name); }
+            }
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("false|true|true|-1|1|DataError|DataError|DataError|DataError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn indexeddb_reverse_index_cursor_and_request_errors() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            var req = indexedDB.open("queue");
+            req.addEventListener("upgradeneeded", function() {
+                var s = req.result.createObjectStore("items", {keyPath:"info.id",autoIncrement:true});
+                s.createIndex("labels","labels",{multiEntry:true});
+                var row = {labels:["a","b"]};
+                s.add(row); row.labels.length = 0;
+                s.add({labels:["b"]});
+            });
+            req.onsuccess = function() {
+                var tx = req.result.transaction("items","readwrite"), s = tx.objectStore("items");
+                var cursor = s.index("labels").openKeyCursor(IDBKeyRange.only("b"),"prev");
+                cursor.onsuccess = function(){
+                    var c = cursor.result;
+                    if(c){ console.log("key " + c.primaryKey); c.continue(); return; }
+                    var duplicate = s.add({info:{id:1}});
+                    duplicate.onerror = function(){console.log(duplicate.error.name);};
+                    s.count().onsuccess = function(){console.log("unexpected");};
+                };
+                tx.onabort = function(){console.log("aborted");};
+            };
+        "#,
+        );
+        assert_eq!(
+            out.console,
+            ["key 2", "key 1", "ConstraintError", "aborted"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn indexeddb_name_lists_are_sorted_live_and_searchable() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(doc, vec![r#"
@@ -1522,9 +1582,86 @@ mod tests {
     }
 
     #[test]
+    fn native_base64_binary_and_forgiving_padding() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            console.log(btoa(atob(" /w\nA ")) + ":" + atob("YQ"));
+            for (const bad of ["Y", "YQ=", "YQ!=", "=YQ="]) {
+                try { atob(bad); } catch (e) { console.log(e.name); }
+            }
+            try { btoa("€"); } catch (e) { console.log(e.name); }
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].console,
+            [
+                "/wA=:a",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError"
+            ]
+        );
+    }
+
+    #[test]
+    fn web_crypto_buffers_and_opaque_keys() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            var s = crypto.subtle, data = new Uint8Array([0,97,98,99,0]);
+            var alg = {name:"HMAC",hash:"SHA-256"};
+            function rejected(e) { console.log(e.name); }
+            s.digest("SHA-256",new DataView(data.buffer,1,3)).then(function(h) {
+                console.log(new Uint8Array(h)[0]);
+            });
+            s.importKey("raw",data.subarray(1,4),alg,false,["sign"]).then(function(k) {
+                k.usages.push("verify");
+                k.extractable = true;
+                console.log(k instanceof CryptoKey && k.__bytes === undefined);
+                s.exportKey("raw",k).catch(rejected);
+                s.verify("HMAC",k,data,data).catch(rejected);
+            });
+            s.generateKey(alg,true,["sign","verify"]).then(function(k) {
+                return s.sign("HMAC",k,data.buffer).then(function(sig) {
+                    s.verify("HMAC",k,sig,data).then(function(ok){console.log("valid "+ok);});
+                    new Uint8Array(sig)[0] ^= 1;
+                    s.verify("HMAC",k,sig,data).then(function(ok){console.log("changed "+ok);});
+                });
+            });
+            s.importKey("raw",data.subarray(1,4),alg,true,["sign"]).then(function(k) {
+                return s.exportKey("raw",k);
+            }).then(function(raw){ console.log(new Uint8Array(raw).join(",")); });
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        let mut log = out[0].console.clone();
+        log.sort();
+        assert_eq!(
+            log,
+            [
+                "186",
+                "97,98,99",
+                "InvalidAccessError",
+                "InvalidAccessError",
+                "changed false",
+                "true",
+                "valid true"
+            ],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn web_crypto_subtle_digest_and_hmac_known_vectors() {
-        // Assert SubtleCrypto against published test vectors — the surest correctness check for a
-        // hand-written hash. SHA-1/256/384/512 of "abc" and HMAC-SHA256(key="key", message=…).
+        // Published test vectors for SHA-1/256/384/512 of "abc" and HMAC-SHA256(key="key", message=…).
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(
             doc,
@@ -4984,6 +5121,28 @@ mod tests {
     }
 
     #[test]
+    fn session_storage_named_access_and_reentrant_coercion() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            var s = sessionStorage;
+            s.b = {toString:function(){s.a = 1; return "two";}};
+            var log = [s.length, s.getItem("b"), s.key(0), Object.keys(s).join(), "a" in s];
+            delete s.a;
+            log.push(s.length, s.getItem("a") === null, s.key(0));
+            s.clear();
+            log.push(s.length, Object.keys(s).length);
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("2|two|a|a,b|true|1|true|b|0|0"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn local_storage_round_trips_and_tracks_length() {
         let out = env_eval(
             "https://example.com/",
@@ -5268,16 +5427,25 @@ mod tests {
 
     #[test]
     fn crypto_random_failure_never_returns_fallback_bytes() {
-        let out = env_eval(
-            "https://example.com/",
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        webcrypto::FAIL_RANDOM.set(true);
+        let out = eval_source(
+            ctx,
             r#"
-            __cryptoRandom = function () { return null; };
             var values = new Uint8Array([17, 23]), errors = [];
             try { crypto.getRandomValues(values); } catch (e) { errors.push(e.name); }
             try { crypto.randomUUID(); } catch (e) { errors.push(e.name); }
             errors.join(',') + ':' + values.join(',')
         "#,
+            "entropy-failure",
         );
+        webcrypto::FAIL_RANDOM.set(false);
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(
             out.value.as_deref(),
@@ -8205,7 +8373,7 @@ mod tests {
         modules.insert(
             entry.clone(),
             r#"
-                var src = "postMessage('to:' + (typeof performance.timeOrigin));";
+                var src = "postMessage([typeof performance.timeOrigin, typeof document, typeof window, 'webkitURL' in self, btoa('A')].join('|'));";
                 var w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
                 w.onmessage = function (e) { document.body.setAttribute('data-reply', e.data); };
             "#
@@ -8229,7 +8397,10 @@ mod tests {
             dom::NodeData::Element(e) => e.attrs.get("data-reply").cloned(),
             _ => None,
         };
-        assert_eq!(reply.as_deref(), Some("to:number"));
+        assert_eq!(
+            reply.as_deref(),
+            Some("number|undefined|undefined|false|QQ==")
+        );
     }
 
     #[test]

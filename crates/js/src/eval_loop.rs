@@ -62,6 +62,23 @@ impl BootstrapHost for Engine {
     }
 }
 
+pub(super) fn remove_globals(ctx: &mut Ctx, names: &[&str]) -> Result<(), Value> {
+    let g = ctx.global_this();
+    let reflect = ctx.member_get(&g, "Reflect")?;
+    let delete = ctx.member_get(&reflect, "deleteProperty")?;
+    for name in names {
+        let removed = ctx.invoke(
+            delete.clone(),
+            reflect.clone(),
+            &[g.clone(), Value::str(*name)],
+        )?;
+        if !removed.boolean_value(ctx) {
+            return Err(ctx.make_error("TypeError", "Cannot remove host binding"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_environment(
     host: &mut impl BootstrapHost,
     url: &str,
@@ -79,9 +96,6 @@ pub(crate) fn prepare_environment(
     let scope = host.context();
     // Lumen can interrupt any of these operations, including from a native
     // callback creating a child realm. Never unwind through that boundary.
-    let bootstrap = |scope: &mut Ctx, source: &str, name: &'static str| {
-        eval_internal(scope, source, name).then_some(()).ok_or(name)
-    };
     #[derive(Clone)]
     struct EventBrands(Value);
     let global = scope.global_this();
@@ -102,7 +116,8 @@ pub(crate) fn prepare_environment(
     install_dom_primitives(scope, &global);
     wrappers::install(scope, &global).map_err(|_| "DOM wrappers")?;
     // Test harness host operations are retained privately, never exposed to page scripts.
-    bootstrap(scope, "delete globalThis.$262", "<hide-host>")?;
+    remove_globals(scope, &["$262"]).map_err(|_| "hide host")?;
+    primitives::install_base64(scope).map_err(|_| "base64")?;
     // Build `window`/`self`/`globalThis` aliases + the JS `document` over the primitives.
     bundle!("document", DOCUMENT_BOOTSTRAP, "<document>");
     // Timers / event loop.
@@ -121,9 +136,9 @@ pub(crate) fn prepare_environment(
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
-    bundle!("indexeddb", INDEXEDDB_BOOTSTRAP, "<indexeddb>");
-    // Web Crypto SubtleCrypto (digest + HMAC) — depends on `crypto` from browser-env.
-    bundle!("webcrypto", WEBCRYPTO_BOOTSTRAP, "<webcrypto>");
+    indexeddb::install(host.context()).map_err(|_| "IndexedDB")?;
+    storage::install(host.context()).map_err(|_| "Web Storage")?;
+    webcrypto::install(host.context()).map_err(|_| "Web Crypto")?;
     // SVG DOM (SVG* interfaces, animated-attribute reflection, SMIL) — depends on browser-env.
     bundle!("svg", SVG_BOOTSTRAP, "<svg>");
     Ok(())
@@ -198,16 +213,6 @@ pub(crate) const DOCUMENT_BOOTSTRAP: &str = include_str!("bootstrap/document.js"
 /// document via the JS `document` layer + the node-id `document.__getAttr/__setAttr/__removeAttr`
 /// helpers (now built over the native primitives in DOCUMENT_BOOTSTRAP).
 pub(crate) const BROWSER_ENV_BOOTSTRAP: &str = include_str!("bootstrap/browser_env.js");
-
-/// In-memory IndexedDB (`indexedDB`, IDBDatabase/ObjectStore/Index/Cursor/KeyRange/…). A pure-JS
-/// implementation backed by per-realm in-memory stores; values are deep-copied with `structuredClone`
-/// and requests/transactions run asynchronously on the microtask queue. Not persisted to disk.
-pub(crate) const INDEXEDDB_BOOTSTRAP: &str = include_str!("bootstrap/indexeddb.js");
-
-/// Web Crypto `crypto.subtle` (digest for SHA-1/256/384/512 and HMAC sign/verify/generate/import/
-/// export), a pure-JS implementation layered onto the `crypto` object from browser-env (whose
-/// getRandomValues already uses the OS CSPRNG via the `__cryptoRandom` native).
-pub(crate) const WEBCRYPTO_BOOTSTRAP: &str = include_str!("bootstrap/webcrypto.js");
 
 /// SVG DOM: the SVG* IDL interface constructors, animated-attribute reflection
 /// (SVGAnimatedLength.baseVal/animVal), and a SMIL animation engine. Depends on the element

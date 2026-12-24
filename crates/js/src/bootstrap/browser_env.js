@@ -1,4 +1,6 @@
 (function () {
+  // Keep the shared helpers working when worker setup removes the Window globals.
+  var document = globalThis.document, window = globalThis;
   // Events remain branded when passed between same-origin browsing contexts.
   var eventBrand = globalThis.__eventBrands;
   function brandEvent(event) { Object.defineProperty(event, eventBrand, { value: event }); }
@@ -633,48 +635,6 @@
     back: fn, forward: fn, go: fn
   };
 
-  // --- Storage (localStorage / sessionStorage) ---------------------------------------------
-  // `persistKey` (the origin) makes the bucket write-through to disk via __storageSave and load
-  // from __storageLoad — so localStorage survives reloads/restarts. sessionStorage passes none.
-  function makeStorage(persistKey) {
-    var map = Object.create(null);
-    if (persistKey && typeof __storageLoad === "function") {
-      try {
-        var saved = __storageLoad(persistKey);
-        if (saved) { var o = JSON.parse(saved); for (var k in o) { map[k] = String(o[k]); } }
-      } catch (e) {}
-    }
-    var persist = (persistKey && typeof __storageSave === "function")
-      ? function () { try { __storageSave(persistKey, JSON.stringify(map)); } catch (e) {} }
-      : function () {};
-    var s = {
-      getItem: function (k) { k = String(k); return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null; },
-      setItem: function (k, v) { map[String(k)] = String(v); persist(); },
-      removeItem: function (k) { delete map[String(k)]; persist(); },
-      clear: function () { map = Object.create(null); persist(); },
-      key: function (i) { var ks = Object.keys(map); return i >= 0 && i < ks.length ? ks[i] : null; }
-    };
-    Object.defineProperty(s, "length", { get: function () { return Object.keys(map).length; }, enumerable: false, configurable: true });
-    // Wrap in a Proxy so named access works too (`localStorage.foo = 1`, `localStorage.foo`,
-    // `delete localStorage.foo`, `Object.keys(localStorage)`), backed by the same map.
-    try {
-      return new Proxy(s, {
-        get: function (t, prop) { if (prop in t) { return t[prop]; } return typeof prop === "string" ? t.getItem(prop) : undefined; },
-        set: function (t, prop, val) { if (prop in t && prop !== "length") { t[prop] = val; } else { t.setItem(String(prop), val); } return true; },
-        deleteProperty: function (t, prop) { if (Object.prototype.hasOwnProperty.call(map, prop)) { t.removeItem(String(prop)); } else { delete t[prop]; } return true; },
-        has: function (t, prop) { return (prop in t) || (typeof prop === "string" && Object.prototype.hasOwnProperty.call(map, prop)); },
-        ownKeys: function () { return Object.keys(map); },
-        getOwnPropertyDescriptor: function (t, prop) {
-          if (Object.prototype.hasOwnProperty.call(map, prop)) { return { value: map[prop], writable: true, enumerable: true, configurable: true }; }
-          return undefined;
-        }
-      });
-    } catch (e) { return s; }
-  }
-  globalThis.localStorage = makeStorage((function () {
-    try { var o = location.origin; return (o && o !== "null") ? o : (location.protocol + location.pathname); } catch (e) { return "default"; }
-  })());
-  globalThis.sessionStorage = makeStorage();
 
   // --- screen ------------------------------------------------------------------------------
   globalThis.screen = {
@@ -9497,9 +9457,6 @@
     try { applyNodePrototype(__cachedNode(cachedNode), cachedNode); } catch (e) {}
   });
 
-  var StorageCtor = defClass("Storage");
-  Object.setPrototypeOf(globalThis.localStorage, StorageCtor.prototype);
-  Object.setPrototypeOf(globalThis.sessionStorage, StorageCtor.prototype);
 
   // CSSStyleDeclaration is a WebIDL iterable<> (over its property names by index). Put the default
   // iterator on the PROTOTYPE so `Symbol.iterator in CSSStyleDeclaration.prototype` holds (instances
@@ -11695,7 +11652,7 @@
   }
   // --- Dedicated Workers --------------------------------------------------------------------
   // A dedicated worker runs in its OWN Lumen realm (a real, separate global object) in the page's
-  // isolate, created and driven from Rust (crates/js/src/worker.rs + bootstrap/worker_env.js): `new
+  // isolate, created and driven from Rust (crates/js/src/worker.rs): `new
   // Worker(url)` calls the `__workerCreate` native, which builds the worker context, installs the
   // browser environment + a worker overlay, and runs the worker script there. Because the worker
   // has its own global, `self === globalThis` truly holds, so top-level declarations in the worker
@@ -13694,68 +13651,6 @@
       return out;
     };
   }
-
-  // base64 (btoa/atob) — pure JS implementation.
-  var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  def(globalThis, "btoa", function (input) {
-    var str = String(input), out = "";
-    for (var i = 0; i < str.length;) {
-      var c1 = str.charCodeAt(i++) & 0xff;
-      var c2 = str.charCodeAt(i++);
-      var c3 = str.charCodeAt(i++);
-      var e1 = c1 >> 2;
-      var e2 = ((c1 & 3) << 4) | ((isNaN(c2) ? 0 : c2) >> 4);
-      var e3 = isNaN(c2) ? 64 : (((c2 & 15) << 2) | ((isNaN(c3) ? 0 : c3) >> 6));
-      var e4 = isNaN(c3) ? 64 : (c3 & 63);
-      out += B64.charAt(e1) + B64.charAt(e2) + (e3 === 64 ? "=" : B64.charAt(e3)) + (e4 === 64 ? "=" : B64.charAt(e4));
-    }
-    return out;
-  });
-  def(globalThis, "atob", function (input) {
-    // Drop whitespace; keep '=' padding so groups stay 4-aligned.
-    var str = String(input).replace(/[^A-Za-z0-9+/=]/g, ""), out = "";
-    for (var i = 0; i + 3 < str.length; i += 4) {
-      var d1 = B64.indexOf(str.charAt(i));
-      var d2 = B64.indexOf(str.charAt(i + 1));
-      var p3 = str.charAt(i + 2), p4 = str.charAt(i + 3);
-      var d3 = B64.indexOf(p3), d4 = B64.indexOf(p4);
-      out += String.fromCharCode(((d1 << 2) | (d2 >> 4)) & 0xff);
-      if (p3 !== "=" && d3 >= 0) { out += String.fromCharCode(((d2 & 15) << 4) | (d3 >> 2)); }
-      if (p4 !== "=" && d4 >= 0) { out += String.fromCharCode(((d3 & 3) << 6) | d4); }
-    }
-    return out;
-  });
-
-  // crypto: platform CSPRNG via the host; failure must never produce predictable bytes.
-  function __randBytes(n) {
-    var bytes = __cryptoRandom(n);
-    if (!bytes || bytes.length !== n) {
-      throw new DOMException("Secure randomness is unavailable", "OperationError");
-    }
-    return bytes;
-  }
-  globalThis.crypto = {
-    getRandomValues: function (arr) {
-      if (!arr || typeof arr.length !== "number") { return arr; }
-      var bpe = arr.BYTES_PER_ELEMENT || 1;
-      var bytes = __randBytes(arr.length * bpe);
-      for (var i = 0; i < arr.length; i++) {
-        var v = 0;
-        for (var b = 0; b < bpe; b++) { v = (v * 256) + (bytes[i * bpe + b] || 0); }
-        arr[i] = v;
-      }
-      return arr;
-    },
-    randomUUID: function () {
-      var b = __randBytes(16);
-      b[6] = (b[6] & 0x0f) | 0x40; // version 4
-      b[8] = (b[8] & 0x3f) | 0x80; // variant 10
-      var hex = []; for (var i = 0; i < 16; i++) { hex.push((b[i] + 0x100).toString(16).slice(1)); }
-      return hex.slice(0, 4).join("") + "-" + hex.slice(4, 6).join("") + "-" + hex.slice(6, 8).join("") +
-             "-" + hex.slice(8, 10).join("") + "-" + hex.slice(10, 16).join("");
-    },
-    subtle: {}
-  };
 
   // --- FormData ----------------------------------------------------------------------------
   // Pure-JS FormData. Backed by an array of [name, value] entries. When constructed from a

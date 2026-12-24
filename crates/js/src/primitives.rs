@@ -637,54 +637,6 @@ pub(crate) fn percent_decode_str(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Directory where `localStorage` buckets persist (one JSON file per origin).
-pub(crate) fn storage_dir() -> std::path::PathBuf {
-    // Headless test runs and separate browser profiles must not share user data.
-    if let Some(directory) = std::env::var_os("BROWSER_STORAGE_DIR") {
-        return std::path::PathBuf::from(directory);
-    }
-    let base = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".imlunahey-browser").join("localstorage")
-}
-
-/// Map a storage key (an origin like `https://example.com`) to a safe filename.
-pub(crate) fn storage_path(key: &str) -> std::path::PathBuf {
-    let safe: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = if safe.is_empty() {
-        "default".to_string()
-    } else {
-        safe
-    };
-    storage_dir().join(format!("{}.json", &safe[..safe.len().min(180)]))
-}
-
-/// `__storageLoad(key) -> string` — the persisted JSON for `key`, or `""`.
-pub(crate) fn prim_storage_load(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let key = arg_str(scope, &args, 0);
-    let content = std::fs::read_to_string(storage_path(&key)).unwrap_or_default();
-    let s = js_str(scope, &content);
-    rv.set(s);
-}
-
-/// `__storageSave(key, json)` — persist `json` for `key` (localStorage write-through).
-pub(crate) fn prim_storage_save(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let key = arg_str(scope, &args, 0);
-    let json = arg_str(scope, &args, 1);
-    let _ = std::fs::create_dir_all(storage_dir());
-    let _ = std::fs::write(storage_path(&key), json);
-}
-
 /// `__cookie()` -> string — current document.cookie value for the page URL (from the host jar).
 pub(crate) fn prim_cookie(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     let state = host_state(scope);
@@ -733,32 +685,6 @@ fn prim_set_focus(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
 
 pub(crate) fn prim_focused_node(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     rv.set_double(focused_node().map_or(-1.0, |id| id as f64));
-}
-
-/// Fill bytes using the platform CSPRNG; never substitute predictable randomness.
-pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), getrandom::Error> {
-    getrandom::fill(buf)
-}
-
-/// `__cryptoRandom(n) -> [byte, ...]` — `n` real random bytes (for `crypto.getRandomValues`/UUID).
-pub(crate) fn prim_crypto_random(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let n = args.get(0).number_value(scope).unwrap_or(0.0);
-    let n = if n.is_finite() && n > 0.0 {
-        (n as usize).min(1 << 20)
-    } else {
-        0
-    };
-    let mut buf = vec![0u8; n];
-    if fill_random(&mut buf).is_err() {
-        // The JS boundary turns failure into OperationError without exposing any bytes.
-        rv.set_null();
-        return;
-    }
-    let arr = js_array(
-        scope,
-        buf.into_iter().map(|b| Value::Num(b as f64)).collect(),
-    );
-    rv.set(arr);
 }
 
 /// `__appendChild(parentId, childId)` — reparent child under parent.
@@ -2547,11 +2473,8 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__setAttr", prim_set_attr);
     set_fn(scope, global, "__removeAttr", prim_remove_attr);
     set_fn(scope, global, "__attrNames", prim_attr_names);
-    set_fn(scope, global, "__storageLoad", prim_storage_load);
-    set_fn(scope, global, "__storageSave", prim_storage_save);
     set_fn(scope, global, "__cookie", prim_cookie);
     set_fn(scope, global, "__setCookie", prim_set_cookie);
-    set_fn(scope, global, "__cryptoRandom", prim_crypto_random);
     set_fn(scope, global, "__scrollY", prim_scroll_y);
     set_fn(scope, global, "__prefersDark", prim_prefers_dark);
     set_fn(scope, global, "__scrollSet", prim_scroll_set);
@@ -2740,4 +2663,87 @@ mod lumen_tests {
         assert!(output[0].error.is_none(), "{:?}", output[0].error);
         assert_eq!(output[0].console, ["false", "true 0 0"]);
     }
+}
+
+pub(super) fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &c in input.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let v = val(c)?;
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn install_base64(ctx: &mut Ctx) -> Result<(), Value> {
+    let g = ctx.global_this();
+    let api = wrappers::Interfaces::new(ctx)?;
+    for (name, encode) in [("btoa", true), ("atob", false)] {
+        let f = ctx.new_native_fn(
+            name,
+            1,
+            Rc::new(move |ctx, _, args| {
+                let Some(arg) = args.first() else {
+                    return Err(ctx.make_error("TypeError", "Expected a string"));
+                };
+                let text = ctx.coerce_string(arg)?;
+                let result = if encode {
+                    text.chars()
+                        .map(|c| u8::try_from(c).ok())
+                        .collect::<Option<Vec<_>>>()
+                        .map(|data| base64_encode(&data))
+                } else {
+                    // HTML forgiving-base64 removes only ASCII whitespace and permits omitted padding.
+                    let cleaned: String =
+                        text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                    let payload = if cleaned.len().is_multiple_of(4) {
+                        cleaned
+                            .strip_suffix("==")
+                            .or_else(|| cleaned.strip_suffix('='))
+                            .unwrap_or(&cleaned)
+                    } else {
+                        &cleaned
+                    };
+                    if payload.len() % 4 == 1 || payload.contains('=') {
+                        None
+                    } else {
+                        base64_decode(payload)
+                            .map(|bytes| bytes.into_iter().map(char::from).collect())
+                    }
+                };
+                if let Some(s) = result {
+                    return Ok(Value::str(s));
+                }
+                let ctor = ctx.member_get(&ctx.global_this(), "DOMException")?;
+                Err(ctx.construct_value(
+                    ctor,
+                    &[
+                        Value::str("Invalid character"),
+                        Value::str("InvalidCharacterError"),
+                    ],
+                )?)
+            }),
+        );
+        api.builtin(ctx, &g, name, f)?;
+    }
+    Ok(())
 }
