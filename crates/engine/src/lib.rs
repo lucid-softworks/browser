@@ -2486,6 +2486,23 @@ mod tests {
     }
 
     #[test]
+    fn fixed_background_paints_through_offscreen_wrappers() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}header,main{height:100vh}
+            header{background:gray}aside{position:fixed;inset:0;overflow:hidden}
+            section{position:absolute;inset:0;background:lime}</style>
+            <header></header><main><div><div><aside><section></section></aside></div></div></main>"#,
+            "fixed-background-offscreen.html",
+            320,
+            240,
+        );
+        assert_eq!(px_at(&e, 120, 130), (0, 255, 0));
+        e.console_eval("window.scrollTo(0,100)");
+        e.render();
+        assert_eq!(px_at(&e, 120, 130), (0, 255, 0));
+    }
+
+    #[test]
     fn nested_fixed_dialog_stacks_in_nearest_context() {
         for (name, wrapper, level, expected) in [
             ("auto", "", 3, "dialog"),
