@@ -54,7 +54,7 @@ jobs:
             binary: browser.exe
           # Tagged releases stay on GitHub-hosted macOS.
           - &macos-arm64
-            os: ${{ github.ref_type == 'tag' && 'macos-15' || 'pulsar-macos' }}
+            os: ${{ github.ref_type == 'tag' && 'macos-15' || 'lucid-macos-arm64' }}
             platform: macos-arm64
             arch: arm64
             binary: browser
