@@ -5,6 +5,25 @@ use std::collections::HashMap;
 // Flexbox layout
 // ---------------------------------------------------------------------------------------------
 
+/// One entry per nested flex container, scoped to this layout_document call.
+/// The style map, viewport, and source tree are fixed during the call. Retain
+/// only scalar measurements: final placement always lays out the real subtree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ProbeConstraints {
+    dimensions: Dimensions,
+    positioned: Rect,
+    query_height: f32,
+    quirks_table_basis: Option<f32>,
+    scrollport: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlexProbe {
+    constraints: ProbeConstraints,
+    height: f32,
+    outer_width: f32,
+}
+
 /// Lay out the flex items of `boxx` (a flex container whose content rect is already positioned
 /// and width-sized). Returns the container's content height. Supports row/column (+ reverse),
 /// wrap, gap, flex-grow/shrink/basis, justify-content, align-items/align-self.
@@ -253,10 +272,157 @@ fn layout_flex_with_height(
             }
         }
 
-        let used_main: f32 = sizes.iter().sum::<f32>() + total_gap;
+        // Order items along main axis (reverse handled by iterating in reverse).
+        let order_iter: Vec<usize> = if reverse {
+            line.iter().rev().cloned().collect()
+        } else {
+            line.to_vec()
+        };
+        // sizes are indexed by position in `line`; build a lookup.
+        let size_of = |mi: usize| -> f32 {
+            let k = line.iter().position(|&x| x == mi).unwrap();
+            sizes[k]
+        };
+
+        // ---- Pass A: lay out each item's contents at its constrained main size so we learn the
+        // height (row) / extent each item actually occupies. The intrinsic estimate in `metas`
+        // is only a single line of text; wrapped content can be taller, and a nested
+        // flex/grid/block child can be much taller. We use the real laid-out height to size the
+        // line cross extent (row) and so the next item / line clears it. Without this, a flex
+        // item that reported one line but wrapped to three would let the following sibling sit on
+        // top of it (the observed vertical overlap).
+        let mut actual_cross: Vec<f32> = vec![0.0; metas.len()]; // per-meta, item margin-box cross
+        let mut extents: Vec<f32> = vec![0.0; metas.len()]; // per-meta, used main extent
+                                                            // For `align-*: [first|last] baseline`: each participating item's baseline as an offset from
+                                                            // its cross-start margin edge. Only well-defined for a (horizontal) row container — see below.
+        let mut item_baseline: Vec<Option<f32>> = vec![None; metas.len()];
+        for &mi in line {
+            let item_main = size_of(mi);
+            let meta = &metas[mi];
+            let child = &boxx.children[meta.idx];
+            let mut dimensions = child.dimensions;
+            let main = (item_main - meta.main_edges).max(0.);
+            let cross = (meta.cross - meta.cross_edges).max(0.);
+            (dimensions.content.width, dimensions.content.height) = if main_horizontal {
+                (main, cross)
+            } else {
+                (cross, main)
+            };
+            let resolved = match meta.align {
+                style::AlignSelf::Auto => align_items_to_self(cs.align_items),
+                other => other,
+            };
+            let baseline = main_horizontal
+                && matches!(
+                    resolved,
+                    style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
+                );
+            // A baseline needs the actual fragments. Anonymous boxes and
+            // generated inline content do not have a unique element key.
+            let key = child.node.filter(|_| {
+                !baseline
+                    && matches!(child.content, BoxContent::Block)
+                    && matches!(
+                        display_of(child, styles),
+                        style::Display::Flex | style::Display::InlineFlex
+                    )
+            });
+            let constraints = ProbeConstraints {
+                dimensions,
+                positioned: ctx.positioned,
+                query_height: ctx.query_height,
+                quirks_table_basis: ctx.quirks_table_basis,
+                scrollport: ctx.scrollport,
+            };
+            let cached = key
+                .and_then(|id| ctx.flex_probes.borrow().get(&id).copied())
+                .filter(|entry| entry.constraints == constraints);
+            let measured = cached.unwrap_or_else(|| {
+                let mut probe = child.clone();
+                probe.dimensions = dimensions;
+                let height = layout_flex_item_contents(&mut probe, ctx, styles, measurer);
+                if baseline {
+                    let last = resolved == style::AlignSelf::LastBaseline;
+                    item_baseline[mi] = Some(flex_item_baseline(&probe, last, vertical_wm, styles));
+                }
+                let result = FlexProbe {
+                    constraints,
+                    height,
+                    outer_width: probe.dimensions.margin_box().width,
+                };
+                if let Some(id) = key {
+                    ctx.flex_probes.borrow_mut().insert(id, result);
+                }
+                result
+            });
+            let laid = measured.height;
+            // For column flex the main extent is the laid-out height (so the next item clears it).
+            extents[mi] = if main_horizontal {
+                item_main
+            } else {
+                let has_explicit_main = explicit_height(&boxx.children[meta.idx], styles).is_some();
+                if has_explicit_main
+                    || (main_avail.is_finite()
+                        && style_of(&boxx.children[meta.idx], styles)
+                            .is_some_and(|cs| cs.overflow_scrollport))
+                {
+                    item_main
+                } else {
+                    let laid_main = laid + meta.main_edges;
+                    laid_main.max(item_main)
+                }
+            };
+
+            // The item's cross-axis margin-box extent: explicit cross size if set, else the
+            // greater of the single-line estimate and what the contents actually needed.
+            let has_explicit_cross = if main_horizontal {
+                explicit_height(child, styles).is_some()
+            } else {
+                resolved_width(child, styles, content.width).is_some()
+            };
+            let cross_extent = if has_explicit_cross {
+                meta.cross
+            } else if main_horizontal {
+                (laid + meta.cross_edges).max(meta.cross)
+            } else {
+                // Vertical container: cross is the width. The intrinsic estimate (`meta.cross`) misses
+                // inline-block / atomic content (`intrinsic_width` only counts text + block children),
+                // so fall back to the actually laid-out margin-box width.
+                measured.outer_width.max(meta.cross)
+            };
+            actual_cross[mi] = if main_horizontal {
+                row_cross_size(child, styles, cross_extent, definite_height)
+            } else {
+                cross_extent
+            };
+        }
+
+        // The line's reference baseline = the largest item baseline; baseline-aligned items then
+        // shift so their baselines coincide there.
+        let ref_baseline: Option<f32> = item_baseline
+            .iter()
+            .filter_map(|b| *b)
+            .fold(None, |acc, b| Some(acc.map_or(b, |a: f32| a.max(b))));
+
+        // Cross size of this line = max actual item cross size, but if the container has an
+        // explicit cross size and this is a single line, the line fills the container's cross
+        // extent (so alignment / stretch are measured against the container box).
+        let content_cross: f32 = line.iter().map(|&mi| actual_cross[mi]).fold(0.0, f32::max);
+        let line_cross: f32 = match cross_container {
+            Some(c) if !wrap => c,
+            Some(c) if lines.len() == 1 => c.max(content_cross),
+            _ => content_cross,
+        };
+
+        let used_main: f32 = line.iter().map(|&mi| extents[mi]).sum::<f32>() + total_gap;
         // Positional alignment can shift overflowing content before the start edge.
         // Distributed alignment must not turn a deficit into negative gaps.
-        let free_space = main_box - used_main;
+        // An auto-height column grows with its contents.
+        let free_space = if main_avail.is_finite() {
+            main_box - used_main
+        } else {
+            0.
+        };
         let leftover = free_space.max(0.0);
 
         // justify-content: leading offset + spacing between items.
@@ -279,107 +445,6 @@ fn layout_flex_with_height(
                 let each = leftover / (n + 1) as f32;
                 (each, each)
             }
-        };
-
-        // Order items along main axis (reverse handled by iterating in reverse).
-        let order_iter: Vec<usize> = if reverse {
-            line.iter().rev().cloned().collect()
-        } else {
-            line.to_vec()
-        };
-        // sizes are indexed by position in `line`; build a lookup.
-        let size_of = |mi: usize| -> f32 {
-            let k = line.iter().position(|&x| x == mi).unwrap();
-            sizes[k]
-        };
-
-        // ---- Pass A: lay out each item's contents at its constrained main size so we learn the
-        // height (row) / extent each item actually occupies. The intrinsic estimate in `metas`
-        // is only a single line of text; wrapped content can be taller, and a nested
-        // flex/grid/block child can be much taller. We use the real laid-out height to size the
-        // line cross extent (row) and so the next item / line clears it. Without this, a flex
-        // item that reported one line but wrapped to three would let the following sibling sit on
-        // top of it (the observed vertical overlap).
-        let mut actual_cross: Vec<f32> = vec![0.0; metas.len()]; // per-meta, item margin-box cross
-        let mut actual_laid: Vec<f32> = vec![0.0; metas.len()]; // per-meta, content height laid out
-                                                                // For `align-*: [first|last] baseline`: each participating item's baseline as an offset from
-                                                                // its cross-start margin edge. Only well-defined for a (horizontal) row container — see below.
-        let mut item_baseline: Vec<Option<f32>> = vec![None; metas.len()];
-        for &mi in line {
-            let item_main = size_of(mi);
-            let meta = &metas[mi];
-            // The final pass needs the original structure (not already-flattened table rows
-            // or inline fragments). Measure and read baselines from a scratch subtree.
-            let mut probe = boxx.children[meta.idx].clone();
-            let child = &mut probe;
-            // Tentatively size the content box so contents lay out at the right main extent.
-            let content_main = (item_main - meta.main_edges).max(0.0);
-            if main_horizontal {
-                child.dimensions.content.width = content_main;
-                child.dimensions.content.height = (meta.cross - meta.cross_edges).max(0.0);
-            } else {
-                child.dimensions.content.height = content_main;
-                child.dimensions.content.width = (meta.cross - meta.cross_edges).max(0.0);
-            }
-            let laid = layout_flex_item_contents(child, ctx, styles, measurer);
-            actual_laid[mi] = laid;
-            // The item's cross-axis margin-box extent: explicit cross size if set, else the
-            // greater of the single-line estimate and what the contents actually needed.
-            let has_explicit_cross = if main_horizontal {
-                explicit_height(child, styles).is_some()
-            } else {
-                resolved_width(child, styles, content.width).is_some()
-            };
-            let cross_extent = if has_explicit_cross {
-                meta.cross
-            } else if main_horizontal {
-                (laid + meta.cross_edges).max(meta.cross)
-            } else {
-                // Vertical container: cross is the width. The intrinsic estimate (`meta.cross`) misses
-                // inline-block / atomic content (`intrinsic_width` only counts text + block children),
-                // so fall back to the actually laid-out margin-box width.
-                child.dimensions.margin_box().width.max(meta.cross)
-            };
-            actual_cross[mi] = if main_horizontal {
-                row_cross_size(child, styles, cross_extent, definite_height)
-            } else {
-                cross_extent
-            };
-
-            // Record the item's baseline if it participates in baseline alignment. Only meaningful
-            // when the item's baseline is parallel to the cross axis — for a ROW container that's the
-            // usual case; for a COLUMN container the baseline is perpendicular to the cross axis and
-            // the spec falls back to start alignment, so we leave it `None`.
-            let resolved = match metas[mi].align {
-                style::AlignSelf::Auto => align_items_to_self(cs.align_items),
-                other => other,
-            };
-            if main_horizontal
-                && matches!(
-                    resolved,
-                    style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
-                )
-            {
-                let last = matches!(resolved, style::AlignSelf::LastBaseline);
-                item_baseline[mi] = Some(flex_item_baseline(child, last, vertical_wm, styles));
-            }
-        }
-
-        // The line's reference baseline = the largest item baseline; baseline-aligned items then
-        // shift so their baselines coincide there.
-        let ref_baseline: Option<f32> = item_baseline
-            .iter()
-            .filter_map(|b| *b)
-            .fold(None, |acc, b| Some(acc.map_or(b, |a: f32| a.max(b))));
-
-        // Cross size of this line = max actual item cross size, but if the container has an
-        // explicit cross size and this is a single line, the line fills the container's cross
-        // extent (so alignment / stretch are measured against the container box).
-        let content_cross: f32 = line.iter().map(|&mi| actual_cross[mi]).fold(0.0, f32::max);
-        let line_cross: f32 = match cross_container {
-            Some(c) if !wrap => c,
-            Some(c) if lines.len() == 1 => c.max(content_cross),
-            _ => content_cross,
         };
 
         // ---- Pass B: position each item now that the line cross size is known. For column flex
@@ -441,23 +506,7 @@ fn layout_flex_with_height(
                 cross_off
             };
 
-            // For column flex the main extent is the laid-out height (so the next item clears it).
-            let main_extent = if main_horizontal {
-                item_main
-            } else {
-                let has_explicit_main = explicit_height(&boxx.children[meta.idx], styles).is_some();
-                if has_explicit_main
-                    || (main_avail.is_finite()
-                        && style_of(&boxx.children[meta.idx], styles)
-                            .is_some_and(|cs| cs.overflow_scrollport))
-                {
-                    item_main
-                } else {
-                    let laid_main = actual_laid[mi] + meta.main_edges;
-                    laid_main.max(item_main)
-                }
-            };
-
+            let main_extent = extents[mi];
             // Compute the child's margin-box origin in (main, cross) then map to (x, y).
             let cur_main = if main_horizontal { pos } else { col_pos };
             let main_origin = main_start + cur_main;
@@ -1078,7 +1127,12 @@ fn layout_item_contents_with_height(
         style::Display::Grid | style::Display::InlineGrid => {
             layout_grid(boxx, child_ctx, styles, measurer)
         }
-        style::Display::Table => {
+        // A blockified row group still needs a table formatting context for
+        // its child rows. Use the item as the wrapper for their shared grid.
+        style::Display::Table
+        | style::Display::TableRowGroup
+        | style::Display::TableHeaderGroup
+        | style::Display::TableFooterGroup => {
             crate::table::layout_table(boxx, child_ctx, styles, measurer, None)
         }
         _ if style_of(boxx, styles)

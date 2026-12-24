@@ -113,6 +113,7 @@ impl Engine {
                     styles: snapshot.styles,
                     console: Vec::new(),
                     images,
+                    image_sources: None,
                 };
                 child.layout_cache = None;
                 renderer.version = Some(snapshot.version);
