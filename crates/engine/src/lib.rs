@@ -3919,6 +3919,89 @@ mod tests {
     }
 
     #[test]
+    fn textarea_placeholder_respects_default_and_current_text() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}textarea{display:block;border:0;padding:0;height:60px;color:blue}
+            textarea::placeholder{color:red}
+            </style><textarea id="field" placeholder="Search">Default</textarea>"#,
+            "browser_textarea_placeholder.html",
+            300,
+            100,
+        );
+        let hint = |e: &Engine| {
+            (0..60).any(|y| {
+                (0..100).any(|x| {
+                    let (r, _, b) = px_at(e, x, y);
+                    r > b
+                })
+            })
+        };
+        assert!(!hint(&e));
+        e.console_eval("field.value=''");
+        e.render();
+        assert!(hint(&e));
+        e.console_eval("field.value='Typed'");
+        e.render();
+        assert!(!hint(&e));
+    }
+
+    #[test]
+    fn placeholder_alpha_blends_over_the_input_background() {
+        let e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}input{display:block;border:0;padding:0;height:40px;font-size:18px;background:white}
+            input::placeholder{color:#00000040}
+            </style><input placeholder="Search">"#,
+            "browser_placeholder_alpha.html",
+            300,
+            100,
+        );
+        let darkest = (0..40)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .map(|(x, y)| px_at(&e, x, y).0)
+            .min()
+            .unwrap();
+        assert!((190..225).contains(&darkest), "{darkest}");
+    }
+
+    #[test]
+    fn empty_input_centers_and_colors_only_its_placeholder() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}input{position:absolute;top:0;left:0;display:block;border:0;padding:0;height:60px;font:16px/20px sans-serif;color:blue;--hint:red}
+            input::placeholder{color:var(--hint)}
+            </style><input id="field" placeholder="Search">"#,
+            "browser_placeholder_paint.html",
+            300,
+            100,
+        );
+        let ink = |e: &Engine, red: bool| {
+            (0..60)
+                .filter(|&y| {
+                    (0..100).any(|x| {
+                        let (r, _, b) = px_at(e, x, y);
+                        if red {
+                            r > b
+                        } else {
+                            b > r
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = ink(&e, true);
+        assert!(
+            !rows.is_empty() && rows.iter().all(|y| (18..44).contains(y)),
+            "{rows:?}"
+        );
+        e.console_eval("field.value='Search'");
+        e.render();
+        assert_eq!(ink(&e, false), rows);
+        assert!(ink(&e, true).is_empty());
+    }
+
+    #[test]
     fn single_line_fields_keep_one_line_when_empty_or_narrow() {
         let mut e = load_rendered(
             r#"<style>

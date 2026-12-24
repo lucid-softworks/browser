@@ -968,6 +968,7 @@ pub(crate) fn compute_element_style<'a>(
         mask_gradient: None,
         // `content` only applies to generated pseudo-elements; ordinary elements never carry one.
         content: None,
+        placeholder_color: None,
         before: None,
         after: None,
         // `color-scheme` inherits (initial `Normal`).
@@ -1048,6 +1049,7 @@ pub(crate) fn compute_element_style<'a>(
         Vec::new();
     let mut after_matches: Vec<(u8, u32, usize, &'a [(String, String)], Option<&'a str>)> =
         Vec::new();
+    let mut placeholder_matches = Vec::new();
     let mut consider = |entry: &Entry<'a>| {
         // The compound must match the originating element either way; the pseudo just routes the
         // declarations to the element's ::before/::after style.
@@ -1066,6 +1068,15 @@ pub(crate) fn compute_element_style<'a>(
             }
             Some(PseudoElement::After) => {
                 after_matches.push((
+                    entry.origin,
+                    entry.compiled.specificity,
+                    entry.order,
+                    entry.decls,
+                    entry.base,
+                ));
+            }
+            Some(PseudoElement::Other(key)) if key == "placeholder" => {
+                placeholder_matches.push((
                     entry.origin,
                     entry.compiled.specificity,
                     entry.order,
@@ -1413,6 +1424,21 @@ pub(crate) fn compute_element_style<'a>(
     // Cascade ::before / ::after styles. Each inherits from this element's computed style, then
     // applies its own matching rules. A pseudo-element only generates a box when its `content`
     // resolves to Some, so we keep the result only in that case.
+    if matches!(el.tag.as_str(), "input" | "textarea") && el.attrs.contains_key("placeholder") {
+        // Resolve only the placeholder foreground. Normal text colors
+        // discard alpha, but translucent hints must blend with the field.
+        placeholder_matches.sort_by_key(|m| (m.0, m.1, m.2));
+        for (_, _, _, decls, _) in placeholder_matches {
+            for (prop, val) in decls {
+                if prop == "color" {
+                    let value = resolve_vars(val, &vars);
+                    if let Some(color) = parse_rgba_ctx(&value, style.color, style.color) {
+                        style.placeholder_color = Some(color);
+                    }
+                }
+            }
+        }
+    }
     style.before = cascade_pseudo(&style, el, &before_matches, &vars);
     style.after = cascade_pseudo(&style, el, &after_matches, &vars);
 

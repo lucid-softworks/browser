@@ -289,7 +289,7 @@ pub(crate) fn layout_inline_children(
     // Emit positioned boxes per line.
     let mut new_children: Vec<LayoutBox> = Vec::new();
     let mut y = content.y;
-    if boxx.style.is_button {
+    if boxx.style.is_button || boxx.style.is_single_line_input {
         let lines_height = lines.iter().map(|line| line.height).sum::<f32>();
         y += (content.height - lines_height).max(0.) / 2.;
     }

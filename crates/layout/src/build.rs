@@ -37,9 +37,9 @@ pub(crate) fn textarea_text_content(doc: &dom::Document, id: dom::NodeId) -> Str
 
 /// The text a form control (`<input>` / `<textarea>`) should render inside its box, or `None`
 /// if `el` isn't such a control. Returns `Some(String)` (possibly empty → a styled-but-empty box):
-///   * `<textarea>`: its live `value` attribute (or empty);
+///   * `<textarea>`: its current value or default text;
 ///   * text-like `<input>` (text/search/email/url/tel/password/number/no-type): its `value`
-///     (with `type=password` masked to bullets), else its `placeholder`, else empty;
+///     (with `type=password` masked to bullets), or empty;
 ///   * `<input type=submit|button|reset>`: its `value` as the button label (defaulting to a
 ///     conventional label when absent);
 ///   * other input types (checkbox/radio/hidden/file/image/color/range/date…): `None` (no text).
@@ -76,7 +76,7 @@ pub(crate) fn input_display_text(el: &dom::ElementData, textarea_default: &str) 
             }
             return Some(value.to_string());
         }
-        return Some(attr("placeholder").unwrap_or("").to_string());
+        return Some(String::new());
     }
     if matches!(ty.as_str(), "submit" | "button" | "reset") {
         let default = match ty.as_str() {
@@ -300,6 +300,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_legend: false,
         quirks_body: false,
         is_button: false,
+        is_single_line_input: false,
         is_iframe: false,
         is_svg: false,
         underline: cs.underline,
@@ -761,15 +762,16 @@ pub(crate) fn build_replaced_or_control(
             // A value or placeholder is one unwrapped line, even in a narrow flex item.
             ps.white_space = style::WhiteSpace::Pre;
             bx.style.clips_overflow = true;
+            bx.style.is_single_line_input = true;
         }
-        // The value/placeholder text. When focused on a caret field, the "label" includes the
-        // placeholder only when there's no real value; browsers hide the placeholder while editing,
-        // so suppress it and show just the caret. We can tell value from placeholder by checking
-        // the raw `value` attribute.
-        let has_value = el.current_value().map(|v| !v.is_empty()).unwrap_or(false)
-            || el.tag.eq_ignore_ascii_case("textarea");
-        let show_text = if caret && !has_value {
-            String::new()
+        // Only empty, unfocused text controls display a hint. Keep its
+        // foreground separate from the control value and caret.
+        let show_text = if text_field && label.is_empty() && !caret {
+            if let Some(color) = cs.placeholder_color {
+                ps.color = (color.r, color.g, color.b);
+                ps.opacity *= color.a as f32 / 255.;
+            }
+            el.attrs.get("placeholder").cloned().unwrap_or_default()
         } else {
             label
         };

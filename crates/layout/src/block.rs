@@ -932,6 +932,14 @@ pub(crate) fn resolve_out_of_flow(
     // sits after "12345", not at the container origin). Reset by a real block, which starts a line.
     let mut inline_cursor: Option<(f32, f32)> = None;
     for i in 0..boxx.children.len() {
+        // A control's inline text and caret share its DOM node for hit testing.
+        // Their positions were already resolved inside the control's line box.
+        let child = &boxx.children[i];
+        if child.node == boxx.node
+            && matches!(child.content, BoxContent::Text(_) | BoxContent::Caret)
+        {
+            continue;
+        }
         match position_of(&boxx.children[i], styles) {
             style::Position::Absolute => {
                 let fa = flex_align_for(&boxx.children[i]);
