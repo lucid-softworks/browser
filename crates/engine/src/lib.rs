@@ -2038,6 +2038,37 @@ mod tests {
     }
 
     #[test]
+    fn column_limits_and_percentage_spacers_leave_search_clickable() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        body {margin:0;display:flex;flex-direction:column}
+        #hero {display:flex;flex-direction:column;height:700px;max-height:290px}
+        #logo {height:1200px;max-height:230px;flex-shrink:0}
+        #gap {height:calc(100% - 400px)}
+        #pad {box-sizing:border-box;padding:10px;height:60px}
+        #field {height:44px}
+        </style><body><div id="hero"><div id="logo"><div id="gap"></div></div><div id="pad"></div></div><input id="field"></body>"#,
+            "browser_column_limits.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("[hero,logo,gap,pad].map(n=>n.getBoundingClientRect().height).join()"),
+            "290,230,0,60"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(50,305).id"),
+            "field"
+        );
+        assert_eq!(
+            e.console_eval(
+                "gap.style.height='calc(50% + 5px)'; gap.getBoundingClientRect().height"
+            ),
+            "120"
+        );
+    }
+
+    #[test]
     fn quirks_table_percentage_height_uses_the_body_content_area() {
         for (doctype, body, expected) in [
             ("", "", "392"),

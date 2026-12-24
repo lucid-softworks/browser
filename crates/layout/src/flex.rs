@@ -164,7 +164,18 @@ fn layout_flex_with_height(
             ccs.height
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
         };
-        let base_main = base_content + main_edges;
+        let base_main =
+            if !main_horizontal && ccs.flex_basis.is_none() && ccs.flex_basis_pct.is_none() {
+                flex_outer_height(
+                    child,
+                    styles,
+                    base_content + main_edges,
+                    definite_height,
+                    true,
+                )
+            } else {
+                base_content + main_edges
+            };
         // Cross base size (content-box) for the item.
         let cross_content = if main_horizontal {
             ccs.height
@@ -376,7 +387,7 @@ fn layout_flex_with_height(
                 item_main
             } else {
                 let has_explicit_main = explicit_height(&boxx.children[meta.idx], styles).is_some();
-                if has_explicit_main
+                let outer = if has_explicit_main
                     || (main_avail.is_finite()
                         && style_of(&boxx.children[meta.idx], styles)
                             .is_some_and(|cs| cs.overflow_scrollport))
@@ -385,7 +396,8 @@ fn layout_flex_with_height(
                 } else {
                     let laid_main = laid + meta.main_edges;
                     laid_main.max(item_main)
-                }
+                };
+                flex_outer_height(child, styles, outer, definite_height, false)
             };
 
             // The item's cross-axis margin-box extent: explicit cross size if set, else the
@@ -980,6 +992,17 @@ fn row_cross_size(
     outer: f32,
     basis: Option<f32>,
 ) -> f32 {
+    flex_outer_height(child, styles, outer, basis, true)
+}
+
+// Re-clamp after flexing without restoring a specified height that flex-shrink reduced.
+fn flex_outer_height(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    outer: f32,
+    basis: Option<f32>,
+    use_specified: bool,
+) -> f32 {
     let Some(cs) = style_of(child, styles) else {
         return outer;
     };
@@ -991,8 +1014,22 @@ fn row_cross_size(
     } else {
         margins + edges
     };
-    let height = cs.height.unwrap_or(outer - outside);
-    (clamp_height(child, height, basis.unwrap_or(0.), styles) + outside).max(margins + edges)
+    let mut height = if use_specified {
+        cs.height.unwrap_or(outer - outside)
+    } else {
+        outer - outside
+    };
+    let resolve = |limit: style::SizeConstraint| match limit {
+        style::SizeConstraint::Px(px) => Some(px),
+        style::SizeConstraint::Pct(p) => basis.map(|h| h * p),
+    };
+    if let Some(max) = cs.max_height.and_then(resolve) {
+        height = height.min(max);
+    }
+    if let Some(min) = cs.min_height.and_then(resolve) {
+        height = height.max(min);
+    }
+    (height + outside).max(margins + edges)
 }
 
 /// An intrinsic cross-axis height estimate for a flex item (single line of text or explicit).
