@@ -3135,6 +3135,32 @@ mod tests {
     }
 
     #[test]
+    fn nested_inline_padding_advances_and_wraps_with_its_contents() {
+        let mut doc = dom::Document::new();
+        let nav = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, nav, "style", "font-size:10px;text-align:center");
+        for label in ["ab", "cd"] {
+            let span = doc.append_element(nav, "span");
+            set_attr(&mut doc, span, "style", "padding:0 8px");
+            let link = doc.append_element(span, "a");
+            set_attr(&mut doc, link, "style", "padding:0 2px");
+            doc.append_child(link, dom::NodeData::Text(label.into()));
+        }
+        let styles = style::cascade(&doc, &[]);
+        let layout =
+            |width| layout_document(&doc, &styles, width, 200., &Stub, &HashMap::new(), None);
+        let wide = layout(100.);
+        let words = collect_text_box_list(&wide);
+        // Two 12px words, 40px padding, 6px collapsed space.
+        assert_eq!(words[0].dimensions.content.x, 25.);
+        assert_eq!(words[1].dimensions.content.x, 63.);
+        let narrow = layout(65.);
+        let words = collect_text_box_list(&narrow);
+        assert!(words[1].dimensions.content.y > words[0].dimensions.content.y);
+        assert_eq!(words[0].dimensions.content.x, words[1].dimensions.content.x);
+    }
+
+    #[test]
     fn inline_block_sits_inline_with_intrinsic_width() {
         // body > p > [ "ab", inline-block span("XY"), "cd" ]
         let mut doc = dom::Document::new();

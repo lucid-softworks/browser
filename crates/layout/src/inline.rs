@@ -113,7 +113,15 @@ pub(crate) fn layout_inline_children(
             line_h = 0.0;
             continue;
         }
-        let (w, fs, h, leads_space) = item.metrics(measurer);
+        let (mut w, fs, h, leads_space) = item.metrics(measurer);
+        let mut offset = 0.;
+        if let InlineItem::Word {
+            leading, trailing, ..
+        } = &item
+        {
+            offset = *leading;
+            w += leading + trailing;
+        }
         // A collapsed space advances the same amount whether the following
         // word continues this paint run or starts a differently colored span.
         let space_style = match (&item, cur.last()) {
@@ -214,7 +222,7 @@ pub(crate) fn layout_inline_children(
         }
         max_fs = max_fs.max(fs);
         line_h = line_h.max(h);
-        cur.push((item, cursor_x));
+        cur.push((item, cursor_x + offset));
         cursor_x += w;
     }
     if !cur.is_empty() {
@@ -499,6 +507,9 @@ pub(crate) enum InlineItem {
         node: Option<dom::NodeId>,
         leads_space: bool,
         ends_space: bool,
+        /// Horizontal padding of inline ancestors that start or end on this word.
+        leading: f32,
+        trailing: f32,
     },
     /// An atomic box (inline-block / inline-flex / inline-grid) already laid out at a tentative
     /// origin; it advances the pen by its margin-box width and is repositioned on its line.
@@ -635,6 +646,8 @@ pub(crate) fn collect_inline_items(
                             node,
                             leads_space: false,
                             ends_space: false,
+                            leading: 0.,
+                            trailing: 0.,
                         });
                         rest = &rest[end..];
                     }
@@ -649,6 +662,8 @@ pub(crate) fn collect_inline_items(
                             node,
                             leads_space: false,
                             ends_space: false,
+                            leading: 0.,
+                            trailing: 0.,
                         });
                     }
                 } else {
@@ -675,6 +690,8 @@ pub(crate) fn collect_inline_items(
                                 node,
                                 leads_space: i == 0,
                                 ends_space: false,
+                                leading: 0.,
+                                trailing: 0.,
                             });
                         }
                     }
@@ -692,7 +709,22 @@ pub(crate) fn collect_inline_items(
                 });
             }
             BoxContent::Inline => {
+                let start = out.len();
                 collect_inline_items(child.children, ctx, containing_size, styles, measurer, out);
+                // The wrapper disappears during flattening. Attach its padding to
+                // the boundary fragments so it neither wraps alone nor repeats on
+                // continuation lines. Nested wrappers contribute cumulatively.
+                let padding = child.dimensions.padding;
+                match out[start..].first_mut() {
+                    Some(InlineItem::Word { leading, .. }) => *leading += padding.left,
+                    Some(InlineItem::Atomic(b)) => b.dimensions.margin.left += padding.left,
+                    _ => {}
+                }
+                match out[start..].last_mut() {
+                    Some(InlineItem::Word { trailing, .. }) => *trailing += padding.right,
+                    Some(InlineItem::Atomic(b)) => b.dimensions.margin.right += padding.right,
+                    _ => {}
+                }
             }
             BoxContent::Image(_) => {
                 // An atomic inline image: position its (pre-sized) content box at a tentative
