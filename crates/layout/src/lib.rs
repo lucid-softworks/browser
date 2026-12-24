@@ -3758,6 +3758,60 @@ mod tests {
     }
 
     #[test]
+    fn grid_item_caps_inline_picture_after_an_anonymous_block() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        let item = doc.append_element(grid, "div");
+        let spacer = doc.append_element(item, "div");
+        let picture = doc.append_element(item, "picture");
+        let img = doc.append_element(picture, "img");
+        let styles = HashMap::from([
+            (
+                grid,
+                style::ComputedStyle {
+                    display: style::Display::Grid,
+                    align_items: style::AlignItems::Center,
+                    ..Default::default()
+                },
+            ),
+            (
+                item,
+                style::ComputedStyle {
+                    max_height: Some(style::SizeConstraint::Px(120.)),
+                    ..block_style(true)
+                },
+            ),
+            (spacer, block_style(true)),
+            (picture, block_style(false)),
+            (
+                img,
+                style::ComputedStyle {
+                    max_width: Some(style::SizeConstraint::Pct(1.)),
+                    max_height: Some(style::SizeConstraint::Pct(1.)),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        for (width, expected) in [(800., (300., 120.)), (200., (200., 80.))] {
+            let root = layout_document(
+                &doc,
+                &styles,
+                width,
+                600.,
+                &Stub,
+                &HashMap::from([(img, (1000., 400.))]),
+                None,
+            );
+            let r = rect_of(&root, img);
+            assert!(
+                (r.width - expected.0).abs() < 0.01 && (r.height - expected.1).abs() < 0.01,
+                "{r:?}"
+            );
+            assert!(rect_of(&root, item).height <= 120.);
+        }
+    }
+
+    #[test]
     fn inline_image_advances_the_line() {
         // body > p > [ "ab", img(20x10), "cd" ]: the image is atomic inline, to the right of "ab".
         let mut doc = dom::Document::new();

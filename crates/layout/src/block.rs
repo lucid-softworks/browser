@@ -1386,7 +1386,7 @@ pub(crate) fn layout_anonymous(
         x: containing.x,
         y: containing.y,
         width: containing.width,
-        height: 0.0,
+        height: containing.height,
     };
     let h = layout_inline_children(boxx, align, text_indent, ctx, styles, measurer);
     boxx.dimensions.content.height = h;

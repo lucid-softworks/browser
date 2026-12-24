@@ -48,7 +48,14 @@ pub(crate) fn layout_inline_children(
     // We move children out so atomic boxes can be re-emitted into the new child list.
     let original_children = std::mem::take(&mut boxx.children);
     let mut items: Vec<InlineItem> = Vec::new();
-    collect_inline_items(original_children, ctx, avail, styles, measurer, &mut items);
+    collect_inline_items(
+        original_children,
+        ctx,
+        (avail, content.height),
+        styles,
+        measurer,
+        &mut items,
+    );
 
     // Greedy line breaking. Each line is a list of (item, x-offset-within-line).
     struct PlacedLine {
@@ -512,11 +519,12 @@ pub(crate) enum TextAlignLocal {
 pub(crate) fn collect_inline_items(
     children: Vec<LayoutBox>,
     ctx: Ctx,
-    cb_width: f32,
+    containing_size: (f32, f32),
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<InlineItem>,
 ) {
+    let (cb_width, cb_height) = containing_size;
     for mut child in children {
         // Only element/replaced boxes can establish an atomic inline formatting context.
         // A control's generated value text and caret carry its node ID for hit testing, but
@@ -633,7 +641,7 @@ pub(crate) fn collect_inline_items(
                 });
             }
             BoxContent::Inline => {
-                collect_inline_items(child.children, ctx, cb_width, styles, measurer, out);
+                collect_inline_items(child.children, ctx, containing_size, styles, measurer, out);
             }
             BoxContent::Image(_) => {
                 // An atomic inline image: position its (pre-sized) content box at a tentative
@@ -643,9 +651,33 @@ pub(crate) fn collect_inline_items(
                     x: 0.0,
                     y: 0.0,
                     width: cb_width,
-                    height: 0.0,
+                    height: cb_height,
                 };
                 crate::block::size_iframe(&mut child, containing, styles);
+                if !child.style.is_iframe {
+                    if let Some(cs) = style_of(&child, styles) {
+                        let rect = &mut child.dimensions.content;
+                        let limit = |size: Option<style::SizeConstraint>, basis: f32| match size {
+                            Some(style::SizeConstraint::Px(px)) => px.max(0.),
+                            Some(style::SizeConstraint::Pct(p)) if basis > 0. => basis * p,
+                            _ => f32::INFINITY,
+                        };
+                        let w = limit(cs.max_width, cb_width);
+                        let h = limit(cs.max_height, cb_height);
+                        if cs.width.is_none()
+                            && cs.height.is_none()
+                            && rect.width > 0.
+                            && rect.height > 0.
+                        {
+                            let scale = (w / rect.width).min(h / rect.height).min(1.);
+                            rect.width *= scale;
+                            rect.height *= scale;
+                        } else {
+                            rect.width = rect.width.min(w);
+                            rect.height = rect.height.min(h);
+                        }
+                    }
+                }
                 layout_image_box(&mut child, containing);
                 out.push(InlineItem::Atomic(Box::new(child)));
             }
