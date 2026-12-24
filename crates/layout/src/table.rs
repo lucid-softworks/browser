@@ -228,6 +228,27 @@ pub(crate) fn cell_min_content_width(
             max_word = max_word.max(ww);
         }
     }
+    // A nowrap inline formatting context has no soft breaks between words.
+    // Measure it as a unit, including headings nested inside a cell.
+    let nowrap_width = |b: &LayoutBox, cell: bool| {
+        if b.style.white_space == style::WhiteSpace::Nowrap
+            && b.children
+                .iter()
+                .all(|c| matches!(c.content, BoxContent::Inline | BoxContent::Text(_)))
+            && explicit_width(b, styles).is_none()
+        {
+            let width = intrinsic_width(b, styles, measurer);
+            if !cell {
+                return width;
+            }
+            let p = b.dimensions.padding;
+            let border = b.dimensions.border;
+            width - p.left - p.right - border.left - border.right
+        } else {
+            0.
+        }
+    };
+    max_word = max_word.max(nowrap_width(boxx, true));
     // A fixed-width block (including a nested table) cannot wrap like text.
     let mut pending = vec![boxx.children.as_slice()];
     while let Some(children) = pending.pop() {
@@ -239,6 +260,7 @@ pub(crate) fn cell_min_content_width(
             {
                 max_word = max_word.max(intrinsic_width(child, styles, measurer));
             } else if !child.children.is_empty() {
+                max_word = max_word.max(nowrap_width(child, false));
                 pending.push(&child.children);
             }
         }
