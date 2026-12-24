@@ -707,6 +707,8 @@ pub(crate) fn parse_color_scheme(val: &str) -> Option<ColorScheme> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
+    /// Legacy HTML centering also positions tables within the block.
+    LegacyCenter,
     Start,
     End,
     Left,

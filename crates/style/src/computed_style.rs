@@ -560,6 +560,7 @@ impl ComputedStyle {
                 TextAlign::End => "end",
                 TextAlign::Left => "left",
                 TextAlign::Center => "center",
+                TextAlign::LegacyCenter => "-webkit-center",
                 TextAlign::Right => "right",
             }
             .to_string(),

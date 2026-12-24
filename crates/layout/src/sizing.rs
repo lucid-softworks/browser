@@ -295,7 +295,7 @@ pub(crate) fn text_align_of(
         .and_then(|n| styles.get(&n))
         .map(|cs| cs.text_align.resolve(cs.direction))
     {
-        Some(style::TextAlign::Center) => TextAlignLocal::Center,
+        Some(style::TextAlign::Center | style::TextAlign::LegacyCenter) => TextAlignLocal::Center,
         Some(style::TextAlign::Right) => TextAlignLocal::Right,
         _ => TextAlignLocal::Left,
     }
