@@ -33,6 +33,15 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
     if lower.contains(['\n', '\r', '\t', '\x0c']) {
         lower = lower.replace(['\n', '\r', '\t', '\x0c'], " ");
     }
+    // The leading modifier negates the entire conjunction, not just
+    // the media type. Comma-separated alternatives are handled above.
+    if let Some(query) = lower.strip_prefix("not ") {
+        return !media_conjunction_matches(query.trim_start());
+    }
+    media_conjunction_matches(&lower)
+}
+
+fn media_conjunction_matches(lower: &str) -> bool {
     // Split on `and`; each part is a media type or a `(feature: value)` condition.
     for raw in lower.split(" and ") {
         let part = raw.trim();
@@ -44,7 +53,7 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
         if part == "screen" || part == "all" {
             continue;
         }
-        if part == "print" {
+        if matches!(part, "print" | "speech") {
             return false;
         }
         // Feature conditions like `(min-width: 768px)`.
@@ -153,8 +162,7 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
             }
             continue;
         }
-        // Bare `not`/`only` prefixes or unknown tokens: be permissive (treat as matching),
-        // except an explicit leading `not` which we honor crudely.
+        // A modifier in the middle of a conjunction is invalid.
         if part.starts_with("not ") {
             return false;
         }

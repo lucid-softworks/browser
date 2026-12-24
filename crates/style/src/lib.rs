@@ -1797,6 +1797,31 @@ mod tests {
     }
 
     #[test]
+    fn media_negation_applies_to_one_complete_query() {
+        let (w, h, dpr) = viewport_metrics();
+        let doc = html::parse("<div></div>");
+        let div = elem(&doc, |e| e.tag == "div");
+        let sheets = [css::parse(
+            "@media not all and (max-width:650px){div{display:flex}}",
+        )];
+        for width in [650., 651., 1280.] {
+            set_viewport_metrics(width, 800., 1.);
+            assert_eq!(
+                cascade(&doc, &sheets)[&div].display == Display::Flex,
+                width > 650.
+            );
+            assert_eq!(
+                media_applies(Some("print, NOT\tscreen and (min-width:651px)")),
+                width <= 650.
+            );
+            assert!(media_applies(Some("not all, screen")));
+            assert!(media_applies(Some("not print and (min-width:1px)")));
+            assert!(!media_applies(Some("not screen")));
+        }
+        set_viewport_metrics(w, h, dpr);
+    }
+
+    #[test]
     fn media_math_respects_breakpoints_and_nested_commas() {
         let (w, h, dpr) = viewport_metrics();
         let doc = html::parse("<p>panel</p>");
