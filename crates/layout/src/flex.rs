@@ -44,7 +44,7 @@ pub(crate) fn layout_flex(
     layout_flex_with_height(boxx, ctx, styles, measurer, height)
 }
 
-fn layout_flex_with_height(
+pub(crate) fn layout_flex_with_height(
     boxx: &mut LayoutBox,
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
@@ -162,6 +162,11 @@ fn layout_flex_with_height(
             content_width()
         } else {
             ccs.height
+                .or_else(|| {
+                    ccs.height_pct
+                        .zip(definite_height)
+                        .map(|(pct, h)| (pct * h + ccs.height_pct_offset).max(0.))
+                })
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
         };
         let base_main =
@@ -271,7 +276,7 @@ fn layout_flex_with_height(
 
         // Distribute free space: grow if positive, shrink if negative.
         let mut sizes: Vec<f32> = line.iter().map(|&mi| metas[mi].hyp_main).collect();
-        if free > 0.0 {
+        if free > 0.0 && main_horizontal {
             let total_grow: f32 = line.iter().map(|&mi| metas[mi].grow).sum();
             if total_grow > 0.0 {
                 for (k, &mi) in line.iter().enumerate() {
@@ -386,7 +391,9 @@ fn layout_flex_with_height(
             extents[mi] = if main_horizontal {
                 item_main
             } else {
-                let has_explicit_main = explicit_height(&boxx.children[meta.idx], styles).is_some();
+                let has_explicit_main = explicit_height(child, styles).is_some()
+                    || (definite_height.is_some()
+                        && style_of(child, styles).is_some_and(|s| s.height_pct.is_some()));
                 let outer = if has_explicit_main
                     || (main_avail.is_finite()
                         && style_of(&boxx.children[meta.idx], styles)
@@ -440,6 +447,26 @@ fn layout_flex_with_height(
             Some(c) if lines.len() == 1 => c.max(content_cross),
             _ => content_cross,
         };
+
+        // Column bases only estimate wrapped content. Distribute the remaining
+        // height after measuring it, or a spacer can push the footer offscreen.
+        if !main_horizontal && main_avail.is_finite() && free > 0. {
+            let total_grow: f32 = line.iter().map(|&mi| metas[mi].grow).sum();
+            let remaining = main_box - total_gap - line.iter().map(|&mi| extents[mi]).sum::<f32>();
+            if total_grow > 0. && remaining > 0. {
+                for &mi in line {
+                    let meta = &metas[mi];
+                    let grown = extents[mi] + remaining * meta.grow / total_grow;
+                    extents[mi] = flex_outer_height(
+                        &boxx.children[meta.idx],
+                        styles,
+                        grown,
+                        definite_height,
+                        false,
+                    );
+                }
+            }
+        }
 
         let used_main: f32 = line.iter().map(|&mi| extents[mi]).sum::<f32>() + total_gap;
         // Positional alignment can shift overflowing content before the start edge.
