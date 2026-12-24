@@ -854,6 +854,22 @@ fn layout_replaced_block(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
     size_replaced_viewport(boxx, containing, styles);
+    // Clamp against the actual containing block before distributing auto
+    // margins. An auto height follows the scaled intrinsic aspect ratio.
+    if matches!(boxx.content, BoxContent::Image(_)) && !boxx.style.is_iframe {
+        if let Some(cs) = style_of(boxx, styles).filter(|cs| cs.max_width.is_some()) {
+            let original = boxx.dimensions.content.width;
+            let width = clamp_width(boxx, original, containing.width, styles);
+            if original > 0.
+                && width < original
+                && cs.height.is_none()
+                && (cs.height_pct.is_none() || containing.height <= 0.)
+            {
+                boxx.dimensions.content.height *= width / original;
+            }
+            boxx.dimensions.content.width = width;
+        }
+    }
     // Replaced blocks have a used width even when their CSS width is auto.
     resolve_block_margins(
         boxx,
