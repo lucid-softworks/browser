@@ -3488,6 +3488,31 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_navigation_preserves_literal_content() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let body = "\u{feff}\r\n  a &amp; </pre><script>document.title='ran'</script>\rb";
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: Text/Plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        });
+        let mut engine = Engine::new();
+        assert_eq!(engine.load_url(&format!("http://{addr}/file.png")), 0);
+        server.join().unwrap();
+        assert_eq!(
+            engine.console_eval("document.querySelector('pre').textContent"),
+            "\n  a &amp; </pre><script>document.title='ran'</script>\nb"
+        );
+        assert_eq!(
+            engine.console_eval("document.querySelectorAll('script').length"),
+            "0"
+        );
+    }
+
+    #[test]
     fn frame_origin_header_is_not_forwarded_on_redirect() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
