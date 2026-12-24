@@ -1833,16 +1833,17 @@ pub(crate) fn apply_declaration(
         "background-repeat" => style.background_repeat = parse_bg_repeat(val),
         "background-position" => style.background_position = parse_bg_position(val),
         "background-image" => {
-            // A `url()` image layer wins over a gradient: `background-image` can be a comma list of
-            // layers (e.g. `linear-gradient(transparent,transparent), url(sprite.svg)` — Wikipedia's
-            // `.sprite`). We only render one, and the image is what matters there (such gradients are
-            // usually transparent overlays).
+            // Keep the URL fallback for unsupported stacks. A gradient listed
+            // before a URL paints over it, never the other way around.
             if let Some(u) = extract_css_url(val) {
                 // Resolve against this declaration's base — the stylesheet base for a rule, or the
                 // document base for an inline style (set on the MatchEntry) — so getComputedStyle
                 // reports the absolute (resolved) url per CSSOM.
                 style.background_image_url = Some(resolve_css_url(&u, base));
-                style.background_gradient = None;
+                let (front, back) = split_first_comma(val);
+                style.background_gradient = back
+                    .filter(|layer| split_first_comma(layer).1.is_none())
+                    .and_then(|_| parse_gradient(front, current_color, inherited_color));
             } else if let Some(g) = parse_gradient(val, current_color, inherited_color) {
                 style.background_gradient = Some(g);
                 style.background_image_url = None;

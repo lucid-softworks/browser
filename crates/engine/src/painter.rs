@@ -407,7 +407,10 @@ pub(crate) fn paint_box_opacity(
                 // color). Paint the gradient unmasked so something shows. Rare.
                 paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
             }
-        } else if let Some(grad) = extras.and_then(|e| e.background_gradient.as_ref()) {
+        } else if let Some(grad) = extras
+            .filter(|e| e.background_image.is_none())
+            .and_then(|e| e.background_gradient.as_ref())
+        {
             paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
         } else if let Some((r, g, bl)) = b.style.background_color {
             let c = Color {
@@ -458,6 +461,17 @@ pub(crate) fn paint_box_opacity(
                         fb.blit_rgba(dst, &scaled, img.w, img.h);
                     }
                 }
+            }
+        }
+
+        // The first CSS background layer is frontmost. Paint it even
+        // if the underlying image failed to load.
+        if mask_cov.is_none() {
+            if let Some(grad) = extras
+                .filter(|e| e.background_image.is_some())
+                .and_then(|e| e.background_gradient.as_ref())
+            {
+                paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
             }
         }
 

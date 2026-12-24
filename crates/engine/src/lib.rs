@@ -2723,6 +2723,23 @@ mod tests {
     }
 
     #[test]
+    fn foreground_gradient_blends_over_url_tile_in_css_order() {
+        let red = "url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC)";
+        let shade = "linear-gradient(rgba(0,0,0,0.5),rgba(0,0,0,0.5))";
+        let html = format!(
+            r#"<body style="margin:0"><div style="height:20px;background-image:{shade},{red}"></div>
+            <div style="height:20px;background:{shade},{red} blue"></div>
+            <div style="height:20px;background-image:{red},{shade}"></div></body>"#
+        );
+        let e = load_rendered(&html, "browser_gradient_over_tile.html", 80, 80);
+        for y in [10, 30] {
+            let (r, g, b) = px_at(&e, 10, y);
+            assert!((126..=129).contains(&r) && (g, b) == (0, 0), "{r} {g} {b}");
+        }
+        assert_eq!(px_at(&e, 10, 50), (255, 0, 0));
+    }
+
+    #[test]
     fn propagated_body_tile_is_visible_over_bgcolor_inside_and_outside_the_body() {
         // A red 1x1 PNG tiles across the canvas. The body has an opaque black fallback.
         let e = load_rendered(
