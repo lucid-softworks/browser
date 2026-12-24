@@ -2,6 +2,7 @@ use crate::*;
 
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
+    pub grid_tracks: HashMap<usize, [Vec<f32>; 2]>,
     pub hit_regions: layout::HitRegions,
     /// Element translations already applied to descendant rects, in CSS pixels.
     pub applied_scroll: HashMap<usize, (f32, f32)>,
@@ -23,6 +24,7 @@ pub struct LayoutSnapshot {
 }
 impl LayoutSnapshot {
     fn install(self, state: &HostState) {
+        *state.grid_tracks.borrow_mut() = self.grid_tracks;
         *state.hit_regions.borrow_mut() = self.hit_regions;
         *state.applied_scroll.borrow_mut() = self.applied_scroll;
         {

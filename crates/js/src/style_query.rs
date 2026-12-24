@@ -593,6 +593,7 @@ pub(crate) fn ancestor_display_none(
     false
 }
 
+/// Standalone JS hosts can supply rectangles without a full layout snapshot.
 fn resolved_grid_tracks(
     tracks: &[style::TrackSize],
     available: f32,
@@ -637,7 +638,8 @@ fn resolved_grid_tracks(
             style::TrackSize::Px(value) => fixed += value,
             style::TrackSize::Pct(percent) => fixed += track_space * (percent / 100.0),
             style::TrackSize::Fr(fraction) => fr_total += fraction,
-            style::TrackSize::Auto => auto_count += 1,
+            style::TrackSize::Capped(limit) => fixed += limit,
+            style::TrackSize::MinContent | style::TrackSize::Auto => auto_count += 1,
             style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => {}
         }
     }
@@ -659,7 +661,8 @@ fn resolved_grid_tracks(
                 style::TrackSize::Px(value) => *value,
                 style::TrackSize::Pct(percent) => track_space * (percent / 100.0),
                 style::TrackSize::Fr(fraction) => fr_size * fraction,
-                style::TrackSize::Auto => auto_size,
+                style::TrackSize::Capped(limit) => *limit,
+                style::TrackSize::MinContent | style::TrackSize::Auto => auto_size,
                 style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
             };
             style::serialize_px(value)
@@ -736,6 +739,16 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                         style::Display::Grid | style::Display::InlineGrid
                     ) {
                         return cs.get_property(&name);
+                    }
+                    if let Some(grid) = state.grid_tracks.borrow().get(&n.0) {
+                        let axis = &grid[usize::from(!columns)];
+                        if !axis.is_empty() {
+                            return axis
+                                .iter()
+                                .map(|v| style::serialize_px(*v))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                        }
                     }
                     let tracks = if columns {
                         &cs.grid_template_columns

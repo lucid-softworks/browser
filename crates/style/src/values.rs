@@ -227,6 +227,9 @@ pub enum AlignSelf {
 /// A grid track size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackSize {
+    MinContent,
+    /// minmax(0, <length>)
+    Capped(f32),
     Px(f32),
     Fr(f32),
     Pct(f32),
