@@ -6,6 +6,7 @@
 //! (`html::parse`, `style`, `layout`) already exist as stubs so wiring them in is additive.
 
 mod canvas;
+mod error_page;
 mod font;
 mod frames;
 mod svg;
@@ -76,7 +77,9 @@ enum LoadState {
     },
     Failed {
         url: String,
-        error: String,
+        error: net::RequestFailure,
+        retry: bool,
+        focused: bool,
     },
 }
 
