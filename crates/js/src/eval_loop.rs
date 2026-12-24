@@ -108,21 +108,15 @@ pub(crate) fn prepare_environment(
     // Timers / event loop.
     timers::install(host.context()).map_err(|_| "timers")?;
     let scope = host.context();
-    for (name, value) in [
-        ("__userAgent", browser_identity::user_agent()),
-        ("__navigatorPlatform", browser_identity::NAVIGATOR_PLATFORM),
-    ] {
-        let value = js_str(scope, value);
-        scope
-            .member_set(&global, name, value)
-            .map_err(|_| "browser bootstrap: set browser identity")?;
-    }
     configure_page(scope, url)?;
     encoding::install(scope).map_err(|_| "Encoding")?;
     computed::install(scope).map_err(|_| "computed style")?;
     url::install(scope).map_err(|_| "URL")?;
     reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
     events::install(scope, &global).map_err(|_| "DOM events")?;
+    environment::navigator::install(scope, &global)
+        .map_err(|_| "browser bootstrap: set browser identity")?;
+    environment::install(scope).map_err(|_| "window")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
@@ -141,9 +135,11 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     *host_state(scope).page_url.borrow_mut() = url.to_string();
     let (vw, vh, dpr) = device_metrics();
     for (name, num) in [
-        ("__innerWidth", vw),
-        ("__innerHeight", vh),
-        ("__devicePixelRatio", dpr),
+        ("innerWidth", vw),
+        ("outerWidth", vw),
+        ("innerHeight", vh),
+        ("outerHeight", vh),
+        ("devicePixelRatio", dpr),
         ("__responseBodySize", response_body_size() as f64),
     ] {
         scope

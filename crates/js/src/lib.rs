@@ -5,6 +5,7 @@ use lumen::{
     Engine,
 };
 mod embedding;
+mod environment;
 mod events;
 mod execution;
 pub(crate) use embedding::*;
@@ -10511,6 +10512,30 @@ mod tests {
     }
 
     #[test]
+    fn media_lists_recheck_viewport_and_snapshot_listeners() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            __viewportChanged(400,800,1);
+            const log=[], q=matchMedia("print, only screen and (min-width: 40em) and (min-resolution:192dpi)");
+            function second(e){log.push(e.target===q)}
+            q.addListener(function(e){log.push(e.matches);q.removeEventListener('change',second)});
+            q.addListener(second);
+            __viewportChanged(800,400,2);
+            __viewportChanged(801,400,2);
+            __viewportChanged(801,400,1);
+            log.push(q.matches,outerWidth,matchMedia("not screen and (orientation: portrait)").matches);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|false|false|801|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn browser_bootstrap_propagates_failed_identity_writes() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();
@@ -10518,7 +10543,7 @@ mod tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body>kept</body>")))),
         );
-        assert!(eval_internal(ctx,"Object.defineProperty(globalThis, '__userAgent', {set(){throw new Error('interrupted')}})", "<setup>"));
+        assert!(eval_internal(ctx,"Object.defineProperty(globalThis, 'navigator', {set(){throw new Error('interrupted')}})", "<setup>"));
         assert_eq!(
             install_browser_environment(ctx, "https://example.test/"),
             Err("browser bootstrap: set browser identity")

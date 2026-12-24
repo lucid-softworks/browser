@@ -658,27 +658,6 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     let _ = (state.cookie_setter)(&url, &v);
 }
 
-/// `__scrollY() -> number` — the page's current vertical scroll offset (CSS px), so `window.scrollY`
-/// / `pageYOffset` / `scrollingElement.scrollTop` report the real position the engine is showing.
-pub(crate) fn prim_scroll_y(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let y = host_state(scope).viewport_scroll_y.get();
-    rv.set(Value::Num(y as f64));
-}
-
-/// `__prefersDark() -> boolean` — whether the effective OS appearance is Dark, read live from the
-/// session host flag the engine sets (`set_color_scheme_dark`). Drives the JS `matchMedia`
-/// `prefers-color-scheme` feature so it tracks the real macOS Light/Dark setting.
-pub(crate) fn prim_prefers_dark(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set(Value::Bool(color_scheme_dark()));
-}
-
-/// `__scrollSet(y)` — request a scroll to document `y` (CSS px); clamped to >= 0.
-pub(crate) fn prim_scroll_set(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let y = args.get(0).number_value(scope).unwrap_or(0.0);
-    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
-    set_pending_scroll(y.round() as f32);
-}
-
 pub(crate) fn prim_navigate(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let url = arg_str(scope, &args, 0);
     let replace = arg_str(scope, &args, 1) == "true";
@@ -2335,9 +2314,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__attrNames", prim_attr_names);
     set_fn(scope, global, "__cookie", prim_cookie);
     set_fn(scope, global, "__setCookie", prim_set_cookie);
-    set_fn(scope, global, "__scrollY", prim_scroll_y);
-    set_fn(scope, global, "__prefersDark", prim_prefers_dark);
-    set_fn(scope, global, "__scrollSet", prim_scroll_set);
     set_fn(scope, global, "__navigate", prim_navigate);
     set_fn(scope, global, "__focusedNode", prim_focused_node);
     set_fn(scope, global, "__setFocusedNode", prim_set_focus);

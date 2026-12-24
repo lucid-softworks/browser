@@ -1,0 +1,150 @@
+//! Native bindings for the browser global object and its associated objects.
+use super::*;
+use wrappers::hidden;
+use Value::{Bool, Null, Num, Undefined};
+pub(super) mod navigator;
+mod viewport;
+type Js<T = Value> = Result<T, Value>;
+fn arg(args: &[Value], i: usize) -> &Value {
+    args.get(i).unwrap_or(&Undefined)
+}
+fn global(ctx: &mut Ctx, name: &str) -> Js {
+    ctx.member_get(&ctx.global_this(), name)
+}
+fn invoke(ctx: &mut Ctx, obj: &Value, op: &str, args: &[Value]) -> Js {
+    let f = ctx.member_get(obj, op)?;
+    ctx.invoke(f, obj.clone(), args)
+}
+fn call(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js {
+    invoke(ctx, &ctx.global_this(), name, args)
+}
+fn object(ctx: &mut Ctx, fields: &[(&str, Value)]) -> Js {
+    let o = Value::Obj(ctx.new_object());
+    for (k, v) in fields {
+        ctx.member_set(&o, k, v.clone())?;
+    }
+    Ok(o)
+}
+fn flag(ctx: &mut Ctx, obj: &Value, k: &str) -> Js<bool> {
+    Ok(ctx.member_get(obj, k)?.boolean_value(ctx))
+}
+fn exception(ctx: &mut Ctx, name: &str, msg: &str) -> Value {
+    match global(ctx, "DOMException")
+        .and_then(|f| ctx.construct_value(f, &[Value::str(msg), Value::str(name)]))
+    {
+        Ok(v) | Err(v) => v,
+    }
+}
+fn promise(ctx: &mut Ctx, result: Js) -> Js {
+    let p = global(ctx, "Promise")?;
+    match result {
+        Ok(v) => invoke(ctx, &p, "resolve", &[v]),
+        Err(e) => invoke(ctx, &p, "reject", &[e]),
+    }
+}
+fn bind(ctx: &mut Ctx, f: Value, args: &[Value]) -> Js {
+    let bind = ctx
+        .realm_value_for_host(&ctx.global_this(), "window.bind")
+        .unwrap();
+    ctx.invoke(bind, f, args)
+}
+fn methods(
+    ctx: &mut Ctx,
+    obj: &Value,
+    entries: &[(&'static str, usize)],
+    run: fn(&mut Ctx, Value, &'static str, &[Value]) -> Js,
+) -> Js<()> {
+    for &(name, n) in entries {
+        let f = ctx.new_native_fn(
+            name,
+            n,
+            Rc::new(move |ctx, obj, args| run(ctx, obj, name, args)),
+        );
+        ctx.member_set(obj, name, f)?;
+    }
+    Ok(())
+}
+fn noop(ctx: &mut Ctx, obj: &Value, names: &str) -> Js<()> {
+    let f = ctx
+        .realm_value_for_host(&ctx.global_this(), "window.noop")
+        .unwrap();
+    for name in names.split_whitespace() {
+        ctx.member_set(obj, name, f.clone())?;
+    }
+    Ok(())
+}
+fn substr(ctx: &mut Ctx, obj: Value, args: &[Value]) -> Js {
+    let s = Value::str(ctx.coerce_string(&obj)?);
+    let len = ctx
+        .member_get(&s, "length")?
+        .as_num_opt()
+        .unwrap_or_default();
+    let int = |ctx: &mut Ctx, v: &Value| -> Js<f64> {
+        Ok((ctx.coerce_number(v)?.trunc().rem_euclid(4294967296.) as u32 as i32) as f64)
+    };
+    let start = int(ctx, arg(args, 0))?;
+    let start = if start < 0. {
+        (len + start).max(0.)
+    } else {
+        start
+    };
+    let count = if matches!(arg(args, 1), Undefined) {
+        len - start
+    } else {
+        int(ctx, &args[1])?
+    };
+    if count <= 0. || start >= len {
+        return Ok(Value::str(""));
+    }
+    invoke(
+        ctx,
+        &s,
+        "slice",
+        &[Num(start), Num((start + count).min(len))],
+    )
+}
+pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
+    let g = ctx.global_this();
+    let f = ctx.new_native_fn("fn", 0, Rc::new(|_, _, _| Ok(Undefined)));
+    let b = ctx.member_get(&f, "bind")?;
+    ctx.set_realm_value_for_host(&g, "window.bind", b);
+    ctx.set_realm_value_for_host(&g, "window.noop", f);
+    let string = global(ctx, "String")?;
+    let p = ctx.member_get(&string, "prototype")?;
+    if !ctx.member_get(&p, "substr")?.is_callable() {
+        let f = ctx.new_native_fn("substr", 2, Rc::new(substr));
+        hidden(ctx, &p, "substr", f)?;
+    }
+    viewport::install(ctx, &g)?;
+    let orientation = object(
+        ctx,
+        &[
+            ("type", Value::str("landscape-primary")),
+            ("angle", Num(0.)),
+        ],
+    )?;
+    let screen = object(
+        ctx,
+        &[
+            ("width", Num(1512.)),
+            ("height", Num(982.)),
+            ("availWidth", Num(1512.)),
+            ("availHeight", Num(944.)),
+            ("colorDepth", Num(24.)),
+            ("pixelDepth", Num(24.)),
+            ("orientation", orientation),
+        ],
+    )?;
+    ctx.member_set(&g, "screen", screen)?;
+    noop(
+        ctx,
+        &g,
+        "moveTo moveBy resizeTo resizeBy focus blur print close stop alert",
+    )?;
+    methods(
+        ctx,
+        &g,
+        &[("confirm", 0), ("prompt", 0)],
+        |_, _, name, _| Ok(if name == "confirm" { Bool(false) } else { Null }),
+    )
+}

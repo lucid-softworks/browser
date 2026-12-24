@@ -328,6 +328,9 @@ pub(super) fn component(u: &Url, name: &str) -> String {
         _ => unreachable!(),
     }
 }
+pub(super) fn valid(ctx: &mut Ctx, args: &[Value]) -> Js<bool> {
+    Ok(parse(ctx, args, true)?.is_some())
+}
 fn parse(ctx: &mut Ctx, args: &[Value], document: bool) -> Js<Option<Url>> {
     let Some(input) = args.first() else {
         return Err(ctx.make_error("TypeError", "Expected a URL"));

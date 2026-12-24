@@ -112,15 +112,16 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             let (old_w, old_h, ratio) = crate::host_context::device_metrics();
             crate::set_device_metrics(width, height, parent_ratio as f32);
             crate::set_color_scheme_dark(parent_dark);
-            let global = scope.global_this();
             if old_w != width as f64 || old_h != height as f64 || ratio != parent_ratio {
-                let _ = scope.member_set(&global, "__innerWidth", Value::Num(width as f64));
-                let _ = scope.member_set(&global, "__innerHeight", Value::Num(height as f64));
                 crate::forced_layout::ensure_layout_fresh(&host_state(scope));
-                eval_internal(
+                crate::call_global_fn(
                     scope,
-                    &format!("__viewportChanged({width},{height},{parent_ratio})"),
-                    "<frame-resize>",
+                    "__viewportChanged",
+                    &[
+                        Value::Num(width as f64),
+                        Value::Num(height as f64),
+                        Value::Num(parent_ratio),
+                    ],
                 );
                 scope.drain_microtasks_for_host();
             }
