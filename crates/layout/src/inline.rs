@@ -844,7 +844,7 @@ pub(crate) fn collect_inline_words(
                 // can actually be put on a line: for ideographic text that is one character, not
                 // the whole run. Sizing that consults min-content (grid, flex, tables) depends on
                 // this matching.
-                for word in text.split_whitespace() {
+                for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
                     for seg in crate::linebreak::segments(word, child.style.word_break) {
                         out.push(InlineWord {
                             text: seg.to_string(),

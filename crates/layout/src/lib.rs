@@ -1159,6 +1159,58 @@ mod tests {
     }
 
     #[test]
+    fn character_width_overrides_intrinsic_text_control_columns() {
+        for (tag, attr) in [("input", "size"), ("textarea", "cols")] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let field = doc.append_element(parent, tag);
+            set_attr(&mut doc, field, attr, "5");
+            set_attr(
+                &mut doc,
+                field,
+                "style",
+                "display:inline-block;width:51ch;margin-left:2ch;font-size:20px;padding:0;border:0",
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 1280., 900., &Stub, &HashMap::new(), None);
+            let r = rect_of(&root, field);
+            assert_eq!((r.x, r.width), (24., 612.), "{tag}");
+        }
+    }
+
+    #[test]
+    fn nowrap_keeps_a_wide_field_beside_text_and_preserves_cursor_space() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            parent,
+            "style",
+            "position:relative;width:80ch;white-space:nowrap;font-size:20px;line-height:24px",
+        );
+        doc.append_child(
+            parent,
+            dom::NodeData::Text("Type a number to follow the selected link: ".into()),
+        );
+        let input = doc.append_element(parent, "input");
+        set_attr(
+            &mut doc,
+            input,
+            "style",
+            "display:inline-block;width:51ch;font:inherit;padding:0;border:0",
+        );
+        let cursor = doc.append_element(parent, "span");
+        set_attr(&mut doc, cursor, "style", "position:absolute;left:0;top:0");
+        doc.append_child(cursor, dom::NodeData::Text("\u{a0}".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 1280., 900., &Stub, &HashMap::new(), None);
+        let field = rect_of(&root, input);
+        assert_eq!(field.y, 0.);
+        assert!(field.x + field.width > rect_of(&root, parent).width);
+        assert_eq!(rect_of(&root, cursor).width, 12.);
+    }
+
+    #[test]
     fn explicit_width_is_respected() {
         let mut doc = dom::Document::new();
         let root = doc.root();
