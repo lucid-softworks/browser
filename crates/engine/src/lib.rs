@@ -3780,6 +3780,28 @@ mod tests {
     }
 
     #[test]
+    fn inline_flex_and_grid_items_keep_their_own_border_boxes() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            .row {display:flex}
+            .row > span {width:80px;height:10px}
+            #grid {display:inline-grid;grid-template-columns:90px}
+            #nested {display:inline-flex}
+            </style><body><div class="row"><span id="empty"></span><span id="shortText">hi</span></div>
+            <div id="grid"><span id="nested"><i id="child">hello</i></span></div><span id="plain">outside</span></body>"#,
+            "browser_item_blockification.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("[empty,shortText].map(n=>n.getBoundingClientRect().width).join()"),
+            "80,80"
+        );
+        assert_eq!(e.console_eval("[empty,shortText,grid,nested,child,plain].map(n=>getComputedStyle(n).display).join()"),"block,block,inline-grid,flex,block,inline");
+    }
+
+    #[test]
     fn rounded_overflow_clips_child_background() {
         let e=load_rendered("<body style='margin:0;background:white'><div style='width:40px;height:20px;border-radius:10px;overflow:hidden'><div style='height:40px;background:red'></div></div></body>","browser_rounded_overflow.html",80,80);
         for (x, y) in [(0, 0), (39, 0), (39, 19), (0, 19), (20, 20)] {
