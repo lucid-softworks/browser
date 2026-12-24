@@ -1021,12 +1021,17 @@
     "onclick", "ondblclick", "onmousedown", "onmouseup", "onmousemove",
     "onmouseover", "onmouseout", "onmouseenter", "onmouseleave", "oncontextmenu",
     "onpointerdown", "onpointerup", "onpointermove", "onpointerover", "onpointerout",
-    "ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel", "onwheel",
+    "onwheel",
     "onfocus", "onblur", "onfocusin", "onfocusout", "onsubmit",
     "onanimationstart", "onanimationend", "onanimationiteration", "ontransitionend",
     "onwebkitanimationstart", "onwebkitanimationend", "onwebkitanimationiteration",
     "onwebkittransitionend"
   ];
+  // Sites use the presence of these handlers to detect a touchscreen.
+  // TouchEvent and addEventListener remain available on pointer-only desktops.
+  if (globalThis.navigator.maxTouchPoints > 0) {
+    __eventHandlerProps.push("ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel");
+  }
   var __eventTypeToHandlerProp = {
     webkitAnimationStart: "onwebkitanimationstart",
     webkitAnimationEnd: "onwebkitanimationend",
@@ -9473,6 +9478,22 @@
   globalThis.__installSubtreeQueries(DocumentFragmentCtor.prototype, 11);
   delete globalThis.__installSubtreeQueries;
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
+  // Missing and invalid values select the automatic state, including when
+  // the anchor gains or loses its href after construction.
+  (function (get, set) {
+    Object.defineProperty(HTMLElementCtor.prototype, "draggable", {
+      configurable: true, enumerable: true,
+      get: __named("get draggable", function () {
+        var value = __asciiLower(get.call(this, "draggable") || "");
+        if (value === "true" || value === "false") { return value === "true"; }
+        return this.localName === "img" ||
+          (this.localName === "a" && get.call(this, "href") !== null);
+      }),
+      set: __named("set draggable", function (value) {
+        set.call(this, "draggable", value ? "true" : "false");
+      })
+    });
+  })(ElementCtor.prototype.getAttribute, ElementCtor.prototype.setAttribute);
   // Keep hidden inherited so custom elements can override it. Use the original
   // attribute operations to preserve reactions without calling page overrides.
   (function (get, set, remove) {

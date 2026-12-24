@@ -1886,6 +1886,36 @@ mod tests {
     // --- HTML IDL attribute reflection ---------------------------------------------------------
 
     #[test]
+    fn draggable_reflects_boolean_and_live_auto_state() {
+        let (doc, _) = doc_with_body("");
+        let (_,out) = run_with_dom(doc,vec![r#"
+            const a = document.createElement('a'), img = document.createElement('img');
+            const values = [Object.hasOwn(HTMLElement.prototype,'draggable'), a.draggable, img.draggable];
+            if (document.createElement('image').draggable !== false || 'draggable' in document.createElementNS('http://www.w3.org/2000/svg', 'image')) throw Error('wrong image prototype');
+            a.setAttribute('href','');
+            values.push(a.draggable);
+            a.setAttribute('draggable','FaLsE');
+            values.push(a.draggable);
+            a.removeAttribute('draggable');
+            values.push(a.draggable);
+            a.removeAttribute('href');
+            values.push(a.draggable);
+            img.draggable = 0;
+            values.push(img.getAttribute('draggable'));
+            img.setAttribute('draggable','invalid');
+            values.push(img.draggable);
+            a.draggable = 'false';
+            values.push(a.getAttribute('draggable'));
+            values.join('|')
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|false|true|true|false|true|false|false|true|true")
+        );
+    }
+
+    #[test]
     fn hidden_reflection_supports_until_found_and_custom_accessors() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
@@ -2639,6 +2669,27 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("true,true,1,true,true"));
+    }
+
+    #[test]
+    fn desktop_touch_detection_preserves_synthetic_listeners() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const root = document.documentElement;
+            const handlers = ["ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel"];
+            const advertised = [window, document, root].some(t => handlers.some(h => h in t));
+            let received = 0;
+            root.addEventListener("touchstart", () => received++);
+            root.dispatchEvent(new TouchEvent("touchstart"));
+            [navigator.maxTouchPoints, advertised, received, "onwheel" in root].join("|")
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("0|false|1|true"));
     }
 
     #[test]

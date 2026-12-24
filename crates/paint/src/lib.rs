@@ -217,6 +217,64 @@ impl Framebuffer {
         }
     }
 
+    /// Paint a shadow outside the original rounded border, including when the
+    /// element itself is transparent. Both rectangles are in device pixels.
+    pub fn fill_outer_shadow(
+        &mut self,
+        core: Rect,
+        core_radius: f32,
+        border: Rect,
+        radius: f32,
+        blur: f32,
+        color: Color,
+    ) {
+        if core.w <= 0 || core.h <= 0 || color.a == 0 {
+            return;
+        }
+        // Signed distance to the rounded edge, negative inside the box.
+        fn distance(rect: Rect, radius: f32, x: f32, y: f32) -> f32 {
+            let hw = rect.w as f32 * 0.5;
+            let hh = rect.h as f32 * 0.5;
+            let r = radius.max(0.).min(hw).min(hh);
+            let dx = (x - rect.x as f32 - hw).abs() - hw + r;
+            let dy = (y - rect.y as f32 - hh).abs() - hh + r;
+            if dx > 0. && dy > 0. {
+                (dx * dx + dy * dy).sqrt() - r
+            } else {
+                dx.max(dy) - r
+            }
+        }
+        let (x0, y0, x1, y1) = self.bounds();
+        let feather = blur.max(0.5);
+        let pad = feather.ceil() as i32;
+        let right = core.x.saturating_add(core.w).saturating_add(pad).min(x1);
+        let bottom = core.y.saturating_add(core.h).saturating_add(pad).min(y1);
+        for y in core.y.saturating_sub(pad).max(y0)..bottom {
+            let py = y as f32 + 0.5;
+            for x in core.x.saturating_sub(pad).max(x0)..right {
+                let px = x as f32 + 0.5;
+                let outside = (distance(border, radius, px, py) + 0.5).clamp(0., 1.);
+                if outside == 0. {
+                    continue;
+                }
+                let edge = distance(core, core_radius, px, py);
+                let coverage = if blur <= 0. {
+                    // Subtract the covered fraction so coincident edges leave no fringe.
+                    (outside - (edge + 0.5).clamp(0., 1.)).max(0.)
+                } else {
+                    // Approximate the blur with a smooth falloff across the shadow edge.
+                    let t = (0.5 - edge / (2. * feather)).clamp(0., 1.);
+                    outside * t * t * (3. - 2. * t)
+                };
+                let a = (color.a as f32 * coverage).round() as u8;
+                if a != 0 {
+                    let i = (y as u32 * self.stride) as usize + x as usize * 4;
+                    blend_over(&mut self.pixels[i..i + 4], Color { a, ..color });
+                }
+            }
+        }
+    }
+
     /// Blit a decoded straight-alpha RGBA8 image into the destination rect `dst`, scaling with
     /// nearest-neighbour sampling and source-over compositing each pixel. `src` is
     /// `src_w * src_h * 4` bytes; out-of-range / empty inputs are ignored. The destination is
@@ -307,6 +365,11 @@ pub struct GlyphBitmap {
 /// Abstraction over whatever turns text into pixels. Today this is backed by a reused
 /// crate; the eventual all-Rust rewrite swaps the implementation, not the callers.
 pub trait GlyphRasterizer {
+    /// Horizontal adjustment before the second glyph of an unshaped pair.
+    fn kerning(&self, _left: char, _right: char, _px: f32) -> f32 {
+        0.
+    }
+
     /// Shape a supported run and return its width. When painting, emit glyphs at
     /// offsets from the run's left baseline. Measurement needs no bitmaps.
     fn shape_run(
@@ -330,6 +393,20 @@ pub trait GlyphRasterizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coincident_rounded_shadow_leaves_no_fringe() {
+        let mut fb = Framebuffer::new(18, 18);
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            w: 16,
+            h: 16,
+        };
+        let before = fb.pixels.clone();
+        fb.fill_outer_shadow(rect, 5., rect, 5., 0., Color::WHITE);
+        assert_eq!(fb.pixels, before);
+    }
 
     #[test]
     fn fill_rect_is_clipped_and_opaque() {

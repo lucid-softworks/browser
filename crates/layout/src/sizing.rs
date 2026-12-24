@@ -6,7 +6,8 @@ use std::collections::HashMap;
 ///   `position: absolute` descendants). Starts as the viewport (the initial containing block).
 /// - `viewport`: the viewport rect (the containing block for `position: fixed`).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Ctx {
+pub(crate) struct Ctx<'a> {
+    pub(crate) flex_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, FlexProbe>>,
     pub(crate) positioned: Rect,
     /// Nearest size query container's content height, falling back to the viewport.
     pub(crate) query_height: f32,
@@ -16,7 +17,7 @@ pub(crate) struct Ctx {
     pub(crate) scrollport: Option<Rect>,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     pub(crate) fn for_children(
         mut self,
         parent: &LayoutBox,
