@@ -517,10 +517,10 @@ impl Engine {
         let sources = collect_style_sources(doc, base);
         let has_external = sources
             .iter()
-            .any(|s| matches!(s, StyleSource::External(_)));
+            .any(|s| matches!(s, StyleSource::External(_, _)));
         let inline_font_face = sources
             .iter()
-            .any(|s| matches!(s, StyleSource::Inline(t) if t.contains("@font-face")));
+            .any(|s| matches!(s, StyleSource::Inline(t, _) if t.contains("@font-face")));
         if !has_external && !inline_font_face {
             return;
         }

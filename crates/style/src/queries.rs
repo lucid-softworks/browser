@@ -36,6 +36,7 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
     // Split on `and`; each part is a media type or a `(feature: value)` condition.
     for raw in lower.split(" and ") {
         let part = raw.trim();
+        let part = part.strip_prefix("only ").unwrap_or(part).trim_start();
         if part.is_empty() {
             continue;
         }

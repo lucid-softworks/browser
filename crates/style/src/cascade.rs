@@ -38,7 +38,10 @@ pub(crate) fn cascade_document(
     // duplicate names, matching the cascade-order "last registration wins" behaviour).
     {
         let mut reg: Vec<css::PropertyRule> = Vec::new();
-        for sheet in sheets {
+        for sheet in sheets
+            .iter()
+            .filter(|s| media_applies(s.owner_media.as_deref()))
+        {
             for pr in &sheet.property_rules {
                 reg.retain(|r| r.name != pr.name);
                 reg.push(pr.clone());
@@ -50,7 +53,10 @@ pub(crate) fn cascade_document(
     // prefix / default).
     {
         let mut env = NamespaceEnv::default();
-        for sheet in sheets {
+        for sheet in sheets
+            .iter()
+            .filter(|s| media_applies(s.owner_media.as_deref()))
+        {
             for ns in &sheet.namespace_rules {
                 if ns.prefix.is_empty() {
                     env.default_ns = Some(ns.uri.clone());
@@ -258,7 +264,10 @@ pub fn cascade_subtree(
     // @property registrations from this document's sheets (last wins on duplicate names).
     {
         let mut reg: Vec<css::PropertyRule> = Vec::new();
-        for sheet in sheets {
+        for sheet in sheets
+            .iter()
+            .filter(|s| media_applies(s.owner_media.as_deref()))
+        {
             for pr in &sheet.property_rules {
                 reg.retain(|r| r.name != pr.name);
                 reg.push(pr.clone());
@@ -269,7 +278,10 @@ pub fn cascade_subtree(
     // @namespace bindings from this document's sheets.
     {
         let mut env = NamespaceEnv::default();
-        for sheet in sheets {
+        for sheet in sheets
+            .iter()
+            .filter(|s| media_applies(s.owner_media.as_deref()))
+        {
             for ns in &sheet.namespace_rules {
                 if ns.prefix.is_empty() {
                     env.default_ns = Some(ns.uri.clone());
@@ -480,6 +492,10 @@ impl<'a> SelectorIndex<'a> {
             order += 1;
         }
         for sheet in author {
+            if !media_applies(sheet.owner_media.as_deref()) {
+                order += sheet.rules.len();
+                continue;
+            }
             for rule in &sheet.rules {
                 idx.add_rule(rule, 1, order);
                 order += 1;

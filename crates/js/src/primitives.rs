@@ -410,6 +410,7 @@ pub(crate) fn collect_author_sheets(
     /// creation order), which determines the preferred set independent of final tree order. `base` is
     /// the URL relative `url(...)`s in this sheet resolve against (the sheet's own URL).
     struct SheetEntry {
+        media: Option<String>,
         title: Option<String>,
         alternate: bool,
         css: Rc<str>,
@@ -434,6 +435,7 @@ pub(crate) fn collect_author_sheets(
                     .cloned()
                     .unwrap_or_else(|| doc_base.to_string());
                 out.push(SheetEntry {
+                    media: e.attrs.get("media").cloned(),
                     title: e.attrs.get("title").cloned(),
                     alternate: false,
                     css: text_content(doc, id).into(),
@@ -462,6 +464,7 @@ pub(crate) fn collect_author_sheets(
                         if let Some(css) = load(id, &resolved) {
                             // The link sheet's rules resolve against the link's own (absolute) URL.
                             out.push(SheetEntry {
+                                media: e.attrs.get("media").cloned(),
                                 title: e.attrs.get("title").cloned(),
                                 alternate: is_alternate,
                                 css,
@@ -512,11 +515,13 @@ pub(crate) fn collect_author_sheets(
                 Some(t) => Some(t) == preferred,
             };
         if applies && !e.css.trim().is_empty() {
-            if e.base.is_empty() {
-                sheets.push(css::parse(&e.css));
+            let mut sheet = if e.base.is_empty() {
+                css::parse(&e.css)
             } else {
-                sheets.push(css::parse_with_base(&e.css, &e.base));
-            }
+                css::parse_with_base(&e.css, &e.base)
+            };
+            sheet.owner_media.clone_from(&e.media);
+            sheets.push(sheet);
         }
     }
     sheets
