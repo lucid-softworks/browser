@@ -82,7 +82,11 @@ pub(crate) fn style_of<'a>(
     boxx: &LayoutBox,
     styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<&'a style::ComputedStyle> {
-    boxx.node.and_then(|n| styles.get(&n))
+    match boxx.positioned_pseudo {
+        Some(PositionedPseudo::Before(id)) => styles.get(&id)?.before.as_deref(),
+        Some(PositionedPseudo::After(id)) => styles.get(&id)?.after.as_deref(),
+        None => boxx.node.and_then(|n| styles.get(&n)),
+    }
 }
 
 /// Clamp a used content `width` to the box's `[min-width, max-width]` (resolved against the
