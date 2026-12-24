@@ -115,6 +115,7 @@ pub(crate) fn prepare_environment(
     install_console_sink(scope, &global).map_err(|_| "console installation")?;
     install_dom_primitives(scope, &global);
     wrappers::install(scope, &global).map_err(|_| "DOM wrappers")?;
+    tree::install(scope, &global).map_err(|_| "DOM tree operations")?;
     // Test harness host operations are retained privately, never exposed to page scripts.
     remove_globals(scope, &["$262"]).map_err(|_| "hide host")?;
     primitives::install_base64(scope).map_err(|_| "base64")?;
@@ -133,14 +134,15 @@ pub(crate) fn prepare_environment(
             .map_err(|_| "browser bootstrap: set browser identity")?;
     }
     configure_page(scope, url)?;
+    url::install(scope).map_err(|_| "URL")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
     indexeddb::install(host.context()).map_err(|_| "IndexedDB")?;
-    storage::install(host.context()).map_err(|_| "Web Storage")?;
     webcrypto::install(host.context()).map_err(|_| "Web Crypto")?;
     // SVG DOM (SVG* interfaces, animated-attribute reflection, SMIL) — depends on browser-env.
     bundle!("svg", SVG_BOOTSTRAP, "<svg>");
+    svg_interfaces::members::install(host.context()).map_err(|_| "SVG members")?;
     Ok(())
 }
 
@@ -182,6 +184,9 @@ pub(crate) fn bind_page(host: &mut impl BootstrapHost, url: &str) -> Result<(), 
     scope
         .invoke(bind, Value::Undefined, &[])
         .map_err(|_| "page binding")?;
+    // A prewarmed realm starts at about:blank. Open the origin bucket only
+    // after __bindPage has synchronized location with the navigation.
+    storage::install(scope).map_err(|_| "Web Storage")?;
     scripts::install(scope).map_err(|_| "script state")?;
     let scope = host.context();
     let named = scope

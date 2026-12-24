@@ -89,7 +89,7 @@
       // Validate the URL (resolved against the document base) and throw on an invalid one, per spec;
       // otherwise inert (no beacon is actually sent).
       var base; try { base = globalThis.location && globalThis.location.href; } catch (e) {}
-      if (globalThis.__urlParse(String(url), base || null) == null) {
+      if (parseURL(String(url), base || null).__invalid) {
         throw new globalThis.TypeError("Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed.");
       }
       return true;
@@ -164,316 +164,9 @@
   };
 
   // --- location (populated from globalThis.__pageURL below) --------------------------------
-  // A WHATWG-basic-URL-parser-style implementation (enough to pass the bulk of the url/ suite):
-  // preprocessing, scheme + special-scheme handling, authority/host/port, opaque vs list paths with
-  // dot-segment normalization, percent-encoding per destination set, relative resolution, and
-  // canonical serialization. `base` (a parsed record or string) resolves a relative reference.
-  var URL_SPECIAL = { ftp: "21", file: "", http: "80", https: "443", ws: "80", wss: "443" };
-  function toUSVString(v) {
-    var s = String(v);
-    var out = "";
-    for (var i = 0; i < s.length; i++) {
-      var c = s.charCodeAt(i);
-      if (c >= 0xd800 && c <= 0xdbff) {
-        if (i + 1 < s.length) {
-          var n = s.charCodeAt(i + 1);
-          if (n >= 0xdc00 && n <= 0xdfff) { out += s.charAt(i) + s.charAt(i + 1); i++; continue; }
-        }
-        out += "\uFFFD";
-      } else if (c >= 0xdc00 && c <= 0xdfff) {
-        out += "\uFFFD";
-      } else {
-        out += s.charAt(i);
-      }
-    }
-    return out;
-  }
-  function urlPctEncode(s, isInSet) {
-    var out = "";
-    for (var i = 0; i < s.length; i++) {
-      var cp = s.codePointAt(i);
-      if (cp > 0xffff) { i++; }
-      // UTF-8 encode replaces lone surrogates with U+FFFD; encodeURIComponent would otherwise throw.
-      if (cp >= 0xd800 && cp <= 0xdfff) { cp = 0xfffd; }
-      if (cp > 0x7e || isInSet(cp)) {
-        var bytes = unescape(encodeURIComponent(String.fromCodePoint(cp)));
-        for (var b = 0; b < bytes.length; b++) {
-          out += "%" + ("0" + bytes.charCodeAt(b).toString(16).toUpperCase()).slice(-2);
-        }
-      } else {
-        out += String.fromCodePoint(cp);
-      }
-    }
-    return out;
-  }
-  function urlC0(cp) { return cp < 0x20; }
-  function urlFragSet(cp) { return urlC0(cp) || cp === 0x20 || cp === 0x22 || cp === 0x3c || cp === 0x3e || cp === 0x60; }
-  function urlQuerySet(cp) { return urlC0(cp) || cp === 0x20 || cp === 0x22 || cp === 0x23 || cp === 0x3c || cp === 0x3e; }
-  function urlPathSet(cp) { return urlQuerySet(cp) || cp === 0x3f || cp === 0x60 || cp === 0x7b || cp === 0x7d; }
-  function urlUserSet(cp) { return urlPathSet(cp) || cp === 0x2f || cp === 0x3a || cp === 0x3b || cp === 0x3d || cp === 0x40 || cp === 0x5b || cp === 0x5c || cp === 0x5d || cp === 0x5e || cp === 0x7c; }
-
-  // WHATWG IPv6 parser: an address (inside [...]) -> 8 16-bit pieces, or null on failure.
-  function parseIPv6(input) {
-    var address = [0, 0, 0, 0, 0, 0, 0, 0];
-    var pieceIndex = 0, compress = null, p = 0, n = input.length;
-    function c() { return p < n ? input[p] : null; }
-    function isHex(ch) { return ch != null && /[0-9a-fA-F]/.test(ch); }
-    if (c() === ":") {
-      if (input[p + 1] !== ":") { return null; }
-      p += 2; pieceIndex++; compress = pieceIndex;
-    }
-    while (c() !== null) {
-      if (pieceIndex === 8) { return null; }
-      if (c() === ":") {
-        if (compress !== null) { return null; }
-        p++; pieceIndex++; compress = pieceIndex; continue;
-      }
-      var value = 0, length = 0;
-      while (length < 4 && isHex(c())) { value = value * 16 + parseInt(c(), 16); p++; length++; }
-      if (c() === ".") {
-        if (length === 0) { return null; }
-        p -= length;
-        if (pieceIndex > 6) { return null; }
-        var numbersSeen = 0;
-        while (c() !== null) {
-          var ipv4Piece = null;
-          if (numbersSeen > 0) { if (c() === "." && numbersSeen < 4) { p++; } else { return null; } }
-          if (!/[0-9]/.test(c() || "")) { return null; }
-          while (/[0-9]/.test(c() || "")) {
-            var d = parseInt(c(), 10);
-            if (ipv4Piece === null) { ipv4Piece = d; }
-            else if (ipv4Piece === 0) { return null; }
-            else { ipv4Piece = ipv4Piece * 10 + d; }
-            if (ipv4Piece > 255) { return null; }
-            p++;
-          }
-          address[pieceIndex] = address[pieceIndex] * 0x100 + ipv4Piece;
-          numbersSeen++;
-          if (numbersSeen === 2 || numbersSeen === 4) { pieceIndex++; }
-        }
-        if (numbersSeen !== 4) { return null; }
-        break;
-      } else if (c() === ":") { p++; if (c() === null) { return null; } }
-      else if (c() !== null) { return null; }
-      address[pieceIndex] = value; pieceIndex++;
-    }
-    if (compress !== null) {
-      var swaps = pieceIndex - compress; pieceIndex = 7;
-      while (pieceIndex !== 0 && swaps > 0) {
-        var tmp = address[pieceIndex]; address[pieceIndex] = address[compress + swaps - 1]; address[compress + swaps - 1] = tmp;
-        pieceIndex--; swaps--;
-      }
-    } else if (pieceIndex !== 8) { return null; }
-    return address;
-  }
-  // Serialize 8 pieces with the canonical longest-zero-run compression.
-  function serializeIPv6(address) {
-    var out = "", compress = null, curBase = null, curLen = 0, maxLen = 0;
-    for (var i = 0; i < 8; i++) {
-      if (address[i] === 0) { if (curBase === null) { curBase = i; curLen = 1; } else { curLen++; } if (curLen > maxLen) { maxLen = curLen; compress = curBase; } }
-      else { curBase = null; curLen = 0; }
-    }
-    if (maxLen < 2) { compress = null; }
-    var ignore0 = false;
-    for (var j = 0; j < 8; j++) {
-      if (ignore0) { if (address[j] === 0) { continue; } ignore0 = false; }
-      if (compress === j) { out += (j === 0 ? "::" : ":"); ignore0 = true; continue; }
-      out += address[j].toString(16);
-      if (j !== 7) { out += ":"; }
-    }
-    return out;
-  }
-
-  // A null/unparseable URL: the HTMLHyperlinkElementUtils protocol getter returns ":" (scheme ""
-  // + ":"); every other component getter returns "" (origin "null").
-  var __invalidURLRecord = { href: "", protocol: ":", host: "", hostname: "", port: "", pathname: "", search: "", hash: "", origin: "null", username: "", password: "", __invalid: true };
-  // Parse in Rust via the `url` crate (the authoritative WHATWG implementation). `base` may be a
-  // string or an already-parsed record (use its href). A null native result is a parse failure.
-  function parseURL(input, base) {
-    var baseStr = (base == null) ? null : (typeof base === "string" ? base : (base.href || null));
-    // The document's character encoding (non-UTF-8 documents encode a URL's query with it).
-    var enc = (typeof globalThis.__documentCharset === "string") ? globalThis.__documentCharset : null;
-    var json = __urlParse(String(input == null ? "" : input), baseStr, enc);
-    if (json == null) { return __invalidURLRecord; }
-    try { var rec = JSON.parse(json); rec.__invalid = false; return rec; } catch (e) { return __invalidURLRecord; }
-  }
-
-  function parseURLRecord(input, base) {
-    input = String(input == null ? "" : input);
-    input = input.replace(/^[\x00-\x20]+/, "").replace(/[\x00-\x20]+$/, "");
-    input = input.replace(/[\t\n\r]/g, "");
-    var u = { scheme: "", username: "", password: "", host: null, port: "", path: [], query: null, fragment: null, opaque: false };
-
-    // Scheme.
-    var sm = /^([a-zA-Z][a-zA-Z0-9+.\-]*):/.exec(input);
-    var rest = input;
-    if (sm) { u.scheme = sm[1].toLowerCase(); rest = input.slice(sm[0].length); }
-    else if (base) {
-      // No scheme → relative reference, resolved against `base`. A base with an opaque path (a
-      // non-special scheme like `aaa:b` / `mailto:` / `javascript:`) can only be the base for an
-      // empty input or a fragment ("#…"); anything else is a parse failure (WHATWG URL).
-      if (base.opaque && rest !== "" && rest.charAt(0) !== "#") { return null; }
-      u.scheme = base.scheme; u.username = base.username; u.password = base.password;
-      u.host = base.host; u.port = base.port; u.opaque = base.opaque;
-      u.path = base.path.slice(); u.query = base.query;
-      return resolveRelative(u, rest, base);
-    } else { return null; }
-
-    var special = Object.prototype.hasOwnProperty.call(URL_SPECIAL, u.scheme);
-
-    if (u.scheme === "file") {
-      u.host = "";
-      rest = rest.replace(/^\/\//, "");
-      return parseAuthorityAndPath(u, rest, special, base);
-    }
-    if (special) {
-      // Special non-file: must have an authority.
-      if (base && base.scheme === u.scheme && !/^\/\//.test(rest) && rest.charAt(0) !== "/") {
-        // "special relative" — treat as relative to base.
-        u.host = base.host; u.port = base.port; u.path = base.path.slice(); u.query = base.query;
-        return resolveRelative(u, rest, base);
-      }
-      rest = rest.replace(/^\/+/, m => "//"); // collapse leading slashes to one authority intro
-      rest = rest.replace(/^\/\//, "");
-      return parseAuthorityAndPath(u, rest, special, base);
-    }
-    // Non-special.
-    if (/^\/\//.test(rest)) {
-      rest = rest.slice(2);
-      return parseAuthorityAndPath(u, rest, special, base);
-    }
-    // Opaque path (non-special, no //).
-    u.opaque = true;
-    var hf = splitTail(rest);
-    u.path = [hf.body];
-    u.query = hf.query;
-    u.fragment = hf.fragment;
-    if (u.fragment != null) { u.fragment = urlPctEncode(u.fragment, urlFragSet); }
-    if (u.query != null) { u.query = urlPctEncode(u.query, urlQuerySet); }
-    u.path[0] = urlPctEncode(u.path[0], function (cp) { return urlC0(cp) || cp > 0x7e; });
-    return u;
-  }
-
-  // Split off ?query and #fragment from a reference; returns {body, query, fragment}.
-  function splitTail(s) {
-    var fragment = null, query = null, body = s;
-    var h = body.indexOf('#');
-    if (h >= 0) { fragment = body.slice(h + 1); body = body.slice(0, h); }
-    var q = body.indexOf("?");
-    if (q >= 0) { query = body.slice(q + 1); body = body.slice(0, q); }
-    return { body: body, query: query, fragment: fragment };
-  }
-
-  function parseAuthorityAndPath(u, rest, special, base) {
-    // Authority ends at the first /,?,# (or \ for special).
-    var endRe = special ? /[\/\\?#]/ : /[\/?#]/;
-    var em = endRe.exec(rest);
-    var authEnd = em ? em.index : rest.length;
-    var authority = rest.slice(0, authEnd);
-    var after = rest.slice(authEnd);
-    // userinfo@host:port
-    var at = authority.lastIndexOf("@");
-    if (at >= 0) {
-      var ui = authority.slice(0, at);
-      var pc = ui.indexOf(":");
-      if (pc >= 0) { u.username = urlPctEncode(ui.slice(0, pc), urlUserSet); u.password = urlPctEncode(ui.slice(pc + 1), urlUserSet); }
-      else { u.username = urlPctEncode(ui, urlUserSet); }
-      authority = authority.slice(at + 1);
-    }
-    var host = authority, port = "";
-    if (host.charAt(0) === "[") {
-      var rb = host.indexOf("]");
-      if (rb >= 0) {
-        var addr = parseIPv6(host.slice(1, rb));
-        var ip = addr ? "[" + serializeIPv6(addr) + "]" : host.slice(0, rb + 1);
-        var tail = host.slice(rb + 1);
-        if (tail.charAt(0) === ":") { port = tail.slice(1); }
-        host = ip;
-      }
-    } else {
-      var cidx = host.lastIndexOf(":");
-      if (cidx >= 0) { port = host.slice(cidx + 1); host = host.slice(0, cidx); }
-    }
-    u.host = special ? host.toLowerCase() : host;
-    if (port !== "") {
-      if (!/^[0-9]*$/.test(port)) { return null; }
-      var pn = parseInt(port, 10);
-      if (pn > 65535) { return null; }
-      // Omit the default port for the scheme.
-      u.port = (URL_SPECIAL[u.scheme] === String(pn)) ? "" : String(pn);
-    }
-    return parsePath(u, after, special, base);
-  }
-
-  function parsePath(u, after, special, base) {
-    var t = splitTail(after);
-    if (t.fragment != null) { u.fragment = urlPctEncode(t.fragment, urlFragSet); }
-    if (t.query != null) { u.query = urlPctEncode(t.query, urlQuerySet); }
-    var pathStr = t.body;
-    if (special) { pathStr = pathStr.replace(/\\/g, "/"); }
-    var segs = pathStr === "" ? [] : pathStr.split("/");
-    // A leading slash produces a leading empty segment; drop it (the path list starts after root).
-    if (segs.length && segs[0] === "") { segs.shift(); }
-    var out = [];
-    for (var i = 0; i < segs.length; i++) {
-      var seg = segs[i];
-      var low = seg.toLowerCase();
-      if (low === "." || low === "%2e") { continue; }
-      if (low === ".." || low === ".%2e" || low === "%2e." || low === "%2e%2e") { if (out.length) { out.pop(); } continue; }
-      out.push(urlPctEncode(seg, urlPathSet));
-    }
-    u.path = out;
-    return u;
-  }
-
-  function resolveRelative(u, rest, base) {
-    var t = splitTail(rest);
-    if (rest.charAt(0) === '#') { u.fragment = urlPctEncode(t.fragment, urlFragSet); return u; }
-    if (t.fragment != null) { u.fragment = urlPctEncode(t.fragment, urlFragSet); }
-    if (rest === "" || rest.charAt(0) === '#') { u.query = (t.query != null) ? urlPctEncode(t.query, urlQuerySet) : base.query; return u; }
-    if (rest.charAt(0) === "?") { u.query = urlPctEncode(t.query, urlQuerySet); u.path = base.path.slice(); return u; }
-    u.query = (t.query != null) ? urlPctEncode(t.query, urlQuerySet) : null;
-    var special = Object.prototype.hasOwnProperty.call(URL_SPECIAL, u.scheme);
-    var body = t.body;
-    if (special) { body = body.replace(/\\/g, "/"); }
-    if (body.charAt(0) === "/") {
-      return parsePath(u, "/" + body.replace(/^\/+/, "") + (t.query != null ? "?" + t.query : ""), special, base);
-    }
-    // Merge with base path (drop base's last segment).
-    var basePath = base.path.slice();
-    if (!(base.opaque)) { basePath.pop(); }
-    var merged = (basePath.length ? "/" + basePath.join("/") + "/" : "/") + body;
-    return parsePath(u, merged + (t.query != null ? "?" + t.query : ""), special, base);
-  }
-
-  function serializeURLRecord(u) {
-    var special = Object.prototype.hasOwnProperty.call(URL_SPECIAL, u.scheme);
-    var protocol = u.scheme + ":";
-    var href = protocol;
-    var hostStr = u.host == null ? "" : u.host;
-    var authority = "";
-    if (u.host != null) {
-      href += "//";
-      if (u.username || u.password) { href += u.username + (u.password ? ":" + u.password : "") + "@"; }
-      href += hostStr;
-      if (u.port !== "") { href += ":" + u.port; }
-    }
-    var pathname;
-    if (u.opaque) { pathname = u.path[0] || ""; }
-    else { pathname = u.path.length ? "/" + u.path.join("/") : (special ? "/" : ""); }
-    href += pathname;
-    var search = u.query != null ? "?" + u.query : "";
-    var hash = u.fragment != null ? '#' + u.fragment : "";
-    href += search + hash;
-    var host = hostStr + (u.port !== "" ? ":" + u.port : "");
-    var origin = (u.host != null && special && u.scheme !== "file") ? (protocol + "//" + host) : "null";
-    return {
-      href: href, protocol: protocol, host: host, hostname: hostStr, port: u.port,
-      pathname: pathname, search: search, hash: hash, origin: origin,
-      username: u.username, password: u.password, __rec: u
-    };
-  }
-
+  var parseURL = globalThis.__urlRecord, toUSVString = globalThis.__toUSVString;
+  delete globalThis.__urlRecord;
+  delete globalThis.__toUSVString;
   var parts = parseURL(globalThis.__pageURL);
   var locationState = {};
   function __syncLocation(p) {
@@ -522,9 +215,9 @@
     }
   }
   function __setLocationUrlPart(prop, v) {
-    var json = __urlSet(locationState.href || parts.href, prop, String(v));
-    if (json != null) { try {
-      var href = JSON.parse(json).href;
+    var record = __urlSet(locationState.href || parts.href, prop, String(v));
+    if (record != null) { try {
+      var href = record.href;
       // Setting the current fragment is a no-op, including from a hashchange handler.
       // Passing it to the host would look like an explicit reload of the current URL.
       if (prop === "hash" && href === locationState.href) { return; }
@@ -574,8 +267,8 @@
     Object.defineProperty(childLoc, "hash", {
       get: function () { return childState.hash; },
       set: function (v) {
-        var json = __urlSet(childState.href || "about:blank", "hash", String(v));
-        if (json != null) { try { childSync(JSON.parse(json)); } catch (e) {} }
+        var record = __urlSet(childState.href || "about:blank", "hash", String(v));
+        if (record != null) { try { childSync(record); } catch (e) {} }
       },
       enumerable: true, configurable: true
     });
@@ -6655,8 +6348,8 @@
                 if (prop === "origin") { return; }
                 var href = __hrefParts().href;
                 if (!href) { return; }
-                var json = __urlSet(href, prop, String(v));
-                if (json != null) { try { __setAttr(node, "href", JSON.parse(json).href); } catch (e) {} }
+                var record = __urlSet(href, prop, String(v));
+                if (record != null) { try { __setAttr(node, "href", record.href); } catch (e) {} }
               },
               configurable: true, enumerable: true
             });
@@ -6670,8 +6363,8 @@
               set: function (v) {
                 var href = __hrefParts().href;
                 if (!href) { return; }
-                var json = __urlSet(href, prop, String(v));
-                if (json != null) { try { __setAttr(node, "href", JSON.parse(json).href); } catch (e) {} }
+                var record = __urlSet(href, prop, String(v));
+                if (record != null) { try { __setAttr(node, "href", record.href); } catch (e) {} }
               },
               configurable: true, enumerable: true
             });
@@ -9615,7 +9308,7 @@
   // Position of boundary point (nodeA, offA) relative to (nodeB, offB): -1 before, 0 equal, 1 after.
   // Only meaningful when the two nodes share a root (callers check first).
   function __cmpBP(nodeA, offA, nodeB, offB) {
-    return globalThis.__cmpKey(globalThis.__pathKey(__idOf(nodeA), offA), globalThis.__pathKey(__idOf(nodeB), offB));
+    return globalThis.__cmpBoundary(__idOf(nodeA), offA, __idOf(nodeB), offB);
   }
   function __rootOf(node) { return globalThis.__rootId(__idOf(node)); }
   // WebIDL unsigned short conversion (for compareBoundaryPoints' `how`).
@@ -9832,15 +9525,8 @@
   };
   // ---- "Clone the contents of a range" (DOM spec) --------------------------------------------
   // Boundary-point compare in node ids (mirror of __cmpBP, which works on node objects).
-  function __cmpBPid(idA, offA, idB, offB) {
-    return globalThis.__cmpKey(globalThis.__pathKey(idA, offA), globalThis.__pathKey(idB, offB));
-  }
-  // `a` is an inclusive ancestor of `b` (the spec's "ancestor container": a === b or a contains b).
-  function __isInclAncestor(aId, bId) {
-    var c = bId;
-    while (c >= 0) { if (c === aId) { return true; } c = __parent(c); }
-    return false;
-  }
+  var __cmpBPid = globalThis.__cmpBoundary;
+  var __isInclAncestor = globalThis.__isInclusiveAncestor;
   // A node is "contained" in (scId,so)..(ecId,eo): same root, (node,0) after start, (node,len) before end.
   function __nodeContainedIn(id, scId, so, ecId, eo) {
     if (globalThis.__rootId(id) !== globalThis.__rootId(scId)) { return false; }
@@ -10949,7 +10635,7 @@
         var frameLoc = function () { try { return __frameGet(el.__node, "location"); } catch (e) { return null; } };
         function navTo(v) {
           var loc = frameLoc(), fbase = (loc && loc.href) || "about:blank";
-          if (globalThis.__urlParse(String(v), fbase) == null) {
+          if (parseURL(String(v), fbase).__invalid) {
             throw new globalThis.DOMException("Failed to set the 'href' property on 'Location': '" + v + "' is not a valid URL.", "SyntaxError");
           }
           var abs; try { abs = new globalThis.URL(String(v), fbase).href; } catch (e) { abs = String(v); }
@@ -11062,7 +10748,7 @@
                     if (prop === "location") {
                       var loc; try { loc = __frameGet(el.__node, "location"); } catch (e) {}
                       var fbase = (loc && loc.href) || "about:blank";
-                      if (globalThis.__urlParse(String(v), fbase) == null) {
+                      if (parseURL(String(v), fbase).__invalid) {
                         var DE; try { DE = __frameGet(el.__node, "DOMException"); } catch (e) {}
                         if (typeof DE !== "function") { DE = globalThis.DOMException; }
                         throw new DE("Failed to set the 'href' property on 'Location': '" + v + "' is not a valid URL.", "SyntaxError");
@@ -12749,204 +12435,6 @@
     });
     def(globalThis, "caches", __cacheStorage);
   }
-
-  // --- URLSearchParams ---------------------------------------------------------------------
-  // application/x-www-form-urlencoded serialization: alnum + `*-._` pass through, space -> `+`,
-  // everything else -> %XX of its UTF-8 bytes (encodeURIComponent covers UTF-8; we then fix the
-  // characters it leaves but the form serializer must encode, and turn %20 into +).
-  function __formEncode(s) {
-    return encodeURIComponent(String(s))
-      .replace(/%20/g, "+")
-      .replace(/[!'()~]/g, function (c) { return "%" + c.charCodeAt(0).toString(16).toUpperCase(); });
-  }
-  // application/x-www-form-urlencoded decode in Rust (handles invalid UTF-8 -> U+FFFD per spec).
-  // (`globalThis.__formDecode` is the native; this IIFE-local wrapper just coerces to string.)
-  function __formDecode(s) { return globalThis.__formDecode(String(s)); }
-  // USVString coercion shared by the URLSearchParams constructor and its prototype methods: a
-  // lone (unpaired) surrogate is replaced with U+FFFD.
-  function __uspUsv(s) {
-    s = String(s);
-    var out = "", i = 0, n = s.length;
-    while (i < n) {
-      var c = s.charCodeAt(i);
-      if (c >= 0xD800 && c <= 0xDBFF) {
-        var d = (i + 1 < n) ? s.charCodeAt(i + 1) : 0;
-        if (d >= 0xDC00 && d <= 0xDFFF) { out += s[i] + s[i + 1]; i += 2; continue; }
-        out += "�"; i++; continue;
-      }
-      if (c >= 0xDC00 && c <= 0xDFFF) { out += "�"; i++; continue; }
-      out += s[i]; i++;
-    }
-    return out;
-  }
-  // Parse an application/x-www-form-urlencoded string into the given pairs array.
-  function __uspParseInto(pairs, s) {
-    if (s.charAt(0) === "?") { s = s.slice(1); }
-    if (!s) { return; }
-    var segs = s.split("&");
-    for (var i = 0; i < segs.length; i++) {
-      if (segs[i] === "") { continue; }
-      var eq = segs[i].indexOf("=");
-      var k = eq < 0 ? segs[i] : segs[i].slice(0, eq);
-      var v = eq < 0 ? "" : segs[i].slice(eq + 1);
-      pairs.push([__formDecode(k), __formDecode(v)]);
-    }
-  }
-  if (typeof globalThis.URLSearchParams !== "function") {
-    def(globalThis, "URLSearchParams", function (init) {
-      // WebIDL interface object: not callable without `new`.
-      if (!new.target) { throw new TypeError("Failed to construct 'URLSearchParams': Please use the 'new' operator, this DOM object constructor cannot be called as a function."); }
-      var pairs = [];
-      // Per-instance state in a holder; the (shared, WebIDL-conformant) prototype methods reach it
-      // via `this.__sp`. `__onChange` lets a URL keep its href/search in sync (set in the URL ctor).
-      Object.defineProperty(this, "__sp", { value: { pairs: pairs }, writable: true, configurable: true });
-      if (init == null) { /* empty */ }
-      else if (typeof init === "string") { __uspParseInto(pairs, init); }
-      else if (typeof init[Symbol.iterator] === "function") {
-        // Sequence of two-element sequences (covers arrays AND another URLSearchParams).
-        var it = init[Symbol.iterator](), step;
-        while (!(step = it.next()).done) {
-          var pair = step.value, a = [], pit = pair[Symbol.iterator](), ps;
-          while (!(ps = pit.next()).done) { a.push(ps.value); }
-          if (a.length !== 2) { throw new TypeError("Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements"); }
-          pairs.push([__uspUsv(a[0]), __uspUsv(a[1])]);
-        }
-      } else if (typeof init === "object" || typeof init === "function") {
-        // record<USVString, USVString>: own enumerable string keys, USVString-coerced (a callable
-        // object — e.g. the DOMException interface object — is a record too). Duplicate
-        // coerced keys collapse (a later entry overwrites the value but keeps the first position).
-        var keys = Object.keys(init);
-        var rec = new Map();
-        for (var j = 0; j < keys.length; j++) { rec.set(__uspUsv(keys[j]), __uspUsv(init[keys[j]])); }
-        rec.forEach(function (v, k) { pairs.push([k, v]); });
-      }
-    });
-    // WebIDL members on the prototype (idlharness checks the prototype, not the instance).
-    (function () {
-      var P = globalThis.URLSearchParams.prototype;
-      function pr(self) { return self.__sp.pairs; }
-      function ch(self) { if (typeof self.__onChange === "function") { try { self.__onChange(); } catch (e) {} } }
-      function defOp(name, fn, len) {
-        try { Object.defineProperty(fn, "name", { value: name, configurable: true }); } catch (e) {}
-        if (len != null) { try { Object.defineProperty(fn, "length", { value: len, configurable: true }); } catch (e) {} }
-        Object.defineProperty(P, name, { value: fn, writable: true, enumerable: true, configurable: true });
-      }
-      // WebIDL: a missing required argument is a TypeError.
-      function req(name, n, count) { if (count < n) { throw new TypeError("Failed to execute '" + name + "' on 'URLSearchParams': " + n + " argument" + (n === 1 ? "" : "s") + " required, but only " + count + " present."); } }
-      defOp("append", function (k, v) { req("append", 2, arguments.length); pr(this).push([__uspUsv(k), __uspUsv(v)]); ch(this); }, 2);
-      defOp("set", function (k, v) { req("set", 2, arguments.length); k = __uspUsv(k); v = __uspUsv(v); var pairs = pr(this), found = false; for (var i = 0; i < pairs.length;) { if (pairs[i][0] === k) { if (!found) { pairs[i][1] = v; found = true; i++; } else { pairs.splice(i, 1); } } else { i++; } } if (!found) { pairs.push([k, v]); } ch(this); }, 2);
-      defOp("get", function (k) { req("get", 1, arguments.length); k = __uspUsv(k); var pairs = pr(this); for (var i = 0; i < pairs.length; i++) { if (pairs[i][0] === k) { return pairs[i][1]; } } return null; }, 1);
-      defOp("getAll", function (k) { req("getAll", 1, arguments.length); k = __uspUsv(k); var pairs = pr(this), out = []; for (var i = 0; i < pairs.length; i++) { if (pairs[i][0] === k) { out.push(pairs[i][1]); } } return out; }, 1);
-      defOp("has", function (k, v) { req("has", 1, arguments.length); k = __uspUsv(k); var checkV = arguments.length > 1 && v !== undefined; if (checkV) { v = __uspUsv(v); } var pairs = pr(this); for (var i = 0; i < pairs.length; i++) { if (pairs[i][0] === k && (!checkV || pairs[i][1] === v)) { return true; } } return false; }, 1);
-      defOp("delete", function (k, v) { req("delete", 1, arguments.length); k = __uspUsv(k); var checkV = arguments.length > 1 && v !== undefined; if (checkV) { v = __uspUsv(v); } var pairs = pr(this); for (var i = pairs.length - 1; i >= 0; i--) { if (pairs[i][0] === k && (!checkV || pairs[i][1] === v)) { pairs.splice(i, 1); } } ch(this); }, 1);
-      defOp("forEach", function (cb, thisArg) { var pairs = pr(this); for (var i = 0; i < pairs.length; i++) { cb.call(thisArg, pairs[i][1], pairs[i][0], this); } }, 1);
-      function liveIter(self, pick) { var pairs = pr(self), i = 0; var it = { next: function () { if (i >= pairs.length) { return { value: undefined, done: true }; } var p = pairs[i++]; return { value: pick(p), done: false }; } }; it[Symbol.iterator] = function () { return this; }; return it; }
-      defOp("keys", function () { return liveIter(this, function (p) { return p[0]; }); }, 0);
-      defOp("values", function () { return liveIter(this, function (p) { return p[1]; }); }, 0);
-      defOp("entries", function () { return liveIter(this, function (p) { return [p[0], p[1]]; }); }, 0);
-      defOp("sort", function () { pr(this).sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }); ch(this); }, 0);
-      defOp("toString", function () { return pr(this).map(function (p) { return __formEncode(p[0]) + "=" + __formEncode(p[1]); }).join("&"); }, 0);
-      // The default iterator is entries.
-      Object.defineProperty(P, Symbol.iterator, { value: P.entries, writable: true, enumerable: false, configurable: true });
-      // size: read-only attribute.
-      var sizeGetter = function () { return pr(this).length; };
-      try { Object.defineProperty(sizeGetter, "name", { value: "get size", configurable: true }); } catch (e) {}
-      Object.defineProperty(P, "size", { get: sizeGetter, enumerable: true, configurable: true });
-      // Internal (non-enumerable): replace contents from a query string (used by URL on .search/.href).
-      def(P, "__setFromQuery", function (q) { var pairs = pr(this); pairs.length = 0; __uspParseInto(pairs, q == null ? "" : String(q)); });
-    })();
-    // WebIDL conformance: name/prototype/@@toStringTag; constructor arity 0 (init is optional).
-    defClass("URLSearchParams");
-    try { Object.defineProperty(globalThis.URLSearchParams, "length", { value: 0, configurable: true }); } catch (e) {}
-  }
-
-  // --- URL ---------------------------------------------------------------------------------
-  if (typeof globalThis.URL !== "function") {
-    def(globalThis, "URL", function (url, base) {
-      // WebIDL interface object: not callable without `new`.
-      if (!new.target) { throw new TypeError("Failed to construct 'URL': Please use the 'new' operator, this DOM object constructor cannot be called as a function."); }
-      var p = parseURL(url, base != null ? String(base) : null);
-      // Per the URL standard, `new URL(...)` throws a TypeError for an invalid URL.
-      if (p.__invalid) {
-        throw new TypeError("Failed to construct 'URL': Invalid URL");
-      }
-      var sp = new globalThis.URLSearchParams(p.search);
-      // Per-instance mutable state lives in a holder so the prototype accessors (shared, WebIDL-
-      // conformant) can read/write it via `this`.
-      Object.defineProperty(this, "__url", { value: { rec: p, sp: sp }, writable: true, configurable: true });
-      var st = this.__url;
-      // Keep the URL in sync when searchParams is mutated (append/set/delete/sort/…): reserialize the
-      // query through __urlSet and adopt the new record (without re-syncing searchParams from it).
-      sp.__onChange = function () {
-        var json = __urlSet(st.rec.href, "search", sp.toString());
-        if (json != null) { try { st.rec = JSON.parse(json); } catch (e) {} }
-      };
-    });
-    // WebIDL: members live on URL.prototype (idlharness checks the prototype, not the instance).
-    (function () {
-      var P = globalThis.URL.prototype;
-      // WebIDL requires an attribute's accessor functions to be named "get <attr>"/"set <attr>" and
-      // operations to be enumerable on the prototype.
-      function named(fn, name) { try { Object.defineProperty(fn, "name", { value: name, configurable: true }); } catch (e) {} return fn; }
-      // Each WHATWG URL attribute is live: the setter runs the spec setter in Rust (__urlSet) on the
-      // current href and adopts the reserialized record; an invalid value is a no-op (per spec),
-      // except href which throws.
-      function defAttr(name) {
-        var getter = named(function () { return this.__url.rec[name]; }, "get " + name);
-        var setter = named(function (v) {
-          var st = this.__url;
-          var json = __urlSet(st.rec.href, name, String(v));
-          if (json == null) {
-            if (name === "href") { throw new TypeError("Failed to set the 'href' property on 'URL': Invalid URL"); }
-            return;
-          }
-          try { st.rec = JSON.parse(json); st.sp.__setFromQuery(st.rec.search); } catch (e) {}
-        }, "set " + name);
-        Object.defineProperty(P, name, { get: getter, set: setter, enumerable: true, configurable: true });
-      }
-      ["href", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"].forEach(defAttr);
-      // origin + searchParams are read-only ([SameObject] for searchParams).
-      Object.defineProperty(P, "origin", { get: named(function () { return this.__url.rec.origin; }, "get origin"), enumerable: true, configurable: true });
-      Object.defineProperty(P, "searchParams", { get: named(function () { return this.__url.sp; }, "get searchParams"), enumerable: true, configurable: true });
-      // Stringifier + toJSON are enumerable operations.
-      Object.defineProperty(P, "toString", { value: named(function () { return this.__url.rec.href; }, "toString"), writable: true, enumerable: true, configurable: true });
-      Object.defineProperty(P, "toJSON", { value: named(function () { return this.__url.rec.href; }, "toJSON"), writable: true, enumerable: true, configurable: true });
-    })();
-    // WebIDL conformance: interface name/prototype/@@toStringTag, and constructor arity 1 (url is
-    // required, base optional). `webkitURL` is the legacy window alias.
-    defClass("URL");
-    try { Object.defineProperty(globalThis.URL, "length", { value: 1, writable: false, enumerable: false, configurable: true }); } catch (e) {}
-    def(globalThis, "webkitURL", globalThis.URL);
-    // Static parsers (WHATWG URL): canParse(url[, base]) -> boolean; parse(url[, base]) -> URL|null.
-    globalThis.URL.canParse = function (url, base) {
-      if (arguments.length < 1) { throw new TypeError("Failed to execute 'canParse' on 'URL': 1 argument required, but only 0 present."); }
-      try { return !parseURL(String(url), base != null ? String(base) : null).__invalid; } catch (e) { return false; }
-    };
-    globalThis.URL.parse = function (url, base) {
-      if (arguments.length < 1) { throw new TypeError("Failed to execute 'parse' on 'URL': 1 argument required, but only 0 present."); }
-      try { return new globalThis.URL(url, base); } catch (e) { return null; }
-    };
-    // WebIDL: `url` is required, `base` optional -> static operation arity 1; named after the op.
-    try { Object.defineProperty(globalThis.URL.canParse, "length", { value: 1, configurable: true }); } catch (e) {}
-    try { Object.defineProperty(globalThis.URL.parse, "length", { value: 1, configurable: true }); } catch (e) {}
-    try { Object.defineProperty(globalThis.URL.canParse, "name", { value: "canParse", configurable: true }); } catch (e) {}
-    try { Object.defineProperty(globalThis.URL.parse, "name", { value: "parse", configurable: true }); } catch (e) {}
-    // Encode the Blob's bytes as a self-contained data: URL so it actually works as an <img> src /
-    // fetch target (we don't keep a blob: registry). revoke is a no-op (data: needs no cleanup).
-    globalThis.URL.createObjectURL = function (obj) {
-      try {
-        if (obj && obj.__blobBytes) {
-          var bytes = obj.__blobBytes, s = "";
-          for (var i = 0; i < bytes.length; i++) { s += String.fromCharCode(bytes[i]); }
-          var b64 = (typeof btoa === "function") ? btoa(s) : "";
-          return "data:" + (obj.type || "application/octet-stream") + ";base64," + b64;
-        }
-      } catch (e) {}
-      return "blob:null/0";
-    };
-    globalThis.URL.revokeObjectURL = fn;
-  }
-  if (typeof globalThis.queueMicrotask !== "function") { /* installed by timers */ }
 
   // --- misc presence stubs -----------------------------------------------------------------
   if (typeof globalThis.structuredClone !== "function") {

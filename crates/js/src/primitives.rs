@@ -1699,15 +1699,6 @@ pub(crate) fn prim_title_text(scope: &mut Ctx, _args: NativeArgs, rv: &mut Nativ
     rv.set(v);
 }
 
-/// Append `"key":"<escaped value>"` to a JSON object body, with a trailing comma.
-fn json_field(out: &mut String, key: &str, value: &str) {
-    out.push('"');
-    out.push_str(key);
-    out.push_str("\":");
-    json_escape_into(value, out);
-    out.push(',');
-}
-
 /// Append a JSON string literal (with surrounding quotes) for `s` to `out`.
 pub(crate) fn json_escape_into(s: &str, out: &mut String) {
     out.push('"');
@@ -1723,126 +1714,6 @@ pub(crate) fn json_escape_into(s: &str, out: &mut String) {
         }
     }
     out.push('"');
-}
-
-/// Serialize a parsed URL into the component record the JS `URL`/`parseURL` layer expects.
-fn url_to_record(u: &wurl::Url) -> String {
-    let mut s = String::from("{");
-    json_field(&mut s, "href", &u.href());
-    json_field(&mut s, "protocol", &format!("{}:", u.scheme()));
-    json_field(&mut s, "username", u.username());
-    json_field(&mut s, "password", u.password());
-    json_field(&mut s, "host", &u.host_str());
-    json_field(&mut s, "hostname", &u.hostname());
-    json_field(&mut s, "port", &u.port_str());
-    json_field(&mut s, "pathname", &u.path_str());
-    json_field(&mut s, "search", &u.query_str());
-    json_field(&mut s, "hash", &u.fragment_str());
-    json_field(&mut s, "origin", &u.origin());
-    s.push_str(&format!("\"opaque\":{}", u.cannot_be_a_base()));
-    s.push('}');
-    s
-}
-
-/// `__urlParse(input, base|null) -> recordJSON | null`. WHATWG URL parsing via our spec-compliant
-/// parser ([`wurl`]). Returns the component record as JSON, or null on a parse failure
-/// (the JS `URL` constructor then throws).
-pub(crate) fn prim_url_parse(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    use wurl::Url;
-    let input = arg_str(scope, &args, 0);
-    let base_arg = args.get(1);
-    // Optional 3rd arg: the document's character encoding (for query encoding in non-UTF-8 docs).
-    let enc = args.get(2);
-    let enc = if enc.is_string() {
-        Some(enc.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    let base_str = if base_arg.is_string() {
-        Some(base_arg.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    let base = base_str.as_deref().and_then(|b| Url::parse(b).ok());
-    let parsed = match (&base_str, &base) {
-        // A base was given but didn't parse -> failure.
-        (Some(_), None) => Err(()),
-        _ => match &enc {
-            Some(e) => Url::parse_in_document(&input, base.as_ref(), e),
-            None => match base.as_ref() {
-                Some(b) => Url::parse_with_base(&input, b),
-                None => Url::parse(&input),
-            },
-        },
-    };
-    match parsed {
-        Ok(u) => {
-            let rec = url_to_record(&u);
-            let v = js_str(scope, &rec);
-            rv.set(v);
-        }
-        Err(_) => rv.set_null(),
-    }
-}
-
-/// `__urlSet(href, prop, value) -> recordJSON | null`. Apply a WHATWG URL setter (protocol/username/
-/// password/host/hostname/port/pathname/search/hash) to an already-valid `href` and reserialize.
-/// Returns the updated record, or null if `href` itself doesn't parse. Invalid setter values are
-/// ignored (no-op) exactly as the URL setters specify.
-pub(crate) fn prim_url_set(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    use wurl::Url;
-    let href = arg_str(scope, &args, 0);
-    let prop = arg_str(scope, &args, 1);
-    // Pass the raw value: the parser-based setters strip ASCII tab/newline inside the basic parser
-    // (so a value like "\n\n\t" for `port` is non-empty here, runs through the parser to an empty
-    // buffer, and leaves the port unchanged — rather than being treated as the empty string), and
-    // username/password percent-encode tab/newline (%09/%0A/%0D).
-    let value = arg_str(scope, &args, 2);
-    let mut u = match Url::parse(&href) {
-        Ok(u) => u,
-        Err(_) => {
-            rv.set_null();
-            return;
-        }
-    };
-    // The href setter signals an invalid value (which the JS layer turns into a throw) by failing.
-    if prop == "href" && Url::parse(&value).is_err() {
-        rv.set_null();
-        return;
-    }
-    u.set(&prop, &value);
-    let rec = url_to_record(&u);
-    let v = js_str(scope, &rec);
-    rv.set(v);
-}
-
-/// `__formDecode(s) -> string`. application/x-www-form-urlencoded decode: `+` -> space, percent-decode
-/// each valid `%XX`, then UTF-8 decode with replacement (invalid byte sequences -> U+FFFD). Done in
-/// Rust so invalid UTF-8 (e.g. `%FE%FF`) yields replacement characters, matching the URL standard.
-pub(crate) fn prim_form_decode(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let s = arg_str(scope, &args, 0);
-    let b = s.as_bytes();
-    let mut bytes: Vec<u8> = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'+' {
-            bytes.push(b' ');
-            i += 1;
-        } else if b[i] == b'%'
-            && i + 2 < b.len()
-            && b[i + 1].is_ascii_hexdigit()
-            && b[i + 2].is_ascii_hexdigit()
-        {
-            bytes.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(0));
-            i += 3;
-        } else {
-            bytes.push(b[i]);
-            i += 1;
-        }
-    }
-    let decoded = String::from_utf8_lossy(&bytes);
-    let v = js_str(scope, &decoded);
-    rv.set(v);
 }
 
 /// `__fetch(url) -> string | null`
@@ -2556,9 +2427,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__headId", prim_head_id);
     set_fn(scope, global, "__rootId", prim_root_id);
     set_fn(scope, global, "__titleText", prim_title_text);
-    set_fn(scope, global, "__urlParse", prim_url_parse);
-    set_fn(scope, global, "__urlSet", prim_url_set);
-    set_fn(scope, global, "__formDecode", prim_form_decode);
     set_fn(scope, global, "__fetch", prim_fetch);
     set_fn(scope, global, "__request", prim_request);
     set_fn(scope, global, "__startFetch", prim_start_fetch);
@@ -2589,80 +2457,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     // Iframe browsing-context bridge natives (load a frame document into its own context, post
     // across the frame<->parent boundary). Installed on every context so nested iframes work.
     crate::register_iframe_natives(scope, global);
-}
-
-#[cfg(test)]
-mod lumen_tests {
-    use super::normalize_css_numbers;
-    use crate::*;
-
-    #[test]
-    fn css_numeric_normalization_preserves_strings_and_units() {
-        assert_eq!(
-            normalize_css_numbers("+.50px -0.00 2.0 0001 a01 url(\"002.50\") '1.00' 中文.5"),
-            "0.5px 0 2 0001 a01 url(\"002.50\") '1.00' 中文0.5"
-        );
-        assert_eq!(
-            normalize_css_numbers("-.0 -.50 +.00 -00.00 1. +. -"),
-            "0 -0.5 0 -00 1 +. -"
-        );
-    }
-
-    #[test]
-    fn rust_string_boundary_preserves_astral_private_use_characters() {
-        let (_, output) = run_with_dom(
-            html::parse("<body></body>"),
-            vec![r#"
-                document.body.textContent = String.fromCodePoint(0x10f800, 0x10ffff, 0x1f600);
-                console.log(document.body.textContent);
-                location.hash = String.fromCodePoint(0x10ffff);
-                console.log(location.hash);
-            "#
-            .to_string()],
-            "https://example.test/",
-        );
-        assert!(output[0].error.is_none(), "{:?}", output[0].error);
-        assert_eq!(
-            output[0].console,
-            ["\u{10f800}\u{10ffff}\u{1f600}", "#%F4%8F%BF%BF"]
-        );
-    }
-
-    #[test]
-    fn dom_arrays_use_the_realms_original_constructor() {
-        let (_, output) = run_with_dom(
-            html::parse("<body><p>one</p><p>two</p></body>"),
-            vec![r#"
-                var OriginalArray = Array;
-                var bodyId = document.body.__node;
-                globalThis.Array = function () { throw new Error('replaced Array'); };
-                var children = __children(bodyId);
-                globalThis.Array = OriginalArray;
-                console.log(OriginalArray.isArray(children), children.length);
-            "#
-            .to_string()],
-            "https://example.test/",
-        );
-        assert!(output[0].error.is_none(), "{:?}", output[0].error);
-        assert_eq!(output[0].console, ["true 2"]);
-    }
-
-    #[test]
-    fn detach_requires_a_real_array_buffer_and_detaches_views() {
-        let (_, output) = run_with_dom(
-            html::parse("<body></body>"),
-            vec![r#"
-                var buffer = new ArrayBuffer(4);
-                var view = new Uint8Array(buffer);
-                console.log(__detachArrayBuffer({byteLength: 4}));
-                console.log(__detachArrayBuffer(buffer), buffer.byteLength, view.length);
-            "#
-            .to_string()],
-            "https://example.test/",
-        );
-        assert!(output[0].error.is_none(), "{:?}", output[0].error);
-        assert_eq!(output[0].console, ["false", "true 0 0"]);
-    }
 }
 
 pub(super) fn base64_decode(input: &str) -> Option<Vec<u8>> {
@@ -2746,4 +2540,78 @@ pub(super) fn install_base64(ctx: &mut Ctx) -> Result<(), Value> {
         api.builtin(ctx, &g, name, f)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lumen_tests {
+    use super::normalize_css_numbers;
+    use crate::*;
+
+    #[test]
+    fn css_numeric_normalization_preserves_strings_and_units() {
+        assert_eq!(
+            normalize_css_numbers("+.50px -0.00 2.0 0001 a01 url(\"002.50\") '1.00' 中文.5"),
+            "0.5px 0 2 0001 a01 url(\"002.50\") '1.00' 中文0.5"
+        );
+        assert_eq!(
+            normalize_css_numbers("-.0 -.50 +.00 -00.00 1. +. -"),
+            "0 -0.5 0 -00 1 +. -"
+        );
+    }
+
+    #[test]
+    fn rust_string_boundary_preserves_astral_private_use_characters() {
+        let (_, output) = run_with_dom(
+            html::parse("<body></body>"),
+            vec![r#"
+                document.body.textContent = String.fromCodePoint(0x10f800, 0x10ffff, 0x1f600);
+                console.log(document.body.textContent);
+                location.hash = String.fromCodePoint(0x10ffff);
+                console.log(location.hash);
+            "#
+            .to_string()],
+            "https://example.test/",
+        );
+        assert!(output[0].error.is_none(), "{:?}", output[0].error);
+        assert_eq!(
+            output[0].console,
+            ["\u{10f800}\u{10ffff}\u{1f600}", "#%F4%8F%BF%BF"]
+        );
+    }
+
+    #[test]
+    fn dom_arrays_use_the_realms_original_constructor() {
+        let (_, output) = run_with_dom(
+            html::parse("<body><p>one</p><p>two</p></body>"),
+            vec![r#"
+                var OriginalArray = Array;
+                var bodyId = document.body.__node;
+                globalThis.Array = function () { throw new Error('replaced Array'); };
+                var children = __children(bodyId);
+                globalThis.Array = OriginalArray;
+                console.log(OriginalArray.isArray(children), children.length);
+            "#
+            .to_string()],
+            "https://example.test/",
+        );
+        assert!(output[0].error.is_none(), "{:?}", output[0].error);
+        assert_eq!(output[0].console, ["true 2"]);
+    }
+
+    #[test]
+    fn detach_requires_a_real_array_buffer_and_detaches_views() {
+        let (_, output) = run_with_dom(
+            html::parse("<body></body>"),
+            vec![r#"
+                var buffer = new ArrayBuffer(4);
+                var view = new Uint8Array(buffer);
+                console.log(__detachArrayBuffer({byteLength: 4}));
+                console.log(__detachArrayBuffer(buffer), buffer.byteLength, view.length);
+            "#
+            .to_string()],
+            "https://example.test/",
+        );
+        assert!(output[0].error.is_none(), "{:?}", output[0].error);
+        assert_eq!(output[0].console, ["false", "true 0 0"]);
+    }
 }

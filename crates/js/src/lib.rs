@@ -369,6 +369,8 @@ mod storage;
 mod style_query;
 mod svg_interfaces;
 mod timers;
+mod tree;
+mod url;
 mod webcrypto;
 mod worker;
 mod wrappers;
@@ -4979,6 +4981,33 @@ mod tests {
     }
 
     #[test]
+    fn url_params_stay_live_across_iteration_and_reentrant_coercion() {
+        let result = env_eval(
+            "https://example.test/",
+            r#"
+            let u = new URL('https://example.org/?a=1&b=2');
+            let p = u.searchParams, seen = [];
+            p.forEach(function(v, k) {
+                seen.push(k + v);
+                if (k === 'a') p.append('c', '☃');
+            });
+            let it = p.keys(), a = it.next().value;
+            u.search = '?c=3&d=4';
+            let d = it.next().value;
+            p.set("z", {toString() { p.append('a','x'); return 'a b'; }});
+            p.sort();
+            [seen.join(','), a, d, p === u.searchParams, u.search, new URLSearchParams(p).toString()].join('|')
+        "#,
+        );
+        assert_eq!(
+            result.value.as_deref(),
+            Some("a1,b2,c☃|a|d|true|?a=x&c=3&d=4&z=a+b|a=x&c=3&d=4&z=a+b"),
+            "{:?}",
+            result.error
+        );
+    }
+
+    #[test]
     fn computed_inset_uses_used_value_for_positioned_box() {
         // position:absolute element with explicit top/left in a positioned container: the set sides
         // resolve to their own px; an auto side resolves to the used value derived from the
@@ -5498,6 +5527,94 @@ mod tests {
             out.value.as_deref(),
             Some("div|DIV|s|rect|svg|false|true|2|true|true|3|changed|Next|1")
         );
+    }
+
+    #[test]
+    fn svg_native_geometry_and_matrix_operations() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const el = name => document.createElementNS("http://www.w3.org/2000/svg",name);
+            const svg=el("svg"), path=el("path"), rect=el("rect");
+            path.setAttribute("d","M0 0L3 0L3 4Z M20 0h5");
+            rect.setAttribute("width","1in"); rect.setAttribute("height","4");
+            const p=path.getPointAtLength(14), b=path.getBBox();
+            const m=svg.createSVGMatrix().translate(10,20).rotate(90);
+            const q=p.matrixTransform(m), r=q.matrixTransform(m.inverse());
+            const t=svg.createSVGTransform();
+            t.setRotate(90,2,3);
+            let log=[path.getTotalLength(),p.x,p.y,b.width,b.height,
+                rect.getTotalLength(), Math.round(q.x),Math.round(q.y),
+                Math.round(r.x),Math.round(r.y),t.type,t.angle,
+                Math.round(t.matrix.e),Math.round(t.matrix.f)];
+            try {m.scale(0).inverse();} catch(e){log.push(e.name);}
+            try {SVGMatrix.prototype.rotate.call({},1);} catch(e){log.push(e.name);}
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("17|22|0|25|4|200|10|42|22|0|4|90|5|1|InvalidStateError|TypeError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn svg_native_animation_clock_and_targeting() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const el = name => document.createElementNS("http://www.w3.org/2000/svg",name);
+            const svg=el("svg"),rect=el("rect"),a=el("animate");
+            document.body.appendChild(svg); svg.appendChild(rect); svg.appendChild(a);
+            rect.setAttribute("id","shape");
+            rect.setAttribute("width","2");
+            a.setAttribute("attributeName","width"); a.setAttribute("href",'#shape');
+            a.setAttribute("begin","250ms"); a.setAttribute("dur","00:02");
+            a.setAttribute("values","10;30;40"); a.setAttribute("calcMode","paced");
+            a.setAttribute("repeatCount","2"); a.setAttribute("accumulate","sum");
+            a.setAttribute("fill","freeze");
+            svg.pauseAnimations();
+            let log=[svg.animationsPaused(),a.getStartTime(),a.getSimpleDuration(),rect.width.animVal.value];
+            for (let time of [1.25,3.25,4.25]) {
+                svg.setCurrentTime(time);log.push(rect.width.animVal.value);
+            }
+            a.removeAttribute("href");rect.appendChild(a);
+            a.setAttribute("calcMode","discrete");
+            svg.setCurrentTime(1.25);
+            log.push(rect.width.animVal.value,rect.width.baseVal.value,rect.ownerSVGElement===svg);
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|0.25|2|2|25|65|80|30|2|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn svg_native_enumerations_lists_and_descriptors() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const el = name => document.createElementNS("http://www.w3.org/2000/svg",name);
+            const p=el("pattern"),l=el("polyline"),g=el("linearGradient");
+            const units=p.patternUnits;
+            const log=[units===p.patternUnits, units.baseVal,g.x2.baseVal.valueAsString];
+            units.baseVal=1;
+            log.push(units.animVal,p.getAttribute("patternUnits"));
+            try{units.baseVal=9;}catch(e){log.push(e.name);}
+            l.setAttribute("points","1,2 3,4");
+            log.push(l.points.length,l.points.getItem(1).y);
+            try{l.points.getItem(2);}catch(e){log.push(e.name);}
+            const d=Object.getOwnPropertyDescriptor(SVGRectElement.prototype,"width");
+            log.push(d.get.name,d.enumerable,d.configurable,SVGPointList.prototype.getItem.length);
+            try{d.get.call(l);}catch(e){log.push(e.name);}
+            log.join("|")
+        "#,
+        );
+        assert_eq!(out.value.as_deref(),Some("true|2|100%|1|userSpaceOnUse|TypeError|2|4|IndexSizeError|get width|true|true|1|TypeError"),"{out:?}");
     }
 
     #[test]

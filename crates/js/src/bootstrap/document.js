@@ -213,76 +213,14 @@
   function invalidCharacterError() {
     throw new globalThis.DOMException("The string contains invalid characters.", "InvalidCharacterError");
   }
-  // The qualified name of an element id (prefix:localName, or localName), honouring metadata.
-  function elQualifiedName(eid) {
-    var m = __nsMeta[eid];
-    if (m) { return m.qualifiedName; }
-    return __tag(eid); // parsed HTML: arena tag is the lowercased qualified name
-  }
   function elNamespace(eid) {
     var m = __nsMeta[eid];
     if (m) { return m.namespaceURI; }
     return __nodeType(eid) === 1 ? __namespaceUri(eid) : null;
   }
-  function elLocalName(eid) {
-    var m = __nsMeta[eid];
-    if (m) { return m.localName; }
-    return __tag(eid);
-  }
-  // getElementsByTagName matcher, per the DOM standard (HTML document branch). qualifiedName "*"
-  // matches all; HTML-namespace elements match their lowercased qualified name; other namespaces
-  // match the qualified name exactly.
-  function matchesTagName(eid, qualifiedName) {
-    if (qualifiedName === "*") { return true; }
-    var qn = elQualifiedName(eid);
-    // HTML-namespace elements compare their (as-stored) qualified name against the lowercased
-    // search string; other namespaces compare the qualified name exactly.
-    if (elNamespace(eid) === HTML_NS) {
-      return qn === asciiLower(qualifiedName);
-    }
-    return qn === qualifiedName;
-  }
-  function matchesTagNameNS(eid, ns, localName) {
-    if (ns !== "*" && elNamespace(eid) !== (ns === "" ? null : ns)) { return false; }
-    if (localName !== "*" && elLocalName(eid) !== localName) { return false; }
-    return true;
-  }
-  // Collect element-node descendants of `rootId` (excluding root) in tree order, matched by `pred`.
-  function collectDescendants(rootId, pred) {
-    return descendantIds(rootId, pred).map(wrap);
-  }
-  function descendantIds(rootId, pred) {
-    var out = [];
-    function visit(nid, isRoot) {
-      if (!isRoot && globalThis.__shadowRootIds && globalThis.__shadowRootIds[nid]) { return; }
-      if (!isRoot && __nodeType(nid) === 1 && pred(nid)) { out.push(nid); }
-      var kids = __children(nid);
-      for (var i = 0; i < kids.length; i++) { visit(kids[i], false); }
-    }
-    visit(rootId, true);
-    return out;
-  }
-  function tagIds(rootId, qn) {
-    if (qn === "*") { return treeScoped(__getElementsByTagNameWithin(rootId, "*"), rootId); }
-    return descendantIds(rootId, function (eid) { return matchesTagName(eid, qn); });
-  }
-  function findElementByIdWithin(rootId, idStr) {
-    var target = String(idStr);
-    if (target === "") { return -1; }
-    function visit(nid) {
-      var kids = __children(nid);
-      for (var i = 0; i < kids.length; i++) {
-        var kid = kids[i];
-        if (globalThis.__shadowRootIds && globalThis.__shadowRootIds[kid]) { continue; }
-        if (__nodeType(kid) === 1 && __getAttr(kid, "id") === target) { return kid; }
-        var found = visit(kid);
-        if (found >= 0) { return found; }
-      }
-      return -1;
-    }
-    return visit(rootId);
-  }
-  def(globalThis, "__findElementByIdWithin", findElementByIdWithin);
+  var tagIds = globalThis.__tagIds, tagIdsNS = globalThis.__tagIdsNS;
+  var descendantIds = globalThis.__descendantIds;
+  function collectDescendants(rootId, pred) { return descendantIds(rootId, pred).map(wrap); }
 
   // --- Namespace lookup (DOM standard §node tree) ---------------------------------------------
   // These operate on raw node ids so they can be shared by Element / Document / Attr / DocumentType
@@ -422,11 +360,7 @@
   }
 
   // True if `ancestorId` is an inclusive ancestor of `nodeId` (would create a cycle on insert).
-  function isInclusiveAncestor(ancestorId, nodeId) {
-    var cur = nodeId;
-    while (cur >= 0) { if (cur === ancestorId) { return true; } cur = __parent(cur); }
-    return false;
-  }
+  var isInclusiveAncestor = globalThis.__isInclusiveAncestor;
 
   // Pre-insertion validity (subset relevant here): parent must be a Document/Fragment/Element, the
   // node must not be an inclusive ancestor of parent, and `ref` (if given) must be a child of parent.
@@ -616,54 +550,6 @@
     for (var i = 0; i < n; i++) { copyNsMetaDeep(sk[i], dk[i]); }
   }
 
-  // ---- Tree-position primitives (shared by compareDocumentPosition + Range boundary points) ----
-  // The root (furthest ancestor) of a node id.
-  function __rootId(id) { var c = id; while (true) { var p = __parent(c); if (p < 0) { return c; } c = p; } }
-  // A boundary point (node, offset) as a root-relative key: the indices of each ancestor within its
-  // parent (root downward), then the offset. Lexicographic comparison of two such keys (shorter key
-  // is "before" when it is a prefix) reproduces the DOM "position of boundary point relative to
-  // boundary point" algorithm exactly — and, with offset omitted, plain node tree order.
-  function __pathKey(id, offset) {
-    var path = []; var c = id;
-    while (true) { var p = __parent(c); if (p < 0) { break; } path.push(__children(p).indexOf(c)); c = p; }
-    path.reverse();
-    if (offset !== undefined) { path.push(offset); }
-    return path;
-  }
-  function __cmpKey(a, b) {
-    var n = a.length < b.length ? a.length : b.length;
-    for (var i = 0; i < n; i++) { if (a[i] < b[i]) { return -1; } if (a[i] > b[i]) { return 1; } }
-    if (a.length < b.length) { return -1; }
-    if (a.length > b.length) { return 1; }
-    return 0;
-  }
-  def(globalThis, "__rootId", __rootId);
-  def(globalThis, "__pathKey", __pathKey);
-  def(globalThis, "__cmpKey", __cmpKey);
-  // compareDocumentPosition bitmask for otherId relative to thisId (node1 = other, node2 = this).
-  var DOCPOS = { DISCONNECTED: 1, PRECEDING: 2, FOLLOWING: 4, CONTAINS: 8, CONTAINED_BY: 16, IMPLEMENTATION_SPECIFIC: 32 };
-  function __cmpDocPos(thisId, otherId) {
-    if (otherId === thisId) { return 0; }
-    if (otherId < 0 || thisId < 0) {
-      return DOCPOS.DISCONNECTED | DOCPOS.IMPLEMENTATION_SPECIFIC | (otherId < thisId ? DOCPOS.PRECEDING : DOCPOS.FOLLOWING);
-    }
-    if (__rootId(otherId) !== __rootId(thisId)) {
-      // Disconnected: pick a consistent (implementation-specific) ordering by id.
-      return DOCPOS.DISCONNECTED | DOCPOS.IMPLEMENTATION_SPECIFIC | (otherId < thisId ? DOCPOS.PRECEDING : DOCPOS.FOLLOWING);
-    }
-    var ko = __pathKey(otherId), kt = __pathKey(thisId);
-    var n = ko.length < kt.length ? ko.length : kt.length;
-    for (var i = 0; i < n; i++) {
-      if (ko[i] !== kt[i]) { return ko[i] < kt[i] ? DOCPOS.PRECEDING : DOCPOS.FOLLOWING; }
-    }
-    // One path is a prefix of the other → ancestor/descendant.
-    if (ko.length < kt.length) { return DOCPOS.CONTAINS | DOCPOS.PRECEDING; }   // other is ancestor of this
-    return DOCPOS.CONTAINED_BY | DOCPOS.FOLLOWING;                              // other is descendant of this
-  }
-  def(globalThis, "__cmpDocPos", __cmpDocPos);
-
-  // Build a fresh element wrapper object for a node id. Carries `__node` plus accessors/methods
-  // that delegate to the native primitives. Returns null for id === -1.
   function normalizeNode(rootId) {
     var children = __children(rootId).slice();
     for (var i = 0; i < children.length; i++) {
@@ -1230,7 +1116,7 @@
       var n = ns === "*" ? "*" : (ns == null || ns === "" ? null : String(ns));
       var ln = (localName === "*" || localName == null) ? "*" : String(localName);
       return globalThis.__makeHTMLCollection(function () {
-        return descendantIds(id, function (eid) { return matchesTagNameNS(eid, n, ln); });
+        return tagIdsNS(id, n, ln);
       });
     },
     getElementsByTagName: function (tag) {
@@ -1370,9 +1256,8 @@
   def(document, "__nodeRealmToken", __nodeRealmToken);
   def(document, "getElementById", function (idStr) {
     var name = String(idStr);
-    if (!globalThis.__shadowRootIds) { var id = __getElementById(name); return id >= 0 ? wrap(id) : null; }
-    var nodes = collectDescendants(0, function (id) { return __getAttr(id, "id") === name; });
-    return name && nodes.length ? nodes[0] : null;
+    var id = globalThis.__shadowRootIds ? __findElementByIdWithin(0, name) : __getElementById(name);
+    return id >= 0 ? wrap(id) : null;
   });
   def(document, "getElementsByTagName", function (tag) {
     var qn = String(tag);
@@ -1603,7 +1488,7 @@
     var ns = namespace === "*" ? "*" : (namespace == null || namespace === "" ? null : String(namespace));
     var ln = (localName === "*" || localName == null) ? "*" : String(localName);
     return globalThis.__makeHTMLCollection(function () {
-      return descendantIds(0, function (eid) { return matchesTagNameNS(eid, ns, ln); });
+      return tagIdsNS(0, ns, ln);
     });
   });
   // adoptNode(node): change `node`'s owner document to this document, first removing it from its

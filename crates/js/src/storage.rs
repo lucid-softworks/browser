@@ -254,3 +254,33 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prewarmed_storage_uses_the_destination_origin() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        eval_loop::prepare_environment(ctx, "about:blank").unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let origin = format!("https://prepared-{nonce}.test");
+        let path = storage_path(&origin);
+        std::fs::create_dir_all(storage_dir()).unwrap();
+        std::fs::write(&path, r#"{"destination":"yes"}"#).unwrap();
+        let bound = eval_loop::bind_page(ctx, &format!("{origin}/page"));
+        std::fs::remove_file(path).unwrap();
+        bound.unwrap();
+        let result =
+            eval_loop::eval_source(ctx, "localStorage.getItem('destination')", "storage-test");
+        assert_eq!(result.value.as_deref(), Some("yes"), "{:?}", result.error);
+    }
+}
