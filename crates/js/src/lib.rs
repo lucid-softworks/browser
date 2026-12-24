@@ -2429,6 +2429,27 @@ mod tests {
     }
 
     #[test]
+    fn desktop_touch_detection_preserves_synthetic_listeners() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const root = document.documentElement;
+            const handlers = ["ontouchstart", "ontouchmove", "ontouchend", "ontouchcancel"];
+            const advertised = [window, document, root].some(t => handlers.some(h => h in t));
+            let received = 0;
+            root.addEventListener("touchstart", () => received++);
+            root.dispatchEvent(new TouchEvent("touchstart"));
+            [navigator.maxTouchPoints, advertised, received, "onwheel" in root].join("|")
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("0|false|1|true"));
+    }
+
+    #[test]
     fn webkit_prefixed_event_handlers_use_prefixed_event_types() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(

@@ -69,8 +69,10 @@ enum LoadState {
         styles: Vec<css::Stylesheet>,
         /// Console output (and error lines) produced by running the page's inline scripts.
         console: Vec<String>,
-        /// Decoded `<img>` images keyed by their DOM node, fetched on the last navigation.
+        /// Decoded `<img>` images keyed by their DOM node, including script updates.
         images: HashMap<dom::NodeId, DecodedImage>,
+        /// Only final top-level documents track source changes. Child frames manage their own resources.
+        image_sources: Option<ImageSources>,
     },
     Failed {
         url: String,
@@ -229,6 +231,7 @@ pub struct Engine {
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
     canvas_bg: Option<DecodedImage>,
+    navigation_css: Option<NavigationCss>,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,
     frame_canvas_lists: Option<String>,
@@ -382,6 +385,17 @@ mod tests {
                 "{doctype}"
             );
         }
+    }
+
+    #[test]
+    fn flex_calendar_inner_text_separates_rows_without_trailing_newline() {
+        let mut e = load_rendered(
+            "<table style='display:flex'><tbody><tr><td>S</td><td>M</td></tr><tr><td>20</td><td>21</td></tr><tr><td>27</td><td>28</td></tr></tbody></table>",
+            "flex-calendar-text.html",400,200);
+        assert_eq!(
+            e.console_eval("document.querySelector('tbody').innerText"),
+            "S\tM\n20\t21\n27\t28"
+        );
     }
 
     #[test]
@@ -2583,6 +2597,50 @@ mod tests {
     }
 
     #[test]
+    fn script_changes_refresh_image_bitmaps_after_navigation() {
+        fn png(width: u32) -> String {
+            let mut bytes = Vec::new();
+            image::DynamicImage::new_rgba8(width, 2)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            let mut url = String::from("data:image/png;base64,");
+            append_base64(&bytes, &mut url);
+            url
+        }
+        let mut e = load_rendered(
+            "<body><script>window.photo = document.createElement('img')</script></body>",
+            "dynamic-image-source.html",
+            320,
+            200,
+        );
+        e.console_eval(&format!(
+            "photo.src = '{}'; document.body.appendChild(photo)",
+            png(3)
+        ));
+        e.render();
+        assert_eq!(e.first_decoded_image_size(), Some((3, 2)));
+        e.console_eval(&format!("photo.src = '{}'", png(7)));
+        e.render();
+        assert_eq!(e.first_decoded_image_size(), Some((7, 2)));
+        e.console_eval("photo.src = 'data:image/png;base64,bad'");
+        e.render();
+        assert_eq!(e.decoded_image_count(), 0);
+        let lines = e.console_lines().len();
+        e.console_eval("photo.alt = 'still broken'");
+        e.render();
+        assert_eq!(e.console_lines().len(), lines);
+        e.console_eval(&format!("photo.src = '{}'", png(4)));
+        e.render();
+        assert_eq!(e.first_decoded_image_size(), Some((4, 2)));
+        e.console_eval("photo.remove()");
+        e.render();
+        assert_eq!(e.decoded_image_count(), 0);
+    }
+
+    #[test]
     fn data_url_png_image_decodes() {
         // Generate a 3x2 PNG, base64-encode it into a data URL, and decode it back.
         let mut img = image::RgbaImage::new(3, 2);
@@ -2907,6 +2965,30 @@ mod tests {
             sheets[1]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cssom_edits_after_navigation_resize_gallery_cards() {
+        let mut e = load_rendered(
+            "<style>.card { width: 90px }</style><body><div id='box' class='card'>item</div>",
+            "browser-dynamic-gallery-style.html",
+            800,
+            600,
+        );
+        let id = e.node_by_attr_id("box").unwrap();
+        let width = |engine: &mut Engine| {
+            engine.render();
+            engine.node_device_rect(id).unwrap().width
+        };
+        assert_eq!(width(&mut e), 90.0);
+        e.console_eval("window.s = document.createElement('style'); document.head.appendChild(s); s.sheet.insertRule('.card {width:344px}',0)");
+        assert_eq!(width(&mut e), 344.0);
+        e.console_eval("s.sheet.deleteRule(0)");
+        assert_eq!(width(&mut e), 90.0);
+        e.console_eval("s.textContent = '.card {width:240px}'");
+        assert_eq!(width(&mut e), 240.0);
+        e.console_eval("s.remove()");
+        assert_eq!(width(&mut e), 90.0);
     }
 
     #[test]
@@ -3510,6 +3592,83 @@ mod tests {
         }
         assert_eq!(px_at(&e, 20, 0), (255, 0, 0));
         assert_eq!(px_at(&e, 2, 10), (255, 0, 0));
+    }
+
+    #[test]
+    fn clipped_title_ellipsis_changes_only_overflowing_paint() {
+        let mut e = load_rendered(
+            r#"<body><a id="title" style="display:block;white-space:nowrap;width:90px;overflow:hidden;text-overflow:ellipsis"><span>Long listing title with several words</span></a></body>"#,
+            "browser-overflow-title.html",
+            400,
+            80,
+        );
+        let marked = e.render().pixels.clone();
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('a')).textOverflow"),
+            "ellipsis"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('span')).textOverflow"),
+            "clip"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('a').textContent"),
+            "Long listing title with several words"
+        );
+        e.console_eval("document.querySelector('a').style.textOverflow='clip'");
+        assert!(marked != e.render().pixels);
+        e.console_eval("document.querySelector('span').textContent='Short'");
+        let short = e.render().pixels.clone();
+        e.console_eval("document.querySelector('a').style.textOverflow='ellipsis'");
+        assert!(short == e.render().pixels);
+    }
+
+    #[test]
+    fn outer_shadows_leave_transparent_cards_clear() {
+        for shadow in ["8px 0 0", "0 0 7px", "0 0 0 4px"] {
+            let fb = render_html(
+                &format!(
+                    r#"<body style="margin:0;background:rgb(0,0,255)"><div style="width:40px;height:40px;margin:20px;border-radius:10px;box-shadow:{shadow} rgb(255,0,0)"></div>"#
+                ),
+                100,
+                100,
+            );
+            assert_eq!(px_rgb(&fb, 40, 40), [0, 0, 255], "{shadow}");
+            assert_eq!(px_rgb(&fb, 59, 40), [0, 0, 255], "{shadow}");
+            assert!(px_rgb(&fb, 61, 40)[0] > 0, "{shadow}");
+            // The top-right rounded cutout remains outside the border.
+            assert!(px_rgb(&fb, 58, 22)[0] > 0, "{shadow}");
+        }
+    }
+
+    #[test]
+    fn hidden_input_keeps_its_form_value_without_a_layout_box() {
+        let mut e = load_rendered(
+            r#"<form><input id="price" name="price" type="HiDdEn" value="42"
+                style="display:block!important;width:80px;height:20px"></form>"#,
+            "browser-hidden-price-input.html",
+            320,
+            120,
+        );
+        let id = e.node_by_attr_id("price").unwrap();
+        assert!(e.node_device_rect(id).is_none());
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('input')).display"),
+            "none"
+        );
+        assert_eq!(
+            e.console_eval("new FormData(document.querySelector('form')).get('price')"),
+            "42"
+        );
+        e.console_eval("document.querySelector('input').type='text'");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.querySelector('input').getBoundingClientRect().width >= 80"),
+            "true"
+        );
+        e.console_eval("document.querySelector('input').type='hidden'");
+        e.render();
+        assert!(e.node_device_rect(id).is_none());
     }
 
     #[test]

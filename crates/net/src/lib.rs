@@ -1023,6 +1023,17 @@ impl Default for RequestOpts {
     }
 }
 
+// The URL-only disk cache synthesizes 200 and drops response headers. Fetch/XHR
+// need actual statuses and headers (including CORS), even for a simple GET.
+// Bypass both reads and writes for requests with different semantics.
+fn can_use_body_cache(method: &str, headers: &[(String, String)], opts: RequestOpts) -> bool {
+    method == "GET"
+        && headers.is_empty()
+        && !opts.allow_error_status
+        && opts.follow_redirects
+        && opts.credentials
+}
+
 /// Like [`request`] but with explicit [`RequestOpts`]. Backs the `fetch()`/XHR request fetcher.
 pub fn request_ext(
     method: &str,
@@ -1198,11 +1209,11 @@ fn request_streaming_inner(
         });
     }
 
-    let is_get = method_uc == "GET";
-
-    // On-disk cache (per-user OS cache dir by default; see `cache_dir`): serve a previously-cached
-    // body so repeated loads don't re-hit the network. GET only (keyed by URL); non-GET bypasses it.
-    let cache = if is_get { cache_path(url) } else { None };
+    let cache = if can_use_body_cache(&method_uc, headers, opts) {
+        cache_path(url)
+    } else {
+        None
+    };
     if let Some(p) = &cache {
         if let Ok(bytes) = std::fs::read(p) {
             // Cache hit. New-format entries carry the post-redirect final URL and content-type in a
@@ -2253,6 +2264,32 @@ mod tests {
         assert_eq!(meta.status, 200);
         assert_eq!(meta.final_url, url);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn body_cache_only_serves_plain_gets() {
+        let plain = RequestOpts::default();
+        assert!(can_use_body_cache("GET", &[], plain));
+        assert!(!can_use_body_cache("POST", &[], plain));
+        let origin = [("Origin".into(), "https://example.org".into())];
+        assert!(!can_use_body_cache("GET", &origin, plain));
+        // Even a headerless same-origin fetch needs the original HTTP metadata.
+        for opts in [
+            RequestOpts {
+                allow_error_status: true,
+                ..plain
+            },
+            RequestOpts {
+                follow_redirects: false,
+                ..plain
+            },
+            RequestOpts {
+                credentials: false,
+                ..plain
+            },
+        ] {
+            assert!(!can_use_body_cache("GET", &[], opts));
+        }
     }
 
     #[test]

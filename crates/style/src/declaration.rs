@@ -1837,6 +1837,15 @@ pub(crate) fn apply_declaration(
             "inline-end" => style.clear = Clear::Right,
             _ => {}
         },
+        "text-overflow" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "ellipsis" => "ellipsis".to_string(),
+                "clip" | "initial" | "unset" => "clip".to_string(),
+                "inherit" => parent.get_property(prop),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
         "overflow" | "overflow-x" | "overflow-y" => {
             let lower = val.trim().to_ascii_lowercase();
             let values: Vec<_> = lower.split_whitespace().collect();

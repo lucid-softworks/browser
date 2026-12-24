@@ -491,14 +491,31 @@ pub fn collect_stylesheets(doc: &dom::Document, base: &str) -> (Vec<css::Stylesh
     NavigationCss::default().collect(collect_style_sources(doc, base), base)
 }
 
-/// Shared only between font discovery and final style collection for one document.
+/// Reuse downloaded styles across font discovery, navigation and later stylesheet edits.
 /// Each pass walks the current sources with its own import cycle guard and limit.
 #[derive(Default)]
 pub(crate) struct NavigationCss {
-    bodies: HashMap<String, std::rc::Rc<str>>,
+    sources: Vec<StyleSource>,
+    base: String,
+    bodies: HashMap<String, std::sync::Arc<str>>,
 }
 
 impl NavigationCss {
+    pub(crate) fn refresh(
+        &mut self,
+        doc: &dom::Document,
+        base: &str,
+        styles: &mut Vec<css::Stylesheet>,
+        console: &mut Vec<String>,
+    ) {
+        let sources = collect_style_sources(doc, base);
+        if self.base != base || self.sources != sources {
+            let (updated, messages) = self.collect(sources, base);
+            *styles = updated;
+            console.extend(messages);
+        }
+    }
+
     pub(crate) fn fetched(&self, url: &str) -> bool {
         self.bodies.contains_key(url)
     }
@@ -514,18 +531,21 @@ impl NavigationCss {
         // URLs already fetched (across all sources) so a file imported twice isn't refetched, and
         // import cycles terminate.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for source in sources {
+        for source in &sources {
             match source {
                 StyleSource::Inline(src) => {
                     // Inline `<style>` may itself `@import` (rare, but cheap): resolve those against
                     // the page/base URL, recursively pulling them in BEFORE the inline body's rules.
-                    self.process_css_text(&src, base, &mut sheets, &mut console, &mut seen);
+                    self.process_css_text(src, base, &mut sheets, &mut console, &mut seen);
                 }
                 StyleSource::External(url) => {
-                    self.fetch_css(&url, &mut sheets, &mut console, &mut seen);
+                    self.fetch_css(url, &mut sheets, &mut console, &mut seen);
                 }
             }
         }
+        self.sources = sources;
+        self.base = base.to_owned();
+        self.bodies.retain(|url, _| seen.contains(url));
         (sheets, console)
     }
 
@@ -571,7 +591,7 @@ impl NavigationCss {
             return;
         }
         let text = if let Some(text) = self.bodies.get(url) {
-            std::rc::Rc::clone(text)
+            std::sync::Arc::clone(text)
         } else {
             let resp = match net::fetch(url) {
                 Ok(resp) => resp,
@@ -580,7 +600,7 @@ impl NavigationCss {
                     return;
                 }
             };
-            let text: std::rc::Rc<str> = String::from_utf8_lossy(&resp.body).as_ref().into();
+            let text: std::sync::Arc<str> = String::from_utf8_lossy(&resp.body).as_ref().into();
             self.bodies.insert(url.to_owned(), text.clone());
             text
         };
@@ -638,6 +658,20 @@ pub(crate) fn collect_images(
     base: &str,
     console: &mut Vec<String>,
 ) -> HashMap<dom::NodeId, DecodedImage> {
+    let mut images = HashMap::new();
+    refresh_images(doc, base, console, &mut ImageSources::new(), &mut images);
+    images
+}
+
+pub(crate) type ImageSources = HashMap<dom::NodeId, (String, bool)>;
+
+pub(crate) fn refresh_images(
+    doc: &dom::Document,
+    base: &str,
+    console: &mut Vec<String>,
+    sources: &mut ImageSources,
+    images: &mut HashMap<dom::NodeId, DecodedImage>,
+) {
     // Gather (node, absolute-url) pairs in document order.
     fn walk(
         doc: &dom::Document,
@@ -672,12 +706,39 @@ pub(crate) fn collect_images(
     }
     let mut targets = Vec::new();
     walk(doc, doc.root(), base, &mut targets);
-    if targets.len() > MAX_IMAGES {
+    if targets.len() > MAX_IMAGES && sources.is_empty() {
         for (_, url, _) in targets.drain(MAX_IMAGES..) {
             console.push(format!(
                 "[skipped image (limit {MAX_IMAGES} reached): {url}]"
             ));
         }
+    }
+
+    targets.truncate(MAX_IMAGES);
+    if targets.len() == sources.len()
+        && targets.iter().all(|(id, url, object)| {
+            sources
+                .get(id)
+                .is_some_and(|(old, kind)| old == url && kind == object)
+        })
+    {
+        return;
+    }
+    // Keep failed attempts too, so unrelated layout changes don't retry broken URLs.
+    // Remove only managed entries: the same bitmap table also holds child frames.
+    let next: ImageSources = targets
+        .iter()
+        .map(|(id, url, object)| (*id, (url.clone(), *object)))
+        .collect();
+    for (id, old) in sources.iter() {
+        if next.get(id) != Some(old) {
+            images.remove(id);
+        }
+    }
+    targets.retain(|(id, _, _)| sources.get(id) != next.get(id));
+    *sources = next;
+    if targets.is_empty() {
+        return;
     }
 
     // An object/embed SVG (vs a raster/img source) is decoded with its background applied.
@@ -759,7 +820,6 @@ pub(crate) fn collect_images(
         });
     }
 
-    let mut images = HashMap::new();
     for (node, url, r) in results {
         match r {
             Ok(img) => {
@@ -775,7 +835,6 @@ pub(crate) fn collect_images(
             }
         }
     }
-    images
 }
 
 /// Decode raster image bytes into straight-alpha RGBA8. Returns `None` on decode failure or if
