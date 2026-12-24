@@ -407,11 +407,6 @@ pub(crate) fn paint_box_opacity(
                 // color). Paint the gradient unmasked so something shows. Rare.
                 paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
             }
-        } else if let Some(grad) = extras
-            .filter(|e| e.background_image.is_none())
-            .and_then(|e| e.background_gradient.as_ref())
-        {
-            paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
         } else if let Some((r, g, bl)) = b.style.background_color {
             let c = Color {
                 r,
@@ -441,6 +436,36 @@ pub(crate) fn paint_box_opacity(
                     c,
                     axis,
                 );
+            }
+        }
+
+        if let Some(ex) = extras.filter(|e| e.background_image.is_none()) {
+            if let Some(grad) = ex
+                .background_gradient
+                .as_ref()
+                .filter(|_| mask_cov.is_none())
+            {
+                if let Some(([w, h], (x, y))) = ex.gradient_tile.filter(|_| axis) {
+                    let width = resolve_bg_len(w, border.width).unwrap_or(border.width);
+                    let height = resolve_bg_len(h, border.height).unwrap_or(border.height);
+                    if width > 0. && height > 0. {
+                        let tile = layout::Rect {
+                            x: border.x + bg_offset(x, border.width, width),
+                            y: border.y + bg_offset(y, border.height, height),
+                            width,
+                            height,
+                        };
+                        let saved = fb.clip;
+                        fb.clip = Some(intersect_clip(
+                            saved,
+                            xf_rect(xf, border.x, border.y, border.width, border.height),
+                        ));
+                        paint_gradient_fill(fb, xf, tile, 0., grad, opacity, axis);
+                        fb.clip = saved;
+                    }
+                } else {
+                    paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
+                }
             }
         }
 

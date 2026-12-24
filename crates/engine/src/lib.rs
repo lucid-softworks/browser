@@ -4466,6 +4466,26 @@ mod tests {
     }
 
     #[test]
+    fn gradient_underline_respects_size_and_bottom_offset() {
+        let fb = render_html(
+            r#"<body style="margin:0"><div style="width:80px;height:40px;background-color:black;background-image:linear-gradient(white, white);background-size:100% 2px;background-position:0 calc(100% - 8px);background-repeat:no-repeat"></div></body>"#,
+            100,
+            60,
+        );
+        for y in 0..40 {
+            assert_eq!(
+                px_rgb(&fb, 40, y),
+                if (30..32).contains(&y) {
+                    [255; 3]
+                } else {
+                    [0; 3]
+                },
+                "row {y}"
+            );
+        }
+    }
+
+    #[test]
     fn linear_gradient_left_dark_right_light() {
         // A full-width div with a left-to-right black→white gradient: left edge ≈ black, right ≈
         // white.

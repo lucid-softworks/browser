@@ -825,6 +825,8 @@ pub enum BgLen {
     Px(f32),
     /// Percentage as a fraction (0.5 = 50%).
     Pct(f32),
+    /// Percentage fraction plus a CSS pixel offset.
+    Calc(f32, f32),
 }
 
 /// `background-size`.
