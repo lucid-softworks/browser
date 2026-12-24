@@ -657,7 +657,7 @@ pub(crate) fn collect_images(
     doc: &dom::Document,
     base: &str,
     console: &mut Vec<String>,
-) -> HashMap<dom::NodeId, DecodedImage> {
+) -> PageImages {
     let mut images = HashMap::new();
     refresh_images(doc, base, console, &mut ImageSources::new(), &mut images);
     images
@@ -670,7 +670,7 @@ pub(crate) fn refresh_images(
     base: &str,
     console: &mut Vec<String>,
     sources: &mut ImageSources,
-    images: &mut HashMap<dom::NodeId, DecodedImage>,
+    images: &mut PageImages,
 ) {
     // Gather (node, absolute-url) pairs in document order.
     fn walk(
@@ -738,15 +738,30 @@ pub(crate) fn refresh_images(
             }
         });
     }
-    if targets.len() > MAX_IMAGES && sources.is_empty() {
-        for (_, url, _) in targets.drain(MAX_IMAGES..) {
-            console.push(format!(
-                "[skipped image (limit {MAX_IMAGES} reached): {url}]"
-            ));
+    // Multiple img elements can share one external resource, even when a
+    // duplicate occurs after the budget fills. Inline data and embedded
+    // document contexts retain their independent decode slots.
+    let mut selected = std::collections::HashSet::new();
+    let mut slots = 0;
+    targets.retain(|(_, url, object)| {
+        let shared = !object && !url.starts_with("data:");
+        if shared && selected.contains(url) {
+            return true;
         }
-    }
-
-    targets.truncate(MAX_IMAGES);
+        if slots == MAX_IMAGES {
+            if sources.is_empty() {
+                console.push(format!(
+                    "[skipped image (limit {MAX_IMAGES} reached): {url}]"
+                ));
+            }
+            return false;
+        }
+        slots += 1;
+        if shared {
+            selected.insert(url.clone());
+        }
+        true
+    });
     if targets.len() == sources.len()
         && targets.iter().all(|(id, url, object)| {
             sources
@@ -767,11 +782,31 @@ pub(crate) fn refresh_images(
             images.remove(id);
         }
     }
-    targets.retain(|(id, _, _)| sources.get(id) != next.get(id));
+    // Prefer an unchanged node as the owner, including a previous
+    // failed attempt. Otherwise the first requester performs the fetch.
+    let mut owners = HashMap::new();
+    targets.retain(|(id, url, object)| {
+        if sources.get(id) != next.get(id) {
+            return true;
+        }
+        if !object && !url.starts_with("data:") {
+            owners.insert(url.clone(), *id);
+        }
+        false
+    });
+    let mut aliases = Vec::new();
+    targets.retain(|(id, url, object)| {
+        if *object || url.starts_with("data:") {
+            return true;
+        }
+        let owner = *owners.entry(url.clone()).or_insert(*id);
+        if owner == *id {
+            return true;
+        }
+        aliases.push((*id, owner));
+        false
+    });
     *sources = next;
-    if targets.is_empty() {
-        return;
-    }
 
     // An object/embed SVG (vs a raster/img source) is decoded with its background applied.
     fn decode_src(
@@ -855,7 +890,7 @@ pub(crate) fn refresh_images(
     for (node, url, r) in results {
         match r {
             Ok(img) => {
-                images.insert(node, img);
+                images.insert(node, img.into());
             }
             Err(e) => {
                 let label = if url.starts_with("data:") {
@@ -865,6 +900,11 @@ pub(crate) fn refresh_images(
                 };
                 console.push(format!("[failed to load image: {label} — {e}]"));
             }
+        }
+    }
+    for (node, owner) in aliases {
+        if let Some(bitmap) = images.get(&owner).cloned() {
+            images.insert(node, bitmap);
         }
     }
 }

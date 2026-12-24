@@ -51,6 +51,8 @@ struct DecodedImage {
     h: u32,
 }
 
+type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
+
 /// Maximum number of images fetched + decoded per page; the rest are skipped.
 const MAX_IMAGES: usize = 24;
 /// Maximum images fetched concurrently. Kept low so a page's image burst doesn't trip a CDN's
@@ -71,7 +73,7 @@ enum LoadState {
         /// Console output (and error lines) produced by running the page's inline scripts.
         console: Vec<String>,
         /// Decoded `<img>` images keyed by their DOM node, including script updates.
-        images: HashMap<dom::NodeId, DecodedImage>,
+        images: PageImages,
         /// Only final top-level documents track source changes. Child frames manage their own resources.
         image_sources: Option<ImageSources>,
     },
@@ -3235,6 +3237,37 @@ mod tests {
     }
 
     #[test]
+    fn repeated_external_images_share_a_decode_and_one_fetch_slot() {
+        let dir = std::env::temp_dir().join(format!("browser-share-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, width) in [("divider.png", 1), ("product.png", 7)] {
+            image::RgbaImage::new(width, 2)
+                .save(dir.join(name))
+                .unwrap();
+        }
+        let base = format!("file://{}", dir.join("index.html").display());
+        let html = format!(
+            "<body>{}<img src='product.png'>",
+            "<img src='divider.png'>".repeat(MAX_IMAGES)
+        );
+        let doc = html::parse(&html);
+        let mut sources = ImageSources::new();
+        let mut images = PageImages::new();
+        refresh_images(&doc, &base, &mut Vec::new(), &mut sources, &mut images);
+        assert_eq!(images.len(), MAX_IMAGES + 1);
+        assert_eq!(images.values().filter(|img| img.w == 7).count(), 1);
+        let divider = images.values().find(|img| img.w == 1).unwrap().clone();
+        assert!(images
+            .values()
+            .filter(|img| img.w == 1)
+            .all(|img| std::sync::Arc::ptr_eq(img, &divider)));
+        std::fs::remove_dir_all(dir).unwrap();
+        let changed = html::parse(&format!("{html}<img src='divider.png'>"));
+        refresh_images(&changed, &base, &mut Vec::new(), &mut sources, &mut images);
+        assert_eq!(images.len(), MAX_IMAGES + 2);
+    }
+
+    #[test]
     fn high_priority_detached_image_gets_a_slot_within_the_page_limit() {
         let src = "data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E";
         let mut html = format!("<body>{}", format!("<img src='{src}'>").repeat(MAX_IMAGES));
@@ -3987,7 +4020,7 @@ mod tests {
             }
         }
         let mut fb = Framebuffer::new(400, 300);
-        let images: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+        let images: PageImages = HashMap::new();
         let no_canvas: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
         let no_faces: HashMap<String, SystemFont> = HashMap::new();
         paint_box(
@@ -4052,7 +4085,7 @@ mod tests {
                 layout::layout_document(&doc, &computed, 100.0, 200.0, &M, &HashMap::new(), None);
             let mut fb = Framebuffer::new(100, 100);
             paint_gradient(&mut fb);
-            let imgs: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+            let imgs = PageImages::new();
             let no_canvas: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
             let no_faces: HashMap<String, SystemFont> = HashMap::new();
             paint_box(
@@ -4135,7 +4168,7 @@ mod tests {
         );
         let mut fb = Framebuffer::new(w, h);
         fb.clear(Color::BLACK);
-        let imgs: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+        let imgs = PageImages::new();
         let no_canvas: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
         let no_faces: HashMap<String, SystemFont> = HashMap::new();
         paint_box(

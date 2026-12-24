@@ -564,7 +564,7 @@ pub(crate) fn collect_used_geometry(
 pub(crate) fn compute_initial_rects(
     doc: &dom::Document,
     styles: &[css::Stylesheet],
-    images: &HashMap<dom::NodeId, DecodedImage>,
+    images: &PageImages,
     font: Option<&SystemFont>,
     faces: &HashMap<String, SystemFont>,
     vp_w: u32,

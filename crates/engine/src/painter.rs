@@ -14,7 +14,7 @@ pub(crate) fn paint_box(
     oy: f32,
     clip_top: f32,
     clip_bottom: f32,
-    images: &HashMap<dom::NodeId, DecodedImage>,
+    images: &PageImages,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -261,7 +261,7 @@ pub(crate) fn paint_box_opacity(
     xf: &Affine,
     clip_top: f32,
     clip_bottom: f32,
-    images: &HashMap<dom::NodeId, DecodedImage>,
+    images: &PageImages,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -877,7 +877,7 @@ pub(crate) fn paint_box_opacity(
                 match canvas_bitmaps
                     .get(node)
                     .or_else(|| svg_bitmaps.get(node))
-                    .or_else(|| images.get(node))
+                    .or_else(|| images.get(node).map(AsRef::as_ref))
                 {
                     Some(img) if opacity >= 0.999 => fb.blit_rgba(dst, &img.rgba, img.w, img.h),
                     Some(img) => {

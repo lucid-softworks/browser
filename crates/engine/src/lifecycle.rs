@@ -370,7 +370,7 @@ impl Engine {
                     self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
                     let initial_rects = {
                         let inline_styles = collect_inline_stylesheets(&final_doc, &base);
-                        let no_images: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+                        let no_images: PageImages = HashMap::new();
                         compute_initial_rects(
                             &final_doc,
                             &inline_styles,
@@ -798,8 +798,8 @@ impl Engine {
         let font = self.font.as_ref();
         // Source pixels for drawImage: decoded <img> bitmaps (by node id) plus PREVIOUS-frame canvas
         // bitmaps (canvas-draws-canvas uses last frame — a one-frame lag, acceptable).
-        let empty_images: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
-        let images: &HashMap<dom::NodeId, DecodedImage> = match &self.state {
+        let empty_images: PageImages = HashMap::new();
+        let images: &PageImages = match &self.state {
             LoadState::Loaded { images, .. } => images,
             _ => &empty_images,
         };
