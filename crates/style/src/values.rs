@@ -234,6 +234,8 @@ pub enum TrackSize {
     AutoCapped(f32),
     Px(f32),
     Fr(f32),
+    /// minmax(<length>, <flex>)
+    MinFr(f32, f32),
     Pct(f32),
     Auto,
     AutoRepeatFill(f32),
