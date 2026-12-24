@@ -705,6 +705,12 @@ pub(crate) fn refresh_images(
             // an image, loads its external resources — tracked by the `is_object` flag).
             let (attr_url, is_object) = if e.tag.eq_ignore_ascii_case("img") {
                 (e.attrs.get("src"), false)
+            } else if e.tag.eq_ignore_ascii_case("video") {
+                // A poster is an image request. Never send the video source to the decoder.
+                (
+                    e.attrs.get("poster").filter(|url| !url.trim().is_empty()),
+                    false,
+                )
             } else if e.tag.eq_ignore_ascii_case("object") {
                 (e.attrs.get("data"), true)
             } else if e.tag.eq_ignore_ascii_case("embed") {

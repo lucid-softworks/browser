@@ -316,6 +316,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         quirks_body: false,
         is_button: false,
         is_single_line_input: false,
+        is_video_poster: false,
         is_iframe: false,
         is_svg: false,
         auto_image_ratio: None,
@@ -548,6 +549,7 @@ pub(crate) fn build_replaced_or_control(
     // Resolve inline SVG attributes during box construction so synchronous script layout
     // sees live dimensions before the next engine render.
     if el.tag.eq_ignore_ascii_case("img")
+        || el.tag.eq_ignore_ascii_case("video")
         || el.tag.eq_ignore_ascii_case("canvas")
         || el.tag.eq_ignore_ascii_case("svg")
         || el.tag.eq_ignore_ascii_case("object")
@@ -559,6 +561,7 @@ pub(crate) fn build_replaced_or_control(
         // `<object>`/`<embed>` rendering an image/SVG resource behave like `<img>` for sizing: the
         // width/height attributes set the used size and a bitmap is supplied for the node id.
         let is_img = el.tag.eq_ignore_ascii_case("img")
+            || el.tag.eq_ignore_ascii_case("video")
             || el.tag.eq_ignore_ascii_case("object")
             || el.tag.eq_ignore_ascii_case("embed")
             || is_frame;
@@ -700,6 +703,7 @@ pub(crate) fn build_replaced_or_control(
             });
         }
         bx.style.is_svg = el.tag.eq_ignore_ascii_case("svg");
+        bx.style.is_video_poster = el.tag.eq_ignore_ascii_case("video");
         bx.dimensions.margin = edges_of(cs.margin);
         bx.dimensions.padding = edges_of(cs.padding);
         bx.dimensions.border = edges_of(cs.border);
@@ -993,6 +997,7 @@ pub(crate) fn build_box(
             // box (image / glyph / value text). Handled in a non-recursive helper so this frame —
             // which recurses for deep DOM nesting — stays small.
             if el.tag.eq_ignore_ascii_case("img")
+                || (el.tag.eq_ignore_ascii_case("video") && intrinsic_sizes.contains_key(&id))
                 || el.tag.eq_ignore_ascii_case("canvas")
                 || el.tag.eq_ignore_ascii_case("svg")
                 || el.tag.eq_ignore_ascii_case("object")
