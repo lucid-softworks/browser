@@ -680,6 +680,44 @@ mod tests {
         assert_eq!((rect.width, rect.height), (80., 60.));
     }
     #[test]
+    fn percentage_padding_uses_container_width_before_inline_shrink_to_fit() {
+        for (display, rule, expected) in [
+            ("inline-block", "padding:3%", (50., 40.)),
+            ("block", "padding:1% 2% 3%;padding-left:5px", (35., 30.)),
+            (
+                "inline-block",
+                "padding:5%;padding-inline:2px 1%;padding-bottom:0",
+                (27., 35.),
+            ),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, parent, "style", "width:500px");
+            let item = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("display:{display};height:10px;{rule}"),
+            );
+            let inner = doc.append_element(item, "div");
+            set_attr(&mut doc, inner, "style", "width:20px;height:10px");
+            if display == "block" {
+                set_attr(
+                    &mut doc,
+                    item,
+                    "style",
+                    &format!("width:20px;height:10px;{rule}"),
+                );
+            }
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = rect_of(&root, item);
+            assert_eq!((rect.width, rect.height), expected, "{rule}");
+        }
+    }
+
+    #[test]
     fn inline_block_auto_margins_do_not_consume_line_space() {
         let mut doc = dom::Document::new();
         let body = doc.append_element(doc.root(), "body");

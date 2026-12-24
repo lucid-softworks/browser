@@ -603,6 +603,10 @@ pub(crate) fn collect_inline_items(
             });
 
         if is_atomic {
+            // Resolve before shrink-to-fit replaces the available width.
+            if let Some(cs) = style_of(&child, styles) {
+                resolve_padding(&mut child, cs, cb_width);
+            }
             // Lay the atomic box out as a block at a tentative origin (0,0); it'll be repositioned on
             // its line. An atomic box with an EXPLICIT width (px or %) resolves it against the inline
             // formatting context's width (`cb_width`) — so e.g. `width:73%` works. An AUTO-width

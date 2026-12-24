@@ -464,6 +464,8 @@ pub struct ComputedStyle {
     pub margin_auto: [bool; 4],
     /// Padding thicknesses (px). Not inherited.
     pub padding: Edges,
+    /// Fractions of the containing inline size, resolved during layout.
+    pub padding_pct: Edges,
     /// Border *widths* (px). Not inherited.
     pub border: Edges,
     /// Border color (r, g, b).
