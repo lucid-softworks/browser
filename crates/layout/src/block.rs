@@ -646,7 +646,18 @@ pub(crate) fn layout_block_children(
         }
     }
     // The container must be tall enough to contain its floats (it owns their formatting context).
-    floats.max_bottom(cursor_y) - content.y
+    let height = floats.max_bottom(cursor_y) - content.y;
+    // Match the vertical centering used for a button's inline contents.
+    // Positioned decorations use the button's own containing block.
+    if boxx.style.is_button && content.height > height {
+        let offset = (content.height - height) / 2.;
+        for child in &mut boxx.children {
+            if !is_out_of_flow(child, styles) {
+                translate_layout_subtree(child, 0., offset);
+            }
+        }
+    }
+    height
 }
 
 /// Lay out a multi-column container (`column-count` set): distribute its in-flow block children
