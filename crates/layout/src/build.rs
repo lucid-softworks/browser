@@ -432,11 +432,11 @@ pub(crate) fn build_children(
         return items;
     }
 
-    // Classify each box as block-level for flow purposes. A block-level Image counts as a block;
-    // an inline-level (atomic) Image counts as inline content.
+    // Keep replaced boxes in sync with the block and flex layout dispatchers.
+    // A positioned widget needs an anonymous wrapper around its inline siblings.
     let is_block_level = |b: &LayoutBox| match &b.content {
         BoxContent::Block => true,
-        BoxContent::Image(_) => image_is_block(b, styles),
+        BoxContent::Image(_) | BoxContent::Widget(_) => image_is_block(b, styles),
         _ => false,
     };
 
@@ -449,7 +449,8 @@ pub(crate) fn build_children(
         matches!(
             b.content,
             BoxContent::Inline | BoxContent::Text(_) | BoxContent::LineBreak
-        ) || (matches!(b.content, BoxContent::Image(_)) && !image_is_block(b, styles))
+        ) || (matches!(b.content, BoxContent::Image(_) | BoxContent::Widget(_))
+            && !image_is_block(b, styles))
     });
     if !(has_block && has_inline) {
         return flat;
