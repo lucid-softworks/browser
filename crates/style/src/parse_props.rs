@@ -656,6 +656,22 @@ pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
     }
 }
 
+fn percentage_ellipse(prelude: &str) -> Option<([f32; 2], [f32; 2])> {
+    let mut words = prelude.split_ascii_whitespace().peekable();
+    words.next_if_eq(&"ellipse");
+    let fraction = |s: &str| parse_percent(s).map(|p| p / 100.);
+    let radii = [fraction(words.next()?)?, fraction(words.next()?)?];
+    if radii.iter().any(|&r| r <= 0.) {
+        return None;
+    }
+    let center = match words.next() {
+        None => [0.5, 0.5],
+        Some("at") => [fraction(words.next()?)?, fraction(words.next()?)?],
+        _ => return None,
+    };
+    words.next().is_none().then_some((radii, center))
+}
+
 /// Parse a `linear-gradient(...)` / `radial-gradient(...)` (incl. `repeating-*`) value into a
 /// [`Gradient`], or `None` if the value isn't a recognized gradient. Color stops without an
 /// explicit position are distributed evenly between their neighbors (0..1). Stop positions
@@ -687,9 +703,11 @@ pub(crate) fn parse_gradient(
     // rather than a color stop. Detect by checking whether it parses as a color stop.
     let mut angle_deg = 180.0_f32; // default: to bottom
     let first_lower = parts[0].to_ascii_lowercase();
+    let ellipse = percentage_ellipse(&first_lower);
     let first_is_prelude = if is_radial {
         // Radial prelude starts with a shape/size keyword or `at`.
-        first_lower.starts_with("at ")
+        ellipse.is_some()
+            || first_lower.starts_with("at ")
             || first_lower.contains(" at ")
             || first_lower.starts_with("circle")
             || first_lower.starts_with("ellipse")
@@ -762,7 +780,7 @@ pub(crate) fn parse_gradient(
     }
 
     if is_radial {
-        Some(Gradient::Radial { stops })
+        Some(Gradient::Radial { stops, ellipse })
     } else {
         Some(Gradient::Linear { angle_deg, stops })
     }

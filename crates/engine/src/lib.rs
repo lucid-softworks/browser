@@ -4281,6 +4281,19 @@ mod tests {
     }
 
     #[test]
+    fn percentage_ellipse_can_be_centered_outside_the_box() {
+        let fb = render_html(
+            r#"<body style="margin:0"><div style="height:100px;background:radial-gradient(50% 25% at 50% 105%,black,white)"></div></body>"#,
+            200,
+            100,
+        );
+        assert!(px_rgb(&fb, 100, 99)[0] < 80);
+        assert!(px_rgb(&fb, 100, 75)[0] > 245);
+        assert!(px_rgb(&fb, 150, 99)[0] < 160);
+        assert!(px_rgb(&fb, 199, 99)[0] > 245);
+    }
+
+    #[test]
     fn linear_gradient_left_dark_right_light() {
         // A full-width div with a left-to-right black→white gradient: left edge ≈ black, right ≈
         // white.

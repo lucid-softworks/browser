@@ -1720,6 +1720,8 @@ fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> s
     let dh = (dst.h.max(1)) as f32;
     // Linear gradient axis direction in normalized box space (CSS angle: 0=up, 90=right).
     let (dirx, diry, half_len);
+    let mut center = [0.5, 0.5];
+    let mut y_scale = 1.;
     match grad {
         style::Gradient::Linear { angle_deg, .. } => {
             let a = angle_deg.to_radians();
@@ -1729,17 +1731,24 @@ fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> s
             // Projection length so the gradient spans corner-to-corner along the axis.
             half_len = (dw * dirx.abs() + dh * diry.abs()) * 0.5;
         }
-        style::Gradient::Radial { .. } => {
+        style::Gradient::Radial { ellipse, .. } => {
             dirx = 0.0;
             diry = 0.0;
-            half_len = (dw * dw + dh * dh).sqrt() * 0.5;
+            if let Some(([rx, ry], position)) = ellipse {
+                center = *position;
+                // The gradient line runs horizontally from the center.
+                half_len = dw * rx;
+                y_scale = half_len / (dh * ry);
+            } else {
+                half_len = (dw * dw + dh * dh).sqrt() * 0.5;
+            }
         }
     }
-    let cx = dst.x as f32 + dw * 0.5;
-    let cy = dst.y as f32 + dh * 0.5;
+    let cx = dst.x as f32 + dw * center[0];
+    let cy = dst.y as f32 + dh * center[1];
     let stops = match grad {
         style::Gradient::Linear { stops, .. } => stops,
-        style::Gradient::Radial { stops } => stops,
+        style::Gradient::Radial { stops, .. } => stops,
     };
     move |px, py| {
         let t = match grad {
@@ -1752,7 +1761,7 @@ fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> s
                 }
             }
             style::Gradient::Radial { .. } => {
-                let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                let dist = ((px - cx).powi(2) + ((py - cy) * y_scale).powi(2)).sqrt();
                 if half_len > 0.0 {
                     dist / half_len
                 } else {
