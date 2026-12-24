@@ -70,6 +70,7 @@ impl Default for ComputedStyle {
             quirky_margin_bottom: false,
             margin_auto: [false; 4],
             padding: Edges::default(),
+            padding_pct: Edges::default(),
             border: Edges::default(),
             border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)

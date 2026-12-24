@@ -901,6 +901,7 @@ pub(crate) fn compute_element_style<'a>(
         quirky_margin_bottom: false,
         margin_auto: [false; 4],
         padding: Edges::default(),
+        padding_pct: Edges::default(),
         border: Edges::default(),
         border_colors: None,
         border_color: parent.color, // initial border-color is currentColor

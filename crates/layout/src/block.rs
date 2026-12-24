@@ -179,6 +179,21 @@ pub(crate) fn collapse_block_edges(
     }
 }
 
+/// All four percentages use the containing block's width, including top
+/// and bottom. Start from computed values on every measurement pass.
+pub(crate) fn resolve_padding(boxx: &mut LayoutBox, cs: &style::ComputedStyle, width: f32) {
+    let pct = cs.padding_pct;
+    if pct != style::Edges::default() {
+        let p = cs.padding;
+        boxx.dimensions.padding = Edges {
+            top: p.top + width * pct.top,
+            right: p.right + width * pct.right,
+            bottom: p.bottom + width * pct.bottom,
+            left: p.left + width * pct.left,
+        };
+    }
+}
+
 pub(crate) fn layout_block(
     boxx: &mut LayoutBox,
     containing: Rect,
@@ -605,6 +620,9 @@ pub(crate) fn layout_block_children(
                 height: content.height,
             }
         };
+        if let Some(cs) = style_of(child, styles) {
+            resolve_padding(child, cs, content.width);
+        }
         match &child.content {
             BoxContent::Block => {
                 let adjacent = (!floats.is_empty()

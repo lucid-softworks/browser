@@ -155,6 +155,7 @@ pub(crate) fn layout_flex_with_height(
         }
         let child = &mut boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
+        resolve_padding(child, &ccs, content.width);
         // Each measurement starts with zero auto margins, even on relayout.
         let mut m = child.dimensions.margin;
         if ccs.margin_auto[3] {

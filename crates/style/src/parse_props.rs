@@ -146,17 +146,47 @@ pub(crate) fn parse_optional_edges_shorthand(val: &str) -> Option<OptionalEdges>
     }
 }
 
-/// A logical padding pair may contain whitespace inside either length.
-pub(crate) fn parse_padding_pair(val: &str, font_size: f32) -> Option<(f32, f32)> {
+/// Keep percentage padding separate until layout knows the containing width.
+/// Expand shorthands before committing so one invalid side rejects the rule.
+pub(crate) fn apply_padding(style: &mut ComputedStyle, prop: &str, val: &str) {
     let parts = tokenize_paren_aware(val);
-    let length = |v: &str| parse_length_fs(v, font_size).filter(|n| *n >= 0.);
-    match parts.as_slice() {
-        [a] => {
-            let px = length(a)?;
-            Some((px, px))
+    let sides: &[usize] = match prop {
+        "padding" => &[0, 1, 2, 3],
+        "padding-block" => &[0, 2],
+        "padding-inline" => &[3, 1],
+        "padding-top" | "padding-block-start" => &[0],
+        "padding-right" | "padding-inline-end" => &[1],
+        "padding-bottom" | "padding-block-end" => &[2],
+        "padding-left" | "padding-inline-start" => &[3],
+        _ => return,
+    };
+    if parts.is_empty() || parts.len() > sides.len() {
+        return;
+    }
+    let mut values = [(0., 0.); 4];
+    for (i, part) in parts.iter().enumerate() {
+        values[i] = if let Some(p) = parse_percent(part).filter(|p| p.is_finite() && *p >= 0.) {
+            (0., p / 100.)
+        } else if let Some(px) = parse_length_fs(part, style.font_size).filter(|n| *n >= 0.) {
+            (px, 0.)
+        } else {
+            return;
+        };
+    }
+    let px = &mut style.padding;
+    let pct = &mut style.padding_pct;
+    for (i, side) in sides.iter().enumerate() {
+        let value = values[if i == 3 && parts.len() == 3 {
+            1
+        } else {
+            i % parts.len()
+        }];
+        match side {
+            0 => (px.top, pct.top) = value,
+            1 => (px.right, pct.right) = value,
+            2 => (px.bottom, pct.bottom) = value,
+            _ => (px.left, pct.left) = value,
         }
-        [a, b] => Some((length(a)?, length(b)?)),
-        _ => None,
     }
 }
 

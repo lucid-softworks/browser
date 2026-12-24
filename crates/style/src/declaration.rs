@@ -2444,15 +2444,17 @@ pub(crate) fn apply_declaration(
         "margin-left" => set_margin_side(style, EdgeSide::Left, 3, val),
 
         // --- Box model: padding ---
-        "padding" => {
-            if let Some(e) = parse_edges_shorthand(val, style.font_size) {
-                style.padding = e;
-            }
-        }
-        "padding-top" => set_edge(&mut style.padding, EdgeSide::Top, val, style.font_size),
-        "padding-right" => set_edge(&mut style.padding, EdgeSide::Right, val, style.font_size),
-        "padding-bottom" => set_edge(&mut style.padding, EdgeSide::Bottom, val, style.font_size),
-        "padding-left" => set_edge(&mut style.padding, EdgeSide::Left, val, style.font_size),
+        "padding"
+        | "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "padding-block"
+        | "padding-inline"
+        | "padding-block-start"
+        | "padding-block-end"
+        | "padding-inline-start"
+        | "padding-inline-end" => apply_padding(style, prop, val),
 
         // --- Box model: border ---
         "border" => {
@@ -2653,18 +2655,6 @@ pub(crate) fn apply_declaration(
         }
 
         // --- Logical padding / margin ---
-        "padding-block" => {
-            if let Some((a, b)) = parse_padding_pair(val, style.font_size) {
-                style.padding.top = a;
-                style.padding.bottom = b;
-            }
-        }
-        "padding-inline" => {
-            if let Some((a, b)) = parse_padding_pair(val, style.font_size) {
-                style.padding.left = a;
-                style.padding.right = b;
-            }
-        }
         "margin-block" | "margin-inline" => {
             let parts = tokenize_paren_aware(val);
             let (start, end) = match parts.as_slice() {
@@ -2692,13 +2682,6 @@ pub(crate) fn apply_declaration(
         "margin-block-end" => set_margin_side(style, EdgeSide::Bottom, 2, val),
         "margin-inline-start" => set_margin_side(style, EdgeSide::Left, 3, val),
         "margin-inline-end" => set_margin_side(style, EdgeSide::Right, 1, val),
-        "padding-block-start" => set_edge(&mut style.padding, EdgeSide::Top, val, style.font_size),
-        "padding-block-end" => set_edge(&mut style.padding, EdgeSide::Bottom, val, style.font_size),
-        "padding-inline-start" => {
-            set_edge(&mut style.padding, EdgeSide::Left, val, style.font_size)
-        }
-        "padding-inline-end" => set_edge(&mut style.padding, EdgeSide::Right, val, style.font_size),
-
         // --- Typography extras ---
         "line-height" => match val.trim().to_ascii_lowercase().as_str() {
             "normal" | "initial" => {
