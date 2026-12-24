@@ -98,12 +98,18 @@ pub(crate) fn clamp_width(
         Some(cs) => cs,
         None => return width,
     };
+    let edges = if cs.box_sizing == style::BoxSizing::BorderBox {
+        let d = &boxx.dimensions;
+        d.padding.left + d.padding.right + d.border.left + d.border.right
+    } else {
+        0.0
+    };
     let mut w = width;
     if let Some(max) = cs.max_width {
-        w = w.min(max.resolve(cb_width));
+        w = w.min(max.resolve(cb_width) - edges);
     }
     if let Some(min) = cs.min_width {
-        w = w.max(min.resolve(cb_width));
+        w = w.max(min.resolve(cb_width) - edges);
     }
     w.max(0.0)
 }
@@ -121,12 +127,18 @@ pub(crate) fn clamp_height(
         Some(cs) => cs,
         None => return height,
     };
+    let edges = if cs.box_sizing == style::BoxSizing::BorderBox {
+        let d = &boxx.dimensions;
+        d.padding.top + d.padding.bottom + d.border.top + d.border.bottom
+    } else {
+        0.0
+    };
     let mut h = height;
     if let Some(max) = cs.max_height {
-        h = h.min(max.resolve(cb_height));
+        h = h.min(max.resolve(cb_height) - edges);
     }
     if let Some(min) = cs.min_height {
-        h = h.max(min.resolve(cb_height));
+        h = h.max(min.resolve(cb_height) - edges);
     }
     h.max(0.0)
 }

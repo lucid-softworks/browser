@@ -684,7 +684,11 @@ pub(crate) fn collect_inline_items(
 
 /// Recursively collect words from an inline subtree (used by intrinsic sizing). Inline element
 /// boxes contribute their children's words.
-pub(crate) fn collect_inline_words(children: &[LayoutBox], out: &mut Vec<InlineWord>) {
+pub(crate) fn collect_inline_words(
+    children: &[LayoutBox],
+    out: &mut Vec<InlineWord>,
+    descend: &impl Fn(&LayoutBox) -> bool,
+) {
     for child in children {
         match &child.content {
             BoxContent::Text(text) => {
@@ -702,8 +706,8 @@ pub(crate) fn collect_inline_words(children: &[LayoutBox], out: &mut Vec<InlineW
                     }
                 }
             }
-            BoxContent::Inline => {
-                collect_inline_words(&child.children, out);
+            BoxContent::Inline if descend(child) => {
+                collect_inline_words(&child.children, out, descend);
             }
             _ => {}
         }
