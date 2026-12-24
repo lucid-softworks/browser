@@ -1152,7 +1152,7 @@ fn layout_item_contents_with_height(
             } else if !boxx.children.is_empty() {
                 let align = text_align_of(boxx.node, styles);
                 let indent = text_indent_of(boxx.node, styles);
-                layout_inline_children(boxx, align, indent, child_ctx, styles, measurer)
+                layout_inline_children(boxx, align, indent, child_ctx, styles, measurer, None)
             } else {
                 0.0
             }

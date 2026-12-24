@@ -1059,6 +1059,43 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_lines_expand_after_a_sibling_float() {
+        for side in [style::Float::Left, style::Float::Right] {
+            let mut doc = dom::Document::new();
+            let body = doc.append_element(doc.root(), "body");
+            let image = doc.append_element(body, "div");
+            let para = doc.append_element(body, "p");
+            doc.append_child(para, dom::NodeData::Text("abc abc abc abc abc abc".into()));
+            let styles = HashMap::from([
+                (body, block_style(true)),
+                (image, floated(60., 24., side)),
+                (
+                    para,
+                    style::ComputedStyle {
+                        font_size: 16.,
+                        ..block_style(true)
+                    },
+                ),
+            ]);
+            let root = layout_document(&doc, &styles, 120., 600., &Stub, &HashMap::new(), None);
+            let p = find_box(&root, &|b| b.node == Some(para)).unwrap();
+            assert_eq!(p.dimensions.content.width, 120.);
+            let lines = &p.children;
+            assert!(lines.len() >= 3);
+            for line in &lines[..2] {
+                let r = line.dimensions.content;
+                if side == style::Float::Left {
+                    assert!(r.x >= 60.);
+                } else {
+                    assert!(r.x + r.width <= 60.);
+                }
+            }
+            assert_eq!(lines[2].dimensions.content.x, 0.);
+            assert!(lines[2].dimensions.content.width > 60.);
+        }
+    }
+
+    #[test]
     fn clear_drops_block_below_floats() {
         // A float:left followed by a clear:left block: the cleared block starts below the float.
         let mut doc = dom::Document::new();
