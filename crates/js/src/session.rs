@@ -734,7 +734,21 @@ pub(crate) fn session_thread_main(
             cookie_setter,
         );
         install_host_state(scope, state);
-        install_browser_environment(scope, &url);
+        if let Err(reason) = install_browser_environment(scope, &url) {
+            let error = if execution.is_cancelled() {
+                crate::execution::EXECUTION_STOPPED
+            } else {
+                reason
+            };
+            let _ = init_tx.send((
+                shared.borrow().clone(),
+                vec![EvalOutput {
+                    error: Some(error.to_string()),
+                    ..EvalOutput::default()
+                }],
+            ));
+            return;
+        }
 
         // Register the page context NOW (before the initial scripts run), so a worker created during
         // page load can immediately deliver `postMessage` back into the page.

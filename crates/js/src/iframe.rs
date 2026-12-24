@@ -613,7 +613,10 @@ fn build_browsing_context(
         ] {
             let _ = ctx.member_set(&global, key, value);
         }
-        install_browser_environment(ctx, &frame_url);
+        if let Err(error) = install_browser_environment(ctx, &frame_url) {
+            host_state(ctx).console.borrow_mut().push(error.into());
+            return false;
+        }
         let _ = ctx.member_set(&global, "__frameNodeId", Value::Num(node_id as f64));
         let _ = ctx.member_set(&global, "__frameIsAuxWindow", Value::Bool(is_aux));
         if let Some(charset) = frame_charset {
@@ -1049,7 +1052,7 @@ mod retirement_tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
         );
-        install_browser_environment(ctx, "https://example.test/");
+        install_browser_environment(ctx, "https://example.test/").unwrap();
         let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
         crate::set_page_context(ctx, page);
         assert!(eval_source(

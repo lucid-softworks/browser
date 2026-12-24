@@ -16,31 +16,36 @@ pub(crate) fn eval_internal(scope: &mut Ctx, source: &str, name: &str) -> bool {
     }
 }
 
-pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) {
+pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
+    // Lumen can interrupt any of these operations, including from a native
+    // callback creating a child realm. Never unwind through that boundary.
+    let bootstrap = |scope: &mut Ctx, source: &str, name: &'static str| {
+        eval_internal(scope, source, name).then_some(()).ok_or(name)
+    };
     #[derive(Clone)]
     struct EventBrands(Value);
     let global = scope.global_this();
     if !scope.op_state().has::<EventBrands>() {
-        let constructor = scope.member_get(&global, "Symbol").ok().expect("Symbol");
+        let constructor = scope
+            .member_get(&global, "Symbol")
+            .map_err(|_| "browser bootstrap: Symbol")?;
         let brands = scope
             .invoke(constructor, Value::Undefined, &[])
-            .ok()
-            .expect("event brand");
+            .map_err(|_| "browser bootstrap: event brand")?;
         scope.op_state().put(EventBrands(brands));
     }
     let brands = scope.op_state().get::<EventBrands>().unwrap().0.clone();
     scope
         .member_set(&global, "__eventBrands", brands)
-        .ok()
-        .expect("event brands");
+        .map_err(|_| "browser bootstrap: event brands")?;
     install_console_sink(scope, &global);
     install_dom_primitives(scope, &global);
     // Test harness host operations are retained privately, never exposed to page scripts.
-    eval_internal(scope, "delete globalThis.$262", "<hide-host>");
+    bootstrap(scope, "delete globalThis.$262", "<hide-host>")?;
     // Build `window`/`self`/`globalThis` aliases + the JS `document` over the primitives.
-    eval_internal(scope, DOCUMENT_BOOTSTRAP, "<document>");
+    bootstrap(scope, DOCUMENT_BOOTSTRAP, "<document>")?;
     // Timers / event loop.
-    eval_internal(scope, TIMERS_BOOTSTRAP, "<timers>");
+    bootstrap(scope, TIMERS_BOOTSTRAP, "<timers>")?;
     for (name, value) in [
         ("__userAgent", browser_identity::user_agent()),
         ("__navigatorPlatform", browser_identity::NAVIGATOR_PLATFORM),
@@ -48,14 +53,12 @@ pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) {
         let value = js_str(scope, value);
         scope
             .member_set(&global, name, value)
-            .ok()
-            .expect("set browser identity");
+            .map_err(|_| "browser bootstrap: set browser identity")?;
     }
     let page_url = js_str(scope, url);
     scope
         .member_set(&global, "__pageURL", page_url)
-        .ok()
-        .expect("set URL");
+        .map_err(|_| "browser bootstrap: set URL")?;
     *host_state(scope).page_url.borrow_mut() = url.to_string();
     let (vw, vh, dpr) = device_metrics();
     for (name, num) in [
@@ -66,8 +69,7 @@ pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) {
     ] {
         scope
             .member_set(&global, name, Value::Num(num))
-            .ok()
-            .expect("set metrics");
+            .map_err(|_| "browser bootstrap: set metrics")?;
     }
     scope
         .member_set(
@@ -75,24 +77,24 @@ pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) {
             "__crossOriginIsolated",
             Value::Bool(cross_origin_isolated()),
         )
-        .ok()
-        .expect("set isolation");
-    eval_internal(scope, BROWSER_ENV_BOOTSTRAP, "<browser-env>");
-    eval_internal(scope, include_str!("bootstrap/scripts.js"), "<scripts>");
+        .map_err(|_| "browser bootstrap: set isolation")?;
+    bootstrap(scope, BROWSER_ENV_BOOTSTRAP, "<browser-env>")?;
+    bootstrap(scope, include_str!("bootstrap/scripts.js"), "<scripts>")?;
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
-    eval_internal(scope, INDEXEDDB_BOOTSTRAP, "<indexeddb>");
+    bootstrap(scope, INDEXEDDB_BOOTSTRAP, "<indexeddb>")?;
     // Web Crypto SubtleCrypto (digest + HMAC) — depends on `crypto` from browser-env.
-    eval_internal(scope, WEBCRYPTO_BOOTSTRAP, "<webcrypto>");
+    bootstrap(scope, WEBCRYPTO_BOOTSTRAP, "<webcrypto>")?;
     // SVG DOM (SVG* interfaces, animated-attribute reflection, SMIL) — depends on browser-env.
-    eval_internal(scope, SVG_BOOTSTRAP, "<svg>");
+    bootstrap(scope, SVG_BOOTSTRAP, "<svg>")?;
     // Expose elements with an `id` as named globals (HTML named-properties-on-window). The DOM is
     // already fully parsed by the time the environment is installed (the engine batches scripts
     // after `parser.finish()`), so every static-markup id is visible to author scripts that follow.
-    eval_internal(
+    bootstrap(
         scope,
         "if (typeof __installNamedGlobals === 'function') { __installNamedGlobals(); }",
         "<named-globals>",
-    );
+    )?;
+    Ok(())
 }
 
 /// JS bootstrap that builds `window`/`self`/`globalThis` aliases and the `document` object +

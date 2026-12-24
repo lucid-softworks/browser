@@ -9420,6 +9420,21 @@ mod tests {
     }
 
     #[test]
+    fn browser_bootstrap_propagates_failed_identity_writes() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body>kept</body>")))),
+        );
+        assert!(eval_internal(ctx,"Object.defineProperty(globalThis, '__userAgent', {set(){throw new Error('interrupted')}})", "<setup>"));
+        assert_eq!(
+            install_browser_environment(ctx, "https://example.test/"),
+            Err("browser bootstrap: set browser identity")
+        );
+    }
+
+    #[test]
     fn pending_image_keeps_its_event_target_alive_across_collection() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();
@@ -9427,7 +9442,7 @@ mod tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
         );
-        install_browser_environment(ctx, "https://example.test/");
+        install_browser_environment(ctx, "https://example.test/").unwrap();
         let result = eval_source(
             ctx,
             r#"
@@ -9464,7 +9479,7 @@ mod tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
         );
-        install_browser_environment(ctx, "https://example.test/");
+        install_browser_environment(ctx, "https://example.test/").unwrap();
         let result = eval_source(
             ctx,
             r#"
