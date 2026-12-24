@@ -4,8 +4,8 @@ Track desktop compatibility across 1,000 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 1 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 81 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 3 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 79 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 918 | No recorded test of this entry yet. |
 
 ## How to update the table
@@ -38,8 +38,8 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | # | Website | Status | Notes |
 | ---: | --- | --- | --- |
 | 1 | [example.com](https://example.com) | ✅ 100% passing | [65420ab6](https://github.com/lucid-softworks/browser/commit/65420ab6) · Verified the desktop layout and all six languages with Noto CJK available. Checked the title, followed Learn more to IANA and returned with Back. |
-| 2 | [info.cern.ch](http://info.cern.ch/) | 🟡 Partial | The HTTP homepage, first website and About page opened. The history link returns [404](https://github.com/lucid-softworks/browser/issues/949). The [line-mode simulator](https://github.com/lucid-softworks/browser/issues/950) overflows. |
-| 3 | [motherfuckingwebsite.com](https://motherfuckingwebsite.com) | 🟡 Partial | — |
+| 2 | [info.cern.ch](http://info.cern.ch/) | ✅ 100% passing | [fd2ba319](https://github.com/lucid-softworks/browser/commit/fd2ba319) · Compared all four destinations with Chromium and verified Back from each, including CERN’s own 404 for the history link. In the simulator, wheel input left the prompt in place and entering 1 opened What is Hypertext? |
+| 3 | [motherfuckingwebsite.com](https://motherfuckingwebsite.com) | ✅ 100% passing | [fd2ba319](https://github.com/lucid-softworks/browser/commit/fd2ba319) · Compared the title, headings, list and closing quote with Chromium at 1280 × 900. Both reported a 1,204 px document height. Scrolled to the end and back to the top. |
 | 4 | [textfiles.com](https://textfiles.com) | 🟡 Partial | — |
 | 5 | [craigslist.org](https://craigslist.org) | 🟡 Partial | — |
 | 6 | [news.ycombinator.com](https://news.ycombinator.com) | 🟡 Partial | Front page rendered. |
