@@ -1080,6 +1080,9 @@ pub(crate) fn layout_out_of_flow(
     // size width from `intrinsic_width` (0 for a childless box) and height from children (also 0),
     // leaving the element invisible — this is why absolutely-positioned images didn't render.
     let replaced = matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_));
+    // Percentage SVG and iframe viewports need the positioned containing block,
+    // which was not known when the intrinsic fallback size was computed.
+    size_replaced_viewport(boxx, cb, styles);
     let (replaced_w, replaced_h) = (
         boxx.dimensions.content.width,
         boxx.dimensions.content.height,

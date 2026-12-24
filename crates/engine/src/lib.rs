@@ -1406,6 +1406,35 @@ mod tests {
     }
 
     #[test]
+    fn absolute_svg_percentage_viewport_leaves_adjacent_link_clickable() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body { margin: 0; display: flex }
+            div { width: 18px; height: 18px; position: relative; z-index: 0 }
+            svg { position: absolute; left: 0; top: 0; z-index: -1; width: 100%; height: 100% }
+            </style><div><svg><rect width="100%" height="100%"></rect></svg></div>
+            <a id="recent" href="https://example.org/recent">Recent</a>"#,
+            "browser_absolute_percentage_svg.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("var r=document.querySelector('svg').getBoundingClientRect(); [r.width,r.height].join()"),
+            "18,18"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(30, 9).id"),
+            "recent"
+        );
+        e.render();
+        e.dispatch_click(30., 9.);
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/recent".into(), false))
+        );
+    }
+
+    #[test]
     fn hit_testing_apis_element_and_caret_from_point() {
         // A div with an explicit 200x80 box flush at the top-left. The engine lays it out and seeds
         // the JS session's rect table, so the hit-testing APIs resolve against real geometry.
