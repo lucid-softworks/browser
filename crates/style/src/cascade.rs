@@ -1374,6 +1374,9 @@ pub(crate) fn compute_element_style<'a>(
     if !display_was_set && style.display == Display::Inline && is_block_tag(&el.tag) {
         style.display = Display::Block;
     }
+    // Inline outer display types become block-level for flex and grid
+    // items. Preserve the inner formatting context (CSS Display §2.7).
+    blockify_item(parent.display, &mut style.display);
     // A floated box is blockified (CSS 2.2 §9.7): a non-`none` `float` forces inline-level displays
     // to block so it lays out as a block-level float. (Absolute/fixed override float, handled below.)
     if style.float != Float::None && matches!(style.display, Display::Inline | Display::InlineBlock)
@@ -1666,12 +1669,7 @@ pub fn compute_pseudo_style(
         ps.content = Some(resolve_content_attr(&content, &el));
     }
 
-    // Item-based blockification: a pseudo-element child of a flex/grid container is blockified.
-    if matches!(element_style.display, Display::Flex | Display::Grid)
-        && matches!(ps.display, Display::Inline)
-    {
-        ps.display = Display::Block;
-    }
+    blockify_item(element_style.display, &mut ps.display);
 
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
@@ -1680,4 +1678,18 @@ pub fn compute_pseudo_style(
         Display::Block | Display::Flex | Display::Grid | Display::None
     );
     Some(ps)
+}
+
+fn blockify_item(parent: Display, display: &mut Display) {
+    if matches!(
+        parent,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    ) {
+        *display = match *display {
+            Display::Inline | Display::InlineBlock => Display::Block,
+            Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
+            other => other,
+        };
+    }
 }
