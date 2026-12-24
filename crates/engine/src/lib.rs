@@ -2183,6 +2183,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_nested_notice_collapses_both_vertical_margins() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {display:grid;margin:0}
+            section {position:relative;margin:24px 0}
+            </style><body>
+            <header><section><div><div></div></div></section></header>
+            <header><section><div style="height:12px"></div></section></header>
+            <header><section><div style="border:1px solid"></div></section></header>
+            <header><section style="height:0"><div style="height:12px"></div></section></header>
+            </body>"#,
+            "browser_nested_notice.html",
+            800,
+            600,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('header'), n=>n.getBoundingClientRect().height).join()"),"24,60,50,48");
+    }
+
+    #[test]
     fn standards_block_edges_collapse_through_nested_containers() {
         for (style, expected) in [
             ("", "24,24,24,20,20,24px"),

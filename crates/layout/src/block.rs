@@ -447,7 +447,7 @@ fn margin_collapses_through(boxx: &LayoutBox) -> bool {
         ]
         .into_iter()
         .all(|v| v.abs() <= f32::EPSILON)
-        && boxx.children.is_empty()
+        && (boxx.children.is_empty() || boxx.children_collapse_through)
 }
 
 /// Lay out a block's block-level children top-to-bottom. Returns the total content height.
@@ -645,6 +645,15 @@ pub(crate) fn layout_block_children(
             cursor_y = collapse_anchor;
         }
     }
+    // at_start stays true across a chain of empty, adjoining blocks. Record
+    // that result for the parent instead of walking the subtree again.
+    boxx.children_collapse_through = at_start
+        && style_of(boxx, styles).is_some_and(|s| {
+            s.display == style::Display::Block
+                && !s.overflow_scrollport
+                && !s.contain_height
+                && !s.contain_width
+        });
     // The container must be tall enough to contain its floats (it owns their formatting context).
     let height = floats.max_bottom(cursor_y) - content.y;
     // Match the vertical centering used for a button's inline contents.

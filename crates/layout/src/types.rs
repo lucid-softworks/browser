@@ -279,6 +279,8 @@ pub struct LayoutBox {
     pub node: Option<dom::NodeId>,
     pub style: PaintStyle,
     pub children: Vec<LayoutBox>,
+    /// Block layout found no in-flow content separating the vertical margins.
+    pub(crate) children_collapse_through: bool,
     /// The CSSOM *used* values of the inset properties `[top, right, bottom, left]` (px), filled in
     /// for positioned boxes (relative / absolute / fixed / sticky) once their containing block is
     /// known. `getComputedStyle(el).top` etc. return these when the element has a box. `None` for
@@ -301,6 +303,7 @@ impl LayoutBox {
             node,
             style,
             children: Vec::new(),
+            children_collapse_through: false,
             used_insets: None,
             used_margins: None,
             grid_geometry: None,
