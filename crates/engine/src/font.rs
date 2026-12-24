@@ -144,7 +144,7 @@ fn fallback_fonts() -> &'static [Face] {
 }
 
 struct Face {
-    base: fontdue::Font,
+    base: std::sync::Arc<fontdue::Font>,
     variable: Option<std::sync::Arc<OutlineFont>>,
     arabic: Option<std::sync::Arc<OutlineFont>>,
 }
@@ -156,7 +156,7 @@ impl Face {
         let outline = OutlineFont::new(bytes).map(std::sync::Arc::new);
         Some(Self {
             arabic: outline.as_ref().filter(|_| base.has_glyph('ا')).cloned(),
-            base,
+            base: std::sync::Arc::new(base),
             variable: outline.filter(|font| font.has_weight_axis()),
         })
     }
@@ -211,6 +211,10 @@ impl<'a> Fonts<'a> {
 }
 
 impl SystemFont {
+    pub(crate) fn install_js_font(&self) {
+        js::set_parsed_font(self.font.base.clone());
+    }
+
     pub(crate) fn normal_line_height(&self, px: f32) -> f32 {
         // Use the face's ascent, descent and line gap. Keep the previous fallback
         // for fonts without usable horizontal metrics.

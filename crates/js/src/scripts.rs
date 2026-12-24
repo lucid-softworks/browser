@@ -1,0 +1,310 @@
+//! Parser script visibility, currentScript, and dynamically inserted classics.
+use super::*;
+use dom::NodeId;
+use std::collections::{HashSet, VecDeque};
+
+struct Pending {
+    id: NodeId,
+    parent: NodeId,
+    following: Vec<NodeId>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Position {
+    current: Option<NodeId>,
+    insertion: Option<(NodeId, Option<NodeId>)>,
+}
+
+#[derive(Default)]
+struct Scripts {
+    current: Cell<Position>,
+    pending: RefCell<VecDeque<Pending>>,
+    started: RefCell<HashSet<NodeId>>,
+    written: RefCell<HashSet<NodeId>>,
+}
+
+fn scripts(ctx: &Ctx) -> Rc<Scripts> {
+    ctx.realm_resource_for_host(&ctx.global_this())
+        .expect("installed script state")
+}
+
+fn number(id: NodeId) -> Value {
+    Value::Num(id.0 as f64)
+}
+fn wrapper(ctx: &mut Ctx, id: Option<NodeId>) -> Result<Value, Value> {
+    let Some(id) = id else { return Ok(Value::Null) };
+    let wrap = ctx.member_get(&ctx.global_this(), "__wrapNode")?;
+    ctx.invoke(wrap, Value::Undefined, &[number(id)])
+}
+
+fn position(ctx: &mut Ctx, id: NodeId) -> Position {
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let insertion = doc.get(id).parent.map(|parent| {
+        let children = &doc.get(parent).children;
+        let next = children
+            .iter()
+            .position(|&n| n == id)
+            .and_then(|i| children.get(i + 1).copied());
+        (parent, next)
+    });
+    Position {
+        current: Some(id),
+        insertion,
+    }
+}
+
+pub(super) fn prepare(ctx: &mut Ctx, first: NodeId) {
+    let state = host_state(ctx);
+    let scripts = scripts(ctx);
+    let mut ids = Vec::new();
+    let pending = {
+        let doc = state.doc.borrow();
+        collect_by_tag(&doc, doc.root(), "script", &mut ids);
+        // The first executable script is already in its final position.
+        ids.into_iter()
+            .skip_while(|&id| id != first)
+            .skip(1)
+            .filter_map(|id| {
+                let parent = doc.get(id).parent?;
+                let children = &doc.get(parent).children;
+                let i = children.iter().position(|&n| n == id)?;
+                Some(Pending {
+                    id,
+                    parent,
+                    following: children[i + 1..].to_vec(),
+                })
+            })
+            .collect::<VecDeque<_>>()
+    };
+    for entry in &pending {
+        prim_remove_child(
+            ctx,
+            NativeArgs::new(&[number(entry.parent), number(entry.id)]),
+            &mut NativeReturn::default(),
+        );
+    }
+    *scripts.pending.borrow_mut() = pending;
+}
+
+pub(super) fn advance(ctx: &mut Ctx, current: Option<NodeId>) {
+    let scripts = scripts(ctx);
+    let state = host_state(ctx);
+    let mut pending = scripts.pending.borrow_mut();
+    let count = match current {
+        Some(id) => pending.iter().position(|s| s.id == id).map_or(0, |i| i + 1),
+        None => pending.len(),
+    };
+    for entry in pending.drain(..count) {
+        let before = entry
+            .following
+            .into_iter()
+            .find(|&n| state.doc.borrow().get(n).parent == Some(entry.parent));
+        let args = [
+            number(entry.parent),
+            number(entry.id),
+            before.map_or(Value::Num(-1.), number),
+        ];
+        prim_insert_before(ctx, NativeArgs::new(&args), &mut NativeReturn::default());
+    }
+    scripts
+        .current
+        .set(current.map_or_else(Position::default, |id| position(ctx, id)));
+}
+
+pub(super) fn clear(ctx: &Ctx) {
+    if let Some(s) = ctx.realm_resource_for_host::<Scripts>(&ctx.global_this()) {
+        s.current.set(Position::default());
+    }
+}
+
+fn run_dynamic(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [id, el, url, inline] = args else {
+        return Ok(Value::Undefined);
+    };
+    let Some(id) = wrappers::node_id(ctx, id) else {
+        return Ok(Value::Undefined);
+    };
+    let external = matches!(url, Value::Str(_));
+    let global = ctx.global_this();
+    let source = if external {
+        let fetch = ctx.member_get(&global, "__fetch")?;
+        ctx.invoke(fetch, Value::Undefined, std::slice::from_ref(url))?
+    } else {
+        inline.clone()
+    };
+    let failed = matches!(source, Value::Null | Value::Undefined);
+    if !failed {
+        let eval = ctx.member_get(&global, "eval")?;
+        let scripts = scripts(ctx);
+        let old = scripts.current.replace(position(ctx, id));
+        let result = ctx.invoke(eval, Value::Undefined, &[source]);
+        scripts.current.set(old);
+        if let Err(error) = result {
+            let message = error.to_rust_string_lossy(ctx);
+            host_state(ctx).console.borrow_mut().push(message);
+        }
+    }
+    if external {
+        let ctor = ctx.member_get(&global, "Event")?;
+        let event =
+            ctx.construct_value(ctor, &[Value::str(if failed { "error" } else { "load" })])?;
+        let dispatch = ctx.member_get(el, "dispatchEvent")?;
+        ctx.invoke(dispatch, el.clone(), &[event])?;
+    }
+    Ok(Value::Undefined)
+}
+
+fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
+    let state = host_state(ctx);
+    let scripts = scripts(ctx);
+    let global = ctx.global_this();
+    for id in ids {
+        if scripts.started.borrow().contains(&id) {
+            continue;
+        }
+        let (src, inline) = {
+            let doc = state.doc.borrow();
+            let dom::NodeData::Element(el) = &doc.get(id).data else {
+                continue;
+            };
+            let kind = el.attrs.get("type").map_or("", String::as_str).trim();
+            if !kind.is_empty()
+                && !kind.eq_ignore_ascii_case("text/javascript")
+                && !kind.eq_ignore_ascii_case("application/javascript")
+            {
+                continue;
+            }
+            (
+                el.attrs.get("src").filter(|v| !v.is_empty()).cloned(),
+                text_content(&doc, id),
+            )
+        };
+        if src.is_none() && inline.is_empty() {
+            continue;
+        }
+        scripts.started.borrow_mut().insert(id);
+        let el = wrapper(ctx, Some(id))?;
+        let url = if let Some(src) = src {
+            let document = ctx.member_get(&global, "document")?;
+            let base = ctx.member_get(&document, "baseURI")?;
+            let ctor = ctx.member_get(&global, "URL")?;
+            let url = ctx.construct_value(ctor, &[Value::str(src), base])?;
+            ctx.member_get(&url, "href")?
+        } else {
+            Value::Null
+        };
+        let asynchronous = matches!(url, Value::Str(_)) && !scripts.written.borrow().contains(&id);
+        let args = [number(id), el, url, js_str(ctx, &inline)];
+        if asynchronous {
+            // The scheduled argument list roots the wrapper even if removed before load.
+            let callback = ctx.new_native_fn("loadScript", 0, Rc::new(run_dynamic));
+            let timeout = ctx.member_get(&global, "setTimeout")?;
+            let mut values = vec![callback, Value::Num(0.)];
+            values.extend(args);
+            ctx.invoke(timeout, Value::Undefined, &values)?;
+        } else {
+            run_dynamic(ctx, Value::Undefined, &args)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
+    let global = ctx.global_this();
+    let state = host_state(ctx);
+    let initial = Rc::new(Scripts::default());
+    let mut ids = Vec::new();
+    {
+        let doc = state.doc.borrow();
+        collect_by_tag(&doc, doc.root(), "script", &mut ids);
+    }
+    initial.started.borrow_mut().extend(ids);
+    ctx.set_realm_resource_for_host(&global, initial);
+    let doc = ctx.member_get(&global, "document")?;
+    let getter = ctx.new_native_fn(
+        "get currentScript",
+        0,
+        Rc::new(|ctx, _, _| {
+            let current = scripts(ctx).current.get().current;
+            wrapper(ctx, current)
+        }),
+    );
+    ctx.define_accessor_value(&doc, "currentScript", Some(getter), None, false);
+    let point = ctx.new_native_fn(
+        "__scriptInsertionPoint",
+        0,
+        Rc::new(|ctx, _, _| {
+            let Some((parent, before)) = scripts(ctx).current.get().insertion else {
+                return Ok(Value::Null);
+            };
+            let obj = Value::Obj(ctx.new_object());
+            let parent = wrapper(ctx, Some(parent))?;
+            let before = wrapper(ctx, before)?;
+            ctx.member_set(&obj, "parent", parent)?;
+            ctx.member_set(&obj, "before", before)?;
+            Ok(obj)
+        }),
+    );
+    ctx.member_set(&global, "__scriptInsertionPoint", point)?;
+    for name in [
+        "__scriptMarkInert",
+        "__scriptAllowWritten",
+        "__scriptCloneState",
+        "__scriptOnInsert",
+    ] {
+        let f = ctx.new_native_fn(
+            name,
+            if name == "__scriptCloneState" { 2 } else { 1 },
+            Rc::new(move |ctx, _, args| {
+                let Some(id) = args.first().and_then(|n| wrappers::node_id(ctx, n)) else {
+                    return Ok(Value::Undefined);
+                };
+                let state = host_state(ctx);
+                let scripts = scripts(ctx);
+                let mut ids = Vec::new();
+                {
+                    let doc = state.doc.borrow();
+                    collect_by_tag(&doc, id, "script", &mut ids);
+                    if ids.is_empty() {
+                        return Ok(Value::Undefined);
+                    }
+                    if name == "__scriptOnInsert" {
+                        let mut root = id;
+                        while let Some(parent) = doc.get(root).parent {
+                            root = parent;
+                        }
+                        if root != doc.root() {
+                            return Ok(Value::Undefined);
+                        }
+                    }
+                }
+                match name {
+                    "__scriptMarkInert" => scripts.started.borrow_mut().extend(ids),
+                    "__scriptAllowWritten" => {
+                        for id in ids {
+                            scripts.started.borrow_mut().remove(&id);
+                            scripts.written.borrow_mut().insert(id);
+                        }
+                    }
+                    "__scriptCloneState" => {
+                        if let Some(clone) = args.get(1).and_then(|n| wrappers::node_id(ctx, n)) {
+                            let mut clones = Vec::new();
+                            collect_by_tag(&state.doc.borrow(), clone, "script", &mut clones);
+                            let mut started = scripts.started.borrow_mut();
+                            for (source, copy) in ids.into_iter().zip(clones) {
+                                if started.contains(&source) {
+                                    started.insert(copy);
+                                }
+                            }
+                        }
+                    }
+                    _ => inserted(ctx, ids)?,
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        ctx.member_set(&global, name, f)?;
+    }
+    Ok(())
+}

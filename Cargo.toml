@@ -49,6 +49,13 @@ debug = "line-tables-only"
 [profile.dev.package.lumen]
 opt-level = 2
 
+# Keep per-pixel loops and font parsing off the debug navigation critical path.
+[profile.dev.package.paint]
+opt-level = 2
+
+[profile.dev.package.fontdue]
+opt-level = 2
+
 # Patch ureq to accept obs-text (0x80–0xFF) header-value bytes, which RFC 7230 §3.2.6 allows but
 # upstream 2.12.1 drops — without this a Set-Cookie response header carrying UTF-8 (e.g. a BOM) is
 # silently discarded. The vendored copy is byte-identical to crates.io 2.12.1 except that one rule.

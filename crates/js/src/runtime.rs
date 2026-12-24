@@ -26,8 +26,8 @@ impl Runtime {
         let state = HostState::new(Rc::new(RefCell::new(dom::Document::new())));
         install_host_state(scope, state);
         let global = scope.global_this();
-        install_console_sink(scope, &global);
-        eval_internal(scope, TIMERS_BOOTSTRAP, "<timers>");
+        install_console_sink(scope, &global).unwrap_or_else(|_| panic!("console installation"));
+        timers::install(scope).unwrap_or_else(|_| panic!("timer installation"));
         Runtime {
             engine,
             host_context: HostContext::current(),
@@ -117,7 +117,7 @@ pub fn run_with_dom(
                 let mut engine = controlled_engine(&execution);
                 let scope = engine.ctx();
                 install_host_state(scope, HostState::new(Rc::clone(&shared)));
-                if let Err(reason) = install_browser_environment(scope, &url) {
+                if let Err(reason) = install_browser_environment(&mut engine, &url) {
                     let error = if execution.is_cancelled() {
                         crate::execution::EXECUTION_STOPPED
                     } else {
@@ -132,6 +132,7 @@ pub fn run_with_dom(
                     ));
                     return;
                 }
+                let scope = engine.ctx();
                 let page_realm = crate::realms::Realm::current(scope)
                     .unwrap_or_else(|_| panic!("page realm must be available"));
                 crate::set_page_context(scope, page_realm);

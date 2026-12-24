@@ -16,8 +16,11 @@ mod woff2;
 pub(crate) use std::collections::HashMap;
 use std::time::Instant;
 
-use font::{Fonts, SystemFont};
-use paint::{Color, Framebuffer, GlyphRasterizer, Rect};
+use font::Fonts;
+pub use font::SystemFont;
+pub use net::{NetworkObserver, NetworkRequest, NetworkScope};
+pub use paint::Framebuffer;
+use paint::{Color, GlyphRasterizer, Rect};
 
 /// A borrowed, C-ABI view of the engine's RGBA8 (straight-alpha) framebuffer, handed to the
 /// progressive-load frame callback. `pixels` points at the engine's own buffer and is valid ONLY
@@ -184,6 +187,7 @@ pub struct Engine {
     /// handlers fire and timers keep running — i.e. the page is interactive. Replaced (old one
     /// dropped → its thread stops) on each navigation; `None` for pages without scripts.
     session: Option<js::Session>,
+    retiring: Option<js::RetiredSession>,
     /// The currently focused editable text field (`<input>` text-like / `<textarea>`), if any.
     /// Set when a click lands on such a control; key events are routed here. Cleared on navigation
     /// and when a click lands elsewhere.

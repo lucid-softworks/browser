@@ -33,7 +33,7 @@ pub(crate) fn arg_node(scope: &mut Ctx, args: &NativeArgs, i: i32) -> Option<dom
 // Lumen represents lone UTF-16 surrogate units using the private-use scalar range
 // U+10F800..U+10FFFF. Real scalars in that range are represented as two encoded units.
 // Decode at the Rust boundary exactly as UTF-16 lossy conversion did for the old VM.
-fn decode_lumen_string(s: &str) -> String {
+pub(crate) fn decode_lumen_string(s: &str) -> String {
     if s.is_ascii() {
         return s.to_owned();
     }
@@ -938,21 +938,25 @@ pub(crate) fn prim_namespace_uri(scope: &mut Ctx, args: NativeArgs, rv: &mut Nat
     }
 }
 
+pub(crate) fn node_type(data: &dom::NodeData) -> i32 {
+    match data {
+        dom::NodeData::Element(_) => 1,
+        dom::NodeData::Text(_) => 3,
+        dom::NodeData::Cdata(_) => 4,
+        dom::NodeData::Comment(_) => 8,
+        dom::NodeData::Document => 9,
+        dom::NodeData::DocumentFragment => 11,
+        dom::NodeData::ProcessingInstruction(_) => 7,
+        dom::NodeData::DocumentType(_) => 10,
+    }
+}
+
 /// `__nodeType(id) -> 1 | 3 | 8 | 9`
 pub(crate) fn prim_node_type(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let node = arg_node(scope, &args, 0);
     let state = host_state(scope);
     let ty = node
-        .map(|n| match &state.doc.borrow().get(n).data {
-            dom::NodeData::Element(_) => 1,
-            dom::NodeData::Text(_) => 3,
-            dom::NodeData::Cdata(_) => 4,
-            dom::NodeData::Comment(_) => 8,
-            dom::NodeData::Document => 9,
-            dom::NodeData::DocumentFragment => 11,
-            dom::NodeData::ProcessingInstruction(_) => 7,
-            dom::NodeData::DocumentType(_) => 10,
-        })
+        .map(|n| node_type(&state.doc.borrow().get(n).data))
         .unwrap_or(1);
     rv.set_int32(ty);
 }
@@ -2117,12 +2121,20 @@ pub(crate) fn set_fn(
     name: &str,
     cb: fn(&mut Ctx, NativeArgs, &mut NativeReturn),
 ) {
-    let host_context = crate::HostContext::current();
+    let global = scope.global_this();
+    if scope
+        .realm_resource_for_host::<HostContext>(&global)
+        .is_none()
+    {
+        scope.set_realm_resource_for_host(&global, Rc::new(HostContext::current()));
+    }
     let func = scope.new_native_fn(
         name,
         0,
         Rc::new(move |scope, _this, args| {
-            let _host = host_context.enter();
+            let _host = scope
+                .realm_resource_for_host::<HostContext>(&scope.global_this())
+                .map(|host| host.enter());
             let mut rv = NativeReturn::default();
             cb(scope, NativeArgs::new(args), &mut rv);
             rv.finish()
@@ -2135,20 +2147,48 @@ pub(crate) fn set_fn(
 
 /// Install the `__consoleLog` native sink. The JS `console` object (built in the bootstrap) calls
 /// it. On the no-DOM `Runtime::eval` path it is the only thing installed besides timers.
-pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) {
+pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<(), Value> {
     set_fn(scope, global, "__consoleLog", prim_console_log);
-    // A minimal `console` whose methods all funnel into `__consoleLog`. (The browser-env bootstrap
-    // does not touch console; this is the canonical one used everywhere.)
-    let src = r#"
-    (function () {
-      function log() { __consoleLog.apply(null, Array.prototype.slice.call(arguments)); }
-      globalThis.console = { log: log, info: log, warn: log, error: log, debug: log,
-        trace: log, dir: log, table: log, group: log, groupEnd: function(){}, groupCollapsed: log,
-        assert: function(c){ if(!c){ log.apply(null, Array.prototype.slice.call(arguments,1)); } },
-        count: function(){}, time: function(){}, timeEnd: function(){} };
-    })();
-    "#;
-    eval_internal(scope, src, "<console>");
+    let console = Value::Obj(scope.new_object());
+    let log = scope.member_get(global, "__consoleLog")?;
+    for method in [
+        "log",
+        "info",
+        "warn",
+        "error",
+        "debug",
+        "trace",
+        "dir",
+        "table",
+        "group",
+        "groupCollapsed",
+    ] {
+        scope.member_set(&console, method, log.clone())?;
+    }
+    for method in ["groupEnd", "count", "time", "timeEnd"] {
+        set_fn(scope, &console, method, |_, _, _| {});
+    }
+    let assert = scope.new_native_fn(
+        "assert",
+        1,
+        Rc::new(|scope, _, args| {
+            if !args
+                .first()
+                .is_some_and(|condition| condition.boolean_value(scope))
+            {
+                let mut rv = NativeReturn::default();
+                prim_console_log(
+                    scope,
+                    NativeArgs::new(args.get(1..).unwrap_or_default()),
+                    &mut rv,
+                );
+                return rv.finish();
+            }
+            Ok(Value::Undefined)
+        }),
+    );
+    scope.member_set(&console, "assert", assert)?;
+    scope.member_set(global, "console", console)
 }
 
 /// `__observersActive(bool)` — JS sets this true when the first `MutationObserver` is registered
@@ -2392,7 +2432,7 @@ fn prim_cached_node_ids(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeRetur
 }
 
 /// Install the node-id DOM primitives onto `globalThis`.
-pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
+pub(crate) fn install_wrapper_gc(scope: &mut Ctx, global: &Value) {
     let state = host_state(scope);
     scope.set_gc_groups_for_host(
         global,
@@ -2413,6 +2453,10 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
             groups.into_values().collect()
         }),
     );
+}
+
+pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
+    install_wrapper_gc(scope, global);
     set_fn(scope, global, "__cachedNode", prim_cached_node);
     set_fn(scope, global, "__collectionEntry", prim_collection_entry);
     set_fn(scope, global, "__cacheNode", prim_cache_node);

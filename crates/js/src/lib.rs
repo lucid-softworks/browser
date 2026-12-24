@@ -293,7 +293,8 @@ impl HostState {
             hit_regions: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
             applied_scroll: RefCell::default(),
-            rects_dom_version: Cell::new(0),
+            // Geometry is stale until the host seeds rectangles or a read forces layout.
+            rects_dom_version: Cell::new(u64::MAX),
             style_context_revision: Cell::new(0),
             used_insets: RefCell::new(HashMap::new()),
             grid_tracks: RefCell::default(),
@@ -346,18 +347,28 @@ mod eval_loop;
 mod forced_layout;
 mod host_context;
 mod iframe;
+mod messaging;
 pub use iframe::{FramePixels, FrameSnapshot};
 /// Optional allocator for binaries hosting allocation-heavy JS workloads.
 /// Libraries leave the process-wide choice to the executable.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
+mod aria;
+mod creation;
+mod interfaces;
 mod modules;
+mod navigation;
+mod node_properties;
 mod primitives;
 mod runtime;
+mod scripts;
 mod selector;
 mod session;
 mod style_query;
+mod svg_interfaces;
+mod timers;
 mod worker;
+mod wrappers;
 
 pub(crate) use dom_helpers::*;
 pub(crate) use eval_loop::*;
@@ -1095,6 +1106,57 @@ mod tests {
             session.repl_eval("log.join('|')").0,
             "queued|promise|press:"
         );
+    }
+
+    #[test]
+    fn prepared_navigation_binds_only_the_current_document() {
+        let host = HostContext::default();
+        let _guard = host.enter();
+        for (url, width, secure) in [
+            ("https://one.example/", 640, true),
+            ("http://two.example/", 900, false),
+        ] {
+            host.prepare_navigation();
+            set_device_metrics(width, 480, 1.5);
+            set_cross_origin_isolated(secure);
+            set_response_body_size(width as usize);
+            let (session, _, out) = Session::new(
+                html::parse("<title>Bound</title><body></body>"),
+                vec!["var before = typeof window.previous; window.previous = document;".into()],
+                Vec::new(),
+                HashMap::new(),
+                url,
+                Box::new(|_| None),
+                no_request(),
+                no_ws(),
+                noop_cookie_get(),
+                noop_cookie_set(),
+                None,
+            );
+            assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+            assert_eq!(session.repl_eval("[location.href,document.URL,document.documentElement.parentNode === document,document.body.ownerDocument === document,document.title,innerWidth,devicePixelRatio,isSecureContext,crossOriginIsolated,performance.getEntriesByType('navigation')[0].name,performance.getEntriesByType('navigation')[0].encodedBodySize,typeof __bindPage,before].join('|')").0,
+            format!("{url}|{url}|true|true|Bound|{width}|1.5|{secure}|{secure}|{url}|{width}|undefined|undefined"));
+        }
+    }
+
+    #[test]
+    fn interval_can_cancel_itself_and_enqueue_more_work() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            var id=setInterval(function(a,b) {
+                clearInterval(id);
+                console.log(a+b);
+                setTimeout("console.log('nested')", 0);
+                queueMicrotask(() => console.log("micro"));
+            }, 1, "first", " tick");
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        let log: Vec<_> = out.iter().flat_map(|o| o.console.clone()).collect();
+        assert_eq!(log, ["first tick", "micro", "nested"]);
     }
 
     #[test]
@@ -5239,6 +5301,63 @@ mod tests {
     }
 
     #[test]
+    fn native_document_factories_preserve_case_and_live_identity() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const ns = "http://www.w3.org/2000/svg";
+            const rect = document.createElementNS(ns,"s:rect");
+            rect.setAttribute("viewBox", "svg");
+            const parent = document.createElement("DIV");
+            const fragment = document.createDocumentFragment();
+            const nodes = parent.childNodes;
+            fragment.appendChild(rect);
+            const text = document.createTextNode("a😀");
+            fragment.appendChild(text);
+            parent.appendChild(fragment);
+            const count = text.length;
+            text.nodeValue = "changed";
+            document.title = "First";
+            document.title = "Next";
+            [parent.localName, parent.tagName, rect.prefix, rect.localName,
+             rect.getAttribute("viewBox"),rect.hasAttribute("viewbox"),
+             nodes === parent.childNodes, nodes.length, nodes[0] === rect, rect.ownerDocument === document, count,
+             nodes[1].data, document.title, document.querySelectorAll("title").length].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("div|DIV|s|rect|svg|false|true|2|true|true|3|changed|Next|1")
+        );
+    }
+
+    #[test]
+    fn fresh_svg_wrappers_keep_independent_lazy_properties_and_events() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            function rect() { return document.createElementNS('http://www.w3.org/2000/svg', 'rect'); }
+            var a = rect(), b = rect(), count = 0;
+            a.addEventListener('hit', () => count++);
+            a.dispatchEvent(new Event('hit'));
+            b.dispatchEvent(new Event('hit'));
+            a.style.color = 'red';
+            a.dataset.test = 'value';
+            a.classList.add('first');
+            [a instanceof SVGRectElement, count, a.style.color, a.getAttribute('data-test'),
+             a.classList === a.classList, b.classList.contains('first'), b.style === a.style,
+             b.dataset === a.dataset].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|1|red|value|true|false|false|false")
+        );
+    }
+
+    #[test]
     fn created_element_style_and_class_list_do_not_throw() {
         let out = env_eval(
             "https://example.com/",
@@ -8816,6 +8935,116 @@ mod tests {
             headers.to_lowercase().contains("x-www-form-urlencoded"),
             "content-type set: {headers}"
         );
+    }
+
+    #[test]
+    fn shared_event_methods_and_attribute_maps_keep_node_state_separate() {
+        let (_, out) = run_with_dom(
+            html::parse("<body>"),
+            vec![r#"
+                const a = document.createElement("canvas"), b = document.createElement("canvas");
+                const log = [];
+                a.addEventListener.call(b, "click", () => log.push("b"));
+                a.onclick = () => log.push("a");
+                b.click();
+                a.click();
+                a.setAttributeNS.call(b, "urn:test", "t:label", "label");
+                [a.getContext === b.getContext, a.addEventListener === b.addEventListener,
+                 b.onclick === null, log.join(""), a.attributes.length, b.attributes.length,
+                 b.getAttributeNodeNS("urn:test","label") === b.attributes[0]].join(",")
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true,true,true,ba,0,1,true"),
+            "{:?}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn shared_methods_use_the_receiver_and_live_tree() {
+        let (_, out) = run_with_dom(
+            html::parse("<body><div></div><div></div>"),
+            vec![r#"
+            const elements = document.getElementsByTagName("div");
+            const a = elements[0], b = elements[1];
+            a.append.call(b, "one", a);
+            a.insertAdjacentText("afterend","two");
+            const ok = [a.animate === b.animate, a.append === b.append && a.setAttribute === b.setAttribute,
+                !Object.hasOwn(b,"append"), b.firstElementChild === a,
+                a.nextSibling.data, a.previousSibling.data, b.childElementCount];
+            b.ariaLabel = "second";
+            a.ariaLabel = 42;
+            ok.push(a.getAttribute("aria-label"), b.ariaLabel);
+            a.ariaLabel = null;
+            a.remove();
+            ok.push(a.ariaLabel === null, a.parentNode === null, b.childElementCount,
+                CSSMediaRule.prototype instanceof CSSGroupingRule, CSSRule.MEDIA_RULE);
+            ok.join(",")
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true,true,true,true,two,one,1,42,second,true,true,0,true,4"),
+            "{:?}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn native_dom_wrappers_preserve_identity_and_svg_descriptors() {
+        let (_, out) = run_with_dom(
+            html::parse("<body><div></div><div id='second'></div>"),
+            vec![r#"
+                const list = document.getElementsByTagName("div");
+                const first = list[0], second = list[1];
+                const rect = document.createElementNS("http://www.w3.org/2000/svg", "s:rect");
+                const key = "SVG_LENGTHTYPE_PX";
+                const constants = [SVGLength, SVGLength.prototype].every(obj => {
+                    const d = Object.getOwnPropertyDescriptor(obj, key);
+                    return d.value === 5 && d.enumerable && !d.configurable && !d.writable;
+                });
+                [first instanceof HTMLDivElement, second === document.getElementById("second"),
+                 second.nodeName, second.constructor === HTMLDivElement,
+                 document.createTextNode("x").nodeName, document.createComment("x").nodeType,
+                 rect.tagName, rect.prefix, rect.localName, rect instanceof SVGRectElement,
+                 rect.getBBox().width,
+                 Object.getPrototypeOf(SVGRectElement) === SVGGeometryElement, constants].join(",")
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true,true,DIV,true,#text,8,s:rect,s,rect,true,0,true,true"),
+            "{:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn embedded_bootstrap_preserves_svg_interfaces_and_body_load_handlers() {
+        let doc =
+            html::parse(r#"<title>before</title><body onload="document.title='loaded'"></body>"#);
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            let ctor = SVGRectElement;
+            let rejected = false;
+            try { new ctor(); } catch (e) { rejected = e instanceof TypeError; }
+            [ctor.name, ctor.prototype.constructor === ctor, rejected].join(',')
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("SVGRectElement,true,true"));
+        let title = find_by_tag(&doc, doc.root(), "title").unwrap();
+        assert_eq!(text_content(&doc, title), "loaded");
     }
 
     #[test]

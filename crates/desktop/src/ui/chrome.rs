@@ -195,6 +195,7 @@ impl Chrome {
             self.control("console-toggle", &CONSOLE, true, |s, _| {
                 s.console_open = !s.console_open
             })
+            .help("Developer tools (F12)")
             .expanded(state.console_open)
             .fill(if state.console_open {
                 self.surface

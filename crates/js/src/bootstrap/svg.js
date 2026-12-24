@@ -1,14 +1,10 @@
-// SVG DOM support: the SVG* IDL interface constructors, animated-attribute reflection
-// (SVGAnimatedLength.baseVal/animVal tied to presentation attributes), and a SMIL animation
-// engine that computes animVal at the document's current animation time.
-//
-// This bootstrap runs after <browser-env>. The per-element decoration in browser_env.js calls
-// globalThis.__svgEnrich(el) for every element it wraps; here we act only on elements in the SVG
-// namespace, layering on the length reflections, the animation timeline controls (on the <svg>
-// root), and the animation-element APIs.
+// Rust installs the SVG interface hierarchy and maps nodes to prototypes.
+// This bundle adds animated attribute reflection, geometry and SMIL behavior.
 (function () {
   "use strict";
 
+  var __svgInterface = globalThis.__svgInterface;
+  delete globalThis.__svgInterface;
   var SVG_NS = "http://www.w3.org/2000/svg";
   var XLINK_NS = "http://www.w3.org/1999/xlink";
 
@@ -22,139 +18,11 @@
   globalThis.__svgClock = clock;
 
   // -------------------------------------------------------------------------------------------
-  // SVG* interface constructors. Minimal but real prototypes so `instanceof` and the interface
-  // constants work; instances are produced via Object.create(Ctor.prototype) by the factories below.
-  // -------------------------------------------------------------------------------------------
-  function ctor(name, statics) {
-    var fn = globalThis[name];
-    if (typeof fn !== "function") {
-      fn = new Function("return function " + name + "(){}")();
-      globalThis[name] = fn;
-    }
-    if (statics) { for (var k in statics) { if (statics.hasOwnProperty(k)) { fn[k] = statics[k]; fn.prototype[k] = statics[k]; } } }
-    return fn;
-  }
-
-  var SVGLength = ctor("SVGLength", {
-    SVG_LENGTHTYPE_UNKNOWN: 0, SVG_LENGTHTYPE_NUMBER: 1, SVG_LENGTHTYPE_PERCENTAGE: 2,
-    SVG_LENGTHTYPE_EMS: 3, SVG_LENGTHTYPE_EXS: 4, SVG_LENGTHTYPE_PX: 5, SVG_LENGTHTYPE_CM: 6,
-    SVG_LENGTHTYPE_MM: 7, SVG_LENGTHTYPE_IN: 8, SVG_LENGTHTYPE_PT: 9, SVG_LENGTHTYPE_PC: 10
-  });
-  var SVGAngle = ctor("SVGAngle", {
-    SVG_ANGLETYPE_UNKNOWN: 0, SVG_ANGLETYPE_UNSPECIFIED: 1, SVG_ANGLETYPE_DEG: 2,
-    SVG_ANGLETYPE_RAD: 3, SVG_ANGLETYPE_GRAD: 4
-  });
-  var SVGTransform = ctor("SVGTransform", {
-    SVG_TRANSFORM_UNKNOWN: 0, SVG_TRANSFORM_MATRIX: 1, SVG_TRANSFORM_TRANSLATE: 2,
-    SVG_TRANSFORM_SCALE: 3, SVG_TRANSFORM_ROTATE: 4, SVG_TRANSFORM_SKEWX: 5, SVG_TRANSFORM_SKEWY: 6
-  });
-  var SVGPreserveAspectRatio = ctor("SVGPreserveAspectRatio", {
-    SVG_PRESERVEASPECTRATIO_UNKNOWN: 0, SVG_PRESERVEASPECTRATIO_NONE: 1,
-    SVG_PRESERVEASPECTRATIO_XMINYMIN: 2, SVG_PRESERVEASPECTRATIO_XMIDYMIN: 3,
-    SVG_PRESERVEASPECTRATIO_XMAXYMIN: 4, SVG_PRESERVEASPECTRATIO_XMINYMID: 5,
-    SVG_PRESERVEASPECTRATIO_XMIDYMID: 6, SVG_PRESERVEASPECTRATIO_XMAXYMID: 7,
-    SVG_PRESERVEASPECTRATIO_XMINYMAX: 8, SVG_PRESERVEASPECTRATIO_XMIDYMAX: 9,
-    SVG_PRESERVEASPECTRATIO_XMAXYMAX: 10, SVG_MEETORSLICE_UNKNOWN: 0,
-    SVG_MEETORSLICE_MEET: 1, SVG_MEETORSLICE_SLICE: 2
-  });
-  ctor("SVGNumber"); ctor("SVGRect"); ctor("SVGPoint"); ctor("SVGMatrix");
-  ctor("SVGTransformList"); ctor("SVGPointList"); ctor("SVGLengthList"); ctor("SVGNumberList");
-  ctor("SVGStringList");
-  ctor("SVGAnimatedLength"); ctor("SVGAnimatedLengthList"); ctor("SVGAnimatedNumber");
-  ctor("SVGAnimatedNumberList"); ctor("SVGAnimatedInteger"); ctor("SVGAnimatedEnumeration");
-  ctor("SVGAnimatedBoolean"); ctor("SVGAnimatedString"); ctor("SVGAnimatedRect");
-  ctor("SVGAnimatedAngle"); ctor("SVGAnimatedPreserveAspectRatio");
-  ctor("SVGAnimatedTransformList");
-  var SVGUnitTypes = ctor("SVGUnitTypes", {
-    SVG_UNIT_TYPE_UNKNOWN: 0, SVG_UNIT_TYPE_USERSPACEONUSE: 1, SVG_UNIT_TYPE_OBJECTBOUNDINGBOX: 2
-  });
-  globalThis.SVGUnitTypes = SVGUnitTypes;
-
-  // -------------------------------------------------------------------------------------------
-  // Length parsing. Returns the value in user units (px), the specified number, and the unit type.
-  // -------------------------------------------------------------------------------------------
-  // SVG element interface hierarchy. browser-env already defines SVGElement / SVGGraphicsElement /
-  // SVGSVGElement; we extend it with the per-element interfaces so `instanceof SVGRectElement` etc.
-  // work. Each interface's prototype chains to its parent's prototype.
-  function subClass(name, parentName) {
-    var parent = globalThis[parentName];
-    var fn = globalThis[name];
-    if (typeof fn !== "function") { fn = new Function("return function " + name + "(){}")(); globalThis[name] = fn; }
-    if (parent && parent.prototype && Object.getPrototypeOf(fn.prototype) !== parent.prototype) {
-      Object.setPrototypeOf(fn.prototype, parent.prototype);
-      Object.setPrototypeOf(fn, parent);
-    }
-    return fn;
-  }
-  // Ensure the browser-env base interfaces chain correctly (SVGSVGElement must reach
-  // SVGGraphicsElement so the root <svg> inherits getBBox/transform/SVGTests members).
-  subClass("SVGElement", "Element");
-  subClass("SVGGraphicsElement", "SVGElement");
-  subClass("SVGSVGElement", "SVGGraphicsElement");
-  // SVG2 aliases the geometry value types to the CSSOM DOM types; chain our implementations so that
-  // `viewBox.baseVal instanceof DOMRect`, `createSVGMatrix() instanceof DOMMatrix`, etc. hold.
-  subClass("DOMRect", "DOMRectReadOnly");
-  subClass("DOMPoint", "DOMPointReadOnly");
-  subClass("DOMMatrix", "DOMMatrixReadOnly");
-  subClass("SVGRect", "DOMRect");
-  subClass("SVGPoint", "DOMPoint");
-  subClass("SVGMatrix", "DOMMatrix");
-  subClass("SVGGeometryElement", "SVGGraphicsElement");
-  subClass("SVGPathElement", "SVGGeometryElement");
-  subClass("SVGRectElement", "SVGGeometryElement");
-  subClass("SVGCircleElement", "SVGGeometryElement");
-  subClass("SVGEllipseElement", "SVGGeometryElement");
-  subClass("SVGLineElement", "SVGGeometryElement");
-  subClass("SVGPolylineElement", "SVGGeometryElement");
-  subClass("SVGPolygonElement", "SVGGeometryElement");
-  subClass("SVGGElement", "SVGGraphicsElement");
-  subClass("SVGDefsElement", "SVGGraphicsElement");
-  subClass("SVGImageElement", "SVGGraphicsElement");
-  subClass("SVGUseElement", "SVGGraphicsElement");
-  subClass("SVGSwitchElement", "SVGGraphicsElement");
-  subClass("SVGAElement", "SVGGraphicsElement");
-  subClass("SVGForeignObjectElement", "SVGGraphicsElement");
-  subClass("SVGTextContentElement", "SVGGraphicsElement");
-  subClass("SVGTextPositioningElement", "SVGTextContentElement");
-  subClass("SVGTextElement", "SVGTextPositioningElement");
-  subClass("SVGTSpanElement", "SVGTextPositioningElement");
-  subClass("SVGTextPathElement", "SVGTextContentElement");
-  subClass("SVGGradientElement", "SVGElement");
-  subClass("SVGLinearGradientElement", "SVGGradientElement");
-  subClass("SVGRadialGradientElement", "SVGGradientElement");
-  subClass("SVGStopElement", "SVGElement");
-  subClass("SVGPatternElement", "SVGElement");
-  subClass("SVGMarkerElement", "SVGElement");
-  (function () {
-    var C = { SVG_MARKERUNITS_UNKNOWN: 0, SVG_MARKERUNITS_USERSPACEONUSE: 1, SVG_MARKERUNITS_STROKEWIDTH: 2, SVG_MARKER_ORIENT_UNKNOWN: 0, SVG_MARKER_ORIENT_AUTO: 1, SVG_MARKER_ORIENT_ANGLE: 2, SVG_MARKER_ORIENT_AUTO_START_REVERSE: 3 };
-    for (var k in C) { if (C.hasOwnProperty(k)) { globalThis.SVGMarkerElement[k] = C[k]; globalThis.SVGMarkerElement.prototype[k] = C[k]; } }
-  })();
-  subClass("SVGClipPathElement", "SVGElement");
-  subClass("SVGMaskElement", "SVGElement");
-  subClass("SVGFilterElement", "SVGElement");
-  subClass("SVGSymbolElement", "SVGGraphicsElement");
-  subClass("SVGViewElement", "SVGElement");
-  subClass("SVGDescElement", "SVGElement");
-  subClass("SVGTitleElement", "SVGElement");
-  subClass("SVGMetadataElement", "SVGElement");
-  subClass("SVGStyleElement", "SVGElement");
-  subClass("SVGScriptElement", "SVGElement");
-  subClass("SVGAnimationElement", "SVGElement");
-  subClass("SVGAnimateElement", "SVGAnimationElement");
-  subClass("SVGSetElement", "SVGAnimationElement");
-  subClass("SVGAnimateTransformElement", "SVGAnimationElement");
-  subClass("SVGAnimateMotionElement", "SVGAnimationElement");
-  subClass("SVGAnimateColorElement", "SVGAnimationElement");
-  subClass("SVGMPathElement", "SVGElement");
-  // feImage etc. interfaces (minimal — for instanceof and ReferenceError avoidance).
-  ["SVGFEBlendElement", "SVGFEColorMatrixElement", "SVGFEComponentTransferElement", "SVGFECompositeElement",
-   "SVGFEConvolveMatrixElement", "SVGFEDiffuseLightingElement", "SVGFEDisplacementMapElement", "SVGFEDropShadowElement",
-   "SVGFEFloodElement", "SVGFEGaussianBlurElement", "SVGFEImageElement", "SVGFEMergeElement", "SVGFEMorphologyElement",
-   "SVGFEOffsetElement", "SVGFESpecularLightingElement", "SVGFETileElement", "SVGFETurbulenceElement"].forEach(function (n) { subClass(n, "SVGElement"); });
-  // SMIL TimeEvent (: Event), the <use> shadow root (: ShadowRoot) and ShadowAnimation (: Animation).
-  subClass("TimeEvent", "Event");
-  subClass("SVGUseElementShadowRoot", "ShadowRoot");
-  subClass("ShadowAnimation", typeof globalThis.Animation === "function" ? "Animation" : "Object");
+  // Rust has installed the interface hierarchy, constants and constructor links.
+  var SVG_IFACE_NAMES = globalThis.__svgInterfaceNames;
+  delete globalThis.__svgInterfaceNames;
+  var SVGLength = globalThis.SVGLength, SVGAngle = globalThis.SVGAngle;
+  var SVGTransform = globalThis.SVGTransform, SVGPreserveAspectRatio = globalThis.SVGPreserveAspectRatio;
   (function () {
     var T = globalThis.TimeEvent.prototype;
     Object.defineProperty(T, "view", { get: function () { return this.__view || null; }, enumerable: true, configurable: true });
@@ -162,34 +30,6 @@
     def(T, "initTimeEvent", function (typeArg) { this.__view = arguments[1] || null; this.__detail = arguments[2] | 0; });
     Object.defineProperty(globalThis.ShadowAnimation.prototype, "sourceAnimation", { get: function () { return this.__sourceAnimation || null; }, enumerable: true, configurable: true });
   })();
-
-  // Tag (lowercased local name) -> interface constructor name, used to set each element's prototype.
-  var TAG_IFACE = {
-    svg: "SVGSVGElement", g: "SVGGElement", defs: "SVGDefsElement", path: "SVGPathElement",
-    rect: "SVGRectElement", circle: "SVGCircleElement", ellipse: "SVGEllipseElement",
-    line: "SVGLineElement", polyline: "SVGPolylineElement", polygon: "SVGPolygonElement",
-    image: "SVGImageElement", use: "SVGUseElement", switch: "SVGSwitchElement", a: "SVGAElement",
-    foreignobject: "SVGForeignObjectElement", text: "SVGTextElement", tspan: "SVGTSpanElement",
-    textpath: "SVGTextPathElement", lineargradient: "SVGLinearGradientElement",
-    radialgradient: "SVGRadialGradientElement", stop: "SVGStopElement", pattern: "SVGPatternElement",
-    marker: "SVGMarkerElement", clippath: "SVGClipPathElement", mask: "SVGMaskElement",
-    filter: "SVGFilterElement", symbol: "SVGSymbolElement", view: "SVGViewElement",
-    desc: "SVGDescElement", title: "SVGTitleElement", metadata: "SVGMetadataElement",
-    style: "SVGStyleElement", script: "SVGScriptElement", animate: "SVGAnimateElement",
-    set: "SVGSetElement", animatetransform: "SVGAnimateTransformElement",
-    animatemotion: "SVGAnimateMotionElement", animatecolor: "SVGAnimateColorElement",
-    mpath: "SVGMPathElement", feimage: "SVGFEImageElement", feblend: "SVGFEBlendElement",
-    fegaussianblur: "SVGFEGaussianBlurElement", feflood: "SVGFEFloodElement", femerge: "SVGFEMergeElement",
-    fecolormatrix: "SVGFEColorMatrixElement", fecomposite: "SVGFECompositeElement",
-    feoffset: "SVGFEOffsetElement", feturbulence: "SVGFETurbulenceElement",
-    feconvolvematrix: "SVGFEConvolveMatrixElement", femorphology: "SVGFEMorphologyElement",
-    fedisplacementmap: "SVGFEDisplacementMapElement", fediffuselighting: "SVGFEDiffuseLightingElement",
-    fespecularlighting: "SVGFESpecularLightingElement", fedropshadow: "SVGFEDropShadowElement",
-    fetile: "SVGFETileElement", fecomponenttransfer: "SVGFEComponentTransferElement",
-    femergenode: "SVGFEMergeNodeElement", fefuncr: "SVGFEFuncRElement", fefuncg: "SVGFEFuncGElement",
-    fefuncb: "SVGFEFuncBElement", fefunca: "SVGFEFuncAElement", fepointlight: "SVGFEPointLightElement",
-    fespotlight: "SVGFESpotLightElement", fedistantlight: "SVGFEDistantLightElement"
-  };
 
   var UNIT_TYPE = { "": 1, "px": 5, "%": 2, "em": 3, "ex": 4, "cm": 6, "mm": 7, "in": 8, "pt": 9, "pc": 10 };
   function unitToPx(n, u) {
@@ -542,7 +382,7 @@
   }
 
   // SVGNumberList / SVGLengthList (live, read-only items) and their SVGAnimated* wrappers. `isNumber`
-  // picks the list/item interfaces, resolved through globalThis so it survives finalizeInterfaces.
+  // picks the list/item interfaces, resolved through the current global.
   function makeItemList(getVec, isNumber) {
     var L = Object.create(globalThis[isNumber ? "SVGNumberList" : "SVGLengthList"].prototype);
     L.__l = {
@@ -644,51 +484,6 @@
     marker: [["markerUnits", { userSpaceOnUse: 1, strokeWidth: 2 }, "strokeWidth"]]
   };
   var LENGTHADJUST_MAP = { spacing: 1, spacingAndGlyphs: 2 };
-  // Interface constants for the enumerated properties.
-  var ENUM_CONSTS = {
-    SVGFEColorMatrixElement: { SVG_FECOLORMATRIX_TYPE_UNKNOWN: 0, SVG_FECOLORMATRIX_TYPE_MATRIX: 1, SVG_FECOLORMATRIX_TYPE_SATURATE: 2, SVG_FECOLORMATRIX_TYPE_HUEROTATE: 3, SVG_FECOLORMATRIX_TYPE_LUMINANCETOALPHA: 4 },
-    SVGFECompositeElement: { SVG_FECOMPOSITE_OPERATOR_UNKNOWN: 0, SVG_FECOMPOSITE_OPERATOR_OVER: 1, SVG_FECOMPOSITE_OPERATOR_IN: 2, SVG_FECOMPOSITE_OPERATOR_OUT: 3, SVG_FECOMPOSITE_OPERATOR_ATOP: 4, SVG_FECOMPOSITE_OPERATOR_XOR: 5, SVG_FECOMPOSITE_OPERATOR_ARITHMETIC: 6 },
-    SVGFEConvolveMatrixElement: { SVG_EDGEMODE_UNKNOWN: 0, SVG_EDGEMODE_DUPLICATE: 1, SVG_EDGEMODE_WRAP: 2, SVG_EDGEMODE_NONE: 3 },
-    SVGFEDisplacementMapElement: { SVG_CHANNEL_UNKNOWN: 0, SVG_CHANNEL_R: 1, SVG_CHANNEL_G: 2, SVG_CHANNEL_B: 3, SVG_CHANNEL_A: 4 },
-    SVGFEMorphologyElement: { SVG_MORPHOLOGY_OPERATOR_UNKNOWN: 0, SVG_MORPHOLOGY_OPERATOR_ERODE: 1, SVG_MORPHOLOGY_OPERATOR_DILATE: 2 },
-    SVGFETurbulenceElement: { SVG_TURBULENCE_TYPE_UNKNOWN: 0, SVG_TURBULENCE_TYPE_FRACTALNOISE: 1, SVG_TURBULENCE_TYPE_TURBULENCE: 2, SVG_STITCHTYPE_UNKNOWN: 0, SVG_STITCHTYPE_STITCH: 1, SVG_STITCHTYPE_NOSTITCH: 2 },
-    SVGGradientElement: { SVG_SPREADMETHOD_UNKNOWN: 0, SVG_SPREADMETHOD_PAD: 1, SVG_SPREADMETHOD_REFLECT: 2, SVG_SPREADMETHOD_REPEAT: 3 },
-    SVGComponentTransferFunctionElement: { SVG_FECOMPONENTTRANSFER_TYPE_UNKNOWN: 0, SVG_FECOMPONENTTRANSFER_TYPE_IDENTITY: 1, SVG_FECOMPONENTTRANSFER_TYPE_TABLE: 2, SVG_FECOMPONENTTRANSFER_TYPE_DISCRETE: 3, SVG_FECOMPONENTTRANSFER_TYPE_LINEAR: 4, SVG_FECOMPONENTTRANSFER_TYPE_GAMMA: 5 },
-    SVGTextPathElement: { TEXTPATH_METHODTYPE_UNKNOWN: 0, TEXTPATH_METHODTYPE_ALIGN: 1, TEXTPATH_METHODTYPE_STRETCH: 2, TEXTPATH_SPACINGTYPE_UNKNOWN: 0, TEXTPATH_SPACINGTYPE_AUTO: 1, TEXTPATH_SPACINGTYPE_EXACT: 2 },
-    SVGTextContentElement: { LENGTHADJUST_UNKNOWN: 0, LENGTHADJUST_SPACING: 1, LENGTHADJUST_SPACINGANDGLYPHS: 2 }
-  };
-  (function () {
-    for (var iface in ENUM_CONSTS) {
-      if (!ENUM_CONSTS.hasOwnProperty(iface)) { continue; }
-      var ctor = globalThis[iface];
-      if (typeof ctor !== "function") { continue; }
-      var cs = ENUM_CONSTS[iface];
-      for (var key in cs) { if (cs.hasOwnProperty(key)) { ctor[key] = cs[key]; ctor.prototype[key] = cs[key]; } }
-    }
-    // Constructors for the fe* light/func and other interfaces referenced by name in tests.
-    ["SVGComponentTransferFunctionElement", "SVGFEFuncRElement", "SVGFEFuncGElement", "SVGFEFuncBElement", "SVGFEFuncAElement", "SVGFEPointLightElement", "SVGFESpotLightElement", "SVGFEDistantLightElement", "SVGFEMergeNodeElement", "SVGFETileElement", "SVGFEFloodElement", "SVGFEDropShadowElement"].forEach(function (n) { if (typeof globalThis[n] !== "function") { globalThis[n] = new Function("return function " + n + "(){}")(); } });
-    // The component-transfer constants live on SVGComponentTransferFunctionElement (created above).
-    (function () { var c = globalThis.SVGComponentTransferFunctionElement, cs = ENUM_CONSTS.SVGComponentTransferFunctionElement; if (c && cs) { for (var k in cs) { if (cs.hasOwnProperty(k)) { c[k] = cs[k]; c.prototype[k] = cs[k]; } } } })();
-  })();
-
-  // -------------------------------------------------------------------------------------------
-  // Per-element decoration entry point (called by browser_env's enrichElement).
-  // -------------------------------------------------------------------------------------------
-  function svgEnrich(el) {
-    if (!el || el.namespaceURI !== SVG_NS) { return; }
-    var ln = "";
-    try { ln = (el.localName || el.tagName || "").toLowerCase(); } catch (e) {}
-    def(el, "__localName", ln);
-
-    // Set the specific SVG element interface prototype (so `instanceof SVGRectElement` works); its
-    // chain ends at SVGElement.prototype set by browser-env's applyNodePrototype. All reflected IDL
-    // members live on the interface prototypes (see installSvgProtos), inherited from here.
-    var ifaceName = TAG_IFACE[ln];
-    if (ifaceName) {
-      try { if (Object.getPrototypeOf(el) !== globalThis[ifaceName].prototype) { Object.setPrototypeOf(el, globalThis[ifaceName].prototype); } } catch (e) {}
-    }
-  }
-  // -------------------------------------------------------------------------------------------
   // transform / SVGAnimatedTransformList + animateTransform.
   // -------------------------------------------------------------------------------------------
   function transformMatrix(type, v) {
@@ -871,7 +666,7 @@
     // Scalar length attributes per element interface (reuse the per-tag tables).
     for (var tag in LEN_ATTRS) {
       if (!LEN_ATTRS.hasOwnProperty(tag)) { continue; }
-      var ifn = TAG_IFACE[tag]; if (!ifn) { continue; }
+      var ifn = __svgInterface(tag); if (!ifn) { continue; }
       (function (proto, tg) {
         LEN_ATTRS[tg].forEach(function (a) { accProto(proto, a, function (el) { return makeAnimatedLength(el, a, LEN_DEFAULTS[tg + "." + a]); }); });
       })(G[ifn].prototype, tag);
@@ -879,7 +674,7 @@
     // Enumerated attributes per element interface.
     for (var etag in ENUM_PROPS) {
       if (!ENUM_PROPS.hasOwnProperty(etag)) { continue; }
-      var eifn = TAG_IFACE[etag]; if (!eifn) { continue; }
+      var eifn = __svgInterface(etag); if (!eifn) { continue; }
       (function (proto, specs) {
         specs.forEach(function (s) { accProto(proto, s[0], function (el) { return makeEnumProp(el, s[0], s[1], s[2]); }); });
       })(G[eifn].prototype, ENUM_PROPS[etag]);
@@ -1072,33 +867,6 @@
     Object.defineProperty(proto, "currentTranslate", { get: function () { return this.__curTrans || (this.__curTrans = makePoint(0, 0)); }, enumerable: true, configurable: true });
   }
 
-  // All SVG interface object names, so the finalize pass can give each the required interface-object
-  // semantics (throw when called, locked `prototype`, `prototype.constructor`, parent-interface chain).
-  var SVG_IFACE_NAMES = [
-    "SVGLength", "SVGAngle", "SVGTransform", "SVGPreserveAspectRatio", "SVGNumber",
-    "SVGTransformList", "SVGPointList", "SVGLengthList", "SVGNumberList", "SVGStringList",
-    "SVGAnimatedLength", "SVGAnimatedLengthList", "SVGAnimatedNumber", "SVGAnimatedNumberList",
-    "SVGAnimatedInteger", "SVGAnimatedEnumeration", "SVGAnimatedBoolean", "SVGAnimatedString",
-    "SVGAnimatedRect", "SVGAnimatedAngle", "SVGAnimatedPreserveAspectRatio", "SVGAnimatedTransformList",
-    "SVGUnitTypes", "SVGElement", "SVGGraphicsElement", "SVGSVGElement", "SVGGeometryElement",
-    "SVGPathElement", "SVGRectElement", "SVGCircleElement", "SVGEllipseElement", "SVGLineElement",
-    "SVGPolylineElement", "SVGPolygonElement", "SVGGElement", "SVGDefsElement", "SVGImageElement",
-    "SVGUseElement", "SVGSwitchElement", "SVGAElement", "SVGForeignObjectElement", "SVGTextContentElement",
-    "SVGTextPositioningElement", "SVGTextElement", "SVGTSpanElement", "SVGTextPathElement",
-    "SVGGradientElement", "SVGLinearGradientElement", "SVGRadialGradientElement", "SVGStopElement",
-    "SVGPatternElement", "SVGMarkerElement", "SVGClipPathElement", "SVGMaskElement", "SVGFilterElement",
-    "SVGSymbolElement", "SVGViewElement", "SVGDescElement", "SVGTitleElement", "SVGMetadataElement",
-    "SVGStyleElement", "SVGScriptElement", "SVGAnimationElement", "SVGAnimateElement", "SVGSetElement",
-    "SVGAnimateTransformElement", "SVGAnimateMotionElement", "SVGMPathElement",
-    "SVGFEBlendElement", "SVGFEColorMatrixElement", "SVGFEComponentTransferElement", "SVGFECompositeElement",
-    "SVGFEConvolveMatrixElement", "SVGFEDiffuseLightingElement", "SVGFEDisplacementMapElement",
-    "SVGFEDropShadowElement", "SVGFEFloodElement", "SVGFEGaussianBlurElement", "SVGFEImageElement",
-    "SVGFEMergeElement", "SVGFEMorphologyElement", "SVGFEOffsetElement", "SVGFESpecularLightingElement",
-    "SVGFETileElement", "SVGFETurbulenceElement", "SVGComponentTransferFunctionElement",
-    "SVGFEFuncRElement", "SVGFEFuncGElement", "SVGFEFuncBElement", "SVGFEFuncAElement",
-    "SVGFEPointLightElement", "SVGFESpotLightElement", "SVGFEDistantLightElement", "SVGFEMergeNodeElement",
-    "TimeEvent", "SVGUseElementShadowRoot", "ShadowAnimation"
-  ];
   // Members of the SVG value / SVGAnimated* types live on their PROTOTYPES, reading per-instance state
   // from `__`-prefixed backing slots (which idlharness ignores). Run once at bootstrap.
   function installValueProtos() {
@@ -1181,39 +949,6 @@
     });
   }
 
-  // Give every SVG interface object the WebIDL interface-object semantics idlharness checks: calling
-  // it (with or without `new`) throws TypeError, `prototype` is non-writable/-enumerable/-configurable
-  // with `constructor` pointing back, and the object's [[Prototype]] is its parent interface object.
-  function finalizeInterfaces() {
-    var parentOf = {};
-    SVG_IFACE_NAMES.forEach(function (n) { var f = globalThis[n]; if (typeof f === "function") { var p = Object.getPrototypeOf(f); parentOf[n] = (typeof p === "function") ? p.name : null; } });
-    var rebuilt = {};
-    SVG_IFACE_NAMES.forEach(function (n) {
-      var old = globalThis[n]; if (typeof old !== "function") { return; }
-      var proto = old.prototype;
-      var fn = new Function('return function ' + n + '(){ throw new TypeError("Illegal constructor"); }')();
-      // Statics are all WebIDL constants: enumerable, but non-writable / non-configurable, on both the
-      // interface object and its prototype.
-      Object.getOwnPropertyNames(old).forEach(function (k) {
-        if (k === "length" || k === "name" || k === "prototype" || k === "arguments" || k === "caller") { return; }
-        var d = { value: old[k], writable: false, enumerable: true, configurable: false };
-        try { Object.defineProperty(fn, k, d); } catch (e) {}
-        try { Object.defineProperty(proto, k, { value: old[k], writable: false, enumerable: true, configurable: false }); } catch (e) {}
-      });
-      fn.prototype = proto;
-      Object.defineProperty(proto, "constructor", { value: fn, writable: true, enumerable: false, configurable: true });
-      Object.defineProperty(globalThis, n, { value: fn, writable: true, enumerable: false, configurable: true });
-      rebuilt[n] = fn;
-    });
-    SVG_IFACE_NAMES.forEach(function (n) {
-      var fn = globalThis[n]; if (typeof fn !== "function") { return; }
-      var pn = parentOf[n];
-      var parent = pn ? (rebuilt[pn] || globalThis[pn]) : null;
-      if (parent) { try { Object.setPrototypeOf(fn, parent); } catch (e) {} }
-      try { Object.defineProperty(fn, "prototype", { writable: false, enumerable: false, configurable: false }); } catch (e) {}
-    });
-  }
-
   // Apply the per-member WebIDL semantics idlharness checks across every SVG interface prototype:
   // members are enumerable; accessor/operation functions carry their proper name and length; and each
   // throws a TypeError when invoked on the bare interface prototype (the brand check). The prototype
@@ -1226,7 +961,6 @@
     SVG_IFACE_NAMES.forEach(function (n) {
       var C = globalThis[n]; if (typeof C !== "function") { return; }
       var proto = C.prototype;
-      try { Object.defineProperty(proto, Symbol.toStringTag, { value: n, writable: false, enumerable: false, configurable: true }); } catch (e) {}
       Object.getOwnPropertyNames(proto).forEach(function (k) {
         if (k === "constructor" || k.indexOf("__") === 0) { return; }
         var d = Object.getOwnPropertyDescriptor(proto, k); if (!d || !d.configurable) { return; }
@@ -1966,9 +1700,5 @@
   installValueProtos();
   installGeometryProtos();
   installSvgProtos();
-  finalizeInterfaces();
   enumerateProtoMembers();
-  // ShadowAnimation has a 2-argument constructor; restore its length after the finalize rebuild.
-  try { Object.defineProperty(globalThis.ShadowAnimation, "length", { value: 2, configurable: true }); } catch (e) {}
-  globalThis.__svgEnrich = svgEnrich;
 })();

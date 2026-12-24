@@ -440,3 +440,42 @@ fn start_controls_fit_the_minimum_desktop_window() {
         }
     }
 }
+
+#[test]
+fn network_panel_filters_selects_and_isolates_tabs_and_reloads() {
+    let mut runtime = runtime(1.0);
+    let page = Page::new();
+    navigate(&mut runtime, &page);
+    let first = runtime.state.tabs[0].id;
+    key(&mut runtime, Key::Function(12));
+    click(&mut runtime, "tools-network");
+    click(&mut runtime, "request-0");
+    assert!(runtime.find("network-details").is_some());
+    click(&mut runtime, "network-response");
+    let body = runtime
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("response-body"))
+        .unwrap()
+        .text
+        .unwrap();
+    assert!(body.contains("<title>Portable input fixture</title>"));
+    click(&mut runtime, "network-headers");
+    assert!(runtime.find("response-body").is_none());
+    click(&mut runtime, "network-filter");
+    runtime.paste("no such request");
+    settle(&mut runtime);
+    assert!(runtime.find("request-0").is_none());
+    assert!(runtime.find("network-details").is_none());
+    click(&mut runtime, "new-tab");
+    assert!(runtime.find("request-0").is_some());
+    click(&mut runtime, "network-clear");
+    assert!(runtime.find("request-0").is_none());
+    runtime.state.send(Command::Reload);
+    settle(&mut runtime);
+    assert!(runtime.find("request-0").is_some());
+    click(&mut runtime, &format!("activate-{first}"));
+    assert!(runtime.find("request-0").is_none());
+    click(&mut runtime, "tools-console");
+    assert!(runtime.find("console-input").is_some());
+}

@@ -1,0 +1,258 @@
+//! Live properties shared by arena-backed elements. Call into the current
+//! realm for operations with script-visible hooks (ranges, scripts, frames).
+use super::*;
+
+fn call(ctx: &mut Ctx, key: &str, args: &[Value]) -> Result<Value, Value> {
+    let global = ctx.global_this();
+    let f = ctx.member_get(&global, key)?;
+    ctx.invoke(f, Value::Undefined, args)
+}
+
+fn connected(ctx: &mut Ctx, id: dom::NodeId) -> Result<Value, Value> {
+    let state = host_state(ctx);
+    let mut current = Some(id);
+    // A facade getter may reparent nodes while the chain is being walked.
+    let count = state.doc.borrow().len();
+    for _ in 0..count {
+        let Some(n) = current else { break };
+        if matches!(state.doc.borrow().get(n).data, dom::NodeData::Document) {
+            return Ok(Value::Bool(true));
+        }
+        // Lightweight frame documents attach a facade to the detached root.
+        let wrapper = state
+            .node_wrappers
+            .borrow()
+            .get(&n)
+            .and_then(|v| v.upgrade());
+        if let Some(obj) = wrapper {
+            let frame = ctx.member_get(&obj, "__frameDoc")?;
+            if frame.as_obj().is_some()
+                && ctx.member_get(&frame, "nodeType")?.as_num_opt() == Some(9.)
+            {
+                return Ok(Value::Bool(true));
+            }
+        }
+        current = state.doc.borrow().get(n).parent;
+    }
+    Ok(Value::Bool(false))
+}
+
+fn children(ctx: &mut Ctx, obj: Value, id: dom::NodeId, elements: bool) -> Result<Value, Value> {
+    let key = if elements {
+        "__childrenList"
+    } else {
+        "__childNodesList"
+    };
+    let cached = ctx.member_get(&obj, key)?;
+    if cached.as_obj().is_some() {
+        return Ok(cached);
+    }
+    let resolve = ctx.new_native_fn(
+        "resolveChildren",
+        0,
+        Rc::new(move |ctx, _, _| {
+            // Release the arena borrow before wrapping children. Enrichment can run script.
+            let state = host_state(ctx);
+            let ids = {
+                let doc = state.doc.borrow();
+                doc.get(id)
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|n| !elements || matches!(doc.get(*n).data, dom::NodeData::Element(_)))
+                    .collect::<Vec<_>>()
+            };
+            let mut items = Vec::with_capacity(ids.len());
+            for n in ids {
+                items.push(call(ctx, "__nodeFor", &[Value::Num(n.0 as f64)])?);
+            }
+            Ok(ctx.make_array(items))
+        }),
+    );
+    let list = call(
+        ctx,
+        if elements {
+            "__makeHTMLCollection"
+        } else {
+            "__makeNodeList"
+        },
+        &[resolve, Value::Bool(true)],
+    )?;
+    wrappers::hidden(ctx, &obj, key, list.clone())?;
+    Ok(list)
+}
+
+pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
+    for name in [
+        "ownerDocument",
+        "baseURI",
+        "isConnected",
+        "data",
+        "length",
+        "nodeValue",
+        "id",
+        "className",
+        "innerHTML",
+        "outerHTML",
+        "innerText",
+        "outerText",
+        "children",
+        "childNodes",
+    ] {
+        if element && matches!(name, "data" | "length") {
+            continue;
+        }
+        let get = ctx.new_native_fn(
+            &format!("get {name}"),
+            0,
+            Rc::new(move |ctx, obj, _| {
+                let number = ctx.member_get(&obj, "__node")?;
+                let id = wrappers::node_id(ctx, &number)
+                    .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                if element
+                    && !matches!(
+                        host_state(ctx).doc.borrow().get(id).data,
+                        dom::NodeData::Element(_)
+                    )
+                {
+                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                }
+                match name {
+                    "ownerDocument" => {
+                        let global = ctx.global_this();
+                        let resolve = ctx.member_get(&global, "__ownerDocumentOf")?;
+                        if resolve.is_callable() {
+                            ctx.invoke(resolve, Value::Undefined, &[obj])
+                        } else {
+                            ctx.member_get(&global, "document")
+                        }
+                    }
+                    "baseURI" => {
+                        let mut owner = ctx.member_get(&obj, "ownerDocument")?;
+                        if owner.as_obj().is_none() {
+                            owner = ctx.member_get(&ctx.global_this(), "document")?;
+                        }
+                        let uri = ctx.member_get(&owner, "baseURI")?;
+                        Ok(if matches!(uri, Value::Null | Value::Undefined) {
+                            Value::str("about:blank")
+                        } else {
+                            Value::from_string(ctx.coerce_string(&uri)?.to_string())
+                        })
+                    }
+                    "isConnected" => connected(ctx, id),
+                    "children" | "childNodes" => children(ctx, obj, id, name == "children"),
+                    "data" => call(ctx, "__textContent", &[number]),
+                    "length" => {
+                        let text = call(ctx, "__textContent", &[number])?;
+                        ctx.member_get(&text, "length")
+                    }
+                    "nodeValue"
+                        if matches!(
+                            node_type(&host_state(ctx).doc.borrow().get(id).data),
+                            3 | 4 | 7 | 8
+                        ) =>
+                    {
+                        call(ctx, "__textContent", &[number])
+                    }
+                    "nodeValue" => Ok(Value::Null),
+                    "id" | "className" => {
+                        let field = if name == "id" { "id" } else { "class" };
+                        let val = call(ctx, "__getAttr", &[number, Value::str(field)])?;
+                        Ok(if matches!(val, Value::Null | Value::Undefined) {
+                            Value::str("")
+                        } else {
+                            val
+                        })
+                    }
+                    "innerHTML" => call(ctx, "__innerHTML", &[number]),
+                    "outerHTML" => call(ctx, "__outerHTML", &[number]),
+                    _ => call(ctx, "__innerText", &[number]),
+                }
+            }),
+        );
+        let set = matches!(
+            name,
+            "id" | "className" | "innerHTML" | "innerText" | "outerText" | "nodeValue" | "data"
+        )
+        .then(|| {
+            ctx.new_native_fn(
+                &format!("set {name}"),
+                1,
+                Rc::new(move |ctx, obj, args| {
+                    let n = ctx.member_get(&obj, "__node")?;
+                    let arg = args.first().unwrap_or(&Value::Undefined);
+                    let empty = match name {
+                        "innerHTML" | "nodeValue" => matches!(arg, Value::Null | Value::Undefined),
+                        "data" | "innerText" | "outerText" => matches!(arg, Value::Null),
+                        _ => false,
+                    };
+                    let value = if empty {
+                        Value::str("")
+                    } else {
+                        Value::from_string(ctx.coerce_string(arg)?.to_string())
+                    };
+                    match name {
+                        "id" | "className" => {
+                            call(
+                                ctx,
+                                "__setAttr",
+                                &[
+                                    n,
+                                    Value::str(if name == "id" { "id" } else { "class" }),
+                                    value,
+                                ],
+                            )?;
+                        }
+                        "innerHTML" => {
+                            call(ctx, "__setInnerHTML", &[n.clone(), value])?;
+                            let hook = ctx.member_get(&ctx.global_this(), "__scriptMarkInert")?;
+                            if hook.is_callable() {
+                                ctx.invoke(hook, Value::Undefined, &[n])?;
+                            }
+                        }
+                        "outerText" => {
+                            if !call(ctx, "__setOuterText", &[n, value])?.boolean_value(ctx) {
+                                let ctor = ctx.member_get(&ctx.global_this(), "DOMException")?;
+                                return Err(ctx.construct_value(
+                                    ctor,
+                                    &[
+                                        Value::str("The object can not be modified."),
+                                        Value::str("NoModificationAllowedError"),
+                                    ],
+                                )?);
+                            }
+                        }
+                        "innerText" => {
+                            call(ctx, "__setInnerText", &[n, value])?;
+                        }
+                        _ => {
+                            let id = wrappers::node_id(ctx, &n)
+                                .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                            if name == "data"
+                                || matches!(
+                                    node_type(&host_state(ctx).doc.borrow().get(id).data),
+                                    3 | 4 | 7 | 8
+                                )
+                            {
+                                let old = call(ctx, "__textContent", std::slice::from_ref(&n))?;
+                                let len = ctx.member_get(&old, "length")?;
+                                let replace = ctx
+                                    .realm_value_for_host(&ctx.global_this(), "browser.replaceData")
+                                    .expect("character data helper");
+                                ctx.invoke(
+                                    replace,
+                                    Value::Undefined,
+                                    &[n, Value::Num(0.), len, value],
+                                )?;
+                            } else {
+                                call(ctx, "__setTextContent", &[n, value])?;
+                            }
+                        }
+                    }
+                    Ok(Value::Undefined)
+                }),
+            )
+        });
+        ctx.define_accessor_value(proto, name, Some(get), set, true);
+    }
+}

@@ -44,7 +44,9 @@ pub enum StyleSource {
 /// transport error (→ `fetch` rejects with `TypeError`). Runs on the JS worker thread; blocking is
 /// fine there.
 pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
-    std::sync::Arc::new(|method: &str, url: &str, body: &[u8], headers_json: &str| {
+    let observer = net::NetworkObserver::current();
+    std::sync::Arc::new(move |method, url, body, headers_json| {
+        let _scope = observer.enter();
         if url
             .get(..5)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
@@ -969,7 +971,9 @@ pub(crate) fn refresh_images(
             let handles: Vec<_> = chunks
                 .into_iter()
                 .map(|chunk| {
+                    let observer = net::NetworkObserver::current();
                     s.spawn(move || {
+                        let _scope = observer.enter();
                         chunk
                             .into_iter()
                             .map(|(node, url, is_object)| {

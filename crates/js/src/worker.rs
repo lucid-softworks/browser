@@ -12,9 +12,117 @@ use crate::{
     WsEvent,
 };
 
-/// JS overlay turning a freshly browser-env'd context into a DedicatedWorkerGlobalScope, then
-/// fetching + running the worker's top-level script. Runs in the worker context.
+/// Lumen needs top-level lexical bindings for the browser helpers shared with workers.
 const WORKER_ENV_BOOTSTRAP: &str = include_str!("bootstrap/worker_env.js");
+
+fn install_scope(ctx: &mut Ctx, href: &Value) -> Result<(), Value> {
+    let g = ctx.global_this();
+    let interfaces = crate::wrappers::Interfaces::new(ctx)?;
+    let symbol = ctx.member_get(&g, "Symbol")?;
+    let instance = ctx.member_get(&symbol, "hasInstance")?;
+    let define = ctx
+        .realm_value_for_host(&g, "browser.defineProperty")
+        .expect("wrapper intrinsics");
+    for name in ["WorkerGlobalScope", "DedicatedWorkerGlobalScope"] {
+        let ctor = ctx.new_native_fn(name, 0, Rc::new(|_, _, _| Ok(Value::Undefined)));
+        let check = ctx.new_native_fn(
+            "[Symbol.hasInstance]",
+            1,
+            Rc::new(|ctx, _, args| {
+                Ok(Value::Bool(
+                    args.first().and_then(|v| ctx.object_addr(v))
+                        == ctx.object_addr(&ctx.global_this()),
+                ))
+            }),
+        );
+        let descriptor = ctx.new_object_with_proto(&Value::Null);
+        ctx.member_set(&descriptor, "value", check)?;
+        ctx.invoke(
+            define.clone(),
+            Value::Undefined,
+            &[ctor.clone(), instance.clone(), descriptor],
+        )?;
+        interfaces.builtin(ctx, &g, name, ctor)?;
+    }
+    let url = ctx.member_get(&g, "URL")?;
+    if let Ok(parsed) = ctx.construct_value(url, std::slice::from_ref(href)) {
+        let location = Value::Obj(ctx.new_object());
+        for key in [
+            "href", "protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin",
+        ] {
+            let component = ctx.member_get(&parsed, key)?.to_rust_string_lossy(ctx);
+            let getter = ctx.new_native_fn(
+                &format!("get {key}"),
+                0,
+                Rc::new(move |ctx, _, _| Ok(js_str(ctx, &component))),
+            );
+            ctx.define_accessor_value(&location, key, Some(getter), None, true);
+        }
+        let address = ctx.member_get(&parsed, "href")?.to_rust_string_lossy(ctx);
+        let stringify = ctx.new_native_fn(
+            "toString",
+            0,
+            Rc::new(move |ctx, _, _| Ok(js_str(ctx, &address))),
+        );
+        ctx.member_set(&location, "toString", stringify)?;
+        interfaces.builtin(ctx, &g, "location", location)?;
+    }
+    if !matches!(ctx.member_get(&g, "name")?, Value::Str(_)) {
+        ctx.member_set(&g, "name", Value::str(""))?;
+    }
+    for key in ["onmessage", "onmessageerror", "onerror"] {
+        ctx.member_set(&g, key, Value::Null)?;
+    }
+    ctx.set_realm_value_for_host(&g, "browser.workerBase", href.clone());
+    let import = ctx.new_native_fn("importScripts", 0, Rc::new(import_scripts));
+    ctx.member_set(&g, "importScripts", import)
+}
+
+fn network_error(ctx: &mut Ctx, reason: &str) -> Result<Value, Value> {
+    let ctor = ctx.member_get(&ctx.global_this(), "DOMException")?;
+    let message = format!("Failed to execute 'importScripts' on 'WorkerGlobalScope': {reason}");
+    Err(ctx.construct_value(ctor, &[Value::str(message), Value::str("NetworkError")])?)
+}
+
+fn import_scripts(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let global = ctx.global_this();
+    let base = ctx
+        .realm_value_for_host(&global, "browser.workerBase")
+        .expect("worker base");
+    for raw in args {
+        let url = ctx.member_get(&global, "URL")?;
+        let parsed = ctx.construct_value(url, &[raw.clone(), base.clone()])?;
+        let href = ctx.member_get(&parsed, "href")?;
+        let address = href.to_rust_string_lossy(ctx);
+        let Some(env) = (host_state(ctx).request_fetcher)("GET", &address, b"", "{}") else {
+            return network_error(ctx, &format!("could not load {address}"));
+        };
+        let json = ctx.member_get(&global, "JSON")?;
+        let parse = ctx.member_get(&json, "parse")?;
+        let envelope = js_str(ctx, &env);
+        let Ok(response) = ctx.invoke(parse, json, &[envelope]) else {
+            return network_error(ctx, &format!("bad response for {address}"));
+        };
+        if !ctx.member_get(&response, "ok")?.boolean_value(ctx) {
+            let status = ctx
+                .member_get(&response, "status")?
+                .to_rust_string_lossy(ctx);
+            return network_error(ctx, &format!("HTTP {status} for {address}"));
+        }
+        let body = ctx.member_get(&response, "body")?;
+        let body = if body.boolean_value(ctx) {
+            body
+        } else {
+            Value::str("")
+        };
+        prim_run_worker_script(
+            ctx,
+            NativeArgs::new(&[body, href]),
+            &mut NativeReturn::default(),
+        );
+    }
+    Ok(Value::Undefined)
+}
 
 /// One live worker: its own realm. The interpreter registers a `HostState` per global and
 /// keeps the worker global alive for the whole worker lifetime. `fetch_rx`/`ws_evt_rx` are the
@@ -150,15 +258,20 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         if install_browser_environment(cscope, &script_url).is_err() {
             return false;
         }
-        let g = cscope.global_this();
-        let _ = cscope.member_set(&g, "__workerId", Value::Num(id as f64));
-        let script_url_value = js_str(cscope, &script_url);
-        let _ = cscope.member_set(&g, "__workerScriptURL", script_url_value);
-        if let Some(src) = inline_src {
-            let source_value = js_str(cscope, &src);
-            let _ = cscope.member_set(&g, "__workerInlineSource", source_value);
+        let href = js_str(cscope, &script_url);
+        if !crate::eval_loop::eval_internal(cscope, WORKER_ENV_BOOTSTRAP, "<worker-env>")
+            || install_scope(cscope, &href).is_err()
+            || crate::messaging::install(cscope, id, crate::messaging::Endpoint::Worker).is_err()
+        {
+            return false;
         }
-        crate::eval_loop::eval_internal(cscope, WORKER_ENV_BOOTSTRAP, "<worker-env>")
+        if let Some(src) = inline_src {
+            let source = js_str(cscope, &src);
+            call_global_fn(cscope, "__runWorkerScript", &[source, href]);
+        } else {
+            call_global_fn(cscope, "importScripts", &[href]);
+        }
+        true
     })
     .unwrap_or(false);
     if !initialized {

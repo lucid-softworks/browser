@@ -958,6 +958,49 @@ pub struct NetEntry {
     pub content_type: String,
 }
 
+/// A request emits a pending row and a completion with the same ID.
+pub struct NetworkRequest {
+    pub id: u64,
+    pub pending: bool,
+    pub entry: NetEntry,
+    pub started: std::time::Instant,
+    pub final_url: String,
+    pub response_headers: Vec<(String, String)>,
+    /// Prefix of the decoded stream, never re-fetched for inspection.
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
+pub struct NetworkObserver(Option<std::sync::Arc<dyn Fn(NetworkRequest) + Send + Sync>>);
+
+thread_local! {
+    static OBSERVER: std::cell::RefCell<NetworkObserver> = const { std::cell::RefCell::new(NetworkObserver(None)) };
+}
+
+/// Restore the previous observer on this thread, including during unwinding.
+#[must_use]
+pub struct NetworkScope(NetworkObserver, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for NetworkScope {
+    fn drop(&mut self) {
+        OBSERVER.set(std::mem::take(&mut self.0));
+    }
+}
+
+impl NetworkObserver {
+    pub fn new(callback: impl Fn(NetworkRequest) + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(callback)))
+    }
+
+    pub fn current() -> Self {
+        OBSERVER.with_borrow(Clone::clone)
+    }
+
+    pub fn enter(&self) -> NetworkScope {
+        NetworkScope(OBSERVER.replace(self.clone()), std::marker::PhantomData)
+    }
+}
+
 /// Global network activity log. Shared across the process (the engine clears it per navigation).
 /// Bounded so a runaway page can't grow it without limit.
 static NET_LOG: std::sync::Mutex<Vec<NetEntry>> = std::sync::Mutex::new(Vec::new());
@@ -1153,11 +1196,40 @@ fn request_streaming_core(
     on_chunk: &mut dyn FnMut(&[u8]),
 ) -> Result<ResponseMeta, RequestFailure> {
     let start = std::time::Instant::now();
+    let observer = NetworkObserver::current().0.map(|notify| {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        notify(NetworkRequest {
+            id,
+            pending: true,
+            started: start,
+            entry: NetEntry {
+                method: method.to_ascii_uppercase(),
+                url: url.to_owned(),
+                status: 0,
+                error: None,
+                ok: false,
+                duration_ms: 0,
+                size: 0,
+                content_type: String::new(),
+            },
+            final_url: String::new(),
+            response_headers: Vec::new(),
+            body: Vec::new(),
+        });
+        (id, notify)
+    });
     // Count the total bytes streamed (sum of chunk lengths) for the network log.
     let mut total: usize = 0;
+    let mut preview = Vec::new();
     let mut result =
         request_streaming_inner(method, url, body, headers, kind, opts, &mut |chunk| {
             total += chunk.len();
+            if observer.is_some() {
+                const LIMIT: usize = 16 * 1024;
+                let take = chunk.len().min(LIMIT - preview.len());
+                preview.extend_from_slice(&chunk[..take]);
+            }
             on_chunk(chunk);
         });
     // Keep the local error page for a denial with no document to render.
@@ -1180,7 +1252,7 @@ fn request_streaming_core(
         ),
         Err(err) => (err.status, false, String::new()),
     };
-    record_net(NetEntry {
+    let entry = NetEntry {
         method: method.to_ascii_uppercase(),
         url: url.to_string(),
         status,
@@ -1189,7 +1261,26 @@ fn request_streaming_core(
         duration_ms: start.elapsed().as_millis() as u64,
         size: total,
         content_type: ct,
-    });
+    };
+    if let Some((id, observer)) = observer {
+        let meta = result.as_ref().ok();
+        observer(NetworkRequest {
+            id,
+            pending: false,
+            body: preview,
+            entry: entry.clone(),
+            started: start,
+            final_url: meta.map(|m| m.final_url.clone()).unwrap_or_default(),
+            response_headers: meta
+                .into_iter()
+                .flat_map(|m| &m.headers)
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie"))
+                .take(64)
+                .map(|(name, value)| (name.clone(), value.chars().take(1024).collect()))
+                .collect(),
+        });
+    }
+    record_net(entry);
     result
 }
 
@@ -2247,6 +2338,24 @@ mod tests {
         assert_eq!(row.error, Some("file"));
         assert_eq!(row.status, 0);
         assert!(!row.ok);
+    }
+
+    #[test]
+    fn inspector_limits_the_preview_without_truncating_the_response() {
+        let path = std::env::temp_dir().join(format!("body-preview-{}.txt", std::process::id()));
+        let body = vec![b'a'; 64 * 1024];
+        std::fs::write(&path, &body).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _scope = NetworkObserver::new(move |request| tx.send(request).unwrap()).enter();
+        let response = fetch(&format!("file://{}", path.display())).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(response.body, body);
+        let start = rx.try_recv().unwrap();
+        let end = rx.try_recv().unwrap();
+        assert!(start.pending && start.body.is_empty());
+        assert_eq!(start.id, end.id);
+        assert_eq!(end.entry.size, body.len());
+        assert_eq!(end.body, body[..16 * 1024]);
     }
 
     #[test]

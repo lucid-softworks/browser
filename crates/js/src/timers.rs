@@ -1,0 +1,366 @@
+//! Per-realm HTML timers. Scheduling metadata is entirely native. Callback
+//! arguments live in traced JS slots, never inside opaque native closures.
+use super::*;
+
+// Read the same clock as page scripts, including virtual clocks. Date.now may
+// reenter the scheduler, so never hold a queue borrow while calling it.
+fn wall_time(ctx: &mut Ctx) -> f64 {
+    let global = ctx.global_this();
+    let mut read = || -> Result<Value, Value> {
+        let date = ctx.member_get(&global, "Date")?;
+        let now = ctx.member_get(&date, "now")?;
+        ctx.invoke(now, date, &[])
+    };
+    read().ok().and_then(|v| v.as_num_opt()).unwrap_or_default()
+}
+fn loop_time(ctx: &mut Ctx, queue: &RefCell<Clock>) -> f64 {
+    let (base, start) = {
+        let q = queue.borrow();
+        (q.virtual_ms, q.real_start)
+    };
+    base + start.map_or(0., |t| wall_time(ctx) - t)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Timeout,
+    Interval,
+    Frame,
+}
+
+#[derive(Clone, Copy)]
+struct Task {
+    id: u64,
+    slot: usize,
+    argc: usize,
+    kind: Kind,
+    delay: f64,
+    when: f64,
+    fired: bool,
+}
+
+#[derive(Default)]
+struct Clock {
+    next_id: u64,
+    tasks: Vec<Task>,
+    free: Vec<usize>,
+    virtual_ms: f64,
+    real_start: Option<f64>,
+    frame_deadline: Option<f64>,
+    frame_time: Option<f64>,
+}
+
+impl Clock {
+    fn begin(&mut self) {
+        self.frame_deadline = None;
+        self.frame_time = None;
+        for task in &mut self.tasks {
+            task.fired = false;
+        }
+    }
+    fn enter_realtime(&mut self, time: f64) {
+        if self.real_start.is_some() {
+            return;
+        }
+        self.real_start = Some(time);
+        for task in &mut self.tasks {
+            if task.kind == Kind::Interval {
+                task.when = self.virtual_ms + task.delay;
+            }
+        }
+    }
+    fn due(&mut self, phase: &str, now: f64) -> Option<Task> {
+        let deadline = if phase == "frame" {
+            *self.frame_deadline.get_or_insert(now)
+        } else {
+            now
+        };
+        let (index, task) = self
+            .tasks
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, task)| {
+                !task.fired
+                    && match phase {
+                        "task" => task.kind != Kind::Frame,
+                        "frame" => task.kind == Kind::Frame && task.when <= deadline,
+                        _ => true,
+                    }
+            })
+            .min_by(|(_, a), (_, b)| a.when.total_cmp(&b.when).then(a.id.cmp(&b.id)))?;
+        if self.real_start.is_some() {
+            if task.when > now {
+                return None;
+            }
+        } else {
+            // Long timeouts must wait for real time, including test harness deadlines.
+            if task.when - now > 5000. {
+                return None;
+            }
+            self.virtual_ms = now.max(task.when);
+        }
+        if task.kind == Kind::Interval {
+            self.tasks[index].fired = true;
+            self.tasks[index].when = if self.real_start.is_some() {
+                task.when
+            } else {
+                self.virtual_ms
+            } + task.delay;
+        } else {
+            self.tasks.swap_remove(index);
+            self.free.push(task.slot);
+        }
+        Some(task)
+    }
+}
+
+fn clock(ctx: &Ctx) -> Rc<RefCell<Clock>> {
+    ctx.realm_resource_for_host(&ctx.global_this())
+        .expect("realm timer clock")
+}
+fn roots(ctx: &Ctx) -> Value {
+    ctx.realm_value_for_host(&ctx.global_this(), "browser.timerSlots")
+        .expect("realm timer slots")
+}
+fn schedule(ctx: &mut Ctx, kind: Kind, args: &[Value]) -> Result<Value, Value> {
+    let mut callback = args.first().cloned().unwrap_or(Value::Undefined);
+    let global = ctx.global_this();
+    if kind != Kind::Frame && matches!(callback, Value::Str(_)) {
+        let function = ctx.member_get(&global, "Function")?;
+        callback = ctx.invoke(function, Value::Undefined, &[callback])?;
+    }
+    if !callback.is_callable() {
+        if kind == Kind::Frame {
+            return Err(ctx.make_error("TypeError", "Expected a callback"));
+        }
+        return Ok(Value::Num(0.));
+    }
+    let delay = if kind == Kind::Frame {
+        16.
+    } else if let Some(value) = args.get(1) {
+        ctx.coerce_number(value)?.max(0.)
+    } else {
+        0.
+    };
+    let extra = if kind == Kind::Frame {
+        &[][..]
+    } else {
+        args.get(2..).unwrap_or_default()
+    };
+    let record = ctx.make_array(
+        std::iter::once(callback)
+            .chain(extra.iter().cloned())
+            .collect(),
+    );
+    let queue = clock(ctx);
+    let when = loop_time(ctx, &queue) + delay;
+    let mut q = queue.borrow_mut();
+    q.next_id += 1;
+    let id = q.next_id;
+    let slot = q.free.pop().unwrap_or(q.tasks.len());
+
+    q.tasks.push(Task {
+        id,
+        slot,
+        argc: extra.len(),
+        kind,
+        delay,
+        when,
+        fired: false,
+    });
+    drop(q);
+    ctx.member_set(&roots(ctx), &slot.to_string(), record)?;
+    Ok(Value::Num(id as f64))
+}
+
+fn clear(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(id) = args.first().and_then(Value::as_num_opt) {
+        let queue = clock(ctx);
+        let mut q = queue.borrow_mut();
+        if let Some(i) = q.tasks.iter().position(|task| task.id as f64 == id) {
+            let task = q.tasks.swap_remove(i);
+            q.free.push(task.slot);
+            drop(q);
+            ctx.member_set(&roots(ctx), &task.slot.to_string(), Value::Undefined)?;
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn report(ctx: &mut Ctx, error: &Value) {
+    let message = match ctx.member_get(error, "stack") {
+        Ok(v @ Value::Str(_)) => v,
+        _ => Value::str(error.to_rust_string_lossy(ctx)),
+    };
+    let global = ctx.global_this();
+    if let Ok(errors) = ctx.member_get(&global, "__timerErrors") {
+        if let Ok(push) = ctx.member_get(&errors, "push") {
+            let _ = ctx.invoke(push, errors, &[message]);
+        }
+    }
+}
+
+fn run(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let queue = clock(ctx);
+    let phase = match args.first() {
+        Some(Value::Str(s)) => &**s,
+        _ => "",
+    };
+    if queue.borrow().tasks.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    let now = loop_time(ctx, &queue);
+    let Some(task) = queue.borrow_mut().due(phase, now) else {
+        return Ok(Value::Bool(false));
+    };
+    let slots = roots(ctx);
+    let key = task.slot.to_string();
+    let record = ctx.member_get(&slots, &key)?;
+    if task.kind != Kind::Interval {
+        ctx.member_set(&slots, &key, Value::Undefined)?;
+    }
+    let callback = ctx.member_get(&record, "0")?;
+    let mut arguments = Vec::with_capacity(task.argc);
+    for i in 1..=task.argc {
+        arguments.push(ctx.member_get(&record, &i.to_string())?);
+    }
+    if task.kind == Kind::Frame {
+        let global = ctx.global_this();
+        let frozen = queue.borrow().frame_time;
+        let time = if let Some(t) = frozen {
+            t
+        } else {
+            let performance = ctx.member_get(&global, "performance")?;
+            let perf_now = ctx
+                .member_get(&performance, "now")
+                .ok()
+                .filter(Value::is_callable);
+            let t = if let Some(now) = perf_now {
+                ctx.invoke(now, performance, &[])?
+                    .as_num_opt()
+                    .unwrap_or_default()
+            } else {
+                now
+            };
+            let mut q = queue.borrow_mut();
+            if q.frame_deadline.is_some() {
+                q.frame_time = Some(t);
+            }
+            t
+        };
+        ctx.member_set(&global, "__frameTime", Value::Num(time))?;
+        arguments.push(Value::Num(time));
+    }
+    if let Err(error) = ctx.invoke(callback, Value::Undefined, &arguments) {
+        report(ctx, &error);
+    }
+    Ok(Value::Bool(true))
+}
+
+pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
+    let global = ctx.global_this();
+    ctx.set_realm_resource_for_host(&global, Rc::new(RefCell::new(Clock::default())));
+    ctx.set_realm_value_for_host(
+        &global,
+        "browser.timerSlots",
+        ctx.new_object_with_proto(&Value::Null),
+    );
+    let classes = wrappers::Interfaces::new(ctx)?;
+    let define = |ctx: &mut Ctx, name: &str, value| classes.builtin(ctx, &global, name, value);
+    let errors = ctx.make_array(Vec::new());
+    define(ctx, "__timerErrors", errors)?;
+    for (name, kind) in [
+        ("setTimeout", Kind::Timeout),
+        ("setInterval", Kind::Interval),
+        ("requestAnimationFrame", Kind::Frame),
+    ] {
+        let f = ctx.new_native_fn(
+            name,
+            if kind == Kind::Frame { 1 } else { 2 },
+            Rc::new(move |ctx, _, args| schedule(ctx, kind, args)),
+        );
+        define(ctx, name, f)?;
+    }
+    let cancel = ctx.new_native_fn("clearTimeout", 1, Rc::new(clear));
+    for name in ["clearTimeout", "clearInterval", "cancelAnimationFrame"] {
+        define(ctx, name, cancel.clone())?;
+    }
+    let error = ctx.new_native_fn(
+        "reportError",
+        1,
+        Rc::new(|ctx, _, args| {
+            if let Some(e) = args.first() {
+                report(ctx, e);
+            }
+            Ok(Value::Undefined)
+        }),
+    );
+    ctx.set_realm_value_for_host(&global, "browser.microtaskError", error);
+    let microtask = ctx.new_native_fn(
+        "queueMicrotask",
+        1,
+        Rc::new(|ctx, _, args| {
+            let Some(callback) = args.first().filter(|v| v.is_callable()) else {
+                return Err(ctx.make_error("TypeError", "Expected a callback"));
+            };
+            let error = ctx
+                .realm_value_for_host(&ctx.global_this(), "browser.microtaskError")
+                .unwrap();
+            ctx.enqueue_microtask_for_host(callback.clone(), error);
+            Ok(Value::Undefined)
+        }),
+    );
+    define(ctx, "queueMicrotask", microtask)?;
+    let due = ctx.new_native_fn("__runDueTimers", 1, Rc::new(run));
+    define(ctx, "__runDueTimers", due)?;
+    for name in [
+        "__beginDrain",
+        "__enterRealtime",
+        "__loopNow",
+        "__idleBudget",
+    ] {
+        let f = ctx.new_native_fn(
+            name,
+            0,
+            Rc::new(move |ctx, _, _| {
+                let queue = clock(ctx);
+                match name {
+                    "__beginDrain" => queue.borrow_mut().begin(),
+                    "__enterRealtime" => {
+                        let time = wall_time(ctx);
+                        queue.borrow_mut().enter_realtime(time);
+                    }
+                    "__loopNow" => return Ok(Value::Num(loop_time(ctx, &queue))),
+                    _ => {
+                        let start = loop_time(ctx, &queue);
+                        let q = queue.borrow();
+                        let budget = q
+                            .tasks
+                            .iter()
+                            .map(|task| task.when - start)
+                            .filter(|&d| d > 0.)
+                            .fold(50., f64::min);
+                        return Ok(Value::Num(budget));
+                    }
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        define(ctx, name, f)?;
+    }
+    Ok(())
+}
+
+pub(super) fn run_phase(ctx: &mut Ctx, phase: &str) -> bool {
+    if ctx
+        .realm_resource_for_host::<RefCell<Clock>>(&ctx.global_this())
+        .is_none()
+    {
+        return false;
+    }
+    matches!(
+        run(ctx, Value::Undefined, &[Value::str(phase)]),
+        Ok(Value::Bool(true))
+    )
+}

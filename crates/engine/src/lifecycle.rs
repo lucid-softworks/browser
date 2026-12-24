@@ -7,11 +7,27 @@ impl LayoutCache {
 }
 
 impl Engine {
+    /// Prepare one single-use, blank script environment while the tab is idle.
+    pub fn prepare_navigation(&self) {
+        self.js_context.prepare_navigation();
+    }
+
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle(self.js_context.clone())
     }
     pub fn new() -> Self {
         Self::with_font(SystemFont::load())
+    }
+
+    /// Construct a tab with an already parsed host font, skipping system discovery.
+    pub fn with_default_font(font: SystemFont) -> Self {
+        let engine = Self::with_font(Some(font));
+        {
+            let _host = engine.js_context.enter();
+            engine.font.as_ref().unwrap().install_js_font();
+            engine.sync_page_measurer();
+        }
+        engine
     }
 
     pub(crate) fn with_font(font: Option<SystemFont>) -> Self {
@@ -34,6 +50,7 @@ impl Engine {
             element_scroll_offsets: HashMap::new(),
             framebuffer: None,
             session: None,
+            retiring: None,
             focused_node: None,
             focus_value: None,
             hovered_node: None,
@@ -70,18 +87,10 @@ impl Engine {
     /// Invalid data leaves the current font and rendered frame unchanged.
     pub fn set_font_data(&mut self, bytes: Vec<u8>) -> bool {
         let _host = self.js_context.enter();
-        let bytes = if bytes.starts_with(b"wOF2") {
-            let Some(decoded) = crate::woff2::decode(&bytes) else {
-                return false;
-            };
-            decoded
-        } else {
-            bytes
-        };
-        let Some(font) = SystemFont::from_bytes(bytes.clone()) else {
+        let Some(font) = SystemFont::from_bytes(bytes) else {
             return false;
         };
-        js::set_font_data(bytes);
+        font.install_js_font();
         self.font = Some(font);
         self.sync_page_measurer();
         self.frame_renderers.clear();
@@ -223,6 +232,25 @@ impl Engine {
     }
 
     pub fn load_url(&mut self, url: &str) -> i32 {
+        self.load_url_inner(url, true, None)
+    }
+
+    /// For shells with their own tab badges. Offer an early paint while scripts
+    /// and other resources are still pending, and skip the unused icon request.
+    pub fn load_page(&mut self, url: &str, mut preview: impl FnMut(Framebuffer)) -> i32 {
+        // Wait for author code and child realms to stop, but allow one old
+        // heap to be released in parallel. Join it by the next load or close.
+        self.retiring = self.session.take().map(js::Session::retire);
+        self.prepare_navigation();
+        self.load_url_inner(url, false, Some(&mut preview))
+    }
+
+    fn load_url_inner(
+        &mut self,
+        url: &str,
+        fetch_icon: bool,
+        preview: Option<&mut dyn FnMut(Framebuffer)>,
+    ) -> i32 {
         let _host = self.js_context.enter();
         self.font_faces.clear();
         // Forced layout needs the same system fallback chain even before any web fonts load.
@@ -351,11 +379,35 @@ impl Engine {
                     meta.final_url.clone()
                 };
 
+                // Limit the extra DOM copy and layout to small, self-styled pages.
+                // Avoid flashing unstyled content before external stylesheets.
+                let preview = preview.filter(|_| {
+                    looks_html
+                        && !is_image
+                        && !is_xml
+                        && raw_body.len() <= 64 * 1024
+                        && (meta.final_url.starts_with("https://")
+                            || meta.final_url.starts_with("http://"))
+                        && collect_style_sources(&final_doc, &base)
+                            .iter()
+                            .all(|source| {
+                                matches!(source, StyleSource::Inline(css, _)
+                                if !css.contains("@import") && !css.contains("@font-face"))
+                            })
+                });
+                if preview.is_some() {
+                    self.install_partial(final_doc.clone(), &meta.final_url);
+                    let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
+                    let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
+                    self.ensure_layout(dw, dh, 0.);
+                    self.update_bg_image_bitmaps();
+                }
+
                 let mut console: Vec<String> = Vec::new();
                 // Resolve the favicon URL from the parsed document (pre-script `<link rel=icon>` /
                 // origin fallback) before `final_doc` is moved into the JS session; it's fetched +
                 // decoded below once the page has settled.
-                let favicon_url = if looks_html {
+                let favicon_url = if fetch_icon && looks_html {
                     resolve_favicon_url(&final_doc, &base)
                 } else {
                     None
@@ -371,7 +423,9 @@ impl Engine {
                     // the right font (the inline cascade below names the family; the face is loaded
                     // here from the page's stylesheets, including external ones like WPT's ahem.css).
                     self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
-                    let initial_rects = {
+                    let initial_rects = if preview.is_some() {
+                        self.layout_snapshot()
+                    } else {
                         let inline_styles = collect_inline_stylesheets(&final_doc, &base);
                         let no_images: PageImages = HashMap::new();
                         compute_initial_rects(
@@ -388,8 +442,12 @@ impl Engine {
                     };
                     // Start a persistent JS runtime: runs classic scripts + ES modules and stays
                     // alive so event handlers/timers keep working. Returns the initial snapshot.
-                    let (session, mut snapshot, sess_console) =
-                        start_session(final_doc, &base, initial_rects);
+                    let (session, mut snapshot, sess_console) = start_session(
+                        final_doc,
+                        &base,
+                        initial_rects,
+                        preview.map(|paint| || paint(self.render_owned())),
+                    );
                     console.extend(sess_console);
                     // Page JS can leave stale node ids; drop any out of the arena.
                     snapshot.prune_invalid();
@@ -1070,10 +1128,15 @@ impl Engine {
     /// the vertical scroll offset; `doc_height_css` is the full content height. The Session makes
     /// `getBoundingClientRect` viewport-relative by subtracting `scroll_y_css` itself.
     pub(crate) fn push_layout_rects(&mut self) {
-        let (session, cache) = match (&self.session, &mut self.layout_cache) {
-            (Some(s), Some(c)) => (s, c),
-            _ => return,
-        };
+        if self.session.is_some() {
+            if let Some(snapshot) = self.layout_snapshot() {
+                self.session.as_ref().unwrap().set_layout_rects(snapshot);
+            }
+        }
+    }
+
+    fn layout_snapshot(&mut self) -> Option<js::LayoutSnapshot> {
+        let cache = self.layout_cache.as_mut()?;
         let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
         collect_node_rects(&cache.root, &self.state, &cache.styles, &mut rects);
         let inv = if self.scale > 0.0 {
@@ -1122,7 +1185,7 @@ impl Engine {
                 .collect(),
             _ => Vec::new(),
         };
-        session.set_layout_rects(js::LayoutSnapshot {
+        Some(js::LayoutSnapshot {
             image_requests,
             rects: list,
             applied_scroll: self
@@ -1137,7 +1200,7 @@ impl Engine {
             scroll_y_css,
             doc_height_css,
             hit_regions: layout::HitRegions::from_layout(&cache.root, inv),
-        });
+        })
     }
 
     /// Pull CSSOM element scroll offsets from the live JS context and apply their delta to the
@@ -1193,6 +1256,19 @@ impl Engine {
 
     /// Paint the current state into a fresh framebuffer and return a reference to it.
     pub fn render(&mut self) -> &Framebuffer {
+        self.framebuffer = Some(self.render_owned());
+        self.framebuffer.as_ref().unwrap()
+    }
+
+    /// Transfer the painted pixels directly to a shell that owns its frames.
+    /// Unlike render(), this leaves no borrowed frame in the engine.
+    pub fn render_owned(&mut self) -> Framebuffer {
+        self.render_reusing(Vec::new())
+    }
+
+    /// Render into pixel storage returned by a previous shell frame.
+    pub fn render_reusing(&mut self, pixels: Vec<u8>) -> Framebuffer {
+        self.framebuffer = None;
         let _host = self.js_context.enter();
         let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
         let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
@@ -1245,14 +1321,19 @@ impl Engine {
 
         self.update_frame_bitmaps();
 
-        let mut fb = Framebuffer::new(dw, dh);
+        let mut fb;
         let mut scroll_y = self.scroll_y;
 
         // A loaded HTML page paints on a real document canvas (white by default, or the html/body
         // background). The splash / non-HTML / error states (no layout tree) keep the chrome gradient.
         match (&self.state, &self.layout_cache) {
             (LoadState::Loaded { .. }, Some(cache)) => {
-                fb.clear(page_background(&cache.root, cache.root_scheme_dark));
+                fb = Framebuffer::solid_reusing(
+                    dw,
+                    dh,
+                    page_background(&cache.root, cache.root_scheme_dark),
+                    pixels,
+                );
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.
                 if let Some((_, bg)) = &self.canvas_bg {
@@ -1265,7 +1346,10 @@ impl Engine {
                     fb.blit_rgba(dst, &bg.rgba, bg.w, bg.h);
                 }
             }
-            _ => paint_gradient(&mut fb),
+            _ => {
+                fb = Framebuffer::new(dw, dh);
+                paint_gradient(&mut fb);
+            }
         }
 
         let px = 16.0 * self.scale;
@@ -1483,8 +1567,7 @@ impl Engine {
                 cache.script_scroll_y = y_css;
             }
         }
-        self.framebuffer = Some(fb);
-        self.framebuffer.as_ref().unwrap()
+        fb
     }
 
     /// Borrow the last-rendered framebuffer, if any.
