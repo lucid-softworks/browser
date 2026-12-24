@@ -1677,8 +1677,10 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          center { display: block; text-align: center }
          center > table { margin-left: auto; margin-right: auto; text-align: start }
          table { display: table; border-spacing: 2px }
+         thead, tbody, tfoot, tr { vertical-align: middle }
+         thead > tr, tbody > tr, tfoot > tr { vertical-align: inherit }
          tr { display: table-row }
-         td, th { display: table-cell; padding: 1px; vertical-align: middle }
+         td, th { display: table-cell; padding: 1px; vertical-align: inherit }
          th { font-weight: bold; text-align: center }
          thead { display: table-header-group }
          tbody { display: table-row-group }
