@@ -118,9 +118,18 @@ fn monospace_has_a_face_of_its_own() {
         system: &system,
         faces: &web,
     };
+    // Layout and painting have to agree: the measured run, then the font it is painted with.
+    let measurer = crate::traversal::FontMeasurer {
+        font: &system,
+        faces: &web,
+    };
     let fixed_width = |family| {
+        use layout::TextMeasurer;
+        let measured = |text| measurer.text_width(text, 16., 400., family);
         let run = fonts.pick(family, 400.);
-        run.advance('i', 16.) == run.advance('W', 16.)
+        let painted = run.advance('i', 16.) == run.advance('W', 16.);
+        assert_eq!(measured("iiii") == measured("WWWW"), painted, "{family:?}");
+        painted
     };
     assert!(mono.advance('i', 16.) == mono.advance('W', 16.));
     for family in [
