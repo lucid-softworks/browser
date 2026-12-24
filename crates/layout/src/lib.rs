@@ -2199,6 +2199,36 @@ mod tests {
     }
 
     #[test]
+    fn column_scrollport_counts_preserved_lines_before_flex_shrink() {
+        for (text, height, expected) in [
+            ("one\ntwo\nthree\n", 100, 60.),
+            ("one\n\nthree", 100, 60.),
+            ("one\ntwo\nthree", 40, 40.),
+        ] {
+            let mut doc = dom::Document::new();
+            let col = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                col,
+                "style",
+                &format!("display:flex;flex-direction:column;height:{height}px"),
+            );
+            let item = doc.append_element(col, "pre");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                "margin:0;overflow:auto;line-height:20px",
+            );
+            let span = doc.append_element(item, "span");
+            doc.append_child(span, dom::NodeData::Text(text.into()));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, item).height, expected, "{text:?}");
+        }
+    }
+
+    #[test]
     fn flex_column_stacks_vertically() {
         let mut doc = dom::Document::new();
         let root = doc.root();
