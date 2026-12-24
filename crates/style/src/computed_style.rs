@@ -130,6 +130,7 @@ impl Default for ComputedStyle {
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
             transform: None,
+            transform_percent: [0.; 4],
             transform_origin: (0.5, 0.5),
             mask_image: None,
             mask_gradient: None,

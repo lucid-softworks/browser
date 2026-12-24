@@ -930,21 +930,39 @@ pub(crate) fn tokenize_paren_aware(s: &str) -> Vec<String> {
 /// Parse a `transform` value (a space-separated list of functions) into a composed 2D affine
 /// `[a b c d e f]` (column-major-ish: x'=a*x+c*y+e, y'=b*x+d*y+f). Supported: `translate`,
 /// `translateX`/`Y`, `scale`/`X`/`Y`, `rotate`, `matrix`. `skewX`/`skewY` are best-effort
-/// (applied as shear); unknown functions are skipped. Percentages in `translate` are left as 0
-/// here and resolved at paint time against the box size — see [`transform_translate_pct`].
+/// (applied as shear); unknown functions are skipped. Keep percentage translations symbolic
+/// until layout supplies the reference box. Each axis can contribute to both output axes.
 /// Returns `None` if no function parsed (so the caller leaves transform unset).
-pub(crate) fn parse_transform(val: &str) -> Option<[f32; 6]> {
+pub(crate) fn parse_transform(val: &str) -> Option<([f32; 6], [f32; 4])> {
     let v = val.trim();
     if v.is_empty() || v.eq_ignore_ascii_case("none") {
         return None;
     }
     let mut m = IDENTITY;
+    let mut percent = [0.; 4];
     let mut any = false;
     for (name, args) in transform_functions(v) {
-        let nums: Vec<f32> = split_top_commas(&args)
-            .iter()
-            .filter_map(|a| transform_arg(a))
-            .collect();
+        let parts = split_top_commas(&args);
+        // As with the px translation in mat_mul, the functions to the left
+        // determine the direction and scale of each new translation.
+        let fraction = |index: usize| {
+            parts
+                .get(index)
+                .and_then(|a| a.trim().strip_suffix('%')?.parse::<f32>().ok())
+                .unwrap_or(0.)
+                / 100.
+        };
+        if matches!(name.as_str(), "translate" | "translatex") {
+            let x = fraction(0);
+            percent[0] += m[0] * x;
+            percent[1] += m[1] * x;
+        }
+        if matches!(name.as_str(), "translate" | "translatey") {
+            let y = fraction(usize::from(name == "translate"));
+            percent[2] += m[2] * y;
+            percent[3] += m[3] * y;
+        }
+        let nums: Vec<f32> = parts.iter().filter_map(|a| transform_arg(a)).collect();
         let t = match name.as_str() {
             "translate" => {
                 let x = nums.first().copied().unwrap_or(0.0);
@@ -1014,7 +1032,7 @@ pub(crate) fn parse_transform(val: &str) -> Option<[f32; 6]> {
         any = true;
     }
     if any {
-        Some(m)
+        Some((m, percent))
     } else {
         None
     }
@@ -1038,11 +1056,11 @@ pub(crate) fn mat_mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
 }
 
 /// Parse a `transform` argument to px/number (`deg`/etc. handled by callers; `%` → left as 0,
-/// since the real basis is the box size, resolved at paint).
+/// since its contribution is stored separately until layout).
 pub(crate) fn transform_arg(a: &str) -> Option<f32> {
     let t = a.trim();
     if t.ends_with('%') {
-        return Some(0.0); // percentage translate resolved at paint time (approx: ignore here)
+        return Some(0.0);
     }
     parse_length(t).or_else(|| t.parse::<f32>().ok())
 }

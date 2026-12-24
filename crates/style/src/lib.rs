@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn transform_translate_scale_composes() {
-        let m = parse_transform("translate(10px, 20px) scale(2)").expect("matrix");
+        let (m, _) = parse_transform("translate(10px, 20px) scale(2)").expect("matrix");
         // Composed: first translate then scale (translate outermost). Apply to origin (0,0):
         // result = T * S * (0,0) = (10, 20). Apply to (1,1): T*S = scale then translate.
         // x' = a*x + c*y + e = 2*1 + 0 + 10 = 12; y' = b*x + d*y + f = 0 + 2*1 + 20 = 22.
@@ -246,8 +246,18 @@ mod tests {
     }
 
     #[test]
+    fn transform_percentages_follow_the_composed_axes() {
+        let (m, pct) = parse_transform(
+            "translateX(10px) matrix(0,2,-3,0,0,0) translate(50%,25%) translateY(-50%)",
+        )
+        .unwrap();
+        assert_eq!(m[4..], [10., 0.]);
+        assert_eq!(pct, [0., 1., 0.75, 0.]);
+    }
+
+    #[test]
     fn transform_rotate_90_matrix() {
-        let m = parse_transform("rotate(90deg)").expect("matrix");
+        let (m, _) = parse_transform("rotate(90deg)").expect("matrix");
         // rotate(90deg): cos=0, sin=1 → [0, 1, -1, 0, 0, 0].
         assert!((m[0] - 0.0).abs() < 1e-5, "a={}", m[0]);
         assert!((m[1] - 1.0).abs() < 1e-5, "b={}", m[1]);
@@ -257,7 +267,7 @@ mod tests {
 
     #[test]
     fn transform_matrix_passthrough() {
-        let m = parse_transform("matrix(1,2,3,4,5,6)").expect("matrix");
+        let (m, _) = parse_transform("matrix(1,2,3,4,5,6)").expect("matrix");
         assert_eq!(m, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 

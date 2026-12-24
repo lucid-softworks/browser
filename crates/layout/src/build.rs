@@ -341,6 +341,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 background_gradient: cs.background_gradient.clone(),
                 box_shadows: cs.box_shadows.clone(),
                 transform: cs.transform,
+                transform_percent: cs.transform_percent,
                 transform_origin: cs.transform_origin,
                 border_radius: cs.border_radius,
                 border_radius_pct: cs.border_radius_pct,

@@ -82,7 +82,7 @@ pub(crate) fn order_for_paint(
     root: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    order_subtree(root, styles, true, &mut Vec::new());
+    order_subtree(root, styles, true, &mut Vec::new(), (0., 0.));
 }
 
 fn order_subtree(
@@ -90,8 +90,25 @@ fn order_subtree(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     is_context: bool,
     overlays: &mut Vec<LayoutBox>,
+    (mut dx, mut dy): (f32, f32),
 ) {
     use style::{Display, Position};
+    // Resolve translations once, after normal flow has determined the border box.
+    // Shifting the entire subtree, including its transform origins, keeps painting,
+    // CSSOM geometry and pointer targeting in the same coordinate space.
+    if let Some(extras) = boxx.style.extras.as_deref_mut() {
+        if let Some(matrix) = extras.transform.as_mut() {
+            let border = boxx.dimensions.border_box();
+            let [xx, yx, xy, yy] = extras.transform_percent;
+            dx += matrix[4] + xx * border.width + xy * border.height;
+            dy += matrix[5] + yx * border.width + yy * border.height;
+            matrix[4] = 0.;
+            matrix[5] = 0.;
+        }
+    }
+    if dx != 0. || dy != 0. {
+        translate_box(boxx, dx, dy);
+    }
     let item_parent = boxx.node.and_then(|id| styles.get(&id)).is_some_and(|s| {
         matches!(
             s.display,
@@ -113,7 +130,7 @@ fn order_subtree(
             // Insert after the originating branch so the stable sort below
             // retains tree order for overlays at equal stack levels.
             let mut lifted = Vec::new();
-            order_subtree(child, styles, boundary, &mut lifted);
+            order_subtree(child, styles, boundary, &mut lifted, (dx, dy));
             index += 1;
             if !lifted.is_empty() {
                 let count = lifted.len();
@@ -121,7 +138,7 @@ fn order_subtree(
                 index += count;
             }
         } else {
-            order_subtree(child, styles, boundary, overlays);
+            order_subtree(child, styles, boundary, overlays, (dx, dy));
             if style.is_some_and(|s| s.position == Position::Fixed && s.z_index.unwrap_or(0) > 0) {
                 overlays.push(boxx.children.remove(index));
             } else {
@@ -301,6 +318,13 @@ impl HitRegions {
 
 /// Move a laid-out subtree, keeping its grid line coordinates in sync.
 pub fn translate_layout_subtree(b: &mut LayoutBox, dx: f32, dy: f32) {
+    translate_box(b, dx, dy);
+    for child in &mut b.children {
+        translate_layout_subtree(child, dx, dy);
+    }
+}
+
+fn translate_box(b: &mut LayoutBox, dx: f32, dy: f32) {
     b.dimensions.content.x += dx;
     b.dimensions.content.y += dy;
     if let Some(grid) = &mut b.grid_geometry {
@@ -310,9 +334,6 @@ pub fn translate_layout_subtree(b: &mut LayoutBox, dx: f32, dy: f32) {
         for y in &mut grid.row_lines {
             *y += dy;
         }
-    }
-    for child in &mut b.children {
-        translate_layout_subtree(child, dx, dy);
     }
 }
 
