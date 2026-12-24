@@ -542,6 +542,10 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
                 }
             }
             style::TrackSize::Capped(limit) => caps.push(*limit),
+            style::TrackSize::FixedRange(min, max) => {
+                fixed += min;
+                caps.push(max - min);
+            }
             style::TrackSize::AutoCapped(limit) => {
                 // Reserve the automatic minimum before distributing growth.
                 let base = minima[i].min(*limit);
@@ -591,6 +595,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::Fr(f) => fr_unit * f,
             style::TrackSize::MinFr(min, f) => min.max(fr_unit * f),
             style::TrackSize::Capped(limit) => share.min(*limit),
+            style::TrackSize::FixedRange(min, max) => (min + share).min(*max),
             style::TrackSize::MinContent => unreachable!("resolved during placement"),
             style::TrackSize::Auto => auto_each,
             style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
@@ -670,7 +675,7 @@ pub(crate) fn resolve_row_heights(
         let mut total = 0.;
         for (track, size) in rows.iter().zip(sizes.iter()) {
             deficit -= match track {
-                Px(px) | Capped(px) | AutoCapped(px) => *px,
+                Px(px) | Capped(px) | FixedRange(_, px) | AutoCapped(px) => *px,
                 Pct(p) => track_space.map_or(*size, |space| space * p / 100.),
                 _ => *size,
             };
@@ -705,7 +710,9 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) => content_rows[i],
                 style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
-                style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => *limit,
+                style::TrackSize::Capped(limit)
+                | style::TrackSize::AutoCapped(limit)
+                | style::TrackSize::FixedRange(_, limit) => *limit,
                 style::TrackSize::Auto | style::TrackSize::MinContent => content_rows[i],
                 style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
             })
@@ -856,6 +863,19 @@ mod track_tests {
             [125., 145., 40.]
         );
         assert_eq!(resolve_tracks(&tracks, 80., 0., &[0.; 3]), [125., 0., 40.]);
+    }
+
+    #[test]
+    fn fixed_ranges_reserve_their_minimum_before_growing() {
+        use style::TrackSize::{FixedRange, Px};
+        let tracks = [Fr(1.), Px(190.), FixedRange(500., 762.), Fr(1.)];
+        for (available, side, article) in [(1280., 149., 762.), (900., 0., 680.), (600., 0., 500.)]
+        {
+            assert_eq!(
+                resolve_tracks(&tracks, available, 10., &[0.; 4]),
+                [side, 190., article, side]
+            );
+        }
     }
 
     #[test]

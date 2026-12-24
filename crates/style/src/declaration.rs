@@ -938,10 +938,15 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
         if !min.is_finite() || min < 0. {
             return None;
         }
-        if min == 0. {
-            if let Some(limit) = parse_length(max.trim()) {
-                return (limit.is_finite() && limit >= 0.).then_some(TrackSize::Capped(limit));
+        if let Some(limit) = parse_length(max.trim()) {
+            if !limit.is_finite() || limit < 0. {
+                return None;
             }
+            return Some(if min == 0. {
+                TrackSize::Capped(limit)
+            } else {
+                TrackSize::FixedRange(min, limit.max(min))
+            });
         }
         let fr = max.trim().strip_suffix("fr")?.parse::<f32>().ok()?;
         if !fr.is_finite() || fr < 0. {
@@ -2857,6 +2862,15 @@ mod grid_template_tests {
             parse_track_list("20px minmax(0px, 2fr) minmax(0,1fr)"),
             [TrackSize::Px(20.), TrackSize::Fr(2.), TrackSize::Fr(1.)]
         );
+        assert_eq!(
+            parse_track_size("minmax(500px, 762px)"),
+            Some(TrackSize::FixedRange(500., 762.))
+        );
+        assert_eq!(
+            parse_track_size("minmax(50px, 10px)"),
+            Some(TrackSize::FixedRange(50., 50.))
+        );
+        assert!(parse_track_size("minmax(50px,-1px)").is_none());
         assert!(parse_track_size("minmax(0,-1fr)").is_none());
         assert_eq!(
             parse_track_size("minmax(150px,1fr)"),
