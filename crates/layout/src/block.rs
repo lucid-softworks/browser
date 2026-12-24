@@ -311,7 +311,7 @@ fn layout_block_beside_floats(
     } else {
         match display {
             style::Display::Flex | style::Display::InlineFlex => {
-                layout_flex(boxx, child_ctx, styles, measurer)
+                layout_flex_with_height(boxx, child_ctx, styles, measurer, definite_content_h)
             }
             style::Display::Grid | style::Display::InlineGrid => {
                 layout_grid(boxx, child_ctx, styles, measurer)
@@ -459,7 +459,12 @@ pub(crate) fn layout_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
-    let content = boxx.dimensions.content;
+    let mut content = boxx.dimensions.content;
+    // The synthetic document box establishes the initial containing block.
+    // Give its children a viewport basis without forcing an auto root to fill it.
+    if boxx.node.is_none() && matches!(boxx.content, BoxContent::Block) {
+        content.height = ctx.viewport.height;
+    }
     let parent_align = text_align_of(boxx.node, styles);
     // `text-indent` applies to the first formatted line of the block container — i.e. the first
     // in-flow inline (anonymous) box. Tracked so later anonymous boxes aren't re-indented.

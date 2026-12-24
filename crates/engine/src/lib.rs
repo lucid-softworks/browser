@@ -1509,6 +1509,32 @@ mod tests {
     }
 
     #[test]
+    fn percentage_column_distributes_space_after_measuring_the_footer() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            html,body,main{height:100%;margin:0} main{display:flex;flex-direction:column}
+            header{height:calc(100% - 300px);max-height:200px}
+            section{flex-grow:1} footer div{height:40px}
+            </style><main><header></header><section></section><footer id="foot"><div></div><div></div></footer></main>"#,
+            "browser_root_column_height.html",
+            640,
+            600,
+        );
+        for h in [600, 450] {
+            e.set_viewport(640, h, 1.);
+            e.render();
+            assert_eq!(
+                e.console_eval("foot.getBoundingClientRect().bottom"),
+                h.to_string()
+            );
+            assert_eq!(
+                e.console_eval("document.querySelector('header').getBoundingClientRect().height"),
+                (h - 300).min(200).to_string()
+            );
+        }
+    }
+
+    #[test]
     fn viewport_change_invalidates_layout_without_session() {
         let path =
             std::env::temp_dir().join(format!("browser_no_session_resize_{}.html", rand_suffix()));
