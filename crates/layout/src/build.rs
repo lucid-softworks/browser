@@ -547,6 +547,7 @@ pub(crate) fn build_replaced_or_control(
     // Resolve inline SVG attributes during box construction so synchronous script layout
     // sees live dimensions before the next engine render.
     if el.tag.eq_ignore_ascii_case("img")
+        || el.tag.eq_ignore_ascii_case("video")
         || el.tag.eq_ignore_ascii_case("canvas")
         || el.tag.eq_ignore_ascii_case("svg")
         || el.tag.eq_ignore_ascii_case("object")
@@ -558,6 +559,7 @@ pub(crate) fn build_replaced_or_control(
         // `<object>`/`<embed>` rendering an image/SVG resource behave like `<img>` for sizing: the
         // width/height attributes set the used size and a bitmap is supplied for the node id.
         let is_img = el.tag.eq_ignore_ascii_case("img")
+            || el.tag.eq_ignore_ascii_case("video")
             || el.tag.eq_ignore_ascii_case("object")
             || el.tag.eq_ignore_ascii_case("embed")
             || is_frame;
@@ -985,6 +987,7 @@ pub(crate) fn build_box(
             // box (image / glyph / value text). Handled in a non-recursive helper so this frame —
             // which recurses for deep DOM nesting — stays small.
             if el.tag.eq_ignore_ascii_case("img")
+                || (el.tag.eq_ignore_ascii_case("video") && intrinsic_sizes.contains_key(&id))
                 || el.tag.eq_ignore_ascii_case("canvas")
                 || el.tag.eq_ignore_ascii_case("svg")
                 || el.tag.eq_ignore_ascii_case("object")
