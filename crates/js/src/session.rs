@@ -2,6 +2,8 @@ use crate::*;
 
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
+    /// Image constructor requests processed by this render, including failures.
+    pub image_requests: Vec<(dom::NodeId, u64)>,
     pub grid_tracks: HashMap<usize, [Vec<f32>; 2]>,
     pub hit_regions: layout::HitRegions,
     /// Element translations already applied to descendant rects, in CSS pixels.
@@ -786,6 +788,7 @@ pub(crate) fn session_thread_main(
         return;
     }
     engine.ctx().op_state().put(crate::eval_loop::RenderTurns);
+    let mut pending_images: Vec<(dom::NodeId, u64)> = Vec::new();
     // Commands reuse the persistent Lumen page realm.
     for cmd in cmd_rx {
         if execution.is_cancelled() {
@@ -866,8 +869,30 @@ pub(crate) fn session_thread_main(
             }
             SessionCmd::Tick { reply } => {
                 let mut results = vec![EvalOutput::default()];
+                // Event handlers may replace the source of a later image.
+                // Recheck each revision without holding the DOM across JS.
+                let mut delivered = false;
+                for (id, rev) in pending_images.drain(..) {
+                    if shared.borrow().constructed_images.get(&id) != Some(&rev) {
+                        continue;
+                    }
+                    let pending = host_state(engine.ctx())
+                        .pending_image_wrappers
+                        .borrow_mut()
+                        .remove(&id);
+                    let Some(_keep_alive) = pending else {
+                        continue;
+                    };
+                    delivered = true;
+                    results.push(eval_source(
+                        engine.ctx(),
+                        &format!("__finishImage({})", id.0),
+                        "<image>",
+                    ));
+                }
                 let did_work =
-                    drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
+                    drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx))
+                        || delivered;
                 // Only snapshot+report when something actually ran, so idle ticks are cheap.
                 if did_work {
                     let console = results.into_iter().flat_map(|r| r.console).collect();
@@ -876,7 +901,10 @@ pub(crate) fn session_thread_main(
                     let _ = reply.send(None);
                 }
             }
-            SessionCmd::SetRects(snapshot) => snapshot.install(&host_state(engine.ctx())),
+            SessionCmd::SetRects(mut snapshot) => {
+                pending_images = std::mem::take(&mut snapshot.image_requests);
+                snapshot.install(&host_state(engine.ctx()));
+            }
             SessionCmd::SetViewportScroll(y) => host_state(engine.ctx()).viewport_scroll_y.set(y),
             SessionCmd::SetCanvasPixels { pixels } => {
                 // Store the engine's rasterized RGBA on HostState for getImageData. Re-enter the

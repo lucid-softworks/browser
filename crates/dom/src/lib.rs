@@ -100,6 +100,9 @@ const PAGE_SIZE: usize = 128;
 pub struct Document {
     /// Set by the HTML parser. Editing the doctype later cannot change the mode.
     pub quirks_mode: bool,
+    /// Image constructor nodes can request a resource before insertion. The
+    /// revision distinguishes consecutive assignments, even to the same URL.
+    pub constructed_images: Arc<IndexMap<NodeId, u64>>,
     pages: Vec<Arc<Vec<Node>>>,
     len: usize,
 }

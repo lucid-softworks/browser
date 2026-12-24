@@ -931,6 +931,22 @@ pub(crate) fn prim_computed_style_names(scope: &mut Ctx, args: NativeArgs, rv: &
     rv.set(arr);
 }
 
+fn update_image_request(state: &HostState, n: dom::NodeId, name: &str) {
+    if name == "src" && state.doc.borrow().constructed_images.contains_key(&n) {
+        let mut doc = state.doc.borrow_mut();
+        Arc::make_mut(&mut doc.constructed_images).insert(n, state.dom_version.get());
+        state.image_natural.borrow_mut().remove(&n.0);
+        if let Some(wrapper) = state
+            .node_wrappers
+            .borrow()
+            .get(&n)
+            .and_then(|weak| weak.upgrade())
+        {
+            state.pending_image_wrappers.borrow_mut().insert(n, wrapper);
+        }
+    }
+}
+
 /// `__setAttr(id, name, val)`
 pub(crate) fn prim_set_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let node = arg_node(scope, &args, 0);
@@ -939,6 +955,7 @@ pub(crate) fn prim_set_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     let state = host_state(scope);
     if let Some(n) = node {
         state.bump_dom_version(); // invalidate getComputedStyle cache
+        update_image_request(&state, n, &name);
         let old = if state.observers_active.get() {
             // Capture the old value BEFORE overwriting (for `attributeOldValue`).
             match &state.doc.borrow().get(n).data {
@@ -972,6 +989,7 @@ pub(crate) fn prim_remove_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nati
     let state = host_state(scope);
     if let Some(n) = node {
         state.bump_dom_version(); // invalidate getComputedStyle cache
+        update_image_request(&state, n, &name);
         let old = if state.observers_active.get() {
             match &state.doc.borrow().get(n).data {
                 dom::NodeData::Element(e) => e.attrs.get(&name).cloned(),

@@ -2881,6 +2881,58 @@ mod tests {
     }
 
     #[test]
+    fn high_priority_detached_image_gets_a_slot_within_the_page_limit() {
+        let src = "data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E";
+        let mut html = format!("<body>{}", format!("<img src='{src}'>").repeat(MAX_IMAGES));
+        html.push_str(&format!(
+            "<script>window.hero=new Image();hero.fetchPriority='high';hero.src='{src}'</script>"
+        ));
+        let mut e = load_rendered(&html, "priority-image.html", 320, 200);
+        e.tick();
+        assert_eq!(e.decoded_image_count(), MAX_IMAGES);
+        assert_eq!(e.console_eval("[hero.getAttribute('fetchpriority'),hero.naturalWidth,document.images[0].naturalWidth,document.images[document.images.length-1].naturalWidth].join()"), "high,7,7,0");
+    }
+
+    #[test]
+    fn constructed_images_decode_off_tree_and_report_only_the_latest_source() {
+        let mut e = load_rendered(
+            r#"<body><script>
+            window.events = [];
+            window.photo = new Image(40, 20);
+            photo.onload = () => events.push('load');
+            photo.addEventListener('error', () => events.push('error'));
+            photo.src = 'data:image/png;base64,bad';
+            photo.decode().catch(e => events.push('old-' + e.name));
+            photo.src = 'data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E';
+            photo.decode().then(() => events.push('decoded'), e => events.push(e.name));
+            events.push('sync-' + photo.complete);
+            </script></body>"#,
+            "constructed-image.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("[photo.tagName,photo.ownerDocument===document,photo instanceof Image,photo instanceof HTMLImageElement,photo.isConnected,photo.width,photo.height].join()"),"IMG,true,true,true,false,40,20");
+        e.tick();
+        e.tick();
+        assert_eq!(
+            e.console_eval("events.join()"),
+            "sync-false,load,old-EncodingError,decoded"
+        );
+        assert_eq!(
+            e.console_eval("[photo.complete,photo.naturalWidth,photo.naturalHeight].join()"),
+            "true,7,3"
+        );
+        e.console_eval("events.length=0; photo.setAttribute('src','data:image/png;base64,bad'); photo.decode().catch(e=>events.push(e.name))");
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join()"), "error,EncodingError");
+        assert_eq!(
+            e.console_eval("[photo.complete,photo.naturalWidth].join()"),
+            "true,0"
+        );
+    }
+
+    #[test]
     fn script_changes_refresh_image_bitmaps_after_navigation() {
         fn png(width: u32) -> String {
             let mut bytes = Vec::new();

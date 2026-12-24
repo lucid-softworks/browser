@@ -1087,6 +1087,20 @@ pub(crate) fn prim_rasterize_canvas(scope: &mut Ctx, args: NativeArgs, rv: &mut 
     rv.set(val);
 }
 
+/// Register a newly constructed image without exposing a synthetic attribute.
+pub(crate) fn prim_register_image(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
+    let Some(id) = arg_node(scope, &args, 0) else {
+        return;
+    };
+    let state = host_state(scope);
+    let mut doc = state.doc.borrow_mut();
+    if matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "img") {
+        Arc::make_mut(&mut doc.constructed_images)
+            .entry(id)
+            .or_insert(0);
+    }
+}
+
 /// `__naturalSize(id) -> { w, h }`
 ///
 /// The decoded intrinsic size of an `<img>` (CSS px), pushed by the engine alongside the layout
@@ -1106,6 +1120,9 @@ pub(crate) fn prim_natural_size(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     };
     put("w", w);
     put("h", h);
+    if let Some(rev) = node.and_then(|id| state.doc.borrow().constructed_images.get(&id).copied()) {
+        let _ = scope.member_set(&obj, "request", Value::Num(rev as f64));
+    }
     rv.set(obj);
 }
 
@@ -2428,6 +2445,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__nodeType", prim_node_type);
     set_fn(scope, global, "__deepestNodeAtPoint", prim_node_at_point);
     set_fn(scope, global, "__rect", prim_rect);
+    set_fn(scope, global, "__registerImage", prim_register_image);
     set_fn(scope, global, "__naturalSize", prim_natural_size);
     set_fn(
         scope,
