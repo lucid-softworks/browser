@@ -2100,22 +2100,6 @@ mod tests {
     }
 
     #[test]
-    fn positioned_checkbox_preserves_inline_flex_label_and_text() {
-        let mut e = load_rendered(
-            r#"<!doctype html><style>
-            body{margin:0;display:flex}section{position:relative}
-            input{position:absolute;display:inline-flex}
-            label{display:inline-flex;min-height:32px;padding:0 11px;align-items:center}
-            i{display:block;width:20px;height:20px}
-            </style><body><section><input type="checkbox" id="toggle"><label for="toggle" id="languages"><i id="icon"></i><span>Languages</span></label></section></body>"#,
-            "browser_checkbox_label.html",
-            400,
-            200,
-        );
-        assert_eq!(e.console_eval("[languages.getBoundingClientRect().height,icon.getBoundingClientRect().width,languages.lastChild.getBoundingClientRect().width>0].join()"), "32,20,true");
-    }
-
-    #[test]
     fn flex_header_reserves_inline_button_minimum_width() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
@@ -2628,6 +2612,22 @@ mod tests {
         );
         e.render();
         assert_eq!(e.console_eval("size()"), "40x20");
+    }
+
+    #[test]
+    fn positioned_checkbox_preserves_inline_flex_label_and_text() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;display:flex}section{position:relative}
+            input{position:absolute;display:inline-flex}
+            label{display:inline-flex;min-height:32px;padding:0 11px;align-items:center}
+            i{display:block;width:20px;height:20px}
+            </style><body><section><input type="checkbox" id="toggle"><label for="toggle" id="languages"><i id="icon"></i><span>Languages</span></label></section></body>"#,
+            "browser_checkbox_label.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("[languages.getBoundingClientRect().height,icon.getBoundingClientRect().width,languages.lastChild.getBoundingClientRect().width>0].join()"), "32,20,true");
     }
 
     #[test]
