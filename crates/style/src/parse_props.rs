@@ -407,8 +407,8 @@ pub(crate) fn parse_background_shorthand(
     current: (u8, u8, u8),
     inherited: (u8, u8, u8),
 ) -> Option<BgShorthand> {
-    // The painter draws one image. Prefer a URL over gradient overlays,
-    // but always take the background color from the final layer.
+    // Preserve a foreground gradient over one URL. For other stacks
+    // keep the preferred image and the final layer's background color.
     let mut layers = Vec::new();
     let mut depth = 0;
     let mut spaced = String::new();
@@ -438,6 +438,10 @@ pub(crate) fn parse_background_shorthand(
     }
     let mut last = parse_background_layer(&spaced, current, inherited)?;
     if layers.is_empty() {
+        return Some(last);
+    }
+    if layers.len() == 1 && last.url.is_some() && layers[0].gradient.is_some() {
+        last.gradient = layers[0].gradient.take();
         return Some(last);
     }
     let color = last.color.take();
