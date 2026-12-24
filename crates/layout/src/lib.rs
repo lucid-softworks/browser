@@ -5517,6 +5517,34 @@ mod tests {
     }
 
     #[test]
+    fn table_column_reserves_nowrap_heading_width() {
+        for nested in [true, false] {
+            let mut doc = dom::Document::new();
+            let table = doc.append_element(doc.root(), "table");
+            set_attr(&mut doc, table, "style", "width:80px");
+            let tr = doc.append_element(table, "tr");
+            let cell = doc.append_element(tr, "td");
+            let heading = if nested {
+                doc.append_element(cell, "div")
+            } else {
+                cell
+            };
+            set_attr(
+                &mut doc,
+                heading,
+                "style",
+                "white-space:nowrap;font-size:10px",
+            );
+            doc.append_child(heading, dom::NodeData::Text("one two three four".into()));
+            let other = doc.append_element(tr, "td");
+            doc.append_child(other, dom::NodeData::Text("another column".into()));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert!(rect_of(&root, other).x - rect_of(&root, cell).x >= 108.);
+        }
+    }
+
+    #[test]
     fn table_cell_content_wraps_within_column_width() {
         // A narrow fixed-width cell forces its long text to wrap onto multiple lines, making the
         // cell (and its row) taller than a single line.
