@@ -101,7 +101,7 @@ fn order_subtree(
     let mut index = 0;
     while index < boxx.children.len() {
         let child = &mut boxx.children[index];
-        let style = child.node.and_then(|id| styles.get(&id));
+        let style = crate::style_of(child, styles);
         let boundary = style.is_some_and(|s| {
             matches!(s.position, Position::Fixed | Position::Sticky)
                 || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
@@ -135,7 +135,7 @@ fn order_subtree(
         .iter()
         .any(|child| child.has_out_of_flow_descendant || crate::is_out_of_flow(child, styles));
     boxx.children.sort_by_key(|child| {
-        let Some(cs) = child.node.and_then(|id| styles.get(&id)) else {
+        let Some(cs) = crate::style_of(child, styles) else {
             return (1, 0);
         };
         if cs.position == style::Position::Static {
@@ -328,10 +328,7 @@ pub fn viewport_fixed_paths(
         path: &mut Vec<usize>,
         out: &mut Vec<Vec<usize>>,
     ) {
-        if b.node
-            .and_then(|id| styles.get(&id))
-            .is_some_and(|s| s.position == style::Position::Fixed)
-        {
+        if crate::position_of(b, styles) == style::Position::Fixed {
             out.push(path.clone());
             return;
         }
@@ -342,10 +339,15 @@ pub fn viewport_fixed_paths(
         }
     }
     let mut paths = Vec::new();
-    if styles
-        .values()
-        .any(|s| s.position == style::Position::Fixed)
-    {
+    if styles.values().any(|s| {
+        s.position == style::Position::Fixed
+            || s.before
+                .as_ref()
+                .is_some_and(|p| p.position == style::Position::Fixed)
+            || s.after
+                .as_ref()
+                .is_some_and(|p| p.position == style::Position::Fixed)
+    }) {
         visit(root, styles, &mut Vec::new(), &mut paths);
     }
     paths

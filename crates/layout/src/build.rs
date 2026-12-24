@@ -388,12 +388,33 @@ pub(crate) fn build_children(
     let styles = bx.styles;
     // First, produce a flat list of child boxes (each tagged block vs inline).
     let mut flat: Vec<LayoutBox> = Vec::new();
+    // Include generated siblings before deciding which inline runs need wrappers.
+    let parent_style = styles.get(&parent_id);
+    if let Some(cs) = parent_style {
+        if let Some(before) = cs.before.as_deref() {
+            if let Some(b) =
+                build_pseudo_box(parent_id, before, PositionedPseudo::Before(parent_id))
+            {
+                flat.push(b);
+            }
+        }
+        if matches!(&doc.get(parent_id).data, dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("li"))
+        {
+            push_li_marker(doc, parent_id, cs, &mut flat);
+        }
+    }
     for &child in &doc.get(parent_id).children {
         // Defensive: never index the arena with a stale/garbage child id (see prune_invalid).
         if child.0 >= doc.len() {
             continue;
         }
         build_box(doc, child, bx, &mut flat);
+    }
+
+    if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {
+        if let Some(b) = build_pseudo_box(parent_id, after, PositionedPseudo::After(parent_id)) {
+            flat.push(b);
+        }
     }
 
     // Each element is a flex item, including inline and replaced elements.
@@ -838,6 +859,7 @@ pub(crate) fn build_replaced_or_control(
 pub(crate) fn build_pseudo_box(
     originating: dom::NodeId,
     cs: &style::ComputedStyle,
+    pseudo: PositionedPseudo,
 ) -> Option<LayoutBox> {
     if cs.display_none {
         return None;
@@ -847,15 +869,18 @@ pub(crate) fn build_pseudo_box(
         cs.display,
         style::Display::Block | style::Display::Flex | style::Display::Grid
     ) || (cs.display == style::Display::Inline && cs.display_block);
-    let content = if block_display {
+    let positioned = matches!(
+        cs.position,
+        style::Position::Absolute | style::Position::Fixed
+    );
+    let content = if block_display || positioned {
         BoxContent::Block
     } else {
         BoxContent::Inline
     };
     let ps = paint_style_of(cs);
-    // Anonymous: no node id (matches other anonymous boxes), so layout/paint never tries to read
-    // a (nonexistent) style entry for it.
     let mut bx = LayoutBox::new(content, ps.clone(), None);
+    bx.positioned_pseudo = positioned.then_some(pseudo);
     bx.dimensions.margin = edges_of(cs.margin);
     bx.dimensions.padding = edges_of(cs.padding);
     bx.dimensions.border = edges_of(cs.border);
@@ -981,24 +1006,7 @@ pub(crate) fn build_box(
             };
             // Build children FIRST (the deep recursion happens here) so this element's large
             // `LayoutBox` is not alive on the stack during descent — keeps the recursive frame small.
-            let mut children: Vec<LayoutBox> = Vec::new();
-            if let Some(before) = &cs.before {
-                if let Some(b) = build_pseudo_box(id, before) {
-                    children.push(b);
-                }
-            }
-            // List-item marker: a leading bullet/number box positioned in the list's left padding.
-            // Generated for `<li>` (decimal markers count `<li>` siblings) unless `list-style-type:
-            // none`. In an `#[inline(never)]` helper so this recursive frame stays small.
-            if el.tag.eq_ignore_ascii_case("li") {
-                push_li_marker(doc, id, cs, &mut children);
-            }
-            children.extend(grow_stack(|| build_children(doc, id, bx_ctx)));
-            if let Some(after) = &cs.after {
-                if let Some(b) = build_pseudo_box(id, after) {
-                    children.push(b);
-                }
-            }
+            let children = grow_stack(|| build_children(doc, id, bx_ctx));
             // Block-in-inline: an inline element that contains block-level children is blockified so
             // those blocks get a real box (CSS splits the inline around the blocks; we approximate by
             // making the inline parent a block container). Without this, e.g. a block inside a <span>

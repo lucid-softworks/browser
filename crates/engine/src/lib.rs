@@ -2147,6 +2147,44 @@ mod tests {
     }
 
     #[test]
+    fn fixed_generated_overlay_stays_in_place_during_scroll() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;height:800px}
+            main{position:relative;top:50%;left:40px;width:50%}
+            aside{position:fixed;top:10px;left:10px;width:20px;height:20px;background:blue}
+            main::after{content:"";position:fixed;right:4px;bottom:4px;width:20px;height:20px;background:lime}</style>
+            <main><div><aside></aside></div></main>"#,
+            "browser_fixed_generated.html",
+            320,
+            240,
+        );
+        assert_eq!(px_at(&e, 300, 225), (0, 255, 0));
+        assert_eq!(px_at(&e, 15, 15), (0, 0, 255));
+        e.scroll_by(100.);
+        e.render();
+        assert_eq!(px_at(&e, 300, 225), (0, 255, 0));
+        assert_eq!(px_at(&e, 15, 15), (0, 0, 255));
+    }
+
+    #[test]
+    fn generated_overlays_leave_flex_and_inline_siblings_in_flow() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}main,nav{position:relative;width:200px}
+            main{display:flex;height:40px}main::before{content:"";position:absolute;inset:0;border:4px solid red;visibility:hidden}
+            section{flex:1}nav::before,nav::after{content:"";position:absolute;display:block;width:12px;height:12px;background:lime;top:0;right:0}
+            nav::before{left:0;right:auto}a{display:inline-flex;min-height:32px}
+            </style><main><section id="field"></section></main><nav id="bar"><a id="link"><span>Save</span></a></nav>"#,
+            "browser_positioned_generated.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("[field.getBoundingClientRect().x,field.getBoundingClientRect().width,bar.getBoundingClientRect().height,link.getBoundingClientRect().height].join()"),"0,200,32,32");
+        assert_eq!(px_at(&e, 195, 45), (0, 255, 0));
+        assert_eq!(px_at(&e, 4, 45), (0, 255, 0));
+    }
+
+    #[test]
     fn flex_header_reserves_inline_button_minimum_width() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
