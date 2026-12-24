@@ -514,6 +514,19 @@ pub(crate) fn layout_flex_with_height(
         let line_cross: f32 = match cross_container {
             Some(c) if !wrap => c,
             Some(c) if lines.len() == 1 => c.max(content_cross),
+            // A single auto-height row still obeys its container's cross-size
+            // limits before aligning children. Its height remains indefinite for
+            // percentage sizing. The flex helper operates on margin boxes.
+            None if !wrap && (cs.min_height.is_some() || cs.max_height.is_some()) => {
+                let d = &boxx.dimensions;
+                let edges = d.margin.top
+                    + d.margin.bottom
+                    + d.padding.top
+                    + d.padding.bottom
+                    + d.border.top
+                    + d.border.bottom;
+                flex_outer_height(boxx, styles, content_cross + edges, None, false) - edges
+            }
             _ => content_cross,
         };
 
