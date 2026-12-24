@@ -230,6 +230,8 @@ pub enum TrackSize {
     MinContent,
     /// minmax(0, <length>)
     Capped(f32),
+    /// minmax(<length>, <length>) with a nonzero minimum.
+    FixedRange(f32, f32),
     /// minmax(auto, <length>)
     AutoCapped(f32),
     Px(f32),
