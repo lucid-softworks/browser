@@ -2739,6 +2739,27 @@ mod tests {
     }
 
     #[test]
+    fn image_radius_clips_replaced_pixels_without_overflow_hidden() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<style>body{{margin:0;background:lime}}img{{display:block;width:36px;height:36px}}</style>
+            <img style="border-radius:50%;object-fit:cover" src="{red}"><img src="{red}">"#
+            ),
+            "browser_round_image.html",
+            80,
+            80,
+        );
+        for (x, y) in [(0, 0), (35, 0), (0, 35), (35, 35)] {
+            assert_eq!(px_at(&e, x, y), (0, 255, 0));
+            assert_eq!(px_at(&e, x, y + 36), (255, 0, 0));
+        }
+        assert_eq!(px_at(&e, 18, 18), (255, 0, 0));
+        let (r, g, b) = px_at(&e, 18, 0);
+        assert!(r > 245 && g > 0 && g < 10 && b == 0);
+    }
+
+    #[test]
     fn video_paints_poster_at_declared_size_without_decoding_the_source() {
         let e = load_rendered(
             r#"<body style="margin:0;background:white"><video style="display:block" width="32" height="18" src="data:video/webm,unplayable" poster="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"></video></body>"#,
