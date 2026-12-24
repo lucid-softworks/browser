@@ -59,6 +59,27 @@ pub(crate) fn intrinsic_width(
     let b = boxx.dimensions.border;
     let edges = p.left + p.right + b.left + b.right;
 
+    // A text input's preferred width is stable across placeholder, value
+    // and focus changes. Reserve a wide final glyph and the search clear button.
+    if let Some((columns, search)) = boxx.input_size {
+        let s = &boxx.style;
+        let advance = |text| {
+            run_width(
+                measurer,
+                text,
+                s.font_size,
+                s.font_weight,
+                s.letter_spacing,
+                s.font_family.as_deref(),
+            )
+        };
+        let digit = advance("0");
+        return edges
+            + f32::from(columns - 1) * digit
+            + advance("W").max(digit)
+            + if search { s.font_size } else { 0. };
+    }
+
     // Vertical writing mode: the physical width is the BLOCK size — the sum of the (unwrapped) line
     // heights — not the inline text width. Mirror the vertical branch of `layout_inline_children` so
     // the flex cross size and the laid-out box agree.

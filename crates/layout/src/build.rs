@@ -35,9 +35,9 @@ pub(crate) fn textarea_text_content(doc: &dom::Document, id: dom::NodeId) -> Str
     s.strip_prefix("\r\n").map(str::to_string).unwrap_or(s)
 }
 
-/// Read the positive integer prefix of a textarea dimension. Keep even very large
+/// Read the positive integer prefix of a form control dimension. Keep even very large
 /// valid counts bounded, and never build a string or a line per column or row.
-fn textarea_count(el: &dom::ElementData, name: &str, default: u16) -> u16 {
+fn control_count(el: &dom::ElementData, name: &str, default: u16) -> u16 {
     let Some(raw) = el.attrs.get(name) else {
         return default;
     };
@@ -818,10 +818,7 @@ pub(crate) fn build_replaced_or_control(
 
     // Text-like control: render its value/placeholder (and, when focused, a caret bar).
     let textarea_default = if el.tag.eq_ignore_ascii_case("textarea") {
-        bx.textarea_grid = Some((
-            textarea_count(el, "cols", 20),
-            textarea_count(el, "rows", 2),
-        ));
+        bx.textarea_grid = Some((control_count(el, "cols", 20), control_count(el, "rows", 2)));
         bx.style.clips_overflow = true;
         textarea_text_content(doc, id)
     } else {
@@ -837,6 +834,9 @@ pub(crate) fn build_replaced_or_control(
             ps.white_space = style::WhiteSpace::Pre;
             bx.style.clips_overflow = true;
             bx.style.is_single_line_input = true;
+            if input_ty != "number" {
+                bx.input_size = Some((control_count(el, "size", 20), input_ty == "search"));
+            }
         }
         // A hint remains visible until the first character is entered. Keep
         // placeholder styling separate from the caret and the actual value.
