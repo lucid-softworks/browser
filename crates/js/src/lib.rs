@@ -2126,6 +2126,249 @@ mod tests {
     }
 
     #[test]
+    fn aria_string_reflection_maps_names_and_keeps_elements_separate() {
+        // The ARIA name table is shared by every element, so check the lowercased content attribute
+        // names, both directions, null removal, and that two elements don't share state.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var r = [];
+                    var a = document.createElement("div"), b = document.createElement("input");
+                    r.push(a.ariaLabel === null);
+                    a.ariaLabel = "one"; b.ariaBrailleRoleDescription = "two";
+                    r.push(a.getAttribute("aria-label"));
+                    r.push(b.getAttribute("aria-brailleroledescription"));
+                    r.push(b.ariaLabel === null);
+                    b.setAttribute("aria-colindextext", "three");
+                    r.push(b.ariaColIndexText);
+                    r.push(a.ariaColIndexText === null);
+                    a.ariaLabel = null;
+                    r.push(a.hasAttribute("aria-label"));
+                    r.push("ariaValueText" in a);
+                    r.join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|one|two|true|three|true|false|true")
+        );
+    }
+
+    #[test]
+    fn reflected_attributes_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+                    var div = document.createElement("div"), td = document.createElement("td");
+                    // Declared once, by the interface that owns them.
+                    r.push(!own(div, "title") && own(HTMLElement.prototype, "title"));
+                    r.push(!own(div, "ariaLabel") && own(Element.prototype, "ariaLabel"));
+                    r.push(!own(td, "colSpan") && own(HTMLTableCellElement.prototype, "colSpan"));
+                    r.push(!("colSpan" in div));
+                    // Each element still reads and writes its own attributes.
+                    var other = document.createElement("td");
+                    td.colSpan = 3; other.title = "t";
+                    r.push(td.getAttribute("colspan") === "3" && other.colSpan === 1 && td.title === "");
+                    // Attributes with their own behaviour keep it.
+                    var input = document.createElement("input");
+                    input.value = "typed"; input.name = "n";
+                    r.push(input.value === "typed" && input.getAttribute("name") === "n");
+                    // The namespace, not the tag name, decides which attributes an element has.
+                    var svgA = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                    r.push(!("title" in svgA) && "tabIndex" in svgA && "ariaLabel" in svgA);
+                    var feFuncR = document.createElementNS("http://www.w3.org/2000/svg", "feFuncR");
+                    r.push(feFuncR instanceof SVGElement && "ariaLabel" in feFuncR);
+                    r.push(!("ariaLabel" in document.createTextNode("x")));
+                    // An attribute has no meaning without an element.
+                    try { HTMLElement.prototype.title; r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    return r.join(",");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true,true,true,true,true,true,true,true,true,true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn reflected_accessors_refuse_elements_of_other_interfaces() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    function accessor(ctor, name) { return Object.getOwnPropertyDescriptor(ctor.prototype, name); }
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    var span = accessor(HTMLTableCellElement, "colSpan").set;
+                    var div = document.createElement("div");
+                    r.push("div:" + refuses(function () { span.call(div, 3); }) + ":" + div.hasAttribute("colspan"));
+                    var row = document.createElement("tr");
+                    ["td", "th"].forEach(function (tag) { span.call(row.appendChild(document.createElement(tag)), 3); });
+                    r.push(row.innerHTML);
+                    // What the element is counts, not the prototype that script gave its wrapper.
+                    Object.setPrototypeOf(div, HTMLTableCellElement.prototype);
+                    r.push("as td:" + refuses(function () { div.colSpan = 3; }) + ":" + div.hasAttribute("colspan"));
+                    Object.setPrototypeOf(row.firstChild, null);
+                    span.call(row.firstChild, 4);
+                    r.push(row.innerHTML);
+                    // Neither is an object that inherits from an element that element.
+                    var td = document.createElement("td");
+                    r.push("heir:" + refuses(function () { span.call(Object.create(td), 3); }) + ":" + td.hasAttribute("colspan"));
+                    // An element implements the interfaces its own one inherits from, and no others.
+                    var svg = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                    var title = accessor(HTMLElement, "title").get, label = accessor(Element, "ariaLabel").get;
+                    r.push("title:" + title.call(row) + ":" + refuses(function () { title.call(svg); }));
+                    r.push("ariaLabel:" + label.call(row) + ":" + label.call(svg));
+                    r.push("others:" + [document.createTextNode("x"), document, {}, null].every(function (o) {
+                        return refuses(function () { label.call(o); });
+                    }));
+                    // Elements found through a collection may still be waiting for their members.
+                    var body = document.body;
+                    body.innerHTML = "<table><tr><td></td><td></td><td></td><th></th></tr></table><p></p><p></p>";
+                    span.call(body.getElementsByTagName("td")[2], 5);
+                    r.push("found:" + body.querySelectorAll("td")[2].colSpan);
+                    r.push("found p:" + refuses(function () { span.call(body.getElementsByTagName("p")[1], 5); }));
+                    return r.join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                "div:true:false|<td colspan=\"3\"></td><th colspan=\"3\"></th>|as td:true:false|\
+                 <td colspan=\"4\"></td><th colspan=\"3\"></th>|heir:true:false|title::true|ariaLabel:null:null|\
+                 others:true|found:5|found p:true"
+            ),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn elements_keep_their_interface_when_a_page_reuses_its_name() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var HTMLTableCellElement = function () {}, HTMLElement = {}, SVGAElement = null;
+                window.Element = function Element() {};
+                var td = document.createElement("td"), custom = document.createElement("x-a");
+                var a = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                td.colSpan = 3; custom.title = "t"; a.ariaLabel = "l";
+                [td.outerHTML, custom.getAttribute("title"), a.getAttribute("aria-label")].join("|");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("<td colspan=\"3\"></td>|t|l"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn aria_element_references_work_on_non_extensible_elements() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var label = document.body.appendChild(document.createElement("span"));
+                    label.id = "name";
+                    var el = Object.preventExtensions(document.body.appendChild(document.createElement("div")));
+                    r.push(el.ariaLabelledByElements === null && el.ariaActiveDescendantElement === null);
+                    el.ariaLabelledByElements = [label];
+                    el.ariaActiveDescendantElement = label;
+                    r.push(el.ariaLabelledByElements[0] === label && el.ariaActiveDescendantElement === label);
+                    r.push(el.ariaLabelledByElements === el.ariaLabelledByElements);
+                    el.setAttribute("aria-labelledby", "nobody");
+                    r.push(el.ariaLabelledByElements.length === 0);
+                    el.setAttribute("aria-labelledby", "name");
+                    r.push(el.ariaLabelledByElements[0] === label);
+                    return r.join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn image_constructor_returns_an_insertable_img_element() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var img = new Image(3, 4);
+                img.alt = "a"; img.src = "x.png";
+                document.body.appendChild(img);
+                [img.tagName, img instanceof HTMLImageElement, Image.prototype === HTMLImageElement.prototype,
+                 img.width, img.height, img.src, new Image().complete, img.complete,
+                 document.body.innerHTML].join("|");
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                "IMG|true|true|3|4|https://example.com/x.png|true|false|\
+                 <img width=\"3\" height=\"4\" alt=\"a\" src=\"x.png\">"
+            ),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn custom_element_class_can_define_a_reflected_attribute() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                customElements.define("x-card", class extends HTMLElement {
+                    get title() { return "card:" + (this.getAttribute("title") || ""); }
+                    set title(v) { this.setAttribute("title", v + "!"); }
+                });
+                var card = document.createElement("x-card");
+                card.title = "a";
+                card.title + "|" + card.getAttribute("title");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("card:a!|a!"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn aria_element_reflection_single_and_array() {
         // ARIA element reflection: ariaActiveDescendantElement (single Element) and the
         // FrozenArray<Element> family. Covers content-attribute fallback, IDL set emptying the
