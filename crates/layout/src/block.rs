@@ -234,7 +234,9 @@ fn layout_block_beside_floats(
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
-        None => (containing.width - horizontal).max(0.0),
+        None => boxx
+            .textarea_width(measurer)
+            .unwrap_or_else(|| (containing.width - horizontal).max(0.0)),
     };
     // Clamp the used width to min-width / max-width (resolved against the containing block).
     let content_width = clamp_width(boxx, tentative_width, containing.width, styles);
@@ -246,7 +248,7 @@ fn layout_block_beside_floats(
         styles,
         containing.width,
         content_width,
-        explicit_w.is_some() || content_width != tentative_width,
+        explicit_w.is_some() || boxx.textarea_grid.is_some() || content_width != tentative_width,
     );
     margin = boxx.dimensions.margin;
 
@@ -356,7 +358,8 @@ fn layout_block_beside_floats(
 
     // A definite height (explicit px or resolved percentage, box-sizing already applied) wins over the
     // content-derived height.
-    let final_height = definite_content_h.unwrap_or_else(|| {
+    let used_height = definite_content_h.or_else(|| boxx.textarea_height(measurer));
+    let final_height = used_height.unwrap_or_else(|| {
         if boxx.style.quirks_body
             && !is_out_of_flow(boxx, styles)
             && float_of(boxx, styles) == style::Float::None
@@ -1140,6 +1143,7 @@ pub(crate) fn layout_out_of_flow(
     // Opposing definite insets give a non-replaced auto-height box
     // a definite height before percentage descendants are laid out.
     let explicit_h = explicit_h
+        .or_else(|| boxx.textarea_height(measurer))
         .or_else(|| {
             if replaced {
                 return None;
@@ -1161,6 +1165,8 @@ pub(crate) fn layout_out_of_flow(
         replaced_w
     } else if let Some(w) = explicit_w {
         w
+    } else if let Some(width) = boxx.textarea_width(measurer) {
+        width
     } else if let (Some(height), Some(ratio)) = (explicit_h, cs.aspect_ratio) {
         if border_box && !cs.aspect_ratio_auto {
             ((height + own_v_edges) * ratio - own_h_edges).max(0.0)
