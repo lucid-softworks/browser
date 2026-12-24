@@ -1148,11 +1148,27 @@ pub struct RequestFailure {
 
 impl RequestFailure {
     pub fn is_connection_error(&self) -> bool {
-        is_connection_error(&self.message)
+        // A server that presented an invalid certificate is reachable. Do not
+        // fall back to cleartext HTTP when the user omitted the scheme.
+        self.category != "certificate" && is_connection_error(&self.message)
     }
 }
 
-fn transport_category(kind: ureq::ErrorKind) -> &'static str {
+fn transport_category(
+    kind: ureq::ErrorKind,
+    cause: Option<&(dyn std::error::Error + 'static)>,
+) -> &'static str {
+    // ureq exposes rustls handshake failures as a transport error whose
+    // source is an io::Error. Inspect the payload, never the URL or message.
+    let tls = cause.and_then(|error| {
+        error
+            .downcast_ref::<std::io::Error>()?
+            .get_ref()?
+            .downcast_ref::<rustls::Error>()
+    });
+    if matches!(tls, Some(rustls::Error::InvalidCertificate(_))) {
+        return "certificate";
+    }
     use ureq::ErrorKind::*;
     match kind {
         Dns => "dns",
@@ -1343,7 +1359,7 @@ fn request_streaming_inner(
                 }
                 return Err(RequestFailure {
                     status: 0,
-                    category: transport_category(e.kind()),
+                    category: transport_category(e.kind(), std::error::Error::source(&e)),
                     message: format!("request failed: {e}"),
                 });
             }
@@ -2123,10 +2139,31 @@ mod tests {
     }
 
     #[test]
-    fn network_log_distinguishes_dns_and_other_failures() {
-        assert_eq!(transport_category(ureq::ErrorKind::Dns), "dns");
+    fn certificate_rejection_prevents_http_fallback() {
+        let cause = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        let failure = RequestFailure {
+            status: 0,
+            category: transport_category(ureq::ErrorKind::ConnectionFailed, Some(&cause)),
+            message: format!("request failed: {cause}"),
+        };
+        assert_eq!(failure.category, "certificate");
+        assert!(!failure.is_connection_error());
+
+        let plain = std::io::Error::other("invalid peer certificate: UnknownIssuer");
         assert_eq!(
-            transport_category(ureq::ErrorKind::ConnectionFailed),
+            transport_category(ureq::ErrorKind::ConnectionFailed, Some(&plain)),
+            "connection"
+        );
+    }
+
+    #[test]
+    fn network_log_distinguishes_dns_and_other_failures() {
+        assert_eq!(transport_category(ureq::ErrorKind::Dns, None), "dns");
+        assert_eq!(
+            transport_category(ureq::ErrorKind::ConnectionFailed, None),
             "connection"
         );
         let url = format!(
