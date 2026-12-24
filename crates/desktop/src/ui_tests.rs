@@ -390,3 +390,53 @@ fn overflowing_sidebar_reveals_the_active_tab_at_minimum_window_size() {
     let (first, _) = runtime.presented("tab-1").unwrap();
     assert!(first[1] >= list[1] - 1.0);
 }
+
+#[test]
+fn new_tab_search_is_local_to_each_tab_and_history_restores_it() {
+    let mut runtime = runtime(1.0);
+    assert!(runtime.find("start-search").is_none());
+    click(&mut runtime, "new-tab");
+    let id = runtime.state.tab().unwrap().id;
+    assert!(runtime.state.address.text.is_empty());
+    click(&mut runtime, "start-search");
+    key(&mut runtime, Key::Enter);
+    assert!(!runtime.state.tab().unwrap().snapshot.can_back);
+    runtime.paste("two words");
+    settle(&mut runtime);
+    assert_eq!(runtime.state.tab().unwrap().search.text, "two words");
+    click(&mut runtime, "new-tab");
+    assert!(runtime.state.tab().unwrap().search.text.is_empty());
+    click(&mut runtime, &format!("activate-{id}"));
+    let page = Page::new();
+    navigate(&mut runtime, &page);
+    assert!(runtime.find("start-search").is_none());
+    click(&mut runtime, "back");
+    assert!(runtime.find("start-search").is_some());
+    assert_eq!(runtime.state.tab().unwrap().search.text, "two words");
+    assert!(runtime.state.address.text.is_empty());
+    click(&mut runtime, "forward");
+    assert_eq!(runtime.state.address.text, page.url);
+}
+
+#[test]
+fn start_controls_fit_the_minimum_desktop_window() {
+    for dark in [false, true] {
+        let mut runtime = app()
+            .init(|| Browser::new(String::new(), true))
+            .headless_runtime((640.0, 400.0), Env::new(dark, 1.0));
+        settle(&mut runtime);
+        for key in [
+            "start-search",
+            "shortcut-Google",
+            "shortcut-Wikipedia",
+            "shortcut-GitHub",
+            "shortcut-YouTube",
+        ] {
+            let (x, y) = runtime.find(key).unwrap();
+            assert!(
+                (224.0..632.0).contains(&x) && (52.0..376.0).contains(&y),
+                "{key} at {x}, {y}"
+            );
+        }
+    }
+}
