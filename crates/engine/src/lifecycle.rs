@@ -268,7 +268,7 @@ impl Engine {
             let mut parser = html::StreamParser::new();
             let mut raw_body: Vec<u8> = Vec::new();
             let mut last_paint: Option<Instant> = None;
-            let result = net::fetch_streaming(&target, &mut |chunk| {
+            let result = net::fetch_navigation(&target, &mut |chunk| {
                 parser.feed(chunk);
                 // Keep the raw bytes too: an XML/SVG/XHTML document is parsed from them by the XML
                 // parser (the HTML stream parser is only used for HTML).
@@ -295,7 +295,7 @@ impl Engine {
             if let Err(e) = &result {
                 if fixup.https_defaulted
                     && target.starts_with("https://")
-                    && net::is_connection_error(e)
+                    && e.is_connection_error()
                     && !net::hsts_pinned_url(&target)
                 {
                     target = format!("http://{}", &target["https://".len()..]);
@@ -474,6 +474,8 @@ impl Engine {
                 self.state = LoadState::Failed {
                     url: target,
                     error: e,
+                    retry: false,
+                    focused: false,
                 };
                 self.layout_cache = None;
                 if self.frame_cb.is_some() {
@@ -1346,34 +1348,20 @@ impl Engine {
                         );
                     }
                 }
-                LoadState::Failed { url, error } => {
-                    draw_text(
+                LoadState::Failed {
+                    url,
+                    error,
+                    focused,
+                    ..
+                } => {
+                    error_page::paint(
                         &mut fb,
                         font,
-                        "browser — phase 2",
-                        12.0 * self.scale,
-                        19.0 * self.scale,
-                        13.0 * self.scale,
-                        Color::rgb(120, 200, 255),
-                    );
-                    let baseline = 60.0 * self.scale;
-                    draw_text(
-                        &mut fb,
-                        font,
-                        &format!("Failed: {url}"),
-                        16.0 * self.scale,
-                        baseline,
-                        px,
-                        Color::rgb(255, 120, 120),
-                    );
-                    draw_text(
-                        &mut fb,
-                        font,
+                        self.scale,
+                        self.is_dark,
+                        url,
                         error,
-                        16.0 * self.scale,
-                        baseline + px * 1.4,
-                        px,
-                        Color::rgb(255, 180, 180),
+                        *focused,
                     );
                 }
             }

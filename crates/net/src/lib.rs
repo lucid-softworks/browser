@@ -1045,7 +1045,8 @@ pub fn request_ext(
     let mut buf = Vec::new();
     let meta = request_streaming_core(method, url, body, headers, true, opts, &mut |chunk| {
         buf.extend_from_slice(chunk);
-    })?;
+    })
+    .map_err(|err| err.message)?;
     Ok(Response {
         status: meta.status,
         status_text: meta.status_text,
@@ -1080,6 +1081,14 @@ pub fn request(
 /// called with each block of bytes as it is read from the socket (do not buffer the whole body
 /// first). Returns the response metadata once the body is fully read, or Err on failure.
 pub fn fetch_streaming(url: &str, on_chunk: &mut dyn FnMut(&[u8])) -> Result<ResponseMeta, String> {
+    fetch_navigation(url, on_chunk).map_err(|err| err.message)
+}
+
+/// Stream a navigation while retaining the status and safe diagnostic category.
+pub fn fetch_navigation(
+    url: &str,
+    on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<ResponseMeta, RequestFailure> {
     // GET-only streaming: no request body or custom headers. Records the network log exactly once.
     request_streaming_core(
         "GET",
@@ -1104,7 +1113,7 @@ fn request_streaming_core(
     log: bool,
     opts: RequestOpts,
     on_chunk: &mut dyn FnMut(&[u8]),
-) -> Result<ResponseMeta, String> {
+) -> Result<ResponseMeta, RequestFailure> {
     let start = std::time::Instant::now();
     // Count the total bytes streamed (sum of chunk lengths) for the network log.
     let mut total: usize = 0;
@@ -1132,14 +1141,20 @@ fn request_streaming_core(
             content_type: ct,
         });
     }
-    result.map_err(|err| err.message)
+    result
 }
 
 #[derive(Debug)]
-struct RequestFailure {
-    status: u16,
-    category: &'static str,
+pub struct RequestFailure {
+    pub status: u16,
+    pub category: &'static str,
     message: String,
+}
+
+impl RequestFailure {
+    pub fn is_connection_error(&self) -> bool {
+        is_connection_error(&self.message)
+    }
 }
 
 fn transport_category(kind: ureq::ErrorKind) -> &'static str {
