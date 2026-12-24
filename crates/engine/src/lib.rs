@@ -1785,6 +1785,37 @@ mod tests {
     }
 
     #[test]
+    fn document_autofocus_uses_first_available_control_once() {
+        let mut e = load_rendered(
+            r#"<body><input type="hidden" autofocus><input disabled autofocus>
+            <input autofocus style="display:none"><div inert><input autofocus></div>
+            <input id="field" autofocus><button autofocus>Later</button></body>"#,
+            "browser_document_autofocus.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("document.activeElement.id"), "field");
+        assert!(e.has_text_focus());
+        assert!(e.dispatch_key("a", "KeyA"));
+        assert_eq!(e.console_eval("field.value"), "a");
+        e.console_eval("field.blur()");
+        e.tick();
+        assert!(!e.has_text_focus());
+    }
+
+    #[test]
+    fn document_autofocus_preserves_script_focus() {
+        let mut e = load_rendered(
+            r#"<body><input autofocus><button id="chosen">Chosen</button>
+            <script>document.addEventListener('DOMContentLoaded', () => chosen.focus())</script></body>"#,
+            "browser_document_autofocus_script.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("document.activeElement.id"), "chosen");
+    }
+
+    #[test]
     fn script_focus_reveals_controls_and_routes_keyboard_input() {
         let mut e = load_rendered(
             r#"<body>

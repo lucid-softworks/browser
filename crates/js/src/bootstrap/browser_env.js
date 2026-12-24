@@ -1613,6 +1613,16 @@
     globalThis.__finalizeNavTiming("interactive");
     fireOn(document, "readystatechange");
     fireOn(document, "DOMContentLoaded");
+    // Process initial candidates once. Leave existing focus, fragment navigation
+    // and the separate dialog/popover focusing steps alone.
+    if (__focusedNode() < 0 && !location.hash) {
+      var candidates = document.querySelectorAll("[autofocus]");
+      for (var i = 0; i < candidates.length && __focusedNode() < 0; i++) {
+        var candidate = candidates[i];
+        if (candidate.closest("dialog,[popover]") || candidate.matches(":disabled")) { continue; }
+        focusElement.call(candidate);
+      }
+    }
     readyState = "complete";
     fireOn(document, "readystatechange");
     // Fire `load` on each connected, enabled stylesheet <link> with an inline `data:` sheet before
