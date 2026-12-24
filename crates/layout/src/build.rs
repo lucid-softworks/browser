@@ -764,12 +764,16 @@ pub(crate) fn build_replaced_or_control(
             bx.style.clips_overflow = true;
             bx.style.is_single_line_input = true;
         }
-        // Only empty, unfocused text controls display a hint. Keep its
-        // foreground separate from the control value and caret.
-        let show_text = if text_field && label.is_empty() && !caret {
+        // A hint remains visible until the first character is entered. Keep
+        // placeholder styling separate from the caret and the actual value.
+        let hint = text_field && label.is_empty();
+        let mut text_style = ps.clone();
+        let show_text = if hint {
+            // The control itself paints the background behind both hint and caret.
+            text_style.background_color = None;
             if let Some(color) = cs.placeholder_color {
-                ps.color = (color.r, color.g, color.b);
-                ps.opacity *= color.a as f32 / 255.;
+                text_style.color = (color.r, color.g, color.b);
+                text_style.opacity *= color.a as f32 / 255.;
             }
             el.attrs.get("placeholder").cloned().unwrap_or_default()
         } else {
@@ -782,7 +786,7 @@ pub(crate) fn build_replaced_or_control(
         } else if !show_text.is_empty() {
             bx.children.push(LayoutBox::new(
                 BoxContent::Text(show_text),
-                ps.clone(),
+                text_style,
                 Some(id),
             ));
         }
@@ -806,7 +810,13 @@ pub(crate) fn build_replaced_or_control(
             let top = ((line_h - caret_h) / 2.0).max(0.0);
             cbx.dimensions.margin.top = top;
             cbx.dimensions.margin.bottom = (line_h - caret_h - top).max(0.0);
-            bx.children.push(cbx);
+            if hint && !bx.children.is_empty() {
+                // Start at the hint's leading edge without advancing the text.
+                cbx.dimensions.margin.right = -cbx.dimensions.content.width;
+                bx.children.insert(0, cbx);
+            } else {
+                bx.children.push(cbx);
+            }
         }
         return Some(bx);
     }
