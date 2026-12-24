@@ -1255,9 +1255,35 @@ pub(crate) fn intrinsic_cross_height(
     ) {
         return vertical_inline_extent(boxx, styles);
     }
-    // One line of text at the box's font size (0 if it has none) …
+    // A preformatted flex basis must include forced lines before shrink
+    // distributes space. Scrollable items keep that result even when their
+    // laid-out text is taller. A trailing break ends the last line.
+    let lines = if boxx.style.white_space.preserves_spaces() {
+        let mut breaks = 0;
+        let mut pending = false;
+        fn count_runs(items: &[LayoutBox], breaks: &mut usize, pending: &mut bool) {
+            for item in items {
+                match &item.content {
+                    BoxContent::LineBreak => {
+                        *breaks += 1;
+                        *pending = false;
+                    }
+                    BoxContent::Text(_) | BoxContent::Image(_) | BoxContent::Widget(_) => {
+                        *pending = true
+                    }
+                    BoxContent::Inline => count_runs(&item.children, breaks, pending),
+                    _ => {}
+                }
+            }
+        }
+        count_runs(&boxx.children, &mut breaks, &mut pending);
+        breaks + usize::from(pending)
+    } else {
+        0
+    };
+
     let fs = boxx.style.font_size;
-    let line_h = if has_any_text(boxx) {
+    let line_h = if lines > 0 || has_any_text(boxx) {
         // A specified `line-height` *is* the line box's height, so it has to win over the font's
         // natural metric here as it does everywhere else the two are combined. Grid takes the greater
         // of this estimate and the item's laid-out height, so a too-tall estimate is not a harmless
@@ -1291,7 +1317,7 @@ pub(crate) fn intrinsic_cross_height(
             atomic_h = atomic_h.max(ch + m.top + m.bottom + b.top + b.bottom + p.top + p.bottom);
         }
     }
-    line_h.max(atomic_h)
+    (line_h * lines.max(1) as f32).max(atomic_h)
 }
 
 /// The inline size (physical height) of a vertical-writing-mode box: the longest line's inline
