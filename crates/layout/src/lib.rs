@@ -3224,6 +3224,27 @@ mod tests {
     }
 
     #[test]
+    fn sticky_start_insets_never_pull_oversized_boxes_backwards() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let header = doc.append_element(parent, "div");
+        let next = doc.append_element(parent, "div");
+        set_attr(&mut doc, parent, "style", "width:300px");
+        set_attr(
+            &mut doc,
+            header,
+            "style",
+            "position:sticky;top:0;left:0;height:81px;width:400px",
+        );
+        set_attr(&mut doc, next, "style", "height:200px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let h = rect_of(&root, header);
+        assert_eq!((h.x, h.y), (0., 0.));
+        assert_eq!(rect_of(&root, next).y, 81.);
+    }
+
+    #[test]
     fn relative_offsets_without_affecting_siblings() {
         let mut doc = dom::Document::new();
         let root = doc.root();

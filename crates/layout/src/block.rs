@@ -1454,8 +1454,8 @@ pub(crate) fn apply_relative_offset(
         let margin_box = boxx.dimensions.margin_box();
         let dx = if let Some(left) = left {
             (inset_containing.x + left - margin_box.x)
-                .max(0.0)
                 .min(containing.x + containing.width - margin_box.x - margin_box.width)
+                .max(0.0)
         } else if let Some(right) = right {
             (inset_containing.x + inset_containing.width
                 - right
@@ -1466,9 +1466,11 @@ pub(crate) fn apply_relative_offset(
             0.0
         };
         let dy = if let Some(top) = top {
+            // A top inset can only push the box down. The containing
+            // block may still have zero height during auto sizing.
             (inset_containing.y + top - margin_box.y)
-                .max(0.0)
                 .min(containing.y + containing.height - margin_box.y - margin_box.height)
+                .max(0.0)
         } else if let Some(bottom) = bottom {
             (inset_containing.y + inset_containing.height
                 - bottom
