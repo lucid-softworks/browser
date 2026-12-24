@@ -3924,6 +3924,34 @@ mod tests {
     }
 
     #[test]
+    fn block_image_max_width_scales_auto_height_before_centering() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let a = doc.append_element(parent, "img");
+        let b = doc.append_element(parent, "img");
+        set_attr(&mut doc, parent, "style", "width:200px");
+        set_attr(
+            &mut doc,
+            a,
+            "style",
+            "display:block;max-width:80%;margin:auto;height:100%",
+        );
+        set_attr(
+            &mut doc,
+            b,
+            "style",
+            "display:block;width:400px;max-width:100%;height:40px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let intrinsic = HashMap::from([(a, (400., 200.)), (b, (400., 200.))]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &intrinsic, None);
+        let first = rect_of(&tree, a);
+        let second = rect_of(&tree, b);
+        assert_eq!((first.x, first.width, first.height), (20., 160., 80.));
+        assert_eq!((second.y, second.width, second.height), (80., 200., 40.));
+    }
+
+    #[test]
     fn block_image_contributes_height_so_sibling_clears_it() {
         // body > img(display:block, 100x50), div(sibling). Sibling must clear the image.
         let mut doc = dom::Document::new();
