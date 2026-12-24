@@ -2018,6 +2018,22 @@ mod tests {
     }
 
     #[test]
+    fn explicit_radius_inheritance_preserves_length_or_percentage() {
+        let doc = html::parse("<div><p><b></b></p><i></i></div><section><span></span></section>");
+        let sheet = css::parse(
+            "div {border-radius:26px} section {border-radius:25%}
+            p {border-radius:50%} span {border-radius:12px}
+            p, b, span {border-radius:INHERIT}",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let radius = |tag: &str| map[&elem(&doc, |e| e.tag == tag)].get_property("border-radius");
+        assert_eq!(radius("p"), "26px");
+        assert_eq!(radius("b"), "26px");
+        assert_eq!(radius("span"), "25%");
+        assert_eq!(radius("i"), "0px");
+    }
+
+    #[test]
     fn gradient_pixel_stops_remain_absolute_until_paint() {
         let g = parse_gradient(
             "linear-gradient(to right, red 20px, blue 80px)",
