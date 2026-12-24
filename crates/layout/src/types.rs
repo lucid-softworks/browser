@@ -85,6 +85,7 @@ pub struct PaintStyle {
     /// The primary body of a quirks-mode HTML document.
     pub quirks_body: bool,
     pub is_button: bool,
+    pub is_single_line_input: bool,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
     pub is_svg: bool,
@@ -176,6 +177,7 @@ impl Default for PaintStyle {
             is_legend: false,
             quirks_body: false,
             is_button: false,
+            is_single_line_input: false,
             is_iframe: false,
             is_svg: false,
             underline: false,

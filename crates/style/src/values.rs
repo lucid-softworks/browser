@@ -608,6 +608,8 @@ pub struct ComputedStyle {
     /// The resolved `content` string for a generated pseudo-element box. `None` for ordinary
     /// elements and for pseudo-elements whose `content` is `none`/`normal`/unsupported (no box).
     pub content: Option<String>,
+    /// Foreground of the placeholder, independent of the field value.
+    pub placeholder_color: Option<Rgba>,
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
     /// supplied a `content`. Boxed to keep `ComputedStyle` small. Inherits from this element.
     pub before: Option<Box<ComputedStyle>>,
