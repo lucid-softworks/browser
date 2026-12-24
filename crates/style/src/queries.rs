@@ -52,28 +52,40 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                 let feature = feature.trim();
                 let value = value.trim();
                 match feature {
-                    "min-width" => {
+                    // Use the same CSS pixel viewport dimensions for device queries
+                    // as the JS matchMedia implementation.
+                    "device-width" | "device-height" => {
+                        let actual = if feature == "device-width" {
+                            assumed_viewport_width()
+                        } else {
+                            assumed_viewport_height()
+                        };
+                        if length_px(value) != Some(actual) {
+                            return false;
+                        }
+                    }
+                    "min-width" | "min-device-width" => {
                         if let Some(px) = length_px(value) {
                             if assumed_viewport_width() < px {
                                 return false;
                             }
                         }
                     }
-                    "max-width" => {
+                    "max-width" | "max-device-width" => {
                         if let Some(px) = length_px(value) {
                             if assumed_viewport_width() > px {
                                 return false;
                             }
                         }
                     }
-                    "min-height" => {
+                    "min-height" | "min-device-height" => {
                         if let Some(px) = length_px(value) {
                             if assumed_viewport_height() < px {
                                 return false;
                             }
                         }
                     }
-                    "max-height" => {
+                    "max-height" | "max-device-height" => {
                         if let Some(px) = length_px(value) {
                             if assumed_viewport_height() > px {
                                 return false;
@@ -166,8 +178,8 @@ fn split_comparison(input: &str) -> Option<(&str, &str, &str)> {
 fn viewport_range_matches(input: &str) -> Option<bool> {
     fn dimension(name: &str) -> Option<f32> {
         match name {
-            "width" => Some(assumed_viewport_width()),
-            "height" => Some(assumed_viewport_height()),
+            "width" | "device-width" => Some(assumed_viewport_width()),
+            "height" | "device-height" => Some(assumed_viewport_height()),
             _ => None,
         }
     }
@@ -394,6 +406,25 @@ mod tests {
             assert!(!media_applies(Some("(height>600px)")));
             assert!(!media_applies(Some("(400px < height > 500px)")));
         }
+        set_viewport_metrics(saved.0, saved.1, saved.2);
+    }
+
+    #[test]
+    fn legacy_device_features_follow_css_screen_dimensions() {
+        let saved = viewport_metrics();
+        set_viewport_metrics(1280., 800., 2.);
+        let mobile = "only screen and (min-device-width: 300px) and (max-device-width: 750px)";
+        assert!(!media_applies(Some(mobile)));
+        assert!(media_applies(Some(
+            "(device-width:1280px) and (device-height:800px)"
+        )));
+        assert!(!media_applies(Some("(device-width:2560px)")));
+        assert!(!media_applies(Some("(max-device-height:799px)")));
+        assert!(!media_applies(Some("(min-device-height:801px)")));
+        assert!(media_applies(Some("(700px < device-height <= 800px)")));
+        assert!(!media_applies(Some("(device-width < 1000px)")));
+        set_viewport_metrics(750., 600., 1.);
+        assert!(media_applies(Some(mobile)));
         set_viewport_metrics(saved.0, saved.1, saved.2);
     }
 }
