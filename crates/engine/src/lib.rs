@@ -1041,25 +1041,6 @@ mod tests {
     }
 
     #[test]
-    fn named_grid_areas_place_content_in_the_flexible_column() {
-        let mut e = load_rendered(
-            r#"<!doctype html><style>
-        body {margin:0;display:grid;column-gap:24px;
-          grid-template:min-content 1fr min-content / 196px minmax(0, 1fr);
-          grid-template-areas:"notice notice" "rail pageContent" "footer footer"}
-        #notice {grid-area:notice;height:20px}
-        #rail {grid-area:rail;height:100px}
-        #story {grid-area:pageContent;height:200px}
-        #end {grid-area:footer;height:20px}
-        </style><body><div id="story"></div><div id="notice"></div><div id="rail"></div><div id="end"></div></body>"#,
-            "browser_named_grid_areas.html",
-            1192,
-            600,
-        );
-        assert_eq!(e.console_eval("[story,notice,rail,end].map(n=>{let r=n.getBoundingClientRect();return [r.x,r.y,r.width].join()}).join('|')"),"220,20,972|0,0,1192|0,20,196|0,220,1192");
-    }
-
-    #[test]
     fn viewport_scroll_updates_script_geometry_on_cached_paints() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0"><div style="height:400px"></div>
@@ -1961,6 +1942,25 @@ mod tests {
                 "{markup}"
             );
         }
+    }
+
+    #[test]
+    fn named_grid_areas_place_content_in_the_flexible_column() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        body {margin:0;display:grid;column-gap:24px;
+          grid-template:min-content 1fr min-content / 196px minmax(0, 1fr);
+          grid-template-areas:"notice notice" "rail pageContent" "footer footer"}
+        #notice {grid-area:notice;height:20px}
+        #rail {grid-area:rail;height:100px}
+        #story {grid-area:pageContent;height:200px}
+        #end {grid-area:footer;height:20px}
+        </style><body><div id="story"></div><div id="notice"></div><div id="rail"></div><div id="end"></div></body>"#,
+            "browser_named_grid_areas.html",
+            1192,
+            600,
+        );
+        assert_eq!(e.console_eval("[story,notice,rail,end].map(n=>{let r=n.getBoundingClientRect();return [r.x,r.y,r.width].join()}).join('|')"),"220,20,972|0,0,1192|0,20,196|0,220,1192");
     }
 
     #[test]
