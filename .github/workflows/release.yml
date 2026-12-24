@@ -36,21 +36,22 @@ jobs:
             python3 scripts/release-credits.py > release-notes.md
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: browser-*
+          pattern: untitled-browser-*
           path: artifacts
       - name: Collect release assets
         run: |
           mkdir dist
           # Artifact downloads lose executable permissions.
-          chmod +x artifacts/browser-linux/browser
-          tar -C artifacts/browser-linux -czf dist/browser-linux.tar.gz browser LICENSE Inter-LICENSE.txt
-          (cd artifacts/browser-windows && zip ../../dist/browser-windows.zip browser.exe LICENSE Inter-LICENSE.txt)
+          chmod +x artifacts/untitled-browser-linux/browser
+          tar -C artifacts/untitled-browser-linux -czf dist/untitled-browser-linux.tar.gz browser LICENSE Inter-LICENSE.txt
+          (cd artifacts/untitled-browser-windows && zip ../../dist/untitled-browser-windows.zip browser.exe LICENSE Inter-LICENSE.txt)
           for arch in arm64 x86_64; do
-            mv "artifacts/browser-macos-$arch/"*.dmg{,.sha256} dist/
+            mv "artifacts/untitled-browser-macos-$arch/"*.dmg{,.sha256} dist/
           done
       - name: Publish GitHub release
         uses: softprops/action-gh-release@aa9b70174f03a7f4ac043d379809f662e5231d03 # v3
         with:
+          name: Untitled Browser ${{ github.ref_name }}
           files: dist/*
           body_path: release-notes.md
           fail_on_unmatched_files: true

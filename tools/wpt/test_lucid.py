@@ -1,4 +1,4 @@
-"""After running WPT, run from the Browser root with
+"""After running WPT, run from the Untitled Browser root with
 PYTHONPATH=wpt wpt/_venv3/bin/python tools/wpt/test_lucid.py
 """
 

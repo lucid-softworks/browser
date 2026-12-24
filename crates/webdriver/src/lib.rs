@@ -1,4 +1,4 @@
-//! A W3C WebDriver server for our from-scratch browser engine.
+//! A W3C WebDriver server for Untitled Browser.
 //!
 //! This crate is a thin protocol adapter: it speaks the WebDriver HTTP/JSON wire protocol and
 //! drives an [`engine::Engine`] per session. It is headless (no window) and is intended as the

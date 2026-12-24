@@ -24,6 +24,7 @@ pub(crate) fn layout_inline_children(
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
+    floats: Option<&FloatCtx>,
 ) -> f32 {
     let content = boxx.dimensions.content;
     // Vertical writing modes (geometry only): the inline axis runs top-to-bottom and the block axis
@@ -48,10 +49,31 @@ pub(crate) fn layout_inline_children(
     // We move children out so atomic boxes can be re-emitted into the new child list.
     let original_children = std::mem::take(&mut boxx.children);
     let mut items: Vec<InlineItem> = Vec::new();
-    collect_inline_items(original_children, ctx, avail, styles, measurer, &mut items);
+    collect_inline_items(
+        original_children,
+        ctx,
+        (avail, content.height),
+        styles,
+        measurer,
+        &mut items,
+    );
 
+    // Floats constrain line boxes, not the block or percentage sizing of its children.
+    let floats = floats.filter(|_| !vertical);
+    let band = |y: f32| {
+        if let Some(f) = floats {
+            let (left, right) = f.band(y, 1.);
+            let x = left.max(content.x);
+            (x, (right.min(content.x + avail) - x).max(0.))
+        } else {
+            (content.x, avail)
+        }
+    };
+    let mut line_top = content.y;
+    let mut available = band(line_top).1;
     // Greedy line breaking. Each line is a list of (item, x-offset-within-line).
     struct PlacedLine {
+        top: f32,
         items: Vec<(InlineItem, f32)>, // item + x offset within line
         width: f32,
         height: f32,
@@ -78,11 +100,14 @@ pub(crate) fn layout_inline_children(
             };
             let fs = if max_fs > 0.0 { max_fs } else { *font_size };
             lines.push(PlacedLine {
+                top: line_top,
                 items: std::mem::take(&mut cur),
                 width: cursor_x,
                 height: h,
                 max_font_size: fs,
             });
+            line_top += h;
+            available = band(line_top).1;
             cursor_x = 0.0;
             max_fs = 0.0;
             line_h = 0.0;
@@ -120,6 +145,7 @@ pub(crate) fn layout_inline_children(
         });
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
+        let avail = available;
         let line_avail = if lines.is_empty() {
             (avail - text_indent).max(0.0)
         } else {
@@ -128,6 +154,12 @@ pub(crate) fn layout_inline_children(
         // Preserved spaces hang at the end of a pre-wrap line. Only
         // break after the space run, even across inline element boundaries.
         let can_wrap = match &item {
+            InlineItem::Atomic(b)
+                if matches!(b.content, BoxContent::Caret)
+                    && b.style.white_space == style::WhiteSpace::Pre =>
+            {
+                false
+            }
             InlineItem::Word { text, style, .. }
                 if style.white_space == style::WhiteSpace::PreWrap =>
             {
@@ -145,14 +177,28 @@ pub(crate) fn layout_inline_children(
         };
         if can_wrap && !cur.is_empty() && cursor_x + space_w + w > line_avail {
             lines.push(PlacedLine {
+                top: line_top,
                 items: std::mem::take(&mut cur),
                 width: cursor_x,
                 height: line_h,
                 max_font_size: max_fs,
             });
+            line_top += line_h;
+            available = band(line_top).1;
             cursor_x = 0.0;
             max_fs = 0.0;
             line_h = 0.0;
+        }
+        if cur.is_empty() {
+            if let Some(f) = floats {
+                while w > available && available < content.width {
+                    let Some(bottom) = f.next_bottom_below(line_top) else {
+                        break;
+                    };
+                    line_top = bottom;
+                    available = band(line_top).1;
+                }
+            }
         }
         if !cur.is_empty() {
             cursor_x += space_w;
@@ -164,6 +210,7 @@ pub(crate) fn layout_inline_children(
     }
     if !cur.is_empty() {
         lines.push(PlacedLine {
+            top: line_top,
             items: cur,
             width: cursor_x,
             height: line_h,
@@ -264,11 +311,16 @@ pub(crate) fn layout_inline_children(
         let text_lh = lh;
         // `text-indent` shifts the first line's start by the indent and shrinks its alignment box.
         let indent = if line_idx == 0 { text_indent } else { 0.0 };
+        if line.top > y {
+            total_h += line.top - y;
+            y = line.top;
+        }
+        let (start, avail) = band(y);
         let line_avail = (avail - indent).max(0.0);
         let line_x = match align {
-            TextAlignLocal::Left => content.x + indent,
-            TextAlignLocal::Center => content.x + indent + (line_avail - line.width).max(0.0) / 2.0,
-            TextAlignLocal::Right => content.x + indent + (line_avail - line.width).max(0.0),
+            TextAlignLocal::Left => start + indent,
+            TextAlignLocal::Center => start + indent + (line_avail - line.width).max(0.0) / 2.0,
+            TextAlignLocal::Right => start + indent + (line_avail - line.width).max(0.0),
         };
 
         // Words on this line: emit a `Text` box per contiguous run of words sharing the same
@@ -506,11 +558,12 @@ pub(crate) enum TextAlignLocal {
 pub(crate) fn collect_inline_items(
     children: Vec<LayoutBox>,
     ctx: Ctx,
-    cb_width: f32,
+    containing_size: (f32, f32),
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<InlineItem>,
 ) {
+    let (cb_width, cb_height) = containing_size;
     for mut child in children {
         // Only element/replaced boxes can establish an atomic inline formatting context.
         // A control's generated value text and caret carry its node ID for hit testing, but
@@ -627,7 +680,7 @@ pub(crate) fn collect_inline_items(
                 });
             }
             BoxContent::Inline => {
-                collect_inline_items(child.children, ctx, cb_width, styles, measurer, out);
+                collect_inline_items(child.children, ctx, containing_size, styles, measurer, out);
             }
             BoxContent::Image(_) => {
                 // An atomic inline image: position its (pre-sized) content box at a tentative
@@ -637,9 +690,33 @@ pub(crate) fn collect_inline_items(
                     x: 0.0,
                     y: 0.0,
                     width: cb_width,
-                    height: 0.0,
+                    height: cb_height,
                 };
                 crate::block::size_iframe(&mut child, containing, styles);
+                if !child.style.is_iframe {
+                    if let Some(cs) = style_of(&child, styles) {
+                        let rect = &mut child.dimensions.content;
+                        let limit = |size: Option<style::SizeConstraint>, basis: f32| match size {
+                            Some(style::SizeConstraint::Px(px)) => px.max(0.),
+                            Some(style::SizeConstraint::Pct(p)) if basis > 0. => basis * p,
+                            _ => f32::INFINITY,
+                        };
+                        let w = limit(cs.max_width, cb_width);
+                        let h = limit(cs.max_height, cb_height);
+                        if cs.width.is_none()
+                            && cs.height.is_none()
+                            && rect.width > 0.
+                            && rect.height > 0.
+                        {
+                            let scale = (w / rect.width).min(h / rect.height).min(1.);
+                            rect.width *= scale;
+                            rect.height *= scale;
+                        } else {
+                            rect.width = rect.width.min(w);
+                            rect.height = rect.height.min(h);
+                        }
+                    }
+                }
                 layout_image_box(&mut child, containing);
                 out.push(InlineItem::Atomic(Box::new(child)));
             }
@@ -678,7 +755,11 @@ pub(crate) fn collect_inline_items(
 
 /// Recursively collect words from an inline subtree (used by intrinsic sizing). Inline element
 /// boxes contribute their children's words.
-pub(crate) fn collect_inline_words(children: &[LayoutBox], out: &mut Vec<InlineWord>) {
+pub(crate) fn collect_inline_words(
+    children: &[LayoutBox],
+    out: &mut Vec<InlineWord>,
+    descend: &impl Fn(&LayoutBox) -> bool,
+) {
     for child in children {
         match &child.content {
             BoxContent::Text(text) => {
@@ -696,8 +777,8 @@ pub(crate) fn collect_inline_words(children: &[LayoutBox], out: &mut Vec<InlineW
                     }
                 }
             }
-            BoxContent::Inline => {
-                collect_inline_words(&child.children, out);
+            BoxContent::Inline if descend(child) => {
+                collect_inline_words(&child.children, out, descend);
             }
             _ => {}
         }

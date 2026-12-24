@@ -5369,6 +5369,23 @@ mod tests {
     }
 
     #[test]
+    fn navigator_uses_the_network_identity() {
+        let ua = browser_identity::user_agent();
+        let out = env_eval(
+            "https://example.com/",
+            "[navigator.userAgent, navigator.appVersion, navigator.platform].join('|')",
+        );
+        assert_eq!(
+            out.value,
+            Some(format!(
+                "{ua}|{}|{}",
+                ua.strip_prefix("Mozilla/").unwrap_or(ua),
+                browser_identity::NAVIGATOR_PLATFORM
+            ))
+        );
+    }
+
+    #[test]
     fn navigator_is_a_real_enumerable_object() {
         let out = env_eval(
             "https://example.com/foo?q=1#h",

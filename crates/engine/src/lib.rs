@@ -6,6 +6,7 @@
 //! (`html::parse`, `style`, `layout`) already exist as stubs so wiring them in is additive.
 
 mod canvas;
+mod error_page;
 mod font;
 mod frames;
 mod svg;
@@ -76,7 +77,9 @@ enum LoadState {
     },
     Failed {
         url: String,
-        error: String,
+        error: net::RequestFailure,
+        retry: bool,
+        focused: bool,
     },
 }
 
@@ -85,6 +88,9 @@ enum LoadState {
 struct LayoutCache {
     /// Last viewport offset sent to the script worker for these document rects, in CSS px.
     script_scroll_y: f32,
+    /// Paths to outermost viewport-fixed boxes in the cached tree.
+    fixed_paths: Vec<Vec<usize>>,
+    fixed_scroll_y: f32,
     dw: u32,
     dh: u32,
     root: layout::LayoutBox,
@@ -1038,6 +1044,37 @@ mod tests {
     }
 
     #[test]
+    fn fixed_controls_stay_painted_and_clickable_across_viewport_scrolls() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0">
+            <div style="height:600px"></div>
+            <div style="position:fixed;top:10px;left:0;width:120px;height:50px;background:red">
+            <a id="link" href="https://example.org/" style="display:block;height:30px">Go</a></div>"#,
+            "browser_fixed_scroll_rects.html",
+            300,
+            200,
+        );
+        for scale in [1., 2.] {
+            e.set_viewport(300, 200, scale);
+            for dy in [2000., -30., 0., -2000.] {
+                e.scroll_by(dy * scale);
+                let frame = e.render();
+                let i =
+                    ((50. * scale) as usize * frame.width as usize + (80. * scale) as usize) * 4;
+                assert_eq!(&frame.pixels[i..i + 3], &[255, 0, 0]);
+                assert_eq!(e.console_eval("[link.getBoundingClientRect().top,document.elementFromPoint(10,20).id].join()"),"10,link");
+            }
+        }
+        e.scroll_by(400.);
+        e.render();
+        e.dispatch_click(20., 40.);
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/"
+        );
+    }
+
+    #[test]
     fn viewport_scroll_updates_script_geometry_on_cached_paints() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0"><div style="height:400px"></div>
@@ -1942,6 +1979,25 @@ mod tests {
     }
 
     #[test]
+    fn named_grid_areas_place_content_in_the_flexible_column() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        body {margin:0;display:grid;column-gap:24px;
+          grid-template:min-content 1fr min-content / 196px minmax(0, 1fr);
+          grid-template-areas:"notice notice" "rail pageContent" "footer footer"}
+        #notice {grid-area:notice;height:20px}
+        #rail {grid-area:rail;height:100px}
+        #story {grid-area:pageContent;height:200px}
+        #end {grid-area:footer;height:20px}
+        </style><body><div id="story"></div><div id="notice"></div><div id="rail"></div><div id="end"></div></body>"#,
+            "browser_named_grid_areas.html",
+            1192,
+            600,
+        );
+        assert_eq!(e.console_eval("[story,notice,rail,end].map(n=>{let r=n.getBoundingClientRect();return [r.x,r.y,r.width].join()}).join('|')"),"220,20,972|0,0,1192|0,20,196|0,220,1192");
+    }
+
+    #[test]
     fn body_defaults_to_eight_pixel_margins_unless_overridden() {
         for (markup, expected) in [
             ("<p>quirks", "8,8,8,8,374"),
@@ -1979,6 +2035,37 @@ mod tests {
                 return [body.y,header.y,div.y,body.height,header.height,getComputedStyle(document.querySelector('div')).marginTop].join();
             })()"#), expected, "{style}");
         }
+    }
+
+    #[test]
+    fn column_limits_and_percentage_spacers_leave_search_clickable() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+        body {margin:0;display:flex;flex-direction:column}
+        #hero {display:flex;flex-direction:column;height:700px;max-height:290px}
+        #logo {height:1200px;max-height:230px;flex-shrink:0}
+        #gap {height:calc(100% - 400px)}
+        #pad {box-sizing:border-box;padding:10px;height:60px}
+        #field {height:44px}
+        </style><body><div id="hero"><div id="logo"><div id="gap"></div></div><div id="pad"></div></div><input id="field"></body>"#,
+            "browser_column_limits.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("[hero,logo,gap,pad].map(n=>n.getBoundingClientRect().height).join()"),
+            "290,230,0,60"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(50,305).id"),
+            "field"
+        );
+        assert_eq!(
+            e.console_eval(
+                "gap.style.height='calc(50% + 5px)'; gap.getBoundingClientRect().height"
+            ),
+            "120"
+        );
     }
 
     #[test]
@@ -3592,6 +3679,36 @@ mod tests {
         }
         assert_eq!(px_at(&e, 20, 0), (255, 0, 0));
         assert_eq!(px_at(&e, 2, 10), (255, 0, 0));
+    }
+
+    #[test]
+    fn single_line_fields_keep_one_line_when_empty_or_narrow() {
+        let mut e = load_rendered(
+            r#"<style>
+              .row {display:flex;align-items:start}
+              input {width:52px;line-height:20px;padding:0;border:0}
+              #fixed {height:12px}
+            </style><div class="row">
+              <input id="empty"><input id="postal" type="tel" placeholder="postal code">
+              <input id="value" value="a long search query"><input id="fixed">
+            </div>"#,
+            "browser-single-line-inputs.html",
+            480,
+            120,
+        );
+        let height = |name| {
+            e.node_device_rect(e.node_by_attr_id(name).unwrap())
+                .unwrap()
+                .height
+        };
+        assert_eq!(height("empty"), 20.);
+        assert_eq!(height("postal"), 20.);
+        assert_eq!(height("value"), 20.);
+        assert_eq!(height("fixed"), 12.);
+        let input = e.node_by_attr_id("value").unwrap();
+        assert!(e.focus_text_field(input.0));
+        e.render();
+        assert_eq!(e.node_device_rect(input).unwrap().height, 20.);
     }
 
     #[test]
