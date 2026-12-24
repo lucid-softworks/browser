@@ -950,6 +950,19 @@ pub(crate) fn paint_box_opacity(
                 {
                     Some(img) => {
                         let saved = fb.clip;
+                        // Replaced content clips to the inner curve even when
+                        // overflow is visible and the box has no child boxes.
+                        let corners = if radius > 0. && axis {
+                            let edge = b.dimensions.border;
+                            let pad = b.dimensions.padding;
+                            let inset = (edge.top + pad.top)
+                                .max(edge.left + pad.left)
+                                .max(edge.right + pad.right)
+                                .max(edge.bottom + pad.bottom);
+                            save_rounded_corners(fb, dst, (radius - inset) * xf.a.abs())
+                        } else {
+                            Vec::new()
+                        };
                         let mut target = dst;
                         if let Some(fit) = b.style.image_fit.filter(|_| dst.w > 0 && dst.h > 0) {
                             let fit = match fit {
@@ -972,6 +985,7 @@ pub(crate) fn paint_box_opacity(
                             }
                             fb.blit_rgba(target, &scaled, img.w, img.h);
                         }
+                        restore_rounded_corners(fb, corners);
                         fb.clip = saved;
                     }
                     None => {
@@ -1084,13 +1098,7 @@ pub(crate) fn paint_box_opacity(
             sel_styles,
         );
     }
-    // Restore the part of the parent outside the curve. Saving just the
-    // affected corner pixels keeps this independent of the panel's length.
-    for (i, before, coverage) in corners {
-        for (channel, old) in fb.pixels[i..i + 4].iter_mut().zip(before) {
-            *channel = (old as f32 + (*channel as f32 - old as f32) * coverage).round() as u8;
-        }
-    }
+    restore_rounded_corners(fb, corners);
     fb.clip = outer_clip;
     // Interpolate with the backdrop once, after all children have painted.
     if let Some(mask) = mask {
@@ -1158,6 +1166,16 @@ impl<'a> MaskBackdrop<'a> {
                         / 255) as u8;
                 }
             }
+        }
+    }
+}
+
+fn restore_rounded_corners(fb: &mut Framebuffer, corners: Vec<(usize, [u8; 4], f32)>) {
+    // Restore the part of the parent outside the curve. Saving just the
+    // affected corner pixels keeps this independent of the panel's length.
+    for (i, before, coverage) in corners {
+        for (channel, old) in fb.pixels[i..i + 4].iter_mut().zip(before) {
+            *channel = (old as f32 + (*channel as f32 - old as f32) * coverage).round() as u8;
         }
     }
 }
