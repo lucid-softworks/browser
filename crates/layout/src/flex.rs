@@ -106,7 +106,8 @@ pub(crate) fn layout_flex_with_height(
     // Compute each item's base main size + cross size + flex factors.
     struct Item {
         idx: usize,
-        hyp_main: f32, // base main size after clamping (no min/max here → == base)
+        base_main: f32,
+        hyp_main: f32, // outer size after applying min/max constraints
         grow: f32,
         shrink: f32,
         cross: f32,
@@ -212,7 +213,12 @@ pub(crate) fn layout_flex_with_height(
         };
         metas.push(Item {
             idx: i,
-            hyp_main: base_main,
+            base_main,
+            hyp_main: if main_horizontal {
+                clamp_width(child, base_content, content.width, styles) + main_edges
+            } else {
+                base_main
+            },
             grow: ccs.flex_grow,
             shrink: ccs.flex_shrink,
             cross: cross_content + cross_edges,
@@ -283,11 +289,67 @@ pub(crate) fn layout_flex_with_height(
 
         // Distribute free space: grow if positive, shrink if negative.
         let mut sizes: Vec<f32> = line.iter().map(|&mi| metas[mi].hyp_main).collect();
-        if free > 0.0 && main_horizontal {
-            let total_grow: f32 = line.iter().map(|&mi| metas[mi].grow).sum();
-            if total_grow > 0.0 {
-                for (k, &mi) in line.iter().enumerate() {
-                    sizes[k] += free * (metas[mi].grow / total_grow);
+        if main_horizontal {
+            // CSS Flexbox §9.7: determine the direction from hypothetical
+            // widths, but distribute from the unclamped flex bases. Freeze
+            // only the items responsible for the net min/max violation.
+            let growing = free > 0.;
+            let mut active = Vec::new();
+            for (k, &mi) in line.iter().enumerate() {
+                let item = &metas[mi];
+                let factor = if growing { item.grow } else { item.shrink };
+                if factor <= 0.
+                    || (growing && item.base_main > item.hyp_main)
+                    || (!growing && item.base_main < item.hyp_main)
+                {
+                    continue;
+                }
+                let weight = if growing {
+                    factor
+                } else {
+                    factor * (item.base_main - item.main_edges).max(0.)
+                };
+                sizes[k] = item.base_main;
+                active.push((k, weight, 0f32));
+            }
+            while !active.is_empty() {
+                let available = main_box - total_gap - sizes.iter().sum::<f32>();
+                let total = active.iter().map(|x| x.1).sum::<f32>();
+                let mut violation = 0.;
+                for (k, weight, delta) in &mut active {
+                    let item = &metas[line[*k]];
+                    let share = if total > 0. {
+                        available * (*weight / total)
+                    } else {
+                        0.
+                    };
+                    let target = item.base_main + share;
+                    let bounded = clamp_width(
+                        &boxx.children[item.idx],
+                        target - item.main_edges,
+                        content.width,
+                        styles,
+                    ) + item.main_edges;
+                    *delta = bounded - target;
+                    violation += *delta;
+                    sizes[*k] = bounded;
+                }
+                if violation.abs() < 0.0001 {
+                    break;
+                }
+                let previous = active.len();
+                active.retain(|&(_, _, delta)| {
+                    if violation > 0. {
+                        delta <= 0.
+                    } else {
+                        delta >= 0.
+                    }
+                });
+                if active.len() == previous {
+                    break;
+                }
+                for &(k, _, _) in &active {
+                    sizes[k] = metas[line[k]].base_main;
                 }
             }
         } else if free < 0.0 {
