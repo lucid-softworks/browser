@@ -2973,6 +2973,43 @@ mod tests {
     }
 
     #[test]
+    fn absolute_controls_stack_across_auto_wrappers_and_respect_clips() {
+        for (name, wrapper, expected) in [
+            ("auto", "", "control"),
+            ("local", "z-index:0", "cover"),
+            ("clip", "overflow:hidden", "cover"),
+        ] {
+            let html = format!(
+                r#"<style>
+              body {{margin:0}}
+              section {{position:fixed;inset:0}}
+              a {{position:absolute;top:30px;left:0;width:100px;height:40px}}
+              #cover {{z-index:1;background:red}}
+              #control {{z-index:2;background:lime}}
+              main {{position:absolute;inset:0;height:20px;{wrapper}}}
+              div {{overflow:hidden;height:10px}}
+            </style><section><a id="cover" href="https://example.org/cover"></a>
+            <main><div><a id="control" href="https://example.org/control"></a></div></main></section>"#
+            );
+            let e = load_rendered(&html, &format!("absolute_controls_{name}.html"), 180, 100);
+            assert_eq!(
+                px_at(&e, 20, 45),
+                if expected == "control" {
+                    (0, 255, 0)
+                } else {
+                    (255, 0, 0)
+                },
+                "{name}"
+            );
+            assert_eq!(
+                e.link_at(20., 45.),
+                Some(format!("https://example.org/{expected}")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn sticky_navigation_competes_with_fixed_links_in_the_same_context() {
         for (name, wrapper, level, target) in [
             ("above", "", 50, "features"),

@@ -75,21 +75,34 @@ fn char_prefix(text: &str, mut units: usize) -> &str {
     text
 }
 
-/// Fixed and sticky overlays with a positive stack level participate in their nearest
+#[derive(Clone, Copy, Default)]
+struct OverflowClips {
+    sticky: bool,
+    absolute: bool,
+}
+
+/// Positioned overlays with a positive stack level participate in their nearest
 /// stacking context. Coordinates are absolute after layout. Move the whole
 /// subtree so hit testing and painting use the same order.
 pub(crate) fn order_for_paint(
     root: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    order_subtree(root, styles, true, false, &mut Vec::new(), (0., 0.));
+    order_subtree(
+        root,
+        styles,
+        true,
+        OverflowClips::default(),
+        &mut Vec::new(),
+        (0., 0.),
+    );
 }
 
 fn order_subtree(
     boxx: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     is_context: bool,
-    clipped: bool,
+    clips: OverflowClips,
     overlays: &mut Vec<LayoutBox>,
     (mut dx, mut dy): (f32, f32),
 ) {
@@ -118,7 +131,21 @@ fn order_subtree(
     });
     // Never lift sticky descendants out of a clipping or scrolling ancestor.
     // A new stacking context collects its own overlays inside the clip.
-    let clipped = !is_context && (clipped || boxx.style.clips_overflow);
+    // An absolute descendant escapes overflow between it and its containing
+    // block. Keep it local if the containing block itself is inside a clip.
+    let mut clips = if is_context {
+        OverflowClips::default()
+    } else {
+        clips
+    };
+    if !is_context {
+        clips.sticky |= boxx.style.clips_overflow;
+        if clips.sticky
+            && crate::style_of(boxx, styles).is_some_and(|s| s.position != Position::Static)
+        {
+            clips.absolute = true;
+        }
+    }
     let mut index = 0;
     while index < boxx.children.len() {
         let child = &mut boxx.children[index];
@@ -134,7 +161,7 @@ fn order_subtree(
             // Insert after the originating branch so the stable sort below
             // retains tree order for overlays at equal stack levels.
             let mut lifted = Vec::new();
-            order_subtree(child, styles, boundary, clipped, &mut lifted, (dx, dy));
+            order_subtree(child, styles, boundary, clips, &mut lifted, (dx, dy));
             index += 1;
             if !lifted.is_empty() {
                 let count = lifted.len();
@@ -142,9 +169,11 @@ fn order_subtree(
                 index += count;
             }
         } else {
-            order_subtree(child, styles, boundary, clipped, overlays, (dx, dy));
+            order_subtree(child, styles, boundary, clips, overlays, (dx, dy));
             if style.is_some_and(|s| {
-                (s.position == Position::Fixed || (s.position == Position::Sticky && !clipped))
+                (s.position == Position::Fixed
+                    || (s.position == Position::Absolute && !clips.absolute)
+                    || (s.position == Position::Sticky && !clips.sticky))
                     && s.z_index.unwrap_or(0) > 0
             }) {
                 overlays.push(boxx.children.remove(index));
