@@ -20,6 +20,7 @@ mod sizing;
 pub mod svg;
 mod table;
 mod text_units;
+pub use text_units::grapheme_indices;
 mod types;
 
 pub(crate) use block::*;
@@ -88,6 +89,7 @@ pub fn layout_document(
     };
     // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
     let ctx = Ctx {
+        flex_probes: &Default::default(),
         positioned: viewport,
         query_height: viewport.height,
         quirks_table_basis: None,
@@ -1522,6 +1524,46 @@ mod tests {
             flex_direction: dir,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn nested_flex_probes_bound_measurements_and_preserve_final_placement() {
+        struct Count(std::cell::Cell<usize>);
+        impl TextMeasurer for Count {
+            fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
+                self.0.set(self.0.get() + 1);
+                Stub.text_width(text, px, weight, family)
+            }
+            fn line_height(&self, px: f32, family: Option<&str>) -> f32 {
+                Stub.line_height(px, family)
+            }
+        }
+        let mut doc = dom::Document::new();
+        let mut parent = doc.root();
+        for _ in 0..10 {
+            parent = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                "display:flex;width:200px;height:32px;margin-left:2px;flex-shrink:0",
+            );
+        }
+        let leaf = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            leaf,
+            "style",
+            "width:100px;font-size:10px;line-height:15px",
+        );
+        doc.append_child(leaf, dom::NodeData::Text("hello".into()));
+        let measurer = Count(std::cell::Cell::new(0));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 600., 400., &measurer, &HashMap::new(), None);
+        let r = rect_of(&tree, leaf);
+        assert_eq!((r.x, r.width, r.height), (20., 100., 32.));
+        let calls = measurer.0.get();
+        assert!((1..100).contains(&calls), "text measured {calls} times");
     }
 
     #[test]
@@ -4559,6 +4601,28 @@ mod tests {
     }
 
     #[test]
+    fn flex_row_group_keeps_cells_in_shared_columns() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let table = doc.append_element(body, "table");
+        let group = doc.append_element(table, "tbody");
+        let mut styles = HashMap::new();
+        styles.insert(body, block_style(true));
+        styles.insert(table, disp(style::Display::Flex));
+        styles.insert(group, disp(style::Display::TableRowGroup));
+        let a = build_row(&mut doc, &mut styles, group, "td", &["Wednesday", "1"]);
+        let b = build_row(&mut doc, &mut styles, group, "td", &["2", "Thursday"]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let first = rect_of(&tree, a[0]);
+        let second = rect_of(&tree, a[1]);
+        assert_eq!(first.y, second.y);
+        assert!(second.x >= first.x + first.width);
+        assert_eq!(rect_of(&tree, b[1]).x, second.x);
+        assert!(rect_of(&tree, b[0]).y > first.y);
+        assert!(rect_of(&tree, group).width >= first.width + second.width);
+    }
+
+    #[test]
     fn table_thead_tbody_renders_all_cells() {
         // A table whose rows live inside <thead>/<tbody> must render every cell (regression: row
         // groups used to be inline and their rows vanished).
@@ -5039,6 +5103,46 @@ mod tests {
     }
 
     #[test]
+    fn flex_column_intrinsic_width_uses_widest_inline_item() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let row = doc.append_element(body, "div");
+        let column = doc.append_element(row, "div");
+        let mut styles = HashMap::new();
+        styles.insert(body, block_style(true));
+        styles.insert(
+            row,
+            style::ComputedStyle {
+                display: style::Display::Flex,
+                ..Default::default()
+            },
+        );
+        styles.insert(
+            column,
+            style::ComputedStyle {
+                display: style::Display::Flex,
+                flex_direction: style::FlexDirection::Column,
+                ..Default::default()
+            },
+        );
+        for label in ["short", "longest"] {
+            let link = doc.append_element(column, "a");
+            doc.append_child(link, dom::NodeData::Text(label.into()));
+            styles.insert(
+                link,
+                style::ComputedStyle {
+                    display: style::Display::Inline,
+                    font_size: 10.,
+                    ..Default::default()
+                },
+            );
+        }
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let width = rect_of(&tree, column).width;
+        assert!((width - 42.).abs() < 0.01, "{width}");
+    }
+
+    #[test]
     fn flex_shrink_is_weighted_by_base_size() {
         // Items 300 + 100 (shrink 1 each) in a 200px flex row: the deficit (-200) is split by scaled
         // shrink (flex-shrink × base), so the larger item gives up more → 150 and 50, not 100 and 0.
@@ -5076,6 +5180,47 @@ mod tests {
             "b={}",
             rect_of(&rb, b).width
         );
+    }
+
+    #[test]
+    fn column_justification_uses_laid_out_item_heights() {
+        for (align, start, end) in [
+            (style::JustifyContent::SpaceBetween, 0., 70.),
+            (style::JustifyContent::Center, 20., 50.),
+        ] {
+            let mut doc = dom::Document::new();
+            let body = doc.append_element(doc.root(), "body");
+            let column = doc.append_element(body, "div");
+            let mut styles = HashMap::new();
+            styles.insert(body, block_style(true));
+            styles.insert(
+                column,
+                style::ComputedStyle {
+                    display: style::Display::Flex,
+                    flex_direction: style::FlexDirection::Column,
+                    height: Some(100.),
+                    justify_content: align,
+                    ..Default::default()
+                },
+            );
+            let items = [0, 1].map(|_| {
+                let item = doc.append_element(column, "div");
+                let child = doc.append_element(item, "div");
+                styles.insert(item, block_style(true));
+                styles.insert(
+                    child,
+                    style::ComputedStyle {
+                        height: Some(30.),
+                        ..block_style(true)
+                    },
+                );
+                item
+            });
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let top = rect_of(&tree, column).y;
+            assert_eq!(rect_of(&tree, items[0]).y - top, start);
+            assert_eq!(rect_of(&tree, items[1]).y - top, end);
+        }
     }
 
     #[test]

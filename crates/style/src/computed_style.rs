@@ -393,6 +393,7 @@ impl ComputedStyle {
             | "text-spacing-trim" => Some("normal"),
             "tab-size" => Some("8"),
             "text-align-all" => Some("start"),
+            "text-overflow" => Some("clip"),
             "text-indent" | "word-spacing" => Some("0px"),
             "text-wrap" | "text-wrap-mode" => Some("wrap"),
             "contain-intrinsic-width"
@@ -874,6 +875,7 @@ impl ComputedStyle {
             "letter-spacing",
             "word-spacing",
             "text-indent",
+            "text-overflow",
             "tab-size",
             "hyphens",
             "hyphenate-character",

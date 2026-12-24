@@ -429,7 +429,21 @@ pub(crate) fn raw_text_content(doc: &dom::Document, id: dom::NodeId) -> String {
 }
 
 pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource> {
-    fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<StyleSource>) {
+    style_sources_with_links(doc, base, |_, _, _| {})
+}
+
+pub(crate) fn style_sources_with_links(
+    doc: &dom::Document,
+    base: &str,
+    mut link: impl FnMut(dom::NodeId, &str, &str),
+) -> Vec<StyleSource> {
+    fn walk(
+        doc: &dom::Document,
+        id: dom::NodeId,
+        base: &str,
+        out: &mut Vec<StyleSource>,
+        link: &mut impl FnMut(dom::NodeId, &str, &str),
+    ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             match e.tag.as_str() {
                 "style" => {
@@ -444,6 +458,12 @@ pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource
                     if is_sheet {
                         if let Some(href) = e.attrs.get("href") {
                             if let Some(abs) = resolve_url(base, href) {
+                                if !e.attrs.contains_key("disabled")
+                                    && !abs.starts_with("data:")
+                                    && !href.trim().is_empty()
+                                {
+                                    link(id, href, &abs);
+                                }
                                 out.push(StyleSource::External(abs));
                             }
                         }
@@ -454,11 +474,11 @@ pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource
             }
         }
         for &child in &doc.get(id).children {
-            walk(doc, child, base, out);
+            walk(doc, child, base, out, link);
         }
     }
     let mut out = Vec::new();
-    walk(doc, doc.root(), base, &mut out);
+    walk(doc, doc.root(), base, &mut out, &mut link);
     out
 }
 
@@ -471,14 +491,35 @@ pub fn collect_stylesheets(doc: &dom::Document, base: &str) -> (Vec<css::Stylesh
     NavigationCss::default().collect(collect_style_sources(doc, base), base)
 }
 
-/// Shared only between font discovery and final style collection for one document.
+/// Reuse downloaded styles across font discovery, navigation and later stylesheet edits.
 /// Each pass walks the current sources with its own import cycle guard and limit.
 #[derive(Default)]
 pub(crate) struct NavigationCss {
-    bodies: HashMap<String, std::rc::Rc<str>>,
+    sources: Vec<StyleSource>,
+    base: String,
+    bodies: HashMap<String, std::sync::Arc<str>>,
 }
 
 impl NavigationCss {
+    pub(crate) fn refresh(
+        &mut self,
+        doc: &dom::Document,
+        base: &str,
+        styles: &mut Vec<css::Stylesheet>,
+        console: &mut Vec<String>,
+    ) {
+        let sources = collect_style_sources(doc, base);
+        if self.base != base || self.sources != sources {
+            let (updated, messages) = self.collect(sources, base);
+            *styles = updated;
+            console.extend(messages);
+        }
+    }
+
+    pub(crate) fn fetched(&self, url: &str) -> bool {
+        self.bodies.contains_key(url)
+    }
+
     pub(crate) fn collect(
         &mut self,
         sources: Vec<StyleSource>,
@@ -490,18 +531,21 @@ impl NavigationCss {
         // URLs already fetched (across all sources) so a file imported twice isn't refetched, and
         // import cycles terminate.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for source in sources {
+        for source in &sources {
             match source {
                 StyleSource::Inline(src) => {
                     // Inline `<style>` may itself `@import` (rare, but cheap): resolve those against
                     // the page/base URL, recursively pulling them in BEFORE the inline body's rules.
-                    self.process_css_text(&src, base, &mut sheets, &mut console, &mut seen);
+                    self.process_css_text(src, base, &mut sheets, &mut console, &mut seen);
                 }
                 StyleSource::External(url) => {
-                    self.fetch_css(&url, &mut sheets, &mut console, &mut seen);
+                    self.fetch_css(url, &mut sheets, &mut console, &mut seen);
                 }
             }
         }
+        self.sources = sources;
+        self.base = base.to_owned();
+        self.bodies.retain(|url, _| seen.contains(url));
         (sheets, console)
     }
 
@@ -547,7 +591,7 @@ impl NavigationCss {
             return;
         }
         let text = if let Some(text) = self.bodies.get(url) {
-            std::rc::Rc::clone(text)
+            std::sync::Arc::clone(text)
         } else {
             let resp = match net::fetch(url) {
                 Ok(resp) => resp,
@@ -556,7 +600,7 @@ impl NavigationCss {
                     return;
                 }
             };
-            let text: std::rc::Rc<str> = String::from_utf8_lossy(&resp.body).as_ref().into();
+            let text: std::sync::Arc<str> = String::from_utf8_lossy(&resp.body).as_ref().into();
             self.bodies.insert(url.to_owned(), text.clone());
             text
         };
@@ -614,6 +658,20 @@ pub(crate) fn collect_images(
     base: &str,
     console: &mut Vec<String>,
 ) -> HashMap<dom::NodeId, DecodedImage> {
+    let mut images = HashMap::new();
+    refresh_images(doc, base, console, &mut ImageSources::new(), &mut images);
+    images
+}
+
+pub(crate) type ImageSources = HashMap<dom::NodeId, (String, bool)>;
+
+pub(crate) fn refresh_images(
+    doc: &dom::Document,
+    base: &str,
+    console: &mut Vec<String>,
+    sources: &mut ImageSources,
+    images: &mut HashMap<dom::NodeId, DecodedImage>,
+) {
     // Gather (node, absolute-url) pairs in document order.
     fn walk(
         doc: &dom::Document,
@@ -648,12 +706,39 @@ pub(crate) fn collect_images(
     }
     let mut targets = Vec::new();
     walk(doc, doc.root(), base, &mut targets);
-    if targets.len() > MAX_IMAGES {
+    if targets.len() > MAX_IMAGES && sources.is_empty() {
         for (_, url, _) in targets.drain(MAX_IMAGES..) {
             console.push(format!(
                 "[skipped image (limit {MAX_IMAGES} reached): {url}]"
             ));
         }
+    }
+
+    targets.truncate(MAX_IMAGES);
+    if targets.len() == sources.len()
+        && targets.iter().all(|(id, url, object)| {
+            sources
+                .get(id)
+                .is_some_and(|(old, kind)| old == url && kind == object)
+        })
+    {
+        return;
+    }
+    // Keep failed attempts too, so unrelated layout changes don't retry broken URLs.
+    // Remove only managed entries: the same bitmap table also holds child frames.
+    let next: ImageSources = targets
+        .iter()
+        .map(|(id, url, object)| (*id, (url.clone(), *object)))
+        .collect();
+    for (id, old) in sources.iter() {
+        if next.get(id) != Some(old) {
+            images.remove(id);
+        }
+    }
+    targets.retain(|(id, _, _)| sources.get(id) != next.get(id));
+    *sources = next;
+    if targets.is_empty() {
+        return;
     }
 
     // An object/embed SVG (vs a raster/img source) is decoded with its background applied.
@@ -735,7 +820,6 @@ pub(crate) fn collect_images(
         });
     }
 
-    let mut images = HashMap::new();
     for (node, url, r) in results {
         match r {
             Ok(img) => {
@@ -751,7 +835,6 @@ pub(crate) fn collect_images(
             }
         }
     }
-    images
 }
 
 /// Decode raster image bytes into straight-alpha RGBA8. Returns `None` on decode failure or if
@@ -1171,9 +1254,9 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
     Some(DecodedImage { rgba, w, h })
 }
 
-/// Build a fetch response locally. The fragment is outside the payload and
+/// The fragment is outside the payload and
 /// percent escapes are decoded before interpreting a final base64 marker.
-fn data_response(method: &str, url: &str) -> Option<String> {
+pub(crate) fn data_payload(url: &str) -> Option<(&str, Vec<u8>)> {
     let url = url.split('#').next()?;
     let (meta, payload) = url.get(5..)?.split_once(',')?;
     let mut meta = meta.trim();
@@ -1201,6 +1284,12 @@ fn data_response(method: &str, url: &str) -> Option<String> {
             bytes = base64_decode(unpadded)?;
         }
     }
+    Some((meta, bytes))
+}
+
+fn data_response(method: &str, url: &str) -> Option<String> {
+    let url = url.split('#').next()?;
+    let (meta, mut bytes) = data_payload(url)?;
     let mime = if meta.starts_with(';') {
         format!("text/plain{meta}")
     } else if meta.contains('/') && !meta.contains(['\r', '\n']) {
