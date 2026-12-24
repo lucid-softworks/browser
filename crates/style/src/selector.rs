@@ -1674,7 +1674,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          li { display: block }
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
-         center { text-align: center }
+         center { display: block; text-align: center }
          center > table { margin-left: auto; margin-right: auto; text-align: start }
          table { display: table; border-spacing: 2px }
          tr { display: table-row }
