@@ -10,7 +10,7 @@ mod worker;
 fn main() {
     rune::set_app_id("com.lucidsoftworks.browser");
     if let Err(error) = ui::app().try_run() {
-        eprintln!("Could not start Browser: {error}");
+        eprintln!("Could not start {}: {error}", browser_identity::NAME);
         std::process::exit(1);
     }
 }

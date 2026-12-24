@@ -867,6 +867,7 @@ pub(crate) fn compute_element_style<'a>(
         aspect_ratio: None,
         aspect_ratio_auto: false,
         height_pct: None,
+        height_pct_offset: 0.,
         height: None,
         width_authored: false,
         height_authored: false,
@@ -923,6 +924,7 @@ pub(crate) fn compute_element_style<'a>(
         caption_side_bottom: parent.caption_side_bottom, // inherited
         grid_template_columns: Vec::new(),
         grid_template_rows: Vec::new(),
+        grid_areas: None,
         grid_column: None,
         grid_row: None,
         // Typography extras inherit.

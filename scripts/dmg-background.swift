@@ -36,8 +36,8 @@ func text(_ value: String, top: CGFloat, size: CGFloat, weight: NSFont.Weight, c
 }
 let ink = NSColor(calibratedRed: 0.13, green: 0.17, blue: 0.27, alpha: 1)
 let muted = NSColor(calibratedRed: 0.38, green: 0.43, blue: 0.53, alpha: 1)
-text("Install Browser", top: 38, size: 30, weight: .semibold, color: ink)
-text("Drag Browser to Applications", top: 87, size: 16, weight: .regular, color: muted)
+text("Install Untitled Browser", top: 38, size: 30, weight: .semibold, color: ink)
+text("Drag Untitled Browser to Applications", top: 87, size: 16, weight: .regular, color: muted)
 
 // Finder places its actual app/folder icons over these softly outlined wells.
 for x in [CGFloat(170), CGFloat(470)] {
@@ -60,7 +60,7 @@ arrow.lineCapStyle = .round
 arrow.lineJoinStyle = .round
 NSColor(calibratedRed: 0.34, green: 0.40, blue: 0.77, alpha: 1).setStroke()
 arrow.stroke()
-text("Then open Browser from Applications.", top: 334, size: 14, weight: .medium, color: muted)
+text("Then open Untitled Browser from Applications.", top: 334, size: 14, weight: .medium, color: muted)
 
 NSGraphicsContext.restoreGraphicsState()
 guard let png = bitmap.representation(using: .png, properties: [:]) else {

@@ -15,6 +15,9 @@ impl Engine {
     /// The host owns its history and loads the destination after the event has completed.
     pub fn take_navigation_request(&mut self) -> Option<(String, bool)> {
         let _host = self.js_context.enter();
+        if let LoadState::Failed { url, retry, .. } = &mut self.state {
+            return std::mem::take(retry).then(|| (url.clone(), true));
+        }
         js::take_pending_navigation()
     }
 
@@ -196,6 +199,16 @@ impl Engine {
 
     pub fn dispatch_click(&mut self, x: f32, y: f32) -> bool {
         let _host = self.js_context.enter();
+        if let LoadState::Failed { retry, .. } = &mut self.state {
+            let button = error_page::button(self.vp_w as f32, self.vp_h as f32);
+            let (x, y) = (x / self.scale, y / self.scale);
+            let hit = x >= button.x
+                && x < button.x + button.width
+                && y >= button.y
+                && y < button.y + button.height;
+            *retry |= hit;
+            return hit;
+        }
         // Hit-test in layout (document) coordinates: header_h = 0, left = 0, so add scroll_y.
         let Some(node) = self.mouse_target(x, y) else {
             return false;
@@ -635,6 +648,17 @@ impl Engine {
     }
 
     fn dispatch_key_inner(&mut self, key: &str, code: &str, shift: bool) -> bool {
+        if let LoadState::Failed { retry, focused, .. } = &mut self.state {
+            if key == "Tab" {
+                *focused = !*focused;
+                return *focused;
+            }
+            if *focused && matches!(key, "Enter" | " ") {
+                *retry = true;
+                return true;
+            }
+            return false;
+        }
         self.sync_script_focus();
         if key == "Tab" {
             self.prepare_script_layout();

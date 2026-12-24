@@ -751,7 +751,15 @@ pub(crate) fn build_replaced_or_control(
         String::new()
     };
     if let Some(label) = input_display_text(el, &textarea_default) {
-        let caret = focused == Some(id) && is_caret_field(el);
+        let text_field = is_caret_field(el);
+        let caret = focused == Some(id) && text_field;
+        let single_line = is_input && text_field;
+        let mut ps = ps;
+        if single_line {
+            // A value or placeholder is one unwrapped line, even in a narrow flex item.
+            ps.white_space = style::WhiteSpace::Pre;
+            bx.style.clips_overflow = true;
+        }
         // The value/placeholder text. When focused on a caret field, the "label" includes the
         // placeholder only when there's no real value; browsers hide the placeholder while editing,
         // so suppress it and show just the caret. We can tell value from placeholder by checking
@@ -763,7 +771,11 @@ pub(crate) fn build_replaced_or_control(
         } else {
             label
         };
-        if !show_text.is_empty() {
+        if single_line && show_text.is_empty() && !caret {
+            // Reserve the field's line height without adding placeholder or selection text.
+            bx.children
+                .push(LayoutBox::new(BoxContent::LineBreak, ps.clone(), None));
+        } else if !show_text.is_empty() {
             bx.children.push(LayoutBox::new(
                 BoxContent::Text(show_text),
                 ps.clone(),
@@ -976,7 +988,8 @@ pub(crate) fn build_box(
             // those blocks get a real box (CSS splits the inline around the blocks; we approximate by
             // making the inline parent a block container). Without this, e.g. a block inside a <span>
             // — or the block shadow content of an inline custom-element host — never lays out.
-            let content = if matches!(content, BoxContent::Inline)
+            let content = if cs.display == style::Display::Inline
+                && matches!(content, BoxContent::Inline)
                 && children
                     .iter()
                     .any(|c| matches!(c.content, BoxContent::Block))

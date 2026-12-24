@@ -3,7 +3,7 @@ name: browser-pr-sweep
 description: Manually work through the open lucid-softworks/browser PR queue, request changes where needed and approve and merge reviewed green PRs. Supports a read-only dry run.
 ---
 
-# Browser PR sweep
+# Untitled Browser PR sweep
 
 Run one live pass only when the user explicitly invokes $browser-pr-sweep to sweep the queue. Discussing or editing the skill never starts a pass. With "dry run", preview decisions without any writes, subscriptions or monitoring. Never schedule another pass. Scope every operation to github.com/lucid-softworks/browser. Verify the checkout and authenticated maintainer's repository write access before live actions. Use the maintainer's own credentials. If identity or permission is uncertain, report it and stay read-only.
 
@@ -19,7 +19,7 @@ Use GitHub as shared history across maintainers and runs. Read the description, 
 - If the author still owes the same change, move on silently. Don't repeat a review, ping, or add a status comment. Answer a new substantive question once when you can verify the answer. If a partial fix introduces a new problem, describe only the new information.
 - Once prior concerns are addressed, review the current PR fully. Don't dismiss another reviewer's block or resolve their threads. Flag any remaining human decision. Reuse an existing valid approval for the same revision when applicable.
 
-## Review against Browser’s rules
+## Review against Untitled Browser’s rules
 
 Inspect the complete diff, surrounding behavior, linked issue, tests and interactions with earlier merges. Inspect failed check logs to distinguish regressions from unrelated infrastructure. For first-time or unfamiliar contributors, check prior merged work, spend extra time tracing edge cases and test coverage, and explain the project's conventions with a concrete example or focused test. Apply the same acceptance criteria to everyone.
 
@@ -27,7 +27,7 @@ Use the base branch’s `AGENTS.md`, `.github/pull_request_template.md` and work
 
 - **Scope and title.** Look for one logical change and a Conventional Commit title such as `fix(url): strip tabs before parsing`. The squash title drives release-plz versioning.
 - **Disclosure.** Verify the exact checked confirmation from the template under `## Disclosure` and a single `**Model used:**` line listing all models. If missing, ask the author to edit the description. Never attest on their behalf.
-- **Architecture.** Keep OS and shell concerns out of the portable engine. Check that new dependencies sit behind Browser-owned module boundaries and favor pure Rust.
+- **Architecture.** Keep OS and shell concerns out of the portable engine. Check that new dependencies sit behind Untitled Browser-owned module boundaries and favor pure Rust.
 - **Validation.** Compare reported commands, outcomes and skips with applicable CI. Check workspace formatting, Clippy, tests and relevant desktop jobs. For UI changes look for labeled Before and After screenshots.
 - **Web Platform Tests.** Use the automated WPT smoke results and regression gate when applicable. Do not ask contributors to run WPT, provide a report or explain a skipped local run. Check individual regressions even if totals improve. Never accept edits to vendored tests to make them pass.
 

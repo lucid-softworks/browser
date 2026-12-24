@@ -191,7 +191,7 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
             fonts: font_cache(),
         };
         let page = crate::host_context::page_measurer();
-        let root = layout::layout_document(
+        let mut root = layout::layout_document(
             doc,
             styles,
             vw as f32,
@@ -201,6 +201,11 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
             &intrinsics,
             None,
         );
+        let scroll = state.viewport_scroll_y.get();
+        if scroll != 0. {
+            let paths = layout::viewport_fixed_paths(&root, styles);
+            layout::offset_fixed_boxes(&mut root, &paths, scroll);
+        }
         *state.hit_regions.borrow_mut() = layout::HitRegions::from_layout(&root, 1.0);
         let mut rects = state.layout_rects.borrow_mut();
         // Synchronous layout produces unscrolled geometry.

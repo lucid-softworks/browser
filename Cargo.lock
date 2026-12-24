@@ -663,11 +663,16 @@ dependencies = [
 
 [[package]]
 name = "browser-desktop"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
+ "browser-identity",
  "engine",
  "rune",
 ]
+
+[[package]]
+name = "browser-identity"
+version = "0.1.3"
 
 [[package]]
 name = "built"
@@ -1002,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "css"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "cursor-icon"
@@ -1074,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "dom"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "indexmap",
 ]
@@ -1105,7 +1110,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "brotli",
  "css",
@@ -1244,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "ffi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cbindgen",
  "engine",
@@ -1560,7 +1565,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "html"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "dom",
 ]
@@ -1892,8 +1897,9 @@ dependencies = [
 
 [[package]]
 name = "js"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
+ "browser-identity",
  "css",
  "dom",
  "fontdue",
@@ -2097,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "layout"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "dom",
  "stacker",
@@ -2349,9 +2355,10 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.23.1",
+ "browser-identity",
  "rustls",
  "rustls-pemfile",
  "tungstenite",
@@ -2904,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "paint"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "parking"
@@ -4000,7 +4007,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "style"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "css",
  "dom",
@@ -4677,9 +4684,10 @@ dependencies = [
 
 [[package]]
 name = "webdriver"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.23.1",
+ "browser-identity",
  "engine",
  "image",
  "net",
@@ -5170,7 +5178,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "wurl"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde_json",
 ]
