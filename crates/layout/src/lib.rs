@@ -4077,6 +4077,36 @@ mod tests {
     }
 
     #[test]
+    fn linked_image_percentage_hint_uses_container_unless_css_overrides_it() {
+        for (css, width) in [
+            ("", 320.),
+            ("width:50%", 160.),
+            ("width:auto", 512.),
+            ("width:100px", 100.),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, parent, "style", "width:320px");
+            let link = doc.append_element(parent, "a");
+            let img = doc.append_element(link, "img");
+            set_attr(&mut doc, img, "width", "100%");
+            set_attr(&mut doc, img, "style", css);
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(
+                &doc,
+                &styles,
+                800.,
+                600.,
+                &Stub,
+                &HashMap::from([(img, (512., 256.))]),
+                None,
+            );
+            let rect = rect_of(&tree, img);
+            assert_eq!((rect.width, rect.height), (width, width / 2.), "{css}");
+        }
+    }
+
+    #[test]
     fn image_box_css_width_preserves_intrinsic_aspect_ratio() {
         // CSS width:200, no height, intrinsic 100x50 (2:1) → height 100.
         let mut doc = dom::Document::new();
