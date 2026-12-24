@@ -891,10 +891,24 @@ impl<'a> Parser<'a> {
                 &["td", "th"],
                 &["tr", "thead", "tbody", "tfoot", "table", "template", "html"],
             ),
-            "tr" => self.close_to(
-                &["tr"],
-                &["thead", "tbody", "tfoot", "table", "template", "html"],
-            ),
+            "tr" => {
+                self.close_to(
+                    &["tr"],
+                    &["thead", "tbody", "tfoot", "table", "template", "html"],
+                );
+                // Clear stray wrappers between rows back to the nearest table
+                // or row group. Never cross a template or an inner table.
+                for i in (0..self.open.len()).rev() {
+                    match self.tag_of(self.open[i]) {
+                        "thead" | "tbody" | "tfoot" | "table" => {
+                            self.open.truncate(i + 1);
+                            break;
+                        }
+                        "template" | "html" => break,
+                        _ => {}
+                    }
+                }
+            }
             "option" | "optgroup" => {
                 if self.open.last().map(|&n| self.tag_of(n)) == Some("option") {
                     self.open.pop();
@@ -1940,6 +1954,27 @@ mod tests {
             text_of(&doc, children(&doc, pt)[0]),
             Some("<p>not</p> markup")
         );
+    }
+
+    #[test]
+    fn stray_elements_between_rows_do_not_wrap_the_next_row() {
+        for group in ["", "<tbody>"] {
+            let doc = parse(&format!(
+                "<table>{group}<tr><td>Name</td></tr><tab><br><tr><td>file<td>size</table>"
+            ));
+            let table = children(&doc, body_of(&doc))[0];
+            let parent = if group.is_empty() {
+                table
+            } else {
+                children(&doc, table)[0]
+            };
+            let rows: Vec<_> = children(&doc, parent)
+                .into_iter()
+                .filter(|&id| tag_of(&doc, id) == "tr")
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(children(&doc, rows[1]).len(), 2);
+        }
     }
 
     #[test]
