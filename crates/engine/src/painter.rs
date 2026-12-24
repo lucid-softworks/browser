@@ -199,7 +199,7 @@ impl Affine {
 }
 
 /// Map a CSS-space rect `(x, y, w, h)` through an axis-aligned affine into a device `Rect`.
-/// Caller must ensure `xf.is_axis_aligned()`.
+/// Opposite corners suffice when the transform preserves or swaps the axes.
 pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
     let (x0, y0) = xf.apply(x, y);
     let (x1, y1) = xf.apply(x + w, y + h);
@@ -953,19 +953,21 @@ pub(crate) fn paint_box_opacity(
     }
 
     // CSS `overflow` clipping: clip this box's descendants to its padding box (intersected with any
-    // outer clip), then restore. Axis-aligned only (a rotated clip region is out of scope). This is
+    // outer clip), then restore. A quarter turn swaps the axes but still leaves a rectangular clip. This is
     // what hides `overflow:hidden` content — including the `width:1px;overflow:hidden` "screen
     // reader only" idiom whose text would otherwise leak and disrupt layout.
     let saved_clip = fb.clip;
     let mut corners = Vec::new();
-    if b.style.clips_overflow && xf.is_axis_aligned() {
+    let swaps_axes = xf.a.abs() < 1e-4 && xf.d.abs() < 1e-4;
+    if b.style.clips_overflow && (axis || swaps_axes) {
         let pb = b.dimensions.padding_box();
         let r = xf_rect(xf, pb.x, pb.y, pb.width, pb.height);
         fb.clip = Some(intersect_clip(saved_clip, r));
         if radius > 0. && !b.children.is_empty() {
             let edges = b.dimensions.border;
             let inset = edges.top.max(edges.bottom).max(edges.left).max(edges.right);
-            corners = save_rounded_corners(fb, r, (radius - inset) * xf.a.abs());
+            let scale = if axis { xf.a.abs() } else { xf.c.abs() };
+            corners = save_rounded_corners(fb, r, (radius - inset) * scale);
         }
     }
     for child in &b.children {
@@ -1626,6 +1628,16 @@ pub(crate) fn fill_quad(fb: &mut Framebuffer, pts: [(f32, f32); 4], c: Color) {
     if maxx <= minx || maxy <= miny {
         return;
     }
+    // Transformed fills write pixels directly, so apply the ancestor clip here.
+    let bounds = intersect_clip(
+        fb.clip,
+        Rect {
+            x: minx,
+            y: miny,
+            w: maxx - minx,
+            h: maxy - miny,
+        },
+    );
     // Sign of the cross product of each edge with the point; convex quad → all same sign inside.
     let inside = |px: f32, py: f32| -> bool {
         let mut sign = 0.0_f32;
@@ -1643,9 +1655,9 @@ pub(crate) fn fill_quad(fb: &mut Framebuffer, pts: [(f32, f32); 4], c: Color) {
         }
         true
     };
-    for y in miny..maxy {
+    for y in bounds.y..bounds.y + bounds.h {
         let py = y as f32 + 0.5;
-        for x in minx..maxx {
+        for x in bounds.x..bounds.x + bounds.w {
             let px = x as f32 + 0.5;
             if inside(px, py) {
                 let i = (y as u32 * fb.stride) as usize + (x as usize) * 4;
