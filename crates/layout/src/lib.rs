@@ -5341,6 +5341,30 @@ mod tests {
     }
 
     #[test]
+    fn nested_percentage_tables_reserve_text_and_cell_padding() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        set_attr(&mut doc, table, "style", "width:100px;border-spacing:0");
+        let tr = doc.append_element(table, "tr");
+        let first = doc.append_element(tr, "td");
+        let second = doc.append_element(tr, "td");
+        doc.append_child(second, dom::NodeData::Text("another column".into()));
+        let mut cell = first;
+        for _ in 0..2 {
+            let nested = doc.append_element(cell, "table");
+            set_attr(&mut doc, nested, "style", "width:100%;border-spacing:2px");
+            let row = doc.append_element(nested, "tr");
+            cell = doc.append_element(row, "td");
+            set_attr(&mut doc, cell, "style", "padding:10px;font-size:10px");
+        }
+        doc.append_child(cell, dom::NodeData::Text("Navigation".into()));
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        // 60px of text plus two sets of 20px padding and 4px spacing.
+        assert!(rect_of(&root, second).x - rect_of(&root, first).x >= 108.);
+    }
+
+    #[test]
     fn table_th_is_bold_and_centered() {
         let mut doc = dom::Document::new();
         let root = doc.root();
