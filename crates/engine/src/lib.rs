@@ -2679,6 +2679,22 @@ mod tests {
     }
 
     #[test]
+    fn positioned_checkbox_preserves_inline_flex_label_and_text() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;display:flex}section{position:relative}
+            input{position:absolute;display:inline-flex}
+            label{display:inline-flex;min-height:32px;padding:0 11px;align-items:center}
+            i{display:block;width:20px;height:20px}
+            </style><body><section><input type="checkbox" id="toggle"><label for="toggle" id="languages"><i id="icon"></i><span>Languages</span></label></section></body>"#,
+            "browser_checkbox_label.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("[languages.getBoundingClientRect().height,icon.getBoundingClientRect().width,languages.lastChild.getBoundingClientRect().width>0].join()"), "32,20,true");
+    }
+
+    #[test]
     fn positioned_checkbox_hits_above_later_in_flow_label() {
         let html = r#"<html><body style="margin:0"><div style="position:relative">
           <input id="toggle" type="checkbox" style="position:absolute;left:0;top:0;width:40px;height:40px;opacity:0">
