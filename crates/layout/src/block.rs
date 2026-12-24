@@ -172,7 +172,15 @@ pub(crate) fn layout_block(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) {
-    layout_block_beside_floats(boxx, containing, ctx, styles, measurer, None);
+    layout_block_beside_floats(
+        boxx,
+        containing,
+        ctx,
+        styles,
+        measurer,
+        None,
+        containing.height > 0.,
+    );
 }
 
 fn layout_block_beside_floats(
@@ -182,6 +190,7 @@ fn layout_block_beside_floats(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     floats: Option<&FloatCtx>,
+    definite_cb_height: bool,
 ) {
     // A drawn form widget is replaced-like: its content size was fixed at build time. Place it like
     // an image (origin inside the containing block) and don't run block/inline formatting (which
@@ -411,7 +420,7 @@ fn layout_block_beside_floats(
     resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
 
     // Apply a `position: relative` offset (after normal flow, without affecting siblings).
-    apply_relative_offset(boxx, containing, ctx.scrollport, styles);
+    apply_relative_offset(boxx, containing, ctx.scrollport, styles, definite_cb_height);
 }
 
 #[derive(Default)]
@@ -465,6 +474,7 @@ pub(crate) fn layout_block_children(
     if boxx.node.is_none() && matches!(boxx.content, BoxContent::Block) {
         content.height = ctx.viewport.height;
     }
+    let definite_cb_height = content.height > 0. || explicit_height(boxx, styles).is_some();
     let parent_align = text_align_of(boxx.node, styles);
     // `text-indent` applies to the first formatted line of the block container — i.e. the first
     // in-flow inline (anonymous) box. Tracked so later anonymous boxes aren't re-indented.
@@ -585,7 +595,15 @@ pub(crate) fn layout_block_children(
                     && display_of(child, styles) == style::Display::Block)
                     .then_some(&floats);
                 grow_stack(|| {
-                    layout_block_beside_floats(child, containing, ctx, styles, measurer, adjacent)
+                    layout_block_beside_floats(
+                        child,
+                        containing,
+                        ctx,
+                        styles,
+                        measurer,
+                        adjacent,
+                        definite_cb_height,
+                    )
                 })
             }
             BoxContent::Image(_) | BoxContent::Widget(_) => {
@@ -1341,6 +1359,7 @@ pub(crate) fn apply_relative_offset(
     containing: Rect,
     scrollport: Option<Rect>,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    definite_cb_height: bool,
 ) {
     let cs = match style_of(boxx, styles) {
         Some(cs) => cs,
@@ -1365,11 +1384,24 @@ pub(crate) fn apply_relative_offset(
         .right_spec
         .resolve_px(inset_containing.width)
         .or(cs.right);
-    let top = cs.top_spec.resolve_px(inset_containing.height).or(cs.top);
-    let bottom = cs
-        .bottom_spec
-        .resolve_px(inset_containing.height)
-        .or(cs.bottom);
+    // For relative positioning an unresolved percentage makes the entire
+    // inset auto, including any length term in calc(). A definite zero
+    // height still supplies a valid percentage basis.
+    let vertical = |spec: style::InsetValue, fallback| {
+        if cs.position == style::Position::Relative
+            && !definite_cb_height
+            && matches!(
+                spec,
+                style::InsetValue::Percent(_) | style::InsetValue::Calc { .. }
+            )
+        {
+            None
+        } else {
+            spec.resolve_px(inset_containing.height).or(fallback)
+        }
+    };
+    let top = vertical(cs.top_spec, cs.top);
+    let bottom = vertical(cs.bottom_spec, cs.bottom);
     let (dx, dy) = if cs.position == style::Position::Sticky {
         let margin_box = boxx.dimensions.margin_box();
         let dx = if let Some(left) = left {
