@@ -600,6 +600,78 @@ fn parse_rule_body(
     flush_decls!();
 }
 
+/// Evaluate vendor declaration tests without assuming support for arbitrary
+/// prefixed properties. Leave other conditions to the existing permissive
+/// fallback. A known false conjunct still rules out the entire condition.
+fn supports_condition(prelude: &str) -> bool {
+    fn trim(mut s: &[char]) -> &[char] {
+        while s.first().is_some_and(|c| c.is_whitespace()) {
+            s = &s[1..];
+        }
+        s
+    }
+    fn evaluate(input: &[char], depth: usize) -> Option<bool> {
+        if depth >= 64 {
+            return None;
+        }
+        let mut rest = trim(input);
+        if rest.starts_with(&['n', 'o', 't']) && rest.get(3)?.is_whitespace() {
+            return evaluate(&rest[3..], depth + 1).map(|v| !v);
+        }
+        if !rest.starts_with(&['(']) {
+            let colon = rest.iter().position(|c| *c == ':')?;
+            let name: String = rest[..colon].iter().collect();
+            let name = name.trim();
+            if !name.starts_with('-') || name.starts_with("--") {
+                return None;
+            }
+            return Some(matches!(
+                name,
+                "-webkit-line-clamp"
+                    | "-webkit-mask"
+                    | "-webkit-mask-image"
+                    | "-webkit-tap-highlight-color"
+                    | "-webkit-text-emphasis-color"
+            ));
+        }
+        let mut result = None;
+        let mut operator: Option<bool> = None;
+        loop {
+            if rest.first() != Some(&'(') {
+                return None;
+            }
+            let end = skip_balanced(rest, 0, rest.len(), '(', ')');
+            if end < 2 || rest[end - 1] != ')' {
+                return None;
+            }
+            let term = evaluate(&rest[1..end - 1], depth + 1);
+            result = match operator {
+                None => term,
+                Some(and) if result == Some(!and) || term == Some(!and) => Some(!and),
+                Some(and) if result.is_some() && term.is_some() => Some(and),
+                _ => None,
+            };
+            rest = trim(&rest[end..]);
+            if rest.is_empty() {
+                return result;
+            }
+            let (and, len) = if rest.starts_with(&['a', 'n', 'd']) {
+                (true, 3)
+            } else if rest.starts_with(&['o', 'r']) {
+                (false, 2)
+            } else {
+                return None;
+            };
+            if operator.is_some_and(|previous| previous != and) {
+                return None;
+            }
+            operator = Some(and);
+            rest = trim(&rest[len..]);
+        }
+    }
+    evaluate(&prelude.to_ascii_lowercase().chars().collect::<Vec<_>>(), 0).unwrap_or(true)
+}
+
 /// Handle an at-rule nested inside a rule body. `@media`/`@supports` blocks are unwrapped: their
 /// inner content is parsed as a rule body against `parent_selectors`, with `@media` extending the
 /// media context. Other at-rules are consumed/skipped. Returns the position past the at-rule.
@@ -667,7 +739,7 @@ fn parse_nested_at_rule(
                 out,
             );
         }
-        "supports" => {
+        "supports" if supports_condition(prelude) => {
             parse_rule_body(
                 bytes,
                 body_start,
@@ -936,6 +1008,7 @@ fn parse_at_rule(
             let combined = combine_query(container, &cond);
             parse_rules(bytes, body_start, body_end, media, Some(&combined), out);
         }
+        "supports" if !supports_condition(prelude) => {}
         "supports" | "layer" => {
             // Unwrap: parse the inner content as normal rules, preserving media/container context.
             parse_rules(bytes, body_start, body_end, media, container, out);
@@ -1366,6 +1439,25 @@ mod tests {
             sheet.rules[1].declarations,
             vec![("color".to_string(), "blue".to_string())]
         );
+    }
+
+    #[test]
+    fn unsupported_prefixed_declarations_gate_nested_and_top_level_rules() {
+        let sheet = parse(
+            r#"
+        @supports ((-webkit-text-fill-color:transparent) and ((-webkit-background-clip:text) or (background-clip:text))) { .no {color:red} }
+        .input { @supports (-unknown-x: on) {color:red} }
+        @supports not (-unknown-x: on) { .fallback {color:green} }
+        @supports (-unknown-x: on) or (display:grid) { .grid {display:grid} }
+        @supports (-webkit-line-clamp:2) { .clamp {display:block} }
+        "#,
+        );
+        let selectors: Vec<_> = sheet
+            .rules
+            .iter()
+            .flat_map(|r| r.selectors.iter().map(String::as_str))
+            .collect();
+        assert_eq!(selectors, [".fallback", ".grid", ".clamp"]);
     }
 
     #[test]

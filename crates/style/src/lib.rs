@@ -1651,6 +1651,14 @@ mod tests {
         for active in [false, true] {
             set_forced_colors(active);
             let active = forced_colors_active();
+            assert!(!media_applies(Some("(-ms-high-contrast: active)")));
+            assert!(!media_applies(Some("(-ms-high-contrast)")));
+            assert_eq!(
+                media_applies(Some(
+                    "screen and (-ms-high-contrast:active),screen and (forced-colors:active)"
+                )),
+                active
+            );
             assert_eq!(media_applies(Some("(forced-colors)")), active);
             assert_eq!(
                 media_applies(Some("screen and (FORCED-COLORS: ACTIVE)")),

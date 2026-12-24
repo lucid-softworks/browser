@@ -103,6 +103,9 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                             return false;
                         }
                     }
+                    // The proprietary IE media feature is unsupported, including
+                    // when it is an alternative to a standard forced-colors test.
+                    "-ms-high-contrast" => return false,
                     "forced-colors" => {
                         let expected = if forced_colors_active() {
                             "active"
@@ -122,6 +125,8 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                     // Unrecognized features (other prefers-*, hover, …): treat as matching.
                     _ => {}
                 }
+            } else if inner.trim() == "-ms-high-contrast" {
+                return false;
             } else if inner.trim() == "forced-colors" {
                 if !forced_colors_active() {
                     return false;
