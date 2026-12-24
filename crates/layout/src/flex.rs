@@ -169,6 +169,21 @@ fn layout_flex_with_height(
         let cross_content = if main_horizontal {
             ccs.height
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
+        } else if matches!(cs.flex_wrap, style::FlexWrap::NoWrap)
+            && matches!(
+                match ccs.align_self {
+                    style::AlignSelf::Auto => align_items_to_self(cs.align_items),
+                    other => other,
+                },
+                style::AlignSelf::Stretch
+            )
+            && !ccs.margin_auto[1]
+            && !ccs.margin_auto[3]
+            && resolved_width(child, styles, content.width).is_none()
+        {
+            // A single column stretches auto-width items to the container.
+            // Measure wrapping at that width so the next item clears the text.
+            (content.width - cross_edges).max(0.)
         } else {
             content_width()
         };
