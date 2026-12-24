@@ -2973,6 +2973,32 @@ mod tests {
     }
 
     #[test]
+    fn sticky_navigation_competes_with_fixed_links_in_the_same_context() {
+        for (name, wrapper, level, target) in [
+            ("above", "", 50, "features"),
+            ("below", "", 30, "skip"),
+            ("nested", "position:relative;z-index:1", 50, "skip"),
+        ] {
+            let html = format!(
+                r#"<style>
+              body {{ margin:0 }}
+              a {{ display:block;width:200px;height:56px }}
+              #skip {{ position:fixed;top:56px;transform:translateY(-100%);opacity:0;z-index:40 }}
+              header {{ position:sticky;top:0;z-index:{level} }}
+              main {{ {wrapper} }}
+            </style><a id="skip" href="https://example.org/skip">Skip</a>
+            <main><header><a href="https://example.org/features">Features</a></header></main>"#
+            );
+            let e = load_rendered(&html, &format!("sticky_links_{name}.html"), 320, 200);
+            assert_eq!(
+                e.link_at(30., 20.),
+                Some(format!("https://example.org/{target}")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_fixed_dialog_stacks_in_nearest_context() {
         for (name, wrapper, level, expected) in [
             ("auto", "", 3, "dialog"),

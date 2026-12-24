@@ -75,20 +75,21 @@ fn char_prefix(text: &str, mut units: usize) -> &str {
     text
 }
 
-/// Fixed overlays with a positive stack level participate in their nearest
+/// Fixed and sticky overlays with a positive stack level participate in their nearest
 /// stacking context. Coordinates are absolute after layout. Move the whole
 /// subtree so hit testing and painting use the same order.
 pub(crate) fn order_for_paint(
     root: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    order_subtree(root, styles, true, &mut Vec::new(), (0., 0.));
+    order_subtree(root, styles, true, false, &mut Vec::new(), (0., 0.));
 }
 
 fn order_subtree(
     boxx: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     is_context: bool,
+    clipped: bool,
     overlays: &mut Vec<LayoutBox>,
     (mut dx, mut dy): (f32, f32),
 ) {
@@ -115,6 +116,9 @@ fn order_subtree(
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         )
     });
+    // Never lift sticky descendants out of a clipping or scrolling ancestor.
+    // A new stacking context collects its own overlays inside the clip.
+    let clipped = !is_context && (clipped || boxx.style.clips_overflow);
     let mut index = 0;
     while index < boxx.children.len() {
         let child = &mut boxx.children[index];
@@ -130,7 +134,7 @@ fn order_subtree(
             // Insert after the originating branch so the stable sort below
             // retains tree order for overlays at equal stack levels.
             let mut lifted = Vec::new();
-            order_subtree(child, styles, boundary, &mut lifted, (dx, dy));
+            order_subtree(child, styles, boundary, clipped, &mut lifted, (dx, dy));
             index += 1;
             if !lifted.is_empty() {
                 let count = lifted.len();
@@ -138,8 +142,11 @@ fn order_subtree(
                 index += count;
             }
         } else {
-            order_subtree(child, styles, boundary, overlays, (dx, dy));
-            if style.is_some_and(|s| s.position == Position::Fixed && s.z_index.unwrap_or(0) > 0) {
+            order_subtree(child, styles, boundary, clipped, overlays, (dx, dy));
+            if style.is_some_and(|s| {
+                (s.position == Position::Fixed || (s.position == Position::Sticky && !clipped))
+                    && s.z_index.unwrap_or(0) > 0
+            }) {
                 overlays.push(boxx.children.remove(index));
             } else {
                 index += 1;
