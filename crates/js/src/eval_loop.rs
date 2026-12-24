@@ -200,6 +200,7 @@ pub(crate) fn drain_event_loop(
         state.console.borrow_mut().clear();
     }
 
+    crate::iframe::begin_frame_drain(scope);
     // Reset the per-drain interval-fired set, then fire lifecycle events
     // (readystatechange/DOMContentLoaded/load) — idempotent, so re-running on a tick costs nothing.
     eval_internal(

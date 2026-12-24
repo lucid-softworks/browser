@@ -803,6 +803,29 @@ fn realm_is_active(scope: &mut Ctx, realm: &Realm) -> bool {
     })
 }
 
+/// Each frame has a separate timer queue. Permit its intervals to run once
+/// per outer drain even when the parent repeatedly pumps child jobs.
+pub(crate) fn begin_frame_drain(scope: &mut Ctx) {
+    let mut realms = Vec::new();
+    with_frames(scope, |r, _| {
+        realms.extend(
+            r.borrow()
+                .iter()
+                .filter(|f| f.alive)
+                .map(|f| f.context.clone()),
+        );
+    });
+    for realm in realms {
+        let _ = with_realm(scope, &realm, |ctx| {
+            eval_internal(
+                ctx,
+                "if (typeof __beginDrain === 'function') __beginDrain();",
+                "<frame-drain>",
+            )
+        });
+    }
+}
+
 pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
     let mut ctxs: Vec<Realm> = Vec::new();
     let mut fetches: Vec<(Realm, FetchCompletion)> = Vec::new();

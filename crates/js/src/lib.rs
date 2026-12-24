@@ -9183,6 +9183,33 @@ mod tests {
     }
 
     #[test]
+    fn iframe_intervals_resume_on_subsequent_ticks() {
+        let (session,_,outputs)=Session::new(
+            html::parse("<body></body>"),
+            vec![r#"var f=document.createElement('iframe');
+                f.srcdoc="<body><script>var count=0;setInterval(()=>{document.body.id=String(++count)},1)</script></body>";
+                document.body.appendChild(f);"#.to_owned()],
+            vec![],HashMap::new(),"https://example.test/",no_fetch(),no_request(),no_ws(),noop_cookie_get(),noop_cookie_set(),None,
+        );
+        assert_eq!(outputs[0].error, None);
+        let count = || {
+            let frames = session.frame_snapshots();
+            let doc = &frames[0].doc;
+            let body = find_by_tag(doc, doc.root(), "body").unwrap();
+            attr_of(doc, body, "id")
+                .unwrap_or_default()
+                .parse::<usize>()
+                .unwrap_or(0)
+        };
+        for _ in 0..2 {
+            let before = count();
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            session.tick();
+            assert_eq!(count(), before + 1);
+        }
+    }
+
+    #[test]
     fn session_timer_runs_on_tick() {
         let doc = html::parse("<body></body>");
         // An interval fires during load, then again over real time as ticks pump the loop.
