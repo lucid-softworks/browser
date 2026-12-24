@@ -623,6 +623,15 @@ pub(crate) fn collect_inline_items(
                 height: if textarea { cb_height } else { 0.0 },
             };
             layout_block(&mut child, containing, ctx, styles, measurer);
+            // CSS 2.2 §10.3.9–10.3.10: inline-level auto margins are zero.
+            // Undo block centering before measuring the line. Placement below
+            // translates the whole subtree from its resulting margin box.
+            child.dimensions.margin.left = m.left;
+            child.dimensions.margin.right = m.right;
+            if let Some(used) = &mut child.used_margins {
+                used[3] = m.left;
+                used[1] = m.right;
+            }
             out.push(InlineItem::Atomic(Box::new(child)));
             continue;
         }

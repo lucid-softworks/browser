@@ -680,6 +680,33 @@ mod tests {
         assert_eq!((rect.width, rect.height), (80., 60.));
     }
     #[test]
+    fn inline_block_auto_margins_do_not_consume_line_space() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let first = doc.append_element(body, "a");
+        let second = doc.append_element(body, "a");
+        let mut centered = inline_block(40., 20.);
+        centered.margin_auto = [false, true, false, true];
+        let mut mixed = inline_block(40., 20.);
+        mixed.margin_auto[1] = true;
+        mixed.margin.left = 5.;
+        let styles = HashMap::from([
+            (body, block_style(true)),
+            (first, centered),
+            (second, mixed),
+        ]);
+        let root = layout_document(&doc, &styles, 100., 100., &Stub, &HashMap::new(), None);
+        for (node, x, left) in [(first, 0., 0.), (second, 45., 5.)] {
+            let item = find_box(&root, &|b| b.node == Some(node)).unwrap();
+            assert_eq!(
+                (item.dimensions.content.x, item.dimensions.content.y),
+                (x, 0.)
+            );
+            assert_eq!(item.used_margins, Some([0., 0., 0., left]));
+        }
+    }
+
+    #[test]
     fn collapsed_space_before_inline_block_is_measured_and_wraps() {
         for (text, width, expected_x) in [("a", 100., 12.), ("a   ", 100., 24.), ("a ", 33., 0.)] {
             let mut doc = dom::Document::new();
