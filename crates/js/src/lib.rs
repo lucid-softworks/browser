@@ -11,6 +11,7 @@ use execution::{
     controlled_engine, execution_budget, ExecutionControl, EXECUTION_BUDGET, EXECUTION_STOPPED,
 };
 mod realms;
+mod reflection;
 pub(crate) use realms::*;
 
 mod inner_text;
@@ -2188,6 +2189,102 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("false|false|until-found|true|true|false|custom=true|false|attr=until-found|attr=null"));
+    }
+
+    #[test]
+    fn reflected_numeric_constraints_and_nullable_keywords() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let input=document.createElement("input"), area=document.createElement("textarea");
+            let video=document.createElement("video"), progress=document.createElement("progress");
+            let result=[input.size, area.rows, video.crossOrigin===null];
+            input.size=4294967301;
+            area.rows=0;
+            video.crossOrigin="USE-CREDENTIALS";
+            result.push(input.size,area.getAttribute("rows"),video.crossOrigin);
+            video.crossOrigin=null;
+            result.push(video.hasAttribute("crossorigin"));
+            progress.setAttribute("max"," +.25e2trailing");
+            progress.max=-5;
+            result.push(progress.max);
+            progress.setAttribute("max","1e999");
+            result.push(progress.max);
+            try {input.size=0;}catch(e){result.push(e.name,input.size);}
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("20|2|true|5|2|use-credentials|false|25|1|IndexSizeError|5")
+        );
+    }
+
+    #[test]
+    fn reflected_accessors_are_shared_but_state_is_per_element() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let a=document.createElement("link"),b=document.createElement("link");
+            let descriptor=el=>Object.getOwnPropertyDescriptor(el,"href");
+            a.nonce="secret";
+            b.setAttribute("nonce","attribute");
+            descriptor(a).set.call(b,"/styles.css");
+            [descriptor(a).get===descriptor(b).get,a.href,b.href,a.nonce,b.nonce,a.hasAttribute("nonce")].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true||https://example.test/styles.css|secret|attribute|false")
+        );
+    }
+
+    #[test]
+    fn token_lists_preserve_identity_and_reentrant_changes() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let e=document.createElement("link"), list=e.relList, result=[];
+            e.relList="first second";
+            let it=list.values();
+            result.push(list instanceof DOMTokenList, list===e.relList, it.next().value);
+            e.rel="new other";
+            result.push(it.next().value);
+            list.add({toString(){e.rel="changed";return "last"}});
+            try {list.add("extra","bad token")}catch(e){result.push(e.name)}
+            result.push(list.value, 1 in list, "01" in list);
+            let output=document.createElement("output");
+            output.htmlFor="a b";
+            result.push(output.htmlFor[1],output.getAttribute("for"));
+            let svg=document.createElementNS("http://www.w3.org/2000/svg","a");
+            result.push(svg.relList===svg.relList);
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|first|other|InvalidCharacterError|changed last|true|false|b|a b|true")
+        );
+    }
+
+    #[test]
+    fn resizing_canvas_resets_commands_and_reflects_unsigned_defaults() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let canvas=document.createElement("canvas"), ctx=canvas.getContext("2d");
+            ctx.fillRect(0,0,1,1);
+            let drawn=ctx.__list.length>0;
+            canvas.width=-1;
+            canvas.height=4294967310;
+            [drawn,ctx.__list.length,canvas.width,canvas.height,canvas.getAttribute("width")].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("true|0|300|14|300"));
     }
 
     #[test]

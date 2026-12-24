@@ -282,7 +282,6 @@
     // DOMString attribute reflections that document.js would otherwise install as own props.
     function reflectStr(proto, prop, attr) { Object.defineProperty(proto, prop, { get: function () { var v = getAttr(this.__node, attr); return v == null ? "" : v; }, set: function (v) { setAttr(this.__node, attr, String(v)); }, enumerable: true, configurable: true }); }
     ["download", "ping", "rel", "hreflang", "type", "referrerPolicy"].forEach(function (p) { reflectStr(G.SVGAElement.prototype, p, p === "referrerPolicy" ? "referrerpolicy" : p); });
-    Object.defineProperty(G.SVGAElement.prototype, "relList", { get: function () { var tl = globalThis.__makeTokenList(this.__node, "rel"); try { Object.setPrototypeOf(tl, globalThis.DOMTokenList.prototype); } catch (e) {} return tl; }, set: function (v) { setAttr(this.__node, "rel", String(v)); }, enumerable: true, configurable: true });
     // HTMLHyperlinkElementUtils-style URL decomposition over the resolved href.
     var aHrefURL = function (el) { var h = getAttr(el.__node, "href"); if (h == null) { h = getAttr(el.__node, "xlink:href"); } try { return new globalThis.URL(h == null ? "" : h, el.ownerDocument && (el.ownerDocument.baseURI || el.ownerDocument.URL)); } catch (e) { return null; } };
     ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"].forEach(function (p) {

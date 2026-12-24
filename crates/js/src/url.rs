@@ -312,7 +312,7 @@ const FIELDS: [&str; 11] = [
     "hash", "origin",
 ];
 
-fn component(u: &Url, name: &str) -> String {
+pub(super) fn component(u: &Url, name: &str) -> String {
     match name {
         "href" | "toString" | "toJSON" => u.href(),
         "protocol" => format!("{}:", u.scheme()),

@@ -85,6 +85,7 @@ fn html_interface(tag: &str) -> &'static str {
         "textarea" => "HTMLTextAreaElement",
         "form" => "HTMLFormElement",
         "label" => "HTMLLabelElement",
+        "output" => "HTMLOutputElement",
         "ul" => "HTMLUListElement",
         "ol" => "HTMLOListElement",
         "li" => "HTMLLIElement",
@@ -345,6 +346,10 @@ fn apply_prototype(ctx: &mut Ctx, wrapper: &Value, id: dom::NodeId) -> Result<()
         11 => "DocumentFragment",
         _ => return Ok(()),
     };
+    set_interface(ctx, wrapper, name)
+}
+
+fn set_interface(ctx: &mut Ctx, wrapper: &Value, name: &str) -> Result<(), Value> {
     let global = ctx.global_this();
     let ctor = ctx.member_get(&global, name)?;
     if ctor.is_callable() {
@@ -369,7 +374,17 @@ fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
     ctx.define_accessor_value(obj, key, Some(get), None, true);
 }
 
-fn node_fields(ctx: &mut Ctx, obj: &Value, id: dom::NodeId, meta: &Value) -> Result<(), Value> {
+enum ElementName {
+    Svg(String),
+    Html(String),
+}
+
+fn node_fields(
+    ctx: &mut Ctx,
+    obj: &Value,
+    id: dom::NodeId,
+    meta: &Value,
+) -> Result<Option<ElementName>, Value> {
     use dom::NodeData::*;
     let state = host_state(ctx);
     let doc = state.doc.borrow();
@@ -441,22 +456,19 @@ fn node_fields(ctx: &mut Ctx, obj: &Value, id: dom::NodeId, meta: &Value) -> Res
     } else {
         name
     };
-    if is_svg(&ns) {
-        // SMIL, geometry and hit testing use a normalized, unprefixed name.
+    // Keep the normalized name for native initialization. Reading it back
+    // through the public getters would enter Lumen again for every element.
+    let element = if is_svg(&ns) {
         let normalized = local.to_rust_string_lossy(ctx).to_ascii_lowercase();
-        let global = ctx.global_this();
-        if let Some(define) = ctx.realm_value_for_host(&global, "browser.defineProperty") {
-            let desc = ctx.new_object_with_proto(&Value::Null);
-            ctx.member_set(&desc, "value", Value::str(normalized))?;
-            ctx.member_set(&desc, "writable", Value::Bool(true))?;
-            ctx.member_set(&desc, "configurable", Value::Bool(true))?;
-            ctx.invoke(
-                define,
-                Value::Undefined,
-                &[obj.clone(), Value::str("__localName"), desc],
-            )?;
-        }
-    }
+        hidden(ctx, obj, "__localName", Value::str(&normalized))?;
+        Some(ElementName::Svg(normalized))
+    } else if matches!(&ns, Value::Str(s) if &**s=="http://www.w3.org/1999/xhtml") {
+        Some(ElementName::Html(
+            tag.to_rust_string_lossy(ctx).to_ascii_lowercase(),
+        ))
+    } else {
+        None
+    };
     for (key, value) in [
         ("tagName", tag),
         ("nodeName", name),
@@ -466,7 +478,7 @@ fn node_fields(ctx: &mut Ctx, obj: &Value, id: dom::NodeId, meta: &Value) -> Res
     ] {
         getter(ctx, obj, key, value);
     }
-    Ok(())
+    Ok(element)
 }
 
 pub(super) fn node_id(ctx: &mut Ctx, value: &Value) -> Option<dom::NodeId> {
@@ -497,7 +509,7 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
         return Ok(cached);
     }
     let obj = Value::Obj(ctx.new_object());
-    node_fields(ctx, &obj, id, meta)?;
+    let element = node_fields(ctx, &obj, id, meta)?;
     let global = ctx.global_this();
     let token = ctx
         .realm_value_for_host(&global, "browser.nodeToken")
@@ -515,26 +527,48 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
         if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
             state.node_wrappers.borrow_mut().insert(id, weak);
         }
-        // Attribute-free SVG nodes need no inline handlers or HTML-specific
-        // initialization. All their IDL properties now live on prototypes.
-        let bare_svg = matches!(&state.doc.borrow().get(id).data, dom::NodeData::Element(el) if el.attrs.is_empty())
-            && is_svg(&ctx.member_get(&obj, "namespaceURI")?);
-        let character_or_fragment = matches!(
-            state.doc.borrow().get(id).data,
+        // Only these elements still need per-instance script hooks. The
+        // remainder can install their reflected attributes directly.
+        let native = match &state.doc.borrow().get(id).data {
+            dom::NodeData::Element(el) => {
+                !el.attrs
+                    .keys()
+                    .any(|key| key == "popover" || key.starts_with("on"))
+                    && match &element {
+                        Some(ElementName::Html(tag)) => !matches!(
+                            tag.as_str(),
+                            "input"
+                                | "textarea"
+                                | "select"
+                                | "script"
+                                | "style"
+                                | "link"
+                                | "dialog"
+                        ),
+                        Some(ElementName::Svg(tag)) => !matches!(tag.as_str(), "script" | "style"),
+                        None => false,
+                    }
+            }
             dom::NodeData::Text(_)
-                | dom::NodeData::Comment(_)
-                | dom::NodeData::Cdata(_)
-                | dom::NodeData::ProcessingInstruction(_)
-                | dom::NodeData::DocumentFragment
-        );
-        // These HTML interfaces have only prototype-backed properties.
-        // Inline handlers and popovers still need per-instance setup.
-        let simple_html = matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el)
-            if matches!(el.tag.as_str(),"html"|"head"|"title"|"body"|"frameset"|"div"|"span"|"p"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6")
-            && !el.attrs.keys().any(|key|key=="popover" || key.starts_with("on")))
-            && matches!(ctx.member_get(&obj,"namespaceURI")?,Value::Str(ns) if &*ns=="http://www.w3.org/1999/xhtml");
-        if bare_svg || character_or_fragment || simple_html {
-            apply_prototype(ctx, &obj, id)?;
+            | dom::NodeData::Comment(_)
+            | dom::NodeData::Cdata(_)
+            | dom::NodeData::ProcessingInstruction(_)
+            | dom::NodeData::DocumentFragment => true,
+            _ => false,
+        };
+        if native {
+            match element {
+                Some(ElementName::Svg(tag)) => set_interface(
+                    ctx,
+                    &obj,
+                    svg_interfaces::interface(&tag).unwrap_or("SVGElement"),
+                )?,
+                Some(ElementName::Html(tag)) => {
+                    set_interface(ctx, &obj, html_interface(&tag))?;
+                    reflection::apply_html(ctx, &obj, &tag)?;
+                }
+                None => apply_prototype(ctx, &obj, id)?,
+            }
             let registry = ctx.new_object_with_proto(&Value::Null);
             hidden(ctx, &obj, "__listeners", registry)?;
             hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
@@ -609,7 +643,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             node_properties::install(ctx, &proto, true);
             install_string_reflections(ctx, &interfaces.global)?;
             let lazy = ctx.member_get(tables, "lazyProperties")?;
-            for name in ["__styleObj", "classList", "dataset"] {
+            for name in ["__styleObj", "dataset"] {
                 let descriptor = ctx.member_get(&lazy, name)?;
                 let get = ctx.member_get(&descriptor, "get")?;
                 let set = ctx.member_get(&descriptor, "set")?;
@@ -618,7 +652,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
                     name,
                     Some(get),
                     set.is_callable().then_some(set),
-                    name == "classList",
+                    false,
                 );
             }
             for (target, key) in [
@@ -640,38 +674,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             // mixin belongs on the common Element prototype.
             let html = ctx.member_get(&interfaces.global, "HTMLElement")?;
             let html_proto = ctx.member_get(&html, "prototype")?;
-            let reflect = ctx.member_get(tables, "reflect")?;
-            let globals = ctx.member_get(tables, "globals")?;
-            for key in [
-                "nonce",
-                "autofocus",
-                "tabIndex",
-                "title",
-                "lang",
-                "accessKey",
-                "translate",
-                "slot",
-                "dir",
-                "autocapitalize",
-                "enterKeyHint",
-                "inputMode",
-            ] {
-                let target = match key {
-                    "nonce" | "autofocus" | "tabIndex" => &proto,
-                    _ => &html_proto,
-                };
-                let spec = ctx.member_get(&globals, key)?;
-                ctx.invoke(
-                    reflect.clone(),
-                    Value::Undefined,
-                    &[
-                        target.clone(),
-                        Value::str(key),
-                        spec,
-                        Value::str(format!("global:{key}")),
-                    ],
-                )?;
-            }
+            reflection::globals(ctx, &proto, &html_proto)?;
             let node = ctx.member_get(&interfaces.global, "Node")?;
             let proto = ctx.member_get(&node, "prototype")?;
             let names = ctx.member_get(tables, "handlers")?;

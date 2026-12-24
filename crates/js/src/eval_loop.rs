@@ -135,6 +135,7 @@ pub(crate) fn prepare_environment(
     }
     configure_page(scope, url)?;
     url::install(scope).map_err(|_| "URL")?;
+    reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
