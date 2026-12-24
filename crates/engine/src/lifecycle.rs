@@ -367,7 +367,14 @@ impl Engine {
                 let is_image = !is_xml
                     && (ct.starts_with("image/")
                         || (!ct.contains("html") && url_has_image_extension(&meta.final_url)));
-                let final_doc = if is_image {
+                // An explicit text/plain response takes priority over filename guesses.
+                let plain = ct
+                    .split(';')
+                    .next()
+                    .is_some_and(|t| t.trim() == "text/plain");
+                let final_doc = if plain {
+                    plain_text_document(&raw_body)
+                } else if is_image {
                     html::parse(&image_viewer_html(&meta.final_url))
                 } else if is_xml {
                     html::parse_xml(&String::from_utf8_lossy(&raw_body))
@@ -379,7 +386,7 @@ impl Engine {
                     || (ct.is_empty() || ct == "application/octet-stream")
                         && document_looks_like_html(&final_doc);
                 // Documents that get a JS session + script execution: HTML and XML alike.
-                let scriptable = looks_html || is_xml;
+                let scriptable = looks_html || is_xml || plain;
 
                 // Build the FINAL state exactly as the non-streaming path did.
                 let base = if scriptable {

@@ -1073,6 +1073,24 @@ pub(crate) fn url_has_xml_extension(url: &str) -> bool {
         .any(|ext| path.ends_with(ext))
 }
 
+/// Append the response as a single text node. Parsing it as markup would
+/// interpret tags and entities and lose a leading newline inside the pre.
+pub(crate) fn plain_text_document(bytes: &[u8]) -> dom::Document {
+    let mut doc = html::parse(
+        r#"<!doctype html><html><head></head><body><pre style="white-space:pre-wrap;overflow-wrap:break-word;font:13px monospace"></pre></body></html>"#,
+    );
+    let pre = (0..doc.len())
+        .map(dom::NodeId)
+        .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag == "pre"))
+        .expect("plain text viewer has a pre");
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let text = String::from_utf8_lossy(bytes)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    doc.append_child(pre, dom::NodeData::Text(text));
+    doc
+}
+
 /// A minimal generated document that displays `url` as a centered image on a neutral backdrop —
 /// the "image viewer" real browsers show when you navigate straight to an image file.
 pub(crate) fn image_viewer_html(url: &str) -> String {
