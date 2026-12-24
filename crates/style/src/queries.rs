@@ -28,7 +28,11 @@ pub(crate) fn media_applies(media: Option<&str>) -> bool {
 }
 
 pub(crate) fn media_component_matches(component: &str) -> bool {
-    let lower = component.trim().to_ascii_lowercase();
+    // CSS allows line breaks, tabs and form feeds on either side of "and".
+    let mut lower = component.trim().to_ascii_lowercase();
+    if lower.contains(['\n', '\r', '\t', '\x0c']) {
+        lower = lower.replace(['\n', '\r', '\t', '\x0c'], " ");
+    }
     // Split on `and`; each part is a media type or a `(feature: value)` condition.
     for raw in lower.split(" and ") {
         let part = raw.trim();
@@ -350,6 +354,20 @@ pub(crate) fn is_block_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiline_media_conditions_use_the_same_breakpoints_as_spaces() {
+        let saved = viewport_metrics();
+        let query = "only screen\nand (min-width : 300px)\r\nand\t(max-width : 750px)";
+        for width in [299., 300., 750., 751., 1280.] {
+            set_viewport_metrics(width, 800., 1.);
+            assert_eq!(media_applies(Some(query)), (300.0..=750.0).contains(&width));
+            assert!(media_applies(Some(
+                "print, screen\x0cand\t(min-height: 800px)"
+            )));
+        }
+        set_viewport_metrics(saved.0, saved.1, saved.2);
+    }
 
     #[test]
     fn viewport_ranges_follow_resize() {
