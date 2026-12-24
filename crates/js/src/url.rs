@@ -633,14 +633,5 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         }),
     );
     ctx.member_set(&g, "__urlSet", setter)?;
-    let convert = ctx.new_native_fn(
-        "toUSVString",
-        1,
-        Rc::new(|ctx, _, args| {
-            let s = usv(ctx, args.first().unwrap_or(&Undefined))?;
-            Ok(js_str(ctx, &s))
-        }),
-    );
-    ctx.member_set(&g, "__toUSVString", convert)?;
     Ok(())
 }

@@ -96,22 +96,7 @@ pub(crate) fn prepare_environment(
     let scope = host.context();
     // Lumen can interrupt any of these operations, including from a native
     // callback creating a child realm. Never unwind through that boundary.
-    #[derive(Clone)]
-    struct EventBrands(Value);
     let global = scope.global_this();
-    if !scope.op_state().has::<EventBrands>() {
-        let constructor = scope
-            .member_get(&global, "Symbol")
-            .map_err(|_| "browser bootstrap: Symbol")?;
-        let brands = scope
-            .invoke(constructor, Value::Undefined, &[])
-            .map_err(|_| "browser bootstrap: event brand")?;
-        scope.op_state().put(EventBrands(brands));
-    }
-    let brands = scope.op_state().get::<EventBrands>().unwrap().0.clone();
-    scope
-        .member_set(&global, "__eventBrands", brands)
-        .map_err(|_| "browser bootstrap: event brands")?;
     install_console_sink(scope, &global).map_err(|_| "console installation")?;
     install_dom_primitives(scope, &global);
     wrappers::install(scope, &global).map_err(|_| "DOM wrappers")?;
@@ -136,6 +121,7 @@ pub(crate) fn prepare_environment(
     configure_page(scope, url)?;
     url::install(scope).map_err(|_| "URL")?;
     reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
+    events::install(scope, &global).map_err(|_| "DOM events")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.

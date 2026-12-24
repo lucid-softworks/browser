@@ -662,7 +662,6 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
                 ("HTMLCanvasElement", "canvasMethods"),
                 ("HTMLAnchorElement", "linkMethods"),
                 ("HTMLAreaElement", "linkMethods"),
-                ("EventTarget", "eventMethods"),
                 ("Element", "partial"),
                 ("DocumentFragment", "partial"),
                 ("CharacterData", "partial"),
@@ -677,20 +676,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             reflection::globals(ctx, &proto, &html_proto)?;
             let node = ctx.member_get(&interfaces.global, "Node")?;
             let proto = ctx.member_get(&node, "prototype")?;
-            let names = ctx.member_get(tables, "handlers")?;
-            let descriptors = ctx.member_get(tables, "descriptors")?;
-            let count = ctx
-                .member_get(&names, "length")?
-                .as_num_opt()
-                .unwrap_or_default() as usize;
-            for index in 0..count {
-                let key = index.to_string();
-                let name = ctx.member_get(&names, &key)?.to_rust_string_lossy(ctx);
-                let desc = ctx.member_get(&descriptors, &key)?;
-                let get = ctx.member_get(&desc, "get")?;
-                let set = ctx.member_get(&desc, "set")?;
-                ctx.define_accessor_value(&proto, &name, Some(get), Some(set), true);
-            }
+            events::handlers::install_node(ctx, &proto)?;
             Ok(Value::Undefined)
         }),
     );

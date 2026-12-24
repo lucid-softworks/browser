@@ -1,11 +1,6 @@
 (function () {
   // Keep the shared helpers working when worker setup removes the Window globals.
   var document = globalThis.document, window = globalThis;
-  // Events remain branded when passed between same-origin browsing contexts.
-  var eventBrand = globalThis.__eventBrands;
-  function brandEvent(event) { Object.defineProperty(event, eventBrand, { value: event }); }
-  function isEvent(event) { return !!event && event[eventBrand] === event; }
-  delete globalThis.__eventBrands;
   function def(obj, name, value) {
     Object.defineProperty(obj, name, { value: value, enumerable: false, configurable: true, writable: true });
   }
@@ -164,9 +159,8 @@
   };
 
   // --- location (populated from globalThis.__pageURL below) --------------------------------
-  var parseURL = globalThis.__urlRecord, toUSVString = globalThis.__toUSVString;
+  var parseURL = globalThis.__urlRecord;
   delete globalThis.__urlRecord;
-  delete globalThis.__toUSVString;
   var parts = parseURL(globalThis.__pageURL);
   var locationState = {};
   function __syncLocation(p) {
@@ -666,121 +660,26 @@
     };
   })();
 
-  // --- event model (no-op but present) + a simple listener registry ------------------------
-  // Normalize an addEventListener/removeEventListener `options` arg to a capture boolean (the 3rd
-  // arg may be a boolean or an options dict `{capture}`); per spec, "capture" identity is what
-  // distinguishes two registrations of the same callback for the same type.
-  function __captureFlag(options) {
-    if (options && typeof options === "object") { return !!options.capture; }
-    return !!options;
-  }
-  var __eventHandlerProps = [
-    "oninput", "onchange", "onbeforeinput", "onkeydown", "onkeypress", "onkeyup",
-    "onclick", "ondblclick", "onmousedown", "onmouseup", "onmousemove",
-    "onmouseover", "onmouseout", "onmouseenter", "onmouseleave", "oncontextmenu",
-    "onpointerdown", "onpointerup", "onpointermove", "onpointerover", "onpointerout",
-    "onwheel",
-    "onfocus", "onblur", "onfocusin", "onfocusout", "onsubmit",
-    "onanimationstart", "onanimationend", "onanimationiteration", "ontransitionend",
-    "onwebkitanimationstart", "onwebkitanimationend", "onwebkitanimationiteration",
-    "onwebkittransitionend"
-  ];
-  // Sites use the presence of these handlers to detect a touchscreen.
-  // TouchEvent and addEventListener remain available on pointer-only desktops.
-  if (globalThis.navigator.maxTouchPoints > 0) {
-    __eventHandlerProps.push("ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel");
-  }
-  var __eventTypeToHandlerProp = {
-    webkitAnimationStart: "onwebkitanimationstart",
-    webkitAnimationEnd: "onwebkitanimationend",
-    webkitAnimationIteration: "onwebkitanimationiteration",
-    webkitTransitionEnd: "onwebkittransitionend"
-  };
-  function __handlerPropForEventType(type) {
-    return __eventTypeToHandlerProp[type] || ("on" + type);
-  }
-  var __eventHandlerDescriptors = __eventHandlerProps.map(function (prop) {
-    return {
-      get: function () { return this.__eventHandlers && this.__eventHandlers[prop] || null; },
-      set: function (value) {
-        if (!Object.prototype.hasOwnProperty.call(this, "__eventHandlers")) { def(this, "__eventHandlers", Object.create(null)); }
-        this.__eventHandlers[prop] = (typeof value === "function") ? value : null;
-      },
-      enumerable: true,
-      configurable: true
-    };
-  });
-  function __installEventHandlerProps(target) {
-    var handlers = target.__eventHandlers;
-    if (!handlers) { handlers = Object.create(null); def(target, "__eventHandlers", handlers); }
-    for (var i = 0; i < __eventHandlerProps.length; i++) {
-      var prop = __eventHandlerProps[i];
-      if (!Object.prototype.hasOwnProperty.call(target, prop)) {
-        Object.defineProperty(target, prop, __eventHandlerDescriptors[i]);
-      }
+  // Let Lumen allocate the receiver with new.target.prototype, including for
+  // page-defined subclasses. Rust initializes all Web IDL members and state.
+  __installEvents(function (init, optional) {
+    if (optional) {
+      return function () {
+        if (!new.target) { throw new TypeError("Constructor requires new"); }
+        init(this, arguments[0], arguments[1]);
+      };
     }
-  }
-  function installEvents(target) {
-    if (!target || typeof target !== "object") { return; }
-    if (target.__listeners) { return; } // already installed
-    var registry = Object.create(null); // type -> [ {cb, capture, once} ]
-    def(target, "__listeners", registry);
-    if (typeof target.__node === "number" && globalThis.Node &&
-        Node.prototype.isPrototypeOf(target)) { return; }
-    __installEventHandlerProps(target);
-    // Non-DOM hosts such as window, XHR and workers can have independent
-    // prototype chains. Keep their existing bound entry points.
-    def(target, "addEventListener", eventMethods.addEventListener.bind(target));
-    def(target, "removeEventListener", eventMethods.removeEventListener.bind(target));
-    def(target, "dispatchEvent", eventMethods.dispatchEvent.bind(target));
-  }
-  var hasLoadListener = false;
-  var eventMethods = {
-    addEventListener: function (type, cb, options) {
-      var target = this, registry = target && target.__listeners;
-      if (!registry) { throw new TypeError("Illegal invocation"); }
-      if (cb == null) { return; }
-      if (typeof cb !== "function" && typeof cb !== "object") { throw new TypeError("Event listener must be an object"); }
-      type = String(type);
-      if (type === "load") { hasLoadListener = true; }
-      var capture = __captureFlag(options);
-      var once = !!(options && typeof options === "object" && options.once);
-      var list = registry[type] || (registry[type] = []);
-      // Duplicate (same callback + same capture) registrations are ignored.
-      for (var i = 0; i < list.length; i++) { if (list[i].cb === cb && list[i].capture === capture) { return; } }
-      var entry = { cb: cb, capture: capture, once: once };
-      list.push(entry);
-      // `{ signal }` option: auto-remove this listener when the AbortSignal aborts.
-      var sig = options && typeof options === "object" ? options.signal : null;
-      if (sig && typeof sig.addEventListener === "function") {
-        if (sig.aborted) { var j0 = list.indexOf(entry); if (j0 >= 0) { list.splice(j0, 1); } return; }
-        sig.addEventListener("abort", function () {
-          var l = registry[type]; if (!l) { return; }
-          var j = l.indexOf(entry); if (j >= 0) { l.splice(j, 1); }
-        });
-      }
-    },
-    removeEventListener: function (type, cb, options) {
-      var target = this, registry = target && target.__listeners;
-      if (!registry) { throw new TypeError("Illegal invocation"); }
-      type = String(type);
-      var capture = __captureFlag(options);
-      var list = registry[type];
-      if (!list) { return; }
-      for (var i = 0; i < list.length; i++) { if (list[i].cb === cb && list[i].capture === capture) { list.splice(i, 1); return; } }
-    },
-    dispatchEvent: function (ev) {
-      var target = this, registry = target && target.__listeners;
-      if (!registry) { throw new TypeError("Illegal invocation"); }
-      if (!isEvent(ev) || !ev.__ev) {
-        throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
-      }
-      return globalThis.__dispatchEventObject(target, ev);
-    },
-  };
-  // Invoke the listeners registered on `target` for `type` whose capture flag matches `wantCapture`,
-  // plus (when invoking the bubble/target set) the legacy `on<type>` handler. Honours `once` and
-  // the event's stop-immediate flag.
+    return function (type) {
+      if (!new.target || !arguments.length) { throw new TypeError("Event constructor requires new and an event type"); }
+      init(this, type, arguments[1]);
+    };
+  }, __findActivationTarget, __legacyPreActivate, __restorePreActivation, __activate, reportListenerError, document);
+  var eventState = globalThis.__eventState;
+  delete globalThis.__eventState;
+  delete globalThis.__installEvents;
+  var installEvents = globalThis.__installEventTarget, hasLoadListener = globalThis.__hasLoadListener;
+  delete globalThis.__installEventTarget;
+  delete globalThis.__hasLoadListener;
   var __reportingListenerError = false;
   function reportListenerError(error) {
     (globalThis.__timerErrors || []).push((error && error.stack) || String(error));
@@ -792,52 +691,6 @@
       }));
     } finally { __reportingListenerError = false; }
   }
-  def(globalThis, "__runListeners", function (target, type, ev, wantCapture, includeOn) {
-    if (!target) { return; }
-    var s = ev && ev.__ev ? ev.__ev : null;
-    var reg = target.__listeners;
-    var list = reg ? reg[type] : null;
-    if (list) {
-      var copy = list.slice();
-      for (var i = 0; i < copy.length; i++) {
-        var entry = copy[i];
-        if (list.indexOf(entry) < 0) { continue; }
-        if (entry.capture !== wantCapture) { continue; }
-        if (entry.once) { var j = list.indexOf(entry); if (j >= 0) { list.splice(j, 1); } }
-        try {
-          if (typeof entry.cb === "function") { entry.cb.call(target, ev); }
-          else { entry.cb.handleEvent(ev); }
-        } catch (e) { reportListenerError(e); }
-        if (s && s.stopImmediate) { return; }
-      }
-    }
-    if (includeOn) {
-      var on = target[__handlerPropForEventType(type)];
-      if (typeof on === "function") {
-        try { on.call(target, ev); } catch (e2) { reportListenerError(e2); }
-      }
-    }
-  });
-  // Build an event's propagation path: [target, ancestors..., document, window]. The target is
-  // always included; ancestors/document/window are the bubbling targets walked via parentNode.
-  def(globalThis, "__eventPath", function (target) {
-    var path = [target];
-    // Only DOM nodes propagate to ancestors / document / window. Non-node EventTargets
-    // (AbortSignal, XMLHttpRequest, WebSocket, …) dispatch to themselves only.
-    var isNode = target === globalThis || target === document ||
-                 (target && typeof target.__node === "number");
-    if (!isNode) { return path; }
-    var cur = target, guard = 0;
-    while (cur && guard < 4096) {
-      var parent = null;
-      try { parent = cur.parentNode; } catch (e0) { parent = null; }
-      if (!parent || parent === cur) { break; }
-      path.push(parent); cur = parent; guard++;
-    }
-    if (path.indexOf(document) < 0) { path.push(document); }
-    if (path.indexOf(globalThis) < 0) { path.push(globalThis); }
-    return path;
-  });
   function __activationTag(el) {
     try { return String(el.localName || el.tagName || "").toLowerCase(); } catch (e) { return ""; }
   }
@@ -1023,63 +876,6 @@
       globalThis.location.href = newURL;
     }
   }
-  // Shared dispatch for `target.dispatchEvent(ev)`. Drives constructed Event objects (which carry
-  // internal __ev state + read-only getters) through the full DOM dispatch algorithm: builds the
-  // propagation path, runs the capture phase (root -> target), the target phase, then the bubble
-  // phase (target -> root) when ev.bubbles, setting target/currentTarget/eventPhase and honouring
-  // stopPropagation/stopImmediatePropagation.
-  def(globalThis, "__dispatchEventObject", function (target, ev) {
-    var s = ev.__ev;
-    if (!s.initialized || s.dispatching) {
-      throw new globalThis.DOMException(
-        "Failed to execute 'dispatchEvent': The event is uninitialized or is already being dispatched.",
-        "InvalidStateError");
-    }
-    var type = String(ev.type);
-    var bubbles = s.bubbles;
-
-    var path = globalThis.__eventPath(target); // [target, ...ancestors, document, window]
-    // The DOM dispatch algorithm chooses at most one activation target: the first element with
-    // activation behavior in target-to-root order. Checkable controls run legacy pre-activation
-    // before listeners so click handlers observe the tentative checked state.
-    var activation = type === "click" ? __findActivationTarget(path, target) : null;
-    var preActivation = __legacyPreActivate(activation);
-
-    s.dispatching = true; s.target = target; s.stopPropagation = false;
-    s.stopImmediate = false; s.path = path.slice();
-
-    function setCT(ct, phase) {
-      s.currentTarget = ct; s.eventPhase = phase;
-    }
-    var run = globalThis.__runListeners;
-
-    // Capture phase: ancestors from outermost (window) down to (but not including) the target.
-    for (var i = path.length - 1; i >= 1; i--) {
-      if (s.stopPropagation) { break; }
-      setCT(path[i], 1 /*CAPTURING_PHASE*/);
-      run(path[i], type, ev, true, false);
-    }
-    // Target phase: both capture- and bubble-registered listeners fire here, plus on<type>.
-    if (!s.stopPropagation) {
-      setCT(target, 2 /*AT_TARGET*/);
-      run(target, type, ev, true, false);
-      if (!s.stopImmediate) { run(target, type, ev, false, true); }
-    }
-    // Bubble phase: ancestors from target's parent up to window (only when the event bubbles).
-    if (bubbles) {
-      for (var h = 1; h < path.length; h++) {
-        if (s.stopPropagation) { break; }
-        setCT(path[h], 3 /*BUBBLING_PHASE*/);
-        run(path[h], type, ev, false, true);
-      }
-    }
-
-    s.eventPhase = 0; s.currentTarget = null; s.stopPropagation = false;
-    s.stopImmediate = false; s.dispatching = false;
-    if (s.defaultPrevented) { __restorePreActivation(preActivation); }
-    else { __activate(activation); }
-    return !s.defaultPrevented;
-  });
   installEvents(globalThis);
   installEvents(document);
 
@@ -1106,119 +902,6 @@
       });
       globalThis.__dispatchEventObject(globalThis, ev);
     }, 0);
-  });
-
-  // --- DOMException + AbortController/AbortSignal -------------------------------------------
-  // A real DOMException carrying `name`/`message` (AbortError, TimeoutError, …).
-  (function () {
-    // Map a DOMException name to its legacy numeric `code` (0 when the name has no legacy code).
-    var __domCodes = {
-      IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
-      InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8,
-      NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
-      SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
-      InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18,
-      NetworkError: 19, AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22,
-      TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25
-    };
-    var DOMExceptionCtor = function (message, name) {
-      var nm = name === undefined ? "Error" : String(name);
-      // WebIDL: message/name/code are readonly attributes (prototype getters); the real values live
-      // in an internal slot, so reading them on a non-branded object (e.g. DOMException.prototype)
-      // throws — which `new URLSearchParams(DOMException.prototype)` relies on.
-      Object.defineProperty(this, "__dom", {
-        value: { message: message === undefined ? "" : String(message), name: nm, code: __domCodes[nm] || 0 },
-        configurable: true
-      });
-      try { this.stack = new Error(this.__dom.message).stack; } catch (e) {}
-    };
-    DOMExceptionCtor.prototype = Object.create(Error.prototype);
-    Object.defineProperty(DOMExceptionCtor.prototype, "constructor", { value: DOMExceptionCtor, writable: true, configurable: true });
-    function __domAttr(attr) {
-      Object.defineProperty(DOMExceptionCtor.prototype, attr, {
-        get: function () { if (!this || !this.__dom) { throw new TypeError("Illegal invocation"); } return this.__dom[attr]; },
-        enumerable: true, configurable: true
-      });
-    }
-    __domAttr("message"); __domAttr("name"); __domAttr("code");
-    Object.defineProperty(DOMExceptionCtor.prototype, "toString", { value: function () { return this.name + ": " + this.message; }, writable: true, configurable: true });
-    // Legacy error-code constants, on both the interface object and its prototype, enumerable per
-    // WebIDL (so `new URLSearchParams(DOMException)` enumerates them).
-    var __domConsts = [
-      ["INDEX_SIZE_ERR", 1], ["DOMSTRING_SIZE_ERR", 2], ["HIERARCHY_REQUEST_ERR", 3],
-      ["WRONG_DOCUMENT_ERR", 4], ["INVALID_CHARACTER_ERR", 5], ["NO_DATA_ALLOWED_ERR", 6],
-      ["NO_MODIFICATION_ALLOWED_ERR", 7], ["NOT_FOUND_ERR", 8], ["NOT_SUPPORTED_ERR", 9],
-      ["INUSE_ATTRIBUTE_ERR", 10], ["INVALID_STATE_ERR", 11], ["SYNTAX_ERR", 12],
-      ["INVALID_MODIFICATION_ERR", 13], ["NAMESPACE_ERR", 14], ["INVALID_ACCESS_ERR", 15],
-      ["VALIDATION_ERR", 16], ["TYPE_MISMATCH_ERR", 17], ["SECURITY_ERR", 18], ["NETWORK_ERR", 19],
-      ["ABORT_ERR", 20], ["URL_MISMATCH_ERR", 21], ["QUOTA_EXCEEDED_ERR", 22], ["TIMEOUT_ERR", 23],
-      ["INVALID_NODE_TYPE_ERR", 24], ["DATA_CLONE_ERR", 25]
-    ];
-    __domConsts.forEach(function (kv) {
-      Object.defineProperty(DOMExceptionCtor, kv[0], { value: kv[1], enumerable: true, writable: false, configurable: false });
-      Object.defineProperty(DOMExceptionCtor.prototype, kv[0], { value: kv[1], enumerable: true, writable: false, configurable: false });
-    });
-    // The constructor's own .name must be "DOMException" (it's inferred as the variable name
-    // otherwise): testharness's assert_throws_dom checks `constructor.name === "DOMException"` to
-    // detect the explicit-constructor overload, so a wrong name silently misroutes its arguments.
-    try { Object.defineProperty(DOMExceptionCtor, "name", { value: "DOMException", configurable: true }); } catch (e) {}
-    def(globalThis, "DOMException", DOMExceptionCtor);
-  })();
-
-  function __makeAbortReason(reason) {
-    return reason !== undefined ? reason : new globalThis.DOMException("The operation was aborted.", "AbortError");
-  }
-  function __abortSignal(signal, reason) {
-    if (!signal || signal.aborted) { return; }
-    signal.aborted = true;
-    signal.reason = __makeAbortReason(reason);
-    var ev = new globalThis.Event("abort");
-    if (typeof signal.dispatchEvent === "function") {
-      try { signal.dispatchEvent(ev); } catch (e) {}
-    } else if (typeof signal.onabort === "function") {
-      try { signal.onabort.call(signal, ev); } catch (e2) { (globalThis.__timerErrors || []).push((e2&&e2.stack||String(e2))); }
-    }
-  }
-  function AbortSignal() {
-    this.aborted = false;
-    this.reason = undefined;
-    this.onabort = null;
-    installEvents(this);
-  }
-  AbortSignal.prototype.throwIfAborted = function () { if (this.aborted) { throw this.reason; } };
-  AbortSignal.abort = function (reason) { var s = new AbortSignal(); __abortSignal(s, reason); return s; };
-  AbortSignal.timeout = function (ms) {
-    var s = new AbortSignal();
-    setTimeout(function () { __abortSignal(s, new globalThis.DOMException("The operation timed out.", "TimeoutError")); }, Number(ms) || 0);
-    return s;
-  };
-  AbortSignal.any = function (signals) {
-    var s = new AbortSignal();
-    var list = Array.prototype.slice.call(signals || []);
-    for (var i = 0; i < list.length; i++) { if (list[i] && list[i].aborted) { __abortSignal(s, list[i].reason); return s; } }
-    list.forEach(function (sig) {
-      if (sig && typeof sig.addEventListener === "function") { sig.addEventListener("abort", function () { __abortSignal(s, sig.reason); }); }
-    });
-    return s;
-  };
-  def(globalThis, "AbortSignal", AbortSignal);
-
-  function AbortController() { this.signal = new AbortSignal(); }
-  AbortController.prototype.abort = function (reason) { __abortSignal(this.signal, reason); };
-  def(globalThis, "AbortController", AbortController);
-
-  // The "Window-reflecting body element event handler set" (HTML §8.1.7.2.1): these `on*` content
-  // attributes on <body>/<frameset> set the handler on the Window, not the element.
-  globalThis.__windowReflectedBodyHandlers = globalThis.__windowReflectedBodyHandlers || (function () {
-    var s = {};
-    ["onafterprint", "onbeforeprint", "onbeforeunload", "onhashchange", "onlanguagechange",
-      "onmessage", "onmessageerror", "onoffline", "ononline", "onpagehide", "onpageshow",
-      "onpopstate", "onrejectionhandled", "onstorage", "onunhandledrejection", "onunload",
-      "onblur", "onerror", "onfocus", "onload", "onresize", "onscroll"].forEach(function (n) { s[n] = true; });
-    return s;
-  })();
-  Object.keys(globalThis.__windowReflectedBodyHandlers).forEach(function (name) {
-    if (!(name in globalThis)) { def(globalThis, name, null); }
   });
 
   // --- DOM lifecycle dispatch (driven from Rust during the drain) --------------------------
@@ -1330,7 +1013,7 @@
     try {
       // Avoid materializing wrappers and their ancestor chain solely for an
       // unobserved event. Keep the tree-scoped query for actual dispatch.
-      var observable = hasLoadListener;
+      var observable = hasLoadListener();
       if (!observable) {
         var styleIds = __getElementsByTagName("style");
         for (var si = 0; si < styleIds.length; si++) {
@@ -6127,11 +5810,6 @@
       __removeChild(id, o); globalThis.__insertDomNode(id, n, ref); return oldNode;
     });
   })();
-  // Legacy event factory. Maps a (case-insensitive) interface name to an uninitialized event of
-  // the right interface (prototype chain intact); unknown names throw NotSupportedError. The real
-  // implementation lives in globalThis.__createEvent (defined alongside the Event constructors).
-  def(document, "createEvent", function (name) { return globalThis.__createEvent(name); });
-
   // --- hit-testing: elementFromPoint / caretPositionFromPoint / caretRangeFromPoint -----------
   //
   // __deepestNodeAtPoint reads individual clipped fragments in reverse paint
@@ -7998,9 +7676,8 @@
         set: function (value) { def(this, "dataset", value); }
       }
     },
-    elementMethods, htmlMethods, videoMethods, canvasMethods, linkMethods, eventMethods,
-    partial: __partialMethods,
-    handlers: __eventHandlerProps, descriptors: __eventHandlerDescriptors
+    elementMethods, htmlMethods, videoMethods, canvasMethods, linkMethods,
+    partial: __partialMethods
   });
   delete globalThis.__installHtmlInterfaces;
   delete globalThis.__nodeMethods;
@@ -10724,7 +10401,7 @@
       var req;
       try { req = new globalThis.Request(abs, reqInit || { method: method }); } catch (e) { req = { url: abs, method: method, headers: {} }; }
       var ev = new globalThis.FetchEvent("fetch", { request: req, clientId: __swPageClient().id });
-      var s = globalThis.__eventState(ev);
+      var s = eventState(ev);
       s.__active = true;
       __swInFetchDispatch = true;
       try { controller.__scope.dispatchEvent(ev); }
@@ -10752,7 +10429,7 @@
     // Dispatch a lifecycle ExtendableEvent into the worker scope and await its waitUntil() promises.
     function __swDispatchExtendable(scope, type) {
       var ev = new globalThis.ExtendableEvent(type);
-      var s = globalThis.__eventState(ev);
+      var s = eventState(ev);
       s.__active = true;
       scope.dispatchEvent(ev);
       s.__active = false;
@@ -13127,254 +12804,7 @@
     };
   });
 
-  // --- DOM Event constructors + class hierarchy (per the DOM / UI Events standards) ---------
-  // Each Event/subclass stores its standard members in a non-enumerable internal bag (__ev) and
-  // exposes them as read-only getters on the prototype, so the prototype chain gives correct
-  // `instanceof` and `Object.getPrototypeOf(ev) === Iface.prototype` (which document.createEvent
-  // relies on). Subclasses inherit Event via real prototype chains (MouseEvent -> UIEvent -> Event).
   (function () {
-    // Monotonic high-resolution timestamp source for Event.timeStamp. The event-loop clock does
-    // not advance between two synchronous constructions, but spec tests create events in tight
-    // loops and rely on consecutive timestamps eventually differing (and not having sub-5µs
-    // resolution). Base off performance.now() (shared time origin) and add a 5-microsecond
-    // (0.005 ms) monotonic quantum per call so the value strictly increases yet stays coarse.
-    var __tsCounter = 0;
-    function __eventTimeStamp() {
-      var base = 0;
-      try { base = (globalThis.performance && typeof globalThis.performance.now === "function")
-        ? globalThis.performance.now()
-        : (__loopNow()); } catch (e) { base = 0; }
-      __tsCounter += 1;
-      return base + __tsCounter * 0.005;
-    }
-    // Per-event internal state. `flags` holds dispatch bookkeeping shared with dispatchEvent().
-    function initEventState(ev) {
-      var s = {
-        type: "", bubbles: false, cancelable: false, composed: false,
-        defaultPrevented: false, isTrusted: false,
-        eventPhase: 0, target: null, currentTarget: null,
-        timeStamp: __eventTimeStamp(),
-        stopPropagation: false, stopImmediate: false, initialized: false, dispatching: false,
-        inPassive: false,
-        path: []
-      };
-      def(ev, "__ev", s);
-      brandEvent(ev);
-      return s;
-    }
-    function st(ev) { return ev.__ev || initEventState(ev); }
-
-    // Define a read-only getter `name` on `proto` returning the matching internal-state field.
-    function roGet(proto, name, field) {
-      Object.defineProperty(proto, name, {
-        get: function () { return st(this)[field]; }, enumerable: true, configurable: true
-      });
-    }
-
-    function Event(type, init) {
-      var s = initEventState(this);
-      if (arguments.length > 0) { s.type = String(type); }
-      s.initialized = true;
-      if (init !== undefined && init !== null) {
-        s.bubbles = !!init.bubbles;
-        s.cancelable = !!init.cancelable;
-        s.composed = !!init.composed;
-      }
-    }
-    var EP = Event.prototype;
-    roGet(EP, "type", "type");
-    roGet(EP, "bubbles", "bubbles");
-    roGet(EP, "cancelable", "cancelable");
-    roGet(EP, "composed", "composed");
-    roGet(EP, "defaultPrevented", "defaultPrevented");
-    roGet(EP, "isTrusted", "isTrusted");
-    roGet(EP, "eventPhase", "eventPhase");
-    roGet(EP, "target", "target");
-    roGet(EP, "currentTarget", "currentTarget");
-    roGet(EP, "timeStamp", "timeStamp");
-    Object.defineProperty(EP, "srcElement", { get: function () { return st(this).target; }, enumerable: true, configurable: true });
-    // returnValue: legacy alias of !defaultPrevented (settable to false => preventDefault()).
-    Object.defineProperty(EP, "returnValue", {
-      get: function () { return !st(this).defaultPrevented; },
-      set: function (v) { if (v === false) { var s = st(this); if (s.cancelable && !s.inPassive) { s.defaultPrevented = true; } } },
-      enumerable: true, configurable: true
-    });
-    // cancelBubble: legacy alias of the stop-propagation flag. Getter returns it; setting to true
-    // sets the flag (like stopPropagation()), setting to false is a no-op.
-    Object.defineProperty(EP, "cancelBubble", {
-      get: function () { return st(this).stopPropagation; },
-      set: function (v) { if (v) { st(this).stopPropagation = true; } },
-      enumerable: true, configurable: true
-    });
-    EP.preventDefault = function () { var s = st(this); if (s.cancelable && !s.inPassive) { s.defaultPrevented = true; } };
-    EP.stopPropagation = function () { st(this).stopPropagation = true; };
-    EP.stopImmediatePropagation = function () { var s = st(this); s.stopPropagation = true; s.stopImmediate = true; };
-    EP.composedPath = function () { var s = st(this); return s.path ? s.path.slice() : []; };
-    EP.initEvent = function (type, bubbles, cancelable) {
-      var s = st(this);
-      if (s.dispatching) { return; }
-      s.type = String(type);
-      s.bubbles = !!bubbles;
-      s.cancelable = !!cancelable;
-      s.initialized = true;
-      s.defaultPrevented = false; s.isTrusted = false;
-      s.target = null; s.stopPropagation = false; s.stopImmediate = false;
-    };
-    // Phase constants on both the constructor and the prototype.
-    var phases = { NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 };
-    for (var pk in phases) {
-      Object.defineProperty(Event, pk, { value: phases[pk], enumerable: true });
-      Object.defineProperty(EP, pk, { value: phases[pk], enumerable: true });
-    }
-    def(globalThis, "Event", Event);
-    // Expose the internal-state helpers so dispatchEvent / createEvent can drive events.
-    def(globalThis, "__eventState", st);
-    def(globalThis, "__initEventState", initEventState);
-
-    // Build a subclass: ctor copies its own init members (from `members`) on top of the parent.
-    // `members` maps property -> default value. `coerce` optionally transforms an init value.
-    function defSubclass(name, ParentCtor, members, validate, coerce) {
-      function Ctor(type, init) {
-        ParentCtor.call(this, type, init);
-        if (init === undefined || init === null) { init = {}; }
-        if (validate) { validate(init); }
-        for (var k in members) {
-          var v = (k in init) ? init[k] : members[k];
-          if (coerce && coerce[k]) { v = coerce[k](v); }
-          def(this, k, v);
-        }
-      }
-      Ctor.prototype = Object.create(ParentCtor.prototype);
-      Object.defineProperty(Ctor.prototype, "constructor", { value: Ctor, enumerable: false, configurable: true, writable: true });
-      def(globalThis, name, Ctor);
-      Ctor.__members = members;
-      Ctor.__parent = ParentCtor;
-      return Ctor;
-    }
-
-    // CustomEvent: read-only `detail` + legacy initCustomEvent.
-    var CustomEvent = defSubclass("CustomEvent", Event, { detail: null });
-    CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) {
-      var s = st(this);
-      if (s.dispatching) { return; }
-      this.initEvent(type, bubbles, cancelable);
-      def(this, "detail", detail === undefined ? null : detail);
-    };
-
-    function requireObjOrNull(v, what) {
-      if (v !== undefined && v !== null && typeof v !== "object" && typeof v !== "function") {
-        throw new TypeError(what + " is not an object");
-      }
-    }
-
-    var UIEvent = defSubclass("UIEvent", Event, { view: null, detail: 0 }, function (init) {
-      if ("view" in init) { requireObjOrNull(init.view, "view"); }
-    });
-    var modInit = function (init) {
-      if ("relatedTarget" in init) { requireObjOrNull(init.relatedTarget, "relatedTarget"); }
-    };
-    var FocusEvent = defSubclass("FocusEvent", UIEvent, { relatedTarget: null }, modInit);
-    var MouseEvent = defSubclass("MouseEvent", UIEvent, {
-      screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0,
-      ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
-      relatedTarget: null, movementX: 0, movementY: 0
-    }, modInit);
-    MouseEvent.prototype.getModifierState = function (k) {
-      switch (k) { case "Control": return !!this.ctrlKey; case "Shift": return !!this.shiftKey;
-        case "Alt": return !!this.altKey; case "Meta": return !!this.metaKey; default: return false; }
-    };
-    var WheelEvent = defSubclass("WheelEvent", MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 }, modInit);
-    var DragEvent = defSubclass("DragEvent", MouseEvent, { dataTransfer: null }, modInit);
-    var PointerEvent = defSubclass("PointerEvent", MouseEvent, {
-      pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0,
-      tiltX: 0, tiltY: 0, twist: 0, altitudeAngle: 0, azimuthAngle: 0,
-      pointerType: "", isPrimary: false
-    }, modInit);
-    var KeyboardEvent = defSubclass("KeyboardEvent", UIEvent, {
-      key: "", code: "", location: 0, repeat: false, isComposing: false,
-      ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
-      charCode: 0, keyCode: 0, which: 0
-    });
-    KeyboardEvent.prototype.getModifierState = MouseEvent.prototype.getModifierState;
-    // Legacy init methods (deprecated, but still exercised by tests). Each calls initEvent then sets
-    // the subclass members from positional args (re-defining the read-only properties).
-    UIEvent.prototype.initUIEvent = function (type, bubbles, cancelable, view, detail) {
-      this.initEvent(type, bubbles, cancelable);
-      def(this, "view", view === undefined ? null : view);
-      def(this, "detail", detail === undefined ? 0 : detail);
-    };
-    MouseEvent.prototype.initMouseEvent = function (type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {
-      this.initUIEvent(type, bubbles, cancelable, view, detail);
-      def(this, "screenX", screenX || 0); def(this, "screenY", screenY || 0);
-      def(this, "clientX", clientX || 0); def(this, "clientY", clientY || 0);
-      def(this, "ctrlKey", !!ctrlKey); def(this, "altKey", !!altKey); def(this, "shiftKey", !!shiftKey); def(this, "metaKey", !!metaKey);
-      def(this, "button", button || 0); def(this, "relatedTarget", relatedTarget === undefined ? null : relatedTarget);
-    };
-    KeyboardEvent.prototype.initKeyboardEvent = function (type, bubbles, cancelable, view, key, location, ctrlKey, altKey, shiftKey, metaKey) {
-      this.initUIEvent(type, bubbles, cancelable, view, 0);
-      def(this, "key", key == null ? "" : String(key)); def(this, "location", location || 0);
-      def(this, "ctrlKey", !!ctrlKey); def(this, "altKey", !!altKey); def(this, "shiftKey", !!shiftKey); def(this, "metaKey", !!metaKey);
-    };
-    var CompositionEvent = defSubclass("CompositionEvent", UIEvent, { data: "" });
-    var InputEvent = defSubclass("InputEvent", UIEvent, { data: null, inputType: "", isComposing: false });
-    var TouchEvent = defSubclass("TouchEvent", UIEvent, {
-      touches: [], targetTouches: [], changedTouches: [],
-      ctrlKey: false, shiftKey: false, altKey: false, metaKey: false
-    });
-    // Plain-Event subclasses (extend Event directly).
-    defSubclass("PopStateEvent", Event, { state: null });
-    defSubclass("HashChangeEvent", Event, { oldURL: "", newURL: "" });
-    defSubclass("PageTransitionEvent", Event, { persisted: false });
-    defSubclass("BeforeUnloadEvent", Event, { returnValue: "" });
-    defSubclass("MessageEvent", Event, { data: null, origin: "", lastEventId: "", source: null, ports: [] });
-    // CookieChangeEvent / ExtendableCookieChangeEvent expose `changed`/`deleted` as [SameObject]
-    // readonly FrozenArray attributes — i.e. prototype getters returning a frozen array, not own
-    // instance data properties (which is what defSubclass would create). Build them WebIDL-conformant.
-    function defCookieChangeEvent(ccName, ParentCtor) {
-      function Ctor(type, init) {
-        if (!(this instanceof Ctor)) { throw new globalThis.TypeError("Please use the 'new' operator, this constructor cannot be called as a function."); }
-        if (arguments.length < 1) { throw new globalThis.TypeError("1 argument required, but only 0 present."); }
-        ParentCtor.call(this, type, init);
-        init = init || {};
-        var ch = init.changed == null ? [] : init.changed;
-        var dl = init.deleted == null ? [] : init.deleted;
-        def(this, "__changed", Object.freeze(Array.prototype.slice.call(ch)));
-        def(this, "__deleted", Object.freeze(Array.prototype.slice.call(dl)));
-      }
-      Ctor.prototype = Object.create(ParentCtor.prototype);
-      Object.defineProperty(Ctor.prototype, "constructor", { value: Ctor, enumerable: false, configurable: true, writable: true });
-      // [SameObject] readonly FrozenArray getters with a brand check (accessing on the prototype throws).
-      Object.defineProperty(Ctor.prototype, "changed", { get: __named("get changed", function () { if (this.__changed === undefined) { throw new globalThis.TypeError("Illegal invocation"); } return this.__changed; }), enumerable: true, configurable: true });
-      Object.defineProperty(Ctor.prototype, "deleted", { get: __named("get deleted", function () { if (this.__deleted === undefined) { throw new globalThis.TypeError("Illegal invocation"); } return this.__deleted; }), enumerable: true, configurable: true });
-      def(globalThis, ccName, Ctor);
-      defClass(ccName, ParentCtor); // name, @@toStringTag, interface-object [[Prototype]], frozen prototype
-      try { Object.defineProperty(Ctor, "length", { value: 1, writable: false, enumerable: false, configurable: true }); } catch (e) {}
-      return Ctor;
-    }
-    defCookieChangeEvent("CookieChangeEvent", Event);
-    defSubclass("ProgressEvent", Event, { lengthComputable: false, loaded: 0, total: 0 });
-    defSubclass("ErrorEvent", Event, { message: "", filename: "", lineno: 0, colno: 0, error: null });
-    defSubclass("PromiseRejectionEvent", Event, { promise: null, reason: undefined });
-    defSubclass("StorageEvent", Event, { key: null, oldValue: null, newValue: null, url: "", storageArea: null }, null, { url: toUSVString });
-    globalThis.StorageEvent.prototype.initStorageEvent = function (type, bubbles, cancelable, key, oldValue, newValue, url, storageArea) {
-      this.initEvent(type, bubbles, cancelable);
-      def(this, "key", key == null ? null : String(key));
-      def(this, "oldValue", oldValue == null ? null : String(oldValue));
-      def(this, "newValue", newValue == null ? null : String(newValue));
-      def(this, "url", url == null ? "" : String(url));
-      def(this, "storageArea", storageArea == null ? null : storageArea);
-    };
-    defSubclass("AnimationEvent", Event, { animationName: "", elapsedTime: 0, pseudoElement: "" });
-    defSubclass("TransitionEvent", Event, { propertyName: "", elapsedTime: 0, pseudoElement: "" });
-    defSubclass("CloseEvent", Event, { code: 0, reason: "", wasClean: false });
-    defSubclass("DeviceMotionEvent", Event, { acceleration: null, accelerationIncludingGravity: null, rotationRate: null, interval: 0 });
-    defSubclass("DeviceOrientationEvent", Event, { alpha: null, beta: null, gamma: null, absolute: false });
-    var TextEvent = defSubclass("TextEvent", UIEvent, { data: "" });
-    TextEvent.prototype.initTextEvent = function (type, bubbles, cancelable, view, data) {
-      this.initUIEvent(type, bubbles, cancelable, view, 0);
-      def(this, "data", data == null ? "" : String(data));
-    };
-
     // --- Cookie Store API (window) -----------------------------------------------------------
     // Async cookie access backed by the document cookie jar (__cookie/__setCookie). The jar only
     // round-trips name=value, so read CookieListItems carry spec defaults for the other members.
@@ -13843,156 +13273,13 @@
     def(globalThis, "__cookieStoreFireDiff", function (name, before) {
       try { cookieStore.__fireCookieDiff(name, before); } catch (e) {}
     });
-    // Service Worker events (see issue #56). ExtendableEvent.waitUntil collects lifetime-extending
-    // promises onto the event's internal state; the SW lifecycle awaits them. FetchEvent.respondWith
-    // stashes the response promise for the fetch-interception path (stage 3).
-    var ExtendableEvent = defSubclass("ExtendableEvent", Event, {});
-    ExtendableEvent.prototype.waitUntil = function (p) {
-      var s = st(this);
-      if (!s.dispatching && !s.__active) {
-        throw new globalThis.DOMException("Failed to execute 'waitUntil' on 'ExtendableEvent': The event handler is already finished.", "InvalidStateError");
-      }
-      if (!s.__extend) { s.__extend = []; }
-      s.__extend.push(Promise.resolve(p));
-    };
-    defSubclass("ExtendableMessageEvent", ExtendableEvent, { data: null, origin: "", lastEventId: "", source: null, ports: [] });
-    defCookieChangeEvent("ExtendableCookieChangeEvent", ExtendableEvent);
     // ExtendableCookieChangeEvent is [Exposed=ServiceWorker] only: keep an internal reference and
     // remove it from the (Window/dedicated-worker) global; service-worker scopes re-expose it.
     try {
       def(globalThis, "__ExtendableCookieChangeEvent", globalThis.ExtendableCookieChangeEvent);
       delete globalThis.ExtendableCookieChangeEvent;
     } catch (e) {}
-    var FetchEvent = defSubclass("FetchEvent", ExtendableEvent, {
-      request: null, clientId: "", resultingClientId: "", replacesClientId: "",
-      preloadResponse: null, handled: null
-    }, function (init) {
-      if (!("request" in init) || !init.request) {
-        throw new TypeError("Failed to construct 'FetchEvent': required member request is undefined.");
-      }
-    });
-    FetchEvent.prototype.respondWith = function (r) {
-      var s = st(this);
-      if (s.__responded) { throw new globalThis.DOMException("Failed to execute 'respondWith' on 'FetchEvent': The event has already been responded to.", "InvalidStateError"); }
-      s.__responded = true;
-      s.__response = Promise.resolve(r);
-      if (!s.__extend) { s.__extend = []; }
-      s.__extend.push(s.__response["catch"](function () {}));
-    };
-
-    // document.createEvent legacy factory: case-insensitive name -> interface, per the DOM spec
-    // table. Returns an UNINITIALIZED event (type==="") whose prototype is the interface's
-    // prototype; the caller must initEvent()/initCustomEvent()/... before dispatching.
-    var createEventTable = {
-      "event": Event, "events": Event, "htmlevents": Event, "svgevents": Event,
-      "customevent": CustomEvent,
-      "uievent": UIEvent, "uievents": UIEvent,
-      "mouseevent": MouseEvent, "mouseevents": MouseEvent,
-      "keyboardevent": KeyboardEvent,
-      "compositionevent": CompositionEvent,
-      "focusevent": FocusEvent,
-      "messageevent": MessageEvent,
-      "hashchangeevent": globalThis.HashChangeEvent,
-      "beforeunloadevent": globalThis.BeforeUnloadEvent,
-      "dragevent": DragEvent,
-      "storageevent": globalThis.StorageEvent,
-      "textevent": TextEvent,
-      "devicemotionevent": globalThis.DeviceMotionEvent,
-      "deviceorientationevent": globalThis.DeviceOrientationEvent
-    };
-    def(globalThis, "__createEvent", function (name) {
-      var key = String(name).toLowerCase();
-      var Ctor = createEventTable.hasOwnProperty(key) ? createEventTable[key] : null;
-      if (!Ctor) {
-        throw new globalThis.DOMException(
-          "The event \"" + name + "\" is not supported.", "NotSupportedError");
-      }
-      var ev = Object.create(Ctor.prototype);
-      initEventState(ev);
-      // Materialise this interface's own (and inherited) members as data properties with defaults
-      // so they exist before init*() is called, matching a freshly-constructed event.
-      var chain = [];
-      for (var C = Ctor; C && C.__members; C = C.__parent) { chain.unshift(C); }
-      for (var i = 0; i < chain.length; i++) {
-        var m = chain[i].__members;
-        for (var k in m) { def(ev, k, m[k]); }
-      }
-      return ev;
-    });
   })();
-
-  // --- synthetic event dispatch (driven from Rust on user interaction) ----------------------
-  // Build a real bubbling event and walk it up the parent chain (node -> ancestors -> document
-  // -> window), invoking each target's __listeners[type] callbacks and its on<type> handler.
-  // Returns false if any handler called preventDefault() (caller maps this to "default action
-  // should not run"), true otherwise.
-  var mouseTypes = { click: 1, mousedown: 1, mouseup: 1, dblclick: 1, contextmenu: 1,
-                     pointerdown: 1, pointerup: 1, mouseover: 1, mouseout: 1 };
-  def(globalThis, "__dispatchSyntheticEvent", function (nodeId, type, props) {
-    var node = null;
-    try { node = canon(__wrapNode(nodeId)); } catch (e) { node = null; }
-    if (!node) { return true; }
-    type = String(type);
-
-    // These trusted input events are activation-triggering: stamp transient user activation so
-    // navigator.userActivation + activation-gated APIs (e.g. the Contact Picker) see the gesture.
-    if (type === "mousedown" || type === "pointerdown" || type === "click" ||
-        type === "keydown" || type === "touchstart" || type === "touchend") {
-      globalThis.__uaStamp = (typeof globalThis.__loopNow === "function") ? globalThis.__loopNow() : Date.now();
-    }
-
-    // SVG content isn't in the box tree, so the engine's hit-test lands on the <svg> element. For a
-    // pointer/mouse event, refine the target to the actual shape under the point so listeners on SVG
-    // shapes fire (and the event bubbles up from the shape, as in a real browser).
-    if (mouseTypes[type] && props && typeof props.clientX === "number" &&
-        node.__localName === "svg" && typeof globalThis.__svgHitTest === "function") {
-      var shape = globalThis.__svgHitTest(node, props.clientX, props.clientY);
-      if (shape) { node = shape; }
-    }
-
-    var keyboard = type === "keydown" || type === "keypress" || type === "keyup";
-    var editing = (type === "beforeinput" || type === "input") && props && props.inputType;
-    var Ctor = editing ? globalThis.InputEvent : keyboard ? globalThis.KeyboardEvent :
-      mouseTypes[type] ? globalThis.MouseEvent : globalThis.Event;
-    var ev;
-    var init = { bubbles: true, cancelable: type !== "input", composed: true };
-    if (props) { for (var member in props) { init[member] = props[member]; } }
-    if (mouseTypes[type] && init.buttons === undefined) {
-      init.buttons = type === "mousedown" || type === "pointerdown" ? 1 : 0;
-    }
-    try { ev = new Ctor(type, init); }
-    catch (e) { ev = { type: type, bubbles: true, cancelable: true, defaultPrevented: false }; }
-    // Copy caller-supplied props (clientX/clientY/button/...) onto the event.
-    if (props) { for (var k in props) { try { ev[k] = props[k]; } catch (e2) {} } }
-    if (mouseTypes[type]) {
-      var buttonEvent = /^(click|dblclick|mousedown|mouseup|contextmenu|pointerdown|pointerup)$/.test(type);
-      def(ev, "which", buttonEvent ? (init.button || 0) + 1 : 0);
-    }
-    // Run it through the shared capture/target/bubble dispatch (which honours stopPropagation,
-    // capture listeners, and returns !defaultPrevented).
-    return globalThis.__dispatchEventObject(node, ev);
-  });
-
-  // --- non-bubbling synthetic event dispatch ------------------------------------------------
-  // Fire `type` on the target node ONLY (no ancestor/document/window propagation). Used for
-  // focus/blur, mouseenter/mouseleave which do not bubble. Returns false if preventDefault().
-  def(globalThis, "__dispatchSyntheticEventNonBubbling", function (nodeId, type, props) {
-    var node = null;
-    try { node = canon(__wrapNode(nodeId)); } catch (e) { node = null; }
-    if (!node) { return true; }
-    type = String(type);
-
-    var Ctor = mouseTypes[type] ? globalThis.MouseEvent : globalThis.Event;
-    var ev;
-    try { ev = new Ctor(type, { bubbles: false, cancelable: true }); }
-    catch (e) { ev = { type: type, bubbles: false, cancelable: true, defaultPrevented: false }; }
-    if (props) { for (var k in props) { try { ev[k] = props[k]; } catch (e2) {} } }
-    // Non-bubbling: __dispatchEventObject skips the bubble phase (capture + target still run).
-    return globalThis.__dispatchEventObject(node, ev);
-  });
-
-  // mouseover/mouseout bubble; mouseenter/mouseleave do not — register the latter as non-bubbling.
-  mouseTypes.mouseenter = 1; mouseTypes.mouseleave = 1; mouseTypes.mousemove = 1;
 
   // --- checkbox / radio toggle (driven from Rust on click) ----------------------------------
   // Flip a checkbox's `checked`, or set a radio (unchecking same-name siblings), then fire

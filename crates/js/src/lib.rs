@@ -5,6 +5,7 @@ use lumen::{
     Engine,
 };
 mod embedding;
+mod events;
 mod execution;
 pub(crate) use embedding::*;
 use execution::{
@@ -2669,6 +2670,101 @@ mod tests {
         assert_eq!(out[0].value.as_deref(), Some("true"));
         // Setting a property on `window` creates a global.
         assert_eq!(out[1].value.as_deref(), Some("123"));
+    }
+
+    #[test]
+    fn event_subclasses_and_legacy_factories_keep_independent_state() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            class Gesture extends PointerEvent { label() { return this.pointerType; } }
+            let e=new Gesture("tap",{pointerType:"pen",clientX:12,ctrlKey:true});
+            let result=[e instanceof Gesture,e instanceof MouseEvent,e.label(),e.clientX,e.getModifierState("Control")];
+            let a=new MessageEvent("x"), b=document.createEvent("MessageEvent");
+            result.push(a.ports!==b.ports);
+            let items=[{name:"session"}], change=new CookieChangeEvent("change",{changed:items});
+            items.length=0;
+            result.push(Object.isFrozen(change.changed), change.changed===change.changed, change.changed.length);
+            try {Event.prototype.stopPropagation.call(Object.create(e));}catch(err){result.push(err.name);}
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|pen|12|true|true|true|true|1|TypeError")
+        );
+    }
+
+    #[test]
+    fn event_dispatch_handles_listener_replacement_and_passive_cancelation() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let t=new EventTarget(), seen=[];
+            const last=()=>seen.push("last");
+            t.addEventListener("x", e=>{
+                t.removeEventListener("x",last);
+                t.addEventListener("x",last);
+                e.preventDefault(); e.returnValue=false;
+                seen.push(e.defaultPrevented);
+                t.dispatchEvent(new Event("x"));
+            },{once:true,passive:true});
+            t.addEventListener("x",last);
+            seen.push(t.dispatchEvent(new Event("x",{cancelable:true})));
+            t.dispatchEvent(new Event("x"));
+            seen.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("false|last|true|last"));
+    }
+
+    #[test]
+    fn detached_event_path_is_scoped_snapshotted_and_cleared() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let p=document.createElement("div"), c=document.createElement("span"), log=[];
+            p.appendChild(c);
+            document.addEventListener("probe",()=>log.push("document"),true);
+            p.addEventListener("probe",e=>{log.push(e.eventPhase); c.remove();},true);
+            c.addEventListener("probe",e=>{
+                let path=e.composedPath();
+                log.push(path[0]===c,path[1]===p,path.length);
+                path.pop();
+            });
+            p.addEventListener("probe",e=>log.push(e.eventPhase,e.composedPath().length));
+            let e=new Event("probe",{bubbles:true});
+            c.dispatchEvent(e);
+            log.push(e.eventPhase,e.currentTarget===null,e.composedPath().length);
+            log.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("1|true|true|2|3|2|0|true|0"));
+    }
+
+    #[test]
+    fn event_abort_composition_preserves_first_reason_and_removes_listener() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let a=new AbortController(), b=new AbortController(), t=new EventTarget(), seen=[];
+            let signal=AbortSignal.any(new Set([a.signal,b.signal]));
+            seen.push(signal instanceof EventTarget,signal.aborted);
+            t.addEventListener("ping",()=>seen.push("ping"),{signal});
+            t.dispatchEvent(new Event("ping"));
+            const reason={id:1};
+            b.abort(reason); a.abort("ignored");
+            t.dispatchEvent(new Event("ping"));
+            try {signal.throwIfAborted()}catch(e){seen.push(e===reason)}
+            seen.push(AbortSignal.any([b.signal]).reason===reason);
+            seen.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("true|false|ping|true|true"));
     }
 
     #[test]
