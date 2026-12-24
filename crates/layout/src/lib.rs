@@ -3860,6 +3860,44 @@ mod tests {
     }
 
     #[test]
+    fn column_measures_wrapped_text_at_its_stretched_width() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let message = doc.append_element(body, "div");
+        let paragraph = doc.append_element(message, "p");
+        doc.append_child(
+            paragraph,
+            dom::NodeData::Text("one two three four five six seven eight".into()),
+        );
+        let actions = doc.append_element(body, "div");
+        let styles = HashMap::from([
+            (
+                body,
+                style::ComputedStyle {
+                    display: style::Display::Flex,
+                    flex_direction: style::FlexDirection::Column,
+                    width: Some(120.),
+                    ..Default::default()
+                },
+            ),
+            (
+                message,
+                style::ComputedStyle {
+                    padding: style::Edges::all(10.),
+                    ..block_style(true)
+                },
+            ),
+            (paragraph, block_style(true)),
+            (actions, block_style(true)),
+        ]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let p = rect_of(&root, paragraph);
+        assert_eq!(p.width, 100.);
+        assert!(p.height > 30.);
+        assert!(rect_of(&root, actions).y >= p.y + p.height + 10.);
+    }
+
+    #[test]
     fn flex_column_items_do_not_overlap_and_container_encompasses_them() {
         // A column flex of three items whose heights come from their (wrapped) content, plus a row
         // gap. Items must stack without overlap and the container height must be >= the sum of
