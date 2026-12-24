@@ -3749,6 +3749,30 @@ mod tests {
     }
 
     #[test]
+    fn inline_image_percentages_use_the_line_container_before_wrapping() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let a = doc.append_element(parent, "img");
+        let b = doc.append_element(parent, "img");
+        set_attr(&mut doc, parent, "style", "width:200px");
+        set_attr(
+            &mut doc,
+            a,
+            "style",
+            "width:50%;box-sizing:border-box;padding:0 10px",
+        );
+        set_attr(&mut doc, b, "style", "width:50%;height:30px");
+        let styles = style::cascade(&doc, &[]);
+        let intrinsic = HashMap::from([(a, (400., 200.)), (b, (400., 200.))]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &intrinsic, None);
+        let first = rect_of(&tree, a);
+        let second = rect_of(&tree, b);
+        assert_eq!((first.width, first.height), (100., 40.));
+        assert_eq!((second.width, second.height), (100., 30.));
+        assert_eq!(second.x, first.x + 100.);
+    }
+
+    #[test]
     fn image_box_css_width_preserves_intrinsic_aspect_ratio() {
         // CSS width:200, no height, intrinsic 100x50 (2:1) → height 100.
         let mut doc = dom::Document::new();

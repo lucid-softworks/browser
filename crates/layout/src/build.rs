@@ -318,6 +318,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_single_line_input: false,
         is_iframe: false,
         is_svg: false,
+        auto_image_ratio: None,
         underline: cs.underline,
         underline_style: cs.underline_style,
         line_through: cs.line_through,
@@ -691,6 +692,13 @@ pub(crate) fn build_replaced_or_control(
         }
         let mut bx = LayoutBox::new(BoxContent::Image(id), paint_style_of(cs), Some(id));
         bx.style.is_iframe = is_frame;
+        if el.tag.eq_ignore_ascii_case("img") && css_h.is_none() && cs.width_pct.is_some() {
+            bx.style.auto_image_ratio = Some(if cs.aspect_ratio_auto {
+                cw / ch
+            } else {
+                cs.aspect_ratio.unwrap_or(cw / ch)
+            });
+        }
         bx.style.is_svg = el.tag.eq_ignore_ascii_case("svg");
         bx.dimensions.margin = edges_of(cs.margin);
         bx.dimensions.padding = edges_of(cs.padding);
