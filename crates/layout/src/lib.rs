@@ -4387,7 +4387,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_focused_input_shows_caret_not_placeholder() {
+    fn empty_focused_input_shows_caret_and_placeholder() {
         let mut doc = dom::Document::new();
         let root = doc.root();
         let body = doc.append_element(root, "body");
@@ -4399,7 +4399,7 @@ mod tests {
         styles.insert(body, block_style(true));
         styles.insert(input, style::ComputedStyle::default());
 
-        // Focused + empty: a caret bar, and the placeholder is hidden (as in real browsers).
+        // Focused and empty controls paint both the insertion point and the hint.
         let root_box = layout_document(
             &doc,
             &styles,
@@ -4414,8 +4414,8 @@ mod tests {
             "empty focused input should show a caret bar"
         );
         assert!(
-            !has_text(&root_box, "Search"),
-            "placeholder must be hidden while a focused field is being edited"
+            has_text(&root_box, "Search"),
+            "placeholder remains visible until a value is entered"
         );
 
         // Unfocused + empty: the placeholder shows and there's no caret.

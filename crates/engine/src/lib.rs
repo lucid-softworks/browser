@@ -4146,6 +4146,12 @@ mod tests {
             !rows.is_empty() && rows.iter().all(|y| (18..44).contains(y)),
             "{rows:?}"
         );
+        e.console_eval("field.focus()");
+        e.render();
+        assert_eq!(ink(&e, true), rows);
+        assert!(!ink(&e, false).is_empty());
+        assert!((0..60).any(|y| px_at(&e, 0, y) == (0, 0, 255)));
+        e.console_eval("field.blur()");
         e.console_eval("field.value='Search'");
         e.render();
         assert_eq!(ink(&e, false), rows);
