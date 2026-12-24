@@ -897,6 +897,24 @@ mod tests {
     }
 
     #[test]
+    fn positioned_auto_width_redistributes_space_after_max_width() {
+        let mut e = load_rendered(
+            r#"<style>div {position:fixed;left:0;right:0;margin:auto;max-width:300px;height:20px}
+                #end {position:absolute;left:20px;right:10px;margin-right:30px}
+                #rightOnly {left:auto;right:10px;width:100px;margin:0 5px 0 15px}</style>
+                <body><div id="bar"><section>Search</section></div><div id="end"></div><div id="rightOnly"></div>"#,
+            "browser_positioned_auto_margins.html",
+            800,
+            400,
+        );
+        let lefts = "Array.from(document.querySelectorAll('div,section'), n=>n.getBoundingClientRect().left).join()";
+        assert_eq!(e.console_eval(lefts), "250,250,460,685");
+        e.set_viewport(240, 400, 1.0);
+        e.render();
+        assert_eq!(e.console_eval(lefts), "0,0,20,125");
+    }
+
+    #[test]
     fn auto_margins_center_constrained_blocks_and_replaced_children() {
         let mut e = load_rendered(
             r#"<body style="margin:auto;max-width:416px;padding:0 32px">
