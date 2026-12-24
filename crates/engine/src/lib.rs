@@ -3598,6 +3598,36 @@ mod tests {
     }
 
     #[test]
+    fn single_line_fields_keep_one_line_when_empty_or_narrow() {
+        let mut e = load_rendered(
+            r#"<style>
+              .row {display:flex;align-items:start}
+              input {width:52px;line-height:20px;padding:0;border:0}
+              #fixed {height:12px}
+            </style><div class="row">
+              <input id="empty"><input id="postal" type="tel" placeholder="postal code">
+              <input id="value" value="a long search query"><input id="fixed">
+            </div>"#,
+            "browser-single-line-inputs.html",
+            480,
+            120,
+        );
+        let height = |name| {
+            e.node_device_rect(e.node_by_attr_id(name).unwrap())
+                .unwrap()
+                .height
+        };
+        assert_eq!(height("empty"), 20.);
+        assert_eq!(height("postal"), 20.);
+        assert_eq!(height("value"), 20.);
+        assert_eq!(height("fixed"), 12.);
+        let input = e.node_by_attr_id("value").unwrap();
+        assert!(e.focus_text_field(input.0));
+        e.render();
+        assert_eq!(e.node_device_rect(input).unwrap().height, 20.);
+    }
+
+    #[test]
     fn clipped_title_ellipsis_changes_only_overflowing_paint() {
         let mut e = load_rendered(
             r#"<body><a id="title" style="display:block;white-space:nowrap;width:90px;overflow:hidden;text-overflow:ellipsis"><span>Long listing title with several words</span></a></body>"#,

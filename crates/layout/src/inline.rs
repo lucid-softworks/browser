@@ -128,6 +128,12 @@ pub(crate) fn layout_inline_children(
         // Preserved spaces hang at the end of a pre-wrap line. Only
         // break after the space run, even across inline element boundaries.
         let can_wrap = match &item {
+            InlineItem::Atomic(b)
+                if matches!(b.content, BoxContent::Caret)
+                    && b.style.white_space == style::WhiteSpace::Pre =>
+            {
+                false
+            }
             InlineItem::Word { text, style, .. }
                 if style.white_space == style::WhiteSpace::PreWrap =>
             {
