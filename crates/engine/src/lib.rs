@@ -2021,6 +2021,25 @@ mod tests {
     }
 
     #[test]
+    fn button_centers_block_children_without_moving_absolute_decoration() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0;display:flex}
+            button {height:36px;padding:0;border:1px solid;position:relative}
+            #badge {position:absolute;top:0;left:0;width:8px;height:8px}
+            #label {display:flex;height:20px}
+            </style><body><button id="control"><span id="badge"></span><span id="label">Go</span></button></body>"#,
+            "browser_button_block_children.html",
+            400,
+            100,
+        );
+        let offsets = "[label,badge].map(n=>n.getBoundingClientRect().top-control.getBoundingClientRect().top).join()";
+        assert_eq!(e.console_eval(offsets), "9,1");
+        e.console_eval("control.style.height='16px'");
+        assert_eq!(e.console_eval(offsets), "1,1");
+    }
+
+    #[test]
     fn center_element_centers_controls_across_the_containing_block() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
