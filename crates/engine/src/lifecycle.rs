@@ -1,5 +1,36 @@
 use crate::*;
 
+/// CSS Overflow §3.3 propagates body overflow to the viewport only when
+/// both axes on the HTML root are visible. A viewport clip acts as hidden.
+fn viewport_scroll_hidden(
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> bool {
+    let child = |id, tag: &str| {
+        doc.get(id).children.iter().copied().find(|&node| {
+            matches!(&doc.get(node).data, dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case(tag))
+        })
+    };
+    let Some(html) = child(doc.root(), "html") else {
+        return false;
+    };
+    let Some(root) = styles.get(&html) else {
+        return false;
+    };
+    let source = if root.get_property("overflow") == "visible" {
+        child(html, "body")
+            .and_then(|id| styles.get(&id))
+            .filter(|s| s.display != style::Display::None)
+            .unwrap_or(root)
+    } else {
+        root
+    };
+    matches!(
+        source.get_property("overflow-y").as_str(),
+        "hidden" | "clip"
+    )
+}
+
 impl LayoutCache {
     fn clamp_scroll_y(&self, y: f32) -> f32 {
         y.min((self.content_h - self.dh as f32).max(0.))
@@ -105,7 +136,13 @@ impl Engine {
     /// Scroll the page by `dy` device pixels (positive = down). The upper bound is clamped
     /// against the document height on the next `render`.
     pub fn scroll_by(&mut self, dy: f32) {
-        self.scroll_y = (self.scroll_y + dy).max(0.0);
+        if !self
+            .layout_cache
+            .as_ref()
+            .is_some_and(|c| c.viewport_scroll_hidden)
+        {
+            self.scroll_y = (self.scroll_y + dy).max(0.0);
+        }
     }
 
     pub fn set_viewport(&mut self, w: u32, h: u32, scale: f32) {
@@ -778,13 +815,22 @@ impl Engine {
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
             scale_layout_tree(&mut root, self.scale);
             let content_h = layout::document_scroll_height(&root, &computed);
-            Some((root, content_h, root_scheme_dark, computed, styles.clone()))
+            let hidden = viewport_scroll_hidden(d, &computed);
+            Some((
+                root,
+                content_h,
+                root_scheme_dark,
+                computed,
+                styles.clone(),
+                hidden,
+            ))
         } else {
             None
         };
-        self.layout_cache =
-            computed.map(
-                |(root, content_h, root_scheme_dark, styles, sheets)| LayoutCache {
+        self.layout_cache = computed.map(
+            |(root, content_h, root_scheme_dark, styles, sheets, viewport_scroll_hidden)| {
+                LayoutCache {
+                    viewport_scroll_hidden,
                     script_scroll_y: 0.,
                     fixed_scroll_y: 0.,
                     fixed_paths: layout::viewport_fixed_paths(&root, &styles),
@@ -795,8 +841,9 @@ impl Engine {
                     root_scheme_dark,
                     styles,
                     sheets,
-                },
-            );
+                }
+            },
+        );
         true
     }
 
@@ -1384,14 +1431,16 @@ impl Engine {
                             &sel_styles,
                         );
                         // Overlay scrollbar on the right edge when the page overflows the viewport.
-                        paint_scrollbar(
-                            &mut fb,
-                            header_h,
-                            viewport_height,
-                            cache.content_h,
-                            scroll_y,
-                            self.scale,
-                        );
+                        if !cache.viewport_scroll_hidden {
+                            paint_scrollbar(
+                                &mut fb,
+                                header_h,
+                                viewport_height,
+                                cache.content_h,
+                                scroll_y,
+                                self.scale,
+                            );
+                        }
                     } else if doc.is_none() {
                         draw_text(
                             &mut fb,
