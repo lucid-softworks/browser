@@ -1131,6 +1131,7 @@ dependencies = [
  "paint",
  "re_mp4",
  "rust_h264",
+ "serde_json",
  "style",
  "swash",
  "wurl",

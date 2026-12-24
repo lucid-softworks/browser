@@ -3,9 +3,27 @@ use crate::*;
 /// Bound on distinct fetched modules, shared by static and dynamic imports.
 pub(crate) const MODULE_CAP: usize = 800;
 
+/// Prefetched source text and the page's resolver for imports discovered by Lumen.
+pub struct ModuleSources {
+    pub sources: HashMap<String, String>,
+    pub resolve_import: Option<ImportResolver>,
+}
+
+type ImportResolver = Box<dyn Fn(&str, &str) -> Option<String> + Send>;
+
+impl From<HashMap<String, String>> for ModuleSources {
+    fn from(sources: HashMap<String, String>) -> Self {
+        Self {
+            sources,
+            resolve_import: None,
+        }
+    }
+}
+
 /// URL source cache; Lumen owns parsing, module identities, linking and evaluation.
 pub(crate) struct ModuleRegistry {
     sources: RefCell<HashMap<String, String>>,
+    resolve_import: Option<ImportResolver>,
     fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     base_url: String,
 }
@@ -40,7 +58,10 @@ impl ModuleRegistry {
         } else {
             referrer
         };
-        let key = Self::resolve_specifier(specifier, base);
+        let key = match &self.resolve_import {
+            Some(resolve) => resolve(specifier, base)?,
+            None => Self::resolve_specifier(specifier, base),
+        };
         self.source_for(&key).map(|source| {
             let source = if attr.is_none() {
                 prepare_module_source(&source)
@@ -69,12 +90,13 @@ pub(crate) fn prepare_module_source(source: &str) -> String {
 /// Install one loader for static dependencies and later dynamic imports.
 pub(crate) fn install_module_loader(
     engine: &mut Engine,
-    sources: HashMap<String, String>,
+    modules: ModuleSources,
     fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     base_url: &str,
 ) -> Rc<ModuleRegistry> {
     let registry = Rc::new(ModuleRegistry {
-        sources: RefCell::new(sources),
+        sources: RefCell::new(modules.sources),
+        resolve_import: modules.resolve_import,
         fetcher,
         base_url: base_url.to_string(),
     });
@@ -129,7 +151,7 @@ pub fn run_modules(
     doc: dom::Document,
     url: &str,
     entries: Vec<String>,
-    modules: HashMap<String, String>,
+    modules: impl Into<ModuleSources>,
     fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
     request_fetcher: crate::RequestFetcher,
     cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,

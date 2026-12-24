@@ -102,37 +102,91 @@ pub enum ModuleEntry {
 /// external `<script type=module src>` contribute the resolved absolute URL. Pure: unit-testable
 /// without network.
 pub fn collect_module_entries(doc: &dom::Document, base: &str) -> Vec<ModuleEntry> {
-    fn is_module_type(ty: Option<&str>) -> bool {
-        matches!(ty, Some(t) if t.trim().eq_ignore_ascii_case("module"))
+    collect_module_scripts(doc, base).0
+}
+
+/// Exact bare names in top-level imports. Record the first entry that can see each
+/// mapping so a later script cannot change an earlier module graph.
+#[derive(Default)]
+struct ImportMap {
+    imports: HashMap<String, (usize, Option<String>)>,
+}
+
+impl ImportMap {
+    fn register(&mut self, source: &str, base: &str, first_entry: usize) {
+        let Ok(map) = serde_json::from_str::<serde_json::Value>(source) else {
+            return;
+        };
+        let Some(imports) = map.get("imports").and_then(|v| v.as_object()) else {
+            return;
+        };
+        for (name, value) in imports {
+            if name.is_empty() || !is_bare_specifier(name) {
+                continue;
+            }
+            let target = value
+                .as_str()
+                .filter(|s| !is_bare_specifier(s))
+                .and_then(|s| resolve_url(base, s))
+                .filter(|url| !url.starts_with("file:") || base.starts_with("file:"))
+                .filter(|url| !name.ends_with('/') || url.ends_with('/'));
+            // An invalid address blocks the name, including in subsequent maps.
+            self.imports
+                .entry(name.clone())
+                .or_insert((first_entry, target));
+        }
     }
-    fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<ModuleEntry>) {
-        if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag == "script" {
-                if is_module_type(e.attrs.get("type").map(String::as_str)) {
-                    if let Some(src) = e.attrs.get("src") {
-                        if let Some(abs) = resolve_url(base, src) {
-                            out.push(ModuleEntry::External(abs));
-                        }
-                    } else {
-                        let mut source = String::new();
-                        for &child in &doc.get(id).children {
-                            if let dom::NodeData::Text(t) = &doc.get(child).data {
-                                source.push_str(t);
-                            }
-                        }
-                        out.push(ModuleEntry::Inline(source));
-                    }
+
+    fn resolve(&self, name: &str, entry: usize) -> Option<&str> {
+        let (first, target) = self.imports.get(name)?;
+        if entry < *first {
+            return None;
+        }
+        target.as_deref()
+    }
+}
+
+fn collect_module_scripts(doc: &dom::Document, base: &str) -> (Vec<ModuleEntry>, ImportMap) {
+    let mut entries = Vec::new();
+    let mut maps = ImportMap::default();
+    let mut stack = vec![doc.root()];
+    while let Some(id) = stack.pop() {
+        let node = doc.get(id);
+        let e = match &node.data {
+            dom::NodeData::Element(e) if e.tag == "script" => e,
+            _ => {
+                stack.extend(node.children.iter().rev().copied());
+                continue;
+            }
+        };
+        let Some(ty) = e.attrs.get("type").map(|t| t.trim()) else {
+            continue;
+        };
+        let module = ty.eq_ignore_ascii_case("module");
+        if !module && !ty.eq_ignore_ascii_case("importmap") {
+            continue;
+        }
+        if let Some(src) = e.attrs.get("src") {
+            if module {
+                if let Some(url) = resolve_url(base, src) {
+                    entries.push(ModuleEntry::External(url));
                 }
-                return;
+            }
+            continue;
+        }
+        let mut source = String::new();
+        for &child in &node.children {
+            if let dom::NodeData::Text(t) = &doc.get(child).data {
+                source.push_str(t);
             }
         }
-        for &child in &doc.get(id).children {
-            walk(doc, child, base, out);
+        if module {
+            entries.push(ModuleEntry::Inline(source));
+        } else {
+            maps.register(&source, base, entries.len());
         }
     }
-    let mut out = Vec::new();
-    walk(doc, doc.root(), base, &mut out);
-    out
+    (entries, maps)
 }
 
 /// One import/export specifier found in a module's source: the byte range of the *quoted* string
@@ -372,47 +426,44 @@ pub fn collect_module_graph(
     doc: &dom::Document,
     page_url: &str,
 ) -> (Vec<String>, HashMap<String, String>, Vec<String>) {
-    let entries_raw = collect_module_entries(doc, page_url);
+    let (entries, modules, notes) = build_module_graph(doc, page_url);
+    (entries, modules.sources, notes)
+}
+
+fn build_module_graph(
+    doc: &dom::Document,
+    page_url: &str,
+) -> (Vec<String>, js::ModuleSources, Vec<String>) {
+    let (entries_raw, maps) = collect_module_scripts(doc, page_url);
     if entries_raw.is_empty() {
-        return (Vec::new(), HashMap::new(), Vec::new());
+        return (Vec::new(), HashMap::new().into(), Vec::new());
     }
 
     let mut sources: HashMap<String, String> = HashMap::new();
     let mut notes: Vec<String> = Vec::new();
     let mut entry_urls: Vec<String> = Vec::new();
-    // Work queue of (canonical url, base url for resolving its imports) modules to process.
-    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    // Raw (un-rewritten) sources fetched so far, keyed by canonical url, with the base for imports.
-    let mut raw: HashMap<String, String> = HashMap::new();
-
+    // The first entry to discover a URL determines which import maps it can see.
+    let mut entry_indices = HashMap::new();
+    let mut raw = HashMap::new();
     let mut inline_idx = 0usize;
-    for entry in entries_raw {
-        match entry {
+    for (index, entry) in entries_raw.into_iter().enumerate() {
+        let url = match entry {
             ModuleEntry::Inline(src) => {
                 let url = format!("{page_url}#inline-module-{inline_idx}");
                 inline_idx += 1;
-                entry_urls.push(url.clone());
                 raw.insert(url.clone(), src);
-                queue.push_back(url);
+                url
             }
-            ModuleEntry::External(url) => {
-                if entry_urls.contains(&url) || raw.contains_key(&url) {
-                    if !entry_urls.contains(&url) {
-                        entry_urls.push(url);
-                    }
-                    continue;
-                }
-                entry_urls.push(url.clone());
-                queue.push_back(url);
-            }
+            ModuleEntry::External(url) => url,
+        };
+        if !entry_indices.contains_key(&url) {
+            entry_indices.insert(url.clone(), index);
+            entry_urls.push(url);
         }
     }
 
-    // BFS the graph level-by-level, fetching each level's modules CONCURRENTLY (a Vue app pulls
-    // 200+ modules — sequential fetch dominated load time). `seen` dedups everything ever queued.
-    let mut seen: std::collections::HashSet<String> = entry_urls.iter().cloned().collect();
-    let mut frontier: Vec<String> = queue.into_iter().collect();
-
+    // Fetch each level concurrently and deduplicate by canonical URL.
+    let mut frontier = entry_urls.clone();
     while !frontier.is_empty() {
         // Cap the total module count, trimming this level's overflow with a note.
         let remaining = MAX_MODULES.saturating_sub(sources.len());
@@ -503,30 +554,31 @@ pub fn collect_module_graph(
             };
             let specs = extract_specifiers(&body);
             let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+            let entry = entry_indices[&url];
             for sp in &specs {
-                if is_bare_specifier(&sp.spec) {
-                    notes.push(format!("[skipped bare import: {}]", sp.spec));
-                    continue;
-                }
-                let resolved = match wurl::resolve(sp.spec.trim(), &base) {
-                    Some(u) => u,
-                    None => {
-                        notes.push(format!(
-                            "[failed to resolve import: {} (in {url})]",
-                            sp.spec
-                        ));
+                let resolved = if is_bare_specifier(&sp.spec) {
+                    let Some(mapped) = maps.resolve(&sp.spec, entry) else {
+                        notes.push(format!("[skipped bare import: {}]", sp.spec));
                         continue;
-                    }
+                    };
+                    mapped.to_owned()
+                } else if let Some(resolved) = wurl::resolve(sp.spec.trim(), &base) {
+                    resolved
+                } else {
+                    notes.push(format!(
+                        "[failed to resolve import: {} (in {url})]",
+                        sp.spec
+                    ));
+                    continue;
                 };
                 let scheme = resolved.split(':').next().unwrap_or("");
                 if !matches!(scheme, "http" | "https" | "file") {
                     notes.push(format!("[skipped non-loadable import: {}]", sp.spec));
                     continue;
                 }
-                let quote = &body[sp.start..sp.start + 1];
-                replacements.push((sp.start, sp.end, format!("{quote}{resolved}{quote}")));
-                if !seen.contains(&resolved) {
-                    seen.insert(resolved.clone());
+                replacements.push((sp.start, sp.end, json_str(&resolved)));
+                if !entry_indices.contains_key(&resolved) {
+                    entry_indices.insert(resolved.clone(), entry);
                     next.push(resolved);
                 }
             }
@@ -540,7 +592,19 @@ pub fn collect_module_graph(
         frontier = next;
     }
 
-    (entry_urls, sources, notes)
+    let mut modules = js::ModuleSources::from(sources);
+    // The lexical prefetch scan can miss imports in minified code. Resolve those
+    // and computed dynamic imports at link time with the same document map.
+    if !maps.imports.is_empty() {
+        modules.resolve_import = Some(Box::new(move |name, referrer| {
+            if !is_bare_specifier(name) {
+                return wurl::resolve(name, referrer);
+            }
+            let entry = entry_indices.get(referrer).copied().unwrap_or(usize::MAX);
+            maps.resolve(name, entry).map(str::to_owned)
+        }));
+    }
+    (entry_urls, modules, notes)
 }
 
 /// Run the page's ES modules (deferred — after classic scripts). Builds the module graph
@@ -548,7 +612,7 @@ pub fn collect_module_graph(
 /// modules share the same DOM-wired `document`/`window` classic scripts use. Returns the mutated
 /// document plus console/error/note lines (errors prefixed `⚠`).
 pub fn run_modules(doc: dom::Document, page_url: &str) -> (dom::Document, Vec<String>) {
-    let (entries, sources, notes) = collect_module_graph(&doc, page_url);
+    let (entries, sources, notes) = build_module_graph(&doc, page_url);
     if entries.is_empty() {
         return (doc, notes);
     }
@@ -726,7 +790,7 @@ pub(crate) fn start_session(
     }
 
     // ES module graph.
-    let (entries, module_sources, mod_notes) = collect_module_graph(&doc, base);
+    let (entries, module_sources, mod_notes) = build_module_graph(&doc, base);
     notes.extend(mod_notes);
 
     // Note: we previously short-circuited to `(None, …)` when a page had no scripts. That left
@@ -767,4 +831,106 @@ pub(crate) fn start_session(
         }
     }
     (Some(session), snapshot, notes)
+}
+
+#[cfg(test)]
+mod import_map_tests {
+    use super::*;
+
+    #[test]
+    fn import_map_respects_script_order_and_rejects_invalid_targets() {
+        let doc = html::parse(
+            r#"
+            <script type="module">import "react"</script>
+            <script type="importmap">invalid</script>
+            <script type="importmap" src="ignored">{"imports":{"react":"/wrong"}}</script>
+            <script type="ImportMap">{"imports":{
+                "react":"./react.js", "react/dom":"/dom.js",
+                "bad":"other", "blocked":null, "local":"file:///tmp/local.js"
+            }}</script>
+            <script type="importmap">{"imports":{"react":"/wrong","blocked":"/wrong"}}</script>
+            <script type="module">import "react"</script>
+        "#,
+        );
+        let (entries, map) = collect_module_scripts(&doc, "https://site.test/app/");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(map.resolve("react", 0), None);
+        assert_eq!(
+            map.resolve("react", 1),
+            Some("https://site.test/app/react.js")
+        );
+        assert_eq!(
+            map.resolve("react/dom", 1),
+            Some("https://site.test/dom.js")
+        );
+        for name in ["bad", "blocked", "local", "react/unknown"] {
+            assert_eq!(map.resolve(name, 1), None);
+        }
+    }
+
+    #[test]
+    fn import_map_runtime_does_not_fetch_blocked_names_as_relative_urls() {
+        let doc = html::parse(
+            r#"
+            <script type="importmap">{"imports":{"blocked":null,"react":"/react.js"}}</script>
+            <script type="module">import "blocked";</script>
+        "#,
+        );
+        let (entries, modules, _) = build_module_graph(&doc, "https://site.test/app/");
+        let resolve = modules.resolve_import.unwrap();
+        assert_eq!(resolve("blocked", &entries[0]), None);
+        assert_eq!(resolve("unknown", &entries[0]), None);
+        assert_eq!(
+            resolve("./local.js", &entries[0]).as_deref(),
+            Some("https://site.test/app/local.js")
+        );
+    }
+
+    #[test]
+    fn import_map_loads_transitive_dependencies_relative_to_document() {
+        let dir = std::env::temp_dir().join(format!("engine_import_map_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("assets/runtime.js"),
+            "export { value } from 'react';",
+        )
+        .unwrap();
+        std::fs::write(dir.join("react.js"), "export const value = 'loaded';").unwrap();
+        let page = dir.join("index.html");
+        std::fs::write(
+            &page,
+            r#"<body>
+            <script type="importmap">{"imports":{
+                "@github/wp-runtime":"./assets/runtime.js","react":"./react.js"
+            }}</script>
+            <script type="module">
+                import { value } from '@github/wp-runtime';
+                document.body.setAttribute('data-result', value);
+                const name = 'react';
+                import(name).then(m => document.body.setAttribute('data-dynamic', m.value));
+            </script></body>"#,
+        )
+        .unwrap();
+        let mut engine = Engine::new();
+        let url = format!(
+            "file:///{}",
+            page.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        assert_eq!(engine.load_url(&url), 0);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(
+            engine.body_attr("data-result").as_deref(),
+            Some("loaded"),
+            "{:?}",
+            engine.console_lines()
+        );
+        assert_eq!(
+            engine.body_attr("data-dynamic").as_deref(),
+            Some("loaded"),
+            "{:?}",
+            engine.console_lines()
+        );
+    }
 }
