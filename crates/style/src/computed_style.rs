@@ -101,6 +101,7 @@ impl Default for ComputedStyle {
             caption_side_bottom: false,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_areas: None,
             grid_column: None,
             grid_row: None,
             line_height: None,

@@ -2,6 +2,13 @@ use crate::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GridAreas {
+    pub rows: usize,
+    pub columns: usize,
+    pub placements: HashMap<String, (GridPlacement, GridPlacement)>,
+}
+
 thread_local! {
     static EMPTY_VARS: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
 }
@@ -515,6 +522,7 @@ pub struct ComputedStyle {
 
     // --- Grid container properties ---
     pub grid_template_columns: Vec<TrackSize>,
+    pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,
 
     // --- Grid item placement ---
