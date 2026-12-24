@@ -834,7 +834,8 @@ pub(crate) fn size_replaced_viewport(
         } else {
             0.0
         };
-        boxx.dimensions.content.width = (containing.width * pct - edges).max(0.0);
+        boxx.dimensions.content.width =
+            (containing.width * pct + cs.width_pct_offset - edges).max(0.0);
     }
     if let Some(pct) = cs.height_pct.filter(|_| containing.height > 0.0) {
         let edges = if border_box {
@@ -1114,9 +1115,7 @@ pub(crate) fn layout_out_of_flow(
         .or_else(|| cs.bottom_spec.resolve_px(cb.height))
         .or(cs.bottom);
 
-    let specified_w = deferred("width")
-        .or(cs.width)
-        .or_else(|| cs.width_pct.map(|p| (cb.width * p).max(0.0)));
+    let specified_w = deferred("width").or_else(|| cs.resolve_width(cb.width));
     let specified_h = deferred("height").or(cs.height).or_else(|| {
         cs.height_pct
             .filter(|_| cb.height > 0.0)

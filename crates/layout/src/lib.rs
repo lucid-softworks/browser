@@ -394,6 +394,44 @@ mod tests {
     }
 
     #[test]
+    fn calc_width_uses_the_containing_block_before_box_sizing() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let row = doc.append_element(parent, "div");
+        let column = doc.append_element(row, "div");
+        let overlay = doc.append_element(parent, "div");
+        let reset = doc.append_element(parent, "div");
+        set_attr(&mut doc, parent, "style", "position:relative;width:50%");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;box-sizing:border-box;width:calc(100% + 15px);padding-left:15px",
+        );
+        set_attr(&mut doc, column, "style", "flex:0 0 50%;height:10px");
+        set_attr(
+            &mut doc,
+            overlay,
+            "style",
+            "position:absolute;right:0;width:calc(50% - 1em);font-size:10px",
+        );
+        set_attr(
+            &mut doc,
+            reset,
+            "style",
+            "width:calc(100% + 30px);width:50%",
+        );
+        let styles = style::cascade(&doc, &[]);
+        for width in [800., 640.] {
+            let tree = layout_document(&doc, &styles, width, 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, row).width, width / 2. + 15.);
+            assert_eq!(rect_of(&tree, column).width, width / 4.);
+            assert_eq!(rect_of(&tree, overlay).width, width / 4. - 10.);
+            assert_eq!(rect_of(&tree, reset).width, width / 4.);
+        }
+    }
+
+    #[test]
     fn nowrap_collapses_spaces_and_only_breaks_at_br() {
         let mut doc = dom::Document::new();
         let label = doc.append_element(doc.root(), "div");

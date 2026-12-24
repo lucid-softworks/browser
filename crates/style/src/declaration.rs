@@ -2540,12 +2540,15 @@ pub(crate) fn apply_declaration(
         // --- Box model: width / height ---
         "width" => {
             style.width_authored = true;
-            style.width = parse_length_fs(val, style.font_size);
-            style.width_pct = if style.width.is_none() {
-                parse_percent(val).map(|p| p / 100.0)
+            if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
+                style.width = None;
+                style.width_pct = Some(pct / 100.);
+                style.width_pct_offset = px;
             } else {
-                None
-            };
+                style.width_pct_offset = 0.;
+                style.width = parse_length_fs(val, style.font_size);
+                style.width_pct = parse_percent(val).map(|p| p / 100.);
+            }
         }
         "height" => {
             style.height_authored = true;

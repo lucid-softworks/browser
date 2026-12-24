@@ -50,10 +50,9 @@ pub(crate) fn resolved_width(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     cb_width: f32,
 ) -> Option<f32> {
-    boxx.node.and_then(|n| styles.get(&n)).and_then(|cs| {
-        cs.width
-            .or_else(|| cs.width_pct.map(|p| (cb_width * p).max(0.0)))
-    })
+    boxx.node
+        .and_then(|n| styles.get(&n))
+        .and_then(|cs| cs.resolve_width(cb_width))
 }
 
 /// The explicit content height set on a box's node (if any).

@@ -421,6 +421,8 @@ pub struct ComputedStyle {
     /// `width` as a fraction (`50%` → `0.5`) when specified as a percentage; resolved against the
     /// containing block's content width in layout. `None` unless `width` is a percentage.
     pub width_pct: Option<f32>,
+    /// Pixel term of a percentage-based calc() width.
+    pub width_pct_offset: f32,
     /// `height` as a fraction; resolved against the containing block's (definite) content height.
     pub height_pct: Option<f32>,
     /// Pixel term of a percentage-based calc() height.
