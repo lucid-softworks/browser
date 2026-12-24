@@ -1045,6 +1045,46 @@ mod tests {
     }
 
     #[test]
+    fn shrink_to_fit_float_reserves_the_full_row_of_floated_links() {
+        let mut doc = dom::Document::new();
+        let nav = doc.append_element(doc.root(), "ul");
+        let first = doc.append_element(nav, "li");
+        doc.append_child(nav, dom::NodeData::Text("  ".into()));
+        let second = doc.append_element(nav, "li");
+        let third = doc.append_element(nav, "li");
+        set_attr(
+            &mut doc,
+            nav,
+            "style",
+            "float:left;margin:0 0 0 -80px;padding:0",
+        );
+        set_attr(
+            &mut doc,
+            first,
+            "style",
+            "float:left;width:75px;margin-right:5px;height:20px",
+        );
+        set_attr(
+            &mut doc,
+            second,
+            "style",
+            "float:left;width:90px;height:20px",
+        );
+        set_attr(
+            &mut doc,
+            third,
+            "style",
+            "float:left;clear:both;width:120px;height:20px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, nav).width, 170.);
+        assert_eq!(rect_of(&tree, second).x, 0.);
+        assert_eq!(rect_of(&tree, first).y, rect_of(&tree, second).y);
+        assert_eq!(rect_of(&tree, third).y, rect_of(&tree, first).y + 20.);
+    }
+
+    #[test]
     fn floats_pack_left_to_right_then_wrap() {
         // Three float:left divs of width 300 in an 800px body: two fit on the first row, the third
         // wraps below. The container grows to contain them. (wikipedia.org footer project grid.)
