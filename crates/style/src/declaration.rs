@@ -1535,6 +1535,7 @@ pub(crate) fn apply_declaration(
                 "end" => style.text_align = TextAlign::End,
                 "left" => style.text_align = TextAlign::Left,
                 "center" => style.text_align = TextAlign::Center,
+                "-webkit-center" => style.text_align = TextAlign::LegacyCenter,
                 "right" => style.text_align = TextAlign::Right,
                 _ => {}
             }

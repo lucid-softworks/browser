@@ -2436,6 +2436,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_center_passes_through_blocks_but_respects_author_alignment() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0}</style>
+            <center><p><table><tr><td><span id="label">Story</span></td></tr></table></p>
+            <div style="text-align:left"><table id="left"><tr><td>Left</td></tr></table></div></center>
+            <div style="text-align:center"><table id="ordinary"><tr><td>Normal</td></tr></table></div>"#,
+            "wrapped_center_alignment.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("document.getElementById('label').getBoundingClientRect().left"),
+            "100"
+        );
+        for id in ["left", "ordinary"] {
+            assert_eq!(
+                e.console_eval(&format!(
+                    "document.getElementById('{id}').getBoundingClientRect().left"
+                )),
+                "0"
+            );
+        }
+    }
+
+    #[test]
     fn centered_table_resets_inherited_alignment_to_start() {
         let mut e = load_rendered(
             r#"<!doctype html><style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0}</style>

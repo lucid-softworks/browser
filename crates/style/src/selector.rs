@@ -1755,8 +1755,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          li { display: block }
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
-         center { display: block; text-align: center }
-         center > table { margin-left: auto; margin-right: auto; text-align: start }
+         center { display: block; text-align: -webkit-center }
          table { display: table; border-spacing: 2px }
          thead, tbody, tfoot, tr { vertical-align: middle }
          thead > tr, tbody > tr, tfoot > tr { vertical-align: inherit }
