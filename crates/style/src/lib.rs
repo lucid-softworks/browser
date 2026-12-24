@@ -2730,6 +2730,39 @@ mod tests {
     }
 
     #[test]
+    fn has_relative_selectors_follow_the_anchor() {
+        let doc = html::parse("<main class=cover><i></i> text <b><em></em></b></main><aside></aside><footer></footer>");
+        let id = elem(&doc, |e| e.tag == "main");
+        for sel in [
+            ":has(i + b)",
+            ":has(> b > em)",
+            ":has(em)",
+            ":has(+ aside)",
+            ":has(.missing, ~ footer)",
+        ] {
+            assert_eq!(element_matches(&doc, id, sel), Some(true), "{sel}");
+        }
+        for sel in [
+            ".cover:not(.cover:has(i + b))",
+            ":has(> em)",
+            ":has(+ footer)",
+            ":has(body em)",
+            ":has(b + i)",
+        ] {
+            assert_eq!(element_matches(&doc, id, sel), Some(false), "{sel}");
+        }
+        assert_eq!(
+            compile_selector("main:has(.item, > #id)")
+                .unwrap()
+                .specificity,
+            10001
+        );
+        for sel in [":has()", ":has(::before)", ":has(:not(:has(em)))"] {
+            assert!(compile_selector(sel).is_none(), "{sel}");
+        }
+    }
+
+    #[test]
     fn functional_not_is_where() {
         let sheet = css::parse(
             "div:not(.x) { color: red }
