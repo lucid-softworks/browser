@@ -1737,6 +1737,13 @@ pub(crate) fn apply_declaration(
         }
         "background-color" | "background" => {
             let val = val.trim();
+            // Both properties are non-inherited. Reuse transparent parsing so
+            // only the shorthand resets the other background components.
+            let val = if val.eq_ignore_ascii_case("initial") || val.eq_ignore_ascii_case("unset") {
+                "transparent"
+            } else {
+                val
+            };
             // Resolve the CSS-wide keyword before color parsing, which only
             // knows the inherited foreground. The longhand preserves images.
             if val.eq_ignore_ascii_case("inherit") {

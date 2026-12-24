@@ -3047,6 +3047,21 @@ mod tests {
     }
 
     #[test]
+    fn background_reset_keywords_preserve_images_only_for_the_longhand() {
+        for keyword in ["initial", "UnSeT"] {
+            for property in ["background", "background-color"] {
+                let css=format!(".button {{background-color:orange;background-image:url(icon.png)}} .ghost {{{property}:{keyword}}}");
+                let cs=cs_of("<html><body style='background-color:green'><a class='button ghost'>About</a></body></html>",&css,|e|e.tag=="a");
+                assert_eq!(cs.get_property("background-color"), "rgba(0, 0, 0, 0)");
+                assert_eq!(
+                    cs.background_image_url.is_some(),
+                    property == "background-color"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn get_property_background_color_transparent_default() {
         let cs = cs_of("<html><body><div></div></body></html>", "", |e| {
             e.tag == "div"
