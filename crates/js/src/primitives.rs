@@ -693,6 +693,9 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let child = arg_node(scope, &args, 1);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent.is_some() {
+            crate::traversal::before_remove(scope, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
         let old_parent = {
@@ -739,6 +742,9 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
     let ref_node = arg_node(scope, &args, 2);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent.is_some() {
+            crate::traversal::before_remove(scope, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
         let old_parent = {
@@ -786,6 +792,9 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let child = arg_node(scope, &args, 1);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent == Some(parent) {
+            crate::traversal::before_remove(scope, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
         let removed = {

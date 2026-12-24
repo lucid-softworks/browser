@@ -357,6 +357,7 @@ pub use iframe::{FramePixels, FrameSnapshot};
 pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
 mod aria;
 mod creation;
+mod encoding;
 mod indexeddb;
 mod interfaces;
 mod modules;
@@ -371,6 +372,7 @@ mod storage;
 mod style_query;
 mod svg_interfaces;
 mod timers;
+mod traversal;
 mod tree;
 mod url;
 mod webcrypto;
@@ -1257,6 +1259,28 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("mousedown:0:1:1|mouseup:0:0:1|click:0:0:1")
+        );
+    }
+
+    #[test]
+    fn utf8_views_and_split_sequences() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let e=new TextEncoder(), d=new TextDecoder(), a=new Uint8Array(6);
+            let counts=e.encodeInto('😀x',a.subarray(1,5));
+            let read=bytes=>d.decode(new Uint8Array(bytes),{stream:true});
+            [counts.read,counts.written,a[0],a[5],d.decode(new DataView(a.buffer,1,4)),
+             d.decode(e.encode('\ud800a\udc00')),read([239]),read([187,191,240,159]),
+             read([152,128]),read([239,187,191]).length,d.decode(),
+             d.decode(new Uint8Array([226,130])),read([226,65]),d.decode()].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("2|4|0|0|😀|�a�|||😀|1||�|�A|"),
+            "{:?}",
+            out.error
         );
     }
 
@@ -5171,6 +5195,91 @@ mod tests {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(doc, vec![src.to_string()], url);
         out.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn traversal_filters_distinguish_skipping_from_pruning() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let r=document.createElement('main');
+            r.innerHTML='<div><b>a</b></div><p><i>b</i></p><u>c</u>';
+            let f={acceptNode(n){if(this!==f || n.nodeType!==1) throw Error();
+                return n.localName==='div'?3:n.localName==='p'?2:1}};
+            let w=document.createTreeWalker(r,NodeFilter.SHOW_ELEMENT,f);
+            let it=document.createNodeIterator(r,1,f), names=[], n;
+            while(n=it.nextNode()) names.push(n.localName);
+            [w.root===r,w.filter===f,w.firstChild().localName,w.nextSibling().localName,
+             w.previousSibling().localName,w.parentNode()===r,w.lastChild().localName,
+             w.previousNode().localName,w.nextNode().localName,w.nextNode()===null,
+             names.join(','),document.createNodeIterator(r,null).nextNode()===null,
+             document.createTreeWalker(r).whatToShow===NodeFilter.SHOW_ALL].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|b|u|b|true|u|b|u|true|main,b,i,u|true|true"),
+            "{:?}",
+            out.error
+        );
+    }
+
+    #[test]
+    fn traversal_repositions_live_iterators_on_removal() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let r=document.createElement('main');
+            r.innerHTML='<p><b>a</b></p><i>b</i>';
+            let a=document.createNodeIterator(r,4), b=document.createNodeIterator(r,4);
+            a.nextNode(); a.previousNode(); b.nextNode();
+            let p=r.firstChild, i=r.lastChild;
+            r.removeChild(p);
+            let checks=[a.pointerBeforeReferenceNode,a.referenceNode===i,
+                b.referenceNode===r,!b.pointerBeforeReferenceNode,b.nextNode()===i.firstChild];
+            a.nextNode(); a.previousNode(); r.removeChild(i);
+            checks.push(!a.pointerBeforeReferenceNode,a.referenceNode===r);
+            r.appendChild(p); checks.push(a.nextNode()===p.firstChild.firstChild);
+            i.appendChild(p); checks.push(a.referenceNode===r && a.nextNode()===null);
+            checks.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|true|true|true|true|true|true|true"),
+            "{:?}",
+            out.error
+        );
+    }
+
+    #[test]
+    fn traversal_filter_reentrancy_and_mutations() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let r=document.createElement('main'), errors=[], calls=0;
+            r.innerHTML='<p></p>';
+            let w=document.createTreeWalker(r,1,n=>{
+                if(++calls===1) return w.nextNode();
+                if(calls===2) throw Error('stop');
+                if(calls===3){n.appendChild(document.createElement('i'));return 3}
+                return 1;
+            });
+            try{w.nextNode()}catch(e){errors.push(e.name)}
+            try{w.nextNode()}catch(e){errors.push(e.message)}
+            try{w.currentNode=null}catch(e){errors.push(e.name)}
+            errors.push(w.currentNode===r,w.nextNode().localName);
+            w.currentNode=r;
+            errors.push(w.nextNode()===r.firstChild);
+            errors.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("InvalidStateError|stop|TypeError|true|i|true"),
+            "{:?}",
+            out.error
+        );
     }
 
     #[test]

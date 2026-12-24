@@ -1,5 +1,6 @@
 //! Web Crypto bindings. Only opaque key handles cross into the page. The
 //! algorithm, usage checks and key bytes always come from the issuing realm.
+use super::encoding::bytes;
 use super::*;
 use aes::cipher::{
     block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, StreamCipher,
@@ -61,26 +62,9 @@ fn algorithm(ctx: &mut Ctx, value: &Value) -> Result<String, Value> {
     };
     Ok(ctx.coerce_string(&v)?.to_ascii_uppercase())
 }
-fn bytes(ctx: &mut Ctx, v: &Value) -> Result<Vec<u8>, Value> {
-    if let Some(raw) = ctx.typed_array_bytes(v) {
-        return Ok(raw);
-    }
-    let args = if ctx.is_array_buffer(v) {
-        vec![v.clone()]
-    } else {
-        let mut fields = Vec::new();
-        for name in ["crypto.buffer", "crypto.byteOffset", "crypto.byteLength"] {
-            fields.push(ctx.invoke(intrinsic(ctx, name), v.clone(), &[])?);
-        }
-        fields
-    };
-    let view = ctx.construct_value(intrinsic(ctx, "crypto.u8"), &args)?;
-    ctx.typed_array_bytes(&view)
-        .ok_or_else(|| ctx.make_error("TypeError", "Expected a BufferSource"))
-}
 fn buffer(ctx: &mut Ctx, data: &[u8]) -> ResultJs {
     let array = ctx.construct_value(
-        intrinsic(ctx, "crypto.u8"),
+        intrinsic(ctx, "buffers.u8"),
         &[Value::Num(data.len() as f64)],
     )?;
     ctx.typed_array_set_bytes(&array, data);
@@ -420,32 +404,14 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
     let crypto_proto = proto("Crypto")?;
     let subtle_proto = proto("SubtleCrypto")?;
     let key_proto = proto("CryptoKey")?;
-    let data_view = proto("DataView")?;
-    let object = ctx.member_get(&g, "Object")?;
-    let descriptor = ctx.member_get(&object, "getOwnPropertyDescriptor")?;
-    for (key, name) in [
-        ("crypto.buffer", "buffer"),
-        ("crypto.byteOffset", "byteOffset"),
-        ("crypto.byteLength", "byteLength"),
-    ] {
-        let desc = ctx.invoke(
-            descriptor.clone(),
-            object.clone(),
-            &[data_view.clone(), Value::str(name)],
-        )?;
-        let getter = ctx.member_get(&desc, "get")?;
-        ctx.set_realm_value_for_host(&g, key, getter);
-    }
     let crypto = ctx.new_object_with_proto(&crypto_proto);
     let subtle = ctx.new_object_with_proto(&subtle_proto);
     api.builtin(ctx, &g, "crypto", crypto.clone())?;
     api.builtin(ctx, &crypto, "subtle", subtle)?;
     ctx.set_realm_resource_for_host(&g, Rc::new(Keys::default()));
     ctx.set_realm_value_for_host(&g, "crypto.keyProto", key_proto);
-    for (key, name) in [("crypto.u8", "Uint8Array"), ("crypto.promise", "Promise")] {
-        let value = ctx.member_get(&g, name)?;
-        ctx.set_realm_value_for_host(&g, key, value);
-    }
+    let promise = ctx.member_get(&g, "Promise")?;
+    ctx.set_realm_value_for_host(&g, "crypto.promise", promise);
     for (key, name) in [("crypto.resolve", "resolve"), ("crypto.reject", "reject")] {
         let value = ctx.member_get(&intrinsic(ctx, "crypto.promise"), name)?;
         ctx.set_realm_value_for_host(&g, key, value);

@@ -119,6 +119,7 @@ pub(crate) fn prepare_environment(
             .map_err(|_| "browser bootstrap: set browser identity")?;
     }
     configure_page(scope, url)?;
+    encoding::install(scope).map_err(|_| "Encoding")?;
     url::install(scope).map_err(|_| "URL")?;
     reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
     events::install(scope, &global).map_err(|_| "DOM events")?;

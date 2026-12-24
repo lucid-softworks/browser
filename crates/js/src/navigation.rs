@@ -3,14 +3,14 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-enum Relation {
+pub(super) enum Relation {
     Parent,
     Child(bool),
     Sibling(bool),
 }
 use Relation::*;
 
-fn related(
+pub(super) fn related(
     doc: &dom::Document,
     id: dom::NodeId,
     relation: Relation,
