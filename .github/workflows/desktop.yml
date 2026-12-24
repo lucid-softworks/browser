@@ -59,7 +59,7 @@ jobs:
             arch: arm64
             binary: browser
     runs-on: ${{ matrix.os }}
-    steps: &desktop-tests
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - &toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -72,7 +72,6 @@ jobs:
         if: runner.os == 'macOS'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
-          # Compressing a cold Intel test archive at the default level took 56s.
           ZSTD_CLEVEL: '1'
         with:
           key: ${{ matrix.platform }}-default
@@ -108,27 +107,13 @@ jobs:
         with:
           label: desktop-test-${{ matrix.platform }}
 
-  test-intel:
-    if: github.event_name != 'pull_request'
-    name: Desktop (${{ matrix.platform }})
-    strategy:
-      matrix:
-        include:
-          - &macos-intel
-            os: macos-15-intel
-            platform: macos-x86_64
-            arch: x86_64
-            binary: browser
-    runs-on: ${{ matrix.os }}
-    steps: *desktop-tests
-
   package:
     if: github.event_name != 'pull_request'
     name: Package desktop (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
-        include: [*linux, *windows, *macos-arm64, *macos-intel]
+        include: [*linux, *windows, *macos-arm64]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
