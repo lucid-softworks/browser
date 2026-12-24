@@ -5917,6 +5917,40 @@
     }
   }
 
+  if (typeof globalThis.ByteLengthQueuingStrategy !== "function") {
+    var byteLengthMarks = new WeakMap();
+    // The size function is shared within a realm and can be called unbound.
+    var byteLengthSize = { size(chunk) { return chunk.byteLength; } }.size;
+    var ByteLengthQueuingStrategy = function ByteLengthQueuingStrategy(init) {
+      if (!new.target) { throw new TypeError("ByteLengthQueuingStrategy requires new"); }
+      if (init == null || (typeof init !== "object" && typeof init !== "function")) {
+        throw new TypeError("Expected a strategy initialization dictionary");
+      }
+      var mark = init.highWaterMark;
+      if (mark === undefined) { throw new TypeError("highWaterMark is required"); }
+      // Stream constructors validate the numeric range when consuming the strategy.
+      byteLengthMarks.set(this, +mark);
+    };
+    Object.defineProperties(ByteLengthQueuingStrategy.prototype, {
+      highWaterMark: {
+        configurable: true, enumerable: true,
+        get: function () {
+          if (!byteLengthMarks.has(this)) { throw new TypeError("Illegal invocation"); }
+          return byteLengthMarks.get(this);
+        }
+      },
+      size: {
+        configurable: true, enumerable: true,
+        get: function () {
+          if (!byteLengthMarks.has(this)) { throw new TypeError("Illegal invocation"); }
+          return byteLengthSize;
+        }
+      },
+      [Symbol.toStringTag]: { value: "ByteLengthQueuingStrategy", configurable: true }
+    });
+    def(globalThis, "ByteLengthQueuingStrategy", ByteLengthQueuingStrategy);
+  }
+
   // Minimal Streams (WritableStream / ReadableStream / TransformStream / TextDecoderStream) — enough
   // for the streaming partial-update methods (streamHTML etc.) and piping a Response body through.
   if (typeof globalThis.WritableStream !== "function") {

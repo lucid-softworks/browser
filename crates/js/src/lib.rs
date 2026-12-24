@@ -8598,6 +8598,56 @@ mod tests {
     }
 
     #[test]
+    fn byte_length_strategy_measures_chunks_with_a_shared_size_function() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const strategy = new ByteLengthQueuingStrategy({highWaterMark: "8"});
+                const other = new ByteLengthQueuingStrategy({highWaterMark: -1});
+                const size = strategy.size;
+                [strategy.highWaterMark === 8, other.highWaterMark, size === other.size,
+                 size(new Uint16Array(3)), size({byteLength: "raw"}), size({}) === undefined,
+                 Object.prototype.toString.call(strategy)].join("|")
+            "#
+            .into()],
+            "https://railway.com/new",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|-1|true|6|raw|true|[object ByteLengthQueuingStrategy]")
+        );
+    }
+
+    #[test]
+    fn byte_length_strategy_requires_initialization_and_branded_getters() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const Strategy = ByteLengthQueuingStrategy;
+                let reads = 0;
+                const strategy = new Strategy({get highWaterMark() { reads++; return Infinity; }});
+                const fake = Object.create(Strategy.prototype);
+                const invalid = [
+                    () => Strategy({highWaterMark: 1}), () => new Strategy(),
+                    () => new Strategy({}), () => new Strategy({highWaterMark: undefined}),
+                    () => new Strategy(null), () => new Strategy(1),
+                    () => fake.highWaterMark, () => fake.size, () => strategy.size(null)
+                ];
+                const rejected = invalid.every(call => {
+                    try { call(); return false; } catch (e) { return e instanceof TypeError; }
+                });
+                [rejected, strategy.highWaterMark, reads, Reflect.set(strategy, "highWaterMark", 5)].join("|")
+            "#.into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true|Infinity|1|false"));
+    }
+
+    #[test]
     fn fetch_stream_uploads_bytes_only_after_successful_reads() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = Arc::clone(&seen);
