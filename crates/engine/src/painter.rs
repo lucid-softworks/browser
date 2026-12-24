@@ -1816,10 +1816,7 @@ pub(crate) fn lerp_u8(a: u8, b: u8, f: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-/// Paint one box-shadow layer. OUTER: a rect offset by (dx,dy), inflated by `spread`, with a `blur`
-/// px feathered edge (concentric alpha-decreasing bands approximating a Gaussian falloff). INSET:
-/// a feathered inner band along the box edges. Border-radius rounding is honored for the solid
-/// core (corner clip) but the feather is rectangular. Honors `opacity`.
+/// Outer shadows exclude the rounded border box. Inset shadows use an inner feathered band.
 pub(crate) fn paint_box_shadow(
     fb: &mut Framebuffer,
     xf: &Affine,
@@ -1845,66 +1842,17 @@ pub(crate) fn paint_box_shadow(
         let by = border.y + sh.dy - sh.spread;
         let bw = border.width + 2.0 * sh.spread;
         let bh = border.height + 2.0 * sh.spread;
-        let core = xf_rect(xf, bx, by, bw, bh);
-        let blur = sh.blur.max(0.0);
-        if blur <= 0.5 {
-            // Hard shadow: a single solid (rounded) rect.
-            fb.fill_round_rect(core, radius, col(base_a));
+        if bw <= 0. || bh <= 0. {
             return;
         }
-        // Feather: draw the core, then expand outward in 1px bands with linearly falling alpha.
-        let bands = blur.ceil() as i32;
-        fb.fill_round_rect(core, radius, col(base_a));
-        for k in 1..=bands {
-            let frac = 1.0 - (k as f32 / (bands as f32 + 1.0));
-            let a = (base_a as f32 * frac * 0.6).round() as u8;
-            if a == 0 {
-                continue;
-            }
-            let ring = Rect {
-                x: core.x - k,
-                y: core.y - k,
-                w: core.w + 2 * k,
-                h: core.h + 2 * k,
-            };
-            // Draw just the 1px ring (top/bottom/left/right strips) to avoid re-darkening the core.
-            fb.fill_rect(
-                Rect {
-                    x: ring.x,
-                    y: ring.y,
-                    w: ring.w,
-                    h: 1,
-                },
-                col(a),
-            );
-            fb.fill_rect(
-                Rect {
-                    x: ring.x,
-                    y: ring.y + ring.h - 1,
-                    w: ring.w,
-                    h: 1,
-                },
-                col(a),
-            );
-            fb.fill_rect(
-                Rect {
-                    x: ring.x,
-                    y: ring.y,
-                    w: 1,
-                    h: ring.h,
-                },
-                col(a),
-            );
-            fb.fill_rect(
-                Rect {
-                    x: ring.x + ring.w - 1,
-                    y: ring.y,
-                    w: 1,
-                    h: ring.h,
-                },
-                col(a),
-            );
-        }
+        let core = xf_rect(xf, bx, by, bw, bh);
+        let original = xf_rect(xf, border.x, border.y, border.width, border.height);
+        let core_radius = if radius > 0. {
+            (radius + sh.spread).max(0.)
+        } else {
+            0.
+        };
+        fb.fill_outer_shadow(core, core_radius, original, radius, sh.blur, col(base_a));
     } else {
         // Inset (best-effort): a feathered band just inside the border box, offset by (dx,dy).
         let inner = xf_rect(xf, border.x, border.y, border.width, border.height);
