@@ -3509,6 +3509,31 @@ mod tests {
     }
 
     #[test]
+    fn block_align_is_an_inherited_hint_that_yields_to_author_css() {
+        let html = "<div align=right><p align=' CENTER '><span>Title</span></p><h2 align=left>Subtitle</h2><p align=invalid>Other</p></div>";
+        assert_eq!(
+            cs_of(html, "", |e| e.tag == "span").text_align,
+            TextAlign::Center
+        );
+        assert_eq!(
+            cs_of(html, "", |e| e.tag == "h2").text_align,
+            TextAlign::Left
+        );
+        assert_eq!(
+            cs_of(html, "", |e| e
+                .attrs
+                .get("align")
+                .is_some_and(|v| v == "invalid"))
+            .text_align,
+            TextAlign::Right
+        );
+        assert_eq!(
+            cs_of(html, "p { text-align:right }", |e| e.tag == "span").text_align,
+            TextAlign::Right
+        );
+    }
+
+    #[test]
     fn pres_align_center_on_cell() {
         let cs = cs_of(
             r#"<html><body><table><tr><td align="center">x</td></tr></table></body></html>"#,
