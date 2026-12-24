@@ -5,6 +5,7 @@
   <a href="https://github.com/lucid-softworks/browser/releases">Releases</a> ·
   <a href="docs/desktop.md">Desktop setup</a> ·
   <a href="docs/development.md">Development</a> ·
+  <a href="docs/website-gauntlet.md">Website gauntlet</a> ·
   <a href="https://github.com/lucid-softworks/browser/issues/new/choose">Report an issue</a>
 </p>
 
