@@ -706,10 +706,8 @@ pub(crate) fn collect_inline_words(
                     }
                 }
             }
-            BoxContent::Inline => {
-                if descend(child) {
-                    collect_inline_words(&child.children, out, descend);
-                }
+            BoxContent::Inline if descend(child) => {
+                collect_inline_words(&child.children, out, descend);
             }
             _ => {}
         }
