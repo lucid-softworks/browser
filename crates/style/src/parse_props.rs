@@ -146,20 +146,6 @@ pub(crate) fn parse_optional_edges_shorthand(val: &str) -> Option<OptionalEdges>
     }
 }
 
-/// Parse a 1–2 value list into `(first, second)` of `Option<f32>` (used by inset-block/inline);
-/// a single value applies to both sides.
-pub(crate) fn parse_pair(val: &str) -> Option<(Option<f32>, Option<f32>)> {
-    let parts: Vec<&str> = val.split_whitespace().collect();
-    match parts.len() {
-        1 => {
-            let a = parse_length(parts[0]);
-            Some((a, a))
-        }
-        n if n >= 2 => Some((parse_length(parts[0]), parse_length(parts[1]))),
-        _ => None,
-    }
-}
-
 /// A logical padding pair may contain whitespace inside either length.
 pub(crate) fn parse_padding_pair(val: &str, font_size: f32) -> Option<(f32, f32)> {
     let parts = tokenize_paren_aware(val);
