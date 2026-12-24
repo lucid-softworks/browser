@@ -807,6 +807,38 @@ mod tests {
     }
 
     #[test]
+    fn first_empty_child_passes_both_adjoining_margins_to_parent() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let outer = doc.append_element(doc.root(), "div");
+        let header = doc.append_element(outer, "div");
+        let content = doc.append_element(outer, "div");
+        let empty = doc.append_element(content, "div");
+        doc.append_child(empty, dom::NodeData::Text("\n \n ".into()));
+        let column = doc.append_element(content, "div");
+        let footer = doc.append_element(content, "div");
+        set_attr(&mut doc, header, "style", "height:60px");
+        set_attr(
+            &mut doc,
+            column,
+            "style",
+            "float:left;height:20px;width:100px",
+        );
+        set_attr(&mut doc, footer, "style", "clear:both;height:1px");
+        for (rule, expected) in [
+            ("margin:15px 0 20px", 80.),
+            ("margin:20px 0 15px", 80.),
+            ("margin:20px 0;padding-top:1px", 101.),
+            ("margin:20px 0;height:5px", 105.),
+        ] {
+            set_attr(&mut doc, empty, "style", rule);
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, column).y, expected, "{rule}");
+        }
+    }
+
+    #[test]
     fn margins_collapse_through_an_empty_block() {
         let mut doc = dom::Document::new();
         let root = doc.root();
