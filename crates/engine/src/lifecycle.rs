@@ -750,7 +750,7 @@ impl Engine {
             // consumer keeps working in device px (the painter blits 1:1, hit-testing matches the
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
             scale_layout_tree(&mut root, self.scale);
-            let content_h = root.dimensions.margin_box().height;
+            let content_h = layout::document_scroll_height(&root, &computed);
             Some((root, content_h, root_scheme_dark, computed, styles.clone()))
         } else {
             None

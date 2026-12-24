@@ -593,7 +593,7 @@ pub(crate) fn compute_initial_rects(
     // CSS px → device px, matching `ensure_layout`. `collect_node_rects` below then yields device px,
     // which the `inv` (1/scale) factor converts back to the CSS px the JS session stores.
     scale_layout_tree(&mut root, scale);
-    let content_h = root.dimensions.margin_box().height;
+    let content_h = layout::document_scroll_height(&root, &computed);
 
     let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
     rects.extend(layout::node_rects(&root, doc, &computed));

@@ -1137,6 +1137,35 @@ mod tests {
     }
 
     #[test]
+    fn absolute_content_extends_the_page_but_fixed_and_clipped_descendants_do_not() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><main style="position:absolute;top:20px;height:600px">
+            <div id="end" style="position:absolute;top:650px;height:50px;width:40px;background:red"></div></main>
+            <section style="position:fixed;top:0"><div style="position:absolute;top:2000px;height:100px"></div></section>
+            <aside style="position:relative;overflow:hidden;height:20px"><div style="position:absolute;top:1500px;height:40px"></div></aside>"#,
+            "browser_absolute_page_scroll.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("document.body.scrollHeight"), "720");
+        e.scroll_by(5000.);
+        e.render();
+        assert_eq!(
+            e.console_eval(
+                "[scrollY,document.getElementById('end').getBoundingClientRect().top].join()"
+            ),
+            "520,150"
+        );
+        assert_eq!(px_at(&e, 10, 165), (255, 0, 0));
+        assert_eq!(
+            e.console_eval(
+                "document.getElementById('end').style.top='750px'; document.body.scrollHeight"
+            ),
+            "820"
+        );
+    }
+
+    #[test]
     fn viewport_scroll_updates_script_geometry_on_cached_paints() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0"><div style="height:400px"></div>
