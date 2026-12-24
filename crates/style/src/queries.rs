@@ -103,8 +103,16 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                             return false;
                         }
                     }
-                    // Real OS appearance: `dark` rules apply only in Dark mode, `light` only in
-                    // Light. This is what actually restyles most dark-mode-aware sites.
+                    "forced-colors" => {
+                        let expected = if forced_colors_active() {
+                            "active"
+                        } else {
+                            "none"
+                        };
+                        if value != expected {
+                            return false;
+                        }
+                    }
                     "prefers-color-scheme" => {
                         let dark = color_scheme_dark();
                         if (value == "dark" && !dark) || (value == "light" && dark) {
@@ -113,6 +121,10 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                     }
                     // Unrecognized features (other prefers-*, hover, …): treat as matching.
                     _ => {}
+                }
+            } else if inner.trim() == "forced-colors" {
+                if !forced_colors_active() {
+                    return false;
                 }
             } else if viewport_range_matches(inner) == Some(false) {
                 return false;
