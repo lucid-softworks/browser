@@ -24,6 +24,7 @@ pub(crate) fn layout_inline_children(
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
+    floats: Option<&FloatCtx>,
 ) -> f32 {
     let content = boxx.dimensions.content;
     // Vertical writing modes (geometry only): the inline axis runs top-to-bottom and the block axis
@@ -50,8 +51,22 @@ pub(crate) fn layout_inline_children(
     let mut items: Vec<InlineItem> = Vec::new();
     collect_inline_items(original_children, ctx, avail, styles, measurer, &mut items);
 
+    // Floats constrain line boxes, not the block or percentage sizing of its children.
+    let floats = floats.filter(|_| !vertical);
+    let band = |y: f32| {
+        if let Some(f) = floats {
+            let (left, right) = f.band(y, 1.);
+            let x = left.max(content.x);
+            (x, (right.min(content.x + avail) - x).max(0.))
+        } else {
+            (content.x, avail)
+        }
+    };
+    let mut line_top = content.y;
+    let mut available = band(line_top).1;
     // Greedy line breaking. Each line is a list of (item, x-offset-within-line).
     struct PlacedLine {
+        top: f32,
         items: Vec<(InlineItem, f32)>, // item + x offset within line
         width: f32,
         height: f32,
@@ -78,11 +93,14 @@ pub(crate) fn layout_inline_children(
             };
             let fs = if max_fs > 0.0 { max_fs } else { *font_size };
             lines.push(PlacedLine {
+                top: line_top,
                 items: std::mem::take(&mut cur),
                 width: cursor_x,
                 height: h,
                 max_font_size: fs,
             });
+            line_top += h;
+            available = band(line_top).1;
             cursor_x = 0.0;
             max_fs = 0.0;
             line_h = 0.0;
@@ -120,6 +138,7 @@ pub(crate) fn layout_inline_children(
         });
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
+        let avail = available;
         let line_avail = if lines.is_empty() {
             (avail - text_indent).max(0.0)
         } else {
@@ -151,14 +170,28 @@ pub(crate) fn layout_inline_children(
         };
         if can_wrap && !cur.is_empty() && cursor_x + space_w + w > line_avail {
             lines.push(PlacedLine {
+                top: line_top,
                 items: std::mem::take(&mut cur),
                 width: cursor_x,
                 height: line_h,
                 max_font_size: max_fs,
             });
+            line_top += line_h;
+            available = band(line_top).1;
             cursor_x = 0.0;
             max_fs = 0.0;
             line_h = 0.0;
+        }
+        if cur.is_empty() {
+            if let Some(f) = floats {
+                while w > available && available < content.width {
+                    let Some(bottom) = f.next_bottom_below(line_top) else {
+                        break;
+                    };
+                    line_top = bottom;
+                    available = band(line_top).1;
+                }
+            }
         }
         if !cur.is_empty() {
             cursor_x += space_w;
@@ -170,6 +203,7 @@ pub(crate) fn layout_inline_children(
     }
     if !cur.is_empty() {
         lines.push(PlacedLine {
+            top: line_top,
             items: cur,
             width: cursor_x,
             height: line_h,
@@ -270,11 +304,16 @@ pub(crate) fn layout_inline_children(
         let text_lh = lh;
         // `text-indent` shifts the first line's start by the indent and shrinks its alignment box.
         let indent = if line_idx == 0 { text_indent } else { 0.0 };
+        if line.top > y {
+            total_h += line.top - y;
+            y = line.top;
+        }
+        let (start, avail) = band(y);
         let line_avail = (avail - indent).max(0.0);
         let line_x = match align {
-            TextAlignLocal::Left => content.x + indent,
-            TextAlignLocal::Center => content.x + indent + (line_avail - line.width).max(0.0) / 2.0,
-            TextAlignLocal::Right => content.x + indent + (line_avail - line.width).max(0.0),
+            TextAlignLocal::Left => start + indent,
+            TextAlignLocal::Center => start + indent + (line_avail - line.width).max(0.0) / 2.0,
+            TextAlignLocal::Right => start + indent + (line_avail - line.width).max(0.0),
         };
 
         // Words on this line: emit a `Text` box per contiguous run of words sharing the same
