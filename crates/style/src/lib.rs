@@ -1597,6 +1597,25 @@ mod tests {
     }
 
     #[test]
+    fn inherited_keywords_override_earlier_link_color_and_visibility() {
+        let doc = html::parse(r#"<main><a href="/">Preview</a><span>Badge</span></main>"#);
+        let link = elem(&doc, |e| e.tag == "a");
+        let badge = elem(&doc, |e| e.tag == "span");
+        for (color, visibility) in [("currentColor", "inherit"), ("unset", "unset")] {
+            let sheet = css::parse(&format!("main {{color:#123456}} a {{color:blue;color:{color}}} span {{visibility:hidden;visibility:{visibility}}}"));
+            let map = cascade(&doc, &[sheet]);
+            assert_eq!(map[&link].color, (18, 52, 86));
+            assert_eq!(map[&badge].visibility, Visibility::Visible);
+        }
+        let sheet =
+            css::parse("main {visibility:hidden} span {visibility:visible;visibility:inherit}");
+        assert_eq!(
+            cascade(&doc, &[sheet])[&badge].visibility,
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
     fn inherit_keyword_takes_parent_color() {
         let sheet = css::parse("#wrap { color: #ff0000 } span { color: inherit }");
         let doc = html::parse(r#"<html><body><div id="wrap"><span>t</span></div></body></html>"#);

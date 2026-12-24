@@ -1729,20 +1729,20 @@ pub(crate) fn apply_declaration(
         }
         "color" => {
             let trimmed = val.trim().to_ascii_lowercase();
-            if trimmed == "inherit" {
+            // On color itself currentColor computes to the inherited color,
+            // even if a lower-priority declaration already set a value.
+            if matches!(trimmed.as_str(), "inherit" | "unset" | "currentcolor") {
                 style.color = inherited_color;
-                // `inherit` follows the cascade, so it's not an explicit color (keep the flags).
+                style.color_is_system = parent.color_is_system;
                 style.color_explicit = false;
-            } else if trimmed == "initial" || trimmed == "unset" {
+            } else if trimmed == "initial" {
                 style.color = ComputedStyle::default().color;
                 style.color_is_system = false;
                 style.color_explicit = false;
             } else if let Some(c) = parse_color_ctx(val, current_color, inherited_color) {
                 style.color = c;
                 style.color_is_system = has_system_color(&trimmed);
-                // `currentColor` resolves to the inherited color, so it isn't an explicit value
-                // either — under forced-color-adjust:none it must follow the forced ancestor color.
-                style.color_explicit = trimmed != "currentcolor";
+                style.color_explicit = true;
             }
         }
         "background-color" | "background" => {
@@ -2790,7 +2790,8 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "visibility" => match val.trim().to_ascii_lowercase().as_str() {
-            "visible" => style.visibility = Visibility::Visible,
+            "visible" | "initial" => style.visibility = Visibility::Visible,
+            "inherit" | "unset" => style.visibility = parent.visibility,
             "hidden" => style.visibility = Visibility::Hidden,
             "collapse" => style.visibility = Visibility::Collapse,
             _ => {}
