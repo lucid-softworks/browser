@@ -12,8 +12,8 @@ use paint::{GlyphBitmap, GlyphRasterizer};
 /// — a monospace default makes every page (e.g. wikipedia.org) render fixed-width. Prefer modern
 /// fonts with a proper UNICODE cmap: legacy fonts (e.g. macOS Monaco/Geneva) carry a Mac-Roman cmap
 /// where byte 0xB7 is `∑`, so `·` (U+00B7) and most non-ASCII glyphs map to the WRONG glyph.
-/// (A future upgrade is `font-kit` for true system font enumeration + per-`font-family` serif/
-/// monospace selection; this fixed list is dependency-free.)
+/// (A future upgrade is `font-kit` for true system font enumeration + per-`font-family` serif
+/// selection; this fixed list is dependency-free.)
 #[cfg(target_os = "macos")]
 const FONT_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Arial.ttf", // proportional sans (reliable single-file TTF)
@@ -25,30 +25,130 @@ const FONT_CANDIDATES: &[&str] = &[
 
 #[cfg(target_os = "linux")]
 const FONT_CANDIDATES: &[&str] = &[
-    // Debian/Ubuntu layout, then Fedora/Arch (/usr/share/fonts/{TTF,...}).
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    // Proportional faces first: Debian/Ubuntu layout, then Fedora/Arch (/usr/share/fonts/{TTF,...}).
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    // Monospace — only if no proportional face is available.
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
 ];
 
 #[cfg(target_os = "windows")]
 const FONT_CANDIDATES: &[&str] = &[
-    r"C:\Windows\Fonts\consola.ttf", // Consolas (monospace)
-    r"C:\Windows\Fonts\lucon.ttf",   // Lucida Console
     r"C:\Windows\Fonts\segoeui.ttf", // Segoe UI
     r"C:\Windows\Fonts\arial.ttf",
     r"C:\Windows\Fonts\arialuni.ttf", // Arial Unicode MS (broad coverage, if installed)
     r"C:\Windows\Fonts\tahoma.ttf",
+    r"C:\Windows\Fonts\consola.ttf", // Consolas (monospace) — only if no proportional face is available
+    r"C:\Windows\Fonts\lucon.ttf",   // Lucida Console
 ];
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const FONT_CANDIDATES: &[&str] = &[];
+
+/// The same for the generic family `monospace`, which `<code>` and `<pre>` use by default. The
+/// default font is proportional, so it can't stand in for it.
+#[cfg(target_os = "macos")]
+const MONOSPACE_CANDIDATES: &[&str] = &[
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Supplemental/Courier New.ttf",
+    "/System/Library/Fonts/SFNSMono.ttf",
+];
+
+#[cfg(target_os = "linux")]
+const MONOSPACE_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+];
+
+#[cfg(target_os = "windows")]
+const MONOSPACE_CANDIDATES: &[&str] = &[
+    r"C:\Windows\Fonts\consola.ttf", // Consolas
+    r"C:\Windows\Fonts\cour.ttf",    // Courier New
+    r"C:\Windows\Fonts\lucon.ttf",   // Lucida Console
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+const MONOSPACE_CANDIDATES: &[&str] = &[];
+
+/// The system's monospace face, read when a page first asks for one.
+fn monospace_font() -> Option<&'static SystemFont> {
+    use std::sync::OnceLock;
+    static FONT: OnceLock<Option<SystemFont>> = OnceLock::new();
+    FONT.get_or_init(|| SystemFont::load_first(MONOSPACE_CANDIDATES))
+        .as_ref()
+}
+
+#[test]
+fn default_font_prefers_proportional_faces() {
+    // The first readable candidate becomes every page's default font, so a monospace face listed
+    // before a proportional one renders ordinary pages fixed-width.
+    let is_monospace = |path: &&&str| {
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let file = file.to_ascii_lowercase();
+        file.contains("mono") || file.starts_with("consola") || file.starts_with("lucon")
+    };
+    let late = FONT_CANDIDATES
+        .iter()
+        .skip_while(|path| !is_monospace(path))
+        .find(|path| !is_monospace(path));
+    assert!(
+        late.is_none(),
+        "proportional {late:?} is listed after a monospace face"
+    );
+}
+
+#[test]
+fn monospace_has_a_face_of_its_own() {
+    let (Some(system), Some(mono)) = (SystemFont::load(), monospace_font()) else {
+        return;
+    };
+    if system.advance('i', 16.) == system.advance('W', 16.) {
+        return; // Only monospace fonts are installed here.
+    }
+    let web = std::collections::HashMap::from([("brand".to_string(), system.clone())]);
+    let fonts = Fonts {
+        system: &system,
+        faces: &web,
+    };
+    // Layout and painting have to agree: the measured run, then the font it is painted with.
+    let measurer = crate::traversal::FontMeasurer {
+        font: &system,
+        faces: &web,
+    };
+    let fixed_width = |family| {
+        use layout::TextMeasurer;
+        let measured = |text| measurer.text_width(text, 16., 400., family);
+        let run = fonts.pick(family, 400.);
+        let painted = run.advance('i', 16.) == run.advance('W', 16.);
+        assert_eq!(measured("iiii") == measured("WWWW"), painted, "{family:?}");
+        painted
+    };
+    assert!(mono.advance('i', 16.) == mono.advance('W', 16.));
+    for family in [
+        "monospace",
+        "ui-monospace",
+        "Not Installed, Monospace, serif",
+    ] {
+        assert!(fixed_width(Some(family)), "{family}");
+    }
+    // Other text keeps the proportional default, and a web font listed first still wins.
+    for family in [
+        None,
+        Some("sans-serif"),
+        Some("\"monospace\""),
+        Some("Brand, monospace"),
+    ] {
+        assert!(!fixed_width(family), "{family:?}");
+    }
+}
 
 /// Broad-coverage fonts consulted, in order, for glyphs the primary font lacks (CJK, Cyrillic,
 /// Greek, Arabic, Hebrew, symbols, …). Without this, non-Latin text on e.g. wikipedia.org renders
@@ -184,20 +284,25 @@ pub(crate) struct Fonts<'a> {
 }
 
 impl<'a> Fonts<'a> {
-    pub(crate) fn web_face(&self, family: Option<&str>) -> Option<&'a SystemFont> {
+    /// The first family of a computed `font-family` list that has a face of its own: a loaded
+    /// `@font-face` web font, or the generic `monospace`. A quoted "monospace" is an ordinary name.
+    pub(crate) fn family_face(&self, family: Option<&str>) -> Option<&'a SystemFont> {
         family?.split(',').find_map(|fam| {
-            let name = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-            self.faces.get(&name)
+            let name = fam.trim().to_ascii_lowercase();
+            if matches!(name.as_str(), "monospace" | "ui-monospace") {
+                return monospace_font();
+            }
+            self.faces.get(name.trim_matches(['"', '\'']))
         })
     }
 
-    /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
-    /// names a loaded `@font-face` web font, else the system font.
+    /// Pick the font for a computed `font-family` list: its [`family_face`](Fonts::family_face),
+    /// else the system font.
     pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
-        let web = self.web_face(family);
+        let face = self.family_face(family);
         RunFont {
-            fallback: web.map_or(self.system, |face| face as &dyn GlyphRasterizer),
-            web,
+            fallback: face.map_or(self.system, |face| face as &dyn GlyphRasterizer),
+            face,
             coords: Default::default(),
             weight,
         }
@@ -219,7 +324,11 @@ impl SystemFont {
 
     /// Load the first available system font. Returns `None` if none could be read/parsed.
     pub fn load() -> Option<Self> {
-        for path in FONT_CANDIDATES {
+        Self::load_first(FONT_CANDIDATES)
+    }
+
+    fn load_first(paths: &[&str]) -> Option<Self> {
+        for path in paths {
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
@@ -350,18 +459,18 @@ impl GlyphRasterizer for SystemFont {
 /// A run borrows its font family. Weight never mutates shared font state.
 pub(crate) struct RunFont<'a> {
     fallback: &'a dyn GlyphRasterizer,
-    web: Option<&'a SystemFont>,
+    face: Option<&'a SystemFont>,
     coords: variable::Coordinates,
     weight: f32,
 }
 
 impl RunFont<'_> {
     pub(crate) fn synthetic_bold(&self) -> bool {
-        self.weight >= 600. && !self.web.is_some_and(|f| f.font.variable.is_some())
+        self.weight >= 600. && !self.face.is_some_and(|f| f.font.variable.is_some())
     }
 
     fn variable_glyph(&self, ch: char) -> Option<(&OutlineFont, u16)> {
-        let face = self.web?.font_for(ch);
+        let face = self.face?.font_for(ch);
         Some((face.variable.as_ref()?, face.lookup_glyph_index(ch)))
     }
 }
