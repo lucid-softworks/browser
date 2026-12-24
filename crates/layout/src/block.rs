@@ -1141,11 +1141,10 @@ pub(crate) fn layout_out_of_flow(
     // Clamp to min/max-width against the containing block.
     let content_width = clamp_width(boxx, content_width, cb.width, styles);
 
-    // Over-constrained box (left, right AND width all set) with auto margin(s): the leftover inline
-    // space goes to the auto margin(s) (CSS 2.2 §10.3.7) — centering when both are auto. Otherwise
-    // auto margins stay 0 (the style crate already resolved them so).
+    // Opposing insets and a width constraint can leave free space even
+    // when width is auto. Resolve margins after clamping (CSS 2.2 §10.4).
     if let (Some(l), Some(r)) = (inset_left, inset_right) {
-        if explicit_w.is_some() && (cs.margin_auto[1] || cs.margin_auto[3]) {
+        if cs.margin_auto[1] || cs.margin_auto[3] {
             let free = cb.width
                 - l
                 - r
@@ -1164,10 +1163,10 @@ pub(crate) fn layout_out_of_flow(
     // The insets address the box's *margin* box edge; we then add the box's own left/top edges.
     // Margin-box width, used to align the box's static position inside a flex containing block.
     let margin_box_w = content_width + horizontal;
-    let border_left_x = if let Some(l) = inset_left {
-        cb.x + l + margin.left
+    let margin_left_x = if let Some(l) = inset_left {
+        cb.x + l
     } else if let Some(r) = inset_right {
-        cb.x + cb.width - r - (content_width + horizontal) + margin.left
+        cb.x + cb.width - r - margin_box_w
     } else if let Some((is_row, reverse, justify, align)) = flex_align {
         // Flex static position (horizontal axis = main for a row container, cross for a column).
         let free = (cb.width - margin_box_w).max(0.0);
@@ -1189,7 +1188,7 @@ pub(crate) fn layout_out_of_flow(
         inline_static.map(|(_, y)| y).unwrap_or(cb.y)
     };
 
-    let x = border_left_x + margin.left + border.left + padding.left;
+    let x = margin_left_x + margin.left + border.left + padding.left;
     let y = border_top_y + margin.top + border.top + padding.top;
     boxx.dimensions.content = Rect {
         x,
