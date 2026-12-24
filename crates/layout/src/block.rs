@@ -172,6 +172,17 @@ pub(crate) fn layout_block(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) {
+    layout_block_beside_floats(boxx, containing, ctx, styles, measurer, None);
+}
+
+fn layout_block_beside_floats(
+    boxx: &mut LayoutBox,
+    containing: Rect,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    floats: Option<&FloatCtx>,
+) {
     // A drawn form widget is replaced-like: its content size was fixed at build time. Place it like
     // an image (origin inside the containing block) and don't run block/inline formatting (which
     // would zero its pre-set height).
@@ -195,9 +206,10 @@ pub(crate) fn layout_block(
         let cs = style_of(boxx, styles)?;
         let fraction = cs.height_pct?;
         if containing.height > 0. {
-            Some(fraction * containing.height)
+            Some((fraction * containing.height + cs.height_pct_offset).max(0.))
         } else if cs.display == style::Display::Table {
-            ctx.quirks_table_basis.map(|basis| fraction * basis)
+            ctx.quirks_table_basis
+                .map(|basis| (fraction * basis + cs.height_pct_offset).max(0.))
         } else {
             None
         }
@@ -325,7 +337,7 @@ pub(crate) fn layout_block(
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
                     let indent = text_indent_of(boxx.node, styles);
-                    layout_inline_children(boxx, align, indent, child_ctx, styles, measurer)
+                    layout_inline_children(boxx, align, indent, child_ctx, styles, measurer, floats)
                 } else {
                     0.0
                 }
@@ -563,7 +575,13 @@ pub(crate) fn layout_block_children(
         };
         match &child.content {
             BoxContent::Block => {
-                grow_stack(|| layout_block(child, containing, ctx, styles, measurer))
+                let adjacent = (!floats.is_empty()
+                    && !child.style.clips_overflow
+                    && display_of(child, styles) == style::Display::Block)
+                    .then_some(&floats);
+                grow_stack(|| {
+                    layout_block_beside_floats(child, containing, ctx, styles, measurer, adjacent)
+                })
             }
             BoxContent::Image(_) | BoxContent::Widget(_) => {
                 layout_replaced_block(child, containing, styles)
@@ -778,7 +796,8 @@ pub(crate) fn size_iframe(
         } else {
             0.0
         };
-        boxx.dimensions.content.height = (containing.height * pct - edges).max(0.0);
+        boxx.dimensions.content.height =
+            (containing.height * pct + cs.height_pct_offset - edges).max(0.0);
     }
 }
 
@@ -1044,7 +1063,7 @@ pub(crate) fn layout_out_of_flow(
     let specified_h = deferred("height").or(cs.height).or_else(|| {
         cs.height_pct
             .filter(|_| cb.height > 0.0)
-            .map(|p| (cb.height * p).max(0.0))
+            .map(|p| (cb.height * p + cs.height_pct_offset).max(0.0))
     });
     let own_h_edges = padding.left + padding.right + border.left + border.right;
     let own_v_edges = padding.top + padding.bottom + border.top + border.bottom;
@@ -1192,7 +1211,7 @@ pub(crate) fn layout_out_of_flow(
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
                     let indent = text_indent_of(boxx.node, styles);
-                    layout_inline_children(boxx, align, indent, child_ctx, styles, measurer)
+                    layout_inline_children(boxx, align, indent, child_ctx, styles, measurer, None)
                 } else {
                     0.0
                 }
@@ -1386,8 +1405,8 @@ pub(crate) fn layout_anonymous(
         x: containing.x,
         y: containing.y,
         width: containing.width,
-        height: 0.0,
+        height: containing.height,
     };
-    let h = layout_inline_children(boxx, align, text_indent, ctx, styles, measurer);
+    let h = layout_inline_children(boxx, align, text_indent, ctx, styles, measurer, None);
     boxx.dimensions.content.height = h;
 }

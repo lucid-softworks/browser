@@ -45,15 +45,18 @@
   }
 
   // --- navigator (plain object so enumeration / Object.keys / Object.assign work) ----------
-  var ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+  var ua = globalThis.__userAgent;
+  var platform = globalThis.__navigatorPlatform;
+  delete globalThis.__userAgent;
+  delete globalThis.__navigatorPlatform;
   globalThis.navigator = {
     userAgent: ua,
-    appVersion: "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    appVersion: ua.replace(/^Mozilla\//, ""),
     appName: "Netscape",
     appCodeName: "Mozilla",
     product: "Gecko",
-    platform: "MacIntel",
-    vendor: "Apple Computer, Inc.",
+    platform: platform,
+    vendor: "",
     vendorSub: "",
     language: "en-US",
     languages: ["en-US", "en"],

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+browser-identity = { path = "../identity" }
 engine = { path = "../engine" }
 net = { path = "../net" }
 base64 = "0.23"

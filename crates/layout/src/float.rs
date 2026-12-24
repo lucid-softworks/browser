@@ -65,7 +65,7 @@ impl FloatCtx {
 
     /// The smallest float bottom strictly greater than `y` — the next vertical position where the
     /// available band could widen. `None` if no float extends below `y` (caller stops searching).
-    fn next_bottom_below(&self, y: f32) -> Option<f32> {
+    pub(crate) fn next_bottom_below(&self, y: f32) -> Option<f32> {
         self.lefts
             .iter()
             .chain(self.rights.iter())

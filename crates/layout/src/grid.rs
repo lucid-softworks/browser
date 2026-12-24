@@ -8,7 +8,7 @@ use std::collections::HashMap;
 /// Lay out the grid items of `boxx`. Resolves `grid-template-columns`/`rows` into pixel tracks,
 /// places items row-major into cells (honoring explicit `grid-column`/`grid-row` start lines and
 /// spans where parsed), applies gaps, and positions each item's content within its cell.
-/// Unsupported: named areas, auto-flow `dense`, implicit-track sizing beyond an equal share.
+/// Unsupported: auto-flow `dense`, implicit-track sizing beyond an equal share.
 pub(crate) fn layout_grid(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -38,16 +38,22 @@ pub(crate) fn layout_grid(
             items.len(),
         )
     };
+    if let Some(areas) = &cs.grid_areas {
+        col_tracks.resize(col_tracks.len().max(areas.columns), style::TrackSize::Auto);
+    }
     let explicit_cols = col_tracks.len().max(1);
     let mut num_cols = explicit_cols;
 
     // Determine number of rows: explicit rows, else enough to fit all items row-major.
-    let explicit_rows = expand_auto_repeat_tracks(
+    let mut explicit_rows = expand_auto_repeat_tracks(
         &cs.grid_template_rows,
         content.height,
         cs.row_gap,
         items.len(),
     );
+    if let Some(areas) = &cs.grid_areas {
+        explicit_rows.resize(explicit_rows.len().max(areas.rows), style::TrackSize::Auto);
+    }
     let num_rows = if !explicit_rows.is_empty() {
         explicit_rows.len()
     } else {
@@ -364,10 +370,14 @@ pub(crate) fn layout_grid(
         let r = p.row.min(used_rows);
         // Cross-axis size + offset (margin-box top within the cell) per `align-items`/`align-self`.
         // Stretch fills the row; everything else uses the content height and is positioned.
+        let item_height = |height: f32| clamp_height(child, height, h, styles);
         let (ch, cross_off) = match resolved_align[p.idx] {
-            style::AlignSelf::Stretch => (ccs.height.unwrap_or((h - edges_v).max(0.0)), 0.0),
+            style::AlignSelf::Stretch => (
+                item_height(ccs.height.unwrap_or((h - edges_v).max(0.0))),
+                0.0,
+            ),
             align => {
-                let item_ch = ccs.height.unwrap_or(measured_h[p.idx]);
+                let item_ch = item_height(ccs.height.unwrap_or(measured_h[p.idx]));
                 let item_mbh = item_ch + edges_v;
                 let off = match align {
                     style::AlignSelf::FlexEnd => (h - item_mbh).max(0.0),
@@ -505,7 +515,13 @@ pub(crate) fn resolve_row_heights(
             let p = child.dimensions.padding;
             let v_edges = m.top + m.bottom + b.top + b.bottom + p.top + p.bottom;
             let measured = measured_h.get(idx).copied().unwrap_or(0.0) + v_edges;
-            let h = est.max(measured);
+            let h = if let Some(style::SizeConstraint::Px(limit)) =
+                style_of(child, styles).and_then(|cs| cs.max_height)
+            {
+                est.max(measured).min(limit + v_edges)
+            } else {
+                est.max(measured)
+            };
             content_rows[r] = content_rows[r].max(h);
         }
     }
