@@ -3270,6 +3270,44 @@ mod tests {
     }
 
     #[test]
+    fn centered_grid_uses_the_same_border_box_width_for_measurement_and_placement() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid;place-items:center;width:200px",
+        );
+        let card = doc.append_element(grid, "div");
+        doc.append_child(card, dom::NodeData::Text("aaaaaa bbbbbb".into()));
+        let next = doc.append_element(grid, "div");
+        set_attr(
+            &mut doc,
+            next,
+            "style",
+            "width:100px;padding:0 20px;height:10px",
+        );
+        for width in ["100px", "50%"] {
+            set_attr(&mut doc, card, "style", &format!("width:{width};box-sizing:border-box;padding:0 19px;border:1px solid;font-size:10px;line-height:20px"));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let bounds = |id| {
+                find_box(&tree, &|b| b.node == Some(id))
+                    .unwrap()
+                    .dimensions
+                    .border_box()
+            };
+            let first = bounds(card);
+            assert_eq!((first.x, first.width), (50., 100.));
+            // The two words fit 100px, but wrap at the actual 60px content width.
+            assert_eq!(first.height, 42.);
+            let second = bounds(next);
+            assert_eq!((second.x, second.y, second.width), (30., 42., 140.));
+        }
+    }
+
+    #[test]
     fn grid_align_self_end_positions_item_at_cell_bottom() {
         // An `align-self: end` grid item (height 20) in a 60px row sits at the cell bottom (offset
         // 40), content-sized rather than stretched to fill the cell.
