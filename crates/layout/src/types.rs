@@ -285,6 +285,8 @@ pub struct LayoutBox {
     pub has_out_of_flow_descendant: bool,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
+    /// Textarea columns and rows. Only the control itself has these, never its value or caret.
+    pub(crate) textarea_grid: Option<(u16, u16)>,
     /// The CSSOM *used* values of the inset properties `[top, right, bottom, left]` (px), filled in
     /// for positioned boxes (relative / absolute / fixed / sticky) once their containing block is
     /// known. `getComputedStyle(el).top` etc. return these when the element has a box. `None` for
@@ -317,6 +319,7 @@ impl LayoutBox {
             children: Vec::new(),
             has_out_of_flow_descendant: false,
             children_collapse_through: false,
+            textarea_grid: None,
             used_insets: None,
             used_margins: None,
             grid_geometry: None,

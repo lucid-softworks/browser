@@ -5,6 +5,32 @@ use std::collections::HashMap;
 // Intrinsic sizing
 // ---------------------------------------------------------------------------------------------
 
+impl LayoutBox {
+    /// Size the editing viewport independently of the value, placeholder and caret.
+    pub(crate) fn textarea_width(&self, measurer: &dyn TextMeasurer) -> Option<f32> {
+        let (cols, _) = self.textarea_grid?;
+        let s = &self.style;
+        let advance = run_width(
+            measurer,
+            "0",
+            s.font_size,
+            s.font_weight,
+            s.letter_spacing,
+            s.font_family.as_deref(),
+        );
+        Some(f32::from(cols) * advance.max(0.0))
+    }
+
+    pub(crate) fn textarea_height(&self, measurer: &dyn TextMeasurer) -> Option<f32> {
+        let (_, rows) = self.textarea_grid?;
+        let s = &self.style;
+        let line = s
+            .line_height
+            .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()));
+        Some(f32::from(rows) * line)
+    }
+}
+
 /// Estimate the intrinsic content width of a box: explicit width if set, else the widest line
 /// of text it would produce laid out unconstrained (max-content), plus its descendants' needs.
 /// Used by inline-block (to size atomically) and flex (content base size).
@@ -23,7 +49,7 @@ pub(crate) fn intrinsic_width(
     if matches!(boxx.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
         return boxx.dimensions.border_box().width;
     }
-    if let Some(w) = explicit_width(boxx, styles) {
+    if let Some(w) = explicit_width(boxx, styles).or_else(|| boxx.textarea_width(measurer)) {
         let p = boxx.dimensions.padding;
         let b = boxx.dimensions.border;
         return w + p.left + p.right + b.left + b.right;

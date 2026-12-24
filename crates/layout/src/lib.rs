@@ -4130,6 +4130,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn textarea_grid_sizes_are_independent_of_text_and_respect_css() {
+        let mut doc = dom::Document::new();
+        let block = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, block, "style", "width:400px;height:200px");
+        let control = doc.append_element(block, "textarea");
+        let size = |doc: &dom::Document| {
+            let styles = style::cascade(doc, &[]);
+            let tree = layout_document(doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let rect = find_box(&tree, &|b| b.node == Some(control))
+                .unwrap()
+                .dimensions
+                .border_box();
+            (rect.width, rect.height)
+        };
+        // Stub measures a digit at 6px here. Include the UA padding and borders.
+        set_attr(
+            &mut doc,
+            control,
+            "style",
+            "font-size:10px;line-height:20px",
+        );
+        assert_eq!(size(&doc), (126., 44.));
+        set_attr(&mut doc, control, "rows", "8");
+        set_attr(&mut doc, control, "cols", "60");
+        assert_eq!(size(&doc), (366., 164.));
+        set_attr(&mut doc, control, "cols", "10");
+        set_attr(&mut doc, control, "rows", "3");
+        set_attr(
+            &mut doc,
+            control,
+            "placeholder",
+            "A long hint that wraps across many lines inside a narrow editor",
+        );
+        assert_eq!(size(&doc), (66., 64.));
+        set_attr(
+            &mut doc,
+            control,
+            "style",
+            "box-sizing:border-box;width:50%;height:25%",
+        );
+        assert_eq!(size(&doc), (200., 50.));
+        set_attr(
+            &mut doc,
+            control,
+            "style",
+            "display:block;font-size:10px;line-height:20px;width:100px",
+        );
+        assert_eq!(size(&doc), (106., 64.));
+    }
+
+    #[test]
+    fn textarea_invalid_dimensions_fall_back_without_allocating_rows() {
+        let mut doc = dom::Document::new();
+        let control = doc.append_element(doc.root(), "textarea");
+        set_attr(
+            &mut doc,
+            control,
+            "style",
+            "font-size:10px;line-height:20px",
+        );
+        for value in ["0", "-1", "", "bad", "99999999999999999999"] {
+            set_attr(&mut doc, control, "rows", value);
+            set_attr(&mut doc, control, "cols", value);
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let field = find_box(&tree, &|b| b.node == Some(control)).unwrap();
+            assert_eq!(field.dimensions.content.width, 120.);
+            assert_eq!(field.dimensions.content.height, 40.);
+        }
+    }
+
     /// Build a `<select>` with the given options. Each option is `(value_attr, text, selected)`;
     /// `value_attr = None` means no `value` attribute. Returns `(doc, select_id, body)`.
     fn build_select(

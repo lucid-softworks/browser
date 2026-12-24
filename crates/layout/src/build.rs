@@ -35,6 +35,21 @@ pub(crate) fn textarea_text_content(doc: &dom::Document, id: dom::NodeId) -> Str
     s.strip_prefix("\r\n").map(str::to_string).unwrap_or(s)
 }
 
+/// Read the positive integer prefix of a textarea dimension. Keep even very large
+/// valid counts bounded, and never build a string or a line per column or row.
+fn textarea_count(el: &dom::ElementData, name: &str, default: u16) -> u16 {
+    let Some(raw) = el.attrs.get(name) else {
+        return default;
+    };
+    let raw = raw.trim_ascii_start();
+    let raw = raw.strip_prefix('+').unwrap_or(raw);
+    let len = raw.bytes().take_while(u8::is_ascii_digit).count();
+    match raw[..len].parse::<i32>() {
+        Ok(n) if n > 0 => n.min(i32::from(u16::MAX)) as u16,
+        _ => default,
+    }
+}
+
 /// The text a form control (`<input>` / `<textarea>`) should render inside its box, or `None`
 /// if `el` isn't such a control. Returns `Some(String)` (possibly empty → a styled-but-empty box):
 ///   * `<textarea>`: its current value or default text;
@@ -771,6 +786,11 @@ pub(crate) fn build_replaced_or_control(
 
     // Text-like control: render its value/placeholder (and, when focused, a caret bar).
     let textarea_default = if el.tag.eq_ignore_ascii_case("textarea") {
+        bx.textarea_grid = Some((
+            textarea_count(el, "cols", 20),
+            textarea_count(el, "rows", 2),
+        ));
+        bx.style.clips_overflow = true;
         textarea_text_content(doc, id)
     } else {
         String::new()

@@ -597,7 +597,10 @@ pub(crate) fn collect_inline_items(
             // formatting context's width (`cb_width`) — so e.g. `width:73%` works. An AUTO-width
             // atomic shrink-to-fits to its intrinsic (max-content) width.
             let m = child.dimensions.margin;
-            let width = if resolved_width(&child, styles, cb_width).is_some() {
+            // A textarea resolves its own auto size from its grid. Keep the real
+            // containing block for percentage constraints on that intrinsic size.
+            let textarea = child.textarea_grid.is_some();
+            let width = if textarea || resolved_width(&child, styles, cb_width).is_some() {
                 cb_width
             } else {
                 intrinsic_width(&child, styles, measurer) + m.left + m.right
@@ -606,7 +609,7 @@ pub(crate) fn collect_inline_items(
                 x: 0.0,
                 y: 0.0,
                 width,
-                height: 0.0,
+                height: if textarea { cb_height } else { 0.0 },
             };
             layout_block(&mut child, containing, ctx, styles, measurer);
             out.push(InlineItem::Atomic(Box::new(child)));
