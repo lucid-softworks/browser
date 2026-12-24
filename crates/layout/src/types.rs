@@ -143,6 +143,8 @@ pub struct PaintStyle {
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintExtras {
+    /// Explicit tile geometry for a non-repeating gradient.
+    pub gradient_tile: Option<([style::BgLen; 2], (style::BgLen, style::BgLen))>,
     /// A `background-image` gradient (linear/radial), if any. Painted as the box's background.
     pub background_gradient: Option<style::Gradient>,
     /// `box-shadow` layers, painted back-to-front. Empty = none.

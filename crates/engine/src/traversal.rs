@@ -686,11 +686,12 @@ pub(crate) fn load_bg_source(url: &str, base: &str) -> Option<DecodedImage> {
 
 /// Resolve a [`style::BgLen`] against a box extent (px) and the image's natural extent. `auto`
 /// returns `None` (the caller derives it from the other axis / natural size).
-fn resolve_bg_len(l: style::BgLen, box_extent: f32) -> Option<f32> {
+pub(crate) fn resolve_bg_len(l: style::BgLen, box_extent: f32) -> Option<f32> {
     match l {
         style::BgLen::Auto => None,
         style::BgLen::Px(v) => Some(v),
         style::BgLen::Pct(f) => Some(box_extent * f),
+        style::BgLen::Calc(f, px) => Some(box_extent * f + px),
     }
 }
 
@@ -720,9 +721,10 @@ fn bg_tile_size(src: &DecodedImage, box_w: u32, box_h: u32, size: style::BgSize)
 /// The placement offset (px) of the image's top-left within the box for one axis: a percentage
 /// aligns the image's f-point to the box's f-point (`(box - tile) * f`); a length is a direct offset
 /// (negative shifts up/left — how CSS sprites reveal a cell).
-fn bg_offset(pos: style::BgLen, box_extent: f32, tile: f32) -> f32 {
+pub(crate) fn bg_offset(pos: style::BgLen, box_extent: f32, tile: f32) -> f32 {
     match pos {
         style::BgLen::Pct(f) => (box_extent - tile) * f,
+        style::BgLen::Calc(f, px) => (box_extent - tile) * f + px,
         style::BgLen::Px(v) => v,
         style::BgLen::Auto => 0.0,
     }

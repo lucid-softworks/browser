@@ -405,6 +405,9 @@ pub(crate) struct BgShorthand {
 /// length (em/rem approximated at 16px). Returns `None` for anything else.
 fn parse_bg_len(tok: &str) -> Option<BgLen> {
     let t = tok.trim().to_ascii_lowercase();
+    if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(&t, 16.) {
+        return Some(BgLen::Calc(pct / 100., px));
+    }
     if t == "auto" {
         return Some(BgLen::Auto);
     }
@@ -527,6 +530,7 @@ fn parse_background_layer(
                 let mut value = tokens.next()?.to_ascii_lowercase();
                 if !matches!(value.as_str(), "cover" | "contain") {
                     let valid_size = |v: &str| match parse_bg_len(v) {
+                        Some(BgLen::Calc(_, _)) => true,
                         Some(BgLen::Auto) => true,
                         Some(BgLen::Pct(n) | BgLen::Px(n)) => n >= 0.0,
                         None => false,
@@ -654,7 +658,8 @@ pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
             _ => parse_bg_len(t),
         }
     };
-    let toks: Vec<&str> = v.split_whitespace().collect();
+    let parts = tokenize_paren_aware(&v);
+    let toks: Vec<&str> = parts.iter().map(String::as_str).collect();
     match toks.as_slice() {
         [a] => {
             // A vertical keyword alone centers x; anything else sets x and centers y.

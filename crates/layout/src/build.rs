@@ -355,6 +355,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.background_image_url.is_some()
         {
             Some(Box::new(PaintExtras {
+                gradient_tile: match (cs.background_repeat, cs.background_size) {
+                    (style::BgRepeat::NoRepeat, style::BgSize::Exact(w, h))
+                        if cs.background_gradient.is_some() =>
+                    {
+                        Some(([w, h], cs.background_position))
+                    }
+                    _ => None,
+                },
                 background_gradient: cs.background_gradient.clone(),
                 box_shadows: cs.box_shadows.clone(),
                 transform: cs.transform,
