@@ -1155,6 +1155,39 @@ mod tests {
     }
 
     #[test]
+    fn floated_anchors_in_plain_inline_wrappers_share_the_parent_float_band() {
+        let mut doc = dom::Document::new();
+        let menu = doc.append_element(doc.root(), "ul");
+        set_attr(
+            &mut doc,
+            menu,
+            "style",
+            "width:200px;padding:0;margin:0;list-style-type:none",
+        );
+        let links = ["One", "Two", "Three"].map(|text| {
+            doc.append_child(menu, dom::NodeData::Text("\n  ".into()));
+            let item = doc.append_element(menu, "li");
+            set_attr(&mut doc, item, "style", "display:inline");
+            let link = doc.append_element(item, "a");
+            set_attr(
+                &mut doc,
+                link,
+                "style",
+                "display:block;float:right;width:80px;height:25px",
+            );
+            doc.append_child(link, dom::NodeData::Text(text.into()));
+            link
+        });
+        let styles = style::cascade(&doc, &[]);
+        let layout = |w| layout_document(&doc, &styles, w, 500., &Stub, &HashMap::new(), None);
+        let tree = layout(800.);
+        let [a, b, c] = links.map(|id| rect_of(&tree, id));
+        assert_eq!((a.x, b.x, c.x), (120., 40., 120.));
+        assert_eq!(b.y, a.y);
+        assert_eq!(c.y, a.y + 25.);
+    }
+
+    #[test]
     fn floats_pack_left_to_right_then_wrap() {
         // Three float:left divs of width 300 in an 800px body: two fit on the first row, the third
         // wraps below. The container grows to contain them. (wikipedia.org footer project grid.)

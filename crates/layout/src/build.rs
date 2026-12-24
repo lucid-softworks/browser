@@ -1036,6 +1036,31 @@ pub(crate) fn build_box(
             // Build children FIRST (the deep recursion happens here) so this element's large
             // `LayoutBox` is not alive on the stack during descent — keeps the recursive frame small.
             let children = grow_stack(|| build_children(doc, id, bx_ctx));
+            // Floats do not split an inline into blocks. A plain inline containing
+            // only floats has no line fragments of its own, so let its children
+            // participate in the surrounding block's single float context.
+            if cs.display == style::Display::Inline
+                && !is_block
+                && cs.position == style::Position::Static
+                && cs.float == style::Float::None
+                && !children.is_empty()
+                && children.iter().all(|child| {
+                    matches!(child.content, BoxContent::Block)
+                        && float_of(child, styles) != style::Float::None
+                })
+                && cs.padding == style::Edges::default()
+                && cs.margin == style::Edges::default()
+                && cs.border == style::Edges::default()
+                && cs.opacity == 1.
+                && cs.transform.is_none()
+                && node
+                    .parent
+                    .and_then(|p| styles.get(&p))
+                    .is_some_and(|s| s.display == style::Display::Block)
+            {
+                out.extend(children);
+                return;
+            }
             // Block-in-inline: an inline element that contains block-level children is blockified so
             // those blocks get a real box (CSS splits the inline around the blocks; we approximate by
             // making the inline parent a block container). Without this, e.g. a block inside a <span>
