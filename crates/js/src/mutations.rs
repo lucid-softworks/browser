@@ -288,7 +288,13 @@ fn clone_node(ctx: &mut Ctx, n: NodeId, deep: bool) -> Js {
         .realm_value_for_host(&ctx.global_this(), "browser.names")
         .unwrap();
     let mut stack = vec![(n, new)];
+    let state = host_state(ctx);
     while let Some((src, dst)) = stack.pop() {
+        let mut names = state.attribute_names.borrow_mut();
+        if let Some(m) = names.get(&src).cloned() {
+            names.insert(dst, m);
+        }
+        drop(names);
         let meta = ctx.member_get(&table, &src.0.to_string())?;
         if !matches!(meta, Undefined) {
             ctx.member_set(&table, &dst.0.to_string(), meta)?;

@@ -92,6 +92,7 @@ struct HostState {
     linked_css: RefCell<LinkedCss>,
     clock_origin: std::time::Instant,
     doc: SharedDoc,
+    attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Keep a detached image alive until its current request dispatches.
     pending_image_wrappers: RefCell<HashMap<dom::NodeId, Value>>,
@@ -273,6 +274,7 @@ impl HostState {
     ) -> Rc<Self> {
         Rc::new(HostState {
             linked_css: RefCell::default(),
+            attribute_names: RefCell::new(HashMap::new()),
             node_wrappers: RefCell::new(HashMap::new()),
             pending_image_wrappers: RefCell::new(HashMap::new()),
             clock_origin: std::time::Instant::now(),
@@ -5860,6 +5862,35 @@ mod tests {
         assert_eq!(
             out.value.as_deref(),
             Some("17|22|0|25|4|200|10|42|22|0|4|90|5|1|InvalidStateError|TypeError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn native_attributes_preserve_namespace_collisions_and_node_identity() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=document.createElement('span'), map=el.attributes;
+            el.setAttributeNS('urn:a','p:x','first');
+            el.setAttributeNS('urn:b','p:x','second');
+            const [first,second]=map;
+            const copy=el.cloneNode();
+            let log=[map===el.attributes,Object.keys(map).join(','),map['p:x']===first,
+              copy.getAttributeNS('urn:b','x'),copy.getAttributeNames().join(',')];
+            log.push(map.removeNamedItemNS('urn:a','x')===first,first.ownerElement===null,
+              first.value,map[0]===second,el.getAttribute('p:x'));
+            first.nodeValue='new';
+            map.setNamedItemNS(first);
+            log.push(map.item(1)===first,first.ownerElement===el,el.getAttributeNS('urn:a','x'));
+            while (map.length) el.removeAttributeNode(map[0]);
+            log.push(map.length,second.textContent);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|0,1|true|second|p:x,p:x|true|true|first|true|second|true|true|new|0|second"),
             "{out:?}"
         );
     }

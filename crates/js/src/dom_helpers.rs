@@ -28,7 +28,7 @@ pub(crate) fn text_content(doc: &dom::Document, id: dom::NodeId) -> String {
 
 /// Whether the content attribute `attr` of `e` gives `document` a named property: `name` on an
 /// iframe, embed, form, img or object, and `id` on all of those but iframe. Keep it in step with
-/// `documentSupportedNames` in `bootstrap/document.js`.
+/// the native document named property resolver.
 pub(crate) fn attr_names_document(e: &dom::ElementData, attr: &str) -> bool {
     let is = |tag: &&str| e.tag.eq_ignore_ascii_case(tag);
     match attr {

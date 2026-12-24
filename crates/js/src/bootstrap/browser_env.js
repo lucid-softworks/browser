@@ -5098,7 +5098,7 @@
       if (!("classList" in el) || el.classList == null) { def(el, "classList", { add: fn, remove: fn, toggle: function () { return false; }, contains: function () { return false; }, item: function () { return null; } }); }
       if (!("dataset" in el) || el.dataset == null) { def(el, "dataset", {}); }
     }
-    // Arena-backed accessors already return canonical wrappers from document.js. Only legacy
+    // Arena-backed accessors already return canonical wrappers from the native DOM bindings. Only legacy
     // non-arena facades need an additional canonicalization layer.
     if (typeof node !== "number") {
     // Element-returning native methods hand back un-enriched wrappers; wrap them so the result
@@ -7506,10 +7506,6 @@
     "children", "firstElementChild", "lastElementChild", "childElementCount",
     "nextElementSibling", "previousElementSibling"
   ], 1);
-  Object.defineProperty(ElementCtor.prototype, "attributes", {
-    get: globalThis.__attributeMap, configurable: true, enumerable: true
-  });
-  delete globalThis.__attributeMap;
   def(globalThis, "HTMLElement", function HTMLElement() { return globalThis.__ceConstruct(new.target); });
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
   // Install shared methods before the reflection accessors capture them.
@@ -7528,7 +7524,6 @@
     partial: __partialMethods
   });
   delete globalThis.__installHtmlInterfaces;
-  delete globalThis.__elementMethods;
 
   defClass("MathMLElement", ElementCtor);
   defClass("HTMLUnknownElement", HTMLElementCtor);
@@ -9153,7 +9148,7 @@
         };
       }
 
-      // Connection hook (called from document.js insertNode): when an <iframe> with a src/srcdoc is
+      // Connection hook (called from native insertion): when an <iframe> with a src/srcdoc is
       // inserted into the tree, load its nested browsing context. Walks the inserted subtree so a
       // frame nested inside an appended fragment also loads. Browsers load iframes on connection.
       def(globalThis, "__frameOnInsert", function (nodeId) {

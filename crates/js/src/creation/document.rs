@@ -188,7 +188,6 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let names = ctx.new_object_with_proto(&Null);
     ctx.set_realm_value_for_host(g, "browser.names", names.clone());
     ctx.set_realm_value_for_host(g, "browser.nodeToken", token.clone());
-    wrappers::hidden(ctx, g, "__nsMeta", names)?;
     wrappers::hidden(ctx, g, "__nodeRealmToken", token.clone())?;
     wrappers::hidden(ctx, &doc, "__nodeRealmToken", token)?;
     wrappers::hidden(ctx, &doc, "__node", Num(0.))?;
@@ -206,22 +205,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         }),
     );
     wrappers::hidden(ctx, g, "__wrapNode", f)?;
-    for (op, key) in [
-        ("lookupNamespaceURI", "__nodeLookupNamespaceURI"),
-        ("lookupPrefix", "__nodeLookupPrefix"),
-        ("isDefaultNamespace", "__nodeIsDefaultNamespace"),
-    ] {
-        let f = ctx.new_native_fn(
-            key,
-            2,
-            Rc::new(move |ctx, _, args| {
-                let Some(n) = args.first().and_then(|v| wrappers::node_id(ctx, v)) else {
-                    return Ok(Null);
-                };
-                lookup(ctx, op, n, args.get(1))
-            }),
-        );
-        wrappers::hidden(ctx, g, key, f)?;
+    for op in ["lookupNamespaceURI", "lookupPrefix", "isDefaultNamespace"] {
         let f = ctx.new_native_fn(
             op,
             1,

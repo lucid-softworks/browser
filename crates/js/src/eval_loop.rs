@@ -105,8 +105,6 @@ pub(crate) fn prepare_environment(
     // Test harness host operations are retained privately, never exposed to page scripts.
     remove_globals(scope, &["$262"]).map_err(|_| "hide host")?;
     primitives::install_base64(scope).map_err(|_| "base64")?;
-    // Build `window`/`self`/`globalThis` aliases + the JS `document` over the primitives.
-    bundle!("document", DOCUMENT_BOOTSTRAP, "<document>");
     // Timers / event loop.
     timers::install(host.context()).map_err(|_| "timers")?;
     let scope = host.context();
@@ -196,15 +194,7 @@ pub(crate) fn install_browser_environment(
     bind_page(host, url)
 }
 
-/// Document facade and the method bodies installed by the native interface registry.
-pub(crate) const DOCUMENT_BOOTSTRAP: &str = include_str!("bootstrap/document.js");
-
-/// JS bootstrap implementing the standard browser environment (navigator/location/history/
-/// storage/screen/matchMedia/getComputedStyle/event model/observers/URL/etc.) plus the per-node
-/// wrapper cache, `style`/`classList`/`dataset` write-through, and the DOM interface class
-/// hierarchy. Engine-agnostic — reused verbatim from the prior implementation; it talks to the
-/// document via the JS `document` layer + the node-id `document.__getAttr/__setAttr/__removeAttr`
-/// helpers (now built over the native primitives in DOCUMENT_BOOTSTRAP).
+/// Remaining browser environment bindings layered on the native DOM.
 pub(crate) const BROWSER_ENV_BOOTSTRAP: &str = include_str!("bootstrap/browser_env.js");
 
 // ---------------------------------------------------------------------------------------------

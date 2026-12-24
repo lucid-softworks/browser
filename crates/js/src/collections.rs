@@ -7,11 +7,11 @@ type Js<T = Value> = Result<T, Value>;
 mod deferred;
 pub(super) mod queries;
 
-fn root(ctx: &Ctx, k: &str) -> Value {
+pub(super) fn root(ctx: &Ctx, k: &str) -> Value {
     ctx.realm_value_for_host(&ctx.global_this(), k)
         .expect("collection intrinsic")
 }
-fn reflect(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
+pub(super) fn reflect(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let reflect = root(ctx, "collections.reflect");
     let f = ctx.member_get(&reflect, op)?;
     ctx.invoke(f, Undefined, args)

@@ -103,7 +103,7 @@ pub(crate) fn js_str_array(scope: &mut Ctx, items: &[String]) -> Value {
 // ---------------------------------------------------------------------------------------------
 // Native primitive callbacks. These are bare functions (callbacks receive the realm context); they
 // recover the shared DOM + console from the context slot via `host_state(scope)`. The JS
-// bootstrap (DOCUMENT_BOOTSTRAP) builds `document`/element objects on top of these.
+// native wrapper registry builds `document`/element objects on top of these.
 // ---------------------------------------------------------------------------------------------
 
 /// `__consoleLog(...args)` — push a space-joined line into the shared console buffer.
@@ -274,7 +274,7 @@ pub(crate) fn prim_pi_target(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeR
 
 /// Deep/shallow clone of `id` in the arena. The clone is parentless. Element attributes are copied;
 /// with `deep`, children are recursively cloned and appended. Returns the new node id (or the
-/// original `id` if it's out of range). `__nsMeta` is copied JS-side by the wrapper.
+/// original `id` if it's out of range). Namespace metadata is copied by the wrapper.
 pub(crate) fn clone_node_arena(
     doc: &mut dom::Document,
     id: dom::NodeId,

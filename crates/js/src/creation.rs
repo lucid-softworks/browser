@@ -1,5 +1,6 @@
 //! DOM name validation and arena allocation for Document element factories.
 use super::*;
+mod attributes;
 pub(super) mod document;
 mod transfer;
 
@@ -41,7 +42,8 @@ fn text(ctx: &mut Ctx, value: Option<&Value>) -> Result<String, Value> {
         .to_string())
 }
 
-struct Name {
+#[derive(Clone)]
+pub(super) struct Name {
     ns: Option<String>,
     qualified: String,
     prefix: Option<String>,
@@ -49,6 +51,15 @@ struct Name {
 }
 
 impl Name {
+    fn decoded(self) -> Self {
+        Self {
+            ns: self.ns.map(|s| decode_lumen_string(&s)),
+            prefix: self.prefix.map(|s| decode_lumen_string(&s)),
+            local: decode_lumen_string(&self.local),
+            qualified: decode_lumen_string(&self.qualified),
+        }
+    }
+
     fn extract(ctx: &mut Ctx, args: &[Value]) -> Result<Self, Value> {
         let ns = match args.first() {
             None | Some(Value::Null | Value::Undefined) => None,
@@ -151,32 +162,12 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     );
     ctx.member_set(global, "__validateAndExtractName", validate)?;
     document::install(ctx, global)?;
-    let install = ctx.new_native_fn(
-        "__installFactories",
-        1,
-        Rc::new(|ctx, _, args| {
-            let [lookup] = args else {
-                return Err(ctx.make_error("TypeError", "Missing document factory state"));
-            };
-            let g = ctx.global_this();
-            ctx.set_realm_value_for_host(&g, "browser.attributeKey", lookup.clone());
-            Ok(Value::Undefined)
-        }),
-    );
-    ctx.member_set(global, "__installFactories", install)
+    attributes::factories(ctx, global)
 }
 
-/// Ordinary attributes live directly in the arena. Only elements with an
-/// existing NamedNodeMap can have private keys for colliding qualified names.
-fn attribute_key(ctx: &mut Ctx, obj: &Value, name: &str) -> Result<String, Value> {
-    let global = ctx.global_this();
-    let lookup = ctx
-        .realm_value_for_host(&global, "browser.attributeKey")
-        .expect("attribute lookup");
-    match ctx.invoke(lookup, Value::Undefined, &[obj.clone(), Value::str(name)])? {
-        Value::Str(key) => Ok(decode_lumen_string(&key)),
-        _ => Ok(decode_lumen_string(name)),
-    }
+fn attribute_key(ctx: &mut Ctx, id: dom::NodeId, name: &str) -> String {
+    let name = decode_lumen_string(name);
+    attributes::qualified(ctx, id, &name).unwrap_or(name)
 }
 
 pub(super) fn install_attributes(
@@ -207,7 +198,7 @@ pub(super) fn install_attributes(
                 if matches!(ctx.member_get(&obj,"namespaceURI")?, Value::Str(ns) if &*ns==HTML) {
                     name.make_ascii_lowercase();
                 }
-                let key = attribute_key(ctx, &obj, &name)?;
+                let key = attribute_key(ctx, id, &name);
                 let old = {
                     let doc = state.doc.borrow();
                     let dom::NodeData::Element(e) = &doc.get(id).data else {
@@ -224,7 +215,7 @@ pub(super) fn install_attributes(
                 let value = text(ctx, args.get(1))?;
                 // DOMString coercion can run page code and replace the attribute.
                 let key = if args[1].as_obj().is_some() {
-                    attribute_key(ctx, &obj, &name)?
+                    attribute_key(ctx, id, &name)
                 } else {
                     key
                 };
@@ -251,7 +242,7 @@ pub(super) fn install_attributes(
         );
         interfaces.builtin(ctx, proto, method, f)?;
     }
-    Ok(())
+    attributes::install(ctx, proto, interfaces)
 }
 
 fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
