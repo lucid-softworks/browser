@@ -2162,6 +2162,21 @@ mod tests {
     }
 
     #[test]
+    fn relative_calc_insets_need_a_definite_block_height() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}div{position:relative;height:20px;top:calc(100% - 47px)}
+            </style><main><div></div></main><main style="height:100px"><div></div></main>
+            <main style="height:0"><div></div></main><main><div style="bottom:5px"></div></main>
+            <main><div style="top:12px"></div></main>"#,
+            "browser_relative_calc.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main'),p=>p.firstChild.getBoundingClientRect().y-p.getBoundingClientRect().y).join()"), "0,53,-47,-5,12");
+    }
+
+    #[test]
     fn button_centers_block_children_without_moving_absolute_decoration() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
