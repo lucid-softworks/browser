@@ -2743,6 +2743,11 @@ pub(crate) fn apply_declaration(
 
         // --- border-radius ---
         "border-radius" => {
+            if val.trim().eq_ignore_ascii_case("inherit") {
+                style.border_radius = parent.border_radius;
+                style.border_radius_pct = parent.border_radius_pct;
+                return;
+            }
             if let Some(p) = parse_border_radius_pct(val) {
                 style.border_radius = 0.0;
                 style.border_radius_pct = Some(p);
