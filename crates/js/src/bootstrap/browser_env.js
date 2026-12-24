@@ -30,168 +30,6 @@
   // --- location (populated from globalThis.__pageURL below) --------------------------------
   var parseURL = globalThis.__urlRecord;
   delete globalThis.__urlRecord;
-  var parts = parseURL(globalThis.__pageURL);
-  var locationState = {};
-  function __syncLocation(p) {
-    if (!p || p.__invalid) { return; }
-    locationState.href = p.href; locationState.protocol = p.protocol; locationState.host = p.host;
-    locationState.hostname = p.hostname; locationState.port = p.port; locationState.pathname = p.pathname;
-    locationState.search = p.search; locationState.hash = p.hash; locationState.origin = p.origin;
-  }
-  function __notifyFragmentTraversal(oldURL, newURL) {
-    globalThis.dispatchEvent(new globalThis.PopStateEvent("popstate", { state: history.state }));
-    if (oldURL !== newURL) {
-      setTimeout(function () {
-        globalThis.dispatchEvent(new globalThis.HashChangeEvent("hashchange", { oldURL: oldURL, newURL: newURL }));
-      }, 0);
-    }
-  }
-  // The host already moved its history index. Update this realm without issuing another
-  // navigation request, which would append an entry or reload and discard application state.
-  def(globalThis, "__traverseFragmentHistory", function (url) {
-    var oldURL = locationState.href, p = parseURL(String(url), oldURL);
-    if (!p || p.__invalid || oldURL === p.href || oldURL.split("#")[0] !== p.href.split("#")[0]) { return false; }
-    __syncLocation(p);
-    __notifyFragmentTraversal(oldURL, p.href);
-    return true;
-  });
-  function __setLocationHref(v, replace) {
-    var oldURL = locationState.href;
-    var p = parseURL(String(v), locationState.href || parts.href);
-    if (!p || p.__invalid) { return; }
-    // The host decides whether an external mail request was user activated.
-    // It never replaces this document or changes its origin.
-    if (p.protocol === "mailto:") {
-      if ((!globalThis.top || globalThis.top === globalThis) && typeof __navigate === "function") {
-        __navigate(p.href, false);
-      }
-      return;
-    }
-    __syncLocation(p);
-    if (oldURL && oldURL !== p.href && oldURL.split("#")[0] === p.href.split("#")[0]) {
-      __notifyFragmentTraversal(oldURL, p.href);
-    }
-    // Child realms have their own navigation lifecycle. Only the top-level window hands
-    // a request back to the browser host once the current event finishes.
-    if ((!globalThis.top || globalThis.top === globalThis) && typeof __navigate === "function") {
-      __navigate(p.href, replace === true);
-    }
-  }
-  function __setLocationUrlPart(prop, v) {
-    var record = __urlSet(locationState.href || parts.href, prop, String(v));
-    if (record != null) { try {
-      var href = record.href;
-      // Setting the current fragment is a no-op, including from a hashchange handler.
-      // Passing it to the host would look like an explicit reload of the current URL.
-      if (prop === "hash" && href === locationState.href) { return; }
-      __setLocationHref(href);
-    } catch (e) {} }
-  }
-  var location = {
-    assign: function (url) { __setLocationHref(url); },
-    replace: function (url) { __setLocationHref(url, true); },
-    // Reload the current document through the host without adding a history entry.
-    reload: function () { __setLocationHref(locationState.href, true); },
-    toString: function () { return locationState.href; }
-  };
-  __syncLocation(parts);
-  Object.defineProperty(location, "href", { get: function () { return locationState.href; }, set: __setLocationHref, enumerable: true, configurable: true });
-  Object.defineProperty(location, "hash", { get: function () { return locationState.hash; }, set: function (v) { __setLocationUrlPart("hash", v); }, enumerable: true, configurable: true });
-  Object.defineProperty(location, "search", { get: function () { return locationState.search; }, set: function (v) { __setLocationUrlPart("search", v); }, enumerable: true, configurable: true });
-  ["protocol", "host", "hostname", "port", "pathname", "origin"].forEach(function (name) {
-    Object.defineProperty(location, name, { get: function () { return locationState[name]; }, enumerable: true, configurable: true });
-  });
-  // `location` already exists (a minimal stub from install_globals); overwrite it. Per WebIDL the
-  // attribute has [PutForwards=href], so `self.location = "..."` navigates (sets href) rather than
-  // replacing the Location object.
-  Object.defineProperty(globalThis, "location", {
-    get: function () { return location; },
-    set: function (v) { location.href = String(v); },
-    enumerable: true, configurable: true
-  });
-  // window.origin / self.origin: the global's origin (tracks navigation via location.origin).
-  Object.defineProperty(globalThis, "origin", {
-    get: function () { return location.origin; },
-    enumerable: true, configurable: true
-  });
-  function __makeDetachedWindow(url) {
-    var childState = {};
-    function childSync(p) {
-      if (!p || p.__invalid) { return; }
-      childState.href = p.href; childState.protocol = p.protocol; childState.host = p.host;
-      childState.hostname = p.hostname; childState.port = p.port; childState.pathname = p.pathname;
-      childState.search = p.search; childState.hash = p.hash; childState.origin = p.origin;
-      if (childDoc) { childDoc.URL = p.href; childDoc.documentURI = p.href; }
-    }
-    function childSetHref(v) { childSync(parseURL(String(v), location.href)); }
-    var childLoc = { assign: function (v) { childSetHref(v); }, replace: function (v) { childSetHref(v); }, reload: fn, toString: function () { return childState.href; } };
-    var childDoc = { URL: "", documentURI: "", location: childLoc };
-    Object.defineProperty(childLoc, "href", { get: function () { return childState.href; }, set: childSetHref, enumerable: true, configurable: true });
-    Object.defineProperty(childLoc, "hash", {
-      get: function () { return childState.hash; },
-      set: function (v) {
-        var record = __urlSet(childState.href || "about:blank", "hash", String(v));
-        if (record != null) { try { childSync(record); } catch (e) {} }
-      },
-      enumerable: true, configurable: true
-    });
-    ["protocol", "host", "hostname", "port", "pathname", "search", "origin"].forEach(function (name) {
-      Object.defineProperty(childLoc, name, { get: function () { return childState[name]; }, enumerable: true, configurable: true });
-    });
-    childSync(parseURL(url == null ? "about:blank" : String(url), location.href));
-    return { location: childLoc, document: childDoc, close: fn, closed: false };
-  }
-  globalThis.open = function (url) {
-    // window.open() parses the URL against the entry document's base; an invalid URL is a
-    // SyntaxError (matching other browsers / the URL standard).
-    if (url !== undefined && url !== null && String(url) !== "" && parseURL(String(url), location.href).__invalid) {
-      throw new globalThis.DOMException("Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '" + String(url) + "'.", "SyntaxError");
-    }
-    // A real auxiliary browsing context when there's a navigable URL: the opened document is loaded
-    // + run, and cross-window postMessage works (so e.g. testharness `fetch_tests_from_window`
-    // collects the child's tests). Falls back to the detached stub for about:blank / no URL / load
-    // failure.
-    if (url != null && String(url) !== "" && String(url) !== "about:blank") {
-      var w = globalThis.__makeOpenedWindow(new globalThis.URL(String(url), location.href).href);
-      if (w) { return w; }
-    }
-    return __makeDetachedWindow(url);
-  };
-  if (typeof document !== "undefined") {
-    document.open = function (url) {
-      if (arguments.length) { return __makeDetachedWindow(url); }
-      return document;
-    };
-    // document.location aliases window.location (same Location object); assigning it navigates.
-    Object.defineProperty(document, "location", {
-      get: function () { return globalThis.location; },
-      set: function (v) { globalThis.location.href = String(v); },
-      enumerable: true, configurable: true
-    });
-  }
-
-  // --- history (pushState/replaceState update location so SPA routers see the new URL) -------
-  function __applyURLToLocation(url) {
-    var resolved;
-    try { resolved = new URL(String(url), location.href).href; } catch (e) { resolved = String(url); }
-    var p = parseURL(resolved);
-    __syncLocation(p);
-  }
-  globalThis.history = {
-    length: 1, scrollRestoration: "auto", state: null,
-    pushState: function (state, title, url) {
-      this.state = (state === undefined ? null : state);
-      this.length++;
-      if (url != null && url !== "") { __applyURLToLocation(url); }
-    },
-    replaceState: function (state, title, url) {
-      this.state = (state === undefined ? null : state);
-      if (url != null && url !== "") { __applyURLToLocation(url); }
-    },
-    back: fn, forward: fn, go: fn
-  };
-
-
   // CSSOM View alignment in the horizontal writing mode. For "nearest", an
   // oversized target that spans both edges is already as visible as possible.
   function revealDelta(start, size, edge, extent, align) {
@@ -519,22 +357,6 @@
   // `_.ai(doc).devicePixelRatio`. Must be the same object as window/globalThis/self.
   if (!("defaultView" in document)) { def(document, "defaultView", globalThis); }
   document.referrer = "";
-  document.URL = parts.href;
-  document.documentURI = parts.href;
-  Object.defineProperty(document, "baseURI", {
-    get: function () {
-      var base = null;
-      try { base = document.querySelector("base[href]"); } catch (e) {}
-      if (base && typeof base.getAttribute === "function") {
-        try { return new globalThis.URL(base.getAttribute("href"), parts.href).href; } catch (e2) {}
-      }
-      return parts.href;
-    },
-    enumerable: true, configurable: true
-  });
-  document.domain = parts.hostname;
-
-
   // `document.currentScript`: real browsers return the executing <script> element. We don't
   // track it, so expose a harmless stub element (with a no-op remove()) so inline bootstraps
   // like `document.currentScript.remove()` (TanStack/React hydration) don't throw.
@@ -13364,10 +13186,6 @@
   // services are attached. Never expose a spare realm's URL or clock to a page.
   def(globalThis, "__bindPage", function () {
     delete globalThis.__bindPage;
-    parts = parseURL(globalThis.__pageURL);
-    __syncLocation(parts);
-    document.URL = document.documentURI = parts.href;
-    document.domain = parts.hostname;
     __pgurl = String((globalThis.location && globalThis.location.href) || globalThis.__pageURL || "");
     def(globalThis, "crossOriginIsolated", globalThis.__crossOriginIsolated === true);
     def(globalThis, "isSecureContext", /^(https:|wss:|file:)/.test(__pgurl) ||

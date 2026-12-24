@@ -331,7 +331,7 @@ pub(super) fn component(u: &Url, name: &str) -> String {
 pub(super) fn valid(ctx: &mut Ctx, args: &[Value]) -> Js<bool> {
     Ok(parse(ctx, args, true)?.is_some())
 }
-fn parse(ctx: &mut Ctx, args: &[Value], document: bool) -> Js<Option<Url>> {
+pub(super) fn parse(ctx: &mut Ctx, args: &[Value], document: bool) -> Js<Option<Url>> {
     let Some(input) = args.first() else {
         return Err(ctx.make_error("TypeError", "Expected a URL"));
     };
@@ -619,22 +619,5 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         }),
     );
     ctx.member_set(&g, "__urlRecord", parse_record)?;
-    let setter = ctx.new_native_fn(
-        "__urlSet",
-        3,
-        Rc::new(|ctx, _, args| {
-            let [href, Value::Str(prop), v, ..] = args else {
-                return Ok(Null);
-            };
-            let Ok(mut url) = Url::parse(&usv(ctx, href)?) else {
-                return Ok(Null);
-            };
-            if !update(&mut url, prop, &usv(ctx, v)?) {
-                return Ok(Null);
-            }
-            snapshot(ctx, Some(&url))
-        }),
-    );
-    ctx.member_set(&g, "__urlSet", setter)?;
     Ok(())
 }

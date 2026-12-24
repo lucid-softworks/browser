@@ -2,6 +2,7 @@
 use super::*;
 use wrappers::hidden;
 use Value::{Bool, Null, Num, Undefined};
+pub(super) mod location;
 pub(super) mod navigator;
 mod viewport;
 type Js<T = Value> = Result<T, Value>;
@@ -115,6 +116,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         let f = ctx.new_native_fn("substr", 2, Rc::new(substr));
         hidden(ctx, &p, "substr", f)?;
     }
+    location::install(ctx, &g)?;
     viewport::install(ctx, &g)?;
     let orientation = object(
         ctx,

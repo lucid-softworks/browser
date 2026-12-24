@@ -658,11 +658,6 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     let _ = (state.cookie_setter)(&url, &v);
 }
 
-pub(crate) fn prim_navigate(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let url = arg_str(scope, &args, 0);
-    let replace = arg_str(scope, &args, 1) == "true";
-    set_pending_navigation(url, replace);
-}
 fn prim_set_focus(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     set_script_focus(arg_node(scope, &args, 0).map(|id| id.0));
 }
@@ -2314,7 +2309,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__attrNames", prim_attr_names);
     set_fn(scope, global, "__cookie", prim_cookie);
     set_fn(scope, global, "__setCookie", prim_set_cookie);
-    set_fn(scope, global, "__navigate", prim_navigate);
     set_fn(scope, global, "__focusedNode", prim_focused_node);
     set_fn(scope, global, "__setFocusedNode", prim_set_focus);
     set_fn(scope, global, "__appendChild", prim_append_child);

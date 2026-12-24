@@ -159,6 +159,7 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
 pub(crate) fn bind_page(host: &mut impl BootstrapHost, url: &str) -> Result<(), &'static str> {
     let scope = host.context();
     configure_page(scope, url)?;
+    environment::location::bind_page(scope).map_err(|_| "location binding")?;
     let global = scope.global_this();
     let bind = scope
         .member_get(&global, "__bindPage")
@@ -167,7 +168,7 @@ pub(crate) fn bind_page(host: &mut impl BootstrapHost, url: &str) -> Result<(), 
         .invoke(bind, Value::Undefined, &[])
         .map_err(|_| "page binding")?;
     // A prewarmed realm starts at about:blank. Open the origin bucket only
-    // after __bindPage has synchronized location with the navigation.
+    // after the browser has synchronized location with the navigation.
     storage::install(scope).map_err(|_| "Web Storage")?;
     scripts::install(scope).map_err(|_| "script state")?;
     let scope = host.context();
