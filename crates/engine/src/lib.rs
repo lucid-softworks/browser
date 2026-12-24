@@ -2036,6 +2036,30 @@ mod tests {
     }
 
     #[test]
+    fn spanning_grid_sidebar_only_contributes_missing_height() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            main {display:grid; grid-template:min-content 1fr / 400px 100px;
+                grid-template-areas:"heading sidebar" "story sidebar";row-gap:10px}
+            header {grid-area:heading;height:40px}
+            article {grid-area:story;height:200px}
+            aside {grid-area:sidebar;height:150px}
+            </style><main id="page"><aside id="side"></aside><header></header><article id="story"></article></main>"#,
+            "browser_grid_sidebar_span.html",
+            600,
+            600,
+        );
+        let geometry =
+            "[story.getBoundingClientRect().y,page.getBoundingClientRect().height].join()";
+        assert_eq!(e.console_eval(geometry), "50,250");
+        e.console_eval("side.style.height='300px'");
+        assert_eq!(e.console_eval(geometry), "50,300");
+        e.console_eval("page.style.gridTemplateRows='auto auto'");
+        assert_eq!(e.console_eval(geometry), "75,300");
+    }
+
+    #[test]
     fn named_grid_areas_place_content_in_the_flexible_column() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
