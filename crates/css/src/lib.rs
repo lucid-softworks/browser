@@ -29,6 +29,10 @@ pub struct Stylesheet {
 pub struct FontFaceRule {
     /// The `font-family` descriptor, with surrounding quotes stripped (e.g. `Ahem`).
     pub family: String,
+    /// Inclusive declared weight range. An omitted descriptor means normal.
+    pub weight: Option<(u16, u16)>,
+    /// Slanted faces are fallback candidates for upright text.
+    pub slanted: bool,
     /// Inclusive unicode-range intervals. Empty means unrestricted coverage.
     pub unicode_ranges: Vec<(u32, u32)>,
     /// The `src` URLs in declared order (each `url(...)` token; `local(...)` and `format(...)` are
@@ -212,6 +216,33 @@ fn unicode_range(value: &str) -> Option<(u32, u32)> {
     (lo <= hi && hi <= 0x10ffff).then_some((lo, hi))
 }
 
+fn face_weight(value: &str) -> Option<(u16, u16)> {
+    let parse = |word: &str| match word.to_ascii_lowercase().as_str() {
+        "normal" => Some(400),
+        "bold" => Some(700),
+        _ => word.parse::<u16>().ok().filter(|n| (1..=1000).contains(n)),
+    };
+    let mut words = value.split_whitespace();
+    let a = parse(words.next()?)?;
+    let b = match words.next() {
+        Some(w) => parse(w)?,
+        None => a,
+    };
+    words.next().is_none().then_some((a.min(b), a.max(b)))
+}
+
+#[test]
+fn font_face_weight_descriptors() {
+    let rule = parse_font_face_body(
+        "font-family: Demo; font-weight: 300 750; font-style: italic; src: url(a.ttf)",
+    )
+    .unwrap();
+    assert_eq!(rule.weight, Some((300, 750)));
+    assert!(rule.slanted);
+    assert_eq!(face_weight("bold"), Some((700, 700)));
+    assert_eq!(face_weight("1001"), None);
+}
+
 #[test]
 fn font_face_unicode_intervals() {
     let f =
@@ -228,10 +259,23 @@ fn font_face_unicode_intervals() {
 /// `src` are ignored — only the fetchable `url(...)` sources are kept, in declared order.
 fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
     let mut family: Option<String> = None;
+    let mut weight = None;
+    let mut slanted = false;
     let mut unicode_ranges = Vec::new();
     let mut src: Vec<String> = Vec::new();
     for (k, v) in parse_declarations(body) {
         match k.as_str() {
+            "font-weight" => {
+                if let Some(parsed) = face_weight(&v) {
+                    weight = Some(parsed);
+                }
+            }
+            "font-style" => {
+                slanted = matches!(
+                    v.to_ascii_lowercase().split_whitespace().next(),
+                    Some("italic" | "oblique")
+                );
+            }
             "unicode-range" => {
                 if let Some(ranges) = v.split(',').map(unicode_range).collect::<Option<Vec<_>>>() {
                     unicode_ranges = ranges;
@@ -273,6 +317,8 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
         return None;
     }
     Some(FontFaceRule {
+        weight,
+        slanted,
         unicode_ranges,
         family,
         src,

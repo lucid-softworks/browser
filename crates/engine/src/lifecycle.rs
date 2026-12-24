@@ -554,11 +554,17 @@ impl Engine {
             }
             chars
         };
-        for ff in styles.iter().flat_map(|s| s.font_face_rules.iter()) {
+        let mut rules: Vec<_> = styles.iter().flat_map(|s| &s.font_face_rules).collect();
+        // The current text API requests upright faces. Try those before
+        // slanted fallbacks, irrespective of stylesheet declaration order.
+        rules.sort_by_key(|rule| rule.slanted);
+        for ff in rules {
+            let weight = ff.weight.unwrap_or((400, 400));
             let key = ff.family.to_ascii_lowercase();
             if self
                 .font_faces
                 .get(&key)
+                .and_then(|f| f.variant(weight))
                 .is_some_and(|f| f.has_subset(&ff.unicode_ranges))
                 || (!ff.unicode_ranges.is_empty()
                     && !ff.unicode_ranges.iter().any(|&(a, b)| {
@@ -587,9 +593,11 @@ impl Engine {
                     continue;
                 };
                 changed = true;
-                let face = face.with_ranges(ff.unicode_ranges.clone());
+                let face = face
+                    .with_ranges(ff.unicode_ranges.clone())
+                    .with_weight(weight);
                 if let Some(family) = self.font_faces.get_mut(&key) {
-                    family.add_subset(face);
+                    family.insert_variant(face);
                 } else {
                     self.font_faces.insert(key.clone(), face);
                 }

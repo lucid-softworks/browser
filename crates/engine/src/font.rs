@@ -170,6 +170,8 @@ pub struct SystemFont {
     font: std::sync::Arc<Face>,
     ranges: Vec<(u32, u32)>,
     subsets: Vec<Self>,
+    weight_range: (u16, u16),
+    variants: Vec<Self>,
 }
 
 /// The set of fonts available while measuring/painting a page: the system fallback face plus any
@@ -185,6 +187,10 @@ pub(crate) struct Fonts<'a> {
 
 impl<'a> Fonts<'a> {
     pub(crate) fn web_face(&self, family: Option<&str>) -> Option<&'a SystemFont> {
+        self.family(family).map(|f| f.for_weight(400.))
+    }
+
+    fn family(&self, family: Option<&str>) -> Option<&'a SystemFont> {
         family?.split(',').find_map(|fam| {
             let name = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
             self.faces.get(&name)
@@ -194,7 +200,7 @@ impl<'a> Fonts<'a> {
     /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
     /// names a loaded `@font-face` web font, else the system font.
     pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
-        let web = self.web_face(family);
+        let web = self.family(family).map(|f| f.for_weight(weight));
         RunFont {
             fallback: web.map_or(self.system, |face| face as &dyn GlyphRasterizer),
             web,
@@ -227,6 +233,8 @@ impl SystemFont {
                 return Some(Self {
                     ranges: vec![],
                     subsets: vec![],
+                    weight_range: (400, 400),
+                    variants: vec![],
                     font: std::sync::Arc::new(font),
                 });
             }
@@ -247,8 +255,58 @@ impl SystemFont {
         Face::load(bytes).map(|font| Self {
             ranges: vec![],
             subsets: vec![],
+            weight_range: (400, 400),
+            variants: vec![],
             font: std::sync::Arc::new(font),
         })
+    }
+
+    pub(crate) fn variant(&self, range: (u16, u16)) -> Option<&Self> {
+        std::iter::once(self)
+            .chain(&self.variants)
+            .find(|face| face.weight_range == range)
+    }
+
+    pub(crate) fn insert_variant(&mut self, face: Self) {
+        if self.weight_range == face.weight_range {
+            self.add_subset(face);
+        } else if let Some(v) = self
+            .variants
+            .iter_mut()
+            .find(|v| v.weight_range == face.weight_range)
+        {
+            v.add_subset(face);
+        } else {
+            self.variants.push(face);
+        }
+    }
+
+    pub(crate) fn with_weight(mut self, range: (u16, u16)) -> Self {
+        self.weight_range = range;
+        self
+    }
+
+    fn for_weight(&self, weight: f32) -> &Self {
+        // CSS Fonts: 400..500 searches up to 500, then down, then above
+        // 500. Outside that interval prefer the side away from normal.
+        let w = weight.round().clamp(1., 1000.) as u16;
+        std::iter::once(self)
+            .chain(&self.variants)
+            .min_by_key(|f| {
+                let (lo, hi) = f.weight_range;
+                let candidate = w.clamp(lo, hi);
+                let rank = if w < 400 {
+                    u8::from(candidate > w)
+                } else if w > 500 {
+                    u8::from(candidate < w)
+                } else if candidate > 500 {
+                    2
+                } else {
+                    u8::from(candidate < w)
+                };
+                (rank, w.abs_diff(candidate))
+            })
+            .unwrap()
     }
 
     pub(crate) fn has_subset(&self, ranges: &[(u32, u32)]) -> bool {
@@ -357,7 +415,10 @@ pub(crate) struct RunFont<'a> {
 
 impl RunFont<'_> {
     pub(crate) fn synthetic_bold(&self) -> bool {
-        self.weight >= 600. && !self.web.is_some_and(|f| f.font.variable.is_some())
+        self.weight >= 600.
+            && !self
+                .web
+                .is_some_and(|f| f.font.variable.is_some() || f.weight_range.0 >= 600)
     }
 
     fn variable_glyph(&self, ch: char) -> Option<(&OutlineFont, u16)> {
@@ -396,6 +457,23 @@ impl GlyphRasterizer for RunFont<'_> {
         }
         self.fallback.rasterize(ch, px)
     }
+}
+
+#[test]
+fn static_weights_keep_independent_subsets_and_css_fallback_order() {
+    let Some(font) = SystemFont::load() else {
+        return;
+    };
+    let mut family = font.clone().with_weight((100, 100));
+    for w in [300, 500, 700] {
+        family.insert_variant(font.clone().with_weight((w, w)));
+    }
+    family.insert_variant(font.with_weight((700, 700)).with_ranges(vec![(32, 127)]));
+    assert_eq!(family.for_weight(400.).weight_range, (500, 500));
+    assert_eq!(family.for_weight(350.).weight_range, (300, 300));
+    assert_eq!(family.for_weight(600.).weight_range, (700, 700));
+    assert!(family.for_weight(700.).has_subset(&[(32, 127)]));
+    assert!(!family.for_weight(300.).has_subset(&[(32, 127)]));
 }
 
 #[test]
