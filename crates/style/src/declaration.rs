@@ -1953,7 +1953,8 @@ pub(crate) fn apply_declaration(
             "bottom" => style.vertical_align = VerticalAlign::Bottom,
             "sub" => style.vertical_align = VerticalAlign::Sub,
             "super" => style.vertical_align = VerticalAlign::Super,
-            "baseline" => style.vertical_align = VerticalAlign::Baseline,
+            "inherit" => style.vertical_align = parent.vertical_align,
+            "baseline" | "initial" | "unset" => style.vertical_align = VerticalAlign::Baseline,
             _ => {}
         },
         "direction" => match val.trim().to_ascii_lowercase().as_str() {

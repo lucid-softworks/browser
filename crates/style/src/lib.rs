@@ -3323,6 +3323,32 @@ mod tests {
     }
 
     #[test]
+    fn table_cells_follow_row_alignment_unless_overridden() {
+        let html = "<table><tr valign=top><td>first</td><th valign=bottom>second</th></tr></table>";
+        assert_eq!(
+            cs_of(html, "", |e| e.tag == "td").vertical_align,
+            VerticalAlign::Top
+        );
+        assert_eq!(
+            cs_of(html, "", |e| e.tag == "th").vertical_align,
+            VerticalAlign::Bottom
+        );
+        assert_eq!(
+            cs_of(html, "td {vertical-align:initial}", |e| e.tag == "td").vertical_align,
+            VerticalAlign::Baseline
+        );
+        let grouped = "<table><tbody><tr><td>cell</td></tr></tbody></table>";
+        assert_eq!(
+            cs_of(grouped, "", |e| e.tag == "td").vertical_align,
+            VerticalAlign::Middle
+        );
+        assert_eq!(
+            cs_of(grouped, "tbody {vertical-align:bottom}", |e| e.tag == "td").vertical_align,
+            VerticalAlign::Bottom
+        );
+    }
+
+    #[test]
     fn legacy_html_rgb_and_link_hints_yield_to_css() {
         let html = "<body text='00FF00' bgcolor='000000' link=' 11Aa33 '><div><a href='/'>go</a><font color='ff8800'>more</font></div>";
         let body = cs_of(html, "", |e| e.tag == "body");
