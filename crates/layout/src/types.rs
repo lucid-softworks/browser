@@ -119,6 +119,7 @@ pub struct PaintStyle {
     /// `overflow` is not `visible` (hidden/clip/scroll/auto): the painter clips this box's
     /// descendants to its padding box. Drives CSS `overflow` clipping (and hides `sr-only` content).
     pub clips_overflow: bool,
+    pub text_ellipsis: bool,
     /// Extra px advance added per character (`letter-spacing`). Painter uses it to space glyphs.
     pub letter_spacing: f32,
     /// Resolved `line-height` in px (`None` = use the font metric). Drives inline line advance.
@@ -187,6 +188,7 @@ impl Default for PaintStyle {
             visited_link: false,
             display_block: false,
             clips_overflow: false,
+            text_ellipsis: false,
             letter_spacing: 0.0,
             line_height: None,
             font_family: None,
