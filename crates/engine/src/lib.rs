@@ -9,6 +9,7 @@ mod canvas;
 mod error_page;
 mod font;
 mod frames;
+mod media;
 mod svg;
 mod woff2;
 
@@ -240,6 +241,7 @@ pub struct Engine {
     /// originating box does not paint it. `None` when no root/body background image is set.
     canvas_bg: Option<(dom::NodeId, DecodedImage)>,
     navigation_css: Option<NavigationCss>,
+    videos: media::Videos,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,
     frame_canvas_lists: Option<String>,
@@ -2694,6 +2696,46 @@ mod tests {
         let fb = e.framebuffer().unwrap();
         let i = (y as u32 * fb.stride) as usize + (x as usize) * 4;
         (fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2])
+    }
+
+    #[test]
+    fn video_mp4_capability_and_timed_frames() {
+        // Two 16x16 solid frames (red, blue), one second each, AVC baseline, no audio.
+        let mut src = "data:video/mp4;base64,".to_owned();
+        append_base64(include_bytes!("../tests/fixtures/red-blue.mp4"), &mut src);
+        let mut e = load_rendered(
+            &format!(
+                r#"<body style="margin:0;background:white">
+            <video style="display:block" width="32" height="32" src="{src}"></video>
+            <script>
+            const v = document.querySelector("video");
+            if (v.canPlayType('video/mp4; codecs="avc1.42001E"') === 'maybe' &&
+                v.canPlayType('video/mp4; codecs="avc1.4d401f"') === 'maybe' &&
+                !v.canPlayType('video/mp4; codecs="avc1.42001e,mp4a.40.2"') &&
+                !v.canPlayType('video/mp4; codecs="av01.0.05M.08"') &&
+                !v.canPlayType('video/webm') &&
+                !document.createElement('audio').canPlayType('video/mp4')) v.play();
+            </script>"#
+            ),
+            "browser_mp4_clip.html",
+            80,
+            80,
+        );
+        let (r, g, b) = px_at(&e, 15, 15);
+        assert!(r > 245 && g < 10 && b < 10, "{r} {g} {b}");
+        e.console_eval("document.querySelector('video').pause()");
+        e.render();
+        assert!(!e.advance_videos(Instant::now() + std::time::Duration::from_secs(2)));
+        e.console_eval("document.querySelector('video').play()");
+        e.render();
+        assert!(e.advance_videos(Instant::now() + std::time::Duration::from_millis(1100)));
+        e.render();
+        let (r, g, b) = px_at(&e, 15, 15);
+        assert!(b > 245 && g < 10 && r < 10, "{r} {g} {b}");
+        assert_eq!(px_at(&e, 32, 15), (255, 255, 255));
+        e.console_eval("document.querySelector('video').src='data:video/mp4,broken'");
+        e.render();
+        assert!(e.videos.frames().next().is_none());
     }
 
     #[test]

@@ -51,6 +51,7 @@ impl Engine {
             bg_bitmaps: HashMap::new(),
             canvas_bg: None,
             navigation_css: None,
+            videos: media::Videos::default(),
             frame_renderers: HashMap::new(),
             frame_snapshots: None,
             frame_canvas_lists: None,
@@ -84,6 +85,7 @@ impl Engine {
         self.font = Some(font);
         self.sync_page_measurer();
         self.frame_renderers.clear();
+        self.videos = media::Videos::default();
         self.layout_cache = None;
         self.framebuffer = None;
         // Canvas/SVG text and geometry may have used the old default face. Rebuild on render.
@@ -235,6 +237,7 @@ impl Engine {
         self.prev_size.clear();
         self.navigation_css = None;
         self.frame_renderers.clear();
+        self.videos = media::Videos::default();
         self.frame_snapshots = None;
         self.frame_canvas_lists = None;
         self.frame_scroll_offsets = None;
@@ -710,6 +713,7 @@ impl Engine {
                 css.refresh(doc, &base, styles, console);
             }
             refresh_images(doc, &base, console, sources, images);
+            self.videos.sync(doc, &base);
         }
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (
@@ -743,6 +747,9 @@ impl Engine {
                 .iter()
                 .map(|(&id, img)| (id, (img.w as f32, img.h as f32)))
                 .collect();
+            for (id, frame) in self.videos.frames() {
+                intrinsic_sizes.insert(id, (frame.w as f32, frame.h as f32));
+            }
             // <canvas> intrinsic size = its width/height attributes (default 300x150). Layout's
             // canvas branch reads attrs directly too, but seeding this keeps aspect-ratio scaling
             // (one CSS dimension set) consistent with how <img> is handled.
@@ -1366,7 +1373,7 @@ impl Engine {
                             header_h - scroll_y,
                             header_h,
                             page_max_y,
-                            images,
+                            &self.videos.overlay(images),
                             &self.canvas_bitmaps,
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,

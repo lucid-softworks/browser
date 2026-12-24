@@ -1151,6 +1151,21 @@ pub(crate) fn prim_rasterize_canvas(scope: &mut Ctx, args: NativeArgs, rv: &mut 
     rv.set(val);
 }
 
+fn prim_media_playing(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
+    let Some(id) = arg_node(scope, &args, 0) else {
+        return;
+    };
+    let playing = arg_str(scope, &args, 1) == "true";
+    let state = host_state(scope);
+    let mut doc = state.doc.borrow_mut();
+    if matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "video")
+        && doc.media_playing.get(&id) != Some(&playing)
+    {
+        Arc::make_mut(&mut doc.media_playing).insert(id, playing);
+        state.bump_dom_version();
+    }
+}
+
 /// Register a newly constructed image without exposing a synthetic attribute.
 pub(crate) fn prim_register_image(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let Some(id) = arg_node(scope, &args, 0) else {
@@ -2509,6 +2524,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__nodeType", prim_node_type);
     set_fn(scope, global, "__deepestNodeAtPoint", prim_node_at_point);
     set_fn(scope, global, "__rect", prim_rect);
+    set_fn(scope, global, "__mediaPlaying", prim_media_playing);
     set_fn(scope, global, "__registerImage", prim_register_image);
     set_fn(scope, global, "__naturalSize", prim_natural_size);
     set_fn(

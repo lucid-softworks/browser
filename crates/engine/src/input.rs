@@ -732,12 +732,12 @@ impl Engine {
         // runner) never call `render()`, so without this the rect table would stay empty and those
         // reads return 0/null. Cheap when the cache is already valid (`ensure_layout` → false, no push).
         self.prepare_script_layout();
+        let mut dirty = self.advance_videos(Instant::now());
         let session = match &self.session {
             Some(s) => s,
-            None => return false,
+            None => return dirty,
         };
         // `None` => nothing was due this tick; cheap no-op (no snapshot clone, no re-render).
-        let mut dirty = false;
         if let Some((mut snapshot, console)) = session.tick() {
             snapshot.prune_invalid();
             if let LoadState::Loaded {
