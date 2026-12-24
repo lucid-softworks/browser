@@ -4106,6 +4106,51 @@ mod tests {
     }
 
     #[test]
+    fn idle_callbacks_get_bounded_time_and_report_errors() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc, vec![r#"
+            const events = [];
+            requestIdleCallback(deadline => {
+                const left = deadline.timeRemaining();
+                if (!deadline.didTimeout && left > 0 && left <= 50 && deadline.timeRemaining() <= left) {
+                    events.push("work");
+                }
+                setTimeout(() => console.log(events.join(",") + "|" + deadline.timeRemaining()), 100);
+            });
+            const cancelled = requestIdleCallback(() => events.push("cancelled"));
+            cancelIdleCallback(cancelled);
+            setTimeout(() => events.push("timer"), 0);
+            requestIdleCallback(() => { throw new Error("idle failure"); });
+        "#.into()], "https://example.com/");
+        let lines: Vec<_> = out.iter().flat_map(|o| &o.console).collect();
+        assert!(
+            lines.iter().any(|s| s.as_str() == "timer,work|0"),
+            "{out:?}"
+        );
+        assert!(lines.iter().any(|s| s.contains("idle failure")), "{out:?}");
+    }
+
+    #[test]
+    fn idle_deadlines_respect_timeouts_and_pending_tasks() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                requestIdleCallback(d => console.log("expired:" + d.didTimeout + ":" + d.timeRemaining()), {timeout:1});
+                requestIdleCallback(d => console.log("bounded:" + (d.timeRemaining() <= 15)));
+                setTimeout(() => {}, 16);
+            "#.into()],
+            "https://example.com/",
+        );
+        let lines: Vec<_> = out
+            .iter()
+            .flat_map(|o| &o.console)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(lines, ["expired:true:0", "bounded:true"]);
+    }
+
+    #[test]
     fn request_animation_frame_runs_and_cancel_works() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(

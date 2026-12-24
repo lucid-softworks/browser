@@ -8557,7 +8557,37 @@
     def(globalThis, "viewport", __vp);
   }
 
-  // --- IdleDeadline-style object is already provided via requestIdleCallback above. ---------
+  // Run deferred work after immediate tasks. Bound each idle period by the
+  // next scheduled task and the 50 ms maximum, including during virtual load.
+  var idleNow = globalThis.__monotonicNow;
+  def(globalThis, "requestIdleCallback", function (callback, options) {
+    if (typeof callback !== "function") { throw new TypeError("Expected a callback"); }
+    var timeout = Number(options && options.timeout) >>> 0;
+    var expires = timeout ? __loopNow() + timeout : Infinity;
+    return setTimeout(function () {
+      var start = __loopNow();
+      var timedOut = start >= expires;
+      var budget = timedOut ? 0 : 50;
+      var tasks = __eventLoop.timers;
+      for (var i = 0; i < tasks.length; i++) {
+        var delay = tasks[i].when - start;
+        if (delay > 0 && delay < budget) { budget = delay; }
+      }
+      // A virtual clock does not advance during synchronous script execution.
+      var wallStart = idleNow();
+      var active = true;
+      var deadline = {
+        didTimeout: timedOut,
+        timeRemaining: function () {
+          if (!active) { return 0; }
+          var elapsed = idleNow() - wallStart;
+          return Math.max(0, budget - elapsed);
+        }
+      };
+      try { callback(deadline); } finally { active = false; }
+    }, 1);
+  });
+  def(globalThis, "cancelIdleCallback", function (id) { clearTimeout(id); });
 
   // ===== XML documents: an independent pure-JS DOM + parser + serializer ======================
   // The arena-backed DOM is HTML-only. XML documents (DOMParser `text/xml`, XMLSerializer) need
@@ -13134,9 +13164,6 @@
   if (typeof globalThis.queueMicrotask !== "function") { /* installed by timers */ }
 
   // --- misc presence stubs -----------------------------------------------------------------
-  def(globalThis, "requestIdleCallback", function (cb) { return setTimeout(function () { try { cb({ didTimeout: false, timeRemaining: function () { return 0; } }); } catch (e) {} }, 1); });
-  def(globalThis, "cancelIdleCallback", function (id) { return clearTimeout(id); });
-
   if (typeof globalThis.structuredClone !== "function") {
     // A real structured-clone: deep-copies the common cloneable types (Date, RegExp, ArrayBuffer +
     // views, Map, Set, Array, plain objects, Error, Blob), preserves shared references and cycles
