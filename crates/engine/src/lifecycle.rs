@@ -268,7 +268,7 @@ impl Engine {
             let mut parser = html::StreamParser::new();
             let mut raw_body: Vec<u8> = Vec::new();
             let mut last_paint: Option<Instant> = None;
-            let result = net::fetch_streaming(&target, &mut |chunk| {
+            let result = net::fetch_navigation(&target, &mut |chunk| {
                 parser.feed(chunk);
                 // Keep the raw bytes too: an XML/SVG/XHTML document is parsed from them by the XML
                 // parser (the HTML stream parser is only used for HTML).
@@ -295,7 +295,7 @@ impl Engine {
             if let Err(e) = &result {
                 if fixup.https_defaulted
                     && target.starts_with("https://")
-                    && net::is_connection_error(e)
+                    && e.is_connection_error()
                     && !net::hsts_pinned_url(&target)
                 {
                     target = format!("http://{}", &target["https://".len()..]);
@@ -474,6 +474,8 @@ impl Engine {
                 self.state = LoadState::Failed {
                     url: target,
                     error: e,
+                    retry: false,
+                    focused: false,
                 };
                 self.layout_cache = None;
                 if self.frame_cb.is_some() {
@@ -757,6 +759,8 @@ impl Engine {
             computed.map(
                 |(root, content_h, root_scheme_dark, styles, sheets)| LayoutCache {
                     script_scroll_y: 0.,
+                    fixed_scroll_y: 0.,
+                    fixed_paths: layout::viewport_fixed_paths(&root, &styles),
                     dw,
                     dh,
                     root,
@@ -1159,11 +1163,25 @@ impl Engine {
         // Expensive: cascade + layout (cached across scrolls / repeated renders at this size).
         // When the layout was actually (re)built (first paint, viewport resize, or a DOM mutation
         // invalidated the cache), push the fresh rects to the JS Session so element-geometry reads
-        // stay current. Gated on the rebuild so scroll-only repaints don't re-ship the rect table.
+        // stay current. Scroll-only repaints need new rects only when fixed boxes moved in document space.
         let layout_changed = self.ensure_layout(dw, dh, header_h);
-        if layout_changed {
-            // A rebuilt tree is in unscrolled document geometry; reapply every live CSSOM offset.
-            self.element_scroll_offsets.clear();
+        // The painter and hit tester use document coordinates. Compensate for viewport
+        // scroll once per fixed subtree, including on a rebuild at a nonzero offset.
+        let fixed_changed = self.layout_cache.as_mut().is_some_and(|cache| {
+            let y = cache.clamp_scroll_y(self.scroll_y);
+            let dy = y - cache.fixed_scroll_y;
+            if dy == 0. || cache.fixed_paths.is_empty() {
+                return false;
+            }
+            cache.fixed_scroll_y = y;
+            layout::offset_fixed_boxes(&mut cache.root, &cache.fixed_paths, dy);
+            true
+        });
+        if layout_changed || fixed_changed {
+            if layout_changed {
+                // A rebuilt tree is in unscrolled document geometry; reapply every live CSSOM offset.
+                self.element_scroll_offsets.clear();
+            }
             self.push_layout_rects();
         }
         let element_scroll_changed = self.sync_element_scroll_offsets();
@@ -1346,34 +1364,20 @@ impl Engine {
                         );
                     }
                 }
-                LoadState::Failed { url, error } => {
-                    draw_text(
+                LoadState::Failed {
+                    url,
+                    error,
+                    focused,
+                    ..
+                } => {
+                    error_page::paint(
                         &mut fb,
                         font,
-                        "browser — phase 2",
-                        12.0 * self.scale,
-                        19.0 * self.scale,
-                        13.0 * self.scale,
-                        Color::rgb(120, 200, 255),
-                    );
-                    let baseline = 60.0 * self.scale;
-                    draw_text(
-                        &mut fb,
-                        font,
-                        &format!("Failed: {url}"),
-                        16.0 * self.scale,
-                        baseline,
-                        px,
-                        Color::rgb(255, 120, 120),
-                    );
-                    draw_text(
-                        &mut fb,
-                        font,
+                        self.scale,
+                        self.is_dark,
+                        url,
                         error,
-                        16.0 * self.scale,
-                        baseline + px * 1.4,
-                        px,
-                        Color::rgb(255, 180, 180),
+                        *focused,
                     );
                 }
             }

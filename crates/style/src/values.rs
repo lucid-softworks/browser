@@ -2,6 +2,13 @@ use crate::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GridAreas {
+    pub rows: usize,
+    pub columns: usize,
+    pub placements: HashMap<String, (GridPlacement, GridPlacement)>,
+}
+
 thread_local! {
     static EMPTY_VARS: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
 }
@@ -407,6 +414,8 @@ pub struct ComputedStyle {
     pub width_pct: Option<f32>,
     /// `height` as a fraction; resolved against the containing block's (definite) content height.
     pub height_pct: Option<f32>,
+    /// Pixel term of a percentage-based calc() height.
+    pub height_pct_offset: f32,
     /// Whether CSS explicitly supplied each size, including `auto`. Replaced elements use this to
     /// distinguish CSS `height:auto` from a missing declaration that may use the HTML attribute.
     pub width_authored: bool,
@@ -515,6 +524,7 @@ pub struct ComputedStyle {
 
     // --- Grid container properties ---
     pub grid_template_columns: Vec<TrackSize>,
+    pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,
 
     // --- Grid item placement ---

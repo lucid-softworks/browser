@@ -1418,7 +1418,7 @@ mod tests {
 
     #[test]
     fn unresolvable_grid_area_leaves_the_longhands_alone() {
-        // Named areas aren't implemented, so `grid-area: hdr` can't be honoured. It must not clobber
+        // Without a matching template, `grid-area: hdr` can't be honoured. It must not clobber
         // the placement the longhands already established — silently dropping the ident and applying
         // the rest would put the item in the wrong cell, which is worse than ignoring the line.
         let sheet = css::parse("#a { grid-row: 2 / 4; grid-column: 3 / 5; grid-area: hdr }");

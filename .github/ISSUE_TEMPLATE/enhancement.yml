@@ -18,7 +18,7 @@ body:
     id: improvement
     attributes:
       label: Proposed improvement
-      description: Describe the behavior or performance goal you’d like Browser to support.
+      description: Describe the behavior or performance goal you’d like Untitled Browser to support.
     validations:
       required: true
   - type: textarea

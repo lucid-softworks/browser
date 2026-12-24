@@ -311,7 +311,7 @@ impl Tab {
         }
         self.snapshot.url = final_url;
         self.snapshot.loading = false;
-        self.snapshot.error = (status < 0).then(|| format!("Could not load {url}"));
+        self.snapshot.error = (status < 0).then(|| "Page could not load".to_owned());
         self.console_count = 0;
         self.publish(true);
     }

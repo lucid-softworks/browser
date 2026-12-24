@@ -153,8 +153,8 @@ jobs:
         if: runner.os != 'macOS'
         shell: bash
         run: |
-          mkdir -p "dist/browser-${{ matrix.platform }}"
-          cp "target/release/${{ matrix.binary }}" LICENSE crates/desktop/assets/Inter-LICENSE.txt "dist/browser-${{ matrix.platform }}/"
+          mkdir -p "dist/untitled-browser-${{ matrix.platform }}"
+          cp "target/release/${{ matrix.binary }}" LICENSE crates/desktop/assets/Inter-LICENSE.txt "dist/untitled-browser-${{ matrix.platform }}/"
       - name: Package macOS app and disk image
         if: runner.os == 'macOS'
         shell: bash
@@ -165,12 +165,12 @@ jobs:
           "$RUNNER_TEMP/dmg-tools/bin/python" -m pip install -r scripts/macos-dmg-requirements.txt
           export DMG_LAYOUT_PYTHON="$RUNNER_TEMP/dmg-tools/bin/python"
           version="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "browser-desktop"))')"
-          scripts/package-macos.sh target/release/browser "dist/browser-${{ matrix.platform }}" "$version" "$PACKAGE_ARCH" "$GITHUB_SHA"
+          scripts/package-macos.sh target/release/browser "dist/untitled-browser-${{ matrix.platform }}" "$version" "$PACKAGE_ARCH" "$GITHUB_SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: package
         with:
-          name: browser-${{ matrix.platform }}
-          path: dist/browser-${{ matrix.platform }}/
+          name: untitled-browser-${{ matrix.platform }}
+          path: dist/untitled-browser-${{ matrix.platform }}/
           if-no-files-found: error
           retention-days: 30
       - name: Link downloadable build
@@ -179,8 +179,8 @@ jobs:
           ARTIFACT_URL: ${{ steps.package.outputs.artifact-url }}
           PLATFORM: ${{ matrix.platform }}
         run: |
-          echo "### Browser for $PLATFORM" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Untitled Browser for $PLATFORM" >> "$GITHUB_STEP_SUMMARY"
           echo "[Download this build]($ARTIFACT_URL) — commit $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$RUNNER_OS" == macOS ]]; then
-            echo 'Extract the downloaded ZIP, open the DMG, and drag Browser into Applications. These test builds are ad-hoc signed, not Apple-notarized.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Extract the downloaded ZIP, open the DMG, and drag Untitled Browser into Applications. These test builds are ad-hoc signed, not Apple-notarized.' >> "$GITHUB_STEP_SUMMARY"
           fi

@@ -38,7 +38,10 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(64 * 1024, 1024 * 1024, f)
 }
 pub(crate) use flex::*;
-pub use geometry::{node_rects, position_control_caret, HitRegions};
+pub use geometry::{
+    node_rects, offset_fixed_boxes, position_control_caret, translate_layout_subtree,
+    viewport_fixed_paths, HitRegions,
+};
 pub(crate) use grid::*;
 pub(crate) use inline::*;
 pub(crate) use intrinsic::*;
@@ -586,6 +589,58 @@ mod tests {
     }
 
     #[test]
+    fn inline_block_with_block_children_stays_beside_icon_button() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let field = doc.append_element(body, "div");
+        let label = doc.append_element(field, "label");
+        let button = doc.append_element(body, "button");
+        let icon = doc.append_element(button, "i");
+        doc.append_child(icon, dom::NodeData::Text("Search".into()));
+        let styles = HashMap::from([
+            (body, block_style(true)),
+            (field, inline_block(394., 44.)),
+            (label, block_style(true)),
+            (
+                button,
+                style::ComputedStyle {
+                    display: style::Display::InlineBlock,
+                    padding: style::Edges::all(8.),
+                    box_sizing: style::BoxSizing::BorderBox,
+                    min_height: Some(style::SizeConstraint::Px(44.)),
+                    ..Default::default()
+                },
+            ),
+            (icon, inline_block(22., 22.)),
+        ]);
+        let root = layout_document(&doc, &styles, 450., 600., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&root, button);
+        assert_eq!((rect.x, rect.y), (394., 0.));
+        assert_eq!((rect.width, rect.height), (38., 44.));
+    }
+
+    #[test]
+    fn border_box_constraints_include_padding_on_both_axes() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let styles = HashMap::from([(
+            body,
+            style::ComputedStyle {
+                display_block: true,
+                padding: style::Edges::all(5.),
+                box_sizing: style::BoxSizing::BorderBox,
+                min_width: Some(style::SizeConstraint::Px(80.)),
+                max_height: Some(style::SizeConstraint::Px(60.)),
+                width: Some(20.),
+                height: Some(120.),
+                ..Default::default()
+            },
+        )]);
+        let root = layout_document(&doc, &styles, 450., 600., &Stub, &HashMap::new(), None);
+        let rect = rect_of(&root, body);
+        assert_eq!((rect.width, rect.height), (80., 60.));
+    }
+    #[test]
     fn collapsed_space_before_inline_block_is_measured_and_wraps() {
         for (text, width, expected_x) in [("a", 100., 12.), ("a   ", 100., 24.), ("a ", 33., 0.)] {
             let mut doc = dom::Document::new();
@@ -1056,6 +1111,43 @@ mod tests {
         );
         // The wrapper grew to contain both float rows (2 × 50).
         assert!(wb.height >= 100.0 - 0.01, "wrapper height = {}", wb.height);
+    }
+
+    #[test]
+    fn paragraph_lines_expand_after_a_sibling_float() {
+        for side in [style::Float::Left, style::Float::Right] {
+            let mut doc = dom::Document::new();
+            let body = doc.append_element(doc.root(), "body");
+            let image = doc.append_element(body, "div");
+            let para = doc.append_element(body, "p");
+            doc.append_child(para, dom::NodeData::Text("abc abc abc abc abc abc".into()));
+            let styles = HashMap::from([
+                (body, block_style(true)),
+                (image, floated(60., 24., side)),
+                (
+                    para,
+                    style::ComputedStyle {
+                        font_size: 16.,
+                        ..block_style(true)
+                    },
+                ),
+            ]);
+            let root = layout_document(&doc, &styles, 120., 600., &Stub, &HashMap::new(), None);
+            let p = find_box(&root, &|b| b.node == Some(para)).unwrap();
+            assert_eq!(p.dimensions.content.width, 120.);
+            let lines = &p.children;
+            assert!(lines.len() >= 3);
+            for line in &lines[..2] {
+                let r = line.dimensions.content;
+                if side == style::Float::Left {
+                    assert!(r.x >= 60.);
+                } else {
+                    assert!(r.x + r.width <= 60.);
+                }
+            }
+            assert_eq!(lines[2].dimensions.content.x, 0.);
+            assert!(lines[2].dimensions.content.width > 60.);
+        }
     }
 
     #[test]
@@ -3758,6 +3850,60 @@ mod tests {
     }
 
     #[test]
+    fn grid_item_caps_inline_picture_after_an_anonymous_block() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        let item = doc.append_element(grid, "div");
+        let spacer = doc.append_element(item, "div");
+        let picture = doc.append_element(item, "picture");
+        let img = doc.append_element(picture, "img");
+        let styles = HashMap::from([
+            (
+                grid,
+                style::ComputedStyle {
+                    display: style::Display::Grid,
+                    align_items: style::AlignItems::Center,
+                    ..Default::default()
+                },
+            ),
+            (
+                item,
+                style::ComputedStyle {
+                    max_height: Some(style::SizeConstraint::Px(120.)),
+                    ..block_style(true)
+                },
+            ),
+            (spacer, block_style(true)),
+            (picture, block_style(false)),
+            (
+                img,
+                style::ComputedStyle {
+                    max_width: Some(style::SizeConstraint::Pct(1.)),
+                    max_height: Some(style::SizeConstraint::Pct(1.)),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        for (width, expected) in [(800., (300., 120.)), (200., (200., 80.))] {
+            let root = layout_document(
+                &doc,
+                &styles,
+                width,
+                600.,
+                &Stub,
+                &HashMap::from([(img, (1000., 400.))]),
+                None,
+            );
+            let r = rect_of(&root, img);
+            assert!(
+                (r.width - expected.0).abs() < 0.01 && (r.height - expected.1).abs() < 0.01,
+                "{r:?}"
+            );
+            assert!(rect_of(&root, item).height <= 120.);
+        }
+    }
+
+    #[test]
     fn inline_image_advances_the_line() {
         // body > p > [ "ab", img(20x10), "cd" ]: the image is atomic inline, to the right of "ab".
         let mut doc = dom::Document::new();
@@ -3802,6 +3948,44 @@ mod tests {
         let intrinsic: HashMap<dom::NodeId, (f32, f32)> = HashMap::new();
         let root_box = layout_document(&doc, &styles, 800.0, 600.0, &Stub, &intrinsic, None);
         assert!(find_box(&root_box, &|x| matches!(x.content, BoxContent::Image(_))).is_none());
+    }
+
+    #[test]
+    fn column_measures_wrapped_text_at_its_stretched_width() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let message = doc.append_element(body, "div");
+        let paragraph = doc.append_element(message, "p");
+        doc.append_child(
+            paragraph,
+            dom::NodeData::Text("one two three four five six seven eight".into()),
+        );
+        let actions = doc.append_element(body, "div");
+        let styles = HashMap::from([
+            (
+                body,
+                style::ComputedStyle {
+                    display: style::Display::Flex,
+                    flex_direction: style::FlexDirection::Column,
+                    width: Some(120.),
+                    ..Default::default()
+                },
+            ),
+            (
+                message,
+                style::ComputedStyle {
+                    padding: style::Edges::all(10.),
+                    ..block_style(true)
+                },
+            ),
+            (paragraph, block_style(true)),
+            (actions, block_style(true)),
+        ]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let p = rect_of(&root, paragraph);
+        assert_eq!(p.width, 100.);
+        assert!(p.height > 30.);
+        assert!(rect_of(&root, actions).y >= p.y + p.height + 10.);
     }
 
     #[test]

@@ -109,7 +109,7 @@ pub(crate) fn translate_scroll_descendants(
 ) -> bool {
     if b.node == Some(node) {
         for child in &mut b.children {
-            translate_layout_subtree(child, dx, dy);
+            layout::translate_layout_subtree(child, dx, dy);
         }
         return true;
     }
@@ -119,22 +119,6 @@ pub(crate) fn translate_scroll_descendants(
         }
     }
     false
-}
-
-fn translate_layout_subtree(b: &mut layout::LayoutBox, dx: f32, dy: f32) {
-    b.dimensions.content.x += dx;
-    b.dimensions.content.y += dy;
-    if let Some(grid) = &mut b.grid_geometry {
-        for x in &mut grid.column_lines {
-            *x += dx;
-        }
-        for y in &mut grid.row_lines {
-            *y += dy;
-        }
-    }
-    for child in &mut b.children {
-        translate_layout_subtree(child, dx, dy);
-    }
 }
 
 /// Collect the descendant `<option>` ids of a `<select>` depth-first (including those nested in

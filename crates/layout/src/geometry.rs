@@ -293,3 +293,67 @@ impl HitRegions {
         })
     }
 }
+
+/// Move a laid-out subtree, keeping its grid line coordinates in sync.
+pub fn translate_layout_subtree(b: &mut LayoutBox, dx: f32, dy: f32) {
+    b.dimensions.content.x += dx;
+    b.dimensions.content.y += dy;
+    if let Some(grid) = &mut b.grid_geometry {
+        for x in &mut grid.column_lines {
+            *x += dx;
+        }
+        for y in &mut grid.row_lines {
+            *y += dy;
+        }
+    }
+    for child in &mut b.children {
+        translate_layout_subtree(child, dx, dy);
+    }
+}
+
+/// Cache child indices once per layout. Scrolling only changes coordinates, so
+/// the paths stay valid until the entire tree is replaced.
+pub fn viewport_fixed_paths(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> Vec<Vec<usize>> {
+    fn visit(
+        b: &LayoutBox,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        path: &mut Vec<usize>,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        if b.node
+            .and_then(|id| styles.get(&id))
+            .is_some_and(|s| s.position == style::Position::Fixed)
+        {
+            out.push(path.clone());
+            return;
+        }
+        for (i, child) in b.children.iter().enumerate() {
+            path.push(i);
+            visit(child, styles, path, out);
+            path.pop();
+        }
+    }
+    let mut paths = Vec::new();
+    if styles
+        .values()
+        .any(|s| s.position == style::Position::Fixed)
+    {
+        visit(root, styles, &mut Vec::new(), &mut paths);
+    }
+    paths
+}
+
+/// Adjust outermost fixed boxes for a change in viewport offset. Paths must come
+/// from the same layout tree, before any structural changes.
+pub fn offset_fixed_boxes(root: &mut LayoutBox, paths: &[Vec<usize>], dy: f32) {
+    for path in paths {
+        let mut node = &mut *root;
+        for &index in path {
+            node = &mut node.children[index];
+        }
+        translate_layout_subtree(node, 0., dy);
+    }
+}

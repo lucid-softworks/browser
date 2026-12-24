@@ -493,8 +493,11 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
     sessions.lock().unwrap().map.insert(id.clone(), session);
 
     let returned_caps = obj(vec![
-        ("browserName", Json::Str("from-scratch-browser".to_string())),
-        ("browserVersion", Json::Str("0.1.0".to_string())),
+        ("browserName", Json::Str(browser_identity::NAME.to_string())),
+        (
+            "browserVersion",
+            Json::Str(browser_identity::VERSION.to_string()),
+        ),
         ("platformName", Json::Str(std::env::consts::OS.to_string())),
         (
             "acceptInsecureCerts",

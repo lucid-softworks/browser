@@ -14,4 +14,4 @@ name = "engine"
 git_tag_enable = true
 changelog_update = true
 changelog_path = "CHANGELOG.md"
-changelog_include = ["css", "dom", "browser-desktop", "ffi", "html", "js", "layout", "net", "paint", "style", "webdriver", "wurl"]
+changelog_include = ["browser-identity", "css", "dom", "browser-desktop", "ffi", "html", "js", "layout", "net", "paint", "style", "webdriver", "wurl"]
