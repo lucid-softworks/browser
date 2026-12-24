@@ -281,8 +281,8 @@ pub struct LayoutBox {
     pub node: Option<dom::NodeId>,
     pub style: PaintStyle,
     pub children: Vec<LayoutBox>,
-    /// A fixed descendant can paint outside this box, even across viewport scrolls.
-    pub has_fixed_descendant: bool,
+    /// An absolute or fixed descendant can paint outside this box, even across viewport scrolls.
+    pub has_out_of_flow_descendant: bool,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
     /// The CSSOM *used* values of the inset properties `[top, right, bottom, left]` (px), filled in
@@ -307,7 +307,7 @@ impl LayoutBox {
             node,
             style,
             children: Vec::new(),
-            has_fixed_descendant: false,
+            has_out_of_flow_descendant: false,
             children_collapse_through: false,
             used_insets: None,
             used_margins: None,

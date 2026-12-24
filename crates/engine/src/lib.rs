@@ -2565,6 +2565,23 @@ mod tests {
     }
 
     #[test]
+    fn absolute_controls_paint_through_offscreen_wrappers() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}header,main{height:100vh}
+            header{background:gray}aside{position:absolute;left:20px;bottom:20px;width:80px;height:40px;background:lime}</style>
+            <header></header><main><div><div><aside></aside></div></div></main>"#,
+            "browser-absolute-offscreen.html",
+            320,
+            240,
+        );
+        assert_eq!(px_at(&e, 40, 200), (0, 255, 0));
+        e.scroll_by(100.);
+        e.render();
+        assert_eq!(px_at(&e, 40, 100), (0, 255, 0));
+        assert_ne!(px_at(&e, 40, 200), (0, 255, 0));
+    }
+
+    #[test]
     fn fixed_background_paints_through_offscreen_wrappers() {
         let mut e = load_rendered(
             r#"<!doctype html><style>body{margin:0}header,main{height:100vh}

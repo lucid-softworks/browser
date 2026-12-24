@@ -349,9 +349,9 @@ pub(crate) fn paint_box_opacity(
 
     // Cull the whole offscreen subtree — don't even recurse — so a long page (e.g. browserscore's
     // 14M-px DOM with every <details> open) doesn't walk thousands of off-viewport boxes per frame.
-    // A fixed descendant can still intersect the viewport. Selection also
+    // An absolute or fixed descendant can still intersect the viewport. Selection also
     // requires visiting every text run to preserve global run indices.
-    if offscreen && !b.has_fixed_descendant && sel_ranges.is_empty() {
+    if offscreen && !b.has_out_of_flow_descendant && sel_ranges.is_empty() {
         return;
     }
 
