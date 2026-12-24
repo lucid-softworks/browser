@@ -1567,11 +1567,14 @@ mod tests {
     }
 
     #[test]
-    fn cyclic_var_does_not_hang() {
-        let sheet = css::parse(":root { --a: var(--b); --b: var(--a) } p { color: var(--a) }");
-        let doc = html::parse(r#"<html><body><p>t</p></body></html>"#);
-        // Should terminate (depth cap) and simply not set a color.
-        let _ = cascade(&doc, &[sheet]);
+    fn cyclic_vars_use_fallback_outside_the_cycle() {
+        let sheet = css::parse("p { --a: var(--b, 3px); --b: var(--a, 7px); --size: var(--size, 8px); --alias: var(--a, 24px); width: calc(var(--size, 1rem) + 4px); height: var(--alias); margin-left: var(--a, 19px); color:var(--b) }");
+        let doc = html::parse("<html><body><p>t</p></body></html>");
+        let map = cascade(&doc, &[sheet]);
+        let p = elem(&doc, |e| e.tag == "p");
+        assert_eq!(map[&p].width, Some(20.));
+        assert_eq!(map[&p].height, Some(24.));
+        assert_eq!(map[&p].margin.left, 19.);
     }
 
     #[test]
