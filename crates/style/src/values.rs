@@ -407,6 +407,8 @@ pub struct ComputedStyle {
     pub width_pct: Option<f32>,
     /// `height` as a fraction; resolved against the containing block's (definite) content height.
     pub height_pct: Option<f32>,
+    /// Pixel term of a percentage-based calc() height.
+    pub height_pct_offset: f32,
     /// Whether CSS explicitly supplied each size, including `auto`. Replaced elements use this to
     /// distinguish CSS `height:auto` from a missing declaration that may use the HTML attribute.
     pub width_authored: bool,

@@ -867,6 +867,7 @@ pub(crate) fn compute_element_style<'a>(
         aspect_ratio: None,
         aspect_ratio_auto: false,
         height_pct: None,
+        height_pct_offset: 0.,
         height: None,
         width_authored: false,
         height_authored: false,

@@ -195,9 +195,10 @@ pub(crate) fn layout_block(
         let cs = style_of(boxx, styles)?;
         let fraction = cs.height_pct?;
         if containing.height > 0. {
-            Some(fraction * containing.height)
+            Some((fraction * containing.height + cs.height_pct_offset).max(0.))
         } else if cs.display == style::Display::Table {
-            ctx.quirks_table_basis.map(|basis| fraction * basis)
+            ctx.quirks_table_basis
+                .map(|basis| (fraction * basis + cs.height_pct_offset).max(0.))
         } else {
             None
         }
@@ -778,7 +779,8 @@ pub(crate) fn size_iframe(
         } else {
             0.0
         };
-        boxx.dimensions.content.height = (containing.height * pct - edges).max(0.0);
+        boxx.dimensions.content.height =
+            (containing.height * pct + cs.height_pct_offset - edges).max(0.0);
     }
 }
 
@@ -1044,7 +1046,7 @@ pub(crate) fn layout_out_of_flow(
     let specified_h = deferred("height").or(cs.height).or_else(|| {
         cs.height_pct
             .filter(|_| cb.height > 0.0)
-            .map(|p| (cb.height * p).max(0.0))
+            .map(|p| (cb.height * p + cs.height_pct_offset).max(0.0))
     });
     let own_h_edges = padding.left + padding.right + border.left + border.right;
     let own_v_edges = padding.top + padding.bottom + border.top + border.bottom;

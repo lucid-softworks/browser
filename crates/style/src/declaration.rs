@@ -2332,12 +2332,16 @@ pub(crate) fn apply_declaration(
         }
         "height" => {
             style.height_authored = true;
-            style.height = parse_length_fs(val, style.font_size);
-            style.height_pct = if style.height.is_none() {
-                parse_percent(val).map(|p| p / 100.0)
+            // Percentage heights depend on the containing block, not the viewport width.
+            if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
+                style.height = None;
+                style.height_pct = Some(pct / 100.);
+                style.height_pct_offset = px;
             } else {
-                None
-            };
+                style.height_pct_offset = 0.;
+                style.height = parse_length_fs(val, style.font_size);
+                style.height_pct = parse_percent(val).map(|p| p / 100.);
+            }
         }
         "aspect-ratio" => {
             let v = val.trim().to_ascii_lowercase();
