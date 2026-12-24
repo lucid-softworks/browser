@@ -48,6 +48,7 @@ impl Default for ComputedStyle {
             z_index: None,
             width: None,
             width_pct: None,
+            width_pct_offset: 0.,
             aspect_ratio_set: false,
             aspect_ratio: None,
             aspect_ratio_auto: false,
@@ -207,6 +208,15 @@ pub(crate) fn rgba_str((r, g, b): (u8, u8, u8), a: u8) -> String {
 }
 
 impl ComputedStyle {
+    /// Resolve the specified width before box-sizing adjustments, using the
+    /// containing block as the basis for percentages and mixed lengths.
+    pub fn resolve_width(&self, basis: f32) -> Option<f32> {
+        self.width.or_else(|| {
+            self.width_pct
+                .map(|p| (basis * p + self.width_pct_offset).max(0.))
+        })
+    }
+
     /// Binary fallback for renderers without a variable font.
     pub fn is_bold(&self) -> bool {
         self.font_weight >= 600.

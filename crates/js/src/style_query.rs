@@ -139,10 +139,7 @@ pub(crate) fn resolve_facade_widths(
     avail_width: f32,
 ) {
     let content_w = if let Some(cs) = submap.get_mut(&id) {
-        match cs
-            .width
-            .or_else(|| cs.width_pct.map(|p| (avail_width * p).max(0.0)))
-        {
+        match cs.resolve_width(avail_width) {
             Some(w) => {
                 cs.width = Some(w);
                 (w - cs.padding.left - cs.padding.right - cs.border.left - cs.border.right).max(0.0)

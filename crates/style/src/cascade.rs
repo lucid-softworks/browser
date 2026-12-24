@@ -863,6 +863,7 @@ pub(crate) fn compute_element_style<'a>(
         // Box properties are not inherited: each element starts from initial values.
         width: None,
         width_pct: None,
+        width_pct_offset: 0.,
         aspect_ratio_set: false,
         aspect_ratio: None,
         aspect_ratio_auto: false,
@@ -1498,6 +1499,7 @@ pub(crate) fn cascade_pseudo(
     ps.border_color = element_style.color;
     ps.width = None;
     ps.width_pct = None;
+    ps.width_pct_offset = 0.;
     ps.height = None;
     ps.height_pct = None;
     ps.height_pct_offset = 0.;
@@ -1646,6 +1648,7 @@ pub fn compute_pseudo_style(
     ps.border_color = element_style.color;
     ps.width = None;
     ps.width_pct = None;
+    ps.width_pct_offset = 0.;
     ps.height = None;
     ps.height_pct = None;
     ps.height_pct_offset = 0.;
