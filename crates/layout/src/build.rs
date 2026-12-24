@@ -317,6 +317,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         is_button: false,
         is_single_line_input: false,
         is_video_poster: false,
+        image_fit: None,
         is_iframe: false,
         is_svg: false,
         auto_image_ratio: None,
@@ -695,6 +696,13 @@ pub(crate) fn build_replaced_or_control(
         }
         let mut bx = LayoutBox::new(BoxContent::Image(id), paint_style_of(cs), Some(id));
         bx.style.is_iframe = is_frame;
+        if is_img && !is_frame {
+            bx.style.image_fit = match cs.extra_properties.get("object-fit").map(String::as_str) {
+                Some("cover") => Some(ImageFit::Cover),
+                Some("contain") => Some(ImageFit::Contain),
+                _ => None,
+            };
+        }
         if el.tag.eq_ignore_ascii_case("img")
             && ((css_h.is_none() && cs.width_pct.is_some())
                 || (css_w.is_none() && cs.width_pct.is_none() && cs.height_pct.is_some()))

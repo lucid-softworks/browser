@@ -923,13 +923,31 @@ pub(crate) fn paint_box_opacity(
                     .or_else(|| svg_bitmaps.get(node))
                     .or_else(|| images.get(node).map(AsRef::as_ref))
                 {
-                    Some(img) if opacity >= 0.999 => fb.blit_rgba(dst, &img.rgba, img.w, img.h),
                     Some(img) => {
-                        let mut scaled = img.rgba.clone();
-                        for px in scaled.as_chunks_mut::<4>().0 {
-                            px[3] = scale_alpha(px[3], opacity);
+                        let saved = fb.clip;
+                        let mut target = dst;
+                        if let Some(fit) = b.style.image_fit.filter(|_| dst.w > 0 && dst.h > 0) {
+                            let fit = match fit {
+                                layout::ImageFit::Cover => style::BgSize::Cover,
+                                layout::ImageFit::Contain => style::BgSize::Contain,
+                            };
+                            let (w, h) = bg_tile_size(img, dst.w as u32, dst.h as u32, fit);
+                            target.w = w.round() as i32;
+                            target.h = h.round() as i32;
+                            target.x += (dst.w - target.w) / 2;
+                            target.y += (dst.h - target.h) / 2;
+                            fb.clip = Some(intersect_clip(saved, dst));
                         }
-                        fb.blit_rgba(dst, &scaled, img.w, img.h);
+                        if opacity >= 0.999 {
+                            fb.blit_rgba(target, &img.rgba, img.w, img.h);
+                        } else {
+                            let mut scaled = img.rgba.clone();
+                            for px in scaled.as_chunks_mut::<4>().0 {
+                                px[3] = scale_alpha(px[3], opacity);
+                            }
+                            fb.blit_rgba(target, &scaled, img.w, img.h);
+                        }
+                        fb.clip = saved;
                     }
                     None => {
                         let ph = Color {

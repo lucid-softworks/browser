@@ -1139,7 +1139,7 @@ pub(crate) fn layout_out_of_flow(
     // Percentage SVG and iframe viewports need the positioned containing block,
     // which was not known when the intrinsic fallback size was computed.
     size_replaced_viewport(boxx, cb, styles);
-    let (replaced_w, replaced_h) = (
+    let (mut replaced_w, mut replaced_h) = (
         boxx.dimensions.content.width,
         boxx.dimensions.content.height,
     );
@@ -1190,6 +1190,32 @@ pub(crate) fn layout_out_of_flow(
             height
         }
     });
+
+    // Resolve positioned image percentages against the padding box now that
+    // both axes are definite. Build-time image sizes are intrinsic fallbacks.
+    if matches!(boxx.content, BoxContent::Image(_))
+        && !boxx.style.is_iframe
+        && !boxx.style.is_svg
+        && !boxx.style.is_video_poster
+    {
+        if cs.width_pct.is_some() {
+            replaced_w = explicit_w.unwrap_or(replaced_w);
+        }
+        if cs.height_pct.is_some() {
+            replaced_h = explicit_h.unwrap_or(replaced_h);
+        }
+        if let Some(ratio) = boxx
+            .style
+            .auto_image_ratio
+            .filter(|v| v.is_finite() && *v > 0.)
+        {
+            if explicit_w.is_some() && explicit_h.is_none() {
+                replaced_h = replaced_w / ratio;
+            } else if explicit_h.is_some() && explicit_w.is_none() {
+                replaced_w = replaced_h * ratio;
+            }
+        }
+    }
 
     // Opposing definite insets give a non-replaced auto-height box
     // a definite height before percentage descendants are laid out.
