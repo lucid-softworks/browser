@@ -1015,7 +1015,7 @@ impl Engine {
                     .round()
                     .clamp(1.0, 8192.0) as u32;
                 if let Some(src) = self.bg_sources.get(&bg.url) {
-                    self.canvas_bg = Some(compose_background(src, vw, vh, &bg));
+                    self.canvas_bg = Some((pid, compose_background(src, vw, vh, &bg)));
                 }
             }
         }
@@ -1228,7 +1228,7 @@ impl Engine {
                 fb.clear(page_background(&cache.root, cache.root_scheme_dark));
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.
-                if let Some(bg) = &self.canvas_bg {
+                if let Some((_, bg)) = &self.canvas_bg {
                     let dst = Rect {
                         x: 0,
                         y: -(self.scroll_y.round() as i32),
@@ -1351,6 +1351,7 @@ impl Engine {
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,
                             &self.bg_bitmaps,
+                            self.canvas_bg.as_ref().map(|(id, _)| *id),
                             &sel_ranges,
                             &mut run_idx,
                             &sel_styles,
