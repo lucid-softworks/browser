@@ -175,11 +175,29 @@ pub(crate) fn intrinsic_width(
                     )
                 ) =>
                 {
-                    max_inline += intrinsic_width(child, styles, measurer);
+                    // Atomic inlines contribute at least their definite minimum border-box
+                    // size. Percentage minima have no definite basis during this pass.
+                    let mut width = intrinsic_width(child, styles, measurer);
+                    if let Some((cs, style::SizeConstraint::Px(min))) =
+                        style_of(child, styles).and_then(|cs| cs.min_width.map(|min| (cs, min)))
+                    {
+                        let d = &child.dimensions;
+                        let extra = if cs.box_sizing == style::BoxSizing::BorderBox {
+                            0.0
+                        } else {
+                            d.padding.left + d.padding.right + d.border.left + d.border.right
+                        };
+                        width = width.max(min + extra);
+                    }
+                    max_inline += width;
                 }
                 BoxContent::Inline => pending.push(&child.children),
                 BoxContent::Block | BoxContent::Anonymous => {
-                    max_block = max_block.max(intrinsic_width(child, styles, measurer));
+                    // Use specified margins here so a previous layout's resolved auto
+                    // margins do not feed back into the next intrinsic measurement.
+                    let margins =
+                        style_of(child, styles).map_or(0.0, |s| s.margin.left + s.margin.right);
+                    max_block = max_block.max(intrinsic_width(child, styles, measurer) + margins);
                 }
                 _ => {}
             }

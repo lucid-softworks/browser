@@ -2083,6 +2083,21 @@ mod tests {
     }
 
     #[test]
+    fn flex_header_reserves_inline_button_minimum_width() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;display:flex}nav div{margin:0 -6px}
+            label{display:inline-flex;min-width:32px;border:1px solid;padding:2px}
+            nav label{box-sizing:border-box}i{width:10px;height:10px}
+            </style><body><nav><div><label><i></i></label></div></nav><aside><label><i></i></label></aside>"#,
+            "browser_header_minimum.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('nav,div,label,aside'),n=>n.getBoundingClientRect().width).join()"),"20,32,32,38,38");
+    }
+
+    #[test]
     fn button_centers_block_children_without_moving_absolute_decoration() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
