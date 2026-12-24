@@ -2333,6 +2333,22 @@ mod tests {
     }
 
     #[test]
+    fn svg_percentage_viewports_fit_block_and_flex_icons() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            span {display:inline-block;width:18px;height:18px;padding:7px}
+            #flex {display:inline-flex;align-items:center;width:20px;height:20px}
+            svg {display:block;width:100%;height:100%}
+            </style><span><svg id="first" viewBox="0 -960 960 960"></svg></span>
+            <span id="flex"><svg id="second" viewBox="0 -960 960 960"></svg></span>"#,
+            "browser_svg_percent_viewports.html",
+            640,
+            400,
+        );
+        assert_eq!(e.console_eval("[first,second].map(n=>{let r=n.getBoundingClientRect();return [r.width,r.height].join()}).join('|')"),"18,18|20,20");
+    }
+
+    #[test]
     fn synchronous_svg_geometry_tracks_live_dimensions() {
         let mut e = load_rendered(
             r#"<html><body>

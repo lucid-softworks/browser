@@ -769,13 +769,13 @@ fn layout_float_child(
     shift_subtree(child, fx - mb.x, fy - mb.y);
 }
 
-/// Resolve a child browsing context's percentage viewport dimensions against its container.
-pub(crate) fn size_iframe(
+/// Resolve percentage dimensions for nested SVG and iframe viewports.
+pub(crate) fn size_replaced_viewport(
     boxx: &mut LayoutBox,
     containing: Rect,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    if !boxx.style.is_iframe {
+    if !boxx.style.is_iframe && !boxx.style.is_svg {
         return;
     }
     let Some(cs) = style_of(boxx, styles) else {
@@ -806,7 +806,7 @@ fn layout_replaced_block(
     containing: Rect,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    size_iframe(boxx, containing, styles);
+    size_replaced_viewport(boxx, containing, styles);
     // Replaced blocks have a used width even when their CSS width is auto.
     resolve_block_margins(
         boxx,

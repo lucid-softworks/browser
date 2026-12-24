@@ -86,6 +86,7 @@ pub struct PaintStyle {
     pub is_button: bool,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
+    pub is_svg: bool,
     /// Draw an underline under text runs (`text-decoration: underline`).
     pub underline: bool,
     pub underline_style: style::UnderlineStyle,
@@ -175,6 +176,7 @@ impl Default for PaintStyle {
             quirks_body: false,
             is_button: false,
             is_iframe: false,
+            is_svg: false,
             underline: false,
             underline_style: Default::default(),
             line_through: false,

@@ -692,7 +692,7 @@ pub(crate) fn collect_inline_items(
                     width: cb_width,
                     height: cb_height,
                 };
-                crate::block::size_iframe(&mut child, containing, styles);
+                crate::block::size_replaced_viewport(&mut child, containing, styles);
                 if !child.style.is_iframe {
                     if let Some(cs) = style_of(&child, styles) {
                         let rect = &mut child.dimensions.content;
