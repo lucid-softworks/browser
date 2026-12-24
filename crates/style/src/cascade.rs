@@ -974,6 +974,7 @@ pub(crate) fn compute_element_style<'a>(
     // These CSSOM-only entries are non-inherited; `extra_properties` otherwise begins as the
     // inherited text-property set.
     for property in [
+        "text-overflow",
         "overflow-x",
         "overflow-y",
         "contain",

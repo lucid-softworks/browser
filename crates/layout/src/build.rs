@@ -317,6 +317,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         visited_link: cs.visited_link,
         display_block: cs.display_block,
         clips_overflow: cs.overflow_scrollport,
+        text_ellipsis: cs
+            .extra_properties
+            .get("text-overflow")
+            .is_some_and(|v| v == "ellipsis"),
         letter_spacing: cs.letter_spacing,
         line_height: cs.line_height,
         font_family: cs.font_family.as_deref().map(Box::from),
