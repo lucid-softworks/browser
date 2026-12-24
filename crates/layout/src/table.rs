@@ -469,7 +469,30 @@ pub(crate) fn layout_table(
         None if table_cs.width_pct.is_some() => avail.max(sum_min),
         None => sum_pref.min(avail),
     };
-    if target > sum_pref && sum_pref > 0.0 {
+    // When every column has a percentage, distribute the available width
+    // in that ratio, including any leftover space. Keep intrinsic sizing
+    // for mixed columns or when a minimum makes that split infeasible.
+    let mut percentages = vec![0.0f32; col_count];
+    for cell in &cells {
+        if cell.colspan != 1 {
+            continue;
+        }
+        if let Some(s) = style_of(&cell.boxx, styles) {
+            if s.width_pct_offset == 0.0 {
+                percentages[cell.col] = percentages[cell.col].max(s.width_pct.unwrap_or_default());
+            }
+        }
+    }
+    let total = percentages.iter().sum::<f32>();
+    if percentages
+        .iter()
+        .zip(&col_min)
+        .all(|(&pct, &min)| pct > 0.0 && target * (pct / total) >= min)
+    {
+        for (width, pct) in col_w.iter_mut().zip(percentages) {
+            *width = target * (pct / total);
+        }
+    } else if target > sum_pref && sum_pref > 0.0 {
         // Grow columns proportionally to fill the target width.
         let extra = target - sum_pref;
         for c in 0..col_count {
