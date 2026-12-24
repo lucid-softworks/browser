@@ -1104,6 +1104,18 @@ pub(crate) fn presentational_hints(
 ) -> Vec<(String, String)> {
     let tag = el.tag.to_ascii_lowercase();
     let mut out: Vec<(String, String)> = Vec::new();
+    // Ordinary hidden elements generate no box by default. Author display
+    // declarations can reveal them. The until-found state retains its box.
+    if matches!(
+        el.namespace.as_deref(),
+        None | Some("http://www.w3.org/1999/xhtml")
+    ) && el
+        .attrs
+        .get("hidden")
+        .is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
+    {
+        out.push(("display".into(), "none".into()));
+    }
     if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
         if let Some(value) = el.attrs.get("pointer-events") {
             out.push(("pointer-events".into(), value.clone()));

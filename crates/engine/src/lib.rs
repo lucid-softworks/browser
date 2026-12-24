@@ -3759,6 +3759,29 @@ mod tests {
     }
 
     #[test]
+    fn hidden_attribute_suppresses_layout_and_focus_unless_overridden() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>section {display:block}</style>
+            <body><a id="secret" href="/hidden" hidden>hidden</a>
+            <input id="picker" type="file" hidden="false">
+            <section id="shown" hidden tabindex="0">shown</section>
+            <div id="findable" hidden="UNTIL-FOUND">match</div></body>"#,
+            "browser_hidden_attr.html",
+            640,
+            480,
+        );
+        assert_eq!(e.console_eval("[secret,picker,shown,findable].map(n=>[getComputedStyle(n).display,n.getClientRects().length].join()).join('|')"), "none,0|none,0|block,1|block,1");
+        assert_eq!(
+            e.console_eval("shown.focus();secret.focus();document.activeElement.id"),
+            "shown"
+        );
+        assert_eq!(
+            e.console_eval("picker.hidden=false;picker.getClientRects().length"),
+            "1"
+        );
+    }
+
+    #[test]
     fn hidden_input_keeps_its_form_value_without_a_layout_box() {
         let mut e = load_rendered(
             r#"<form><input id="price" name="price" type="HiDdEn" value="42"
