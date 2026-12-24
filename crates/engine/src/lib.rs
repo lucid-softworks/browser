@@ -897,6 +897,28 @@ mod tests {
     }
 
     #[test]
+    fn positioned_flex_uses_height_resolved_from_insets_for_alignment() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            main {position:relative;height:280px}
+            section {position:absolute;top:0;bottom:0;display:flex;flex-direction:column;justify-content:center}
+            div {height:34px;width:100px}
+            aside {position:fixed;display:flex;top:10px;bottom:30px;align-items:center;padding:10px}
+            </style><main><section><div></div></section></main><aside><div></div></aside>"#,
+            "browser_inset_flex_alignment.html",
+            800,
+            400,
+        );
+        let tops =
+            "Array.from(document.querySelectorAll('div'), n=>n.getBoundingClientRect().top).join()";
+        assert_eq!(e.console_eval(tops), "123,173");
+        e.set_viewport(800, 600, 1.0);
+        e.render();
+        assert_eq!(e.console_eval(tops), "123,273");
+    }
+
+    #[test]
     fn positioned_auto_width_redistributes_space_after_max_width() {
         let mut e = load_rendered(
             r#"<style>div {position:fixed;left:0;right:0;margin:auto;max-width:300px;height:20px}
