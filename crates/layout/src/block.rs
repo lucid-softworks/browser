@@ -1210,7 +1210,7 @@ pub(crate) fn layout_out_of_flow(
     } else {
         match display {
             style::Display::Flex | style::Display::InlineFlex => {
-                layout_flex(boxx, child_ctx, styles, measurer)
+                layout_flex_with_height(boxx, child_ctx, styles, measurer, explicit_h)
             }
             style::Display::Grid | style::Display::InlineGrid => {
                 layout_grid(boxx, child_ctx, styles, measurer)
