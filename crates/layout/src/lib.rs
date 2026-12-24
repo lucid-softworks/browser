@@ -38,7 +38,10 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(64 * 1024, 1024 * 1024, f)
 }
 pub(crate) use flex::*;
-pub use geometry::{node_rects, position_control_caret, HitRegions};
+pub use geometry::{
+    node_rects, offset_fixed_boxes, position_control_caret, translate_layout_subtree,
+    viewport_fixed_paths, HitRegions,
+};
 pub(crate) use grid::*;
 pub(crate) use inline::*;
 pub(crate) use intrinsic::*;
