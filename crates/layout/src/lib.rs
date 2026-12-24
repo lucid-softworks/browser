@@ -71,6 +71,7 @@ pub fn layout_document(
     capture_table_spans(doc);
     let mut root = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
     let bx_ctx = BuildCtx {
+        measurer,
         styles,
         intrinsic_sizes,
         focused,
@@ -1092,6 +1093,31 @@ mod tests {
             "expected line advance 40, got {}",
             pbox.dimensions.content.height
         );
+    }
+
+    #[test]
+    fn ch_width_and_margins_use_the_actual_zero_advance() {
+        let mut doc = dom::Document::new();
+        let term = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            term,
+            "style",
+            "width:80ch;font-size:20px;margin:0 auto",
+        );
+        let item = doc.append_element(term, "span");
+        set_attr(
+            &mut doc,
+            item,
+            "style",
+            "display:inline-block;width:20ch;margin:0 1ch 0 7ch;height:24px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 1280., 900., &Stub, &HashMap::new(), None);
+        let r = rect_of(&root, term);
+        assert_eq!((r.x, r.width), (160., 960.));
+        let r = rect_of(&root, item);
+        assert_eq!((r.x, r.width), (244., 240.));
     }
 
     #[test]

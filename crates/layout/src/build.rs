@@ -391,6 +391,7 @@ pub(crate) fn edges_of(e: style::Edges) -> Edges {
 /// one reference keeps the recursive `build_box`/`build_children` stack frames small (deep DOM
 /// nesting recurses here), and gives the caret/checkbox code access to the focused node id.
 pub(crate) struct BuildCtx<'a> {
+    pub(crate) measurer: &'a dyn TextMeasurer,
     pub(crate) styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
     pub(crate) intrinsic_sizes: &'a HashMap<dom::NodeId, (f32, f32)>,
     pub(crate) focused: Option<dom::NodeId>,
@@ -1118,6 +1119,25 @@ pub(crate) fn build_box(
             bx.dimensions.margin = edges_of(cs.margin);
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
+            if cs.width_ch.is_some() || cs.margin_ch != [0.; 4] {
+                let advance = bx_ctx.measurer.text_width(
+                    "0",
+                    cs.font_size,
+                    cs.font_weight,
+                    cs.font_family.as_deref(),
+                );
+                let ch = if advance > 0. {
+                    advance
+                } else {
+                    cs.font_size * 0.5
+                };
+                bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
+                let [t, r, b, l] = cs.margin_ch;
+                bx.dimensions.margin.top += t * ch;
+                bx.dimensions.margin.right += r * ch;
+                bx.dimensions.margin.bottom += b * ch;
+                bx.dimensions.margin.left += l * ch;
+            }
             if block_in_inline {
                 // This synthetic block only hosts the inline's block children.
                 // Vertical inline padding does not advance normal flow.

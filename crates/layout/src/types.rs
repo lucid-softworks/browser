@@ -305,6 +305,8 @@ pub struct LayoutBox {
     /// Used (resolved) margins `[top, right, bottom, left]` in px once `auto` is resolved, so
     /// `getComputedStyle` can report the used value of a `margin: auto` block. `None` until laid out.
     pub used_margins: Option<[f32; 4]>,
+    /// Width in CSS pixels for an explicit ch length.
+    pub measured_ch_width: Option<f32>,
     /// Resolved grid line positions for grid containers, used by abspos grid children.
     pub grid_geometry: Option<GridGeometry>,
     /// Keep generated boxes out of DOM geometry while retaining their computed style.
@@ -330,6 +332,7 @@ impl LayoutBox {
             textarea_grid: None,
             used_insets: None,
             used_margins: None,
+            measured_ch_width: None,
             grid_geometry: None,
             generated_pseudo: None,
         }

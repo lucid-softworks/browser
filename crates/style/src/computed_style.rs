@@ -49,6 +49,8 @@ impl Default for ComputedStyle {
             width: None,
             width_pct: None,
             width_pct_offset: 0.,
+            width_ch: None,
+            margin_ch: [0.; 4],
             aspect_ratio_set: false,
             aspect_ratio: None,
             aspect_ratio_auto: false,
