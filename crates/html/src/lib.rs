@@ -1,7 +1,7 @@
 //! Hand-written HTML parsing (Phase 2): a tokenizer plus a forgiving tree builder that
 //! populates an arena [`dom::Document`].
 //!
-//! This is intentionally a pragmatic subset of the HTML5 spec. We do not implement the
+//! This is intentionally a pragmatic subset of the HTML5 spec. We do not implement the full
 //! adoption agency algorithm or `<table>`/`<select>` foster-parenting. We *do* implement a
 //! small set of **insertion modes** so the final tree always has the
 //! `Document → html → [head, body]` skeleton, exactly like a real browser: `document.body`
@@ -1057,6 +1057,60 @@ impl<'a> Parser<'a> {
             )
     }
 
+    /// The simple adoption agency case where the current paragraph is the direct
+    /// child of a misnested formatting element. Move the paragraph after that
+    /// element and wrap its existing contents in a clone. Subsequent text stays
+    /// inside the paragraph, outside the formatting that just ended.
+    fn adopt_paragraph(&mut self, idx: usize) -> bool {
+        if self.open.len() != idx + 2 {
+            return false;
+        }
+        let formatting = self.open[idx];
+        let paragraph = self.open[idx + 1];
+        let NodeData::Element(el) = &self.doc.get(formatting).data else {
+            return false;
+        };
+        if el.namespace.is_some()
+            || !matches!(
+                el.tag.as_str(),
+                "a" | "b"
+                    | "big"
+                    | "code"
+                    | "em"
+                    | "font"
+                    | "i"
+                    | "nobr"
+                    | "s"
+                    | "small"
+                    | "strike"
+                    | "strong"
+                    | "tt"
+                    | "u"
+            )
+            || self.tag_of(paragraph) != "p"
+            || self.doc.get(formatting).children.last() != Some(&paragraph)
+        {
+            return false;
+        }
+        let Some(parent) = self.doc.get(formatting).parent else {
+            return false;
+        };
+        // The open paragraph is the last child, since insertion is append-only.
+        let copy = el.clone();
+        self.doc.get_mut(formatting).children.pop();
+        self.doc.get_mut(parent).children.push(paragraph);
+        self.doc.get_mut(paragraph).parent = Some(parent);
+
+        let contents = std::mem::take(&mut self.doc.get_mut(paragraph).children);
+        let wrapper = self.doc.append_child(paragraph, NodeData::Element(copy));
+        for &child in &contents {
+            self.doc.get_mut(child).parent = Some(wrapper);
+        }
+        self.doc.get_mut(wrapper).children = contents;
+        self.open.remove(idx);
+        true
+    }
+
     fn parse_end_tag(&mut self) {
         // cursor on '<', next is '/'
         self.pos += 2;
@@ -1146,7 +1200,7 @@ impl<'a> Parser<'a> {
                 .and_then(|b| self.open.iter().rposition(|&id| id == b))
                 .map(|i| i + 1)
                 .unwrap_or(0);
-            if idx >= floor {
+            if idx >= floor && !self.adopt_paragraph(idx) {
                 // Pop everything above it, plus the match itself.
                 self.open.truncate(idx);
             }
@@ -1924,6 +1978,45 @@ mod tests {
             assert!(tables.into_iter().all(|id| tag_of(&doc, id) == "table"));
             assert_eq!(tag_of(&doc, body[1]), "p");
         }
+    }
+
+    #[test]
+    fn closing_formatting_across_a_paragraph_keeps_the_paragraph_open() {
+        let doc = parse("<b>before<font size=6><p align=center>B</font>old</b> plain</p>after");
+        let body = body_of(&doc);
+        let [original, paragraph, tail] = children(&doc, body)[..] else {
+            panic!("expected paragraph to follow the original bold element")
+        };
+        assert_eq!(text_of(&doc, children(&doc, original)[0]), Some("before"));
+        assert_eq!(tag_of(&doc, paragraph), "p");
+        assert_eq!(text_of(&doc, tail), Some("after"));
+        let [bold, plain] = children(&doc, paragraph)[..] else {
+            panic!("expected bold and plain runs")
+        };
+        assert_eq!(tag_of(&doc, bold), "b");
+        assert_eq!(text_of(&doc, plain), Some(" plain"));
+        let [font, rest] = children(&doc, bold)[..] else {
+            panic!("expected font and trailing bold text")
+        };
+        assert!(
+            matches!(&doc.get(font).data, NodeData::Element(el) if el.tag == "font" && el.attrs.get("size").is_some_and(|v|v=="6"))
+        );
+        assert_eq!(text_of(&doc, children(&doc, font)[0]), Some("B"));
+        assert_eq!(text_of(&doc, rest), Some("old"));
+        for i in 0..doc.len() {
+            let parent = NodeId(i);
+            for &child in &doc.get(parent).children {
+                assert_eq!(doc.get(child).parent, Some(parent));
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_container_end_tag_still_closes_its_paragraph() {
+        let doc = parse("<div><p>inside</div>outside");
+        let body = children(&doc, body_of(&doc));
+        assert_eq!(tag_of(&doc, children(&doc, body[0])[0]), "p");
+        assert_eq!(text_of(&doc, body[1]), Some("outside"));
     }
 
     #[test]
