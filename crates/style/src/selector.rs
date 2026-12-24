@@ -115,6 +115,7 @@ pub(crate) enum Pseudo {
     /// with `<arg>-`. The argument is stored lowercased.
     Lang(String),
     // Functional
+    Has(Vec<ComplexSelector>),
     Not(Vec<ComplexSelector>),
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
@@ -1052,6 +1053,24 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "nth-last-child" => Pseudo::NthLastChild(parse_nth(arg?)?),
         "nth-of-type" => Pseudo::NthOfType(parse_nth(arg?)?),
         "nth-last-of-type" => Pseudo::NthLastOfType(parse_nth(arg?)?),
+        "has" => {
+            let mut list = Vec::new();
+            let mut spec = Spec::default();
+            for piece in split_selector_list(arg?) {
+                if piece.trim().is_empty() {
+                    return None;
+                }
+                // A universal anchor contributes no specificity. The parser supplies
+                // the implicit descendant combinator or consumes an explicit >, +, ~.
+                let relative = parse_complex(&format!("* {piece}"))?;
+                if relative.parts.len() < 2 || invalid_relative(&relative) {
+                    return None;
+                }
+                spec = spec.max_with(unpack_spec(relative.specificity));
+                list.push(relative);
+            }
+            return Some((Pseudo::Has(list), spec));
+        }
         "not" => {
             let list = parse_selector_list(arg?)?;
             let s = list.iter().fold(Spec::default(), |acc, c| {
@@ -1265,6 +1284,67 @@ pub fn element_matches(doc: &dom::Document, id: dom::NodeId, selectors: &str) ->
         }
     }
     Some(matched)
+}
+
+fn invalid_relative(selector: &ComplexSelector) -> bool {
+    selector.pseudo_element.is_some()
+        || selector.parts.iter().any(|(_, c)| {
+            c.pseudos.iter().any(|p| match p {
+                Pseudo::Has(_) => true,
+                Pseudo::Is(list) | Pseudo::Where(list) | Pseudo::Not(list) => {
+                    list.iter().any(invalid_relative)
+                }
+                _ => false,
+            })
+        })
+}
+
+/// Walk forward from the :has() anchor so no step can match outside its scope.
+/// Parts are stored in reverse source order, with the anchor last.
+fn relative_matches(
+    doc: &dom::Document,
+    anchor: dom::NodeId,
+    parts: &[(Combinator, Compound)],
+) -> bool {
+    let Some(((comb, _), rest)) = parts.split_last() else {
+        return false;
+    };
+    let Some((_, next)) = rest.last() else {
+        return true;
+    };
+    let matches = |id| compound_matches(doc, id, next) && relative_matches(doc, id, rest);
+    match comb {
+        Combinator::Child => doc.get(anchor).children.iter().copied().any(matches),
+        Combinator::Descendant => {
+            let mut stack = doc.get(anchor).children.clone();
+            while let Some(id) = stack.pop() {
+                if matches(id) {
+                    return true;
+                }
+                stack.extend(doc.get(id).children.iter().copied());
+            }
+            false
+        }
+        Combinator::NextSibling | Combinator::SubsequentSibling => {
+            let Some(parent) = parent_of(doc, anchor) else {
+                return false;
+            };
+            let mut siblings = doc
+                .get(parent)
+                .children
+                .iter()
+                .copied()
+                .skip_while(|&id| id != anchor)
+                .skip(1)
+                .filter(|&id| el_of(doc, id).is_some());
+            if *comb == Combinator::NextSibling {
+                siblings.next().is_some_and(matches)
+            } else {
+                siblings.any(matches)
+            }
+        }
+        Combinator::Subject => false,
+    }
 }
 
 /// Match a full complex selector against node `id` (right-to-left with backtracking).
@@ -1531,6 +1611,7 @@ pub(crate) fn pseudo_matches(
                 l == *want || l.starts_with(&format!("{want}-"))
             })
             .unwrap_or(false),
+        Pseudo::Has(list) => list.iter().any(|s| relative_matches(doc, id, &s.parts)),
         Pseudo::Not(list) => !list.iter().any(|s| complex_matches(doc, id, s)),
         Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| complex_matches(doc, id, s)),
         Pseudo::NeverMatch => false,
