@@ -176,6 +176,7 @@ fn extract_top_level_at_rules(
                     body_end
                 };
             }
+            '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
             '{' => pos = scan_balanced_block_end(bytes, pos + 1, end).saturating_add(1),
@@ -763,6 +764,7 @@ fn scan_to_decl_or_block(bytes: &[char], mut pos: usize, end: usize) -> usize {
             ';' | '{' | '}' => return pos,
             '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
             '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
             _ => pos += 1,
@@ -1030,6 +1032,7 @@ fn scan_to_block_or_semi(bytes: &[char], mut pos: usize, end: usize) -> usize {
             '{' | ';' | '}' => return pos,
             '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
             '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
             _ => pos += 1,
@@ -1058,6 +1061,7 @@ fn scan_balanced_block_end(bytes: &[char], mut pos: usize, end: usize) -> usize 
             }
             '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
             '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
             _ => pos += 1,
@@ -1072,7 +1076,9 @@ fn skip_balanced(bytes: &[char], mut pos: usize, end: usize, open: char, close: 
     let mut depth = 0usize;
     while pos < end {
         let c = bytes[pos];
-        if c == open {
+        if c == '\\' {
+            pos = (pos + 2).min(end);
+        } else if c == open {
             depth += 1;
             pos += 1;
         } else if c == close {
@@ -1250,6 +1256,29 @@ fn strip_comments(css: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_delimiters_do_not_swallow_later_utility_rules() {
+        let selector = r".bg-\[url\(\'data\:image\/svg\+xml\;x\,y\'\)\]";
+        let sheet = parse(&format!(
+            "@layer utilities {{ {selector} {{color:blue}} .text-white {{color:white}} }} .after {{display:flex}}"
+        ));
+        assert_eq!(sheet.rules.len(), 3);
+        assert_eq!(sheet.rules[0].selectors, [selector]);
+        assert_eq!(sheet.rules[1].selectors, [".text-white"]);
+        assert_eq!(sheet.rules[2].selectors, [".after"]);
+    }
+
+    #[test]
+    fn escaped_punctuation_survives_balanced_and_nested_selectors() {
+        let sheet = parse(
+            r".outer { &.x\;y { color:red } } :is(.a\), .b) { width: 2px } .x\{y { height: 4px }",
+        );
+        assert_eq!(sheet.rules.len(), 3);
+        assert_eq!(sheet.rules[0].selectors, [r".outer.x\;y"]);
+        assert_eq!(sheet.rules[1].selectors, [r":is(.a\), .b)"]);
+        assert_eq!(sheet.rules[2].selectors, [r".x\{y"]);
+    }
 
     #[test]
     fn empty_parse_has_no_rules() {
