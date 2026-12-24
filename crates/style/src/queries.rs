@@ -15,7 +15,16 @@ pub(crate) fn media_applies(media: Option<&str>) -> bool {
         return true;
     }
     // A comma-separated media query list matches if ANY component matches.
-    query.split(',').any(media_component_matches)
+    // Commas inside min(), max() and clamp() belong to the length.
+    let mut rest = query;
+    loop {
+        let (component, next) = split_first_comma(rest);
+        if media_component_matches(component) {
+            return true;
+        }
+        let Some(next) = next else { return false };
+        rest = next;
+    }
 }
 
 pub(crate) fn media_component_matches(component: &str) -> bool {
@@ -254,6 +263,9 @@ pub(crate) fn container_feature_matches(inner: &str) -> bool {
 /// Parse a media-query length to px. Supports `px`, `rem`/`em` (×16), bare numbers (px).
 pub(crate) fn length_px(value: &str) -> Option<f32> {
     let v = value.trim().to_ascii_lowercase();
+    if has_math_func(&v) && !v.contains('%') {
+        return eval_length(&v, 16.);
+    }
     if let Some(n) = v.strip_suffix("px") {
         n.trim().parse::<f32>().ok()
     } else if let Some(n) = v.strip_suffix("rem") {
