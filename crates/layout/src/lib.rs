@@ -5497,6 +5497,50 @@ mod tests {
     }
 
     #[test]
+    fn percentage_table_columns_share_space_despite_different_text_lengths() {
+        for (percentages, expected) in [
+            ([30, 30, 30], [100., 100., 100.]),
+            ([20, 30, 50], [60., 90., 150.]),
+        ] {
+            let mut doc = dom::Document::new();
+            let table = doc.append_element(doc.root(), "table");
+            set_attr(
+                &mut doc,
+                table,
+                "style",
+                if percentages[0] == 30 {
+                    "border-spacing:2px"
+                } else {
+                    "width:100%;border-spacing:2px"
+                },
+            );
+            let row = doc.append_element(table, "tr");
+            let mut cells = Vec::new();
+            for (pct, txt) in
+                percentages
+                    .into_iter()
+                    .zip(["a much longer line of text with enough words to fill all the available space in the table", "two", "three"])
+            {
+                let cell = doc.append_element(row, "td");
+                set_attr(
+                    &mut doc,
+                    cell,
+                    "style",
+                    &format!("width:{pct}%;font-size:10px"),
+                );
+                doc.append_child(cell, dom::NodeData::Text(txt.into()));
+                cells.push(cell);
+            }
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 308., 600., &Stub, &HashMap::new(), None);
+            for (cell, width) in cells.into_iter().zip(expected) {
+                let actual = rect_of(&root, cell).width;
+                assert!((actual - width).abs() < 0.01, "{actual} vs {width}");
+            }
+        }
+    }
+
+    #[test]
     fn table_explicit_cell_width_sizes_column() {
         // A cell with an explicit width (what the `width="200"` presentational hint maps to) sizes
         // its column to that width.
