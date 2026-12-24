@@ -706,6 +706,38 @@ pub(crate) fn refresh_images(
     }
     let mut targets = Vec::new();
     walk(doc, doc.root(), base, &mut targets);
+    // Include explicitly constructed images, but leave inert DOM fragments
+    // alone. An image that was subsequently inserted is already in the walk.
+    let connected: std::collections::HashSet<_> = targets.iter().map(|t| t.0).collect();
+    for &id in doc.constructed_images.keys() {
+        if connected.contains(&id) {
+            continue;
+        }
+        let dom::NodeData::Element(el) = &doc.get(id).data else {
+            continue;
+        };
+        let Some(src) = el.attrs.get("src").map(|s| s.trim()) else {
+            continue;
+        };
+        if src.starts_with("data:") {
+            targets.push((id, src.to_owned(), false));
+        } else if let Some(url) = resolve_url(base, src) {
+            targets.push((id, url, false));
+        }
+    }
+    // Keep the page budget fixed and retain document order within a priority.
+    if targets.len() > MAX_IMAGES {
+        targets.sort_by_key(|(id, _, _)| {
+            let dom::NodeData::Element(el) = &doc.get(*id).data else {
+                return 1;
+            };
+            match el.attrs.get("fetchpriority") {
+                Some(p) if p.eq_ignore_ascii_case("high") => 0,
+                Some(p) if p.eq_ignore_ascii_case("low") => 2,
+                _ => 1,
+            }
+        });
+    }
     if targets.len() > MAX_IMAGES && sources.is_empty() {
         for (_, url, _) in targets.drain(MAX_IMAGES..) {
             console.push(format!(

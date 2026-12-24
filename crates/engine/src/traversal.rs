@@ -620,6 +620,7 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
         .collect();
     Some(js::LayoutSnapshot {
+        image_requests: Vec::new(),
         rects: rect_list,
         applied_scroll: HashMap::new(),
         naturals,

@@ -91,6 +91,8 @@ struct HostState {
     clock_origin: std::time::Instant,
     doc: SharedDoc,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
+    // Keep a detached image alive until its current request dispatches.
+    pending_image_wrappers: RefCell<HashMap<dom::NodeId, Value>>,
     console: RefCell<Vec<String>>,
     /// Host network fetcher (the same one the engine passes into `run_modules`). Called on the
     /// isolate's own worker thread by the `__fetch` native primitive that backs JS `fetch()`.
@@ -268,6 +270,7 @@ impl HostState {
         Rc::new(HostState {
             linked_css: RefCell::default(),
             node_wrappers: RefCell::new(HashMap::new()),
+            pending_image_wrappers: RefCell::new(HashMap::new()),
             clock_origin: std::time::Instant::now(),
             doc,
             console: RefCell::new(Vec::new()),
@@ -9353,6 +9356,43 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("3|5|0|0"));
+    }
+
+    #[test]
+    fn pending_image_keeps_its_event_target_alive_across_collection() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/");
+        let result = eval_source(
+            ctx,
+            r#"
+            (function () {
+                var probe = new Image();
+                probe.onerror = function () { globalThis.probeFailed = true; };
+                probe.src = "data:image/png;base64,bad";
+            })();
+        "#,
+            "image-probe",
+        );
+        assert_eq!(result.error, None);
+        ctx.collect_garbage_for_host();
+        let state = host_state(ctx);
+        let (id, _wrapper) = state
+            .pending_image_wrappers
+            .borrow_mut()
+            .drain()
+            .next()
+            .unwrap();
+        let result = eval_source(
+            ctx,
+            &format!("__finishImage({}); probeFailed", id.0),
+            "finish-image",
+        );
+        assert_eq!(result.value.as_deref(), Some("true"));
     }
 
     #[test]

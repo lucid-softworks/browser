@@ -5527,7 +5527,8 @@
         max: { type: "double", customGetter: true }, low: { type: "double", customGetter: true },
         high: { type: "double", customGetter: true }, optimum: { type: "double", customGetter: true } },
       // embedded
-      img: { alt: S, src: U, srcset: S, crossOrigin: crossOrigin(), useMap: S, isMap: B,
+      img: { alt: S, src: U, srcset: S,
+        fetchPriority: { type: "enum", keywords: ["high", "low", "auto"], defaultVal: "auto", invalidVal: "auto" }, crossOrigin: crossOrigin(), useMap: S, isMap: B,
         width: { type: UL, customGetter: true }, height: { type: UL, customGetter: true },
         referrerPolicy: ref(), decoding: { type: "enum", keywords: ["async", "sync", "auto"], defaultVal: "auto", invalidVal: "auto" },
         name: S, lowsrc: { type: U }, align: S, hspace: UL, vspace: UL, longDesc: U, border: nullStr() },
@@ -11764,19 +11765,42 @@
   // --- Image / Audio / media element constructors ------------------------------------------
   if (typeof globalThis.Image !== "function") {
     var imageElementProto = globalThis.HTMLImageElement && globalThis.HTMLImageElement.prototype;
-    def(globalThis, "Image", function (w, h) {
-      this.width = w || 0; this.height = h || 0; this.naturalWidth = 0; this.naturalHeight = 0;
-      this.complete = false; this.src = ""; this.alt = ""; this.crossOrigin = null; this.decoding = "auto";
-      this.onload = null; this.onerror = null;
-      this.setAttribute = fn; this.getAttribute = function () { return null; };
-      this.addEventListener = fn; this.removeEventListener = fn; this.dispatchEvent = function () { return false; };
-      this.decode = function () { return Promise.resolve(); };
-      try { def(this, "style", { setProperty: fn, getPropertyValue: function () { return ""; }, removeProperty: function () { return ""; }, cssText: "" }); } catch (e) {}
+    var imageStates = new WeakMap();
+    function imageError() { return new DOMException("Image decoding failed", "EncodingError"); }
+    def(globalThis, "Image", function Image(w, h) {
+      if (!new.target) throw new TypeError("Image requires new");
+      var img = document.createElement("img");
+      if (w !== undefined) img.width = w;
+      if (h !== undefined) img.height = h;
+      __registerImage(img.__node);
+      var state = { finished: 0, waiting: [] };
+      imageStates.set(img, state);
+      Object.defineProperty(img, "complete", { configurable: true, enumerable: true, get: function () {
+        return !img.getAttribute("src") || state.finished === __naturalSize(img.__node).request;
+      }});
+      def(img, "decode", function () {
+        var size = __naturalSize(img.__node);
+        if (img.complete) return size.w ? Promise.resolve() : Promise.reject(imageError());
+        return new Promise(function (resolve, reject) {
+          state.waiting.push({ request: size.request, resolve: resolve, reject: reject });
+        });
+      });
+      return img;
     });
-    if (imageElementProto) {
-      try { Object.setPrototypeOf(globalThis.Image.prototype, imageElementProto); } catch (e) {}
-    }
-    def(globalThis, "HTMLImageElement", globalThis.Image);
+    if (imageElementProto) globalThis.Image.prototype = imageElementProto;
+    def(globalThis, "__finishImage", function (id) {
+      var img = globalThis.__nodeById(id), state = imageStates.get(img);
+      if (!state) return;
+      var size = __naturalSize(id);
+      state.finished = size.request;
+      var waiting = state.waiting;
+      state.waiting = [];
+      waiting.forEach(function (job) {
+        if (job.request === size.request && size.w) job.resolve();
+        else job.reject(imageError());
+      });
+      if (img.hasAttribute("src")) img.dispatchEvent(new Event(size.w ? "load" : "error"));
+    });
   }
   if (typeof globalThis.Audio !== "function") {
     def(globalThis, "Audio", function (src) {

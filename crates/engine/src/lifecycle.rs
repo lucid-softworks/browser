@@ -1086,7 +1086,17 @@ impl Engine {
         let scroll_y_css = cache.clamp_scroll_y(self.scroll_y) / self.scale;
         cache.script_scroll_y = scroll_y_css;
         let doc_height_css = cache.content_h * inv;
+        let image_requests = match &self.state {
+            LoadState::Loaded { doc: Some(doc), .. } => doc
+                .constructed_images
+                .iter()
+                .filter(|(_, rev)| **rev != 0)
+                .map(|(id, rev)| (*id, *rev))
+                .collect(),
+            _ => Vec::new(),
+        };
         session.set_layout_rects(js::LayoutSnapshot {
+            image_requests,
             rects: list,
             applied_scroll: self
                 .element_scroll_offsets
