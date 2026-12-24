@@ -1279,8 +1279,8 @@ fn request_streaming_inner(
     let has_cookie_header = !cookie_header.is_empty();
 
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
-    //   * A non-2xx STATUS (403/429/5xx) comes back fast, so retrying with backoff is cheap and
-    //     worthwhile — CDNs use 403/429 for bot/rate limiting and a 200+ module burst trips it.
+    //   * Retry rate limits (429) and server failures (5xx) with backoff. A 403
+    //     denies access, so surface it without repeating the same request.
     //   * A TRANSPORT error that is a stall hits the full read timeout first; retrying it 4×
     //     would block a single dead sub-resource (image/script) for ~a minute and freeze the
     //     page load. So transport errors get ONE quick retry (catches a transient reset) and a
@@ -1340,7 +1340,7 @@ fn request_streaming_inner(
                 if opts.allow_error_status {
                     break resp;
                 }
-                if (code == 403 || code == 429 || code >= 500) && attempt < 3 {
+                if (code == 429 || code >= 500) && attempt < 3 {
                     attempt += 1;
                     std::thread::sleep(backoff(attempt));
                     continue;
@@ -2211,32 +2211,40 @@ mod tests {
     }
 
     #[test]
-    fn rejected_http_status_is_not_logged_as_a_transport_failure() {
-        use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/missing.css", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            for line in BufReader::new(&stream).lines() {
-                if line.unwrap().is_empty() {
-                    break;
+    fn rejected_http_status_is_preserved_without_retrying() {
+        // A second request would hit the closed listener and mask the HTTP
+        // denial with a transport error.
+        for (expected, status) in [(403, "403 Forbidden"), (404, "404 Not Found")] {
+            use std::io::{BufRead, BufReader, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/missing.css", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
                 }
-            }
-            stream
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
-        });
-        assert!(fetch(&url).is_err());
-        let row = network_log().into_iter().find(|e| e.url == url).unwrap();
-        assert_eq!(row.error, Some("http"));
-        assert_eq!(row.status, 404);
-        assert!(!row.ok);
-        server.join().unwrap();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+            });
+            let failure = fetch_navigation(&url, &mut |_| {}).err().unwrap();
+            assert_eq!(failure.status, expected);
+            let row = network_log().into_iter().find(|e| e.url == url).unwrap();
+            assert_eq!(row.error, Some("http"));
+            assert_eq!(row.status, expected);
+            assert!(!row.ok);
+            server.join().unwrap();
+        }
     }
 
     #[test]
