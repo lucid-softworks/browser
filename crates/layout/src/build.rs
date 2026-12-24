@@ -1040,12 +1040,12 @@ pub(crate) fn build_box(
             // those blocks get a real box (CSS splits the inline around the blocks; we approximate by
             // making the inline parent a block container). Without this, e.g. a block inside a <span>
             // — or the block shadow content of an inline custom-element host — never lays out.
-            let content = if cs.display == style::Display::Inline
+            let block_in_inline = cs.display == style::Display::Inline
                 && matches!(content, BoxContent::Inline)
                 && children
                     .iter()
-                    .any(|c| matches!(c.content, BoxContent::Block))
-            {
+                    .any(|c| matches!(c.content, BoxContent::Block));
+            let content = if block_in_inline {
                 BoxContent::Block
             } else {
                 content
@@ -1083,6 +1083,12 @@ pub(crate) fn build_box(
             bx.dimensions.margin = edges_of(cs.margin);
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
+            if block_in_inline {
+                // This synthetic block only hosts the inline's block children.
+                // Vertical inline padding does not advance normal flow.
+                bx.dimensions.padding.top = 0.;
+                bx.dimensions.padding.bottom = 0.;
+            }
             bx.children = children;
             if doc.quirks_mode && cs.display == style::Display::TableCell {
                 // Inline wrappers containing blocks (e.g. legacy <font>) are

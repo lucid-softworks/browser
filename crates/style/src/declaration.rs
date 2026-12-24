@@ -1958,7 +1958,7 @@ pub(crate) fn apply_declaration(
             "inherit" => style.display = parent.display,
             "none" => style.display = Display::None,
             "block" => style.display = Display::Block,
-            "inline" => style.display = Display::Inline,
+            "inline" | "initial" | "unset" => style.display = Display::Inline,
             "inline-block" => style.display = Display::InlineBlock,
             "flex" => style.display = Display::Flex,
             "inline-flex" => style.display = Display::InlineFlex,

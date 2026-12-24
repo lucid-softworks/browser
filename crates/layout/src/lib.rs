@@ -3209,6 +3209,34 @@ mod tests {
     }
 
     #[test]
+    fn inline_list_reset_does_not_add_block_padding_around_block_children() {
+        let mut doc = dom::Document::new();
+        doc.quirks_mode = false;
+        let nav = doc.append_element(doc.root(), "div");
+        let menu = doc.append_element(nav, "ul");
+        let item = doc.append_element(menu, "li");
+        let after = doc.append_element(nav, "div");
+        set_attr(&mut doc, item, "style", "display:block;height:22px");
+        set_attr(&mut doc, after, "style", "height:1px");
+        for (display, expected, height) in [
+            ("initial", style::Display::Inline, 22.),
+            ("unset", style::Display::Inline, 22.),
+            ("block", style::Display::Block, 94.),
+        ] {
+            set_attr(
+                &mut doc,
+                menu,
+                "style",
+                &format!("display:inline-block;margin:0;padding:0 0 72px;display:{display}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            assert_eq!(styles[&menu].display, expected);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, after).y, height, "{display}");
+        }
+    }
+
+    #[test]
     fn inline_block_sits_inline_with_intrinsic_width() {
         // body > p > [ "ab", inline-block span("XY"), "cd" ]
         let mut doc = dom::Document::new();
