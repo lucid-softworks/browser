@@ -220,7 +220,12 @@ pub(crate) fn layout_flex_with_height(
             },
             grow: ccs.flex_grow,
             shrink: ccs.flex_shrink,
-            cross: cross_content + cross_edges,
+            // Measure descendants at the width they will have after alignment.
+            cross: if main_horizontal {
+                cross_content
+            } else {
+                clamp_width(child, cross_content, content.width, styles)
+            } + cross_edges,
             main_edges,
             cross_edges,
             align: ccs.align_self,
@@ -495,7 +500,12 @@ pub(crate) fn layout_flex_with_height(
             actual_cross[mi] = if main_horizontal {
                 row_cross_size(child, styles, cross_extent, definite_height)
             } else {
-                cross_extent
+                clamp_width(
+                    child,
+                    (cross_extent - meta.cross_edges).max(0.),
+                    content.width,
+                    styles,
+                ) + meta.cross_edges
             };
         }
 
@@ -631,7 +641,14 @@ pub(crate) fn layout_flex_with_height(
                     line_cross,
                     definite_height,
                 ),
-                style::AlignSelf::Stretch => line_cross,
+                style::AlignSelf::Stretch => {
+                    clamp_width(
+                        child,
+                        (line_cross - meta.cross_edges).max(0.),
+                        content.width,
+                        styles,
+                    ) + meta.cross_edges
+                }
                 _ => this_cross,
             };
             let cross_off = match align {
