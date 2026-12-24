@@ -2100,6 +2100,22 @@ mod tests {
     }
 
     #[test]
+    fn atomic_navigation_includes_margins_and_respects_nowrap() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}nav{display:inline-block;white-space:nowrap}
+            section{width:70px}a{display:inline-block;width:40px;height:16px;margin:0 12px 0 3px;white-space:normal}
+            </style><nav><a></a><a></a></nav>
+            <section style="white-space:nowrap"><a></a><a></a></section>
+            <section><a></a><a></a></section>"#,
+            "browser_atomic_nav.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('nav,section'),n=>[n.getBoundingClientRect().width,n.firstChild.getBoundingClientRect().y===n.lastChild.getBoundingClientRect().y].join()).join('|')"),"110,true|70,true|70,false");
+    }
+
+    #[test]
     fn flex_header_reserves_inline_button_minimum_width() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

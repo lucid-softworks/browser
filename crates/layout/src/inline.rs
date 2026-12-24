@@ -154,6 +154,15 @@ pub(crate) fn layout_inline_children(
         // Preserved spaces hang at the end of a pre-wrap line. Only
         // break after the space run, even across inline element boundaries.
         let can_wrap = match &item {
+            // The enclosing line determines whether an atomic box can start a new line.
+            InlineItem::Atomic(_)
+                if matches!(
+                    boxx.style.white_space,
+                    style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+                ) =>
+            {
+                false
+            }
             InlineItem::Atomic(b)
                 if matches!(b.content, BoxContent::Caret)
                     && b.style.white_space == style::WhiteSpace::Pre =>
