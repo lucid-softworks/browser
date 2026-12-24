@@ -528,6 +528,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+mod issuers;
+
 /// A single shared HTTP agent: it pools TCP/TLS connections and caches DNS per host, so many
 /// concurrent fetches to the same origin (e.g. a 200+ module graph) reuse connections instead
 /// of each doing its own DNS lookup + handshake — which previously overwhelmed flaky resolvers
@@ -547,7 +549,7 @@ fn agent() -> &'static ureq::Agent {
         //    `.https` WPT tests load over TLS against `wpt serve`'s self-signed cert without needing
         //    the checkout's CA path (matches the `acceptInsecureCerts` capability it advertises).
         //  - `WPT_CA_FILE`: trust a specific extra CA (the WPT `tools/certs/cacert.pem`).
-        if let Some(cfg) = wpt_tls_config() {
+        if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
             builder = builder.tls_config(std::sync::Arc::new(cfg));
         }
         builder.build()
@@ -565,14 +567,14 @@ fn agent_no_redirect() -> &'static ureq::Agent {
             .timeout_read(std::time::Duration::from_secs(15))
             .max_idle_connections_per_host(16)
             .redirects(0);
-        if let Some(cfg) = wpt_tls_config() {
+        if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
             builder = builder.tls_config(std::sync::Arc::new(cfg));
         }
         builder.build()
     })
 }
 
-/// A test-only rustls client config, or `None` to leave the agent on its default trust store.
+/// A test-only rustls client config, or `None` to use normal browser verification.
 /// `WPT_INSECURE_TLS=1` disables certificate verification entirely; otherwise `WPT_CA_FILE` adds an
 /// extra trusted CA on top of the usual webpki roots. A missing/unparseable `WPT_CA_FILE` degrades
 /// gracefully to `None`.
