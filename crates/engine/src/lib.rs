@@ -2668,6 +2668,19 @@ mod tests {
     }
 
     #[test]
+    fn video_paints_poster_at_percentage_width_without_decoding_the_source() {
+        let e = load_rendered(
+            r#"<body style="margin:0;background:white"><video style="display:block;width:40%;height:auto" width="60" height="40" src="data:video/webm,unplayable" poster="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"></video></body>"#,
+            "browser_video_poster_percent.html",
+            80,
+            80,
+        );
+        assert_eq!(px_at(&e, 31, 31), (255, 0, 0));
+        assert_eq!(px_at(&e, 32, 31), (255, 255, 255));
+        assert_eq!(px_at(&e, 31, 32), (255, 255, 255));
+    }
+
+    #[test]
     fn propagated_body_tile_is_visible_over_bgcolor_inside_and_outside_the_body() {
         // A red 1x1 PNG tiles across the canvas. The body has an opaque black fallback.
         let e = load_rendered(

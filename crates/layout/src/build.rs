@@ -316,6 +316,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         quirks_body: false,
         is_button: false,
         is_single_line_input: false,
+        is_video_poster: false,
         is_iframe: false,
         is_svg: false,
         underline: cs.underline,
@@ -694,6 +695,7 @@ pub(crate) fn build_replaced_or_control(
         let mut bx = LayoutBox::new(BoxContent::Image(id), paint_style_of(cs), Some(id));
         bx.style.is_iframe = is_frame;
         bx.style.is_svg = el.tag.eq_ignore_ascii_case("svg");
+        bx.style.is_video_poster = el.tag.eq_ignore_ascii_case("video");
         bx.dimensions.margin = edges_of(cs.margin);
         bx.dimensions.padding = edges_of(cs.padding);
         bx.dimensions.border = edges_of(cs.border);

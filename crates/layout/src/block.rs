@@ -815,13 +815,13 @@ fn layout_float_child(
     shift_subtree(child, fx - mb.x, fy - mb.y);
 }
 
-/// Resolve percentage dimensions for nested SVG and iframe viewports.
+/// Resolve percentage dimensions for nested SVG, video poster and iframe viewports.
 pub(crate) fn size_replaced_viewport(
     boxx: &mut LayoutBox,
     containing: Rect,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    if !boxx.style.is_iframe && !boxx.style.is_svg {
+    if !boxx.style.is_iframe && !boxx.style.is_svg && !boxx.style.is_video_poster {
         return;
     }
     let Some(cs) = style_of(boxx, styles) else {
@@ -834,8 +834,12 @@ pub(crate) fn size_replaced_viewport(
         } else {
             0.0
         };
-        boxx.dimensions.content.width =
-            (containing.width * pct + cs.width_pct_offset - edges).max(0.0);
+        let width = (containing.width * pct + cs.width_pct_offset - edges).max(0.0);
+        let rect = &mut boxx.dimensions.content;
+        if boxx.style.is_video_poster && cs.height.is_none() && rect.width > 0. {
+            rect.height *= width / rect.width;
+        }
+        rect.width = width;
     }
     if let Some(pct) = cs.height_pct.filter(|_| containing.height > 0.0) {
         let edges = if border_box {

@@ -86,6 +86,8 @@ pub struct PaintStyle {
     pub quirks_body: bool,
     pub is_button: bool,
     pub is_single_line_input: bool,
+    /// Video element displaying its poster before playback.
+    pub is_video_poster: bool,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
     pub is_svg: bool,
@@ -180,6 +182,7 @@ impl Default for PaintStyle {
             quirks_body: false,
             is_button: false,
             is_single_line_input: false,
+            is_video_poster: false,
             is_iframe: false,
             is_svg: false,
             underline: false,
