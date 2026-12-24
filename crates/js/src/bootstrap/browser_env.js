@@ -6952,7 +6952,7 @@
     if (typeof el.after !== "function") { def(el, "after", function () { var p = this.parentNode; if (!p) { return; } var ref = this.nextSibling; for (var i = 0; i < arguments.length; i++) { p.insertBefore(__toNode(arguments[i]), ref); } }); }
     if (typeof el.replaceWith !== "function") { def(el, "replaceWith", function () { var p = this.parentNode; if (!p) { return; } var ref = this.nextSibling; for (var i = 0; i < arguments.length; i++) { p.insertBefore(__toNode(arguments[i]), ref); } p.removeChild(this); }); }
     // Form-control methods. stepUp/stepDown adjust a numeric <input> by its step; setSelectionRange/
-    // select track a text field's selection; submit/requestSubmit support GET navigation.
+    // select track a text field's selection.
     // These exist on every element here but are only called on the
     // right ones in practice.
     if (typeof el.stepUp !== "function") { def(el, "stepUp", function (n) { var s = parseFloat(this.getAttribute("step")) || 1, v = parseFloat(this.value) || 0; this.value = String(v + s * (n == null ? 1 : n)); }); }
@@ -6962,12 +6962,6 @@
       setTextRange(this, Math.min(start >>> 0, end), end, dir);
     }); }
     if (typeof el.select !== "function") { def(el, "select", function () { setTextRange(this, 0, String(this.value || "").length); }); }
-    if (typeof el.submit !== "function") { def(el, "submit", function () {
-      if (__activationTag(this) === "form") { __submitForm(this, null, false); }
-    }); }
-    if (typeof el.requestSubmit !== "function") { def(el, "requestSubmit", function (submitter) {
-      if (__activationTag(this) === "form") { __submitForm(this, submitter || null, true); }
-    }); }
     if (typeof el.requestClose !== "function") { def(el, "requestClose", function () { try { this.open = false; this.removeAttribute("open"); } catch (e) {} }); }
     // <audio>/<video>: no media pipeline, so playback methods are accepted (play resolves immediately).
     if (typeof el.play !== "function") { def(el, "play", function () { return Promise.resolve(); }); }
@@ -9550,6 +9544,19 @@
   // HTMLMediaElement should sit under HTMLElement; audio/video under it. Keep flat-under-HTMLElement
   // for simplicity except a couple that pages explicitly chain.
   for (var hi = 0; hi < htmlSubclasses.length; hi++) { defClass(htmlSubclasses[hi], HTMLElementCtor); }
+  // Scripts can save these methods before a named control shadows them on the form.
+  function requireForm(receiver) {
+    if (__idOf(receiver) < 0 || __cachedNode(__idOf(receiver)) !== receiver || __activationTag(receiver) !== "form") {
+      throw new TypeError("Expected an HTMLFormElement");
+    }
+    return receiver;
+  }
+  def(HTMLFormElement.prototype, "submit", function submit() {
+    __submitForm(requireForm(this), null, false);
+  });
+  def(HTMLFormElement.prototype, "requestSubmit", function requestSubmit(submitter = null) {
+    __submitForm(requireForm(this), submitter || null, true);
+  });
 
   // Parsing can populate the wrapper cache before the interface constructors above are installed.
   __cachedNodeIds().forEach(function (cachedNode) {
