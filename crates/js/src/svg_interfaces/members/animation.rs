@@ -122,7 +122,7 @@ fn component(v: &[f64], i: usize) -> f64 {
 fn tokens(s: &str) -> impl Iterator<Item = &str> {
     s.split(';').map(str::trim).filter(|s| !s.is_empty())
 }
-fn vector(s: &str) -> Vec<f64> {
+pub(super) fn vector(s: &str) -> Vec<f64> {
     s.split(|c: char| c.is_whitespace() || c == ',')
         .filter(|s| !s.is_empty())
         .map(|s| geometry::length(s).0)
@@ -196,13 +196,10 @@ fn interpolate(attrs: &dom::AttrMap, values: &[Vec<f64>], fraction: f64) -> Vec<
         .collect()
 }
 
-fn collect(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
-    let [el, Value::Str(name), ..] = args else {
-        return Ok(ctx.make_array(vec![]));
-    };
+fn targets(ctx: &mut Ctx, el: &Value, name: &str) -> Js<Vec<dom::NodeId>> {
     let number = ctx.member_get(el, "__node")?;
     let Some(target) = wrappers::node_id(ctx, &number) else {
-        return Ok(ctx.make_array(vec![]));
+        return Ok(vec![]);
     };
     // Resolve only matching wrappers, and release the DOM borrow before
     // entering Lumen. Wrapper construction can call back into the host.
@@ -210,7 +207,7 @@ fn collect(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         let state = host_state(ctx);
         let doc = state.doc.borrow();
         let dom::NodeData::Element(element) = &doc.get(target).data else {
-            return Ok(ctx.make_array(vec![]));
+            return Ok(vec![]);
         };
         let id = element.id().unwrap_or_default();
         let mut stack = vec![doc.root()];
@@ -221,7 +218,7 @@ fn collect(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
             let dom::NodeData::Element(e) = &n.data else {
                 continue;
             };
-            if e.attrs.get("attributeName").is_none_or(|v| v != &**name) {
+            if e.attrs.get("attributeName").is_none_or(|v| v != name) {
                 continue;
             }
             if !matches!(
@@ -241,12 +238,39 @@ fn collect(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         }
         ids
     };
-    let mut out = Vec::new();
-    for id in ids {
-        out.push(ctx.invoke(root(ctx, "svg.nodeFor"), Undefined, &[Num(id.0 as f64)])?);
-    }
-    Ok(ctx.make_array(out))
+    Ok(ids)
 }
+
+pub(super) struct Sample {
+    pub set: bool,
+    pub transform: bool,
+    pub attrs: dom::AttrMap,
+    pub fraction: f64,
+    iteration: f64,
+}
+pub(super) fn samples(ctx: &mut Ctx, el: &Value, name: &str) -> Js<Vec<Sample>> {
+    let ids = targets(ctx, el, name)?;
+    let t = clock(ctx).time.get();
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| {
+            let dom::NodeData::Element(e) = &doc.get(id).data else {
+                return None;
+            };
+            let (fraction, iteration) = timing(&e.attrs, t)?;
+            Some(Sample {
+                set: e.tag.eq_ignore_ascii_case("set"),
+                transform: e.tag.eq_ignore_ascii_case("animateTransform"),
+                attrs: e.attrs.clone(),
+                fraction,
+                iteration,
+            })
+        })
+        .collect())
+}
+
 fn attributes(ctx: &mut Ctx, obj: &Value) -> Js<(bool, dom::AttrMap)> {
     let n = ctx.member_get(obj, "__node")?;
     if let Some(id) = wrappers::node_id(ctx, &n) {
@@ -256,133 +280,89 @@ fn attributes(ctx: &mut Ctx, obj: &Value) -> Js<(bool, dom::AttrMap)> {
     }
     Err(ctx.make_error("TypeError", "Expected SVG animation"))
 }
-fn read_vector(ctx: &mut Ctx, array: &Value) -> Js<Vec<f64>> {
-    let n = ctx
-        .member_get(array, "length")?
-        .as_num_opt()
-        .unwrap_or_default() as usize;
-    let mut out = Vec::new();
-    for i in 0..n {
-        let v = ctx.member_get(array, &i.to_string())?;
-        out.push(ctx.coerce_number(&v)?);
-    }
-    Ok(out)
-}
-fn array(ctx: &mut Ctx, v: Vec<f64>) -> Value {
-    ctx.make_array(v.into_iter().map(Num).collect())
-}
-fn contribution(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
-    let [el, Num(t), base, ..] = args else {
-        return Ok(Null);
-    };
-    let (set, attrs) = attributes(ctx, el)?;
-    let Some((fraction, iteration)) = timing(&attrs, *t) else {
-        return Ok(Null);
-    };
-    let get = |name: &str| attrs.get(name).map(String::as_str);
-    let mut additive = get("additive") == Some("sum");
-    let mut parse = |s: &str| -> Js<Vec<f64>> {
-        if let Some(f) = args.get(3).filter(|f| f.is_callable()) {
-            let v = ctx.invoke(f.clone(), Undefined, &[Value::str(s)])?;
-            read_vector(ctx, &v)
+impl Sample {
+    pub(super) fn contribution(
+        &self,
+        base: &[f64],
+        mut parse: impl FnMut(&str) -> Js<Vec<f64>>,
+    ) -> Js<Option<(Vec<f64>, bool)>> {
+        let Self {
+            set,
+            fraction,
+            iteration,
+            ref attrs,
+            ..
+        } = *self;
+        let get = |name: &str| attrs.get(name).map(String::as_str);
+        let mut additive = get("additive") == Some("sum");
+        let values = if set {
+            vec![parse(get("to").or_else(|| get("values")).unwrap_or("0"))?]
+        } else if let Some(s) = get("values") {
+            tokens(s).map(&mut parse).collect::<Js<Vec<_>>>()?
         } else {
-            Ok(vector(s))
-        }
-    };
-    let values = if set {
-        vec![parse(get("to").or_else(|| get("values")).unwrap_or("0"))?]
-    } else if let Some(s) = get("values") {
-        tokens(s).map(&mut parse).collect::<Js<Vec<_>>>()?
-    } else {
-        match (get("from"), get("to"), get("by")) {
-            (Some(a), Some(b), _) => vec![parse(a)?, parse(b)?],
-            (Some(a), None, Some(by)) => {
-                let start = parse(a)?;
-                let delta = parse(by)?;
-                let end = start
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| x + component(&delta, i))
-                    .collect();
-                vec![start, end]
+            match (get("from"), get("to"), get("by")) {
+                (Some(a), Some(b), _) => vec![parse(a)?, parse(b)?],
+                (Some(a), None, Some(by)) => {
+                    let start = parse(a)?;
+                    let delta = parse(by)?;
+                    let end = start
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| x + component(&delta, i))
+                        .collect();
+                    vec![start, end]
+                }
+                (None, _, Some(s)) => {
+                    additive = true;
+                    let by = parse(s)?;
+                    vec![vec![0.; by.len()], by]
+                }
+                (None, Some(s), None) => {
+                    let end = parse(s)?;
+                    vec![base.to_vec(), end]
+                }
+                (Some(s), None, None) => vec![parse(s)?],
+                _ => return Ok(None),
             }
-            (None, _, Some(s)) => {
-                additive = true;
-                let by = parse(s)?;
-                vec![vec![0.; by.len()], by]
+        };
+        let Some(last) = values.last() else {
+            return Ok(None);
+        };
+        let mut value = interpolate(attrs, &values, fraction);
+        if get("accumulate") == Some("sum") && iteration > 0. {
+            for (x, y) in value.iter_mut().zip(last) {
+                *x += iteration * y;
             }
-            (None, Some(s), None) => {
-                let end = parse(s)?;
-                vec![read_vector(ctx, base)?, end]
-            }
-            (Some(s), None, None) => vec![parse(s)?],
-            _ => return Ok(Null),
         }
-    };
-    let Some(last) = values.last() else {
-        return Ok(Null);
-    };
-    let mut value = interpolate(&attrs, &values, fraction);
-    if get("accumulate") == Some("sum") && iteration > 0. {
-        for (x, y) in value.iter_mut().zip(last) {
-            *x += iteration * y;
-        }
+        Ok(Some((value, additive)))
     }
-    let obj = ctx.new_object_with_proto(&Null);
-    let value = array(ctx, value);
-    ctx.member_set(&obj, "value", value)?;
-    ctx.member_set(&obj, "additive", Bool(additive))?;
-    Ok(obj)
 }
 
-pub(super) fn prepare(ctx: &mut Ctx, helpers: &Value) -> Js<()> {
-    ctx.set_realm_resource_for_host(&ctx.global_this(), Rc::new(Clock::default()));
-    let now = ctx.new_native_fn(
-        "currentTime",
-        0,
-        Rc::new(|ctx, _, _| Ok(Num(clock(ctx).time.get()))),
-    );
-    ctx.member_set(helpers, "currentTime", now)?;
-    let vec_parse = ctx.new_native_fn(
-        "vecParse",
-        1,
-        Rc::new(|ctx, _, args| {
-            let s = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
-            Ok(array(ctx, vector(&s)))
-        }),
-    );
-    ctx.member_set(helpers, "vecParse", vec_parse)?;
-    let sample = ctx.new_native_fn(
-        "animTiming",
-        2,
-        Rc::new(|ctx, _, args| {
-            let [el, Num(t), ..] = args else {
-                return Ok(Null);
-            };
-            let (_, attrs) = attributes(ctx, el)?;
-            let Some((f, i)) = timing(&attrs, *t) else {
-                return Ok(Null);
-            };
-            let result = ctx.new_object_with_proto(&Null);
-            ctx.member_set(&result, "fraction", Num(f))?;
-            ctx.member_set(&result, "iteration", Num(i))?;
-            Ok(result)
-        }),
-    );
-    ctx.member_set(helpers, "animTiming", sample)?;
-    for (name, n, f) in [
-        (
-            "animContribution",
-            4,
-            contribution as fn(&mut Ctx, Value, &[Value]) -> Js,
-        ),
-        ("collectAnimations", 2, collect),
-    ] {
-        let function = ctx.new_native_fn(name, n, Rc::new(f));
-        ctx.member_set(helpers, name, function)?;
+pub(super) fn evaluate(
+    ctx: &mut Ctx,
+    el: &Value,
+    name: &str,
+    base: Vec<f64>,
+    mut parse: impl FnMut(&mut Ctx, &str) -> Js<Vec<f64>>,
+) -> Js<Vec<f64>> {
+    let mut result = base.clone();
+    for sample in samples(ctx, el, name)? {
+        if let Some((value, add)) = sample.contribution(&base, |s| parse(ctx, s))? {
+            if add && value.len() == result.len() {
+                for (x, y) in result.iter_mut().zip(value) {
+                    *x += y
+                }
+            } else {
+                result = value
+            }
+        }
     }
-    Ok(())
+    Ok(result)
 }
+pub(super) fn prepare(ctx: &mut Ctx) {
+    ctx.set_realm_resource_for_host(&ctx.global_this(), Rc::new(Clock::default()));
+}
+
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let p = proto(ctx, "SVGSVGElement")?;
     let anim = proto(ctx, "SVGAnimationElement")?;

@@ -126,7 +126,12 @@ pub(crate) fn prim_create_element(scope: &mut Ctx, args: NativeArgs, rv: &mut Na
             value: None,
             tag,
             attrs: Default::default(),
-            namespace: None,
+            namespace: match args.get(1) {
+                Value::Str(ns) if !ns.is_empty() && &*ns != "http://www.w3.org/1999/xhtml" => {
+                    Some(ns.to_string())
+                }
+                _ => None,
+            },
         }),
         None,
     );

@@ -213,6 +213,9 @@ impl<'a> PathParser<'a> {
         }
     }
     fn num(&mut self) -> Option<f32> {
+        self.number()?.parse().ok()
+    }
+    fn number(&mut self) -> Option<&'a str> {
         self.skip_sep();
         let start = self.i;
         if self.i < self.b.len() && (self.b[self.i] == b'-' || self.b[self.i] == b'+') {
@@ -247,7 +250,7 @@ impl<'a> PathParser<'a> {
         if !seen {
             return None;
         }
-        self.s[start..self.i].parse::<f32>().ok()
+        Some(&self.s[start..self.i])
     }
     /// A flag is a single `0`/`1` (arc large/sweep flags can be written without separators).
     fn flag(&mut self) -> Option<f32> {
@@ -268,6 +271,58 @@ impl<'a> PathParser<'a> {
             None
         }
     }
+}
+
+/// Unflattened SVG path commands for the DOM. Preserve the original coordinate
+/// mode and precision, and stop at the first incomplete command.
+#[derive(Clone, Debug)]
+pub struct PathSegment {
+    pub command: u8,
+    pub values: Vec<f64>,
+}
+
+pub fn path_segments(d: &str) -> Vec<PathSegment> {
+    let mut p = PathParser::new(d);
+    let mut cmd = 0;
+    let mut out = Vec::new();
+    while p.i < p.b.len() {
+        if let Some(c) = p.peek_cmd() {
+            cmd = c;
+            p.i += 1;
+        }
+        let count = match cmd.to_ascii_uppercase() {
+            b'M' | b'L' | b'T' => 2,
+            b'H' | b'V' => 1,
+            b'C' => 6,
+            b'S' | b'Q' => 4,
+            b'A' => 7,
+            b'Z' => 0,
+            _ => break,
+        };
+        let mut values = Vec::with_capacity(count);
+        for i in 0..count {
+            let value = if count == 7 && matches!(i, 3 | 4) {
+                p.flag().map(f64::from)
+            } else {
+                p.number().and_then(|v| v.parse::<f64>().ok())
+            };
+            let Some(v) = value.filter(|v| v.is_finite()) else {
+                return out;
+            };
+            values.push(v);
+        }
+        out.push(PathSegment {
+            command: cmd,
+            values,
+        });
+        cmd = match cmd {
+            b'M' => b'L',
+            b'm' => b'l',
+            b'Z' | b'z' => 0,
+            _ => cmd,
+        };
+    }
+    out
 }
 
 /// Flatten a path's `d` into device-space subpaths and a parallel `closed` flag list.

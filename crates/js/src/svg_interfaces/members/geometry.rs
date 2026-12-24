@@ -27,31 +27,6 @@ pub(super) fn length(text: &str) -> (f64, f64, u8, &str) {
     };
     (n * scale, n, code, unit)
 }
-fn parse_length(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
-    let input = args.first().unwrap_or(&Undefined);
-    let s = if matches!(input, Undefined | Null) {
-        String::new()
-    } else {
-        ctx.coerce_string(input)?.to_string()
-    };
-    let (value, num, kind, unit) = if matches!(input, Undefined | Null) {
-        (0., 0., 1, "")
-    } else {
-        length(&s)
-    };
-    let result = ctx.new_object_with_proto(&Null);
-    for (name, v) in [
-        ("value", Num(value)),
-        ("num", Num(num)),
-        ("type", Num(kind as f64)),
-        ("unit", Value::str(unit)),
-        ("str", Value::str(s.trim())),
-    ] {
-        ctx.member_set(&result, name, v)?;
-    }
-    Ok(result)
-}
-
 fn contours(ctx: &mut Ctx, el: &Value) -> Js<(Contours, Option<f64>)> {
     let Value::Str(tag) = ctx.member_get(el, "__localName")? else {
         return Ok((vec![], None));
@@ -133,8 +108,8 @@ fn contours(ctx: &mut Ctx, el: &Value) -> Js<(Contours, Option<f64>)> {
     Ok((vec![pts], exact))
 }
 
-fn bounds(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
-    let (paths, _) = contours(ctx, args.first().unwrap_or(&Undefined))?;
+pub(super) fn bounds(ctx: &mut Ctx, el: &Value) -> Js<[f64; 4]> {
+    let (paths, _) = contours(ctx, el)?;
     let mut min = (f64::INFINITY, f64::INFINITY);
     let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for (x, y) in paths.into_iter().flatten() {
@@ -146,7 +121,7 @@ fn bounds(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     } else {
         [0.; 4]
     };
-    make(ctx, "SVGRect", &data)
+    Ok(data)
 }
 
 fn sample(paths: &Contours, exact: Option<f64>, distance: Option<f64>) -> (f64, Point) {
@@ -190,30 +165,10 @@ pub(super) fn make(ctx: &mut Ctx, name: &str, values: &[f64]) -> Js {
     Ok(obj)
 }
 
-pub(super) fn prepare(ctx: &mut Ctx, helpers: &Value) -> Js<()> {
-    let parse = ctx.new_native_fn("parseLen", 1, Rc::new(parse_length));
-    ctx.member_set(helpers, "parseLen", parse)?;
-    let bbox = ctx.new_native_fn("shapeBounds", 1, Rc::new(bounds));
-    ctx.member_set(helpers, "shapeBounds", bbox)?;
-    for (name, method, n) in [
-        ("SVGPoint", "makePoint", 2),
-        ("SVGRect", "makeRectObj", 4),
-        ("SVGMatrix", "makeMatrix", 6),
-    ] {
+pub(super) fn prepare(ctx: &mut Ctx) -> Js<()> {
+    for name in ["SVGPoint", "SVGRect", "SVGMatrix"] {
         let p = proto(ctx, name)?;
         ctx.set_realm_value_for_host(&ctx.global_this(), name, p);
-        let f = ctx.new_native_fn(
-            method,
-            n,
-            Rc::new(move |ctx, _, args| {
-                let mut data = [0.; 6];
-                for (v, arg) in data.iter_mut().zip(args) {
-                    *v = ctx.coerce_number(arg)?;
-                }
-                make(ctx, name, &data[..n])
-            }),
-        );
-        ctx.member_set(helpers, method, f)?;
     }
     Ok(())
 }
@@ -254,9 +209,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 &p,
                 field,
                 Rc::new(move |ctx, this, _| {
-                    let mut data = ctx.member_get(&this, "__d")?;
+                    let data = ctx.member_get(&this, "__d")?;
                     if matches!(data, Undefined) && kind == "SVGRect" {
-                        data = invoke(ctx, &this, "__get", &[])?;
+                        return values::rect(ctx, &this, i);
                     }
                     if matches!(data, Undefined) {
                         return Ok(Num(0.));

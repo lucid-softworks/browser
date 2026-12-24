@@ -3,11 +3,11 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-struct Matrix([f64; 6]);
+pub(super) struct Matrix(pub(super) [f64; 6]);
 
 impl Matrix {
-    const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
-    fn read(ctx: &mut Ctx, obj: &Value) -> Js<Self> {
+    pub(super) const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
+    pub(super) fn read(ctx: &mut Ctx, obj: &Value) -> Js<Self> {
         let mut data = [0.; 6];
         for (v, name) in data.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
             let field = ctx.member_get(obj, name)?;
@@ -15,14 +15,14 @@ impl Matrix {
         }
         Ok(Self(data))
     }
-    fn object(self, ctx: &mut Ctx) -> Js {
+    pub(super) fn object(self, ctx: &mut Ctx) -> Js {
         geometry::make(ctx, "SVGMatrix", &self.0)
     }
-    fn point(self, x: f64, y: f64) -> [f64; 2] {
+    pub(super) fn point(self, x: f64, y: f64) -> [f64; 2] {
         let [a, b, c, d, e, f] = self.0;
         [a * x + c * y + e, b * x + d * y + f]
     }
-    fn product(self, rhs: Self) -> Self {
+    pub(super) fn product(self, rhs: Self) -> Self {
         let [a, b, c, d, _, _] = self.0;
         let [x, y, z, w, u, v] = rhs.0;
         let [e, f] = self.point(u, v);
@@ -54,7 +54,7 @@ impl Matrix {
         let (s, c) = radians.sin_cos();
         Self([c, s, -s, c, x - c * x + s * y, y - s * x - c * y])
     }
-    fn transform(name: &str, args: &[f64]) -> (Self, u8, f64) {
+    pub(super) fn transform(name: &str, args: &[f64]) -> (Self, u8, f64) {
         let x = args.first().copied().unwrap_or_default();
         let y = args.get(1).copied().unwrap_or_default();
         match name {
@@ -101,33 +101,17 @@ fn numbers(ctx: &mut Ctx, args: &[Value]) -> Js<Vec<f64>> {
     args.iter().map(|v| ctx.coerce_number(v)).collect()
 }
 
-pub(super) fn prepare(ctx: &mut Ctx, helpers: &Value) -> Js<()> {
+pub(super) fn make(ctx: &mut Ctx, name: &str, v: &[f64]) -> Js {
+    let (matrix, kind, angle) = Matrix::transform(&name.to_ascii_lowercase(), v);
+    let obj = ctx.new_object_with_proto(&root(ctx, "SVGTransform"));
+    let m = matrix.object(ctx)?;
+    set_transform(ctx, &obj, m, kind, angle)?;
+    Ok(obj)
+}
+
+pub(super) fn prepare(ctx: &mut Ctx) -> Js<()> {
     let p = proto(ctx, "SVGTransform")?;
     ctx.set_realm_value_for_host(&ctx.global_this(), "SVGTransform", p);
-    let make = ctx.new_native_fn(
-        "makeTransform",
-        2,
-        Rc::new(|ctx, _, args| {
-            let [Value::Str(name), values, ..] = args else {
-                return Err(ctx.make_error("TypeError", "Invalid SVG transform"));
-            };
-            let len = ctx
-                .member_get(values, "length")?
-                .as_num_opt()
-                .unwrap_or_default() as usize;
-            let mut v = Vec::new();
-            for i in 0..len.min(6) {
-                let arg = ctx.member_get(values, &i.to_string())?;
-                v.push(ctx.coerce_number(&arg)?);
-            }
-            let (matrix, kind, angle) = Matrix::transform(&name.to_ascii_lowercase(), &v);
-            let obj = ctx.new_object_with_proto(&root(ctx, "SVGTransform"));
-            let m = matrix.object(ctx)?;
-            set_transform(ctx, &obj, m, kind, angle)?;
-            Ok(obj)
-        }),
-    );
-    ctx.member_set(helpers, "makeTransform", make)?;
     Ok(())
 }
 

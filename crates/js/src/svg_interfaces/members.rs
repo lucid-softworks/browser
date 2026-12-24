@@ -1,9 +1,13 @@
-//! Install SVG WebIDL members once per realm. Keep callbacks for the remaining
-//! animation and geometry code in a traced table, never inside native closures.
+//! Realm-local SVG interface bindings and live attribute reflection.
 use super::*;
 mod animation;
+mod elements;
 mod geometry;
+mod graphics;
 mod matrix;
+mod path;
+pub(crate) mod presentation;
+mod values;
 use Value::{Bool, Null, Num, Undefined};
 
 type Js<T = Value> = Result<T, Value>;
@@ -74,62 +78,6 @@ fn operation(ctx: &mut Ctx, p: &Value, name: &str, n: usize, f: Rc<Callback>) ->
     Ok(())
 }
 
-fn wrap_script_members(ctx: &mut Ctx) -> Js<()> {
-    let object = ctx.member_get(&ctx.global_this(), "Object")?;
-    let names = ctx.member_get(&object, "getOwnPropertyNames")?;
-    let descriptor = ctx.member_get(&object, "getOwnPropertyDescriptor")?;
-    let mut functions = Vec::new();
-    for &(interface, _) in INTERFACES {
-        let p = proto(ctx, interface)?;
-        let props = ctx.invoke(names.clone(), object.clone(), std::slice::from_ref(&p))?;
-        let count = ctx
-            .member_get(&props, "length")?
-            .as_num_opt()
-            .unwrap_or_default() as usize;
-        for i in 0..count {
-            let Value::Str(name) = ctx.member_get(&props, &i.to_string())? else {
-                continue;
-            };
-            if &*name == "constructor" || name.starts_with("__") {
-                continue;
-            }
-            let desc = ctx.invoke(
-                descriptor.clone(),
-                object.clone(),
-                &[p.clone(), Value::Str(name.clone())],
-            )?;
-            if !ctx.member_get(&desc, "configurable")?.boolean_value(ctx) {
-                continue;
-            }
-            let mut callback = |v: Value| -> Option<Rc<Callback>> {
-                if !v.is_callable() {
-                    return None;
-                }
-                let index = functions.len().to_string();
-                functions.push(v);
-                Some(Rc::new(move |ctx, this, args| {
-                    let f = ctx.member_get(&root(ctx, "svg.callbacks"), &index)?;
-                    ctx.invoke(f, this, args)
-                }))
-            };
-            let method = ctx.member_get(&desc, "value")?;
-            if let Some(f) = callback(method.clone()) {
-                let n = ctx
-                    .member_get(&method, "length")?
-                    .as_num_opt()
-                    .unwrap_or_default() as usize;
-                operation(ctx, &p, &name, n, f)?;
-            } else if let Some(get) = callback(ctx.member_get(&desc, "get")?) {
-                let set = callback(ctx.member_get(&desc, "set")?);
-                accessor(ctx, &p, &name, get, set);
-            }
-        }
-    }
-    let functions = ctx.make_array(functions);
-    ctx.set_realm_value_for_host(&ctx.global_this(), "svg.callbacks", functions);
-    Ok(())
-}
-
 fn invoke(ctx: &mut Ctx, obj: &Value, name: &str, args: &[Value]) -> Js {
     let f = ctx.member_get(obj, name)?;
     ctx.invoke(f, obj.clone(), args)
@@ -150,7 +98,15 @@ fn write(ctx: &mut Ctx, el: &Value, name: &str, value: Value) -> Js {
 #[derive(Clone, Copy)]
 enum Property {
     Length(&'static str),
-    Factory(&'static str),
+    Transform,
+    Items,
+    Number,
+    OrientAngle,
+    OrientType,
+    Strings,
+    Rect,
+    Aspect,
+    Points,
     Text,
     Integer,
     Boolean,
@@ -168,25 +124,7 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
         return Ok(cached);
     }
     let value = match kind {
-        Property::Length(_) | Property::Factory(_) => {
-            let (factory, extra) = match kind {
-                Property::Length(default) => ("makeAnimatedLength", Value::str(default)),
-                Property::Factory(f) => (f, Bool(name == "rotate")),
-                _ => unreachable!(),
-            };
-            let extra = if factory == "makeAnimatedNumber" {
-                Num(0.)
-            } else {
-                extra
-            };
-            invoke(
-                ctx,
-                &root(ctx, "svg.factories"),
-                factory,
-                &[el.clone(), Value::str(name), extra],
-            )?
-        }
-        _ => {
+        Property::Text | Property::Boolean | Property::Integer | Property::Enum(..) => {
             let interface = match kind {
                 Property::Text => "SVGAnimatedString",
                 Property::Integer => "SVGAnimatedInteger",
@@ -273,6 +211,7 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
             wrappers::hidden(ctx, &obj, "__bset", set)?;
             obj
         }
+        _ => values::create(ctx, el, name, kind)?,
     };
     ctx.member_set(&cache, name, value.clone())?;
     Ok(value)
@@ -392,33 +331,13 @@ fn install_reflections(ctx: &mut Ctx) -> Js<()> {
             Integer,
         ),
         ("SVGFEConvolveMatrixElement", "preserveAlpha", Boolean),
-        (
-            "SVGGraphicsElement",
-            "transform",
-            Factory("makeAnimatedTransformListAttr"),
-        ),
-        (
-            "SVGGradientElement",
-            "gradientTransform",
-            Factory("makeAnimatedTransformListAttr"),
-        ),
-        (
-            "SVGPatternElement",
-            "patternTransform",
-            Factory("makeAnimatedTransformListAttr"),
-        ),
-        (
-            "SVGTextPositioningElement",
-            "x y dx dy rotate",
-            Factory("makeAnimatedItemList"),
-        ),
-        ("SVGStopElement", "offset", Factory("makeAnimatedNumber")),
-        (
-            "SVGMarkerElement",
-            "orientAngle",
-            Factory("makeOrientAngle"),
-        ),
-        ("SVGMarkerElement", "orientType", Factory("makeOrientType")),
+        ("SVGGraphicsElement", "transform", Transform),
+        ("SVGGradientElement", "gradientTransform", Transform),
+        ("SVGPatternElement", "patternTransform", Transform),
+        ("SVGTextPositioningElement", "x y dx dy rotate", Items),
+        ("SVGStopElement", "offset", Number),
+        ("SVGMarkerElement", "orientAngle", OrientAngle),
+        ("SVGMarkerElement", "orientType", OrientType),
     ] {
         reflected(ctx, interface, names, kind)?;
     }
@@ -429,12 +348,7 @@ fn install_reflections(ctx: &mut Ctx) -> Js<()> {
         "SVGPatternElement",
         "SVGMaskElement",
     ] {
-        reflected(
-            ctx,
-            name,
-            "requiredExtensions systemLanguage",
-            Factory("makeStringList"),
-        )?;
+        reflected(ctx, name, "requiredExtensions systemLanguage", Strings)?;
     }
     reflected(ctx, "SVGGradientElement", "href", Text)?;
     for tag in [
@@ -447,12 +361,12 @@ fn install_reflections(ctx: &mut Ctx) -> Js<()> {
     ] {
         let name = interface(tag).expect("SVG tag");
         if tag != "image" && tag != "feimage" {
-            reflected(ctx, name, "viewBox", Factory("makeAnimatedRect"))?;
+            reflected(ctx, name, "viewBox", Rect)?;
         }
-        reflected(ctx, name, "preserveAspectRatio", Factory("makeAnimatedPAR"))?;
+        reflected(ctx, name, "preserveAspectRatio", Aspect)?;
     }
     for name in ["SVGPolylineElement", "SVGPolygonElement"] {
-        reflected(ctx, name, "points animatedPoints", Factory("makePointList"))?;
+        reflected(ctx, name, "points animatedPoints", Points)?;
     }
     let p = proto(ctx, "SVGElement")?;
     for name in ["ownerSVGElement", "viewportElement"] {
@@ -530,77 +444,19 @@ fn install_values(ctx: &mut Ctx) -> Js<()> {
             None,
         );
     }
-    for name in [
-        "SVGLengthList",
-        "SVGNumberList",
-        "SVGStringList",
-        "SVGPointList",
-        "SVGTransformList",
-    ] {
-        let p = proto(ctx, name)?;
-        for prop in ["numberOfItems", "length"] {
-            accessor(
-                ctx,
-                &p,
-                prop,
-                Rc::new(|ctx, this, _| {
-                    let list = ctx.member_get(&this, "__l")?;
-                    invoke(ctx, &list, "len", &[])
-                }),
-                None,
-            );
-        }
-        for (method, op, arity, index) in [
-            ("getItem", "get", 1, Some(0)),
-            ("clear", "clear", 0, None),
-            ("initialize", "init", 1, None),
-            ("appendItem", "append", 1, None),
-            ("insertItemBefore", "insert", 2, None),
-            ("removeItem", "remove", 1, Some(0)),
-            ("replaceItem", "replace", 2, Some(1)),
-        ] {
-            operation(
-                ctx,
-                &p,
-                method,
-                arity,
-                Rc::new(move |ctx, this, args| {
-                    let list = ctx.member_get(&this, "__l")?;
-                    if let Some(i) = index {
-                        let n = invoke(ctx, &list, "len", &[])?
-                            .as_num_opt()
-                            .unwrap_or_default();
-                        let pos = ctx.coerce_number(&args[i])?;
-                        if pos < 0. || pos >= n {
-                            let ctor = ctx.member_get(&ctx.global_this(), "DOMException")?;
-                            return Err(ctx.construct_value(
-                                ctor,
-                                &[Value::str("index"), Value::str("IndexSizeError")],
-                            )?);
-                        }
-                    }
-                    invoke(ctx, &list, op, &args[..arity])
-                }),
-            )?;
-        }
-    }
-    Ok(())
+    values::install(ctx)
 }
 
 pub(super) fn prepare(ctx: &mut Ctx) -> Js<()> {
-    let helpers = ctx.new_object_with_proto(&Null);
-    animation::prepare(ctx, &helpers)?;
-    geometry::prepare(ctx, &helpers)?;
-    matrix::prepare(ctx, &helpers)?;
-    ctx.member_set(&ctx.global_this(), "__svgMath", helpers)?;
-    Ok(())
+    animation::prepare(ctx);
+    geometry::prepare(ctx)?;
+    matrix::prepare(ctx)
 }
 
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let global = ctx.global_this();
     for (key, name) in [
         ("svg.nodeFor", "__nodeFor"),
-        ("svg.factories", "__svgFactories"),
         ("svg.getAttr", "__getAttr"),
         ("svg.setAttr", "__setAttr"),
         ("svg.parseInt", "parseInt"),
@@ -608,11 +464,12 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         let value = ctx.member_get(&global, name)?;
         ctx.set_realm_value_for_host(&global, key, value);
     }
-    eval_loop::remove_globals(ctx, &["__svgFactories"])?;
-    wrap_script_members(ctx)?;
+    graphics::install(ctx)?;
+    elements::install(ctx)?;
     animation::install(ctx)?;
     geometry::install(ctx)?;
     matrix::install(ctx)?;
+    path::install(ctx)?;
     install_values(ctx)?;
     install_reflections(ctx)
 }

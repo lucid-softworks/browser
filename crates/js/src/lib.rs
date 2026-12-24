@@ -356,6 +356,7 @@ pub use iframe::{FramePixels, FrameSnapshot};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
 mod aria;
+mod computed;
 mod creation;
 mod encoding;
 mod indexeddb;
@@ -5857,6 +5858,85 @@ mod tests {
         assert_eq!(
             out.value.as_deref(),
             Some("17|22|0|25|4|200|10|42|22|0|4|90|5|1|InvalidStateError|TypeError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn svg_path_data_commands_and_animation() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+          const el=n=>document.createElementNS('http://www.w3.org/2000/svg',n);
+          const svg=el('svg'),p=el('path'),a=el('animate');
+          document.body.appendChild(svg);svg.appendChild(p);
+          p.setAttribute('d','m1e1-2 .5.4 A5 6 0 0112 14 Z 123');
+          let path=p.getPathData(), log=[path.length,path[1].type,path[1].values.join(','),p.pathSegList[2].sweepFlag];
+          p.setPathData(path); log.push(p.getAttribute('d'));
+          p.appendChild(a);a.setAttribute('attributeName','d');
+          a.setAttribute('from','m10 20 h10 v10 z l10 10');
+          a.setAttribute('to','M20 30 H30 V40 Z L40 50');a.setAttribute('dur','2s');
+          svg.setCurrentTime(1);
+          let list=p.animatedPathSegList;
+          log.push(list[1].x,list[2].y,list[4].x,list[4].y);
+          log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("4|l|0.5,0.4|1|m 10 -2 l 0.5 0.4 A 5 6 0 0 1 12 14 Z|25|35|30|40"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn svg_live_presentation_and_viewport_bounds() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=n=>document.createElementNS('http://www.w3.org/2000/svg',n);
+            const svg=el("svg"),g=el("g"),r=el("rect"),use=el("use");
+            document.body.appendChild(svg);svg.appendChild(g);g.appendChild(r);
+            g.setAttribute("fill","red");g.setAttribute("transform","translate(3,4)");
+            r.setAttribute("width","8");r.setAttribute("height","6");
+            r.setAttribute("transform","scale(2)");
+            const style=getComputedStyle(r), log=[style.fill,g.getBBox().width,r.getCTM().e,
+                svg.checkIntersection(r,{x:4,y:5,width:3,height:4})];
+            r.setAttribute("paint-order","stroke fill markers");
+            r.setAttribute("fill",'#0f0'); r.setAttribute("stroke-opacity","0.5");
+            log.push(style.fill,style.paintOrder,style.getPropertyValue('stroke-opacity'),
+                'strokeWidth' in style,style.length>0,[...style][0]===style.item(0));
+            try{style.fill='none'}catch(e){log.push(e.name)}
+            g.setAttribute('id','group');use.setAttribute('href','#group');g.appendChild(use);
+            log.push(g.getBBox().width);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(out.value.as_deref(),Some("rgb(255, 0, 0)|16|3|true|rgb(0, 255, 0)|stroke|0.5|true|true|true|NoModificationAllowedError|16"),"{out:?}");
+    }
+
+    #[test]
+    fn svg_lengths_and_lists_retain_their_sources() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=n=>document.createElementNS('http://www.w3.org/2000/svg',n);
+            const svg=el("svg"),g=el("g"),r=el("rect"),t=el("text");
+            const width=r.width, x=t.x.baseVal, transforms=g.transform.baseVal;
+            const l=svg.createSVGLength(); l.valueAsString="2in";
+            let log=[l.value,l.unitType]; l.convertToSpecifiedUnits(5);log.push(l.valueAsString);
+            width.baseVal.valueAsString='1in';log.push(width.animVal.value,width.baseVal.valueInSpecifiedUnits);
+            try{width.animVal.value=7}catch(e){log.push(e.name)}
+            t.setAttribute("x","1 2 3"); log.push(x.length,x.getItem(2).value);
+            g.setAttribute("transform","scale(2) translate(3,4)");
+            log.push(transforms.length,transforms.consolidate().matrix.e);
+            g.removeAttribute('transform');log.push(transforms.length);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("192|8|192px|96|1|NoModificationAllowedError|3|3|2|6|0"),
             "{out:?}"
         );
     }

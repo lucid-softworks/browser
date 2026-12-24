@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    for name in ["document", "browser_env", "svg"] {
+    for name in ["document", "browser_env"] {
         let path = format!("src/bootstrap/{name}.js");
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read_to_string(&path).unwrap();

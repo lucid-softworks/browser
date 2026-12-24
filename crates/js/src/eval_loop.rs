@@ -120,6 +120,7 @@ pub(crate) fn prepare_environment(
     }
     configure_page(scope, url)?;
     encoding::install(scope).map_err(|_| "Encoding")?;
+    computed::install(scope).map_err(|_| "computed style")?;
     url::install(scope).map_err(|_| "URL")?;
     reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
     events::install(scope, &global).map_err(|_| "DOM events")?;
@@ -128,8 +129,6 @@ pub(crate) fn prepare_environment(
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
     indexeddb::install(host.context()).map_err(|_| "IndexedDB")?;
     webcrypto::install(host.context()).map_err(|_| "Web Crypto")?;
-    // SVG DOM (SVG* interfaces, animated-attribute reflection, SMIL) — depends on browser-env.
-    bundle!("svg", SVG_BOOTSTRAP, "<svg>");
     svg_interfaces::members::install(host.context()).map_err(|_| "SVG members")?;
     Ok(())
 }
@@ -206,11 +205,6 @@ pub(crate) const DOCUMENT_BOOTSTRAP: &str = include_str!("bootstrap/document.js"
 /// document via the JS `document` layer + the node-id `document.__getAttr/__setAttr/__removeAttr`
 /// helpers (now built over the native primitives in DOCUMENT_BOOTSTRAP).
 pub(crate) const BROWSER_ENV_BOOTSTRAP: &str = include_str!("bootstrap/browser_env.js");
-
-/// SVG DOM: the SVG* IDL interface constructors, animated-attribute reflection
-/// (SVGAnimatedLength.baseVal/animVal), and a SMIL animation engine. Depends on the element
-/// wrapper machinery + DOMException from <browser-env>; enrichElement calls into `__svgEnrich`.
-pub(crate) const SVG_BOOTSTRAP: &str = include_str!("bootstrap/svg.js");
 
 // ---------------------------------------------------------------------------------------------
 // Event loop drain + script evaluation against a Lumen realm.

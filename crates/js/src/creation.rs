@@ -127,7 +127,7 @@ fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Valu
             tag,
             attrs: Default::default(),
             value: None,
-            namespace: None,
+            namespace: name.ns.filter(|ns| ns != HTML),
         }),
         None,
     );

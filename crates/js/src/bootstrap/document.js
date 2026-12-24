@@ -1461,7 +1461,7 @@
     if (!isValidNameImpl(nm, true)) { invalidCharacterError(); }
     var isHtml = namespaceURI === HTML_NS;
     var local = isHtml ? asciiLower(nm) : nm;
-    var id = __createElement(local);
+    var id = __createElement(local, namespaceURI);
     __nsMeta[id] = {
       namespaceURI: (namespaceURI === undefined || namespaceURI === null || namespaceURI === "") ? null : String(namespaceURI),
       prefix: null, localName: local, qualifiedName: local, isHTML: isHtml
@@ -1476,7 +1476,7 @@
     var nm = String(name);
     if (!isValidNameImpl(nm, true)) { invalidCharacterError(); }
     var ns = (namespaceURI === undefined || namespaceURI === null || namespaceURI === "") ? null : String(namespaceURI);
-    var id = __createElement(nm);
+    var id = __createElement(nm, ns);
     __nsMeta[id] = {
       namespaceURI: ns, prefix: null, localName: nm, qualifiedName: nm, isHTML: ns === HTML_NS
     };
