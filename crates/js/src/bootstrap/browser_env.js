@@ -15959,6 +15959,25 @@
       __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
     }
   }
+  function implicitlySubmit(field) {
+    var form = __findForm(field);
+    if (!form) { return; }
+    // An external form owner can put the default button before the form itself.
+    var controls = document.querySelectorAll("input,button"), blockers = 0;
+    for (var i = 0; i < controls.length; i++) {
+      var control = controls[i];
+      if (__findForm(control) !== form) { continue; }
+      var button = __activationTag(control) === "button";
+      var type = __activationType(control, button ? "submit" : "text");
+      if (button ? type !== "reset" && type !== "button" : type === "submit" || type === "image") {
+        // A disabled default button still prevents fallback to another submitter.
+        if (!control.matches(":disabled")) { activateKeyButton(control, __idOf(control)); }
+        return;
+      }
+      if (!button && (textInputTypes[type] || /^(date|month|week|time|datetime-local)$/.test(type))) { blockers++; }
+    }
+    if (blockers <= 1) { __submitForm(form, null, true); }
+  }
   // The host passes cancellation forward between each phase of the key press.
   function setTextRange(el, start, end, direction) {
     def(el, "selectionStart", start);
@@ -16065,7 +16084,7 @@
             __dispatchSyntheticEvent(nodeId, "change", {});
           }
           el.__userEditStart = undefined;
-          __submitForm(__findForm(el), null, true);
+          implicitlySubmit(el);
         }
       }
     }
