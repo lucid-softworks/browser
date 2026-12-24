@@ -98,6 +98,7 @@ struct LayoutCache {
     dh: u32,
     root: layout::LayoutBox,
     content_h: f32,
+    viewport_scroll_hidden: bool,
     /// The cascade's computed styles (kept so SVG rasterization can read inline `<svg>` shapes'
     /// CSS `fill`/`stroke` and forced-colors state, which aren't carried on the layout tree).
     styles: std::collections::HashMap<dom::NodeId, style::ComputedStyle>,
@@ -4721,6 +4722,30 @@ mod tests {
         );
         assert_eq!(px_rgb(&fb, 1, 1), [0, 0, 0]);
         assert_eq!(px_rgb(&fb, 50, 20), [255, 0, 0]);
+    }
+
+    #[test]
+    fn hidden_viewport_suppresses_wheel_and_scrollbar_but_allows_script_scroll() {
+        for (name, rule) in [
+            ("root", "html{overflow-y:hidden}"),
+            ("body", "body{overflow:hidden}"),
+            ("clip", "html{overflow:clip}"),
+        ] {
+            let mut e=load_rendered(&format!("<!doctype html><style>body{{margin:0;background:white}}{rule}</style><body><div style='height:400px'></div>"),&format!("browser_hidden_scroll_{name}.html"),160,100);
+            assert_eq!(px_at(&e, 154, 12), (255, 255, 255));
+            e.scroll_at(50., 40., 40.);
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "0");
+            e.console_eval("window.scrollTo(0, 30)");
+            e.tick();
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "30");
+            e.console_eval("document.documentElement.style.overflow='auto'; document.body.style.overflow='visible'");
+            e.render();
+            e.scroll_at(50., 40., 40.);
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "70");
+        }
     }
 
     #[test]
