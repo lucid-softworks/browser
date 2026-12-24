@@ -388,7 +388,11 @@ pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
     }
 }
 
-pub(crate) type LinkedCss = HashMap<dom::NodeId, (String, Rc<str>)>;
+#[derive(Default)]
+pub(crate) struct LinkedCss {
+    links: HashMap<dom::NodeId, (String, Rc<str>)>,
+    imports: HashMap<String, Rc<str>>,
+}
 
 /// Collect applicable inline and linked author stylesheets in document order, preserving bases.
 pub(crate) fn collect_author_sheets(
@@ -409,6 +413,7 @@ pub(crate) fn collect_author_sheets(
     /// One author stylesheet in document order. `seq` is the node id (arena nodes are allocated in
     /// creation order), which determines the preferred set independent of final tree order. `base` is
     /// the URL relative `url(...)`s in this sheet resolve against (the sheet's own URL).
+    #[derive(Clone)]
     struct SheetEntry {
         media: Option<String>,
         title: Option<String>,
@@ -486,11 +491,11 @@ pub(crate) fn collect_author_sheets(
     // A different document base or href must load the newly resolved URL.
     let mut previous = std::mem::take(linked);
     let mut load = |id: dom::NodeId, url: &str| {
-        let css = match previous.remove(&id) {
+        let css = match previous.links.remove(&id) {
             Some((old_url, css)) if old_url == url => css,
             _ => Rc::from(fetch_link_css(url, fetcher)?),
         };
-        linked.insert(id, (url.to_owned(), Rc::clone(&css)));
+        linked.links.insert(id, (url.to_owned(), Rc::clone(&css)));
         Some(css)
     };
     walk(doc, doc.root(), &mut entries, &mut load, &doc_base);
@@ -507,8 +512,62 @@ pub(crate) fn collect_author_sheets(
 
     // Parse each applicable sheet against its own base, in document order (the cascade applies sheets
     // in order, so per-sheet parsing preserves the previous concatenated order while keeping bases).
+    // Include imported sheets before their owner, just as painting does. Keep
+    // the owner metadata, but resolve nested URLs against the imported file.
+    fn expand(
+        entry: SheetEntry,
+        seen: &mut std::collections::HashSet<String>,
+        load: &mut impl FnMut(&str) -> Option<Rc<str>>,
+        out: &mut Vec<SheetEntry>,
+    ) {
+        if entry.css.contains('@') {
+            for spec in css::extract_imports(&entry.css) {
+                let url = join_url(&entry.base, &spec);
+                if !seen.insert(url.clone()) {
+                    continue;
+                }
+                if let Some(css) = load(&url) {
+                    expand(
+                        SheetEntry {
+                            base: url,
+                            css,
+                            ..entry.clone()
+                        },
+                        seen,
+                        load,
+                        out,
+                    );
+                }
+            }
+        }
+        out.push(entry);
+    }
+    let mut remaining = 100usize;
+    let mut load_import = |url: &str| {
+        remaining = remaining.checked_sub(1)?;
+        if let Some(text) = linked.imports.get(url) {
+            return Some(Rc::clone(text));
+        }
+        let text: Rc<str> = previous
+            .imports
+            .remove(url)
+            .or_else(|| fetch_link_css(url, fetcher).map(Rc::from))?;
+        linked.imports.insert(url.to_owned(), Rc::clone(&text));
+        Some(text)
+    };
+    // Imports belong to the same style set as their owner. Resolve them once
+    // in source order before selecting the active set, as for linked sheets.
+    let mut ordered = Vec::new();
+    for entry in &entries {
+        if !entry.css.contains('@') {
+            ordered.push(entry.clone());
+            continue;
+        }
+        let mut seen = std::collections::HashSet::from([entry.base.clone()]);
+        expand(entry.clone(), &mut seen, &mut load_import, &mut ordered);
+    }
     let mut sheets: Vec<css::Stylesheet> = Vec::new();
-    for e in &entries {
+    for e in &ordered {
         let applies = e.alternate
             || match e.title.as_deref() {
                 None | Some("") => true,

@@ -2969,6 +2969,37 @@ mod tests {
     }
 
     #[test]
+    fn script_styles_include_nested_imports_before_the_owner_and_break_cycles() {
+        let doc =
+            html::parse(r#"<link rel="stylesheet" href="css/home.css"><body><div></div></body>"#);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let requests = calls.clone();
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(move |url| {
+            requests.borrow_mut().push(url.to_owned());
+            let body = match url {
+                "https://example.test/css/home.css" => {
+                    r#"@import "base/layout.css"; div {height:30px}"#
+                }
+                "https://example.test/css/base/layout.css" => {
+                    r#"@import "../home.css"; div {width:80px;height:10px}"#
+                }
+                _ => return None,
+            };
+            Some((body.to_owned(), "text/css".into()))
+        });
+        let mut cache = LinkedCss::default();
+        let node = find_by_tag(&doc, doc.root(), "div").unwrap();
+        for _ in 0..2 {
+            let sheets = collect_author_sheets(&doc, &fetcher, "https://example.test/", &mut cache);
+            assert_eq!(sheets.len(), 2);
+            let styles = style::cascade(&doc, &sheets);
+            assert_eq!(styles[&node].width, Some(80.));
+            assert_eq!(styles[&node].height, Some(30.));
+        }
+        assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[test]
     fn linked_stylesheet_cascade_fetches_relative_href_against_document_base() {
         let doc = html::parse(
             r#"<html><head><base href="../assets/"><link rel="stylesheet" href="app.css"></head>
