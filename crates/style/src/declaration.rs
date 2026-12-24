@@ -117,7 +117,19 @@ fn canonicalize_text_value(
     parent: &ComputedStyle,
 ) -> String {
     match prop {
-        "text-align" if value == "match-parent" => parent.get_property("text-align"),
+        // Unlike inherit, match-parent freezes logical alignment in the parent's direction.
+        "text-align" if value == "match-parent" => {
+            let inherited = parent.get_property("text-align");
+            if matches!(inherited.as_str(), "start" | "end") {
+                match parent.text_align.resolve(parent.direction) {
+                    TextAlign::Left => "left".into(),
+                    TextAlign::Right => "right".into(),
+                    _ => inherited,
+                }
+            } else {
+                inherited
+            }
+        }
         "text-justify" if value == "distribute" => "inter-character".to_string(),
         "word-spacing" if value == "normal" => "0px".to_string(),
         "letter-spacing" if matches!(value.as_str(), "0" | "0px") => "normal".to_string(),
@@ -1495,6 +1507,16 @@ pub(crate) fn apply_declaration(
             _ => lower,
         };
         let computed = canonicalize_text_value(prop, computed, style, parent);
+        if prop == "text-align" {
+            match computed.as_str() {
+                "start" => style.text_align = TextAlign::Start,
+                "end" => style.text_align = TextAlign::End,
+                "left" => style.text_align = TextAlign::Left,
+                "center" => style.text_align = TextAlign::Center,
+                "right" => style.text_align = TextAlign::Right,
+                _ => {}
+            }
+        }
         style.extra_properties.insert(prop.to_string(), computed);
         if prop == "white-space" {
             let current = style.get_property("text-wrap");
@@ -1892,12 +1914,6 @@ pub(crate) fn apply_declaration(
         "font-style" => match val.trim().to_ascii_lowercase().as_str() {
             "italic" | "oblique" => style.italic = true,
             "normal" => style.italic = false,
-            _ => {}
-        },
-        "text-align" => match val.trim().to_ascii_lowercase().as_str() {
-            "left" => style.text_align = TextAlign::Left,
-            "center" => style.text_align = TextAlign::Center,
-            "right" => style.text_align = TextAlign::Right,
             _ => {}
         },
         "vertical-align" => match val.trim().to_ascii_lowercase().as_str() {

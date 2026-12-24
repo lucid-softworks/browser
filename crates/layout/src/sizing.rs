@@ -297,7 +297,10 @@ pub(crate) fn text_align_of(
     node: Option<dom::NodeId>,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> TextAlignLocal {
-    match node.and_then(|n| styles.get(&n)).map(|cs| cs.text_align) {
+    match node
+        .and_then(|n| styles.get(&n))
+        .map(|cs| cs.text_align.resolve(cs.direction))
+    {
         Some(style::TextAlign::Center) => TextAlignLocal::Center,
         Some(style::TextAlign::Right) => TextAlignLocal::Right,
         _ => TextAlignLocal::Left,
