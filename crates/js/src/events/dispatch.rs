@@ -367,17 +367,9 @@ pub(super) fn install(ctx: &mut Ctx, args: &[Value]) -> Js<()> {
         Rc::new(|ctx, _, args| dispatch(ctx, arg(args, 0), arg(args, 1))),
     );
     wrappers::hidden(ctx, &g, "__dispatchEventObject", direct)?;
-    let load = ctx.new_native_fn(
-        "__hasLoadListener",
-        0,
-        Rc::new(|ctx, _, _| {
-            Ok(Bool(
-                ctx.realm_resource_for_host::<ObservedLoad>(&ctx.global_this())
-                    .unwrap()
-                    .0
-                    .get(),
-            ))
-        }),
-    );
-    wrappers::hidden(ctx, &g, "__hasLoadListener", load)
+    Ok(())
+}
+pub(crate) fn observes_load(ctx: &Ctx) -> bool {
+    ctx.realm_resource_for_host::<ObservedLoad>(&ctx.global_this())
+        .is_some_and(|v| v.0.get())
 }

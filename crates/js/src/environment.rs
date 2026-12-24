@@ -2,6 +2,8 @@
 use super::*;
 use wrappers::hidden;
 use Value::{Bool, Null, Num, Undefined};
+pub(super) mod focus;
+mod lifecycle;
 pub(super) mod location;
 pub(super) mod navigator;
 mod viewport;
@@ -118,6 +120,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     }
     location::install(ctx, &g)?;
     viewport::install(ctx, &g)?;
+    lifecycle::install(ctx, &g)?;
     let orientation = object(
         ctx,
         &[
@@ -149,4 +152,29 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         &[("confirm", 0), ("prompt", 0)],
         |_, _, name, _| Ok(if name == "confirm" { Bool(false) } else { Null }),
     )
+}
+
+fn field(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<Rc<str>> {
+    let v = ctx.member_get(obj, key)?;
+    ctx.coerce_string(&v)
+}
+fn number(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<f64> {
+    let v = ctx.member_get(obj, key)?;
+    ctx.coerce_number(&v)
+}
+fn items(ctx: &mut Ctx, list: &Value) -> Js<Vec<Value>> {
+    let n = number(ctx, list, "length")? as usize;
+    (0..n)
+        .map(|i| ctx.member_get(list, &i.to_string()))
+        .collect()
+}
+fn query(ctx: &mut Ctx, selector: &str) -> Js<Vec<Value>> {
+    let d = global(ctx, "document")?;
+    let list = invoke(ctx, &d, "querySelectorAll", &[Value::str(selector)])?;
+    items(ctx, &list)
+}
+fn event(ctx: &mut Ctx, ctor: &str, name: &str, fields: &[(&str, Value)]) -> Js {
+    let c = global(ctx, ctor)?;
+    let init = object(ctx, fields)?;
+    ctx.construct_value(c, &[Value::str(name), init])
 }

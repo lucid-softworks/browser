@@ -37,7 +37,7 @@ const HANDLERS: &[&str] = &[
     "onwebkitanimationiteration",
     "onwebkittransitionend",
 ];
-const WINDOW: &[&str] = &[
+pub(crate) const WINDOW: &[&str] = &[
     "onafterprint",
     "onbeforeprint",
     "onbeforeunload",

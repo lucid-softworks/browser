@@ -4,7 +4,7 @@ use super::*;
 use lumen::embed::WeakObject;
 use Value::{Bool, Null, Num, Undefined};
 mod abort;
-mod dispatch;
+pub(super) mod dispatch;
 pub(super) mod handlers;
 mod input;
 mod interfaces;

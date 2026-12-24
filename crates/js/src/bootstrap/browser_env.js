@@ -30,81 +30,6 @@
   // --- location (populated from globalThis.__pageURL below) --------------------------------
   var parseURL = globalThis.__urlRecord;
   delete globalThis.__urlRecord;
-  // CSSOM View alignment in the horizontal writing mode. For "nearest", an
-  // oversized target that spans both edges is already as visible as possible.
-  function revealDelta(start, size, edge, extent, align) {
-    var first = start - edge, last = first + size - extent;
-    if (align === "center") { return (first + last) / 2; }
-    if (align === "end") { return last; }
-    if (align !== "nearest") { return first; }
-    if (first < 0 && last < 0) { return Math.max(first, last); }
-    if (first > 0 && last > 0) { return Math.min(first, last); }
-    return 0;
-  }
-  function changeElementFocus(next) {
-    var oldId = __focusedNode();
-    var old = oldId >= 0 ? __nodeFor(oldId) : null;
-    if (old === next) { return; }
-    function fire(el, type, bubbles, related) {
-      el.dispatchEvent(new globalThis.FocusEvent(type, { bubbles: bubbles, composed: true, relatedTarget: related }));
-    }
-    if (old) {
-      __setFocusedNode(-1);
-      fire(old, "blur", false, next);
-      fire(old, "focusout", true, next);
-    }
-    // A blur handler may have focused another control or removed the target.
-    if (!next || __focusedNode() >= 0 || !next.isConnected) { return; }
-    __setFocusedNode(next.__node);
-    fire(next, "focus", false, old);
-    if (__focusedNode() === next.__node) { fire(next, "focusin", true, old); }
-  }
-  function focusElement(options) {
-    if (!this.isConnected || this.__node === __focusedNode()) { return; }
-    var tag = this.localName;
-    if (/^(button|input|select|textarea)$/.test(tag) && this.disabled) { return; }
-    if (tag === "input" && this.type === "hidden") { return; }
-    if (!this.hasAttribute("tabindex") && !/^(button|input|select|textarea|summary|iframe)$/.test(tag)
-        && !(tag === "a" && this.hasAttribute("href"))
-        && !(this.hasAttribute("contenteditable") && this.getAttribute("contenteditable") !== "false")) { return; }
-    if (this.closest("[inert]") || !this.getClientRects().length || getComputedStyle(this).visibility === "hidden") { return; }
-    changeElementFocus(this);
-    if (__focusedNode() === this.__node && !(options && options.preventScroll)) {
-      scrollElementIntoView.call(this, { block: "nearest", inline: "nearest" });
-    }
-  }
-  function blurElement() {
-    if (__focusedNode() === this.__node) { changeElementFocus(null); }
-  }
-  function scrollElementIntoView(options) {
-    if (!this.isConnected || !this.getClientRects().length) { return; }
-    var block = options === false ? "end" : (options && options.block) || "start";
-    var inline = (options && options.inline) || "nearest";
-    var rect = this.getBoundingClientRect(), x = rect.left, y = rect.top;
-    // Carry the actual clamped movement of this initial rectangle up
-    // the ancestor chain so outer containers align the newly revealed box.
-    for (var el = this; el && el !== document.documentElement; el = el.parentElement) {
-      var style = getComputedStyle(el);
-      if (el !== this && el !== document.body) {
-        var scrollX = /^(auto|scroll|hidden)$/.test(style.overflowX || style.overflow);
-        var scrollY = /^(auto|scroll|hidden)$/.test(style.overflowY || style.overflow);
-        if (scrollX || scrollY) {
-          var port = el.getBoundingClientRect(), left = el.scrollLeft, top = el.scrollTop;
-          var dx = scrollX ? revealDelta(x, rect.width, port.left + el.clientLeft, el.clientWidth, inline) : 0;
-          var dy = scrollY ? revealDelta(y, rect.height, port.top + el.clientTop, el.clientHeight, block) : 0;
-          if (dx || dy) {
-            el.scrollTo(left + dx, top + dy);
-            x -= el.scrollLeft - left;
-            y -= el.scrollTop - top;
-          }
-          if (options && options.container === "nearest") { return; }
-        }
-      }
-      if (style.position === "fixed") { return; }
-    }
-    var delta = revealDelta(y, rect.height, 0, globalThis.innerHeight, block);
-    if (delta) { globalThis.scrollBy(0, delta); }
-  }
   // Let Lumen allocate the receiver with new.target.prototype, including for
   // page-defined subclasses. Rust initializes all Web IDL members and state.
   __installEvents(function (init, optional) {
@@ -122,9 +47,8 @@
   var eventState = globalThis.__eventState;
   delete globalThis.__eventState;
   delete globalThis.__installEvents;
-  var installEvents = globalThis.__installEventTarget, hasLoadListener = globalThis.__hasLoadListener;
+  var installEvents = globalThis.__installEventTarget;
   delete globalThis.__installEventTarget;
-  delete globalThis.__hasLoadListener;
   var __reportingListenerError = false;
   function reportListenerError(error) {
     (globalThis.__timerErrors || []).push((error && error.stack) || String(error));
@@ -324,200 +248,8 @@
   installEvents(globalThis);
   installEvents(document);
 
-  // `window.postMessage(message, targetOrigin[, transfer])` / `window.postMessage(message, options)`.
-  // Single browsing context: there are no cross-origin frames to route to, so this is same-window
-  // delivery — structured-clone the message now (per spec, serialization happens at call time) and
-  // queue a task to fire a `message` MessageEvent at the window. `targetOrigin` is accepted and
-  // ignored (we only ever post to ourselves). Used by WPT's testdriver.js to reach the testharness
-  // context (`test_driver.message_test`), and by pages doing same-window messaging.
-  def(globalThis, "postMessage", function (message, targetOriginOrOptions, transfer) {
-    var data;
-    try { data = globalThis.structuredClone(message); } catch (e) { data = message; }
-    // Transfer list: 3-arg `(message, targetOrigin, transfer)` or 2-arg `(message, {transfer})`.
-    var ports = [];
-    if (Array.isArray(transfer)) { ports = transfer.slice(); }
-    else if (targetOriginOrOptions && typeof targetOriginOrOptions === "object" &&
-             Array.isArray(targetOriginOrOptions.transfer)) { ports = targetOriginOrOptions.transfer.slice(); }
-    var origin = "";
-    try { origin = (globalThis.location && globalThis.location.origin) || ""; } catch (e2) {}
-    if (origin === "null") { origin = ""; }
-    setTimeout(function () {
-      var ev = new globalThis.MessageEvent("message", {
-        data: data, origin: origin, source: globalThis, ports: ports
-      });
-      globalThis.__dispatchEventObject(globalThis, ev);
-    }, 0);
-  });
-
-  // --- DOM lifecycle dispatch (driven from Rust during the drain) --------------------------
-  var readyState = "loading";
-  Object.defineProperty(document, "readyState", { get: function () { return readyState; }, enumerable: true, configurable: true });
-  // The document's window. Code reads `document.defaultView` (and `node.ownerDocument.defaultView`)
-  // to reach the global — e.g. google's `_.ai = a => a ? a.defaultView : window`, then
-  // `_.ai(doc).devicePixelRatio`. Must be the same object as window/globalThis/self.
-  if (!("defaultView" in document)) { def(document, "defaultView", globalThis); }
-  document.referrer = "";
-  // `document.currentScript`: real browsers return the executing <script> element. We don't
-  // track it, so expose a harmless stub element (with a no-op remove()) so inline bootstraps
-  // like `document.currentScript.remove()` (TanStack/React hydration) don't throw.
-  document.currentScript = {
-    remove: fn, setAttribute: fn, getAttribute: function () { return null; },
-    removeAttribute: fn, hasAttribute: function () { return false; },
-    addEventListener: fn, removeEventListener: fn, appendChild: function (c) { return c; },
-    parentNode: null, parentElement: null, nextSibling: null, previousSibling: null,
-    src: "", type: "", async: false, defer: false, dataset: {}, style: {},
-  };
-
-  function makeEvent(type) {
-    return new globalThis.Event(type, { bubbles: type === "DOMContentLoaded" });
-  }
-  function fireOn(target, type) {
-    if (target && typeof target.dispatchEvent === "function") {
-      // dispatchEvent already invokes both addEventListener listeners AND the `on<type>` handler
-      // (e.g. window.onload), so we must NOT call the handler again here — that double-fires `load`,
-      // which makes pages that build state in onload (e.g. testharness `test()`s) run twice.
-      try { target.dispatchEvent(makeEvent(type)); } catch (e) { (globalThis.__timerErrors || []).push((e&&e.stack||String(e))); }
-      return;
-    }
-    // Fallback for a target without a real dispatchEvent: invoke the `on<type>` handler directly.
-    var on = target ? target["on" + type] : null;
-    if (typeof on === "function") {
-      try { on.call(target, makeEvent(type)); } catch (e) { (globalThis.__timerErrors || []).push((e&&e.stack||String(e))); }
-    }
-  }
-  // Called from Rust's drain phase, in order, to advance readyState and fire lifecycle events.
-  // MUST be idempotent: the drain calls it on every tick, but `DOMContentLoaded`/`load`/`pageshow`
-  // are one-shot — firing them repeatedly breaks non-idempotent handlers (analytics init, jQuery
-  // ready, testharness.js completion, etc.). Guard so the sequence runs exactly once.
-  var __lifecycleFired = false;
-  def(globalThis, "__fireLifecycleEvents", function () {
-    if (__lifecycleFired) { return; }
-    __lifecycleFired = true;
-    // Build child browsing contexts for static iframes first (in the drain, where it's safe), so their
-    // realms are ready before this document's load event and its onload handlers run.
-    globalThis.__loadStaticFrames();
-    readyState = "interactive";
-    globalThis.__finalizeNavTiming("interactive");
-    fireOn(document, "readystatechange");
-    fireOn(document, "DOMContentLoaded");
-    // Process initial candidates once. Leave existing focus, fragment navigation
-    // and the separate dialog/popover focusing steps alone.
-    if (__focusedNode() < 0 && !location.hash) {
-      var candidates = document.querySelectorAll("[autofocus]");
-      for (var i = 0; i < candidates.length && __focusedNode() < 0; i++) {
-        var candidate = candidates[i];
-        if (candidate.closest("dialog,[popover]") || candidate.matches(":disabled")) { continue; }
-        focusElement.call(candidate);
-      }
-    }
-    readyState = "complete";
-    fireOn(document, "readystatechange");
-    // Fire `load` on each connected, enabled stylesheet <link> with an inline `data:` sheet before
-    // the window load — those are available synchronously. We deliberately do NOT fire for external
-    // hrefs here: we can't tell when a real (possibly slow / render-blocking) sheet has finished
-    // loading, and firing early would run a page's onload check before its CSS is applied.
-    try {
-      var __lks = document.querySelectorAll("link[rel~=stylesheet]");
-      for (var __i = 0; __i < __lks.length; __i++) {
-        var __lk = __lks[__i];
-        var __href = __lk.getAttribute && __lk.getAttribute("href");
-        if (__lk.__loadFired || !__href || __href.slice(0, 5) !== "data:" || __lk.disabled) { continue; }
-        def(__lk, "__loadFired", true);
-        try { __lk.dispatchEvent(new Event("load")); } catch (e) {}
-      }
-    } catch (e) {}
-    // Fire `load` on each <link rel=preload> (e.g. a preloaded image) once the page's resources have
-    // been fetched. Reftests commonly gate takeScreenshot() on a preload's onload, so without this
-    // the `reftest-wait` class never clears and the test times out.
-    try {
-      var __pls = document.querySelectorAll("link[rel~=preload]");
-      for (var __k = 0; __k < __pls.length; __k++) {
-        var __pl = __pls[__k];
-        if (__pl.__loadFired || !(__pl.getAttribute && __pl.getAttribute("href"))) { continue; }
-        def(__pl, "__loadFired", true);
-        try { __pl.dispatchEvent(new Event("load")); } catch (e) {}
-      }
-    } catch (e) {}
-    // <style> elements fire `load` once their style block is processed (synchronously available).
-    try {
-      // Avoid materializing wrappers and their ancestor chain solely for an
-      // unobserved event. Keep the tree-scoped query for actual dispatch.
-      var observable = hasLoadListener();
-      if (!observable) {
-        var styleIds = __getElementsByTagName("style");
-        for (var si = 0; si < styleIds.length; si++) {
-          if (__cachedNode(styleIds[si]) || __getAttr(styleIds[si], "onload") != null) {
-            observable = true;
-            break;
-          }
-        }
-      }
-      var __sts = observable ? document.querySelectorAll("style") : [];
-      for (var __j = 0; __j < __sts.length; __j++) {
-        var __st = __sts[__j];
-        if (__st.__loadFired) { continue; }
-        def(__st, "__loadFired", true);
-        try { __st.dispatchEvent(new Event("load")); } catch (e) {}
-      }
-    } catch (e) {}
-    // Pick up the <body>/<frameset> window-reflecting event-handler content attributes (onload,
-    // onunload, onresize, …) and bind them on the Window before firing load. A page may set a
-    // `<body onload="...">` without any script ever touching `document.body` (so the element wrapper
-    // — which normally compiles inline handlers — is never created); compiling them here guarantees
-    // the handler runs. This is what unblocks the many `check-layout-th.js` tests that start from
-    // `<body onload="checkLayout(...)">`.
-    try {
-      // Read the native attribute list without constructing a body wrapper.
-      var __bodyish = __bodyId();
-      if (__bodyish < 0) { __bodyish = __getElementsByTagName("frameset")[0]; }
-      var __wrh = globalThis.__windowReflectedBodyHandlers || {};
-      if (__bodyish >= 0) {
-        var __bn = __attrNames(__bodyish);
-        for (var __bi = 0; __bi < __bn.length; __bi++) {
-          var __bname = __bn[__bi];
-          if (__wrh[__bname] && typeof globalThis[__bname] !== "function") {
-            try { globalThis[__bname] = new Function("event", __getAttr(__bodyish, __bname)); } catch (e) {}
-          }
-        }
-      }
-    } catch (e) {}
-    globalThis.__finalizeNavTiming("complete");
-    fireOn(window, "load");
-    fireOn(document, "load");
-    fireOn(window, "pageshow");
-  });
-
-  // --- document extras ---------------------------------------------------------------------
-  // Delegate to the Rust-side cookie jar (shared with HTTP requests) so that cookies set via
-  // Set-Cookie headers are visible to document.cookie and vice-versa. The host provides proper
-  // domain/path/secure/httpOnly matching via the native bridge.
-  Object.defineProperty(document, "cookie", {
-    get: function () { try { return __cookie(); } catch (e) { return ""; } },
-    set: function (v) {
-      // A document.cookie write is observable by the Cookie Store API's change event — but only when
-      // it actually changes the jar value (capture before/after around the write to diff).
-      var nm = null, before;
-      try { nm = globalThis.__cookieNameOf(String(v)); before = globalThis.__cookieValueOf(nm); } catch (e) {}
-      try { __setCookie(String(v)); } catch (e) {}
-      try { if (nm != null && globalThis.__cookieStoreFireDiff) { globalThis.__cookieStoreFireDiff(nm, before); } } catch (e) {}
-    },
-    enumerable: true, configurable: true
-  });
-
-  // head / documentElement may be missing from the native document; add lazy getters that
-  // resolve via querySelector without clobbering existing accessors (e.g. `body`).
-  function ensureGetter(name, selector) {
-    var d = Object.getOwnPropertyDescriptor(document, name);
-    if (d && (d.get || d.value)) { return; }
-    Object.defineProperty(document, name, {
-      get: function () { try { return document.querySelector(selector); } catch (e) { return null; } },
-      enumerable: true, configurable: true
-    });
-  }
-  ensureGetter("head", "head");
-  // documentElement / body already exist as native accessors; only add head defensively.
-
-  // getElementsByClassName is now a real native binding on document; nothing to add here.
+  var fireOn = globalThis.__fireOn;
+  delete globalThis.__fireOn;
 
   // --- write-through style / classList / dataset, backed by the real DOM attrs --------------
   // All three read and write the element's `style` / `class` / `data-*` attributes in the shared
@@ -4238,9 +3970,6 @@
       r.toJSON = function () { return this; };
       return [r];
     },
-    scrollIntoView: scrollElementIntoView,
-    focus: focusElement,
-    blur: blurElement,
     click: function () {
         if (this.hasAttribute && this.hasAttribute("disabled")) { return; }
         var ev = new globalThis.MouseEvent("click", { bubbles: true, cancelable: true, composed: true });
@@ -12384,28 +12113,6 @@
   });
 
   // --- key input handler (driven from Rust on physical key presses) -------------------------
-  function advanceTabFocus(backward) {
-    var current = document.activeElement;
-    var candidates = Array.from(document.querySelectorAll(
-      "a[href],button,input,select,textarea,summary,iframe,[tabindex],[contenteditable]"
-    )).filter(function (node) {
-      return node === current || node.tabIndex >= 0 ||
-        (!node.hasAttribute("tabindex") && node.hasAttribute("contenteditable") && node.contentEditable !== "false");
-    });
-    // Positive tabindex values precede the normal document order. Stable sorting
-    // preserves tree order among equal priorities.
-    function priority(node) { return node.tabIndex > 0 ? node.tabIndex : Infinity; }
-    candidates.sort(function (a, b) { return priority(a) - priority(b); });
-    if (backward) { candidates.reverse(); }
-    for (var i = candidates.indexOf(current) + 1; i < candidates.length; i++) {
-      var next = candidates[i];
-      if (next.closest("[hidden]") || next.matches(":disabled") || getComputedStyle(next).display === "none") { continue; }
-      focusElement.call(next);
-      if (document.activeElement !== current) { return true; }
-    }
-    changeElementFocus(null);
-    return false;
-  }
   // Reuse mouse activation so click cancellation and form defaults follow the
   // same path as pointer input. A handler may disable or remove the button.
   function activateKeyButton(el, nodeId) {
@@ -12479,7 +12186,7 @@
     if (phase === "keypress") { return allowMutation; }
 
     if ((!phase || phase === "default") && allowMutation) {
-      if (key === "Tab") { return advanceTabFocus(shift) ? true : "leave-page"; }
+      if (key === "Tab") { return globalThis.__advanceTabFocus(shift) ? true : "leave-page"; }
       if (key === "Enter") {
         if (el.isConnected && __activationTag(el) === "a" && el.hasAttribute("href")) {
           __dispatchSyntheticEvent(nodeId, "click", { detail: 0, button: 0 });
