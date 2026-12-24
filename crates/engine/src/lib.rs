@@ -3831,6 +3831,32 @@ mod tests {
     }
 
     #[test]
+    fn flex_rows_respect_width_limits_when_sharing_space() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}div{display:flex;width:100px}span{display:inline-block;height:10px}
+            #icon{min-width:10px}#fill{flex:1}
+            #a,#b{width:80px}#a{min-width:65px}
+            #c,#d{flex:1 1 0px}#c{max-width:30%;padding:0 2px;box-sizing:border-box}
+            #e,#f{flex:1 1 0px}#e{min-width:30px}
+            #wrap{flex-wrap:wrap}#first{min-width:70px}#last{width:40px}
+            </style><body><div><span id="icon"></span><span id="fill"></span></div>
+            <div><span id="a"></span><span id="b"></span></div>
+            <div><span id="c"></span><span id="d"></span></div>
+            <div><span id="e"></span><span id="f"></span></div>
+            <div id="wrap"><span id="first"></span><span id="last"></span></div></body>"#,
+            "browser_flex_width_bounds.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("[icon,fill,a,b,c,d,e,f].map(n=>Math.round(n.getBoundingClientRect().width)).join()"),"10,90,65,35,30,70,50,50");
+        assert_eq!(
+            e.console_eval("last.getBoundingClientRect().top-first.getBoundingClientRect().top"),
+            "10"
+        );
+    }
+
+    #[test]
     fn single_line_fields_keep_one_line_when_empty_or_narrow() {
         let mut e = load_rendered(
             r#"<style>
