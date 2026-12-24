@@ -43,6 +43,7 @@ pub(crate) fn paint_box(
         sel_ranges,
         run_idx,
         (0.0, fb.width as f32),
+        None,
         sel_styles,
     );
 }
@@ -219,6 +220,35 @@ pub(crate) fn scale_alpha(a: u8, opacity: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
+/// Fit an end marker without splitting combining sequences or emoji.
+fn ellipsize(
+    text: &str,
+    available: f32,
+    font: &dyn GlyphRasterizer,
+    px: f32,
+    spacing: f32,
+) -> String {
+    let mut width = font.advance('…', px);
+    let mut previous = None;
+    for (start, cluster) in layout::grapheme_indices(text) {
+        for ch in cluster.chars() {
+            if let Some(left) = previous {
+                width += font.kerning(left, ch, px);
+            }
+            width += font.advance(ch, px) + spacing;
+            previous = Some(ch);
+        }
+        if width > available {
+            // When the first character cannot fit with the marker, clip it instead.
+            if start == 0 {
+                return cluster.to_owned();
+            }
+            return format!("{}…", &text[..start]);
+        }
+    }
+    text.to_owned()
+}
+
 /// Paint a box, multiplying every painted alpha by `effective_opacity` (the product of this
 /// box's and all ancestor `opacity` values). This approximates group opacity without an offscreen
 /// layer: each fill/blit/glyph is composited at the scaled alpha rather than the whole subtree
@@ -244,6 +274,7 @@ pub(crate) fn paint_box_opacity(
     // colors backplate spans (the WPT refs paint a full-width Canvas block behind each text line,
     // not just the glyph run).
     line_x: (f32, f32),
+    ellipsis_end: Option<f32>,
     sel_styles: &HashMap<dom::NodeId, SelStyle>,
 ) {
     // This box's opacity multiplies into the inherited (effective) opacity for itself + subtree.
@@ -688,10 +719,15 @@ pub(crate) fn paint_box_opacity(
                         }
                     }
                 }
+                // Only shorten painted glyphs. Selection, copying and scroll geometry
+                // continue to use the original text and its full advance.
+                let shortened = ellipsis_end
+                    .filter(|end| dx + content.width * sx > *end)
+                    .map(|end| ellipsize(s, end - dx, &font, fs, b.style.letter_spacing * scale));
                 let end_x = draw_run(
                     fb,
                     &font,
-                    s,
+                    shortened.as_deref().unwrap_or(s),
                     x,
                     baseline,
                     fs,
@@ -950,6 +986,16 @@ pub(crate) fn paint_box_opacity(
             sel_ranges,
             run_idx,
             line_x,
+            if b.style.clips_overflow && b.style.text_ellipsis && xf.is_axis_aligned() {
+                Some(xf.apply(content.x + content.width, content.y).0)
+            } else if matches!(
+                b.content,
+                layout::BoxContent::Anonymous | layout::BoxContent::Inline
+            ) {
+                ellipsis_end
+            } else {
+                None
+            },
             sel_styles,
         );
     }

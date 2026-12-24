@@ -3595,6 +3595,35 @@ mod tests {
     }
 
     #[test]
+    fn clipped_title_ellipsis_changes_only_overflowing_paint() {
+        let mut e = load_rendered(
+            r#"<body><a id="title" style="display:block;white-space:nowrap;width:90px;overflow:hidden;text-overflow:ellipsis"><span>Long listing title with several words</span></a></body>"#,
+            "browser-overflow-title.html",
+            400,
+            80,
+        );
+        let marked = e.render().pixels.clone();
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('a')).textOverflow"),
+            "ellipsis"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('span')).textOverflow"),
+            "clip"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('a').textContent"),
+            "Long listing title with several words"
+        );
+        e.console_eval("document.querySelector('a').style.textOverflow='clip'");
+        assert!(marked != e.render().pixels);
+        e.console_eval("document.querySelector('span').textContent='Short'");
+        let short = e.render().pixels.clone();
+        e.console_eval("document.querySelector('a').style.textOverflow='ellipsis'");
+        assert!(short == e.render().pixels);
+    }
+
+    #[test]
     fn outer_shadows_leave_transparent_cards_clear() {
         for shadow in ["8px 0 0", "0 0 7px", "0 0 0 4px"] {
             let fb = render_html(

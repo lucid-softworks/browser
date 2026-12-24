@@ -20,6 +20,7 @@ mod sizing;
 pub mod svg;
 mod table;
 mod text_units;
+pub use text_units::grapheme_indices;
 mod types;
 
 pub(crate) use block::*;
