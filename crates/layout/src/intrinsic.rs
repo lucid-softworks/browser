@@ -189,7 +189,9 @@ pub(crate) fn intrinsic_width(
                         };
                         width = width.max(min + extra);
                     }
-                    max_inline += width;
+                    // Atomic inlines occupy their margin box on the line.
+                    let margin = child.dimensions.margin;
+                    max_inline += width + margin.left + margin.right;
                 }
                 BoxContent::Inline => pending.push(&child.children),
                 BoxContent::Block | BoxContent::Anonymous => {
