@@ -1288,6 +1288,9 @@ pub(crate) fn layout_out_of_flow(
             style::Display::Grid | style::Display::InlineGrid => {
                 layout_grid(boxx, child_ctx, styles, measurer)
             }
+            // The insets and origin have already been resolved here, so do
+            // not apply the normal-flow table's auto-margin adjustment.
+            style::Display::Table => layout_table(boxx, child_ctx, styles, measurer, None),
             _ => {
                 let any_block = boxx.children.iter().any(|c| {
                     matches!(c.content, BoxContent::Block | BoxContent::Anonymous)
@@ -1310,6 +1313,9 @@ pub(crate) fn layout_out_of_flow(
     // `height` overrides the content-derived height.
     let final_height = if replaced {
         content_height
+    } else if display == style::Display::Table {
+        // Table height is a minimum, including when anchored by bottom.
+        explicit_h.unwrap_or(0.).max(content_height)
     } else {
         explicit_h.unwrap_or(content_height)
     };

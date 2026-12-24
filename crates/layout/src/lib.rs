@@ -4981,6 +4981,45 @@ mod tests {
     }
 
     #[test]
+    fn positioned_css_tables_keep_columns_and_minimum_row_height() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "div");
+        let mut cells = Vec::new();
+        for row_tag in ["main", "footer"] {
+            let row = doc.append_element(table, row_tag);
+            set_attr(&mut doc, row, "style", "display:table-row");
+            for tag in ["nav", "article"] {
+                let cell = doc.append_element(row, tag);
+                set_attr(&mut doc, cell, "style", "display:table-cell");
+                doc.append_child(cell, dom::NodeData::Text(tag.into()));
+                cells.push(cell);
+            }
+        }
+        for position in ["absolute", "fixed"] {
+            set_attr(
+                &mut doc,
+                table,
+                "style",
+                &format!(
+                "display:table;position:{position};left:10px;bottom:20px;width:200px;height:5px"
+            ),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let bounds = rect_of(&tree, table);
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| rect_of(&tree, cells[i]));
+            assert_eq!(bounds.x, 10.);
+            assert_eq!(bounds.y + bounds.height, 580.);
+            assert!(bounds.height > 5.);
+            assert_eq!(a.y, b.y);
+            assert!(b.x >= a.x + a.width);
+            assert_eq!(a.x, c.x);
+            assert_eq!(b.x, d.x);
+            assert!(c.y >= a.y + a.height);
+        }
+    }
+
+    #[test]
     fn table_3x3_columns_align_rows_share_y() {
         // A 3x3 table: cells in the same column share x + width; cells in the same row share y.
         let mut doc = dom::Document::new();
