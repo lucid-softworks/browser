@@ -1293,7 +1293,7 @@ pub(crate) fn compute_element_style<'a>(
                     if important != important_pass {
                         continue;
                     }
-                    let resolved = resolve_vars(val, &vars);
+                    let resolved = resolve_declaration_value(prop, val, &vars);
                     // Only carry the size and scheme out: other shorthand longhands participate in their
                     // ordinary cascade below, after the element's final size is known.
                     let mut font = style.clone();
@@ -1329,7 +1329,7 @@ pub(crate) fn compute_element_style<'a>(
             if important {
                 continue; // important declarations are applied in the final pass below
             }
-            let resolved = resolve_vars(val, &vars);
+            let resolved = resolve_declaration_value(prop, val, &vars);
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
@@ -1362,7 +1362,7 @@ pub(crate) fn compute_element_style<'a>(
             if !important {
                 continue;
             }
-            let resolved = resolve_vars(val, &vars);
+            let resolved = resolve_declaration_value(prop, val, &vars);
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
@@ -1559,7 +1559,7 @@ pub(crate) fn cascade_pseudo(
             if prop.starts_with("--") {
                 continue;
             }
-            let resolved = resolve_vars(val, vars);
+            let resolved = resolve_declaration_value(prop, val, vars);
             let current_color = ps.color;
             apply_declaration(
                 &mut ps,
@@ -1716,7 +1716,7 @@ pub fn compute_pseudo_style(
             if prop.starts_with("--") {
                 continue;
             }
-            let resolved = resolve_vars(val, &vars);
+            let resolved = resolve_declaration_value(prop, val, &vars);
             let current_color = ps.color;
             match prop.as_str() {
                 "width" => width_pct = parse_percent(&resolved),

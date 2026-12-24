@@ -1559,6 +1559,22 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_link_color_inherits_instead_of_reverting_to_ua_blue() {
+        let doc = html::parse(r##"<nav><a href="#">Link</a></nav>"##);
+        let link = elem(&doc, |e| e.tag == "a");
+        for (value, expected) in [
+            ("var(--missing)", (255, 255, 255)),
+            ("var(--missing) !important", (255, 255, 255)),
+            ("var(--cycle)", (255, 255, 255)),
+            ("var(--missing, red)", (255, 0, 0)),
+            ("var(--defined)", (0, 128, 0)),
+        ] {
+            let css=css::parse(&format!("nav{{color:white;--cycle:var(--cycle);--defined:green}}a{{color:blue;color:{value}}}"));
+            assert_eq!(cascade(&doc, &[css])[&link].color, expected, "{value}");
+        }
+    }
+
+    #[test]
     fn var_fallback_used_when_undefined() {
         let sheet = css::parse("p { color: var(--missing, #00ff00) }");
         let doc = html::parse(r#"<html><body><p>t</p></body></html>"#);
