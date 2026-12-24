@@ -178,8 +178,29 @@ pub(crate) fn intrinsic_width(
     let mut max_block = 0.0f32;
     let mut pending = vec![boxx.children.as_slice()];
     while let Some(children) = pending.pop() {
+        // Consecutive floats share a row at max-content width. Counting
+        // only the widest one forces a shrink-to-fit parent to stack them.
+        let (mut left, mut right) = (0.0f32, 0.0f32);
         for child in children {
             if is_out_of_flow(child, styles) {
+                continue;
+            }
+            let side = float_of(child, styles);
+            if side != style::Float::None {
+                match clear_of(child, styles) {
+                    style::Clear::Left => left = 0.,
+                    style::Clear::Right => right = 0.,
+                    style::Clear::Both => (left, right) = (0., 0.),
+                    style::Clear::None => {}
+                }
+                let margin = child.dimensions.margin;
+                let width = intrinsic_width(child, styles, measurer) + margin.left + margin.right;
+                if side == style::Float::Left {
+                    left += width;
+                } else {
+                    right += width;
+                }
+                max_block = max_block.max(left + right);
                 continue;
             }
             match child.content {
@@ -221,6 +242,7 @@ pub(crate) fn intrinsic_width(
                 }
                 BoxContent::Inline => pending.push(&child.children),
                 BoxContent::Block | BoxContent::Anonymous => {
+                    (left, right) = (0., 0.);
                     // Use specified margins here so a previous layout's resolved auto
                     // margins do not feed back into the next intrinsic measurement.
                     let margins =
