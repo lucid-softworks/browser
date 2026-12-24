@@ -2150,17 +2150,20 @@ mod tests {
     fn fixed_generated_overlay_stays_in_place_during_scroll() {
         let mut e = load_rendered(
             r#"<!doctype html><style>body{margin:0;height:800px}
-            main{position:relative;top:50%;width:50%}
+            main{position:relative;top:50%;left:40px;width:50%}
+            aside{position:fixed;top:10px;left:10px;width:20px;height:20px;background:blue}
             main::after{content:"";position:fixed;right:4px;bottom:4px;width:20px;height:20px;background:lime}</style>
-            <main></main>"#,
+            <main><div><aside></aside></div></main>"#,
             "browser_fixed_generated.html",
             320,
             240,
         );
         assert_eq!(px_at(&e, 300, 225), (0, 255, 0));
+        assert_eq!(px_at(&e, 15, 15), (0, 0, 255));
         e.scroll_by(100.);
         e.render();
         assert_eq!(px_at(&e, 300, 225), (0, 255, 0));
+        assert_eq!(px_at(&e, 15, 15), (0, 0, 255));
     }
 
     #[test]

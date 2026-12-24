@@ -1406,7 +1406,41 @@ pub(crate) fn apply_relative_offset(
         )
     };
     if dx != 0.0 || dy != 0.0 {
-        shift_subtree(boxx, dx, dy);
+        shift_relative_subtree(boxx, dx, dy, styles);
+    }
+}
+
+/// Fixed descendants only follow the ancestor on axes where they use
+/// their static position. Explicit insets are resolved against the viewport.
+fn shift_relative_subtree(
+    boxx: &mut LayoutBox,
+    dx: f32,
+    dy: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
+    boxx.dimensions.content.x += dx;
+    boxx.dimensions.content.y += dy;
+    for child in &mut boxx.children {
+        let (mut x, mut y) = (dx, dy);
+        if let Some(cs) = style_of(child, styles).filter(|s| s.position == style::Position::Fixed) {
+            if cs.left.is_some()
+                || cs.right.is_some()
+                || cs.left_spec.resolve_px(0.).is_some()
+                || cs.right_spec.resolve_px(0.).is_some()
+            {
+                x = 0.;
+            }
+            if cs.top.is_some()
+                || cs.bottom.is_some()
+                || cs.top_spec.resolve_px(0.).is_some()
+                || cs.bottom_spec.resolve_px(0.).is_some()
+            {
+                y = 0.;
+            }
+        }
+        if x != 0. || y != 0. {
+            shift_relative_subtree(child, x, y, styles);
+        }
     }
 }
 
