@@ -2067,6 +2067,23 @@ mod tests {
     }
 
     #[test]
+    fn grid_auto_margins_absorb_remaining_inline_space() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}main{display:grid;grid-template-columns:300px}
+            section{display:flex;margin-left:auto}div{width:40px;height:20px}
+            </style><main><section><div></div></section>
+            <section style="margin:0 auto;width:60px"></section>
+            <section style="margin:0 auto 0 10px;width:50%;padding:5px;box-sizing:border-box"></section>
+            <section style="width:100%"></section><article></article></main>"#,
+            "browser_grid_auto_margins.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelector('main').children,n=>[n.getBoundingClientRect().x,n.getBoundingClientRect().width,getComputedStyle(n).marginLeft,getComputedStyle(n).marginRight].join()).join('|')"),"260,40,260px,0px|120,60,120px,120px|10,150,10px,140px|0,300,0px,0px|0,300,0px,0px");
+    }
+
+    #[test]
     fn capped_grid_columns_reserve_min_content_before_expanding() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
