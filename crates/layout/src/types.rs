@@ -304,12 +304,12 @@ pub struct LayoutBox {
     pub used_margins: Option<[f32; 4]>,
     /// Resolved grid line positions for grid containers, used by abspos grid children.
     pub grid_geometry: Option<GridGeometry>,
-    /// Keep generated boxes out of DOM geometry while retaining their positioning style.
-    pub(crate) positioned_pseudo: Option<PositionedPseudo>,
+    /// Keep generated boxes out of DOM geometry while retaining their computed style.
+    pub(crate) generated_pseudo: Option<GeneratedPseudo>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum PositionedPseudo {
+pub(crate) enum GeneratedPseudo {
     Before(dom::NodeId),
     After(dom::NodeId),
 }
@@ -328,7 +328,7 @@ impl LayoutBox {
             used_insets: None,
             used_margins: None,
             grid_geometry: None,
-            positioned_pseudo: None,
+            generated_pseudo: None,
         }
     }
 }

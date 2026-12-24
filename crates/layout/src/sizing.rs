@@ -38,9 +38,7 @@ pub(crate) fn explicit_width(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
-    boxx.node
-        .and_then(|n| styles.get(&n))
-        .and_then(|cs| cs.width)
+    style_of(boxx, styles).and_then(|cs| cs.width)
 }
 
 /// The used content width: an explicit px `width`, or a percentage `width` resolved against the
@@ -50,9 +48,7 @@ pub(crate) fn resolved_width(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     cb_width: f32,
 ) -> Option<f32> {
-    boxx.node
-        .and_then(|n| styles.get(&n))
-        .and_then(|cs| cs.resolve_width(cb_width))
+    style_of(boxx, styles).and_then(|cs| cs.resolve_width(cb_width))
 }
 
 /// The explicit content height set on a box's node (if any).
@@ -60,9 +56,7 @@ pub(crate) fn explicit_height(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
-    boxx.node
-        .and_then(|n| styles.get(&n))
-        .and_then(|cs| cs.height)
+    style_of(boxx, styles).and_then(|cs| cs.height)
 }
 
 /// The box's `box-sizing` (content-box for anonymous / style-less boxes).
@@ -70,8 +64,7 @@ pub(crate) fn box_sizing_of(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> style::BoxSizing {
-    boxx.node
-        .and_then(|n| styles.get(&n))
+    style_of(boxx, styles)
         .map(|cs| cs.box_sizing)
         .unwrap_or_default()
 }
@@ -81,9 +74,9 @@ pub(crate) fn style_of<'a>(
     boxx: &LayoutBox,
     styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<&'a style::ComputedStyle> {
-    match boxx.positioned_pseudo {
-        Some(PositionedPseudo::Before(id)) => styles.get(&id)?.before.as_deref(),
-        Some(PositionedPseudo::After(id)) => styles.get(&id)?.after.as_deref(),
+    match boxx.generated_pseudo {
+        Some(GeneratedPseudo::Before(id)) => styles.get(&id)?.before.as_deref(),
+        Some(GeneratedPseudo::After(id)) => styles.get(&id)?.after.as_deref(),
         None => boxx.node.and_then(|n| styles.get(&n)),
     }
 }

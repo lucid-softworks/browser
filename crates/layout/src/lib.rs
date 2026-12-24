@@ -4909,6 +4909,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_generated_flex_item_retains_its_size_and_alignment() {
+        let mut doc = dom::Document::new();
+        let button = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            button,
+            "style",
+            "display:flex;width:32px;height:32px;align-items:center;justify-content:center",
+        );
+        let mut styles = style::cascade(&doc, &[]);
+        let mut before = pseudo_style("");
+        before.display = style::Display::Block;
+        before.width = Some(24.);
+        before.height = Some(2.);
+        styles.get_mut(&button).unwrap().before = Some(Box::new(before));
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let pseudo = find_box(&tree, &|b| b.generated_pseudo.is_some()).unwrap();
+        let r = pseudo.dimensions.content;
+        assert_eq!((r.x, r.y, r.width, r.height), (4., 15., 24., 2.));
+        assert!(pseudo.node.is_none());
+    }
+
+    #[test]
     fn block_pseudo_box_carries_background() {
         // A `display: block` ::before keeps its own box (not flattened), so its background applies.
         let mut doc = dom::Document::new();

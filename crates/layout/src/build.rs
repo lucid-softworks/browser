@@ -409,8 +409,7 @@ pub(crate) fn build_children(
     let parent_style = styles.get(&parent_id);
     if let Some(cs) = parent_style {
         if let Some(before) = cs.before.as_deref() {
-            if let Some(b) =
-                build_pseudo_box(parent_id, before, PositionedPseudo::Before(parent_id))
+            if let Some(b) = build_pseudo_box(parent_id, before, GeneratedPseudo::Before(parent_id))
             {
                 flat.push(b);
             }
@@ -429,7 +428,7 @@ pub(crate) fn build_children(
     }
 
     if let Some(after) = parent_style.and_then(|s| s.after.as_deref()) {
-        if let Some(b) = build_pseudo_box(parent_id, after, PositionedPseudo::After(parent_id)) {
+        if let Some(b) = build_pseudo_box(parent_id, after, GeneratedPseudo::After(parent_id)) {
             flat.push(b);
         }
     }
@@ -888,7 +887,7 @@ pub(crate) fn build_replaced_or_control(
 pub(crate) fn build_pseudo_box(
     originating: dom::NodeId,
     cs: &style::ComputedStyle,
-    pseudo: PositionedPseudo,
+    pseudo: GeneratedPseudo,
 ) -> Option<LayoutBox> {
     if cs.display_none {
         return None;
@@ -909,7 +908,7 @@ pub(crate) fn build_pseudo_box(
     };
     let ps = paint_style_of(cs);
     let mut bx = LayoutBox::new(content, ps.clone(), None);
-    bx.positioned_pseudo = positioned.then_some(pseudo);
+    bx.generated_pseudo = Some(pseudo);
     bx.dimensions.margin = edges_of(cs.margin);
     bx.dimensions.padding = edges_of(cs.padding);
     bx.dimensions.border = edges_of(cs.border);
