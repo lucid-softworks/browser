@@ -183,7 +183,7 @@ fn reveal(ctx: &mut Ctx, obj: &Value, block: &str, inline: &str, nearest: bool) 
     }
     Ok(())
 }
-fn advance(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+pub(super) fn advance(ctx: &mut Ctx, backward: bool) -> Js<bool> {
     let doc = global(ctx, "document")?;
     let current = ctx.member_get(&doc, "activeElement")?;
     let mut candidates = vec![];
@@ -202,7 +202,7 @@ fn advance(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         }
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if arg(args, 0).boolean_value(ctx) {
+    if backward {
         candidates.reverse();
     }
     let start = candidates
@@ -220,11 +220,11 @@ fn advance(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         focus(ctx, el, &Undefined)?;
         let active = ctx.member_get(&doc, "activeElement")?;
         if !ctx.values_strict_equal(&active, &current) {
-            return Ok(Bool(true));
+            return Ok(true);
         }
     }
     change(ctx, &Null)?;
-    Ok(Bool(false))
+    Ok(false)
 }
 fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     let opts = arg(args, 0);
@@ -262,8 +262,6 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 pub(crate) fn install(ctx: &mut Ctx, proto: &Value) -> Js<()> {
-    let f = ctx.new_native_fn("advanceTabFocus", 1, Rc::new(advance));
-    hidden(ctx, &ctx.global_this(), "__advanceTabFocus", f)?;
     for (name, n) in [("focus", 1), ("blur", 0), ("scrollIntoView", 1)] {
         let f = ctx.new_native_fn(
             name,

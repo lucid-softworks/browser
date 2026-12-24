@@ -1,6 +1,7 @@
 //! Listener identity, dispatch phases and cancellation. Registrations point
 //! weakly at callbacks. Only the target's traced registry keeps them alive.
 use super::*;
+use crate::environment::activation;
 
 struct Listener {
     kind: String,
@@ -182,7 +183,7 @@ impl Dispatch<'_> {
                 };
                 s.passive.set(false);
                 if let Err(err) = result {
-                    ctx.invoke(root(ctx, "events.error"), Undefined, &[err])?;
+                    activation::report(ctx, err)?;
                 }
                 if s.immediate.get() {
                     return Ok(());
@@ -200,7 +201,7 @@ impl Dispatch<'_> {
             let on = ctx.member_get(target, &name)?;
             if on.is_callable() {
                 if let Err(err) = ctx.invoke(on, target.clone(), std::slice::from_ref(self.event)) {
-                    ctx.invoke(root(ctx, "events.error"), Undefined, &[err])?;
+                    activation::report(ctx, err)?;
                 }
             }
         }
@@ -275,20 +276,10 @@ pub(super) fn dispatch(ctx: &mut Ctx, target: &Value, event: &Value) -> Js {
         let kind = ctx.member_get(&bag, "type")?.to_rust_string_lossy(ctx);
         let path = path(ctx, target)?;
         let array = ctx.make_array(path.clone());
-        let (activation, prior) = if kind == "click" {
-            let activation = ctx.invoke(
-                root(ctx, "events.find"),
-                Undefined,
-                &[array.clone(), target.clone()],
-            )?;
-            let prior = ctx.invoke(
-                root(ctx, "events.before"),
-                Undefined,
-                std::slice::from_ref(&activation),
-            )?;
-            (activation, prior)
+        let activation = if kind == "click" {
+            activation::prepare(ctx, &path)?
         } else {
-            (Null, Null)
+            None
         };
         ctx.member_set(&bag, "target", target.clone())?;
         ctx.member_set(&bag, "path", array)?;
@@ -299,7 +290,7 @@ pub(super) fn dispatch(ctx: &mut Ctx, target: &Value, event: &Value) -> Js {
             bag: bag.clone(),
         }
         .propagate(ctx, &path)?;
-        Ok::<_, Value>((activation, prior))
+        Ok::<_, Value>(activation)
     })();
     s.phase.set(0);
     s.stop.set(false);
@@ -307,36 +298,21 @@ pub(super) fn dispatch(ctx: &mut Ctx, target: &Value, event: &Value) -> Js {
     s.dispatching.set(false);
     ctx.member_set(&bag, "currentTarget", Null)?;
     ctx.member_set(&bag, "path", Undefined)?;
-    let (activation, prior) = result?;
-    if activation.as_obj().is_some() {
-        if s.canceled.get() {
-            ctx.invoke(root(ctx, "events.restore"), Undefined, &[prior])?;
-        } else {
-            ctx.invoke(root(ctx, "events.activate"), Undefined, &[activation])?;
-        }
+    if let Some(activation) = result? {
+        activation.finish(ctx, s.canceled.get())?;
     }
     Ok(Bool(!s.canceled.get()))
 }
 
-pub(super) fn install(ctx: &mut Ctx, args: &[Value]) -> Js<()> {
+pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     if !ctx.op_state().has::<Registries>() {
         ctx.op_state().put(Registries::default());
     }
     ctx.set_realm_resource_for_host(&g, Rc::new(ObservedLoad::default()));
-    for (i, key) in [
-        "events.find",
-        "events.before",
-        "events.restore",
-        "events.activate",
-        "events.error",
-        "events.document",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        ctx.set_realm_value_for_host(&g, key, arg(args, i + 1).clone());
-    }
+    let document = ctx.member_get(&g, "document")?;
+    ctx.set_realm_value_for_host(&g, "events.document", document);
+    ctx.set_realm_resource_for_host(&g, Rc::new(activation::Reporting::default()));
     let methods = ctx.new_object_with_proto(&Null);
     for (op, n) in [
         ("addEventListener", 2),

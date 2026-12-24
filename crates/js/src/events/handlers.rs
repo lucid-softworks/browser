@@ -165,6 +165,11 @@ pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
         }
     }
     wrappers::hidden(ctx, &g, "__windowReflectedBodyHandlers", reflected)?;
+    let target_ctor = environment::constructor(ctx, "EventTarget", 0, |ctx, obj, _| {
+        target(ctx, obj)?;
+        Ok(Undefined)
+    })?;
+    wrappers::hidden(ctx, &g, "EventTarget", target_ctor)?;
     let setup = ctx.new_native_fn(
         "__installEventTarget",
         1,

@@ -1,0 +1,401 @@
+//! The first activation target on a click path owns the default action.
+//! Toggle controls before listener dispatch and roll back on cancellation.
+use super::*;
+pub(crate) mod forms;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Check,
+    Radio,
+    Submit,
+    Reset,
+    Link,
+    Summary,
+    Label,
+    Inert,
+}
+use Kind::*;
+pub(crate) struct Activation {
+    el: Value,
+    kind: Kind,
+    prior: Vec<(Value, bool)>,
+}
+pub(super) fn tag(ctx: &mut Ctx, el: &Value) -> String {
+    for key in ["localName", "tagName"] {
+        if let Ok(Value::Str(s)) = ctx.member_get(el, key) {
+            return s.to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+pub(super) fn attr(ctx: &mut Ctx, el: &Value, k: &str) -> Js {
+    invoke(ctx, el, "getAttribute", &[Value::str(k)])
+}
+pub(super) fn has(ctx: &mut Ctx, el: &Value, k: &str) -> bool {
+    invoke(ctx, el, "hasAttribute", &[Value::str(k)]).is_ok_and(|v| v.boolean_value(ctx))
+}
+pub(super) fn control_type(ctx: &mut Ctx, el: &Value, default: &str) -> String {
+    match attr(ctx, el, "type") {
+        Ok(Value::Str(s)) if !s.is_empty() => s.to_ascii_lowercase(),
+        _ => default.into(),
+    }
+}
+fn interactive(ctx: &mut Ctx, el: &Value) -> bool {
+    match tag(ctx, el).as_str() {
+        "a" | "area" | "button" | "details" | "iframe" | "select" | "textarea" => true,
+        "input" => control_type(ctx, el, "text") != "hidden",
+        "audio" | "video" => has(ctx, el, "controls"),
+        _ => false,
+    }
+}
+fn kind(ctx: &mut Ctx, el: &Value, descendants: &[Value]) -> Js<Option<Kind>> {
+    if ctx.member_get(el, "nodeType")?.as_num_opt() != Some(1.) || has(ctx, el, "disabled") {
+        return Ok(None);
+    }
+    Ok(match tag(ctx, el).as_str() {
+        "input" => match control_type(ctx, el, "text").as_str() {
+            "checkbox" => Some(Check),
+            "radio" => Some(Radio),
+            "submit" | "image" => Some(Submit),
+            "reset" => Some(Reset),
+            _ => None,
+        },
+        "button" => match control_type(ctx, el, "submit").as_str() {
+            "submit" => Some(Submit),
+            "reset" => Some(Reset),
+            _ => None,
+        },
+        "a" | "area" if has(ctx, el, "href") => Some(Link),
+        "summary" => {
+            let parent = ctx.member_get(el, "parentNode")?;
+            if tag(ctx, &parent) != "details" {
+                return Ok(None);
+            }
+            let children = ctx.member_get(&parent, "children")?;
+            items(ctx, &children)?
+                .iter()
+                .find(|v| tag(ctx, v) == "summary")
+                .filter(|v| ctx.values_strict_equal(v, el))
+                .map(|_| Summary)
+        }
+        // Interactive descendants suppress the label and any outer link.
+        "label" => Some(if descendants.iter().any(|v| interactive(ctx, v)) {
+            Inert
+        } else {
+            Label
+        }),
+        _ => None,
+    })
+}
+fn set_checked(ctx: &mut Ctx, el: &Value, checked: bool) -> Js<()> {
+    let raw = ctx.member_get(el, "__node")?;
+    let Some(id) = wrappers::node_id(ctx, &raw) else {
+        return Ok(());
+    };
+    let state = host_state(ctx);
+    if checked {
+        style_query::set_dom_attribute(&state, id, "checked".into(), String::new());
+    } else {
+        style_query::remove_dom_attribute(&state, id, "checked".into());
+    }
+    Ok(())
+}
+fn radio_group(ctx: &mut Ctx, el: &Value) -> Js<Vec<Value>> {
+    let form = forms::owner(ctx, el)?;
+    let scope = if form.boolean_value(ctx) {
+        form.clone()
+    } else {
+        global(ctx, "document")?
+    };
+    let name = attr(ctx, el, "name")?;
+    let list = invoke(
+        ctx,
+        &scope,
+        "querySelectorAll",
+        &[Value::str("input[type=radio]")],
+    )?;
+    let mut group = vec![];
+    for r in items(ctx, &list)? {
+        let other = attr(ctx, &r, "name")?;
+        if ctx.values_strict_equal(&name, &other)
+            || !name.boolean_value(ctx) && !other.boolean_value(ctx)
+        {
+            let owner = forms::owner(ctx, &r)?;
+            if ctx.values_strict_equal(&owner, &form) {
+                group.push(r)
+            }
+        }
+    }
+    if !group.iter().any(|v| ctx.values_strict_equal(v, el)) {
+        group.push(el.clone())
+    }
+    Ok(group)
+}
+pub(crate) fn prepare(ctx: &mut Ctx, path: &[Value]) -> Js<Option<Activation>> {
+    for (i, el) in path.iter().enumerate() {
+        let Some(kind) = kind(ctx, el, &path[..i])? else {
+            continue;
+        };
+        let mut prior = vec![];
+        if kind == Check {
+            let old = flag(ctx, el, "checked")?;
+            set_checked(ctx, el, !old)?;
+            prior.push((el.clone(), old));
+        } else if kind == Radio {
+            for radio in radio_group(ctx, el)? {
+                let old = flag(ctx, &radio, "checked")?;
+                let new = ctx.values_strict_equal(el, &radio);
+                set_checked(ctx, &radio, new)?;
+                prior.push((radio, old));
+            }
+        }
+        return Ok(Some(Activation {
+            el: el.clone(),
+            kind,
+            prior,
+        }));
+    }
+    Ok(None)
+}
+fn send(ctx: &mut Ctx, el: &Value, kind: &str, bubbles: bool, cancelable: bool) {
+    if let Ok(e) = event(
+        ctx,
+        "Event",
+        kind,
+        &[("bubbles", Bool(bubbles)), ("cancelable", Bool(cancelable))],
+    ) {
+        let _ = invoke(ctx, el, "dispatchEvent", &[e]);
+    }
+}
+impl Activation {
+    pub(crate) fn finish(self, ctx: &mut Ctx, canceled: bool) -> Js<()> {
+        if canceled {
+            for (el, old) in self.prior {
+                set_checked(ctx, &el, old)?;
+            }
+            return Ok(());
+        }
+        let el = self.el;
+        match self.kind {
+            Inert => {}
+            Check | Radio => {
+                for name in ["input", "change"] {
+                    send(ctx, &el, name, true, false);
+                }
+            }
+            Submit | Reset => {
+                let form = forms::owner(ctx, &el)?;
+                if self.kind == Submit {
+                    forms::submit(ctx, &form, &el, true)?;
+                } else if form.boolean_value(ctx) {
+                    send(ctx, &form, "reset", false, true);
+                }
+            }
+            Summary => {
+                let details = ctx.member_get(&el, "parentNode")?;
+                if has(ctx, &details, "open") {
+                    let _ = invoke(ctx, &details, "removeAttribute", &[Value::str("open")]);
+                } else {
+                    let _ = invoke(
+                        ctx,
+                        &details,
+                        "setAttribute",
+                        &[Value::str("open"), Value::str("")],
+                    );
+                }
+                let f = ctx.new_native_fn(
+                    "",
+                    0,
+                    Rc::new(|ctx, obj, _| {
+                        send(ctx, &obj, "toggle", false, false);
+                        Ok(Undefined)
+                    }),
+                );
+                let f = bind(ctx, f, &[details])?;
+                call(ctx, "setTimeout", &[f, Num(0.)])?;
+            }
+            Label => {
+                let id = attr(ctx, &el, "for")?;
+                let mut control = Null;
+                if id.boolean_value(ctx) {
+                    let d = global(ctx, "document")?;
+                    control = invoke(ctx, &d, "getElementById", &[id])?;
+                }
+                if !control.boolean_value(ctx) {
+                    control = invoke(
+                        ctx,
+                        &el,
+                        "querySelector",
+                        &[Value::str("button,input,select,textarea")],
+                    )?;
+                }
+                if control.boolean_value(ctx) {
+                    let f = ctx.member_get(&control, "click")?;
+                    if f.is_callable() {
+                        ctx.invoke(f, control, &[])?;
+                    }
+                }
+            }
+            Link => {
+                let mut href = ctx.member_get(&el, "href")?;
+                if !href.boolean_value(ctx) {
+                    href = attr(ctx, &el, "href")?;
+                }
+                if href.boolean_value(ctx) {
+                    let loc = global(ctx, "location")?;
+                    ctx.member_set(&loc, "href", href)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+pub(crate) struct Reporting(Cell<bool>);
+pub(crate) fn report(ctx: &mut Ctx, error: Value) -> Js<()> {
+    timers::report(ctx, &error);
+    let guard = ctx
+        .realm_resource_for_host::<Reporting>(&ctx.global_this())
+        .unwrap();
+    if guard.0.replace(true) {
+        return Ok(());
+    }
+    let result = (|| {
+        let msg = ctx.member_get(&error, "message").unwrap_or(Undefined);
+        let msg = if msg.boolean_value(ctx) { &msg } else { &error };
+        let s = ctx.coerce_string(msg)?;
+        let e = event(
+            ctx,
+            "ErrorEvent",
+            "error",
+            &[
+                ("error", error),
+                ("message", Value::str(s)),
+                ("cancelable", Bool(true)),
+            ],
+        )?;
+        call(ctx, "dispatchEvent", &[e])
+    })();
+    guard.0.set(false);
+    result.map(|_| ())
+}
+
+mod keyboard;
+fn pick(ctx: &mut Ctx, el: &Value, id: &Value, index: &Value) -> Js<Option<bool>> {
+    let list = invoke(ctx, el, "querySelectorAll", &[Value::str("option")])?;
+    let options = items(ctx, &list)?;
+    let Some(i) = index
+        .as_num_opt()
+        .filter(|i| *i >= 0. && i.fract() == 0.)
+        .map(|v| v as usize)
+    else {
+        return Ok(None);
+    };
+    let Some(selected) = options.get(i) else {
+        return Ok(None);
+    };
+    let was_selected = has(ctx, selected, "selected");
+    for (j, opt) in options.iter().enumerate() {
+        if i == j {
+            let _ = invoke(
+                ctx,
+                opt,
+                "setAttribute",
+                &[Value::str("selected"), Value::str("")],
+            );
+        } else {
+            let _ = invoke(ctx, opt, "removeAttribute", &[Value::str("selected")]);
+        }
+    }
+    let mut value = attr(ctx, selected, "value")?;
+    if matches!(value, Null | Undefined) {
+        value = Value::str(
+            field(ctx, selected, "textContent")?
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    let mut old = attr(ctx, el, "value")?;
+    if !old.boolean_value(ctx) {
+        old = Value::str("")
+    }
+    let changed = !was_selected || !ctx.values_strict_equal(&old, &value);
+    call(ctx, "__setAttr", &[id.clone(), Value::str("value"), value])?;
+    Ok(Some(changed))
+}
+fn control(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
+    let id = arg(args, 0);
+    let Some(n) = wrappers::node_id(ctx, id) else {
+        return Ok(Undefined);
+    };
+    let el = creation::document::wrap(ctx, n)?;
+    let name = tag(ctx, &el);
+    let init = Value::Obj(ctx.new_object());
+    if op == "__toggleDetails" {
+        if name == "details" {
+            let f = if has(ctx, &el, "open") {
+                "__removeAttr"
+            } else {
+                "__setAttr"
+            };
+            call(ctx, f, &[id.clone(), Value::str("open"), Value::str("")])?;
+            call(
+                ctx,
+                "__dispatchSyntheticEventNonBubbling",
+                &[id.clone(), Value::str("toggle"), init],
+            )?;
+        }
+        return Ok(Undefined);
+    }
+    if has(ctx, &el, "disabled") {
+        return Ok(Bool(false));
+    }
+    let result = if op == "__setSelectIndex" {
+        if name != "select" {
+            return Ok(Bool(false));
+        }
+        let index = arg(args, 1);
+        let Some(changed) = pick(ctx, &el, id, index)? else {
+            return Ok(Bool(false));
+        };
+        Bool(changed)
+    } else {
+        if name != "input" {
+            return Ok(Undefined);
+        }
+        match control_type(ctx, &el, "").as_str() {
+            "checkbox" => {
+                let on = has(ctx, &el, "checked");
+                set_checked(ctx, &el, !on)?;
+            }
+            "radio" => {
+                for item in radio_group(ctx, &el)? {
+                    let _ = invoke(ctx, &item, "removeAttribute", &[Value::str("checked")]);
+                }
+                set_checked(ctx, &el, true)?;
+            }
+            _ => return Ok(Undefined),
+        }
+        Undefined
+    };
+    for kind in ["input", "change"] {
+        call(
+            ctx,
+            "__dispatchSyntheticEvent",
+            &[id.clone(), Value::str(kind), init.clone()],
+        )?;
+    }
+    Ok(result)
+}
+pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
+    for (op, n) in [
+        ("__toggleDetails", 1),
+        ("__toggleCheckable", 1),
+        ("__setSelectIndex", 2),
+    ] {
+        let f = ctx.new_native_fn(op, n, Rc::new(move |ctx, _, args| control(ctx, op, args)));
+        hidden(ctx, g, op, f)?;
+    }
+    keyboard::install(ctx, g)
+}

@@ -61,8 +61,8 @@ fn init_exception(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
         Undefined => Ok(Value::str(default)),
         value => ctx.coerce_string(value).map(|v| Value::Str(v.into())),
     };
-    let message = string(ctx, 1, "")?;
-    let name = string(ctx, 2, "Error")?;
+    let message = string(ctx, 0, "")?;
+    let name = string(ctx, 1, "Error")?;
     let data = ctx.new_object_with_proto(&Null);
     let number = code(&name.to_rust_string_lossy(ctx));
     ctx.member_set(&data, "code", Num(number.into()))?;
@@ -174,7 +174,7 @@ fn static_method(ctx: &mut Ctx, op: &str, value: &Value) -> Js {
     Ok(signal)
 }
 
-pub(super) fn install(ctx: &mut Ctx, factory: &Value) -> Js<()> {
+pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let api = wrappers::Interfaces::new(ctx)?;
     let g = ctx.global_this();
     let error = ctx.member_get(&g, "Error")?;
@@ -194,29 +194,23 @@ pub(super) fn install(ctx: &mut Ctx, factory: &Value) -> Js<()> {
         ("AbortSignal", "events.AbortSignal"),
         ("AbortController", "events.AbortController"),
     ] {
-        let init = ctx.new_native_fn(
-            name,
-            3,
-            Rc::new(move |ctx, _, args| {
-                let obj = arg(args, 0);
-                match name {
-                    "DOMException" => return init_exception(ctx, obj, args),
-                    "AbortSignal" => {
-                        let data = ctx.new_object_with_proto(&Null);
-                        ctx.member_set(&data, "aborted", Bool(false))?;
-                        wrappers::hidden(ctx, obj, "__abort", data)?;
-                        ctx.member_set(obj, "onabort", Null)?;
-                        handlers::target(ctx, obj)?;
-                    }
-                    _ => {
-                        let signal = ctx.construct_value(root(ctx, "events.AbortSignal"), &[])?;
-                        wrappers::hidden(ctx, obj, "__signal", signal)?;
-                    }
+        let ctor = environment::constructor(ctx, name, 0, move |ctx, obj, args| {
+            match name {
+                "DOMException" => return init_exception(ctx, obj, args),
+                "AbortSignal" => {
+                    let data = ctx.new_object_with_proto(&Null);
+                    ctx.member_set(&data, "aborted", Bool(false))?;
+                    wrappers::hidden(ctx, obj, "__abort", data)?;
+                    ctx.member_set(obj, "onabort", Null)?;
+                    handlers::target(ctx, obj)?;
                 }
-                Ok(Undefined)
-            }),
-        );
-        let ctor = ctx.invoke(factory.clone(), Undefined, &[init, Bool(true)])?;
+                _ => {
+                    let signal = ctx.construct_value(root(ctx, "events.AbortSignal"), &[])?;
+                    wrappers::hidden(ctx, obj, "__signal", signal)?;
+                }
+            }
+            Ok(Undefined)
+        })?;
         api.builtin(ctx, &g, name, ctor.clone())?;
         api.define(ctx, name, (name == "DOMException").then_some(&error), false)?;
         ctx.set_realm_value_for_host(&g, key, ctor.clone());

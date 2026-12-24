@@ -256,16 +256,11 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Js<()> {
         let f = ctx.member_get(&base, name)?;
         ctx.set_realm_value_for_host(global, key, f);
     }
-    let setup = ctx.new_native_fn(
-        "__installEvents",
-        1,
-        Rc::new(|ctx, _, args| {
-            interfaces::install(ctx, arg(args, 0))?;
-            dispatch::install(ctx, args)?;
-            abort::install(ctx, arg(args, 0))?;
-            input::install(ctx)?;
-            Ok(Undefined)
-        }),
-    );
-    wrappers::hidden(ctx, global, "__installEvents", setup)
+    interfaces::install(ctx)?;
+    dispatch::install(ctx)?;
+    abort::install(ctx)?;
+    input::install(ctx)?;
+    handlers::target(ctx, global)?;
+    let doc = ctx.member_get(global, "document")?;
+    handlers::target(ctx, &doc)
 }

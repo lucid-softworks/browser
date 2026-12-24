@@ -2,6 +2,7 @@
 use super::*;
 use wrappers::hidden;
 use Value::{Bool, Null, Num, Undefined};
+pub(super) mod activation;
 pub(super) mod focus;
 mod lifecycle;
 pub(super) mod location;
@@ -121,6 +122,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     location::install(ctx, &g)?;
     viewport::install(ctx, &g)?;
     lifecycle::install(ctx, &g)?;
+    activation::install(ctx, &g)?;
     let orientation = object(
         ctx,
         &[
@@ -177,4 +179,45 @@ fn event(ctx: &mut Ctx, ctor: &str, name: &str, fields: &[(&str, Value)]) -> Js 
     let c = global(ctx, ctor)?;
     let init = object(ctx, fields)?;
     ctx.construct_value(c, &[Value::str(name), init])
+}
+
+/// Lumen's host constructor callback receives no receiver or new.target.
+/// Its construct trap supplies both the argument list and the actual target,
+/// including when a page-defined subclass calls super().
+pub(crate) fn constructor(
+    ctx: &mut Ctx,
+    name: &'static str,
+    arity: usize,
+    init: impl Fn(&mut Ctx, &Value, &[Value]) -> Js + 'static,
+) -> Js {
+    let target = ctx.new_native_fn(
+        name,
+        arity,
+        Rc::new(|ctx, _, _| Err(ctx.make_error("TypeError", "Constructor requires new"))),
+    );
+    let proto = Value::Obj(ctx.new_object());
+    ctx.set_constructor_prototype(&target, &proto);
+    let trap = ctx.new_native_fn(
+        "construct",
+        3,
+        Rc::new(move |ctx, _, args| {
+            let p = ctx.member_get(arg(args, 2), "prototype")?;
+            let obj = if p.as_obj().is_some() {
+                ctx.new_object_with_proto(&p)
+            } else {
+                Value::Obj(ctx.new_object())
+            };
+            let args = items(ctx, arg(args, 1))?;
+            init(ctx, &obj, &args)?;
+            Ok(obj)
+        }),
+    );
+    let handler = ctx.new_object_with_proto(&Null);
+    ctx.member_set(&handler, "construct", trap)?;
+    let ctor = ctx.construct_value(
+        collections::root(ctx, "collections.proxy"),
+        &[target, handler],
+    )?;
+    ctx.member_set(&proto, "constructor", ctor.clone())?;
+    Ok(ctor)
 }

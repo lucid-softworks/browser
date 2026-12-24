@@ -380,20 +380,18 @@ fn create(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     initialize(ctx, &obj, name, None, &Undefined)
 }
 
-pub(super) fn install(ctx: &mut Ctx, factory: &Value) -> Js<()> {
+pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let api = wrappers::Interfaces::new(ctx)?;
     let prototypes = ctx.new_object_with_proto(&Null);
     ctx.set_realm_value_for_host(&g, "events.prototypes", prototypes.clone());
     for &(name, parent, _) in CLASSES {
-        let init = ctx.new_native_fn(
-            name,
-            3,
-            Rc::new(move |ctx, _, args| {
-                initialize(ctx, arg(args, 0), name, Some(arg(args, 1)), arg(args, 2))
-            }),
-        );
-        let ctor = ctx.invoke(factory.clone(), Undefined, &[init])?;
+        let ctor = environment::constructor(ctx, name, 1, move |ctx, obj, args| {
+            if args.is_empty() {
+                return Err(ctx.make_error("TypeError", "Event constructor requires an event type"));
+            }
+            initialize(ctx, obj, name, args.first(), arg(args, 1))
+        })?;
         api.builtin(ctx, &g, name, ctor.clone())?;
         let base = if parent.is_empty() {
             None
