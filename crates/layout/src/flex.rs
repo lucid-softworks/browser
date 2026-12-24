@@ -24,6 +24,34 @@ pub(crate) struct FlexProbe {
     outer_width: f32,
 }
 
+/// Transfer a definite percentage height through a replaced item's aspect
+/// ratio before determining its flex base size. Return content-box dimensions.
+pub(crate) fn flex_image_size(
+    child: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    basis: Option<f32>,
+) -> Option<(f32, f32)> {
+    let ratio = child.style.auto_image_ratio?;
+    let cs = style_of(child, styles)?;
+    if cs.width_pct.is_some() || cs.width.is_some() {
+        return None;
+    }
+    let basis = basis?;
+    let d = child.dimensions;
+    let edges = if cs.box_sizing == style::BoxSizing::BorderBox {
+        d.padding.top + d.padding.bottom + d.border.top + d.border.bottom
+    } else {
+        0.
+    };
+    let h = clamp_height(
+        child,
+        (cs.height_pct? * basis + cs.height_pct_offset - edges).max(0.),
+        basis,
+        styles,
+    );
+    Some((h * ratio, h))
+}
+
 /// Lay out the flex items of `boxx` (a flex container whose content rect is already positioned
 /// and width-sized). Returns the container's content height. Supports row/column (+ reverse),
 /// wrap, gap, flex-grow/shrink/basis, justify-content, align-items/align-self.
@@ -151,7 +179,15 @@ pub(crate) fn layout_flex_with_height(
         };
         // Both axes resolve an item's width against the flex container's content box.
         // Defer intrinsic measurement when a definite flex basis already supplies the width.
+        let image_size = if main_horizontal {
+            flex_image_size(child, styles, definite_height)
+        } else {
+            None
+        };
         let content_width = || {
+            if let Some((w, _)) = image_size {
+                return w;
+            }
             let edges = p.left + p.right + b.left + b.right;
             match resolved_width(child, styles, content.width) {
                 Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
@@ -189,7 +225,9 @@ pub(crate) fn layout_flex_with_height(
                 base_content + main_edges
             };
         // Cross base size (content-box) for the item.
-        let cross_content = if main_horizontal {
+        let cross_content = if let Some((_, h)) = image_size {
+            h
+        } else if main_horizontal {
             ccs.height
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
         } else if matches!(cs.flex_wrap, style::FlexWrap::NoWrap)
@@ -484,6 +522,7 @@ pub(crate) fn layout_flex_with_height(
             // greater of the single-line estimate and what the contents actually needed.
             let has_explicit_cross = if main_horizontal {
                 explicit_height(child, styles).is_some()
+                    || flex_image_size(child, styles, definite_height).is_some()
             } else {
                 resolved_width(child, styles, content.width).is_some()
             };
@@ -635,6 +674,12 @@ pub(crate) fn layout_flex_with_height(
             };
             let this_cross = actual_cross[mi];
             let item_cross_outer = match align {
+                style::AlignSelf::Stretch
+                    if main_horizontal
+                        && flex_image_size(child, styles, definite_height).is_some() =>
+                {
+                    this_cross
+                }
                 style::AlignSelf::Stretch if main_horizontal => row_cross_size(
                     &boxx.children[meta.idx],
                     styles,

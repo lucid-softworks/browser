@@ -91,7 +91,7 @@ pub struct PaintStyle {
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
     pub is_svg: bool,
-    /// Intrinsic ratio to use when resolving an inline image's percentage width and auto height.
+    /// Ratio for sizing an image with one percentage dimension and one auto dimension.
     pub auto_image_ratio: Option<f32>,
     /// Draw an underline under text runs (`text-decoration: underline`).
     pub underline: bool,
