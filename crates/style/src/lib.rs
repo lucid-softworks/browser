@@ -360,6 +360,32 @@ mod tests {
     }
 
     #[test]
+    fn background_inherit_copies_the_parent_layer_instead_of_text_color() {
+        let doc = html::parse("<div><p></p><span></span></div><section><i></i></section>");
+        let sheet = css::parse(
+            "div { color:red; background:rgba(1,2,3,0.5) url(tile.png) no-repeat center / cover }
+             p { background:inherit }
+             span { background:url(local.png); background-color:INHERIT }
+             section { color:blue }
+             i { background:red; background-color:inherit }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let style = |tag: &str| &map[&elem(&doc, |e| e.tag == tag)];
+        for tag in ["span", "p"] {
+            assert_eq!(style(tag).background_color, Some((1, 2, 3)));
+            assert_eq!(style(tag).background_alpha, 128);
+        }
+        assert_eq!(style("p").background_image_url.as_deref(), Some("tile.png"));
+        assert_eq!(style("p").background_repeat, BgRepeat::NoRepeat);
+        assert_eq!(style("p").background_size, BgSize::Cover);
+        assert_eq!(
+            style("span").background_image_url.as_deref(),
+            Some("local.png")
+        );
+        assert_eq!(style("i").background_color, None);
+    }
+
+    #[test]
     fn background_shorthand_resets_only_after_successful_parse() {
         let doc = html::parse("<button>Menu</button><div></div><p></p><span></span><i></i>");
         let sheet = css::parse(

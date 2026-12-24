@@ -1672,6 +1672,26 @@ pub(crate) fn apply_declaration(
         }
         "background-color" | "background" => {
             let val = val.trim();
+            // Resolve the CSS-wide keyword before color parsing, which only
+            // knows the inherited foreground. The longhand preserves images.
+            if val.eq_ignore_ascii_case("inherit") {
+                style.background_color = parent.background_color;
+                style.background_alpha = parent.background_alpha;
+                style.bg_is_system = parent.bg_is_system;
+                style.bg_is_currentcolor = parent.bg_is_currentcolor;
+                if prop == "background" {
+                    style
+                        .background_image_url
+                        .clone_from(&parent.background_image_url);
+                    style
+                        .background_gradient
+                        .clone_from(&parent.background_gradient);
+                    style.background_size = parent.background_size;
+                    style.background_repeat = parent.background_repeat;
+                    style.background_position = parent.background_position;
+                }
+                return;
+            }
             let val = if val
                 .get(..11)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("light-dark("))
