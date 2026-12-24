@@ -916,21 +916,30 @@ fn template_areas(mut input: &str, allow_sizes: bool) -> Option<(GridAreas, Vec<
 /// Parse a single grid track size token.
 pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     let t = tok.trim();
-    // Flexible tracks already use a zero minimum in the layout solver.
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = inner.split_once(',')?;
         if min.trim() == "auto" {
             let limit = parse_length(max.trim())?;
             return (limit.is_finite() && limit >= 0.).then_some(TrackSize::AutoCapped(limit));
         }
-        if parse_length(min.trim())? == 0. {
+        let min = parse_length(min.trim())?;
+        if !min.is_finite() || min < 0. {
+            return None;
+        }
+        if min == 0. {
             if let Some(limit) = parse_length(max.trim()) {
                 return (limit.is_finite() && limit >= 0.).then_some(TrackSize::Capped(limit));
             }
-            let fr = max.trim().strip_suffix("fr")?.parse::<f32>().ok()?;
-            return (fr.is_finite() && fr >= 0.).then_some(TrackSize::Fr(fr));
         }
-        return None;
+        let fr = max.trim().strip_suffix("fr")?.parse::<f32>().ok()?;
+        if !fr.is_finite() || fr < 0. {
+            return None;
+        }
+        return Some(if min == 0. {
+            TrackSize::Fr(fr)
+        } else {
+            TrackSize::MinFr(min, fr)
+        });
     }
     if t == "min-content" {
         return Some(TrackSize::MinContent);
@@ -2795,5 +2804,10 @@ mod grid_template_tests {
             [TrackSize::Px(20.), TrackSize::Fr(2.), TrackSize::Fr(1.)]
         );
         assert!(parse_track_size("minmax(0,-1fr)").is_none());
+        assert_eq!(
+            parse_track_size("minmax(150px,1fr)"),
+            Some(TrackSize::MinFr(150., 1.))
+        );
+        assert!(parse_track_size("minmax(-1px,1fr)").is_none());
     }
 }

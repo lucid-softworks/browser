@@ -628,45 +628,9 @@ fn resolved_grid_tracks(
             other => expanded.push(other),
         }
     }
-    let tracks = expanded.as_slice();
-    let track_space = (available - gap * tracks.len().saturating_sub(1) as f32).max(0.0);
-    let mut fixed = 0.0;
-    let mut fr_total = 0.0;
-    let mut auto_count = 0usize;
-    for track in tracks {
-        match track {
-            style::TrackSize::Px(value) => fixed += value,
-            style::TrackSize::Pct(percent) => fixed += track_space * (percent / 100.0),
-            style::TrackSize::Fr(fraction) => fr_total += fraction,
-            style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => fixed += limit,
-            style::TrackSize::MinContent | style::TrackSize::Auto => auto_count += 1,
-            style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => {}
-        }
-    }
-    let remaining = (track_space - fixed).max(0.0);
-    let auto_size = if fr_total == 0.0 && auto_count > 0 {
-        remaining / auto_count as f32
-    } else {
-        0.0
-    };
-    let fr_size = if fr_total > 0.0 {
-        (remaining - auto_size * auto_count as f32).max(0.0) / fr_total
-    } else {
-        0.0
-    };
-    tracks
-        .iter()
-        .map(|track| {
-            let value = match track {
-                style::TrackSize::Px(value) => *value,
-                style::TrackSize::Pct(percent) => track_space * (percent / 100.0),
-                style::TrackSize::Fr(fraction) => fr_size * fraction,
-                style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => *limit,
-                style::TrackSize::MinContent | style::TrackSize::Auto => auto_size,
-                style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
-            };
-            style::serialize_px(value)
-        })
+    layout::resolve_unmeasured_grid_tracks(expanded, available, gap)
+        .into_iter()
+        .map(style::serialize_px)
         .collect::<Vec<_>>()
         .join(" ")
 }

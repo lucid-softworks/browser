@@ -504,6 +504,20 @@ fn expand_auto_repeat_tracks(
     expanded
 }
 
+/// Without a box tree, approximate intrinsic tracks as auto and use zero content minima.
+pub fn resolve_unmeasured_grid_tracks(
+    mut tracks: Vec<style::TrackSize>,
+    avail: f32,
+    gap: f32,
+) -> Vec<f32> {
+    for t in &mut tracks {
+        if *t == style::TrackSize::MinContent {
+            *t = style::TrackSize::Auto;
+        }
+    }
+    resolve_tracks(&tracks, avail, gap, &vec![0.; tracks.len()])
+}
+
 /// Resolve a track list into pixel sizes within `avail`, accounting for `gap` between tracks.
 fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f32]) -> Vec<f32> {
     let total_gap = gap * (minima.len().saturating_sub(1) as f32);
@@ -514,11 +528,19 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
     let mut fr_total = 0.0f32;
     let mut auto_count = 0usize;
     let mut caps = Vec::new();
+    let mut floors = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
         match t {
             style::TrackSize::Px(v) => fixed += v,
             style::TrackSize::Pct(p) => fixed += space * (p / 100.0),
             style::TrackSize::Fr(f) => fr_total += f,
+            style::TrackSize::MinFr(min, f) => {
+                fixed += min;
+                if *f > 0. {
+                    fr_total += f;
+                    floors.push((*min, *f));
+                }
+            }
             style::TrackSize::Capped(limit) => caps.push(*limit),
             style::TrackSize::AutoCapped(limit) => {
                 // Reserve the automatic minimum before distributing growth.
@@ -547,12 +569,18 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
     } else {
         0.0
     };
-    let fr_unit = if fr_total > 0.0 {
-        let after_auto = (remaining - auto_each * auto_count as f32).max(0.0);
-        after_auto / fr_total
-    } else {
-        0.0
-    };
+    // Add the reserved minima back for proportional distribution. Freeze
+    // tracks whose share would be smaller than their floor, largest ratio first.
+    let mut flexible = remaining + floors.iter().map(|(min, _)| min).sum::<f32>();
+    floors.sort_by(|(a, x), (b, y)| (b / y).total_cmp(&(a / x)));
+    for (min, factor) in floors {
+        if flexible / fr_total.max(1.) * factor >= min {
+            break;
+        }
+        flexible = (flexible - min).max(0.);
+        fr_total -= factor;
+    }
+    let fr_unit = flexible / fr_total.max(1.);
     tracks
         .iter()
         .enumerate()
@@ -561,6 +589,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::AutoCapped(limit) => (minima[i] + share).min(*limit),
             style::TrackSize::Pct(p) => space * (p / 100.0),
             style::TrackSize::Fr(f) => fr_unit * f,
+            style::TrackSize::MinFr(min, f) => min.max(fr_unit * f),
             style::TrackSize::Capped(limit) => share.min(*limit),
             style::TrackSize::MinContent => unreachable!("resolved during placement"),
             style::TrackSize::Auto => auto_each,
@@ -624,14 +653,16 @@ pub(crate) fn resolve_row_heights(
         let range = start..start + span;
         let rows = &tracks[range.clone()];
         let sizes = &mut content_rows[range];
-        let flex = rows.iter().any(|t| matches!(t, Fr(f) if *f > 0.));
+        let flex = rows
+            .iter()
+            .any(|t| matches!(t, Fr(f) | MinFr(_, f) if *f > 0.));
         if flex && container_h.is_some() {
             // The definite-size solver assigns the remaining space to fr rows.
             continue;
         }
         let mut deficit = height - gap * (span - 1) as f32;
         let weight = |track: &style::TrackSize| match track {
-            Fr(f) if flex => f.max(0.),
+            Fr(f) | MinFr(_, f) if flex => f.max(0.),
             Auto | MinContent if !flex => 1.,
             Pct(_) if !flex && container_h.is_none() => 1.,
             _ => 0.,
@@ -673,6 +704,7 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Px(v) => *v,
                 style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) => content_rows[i],
+                style::TrackSize::MinFr(min, _) => min.max(content_rows[i]),
                 style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => *limit,
                 style::TrackSize::Auto | style::TrackSize::MinContent => content_rows[i],
                 style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
@@ -805,6 +837,26 @@ pub(crate) fn abspos_grid_containing_block(
 mod track_tests {
     use super::resolve_tracks;
     use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn fractional_minima_reserve_space_before_caps_and_freeze_when_needed() {
+        use style::TrackSize::MinFr;
+        let tracks = [MinFr(150., 1.), Capped(704.), MinFr(150., 1.)];
+        assert_eq!(
+            resolve_tracks(&tracks, 1214., 16., &[0.; 3]),
+            [239., 704., 239.]
+        );
+        assert_eq!(
+            resolve_tracks(&tracks, 900., 16., &[0.; 3]),
+            [150., 568., 150.]
+        );
+        let tracks = [MinFr(125., 1.), Fr(2.), MinFr(40., 0.)];
+        assert_eq!(
+            resolve_tracks(&tracks, 310., 0., &[0.; 3]),
+            [125., 145., 40.]
+        );
+        assert_eq!(resolve_tracks(&tracks, 80., 0., &[0.; 3]), [125., 0., 40.]);
+    }
 
     #[test]
     fn capped_tracks_start_at_their_automatic_minimum() {

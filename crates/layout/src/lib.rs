@@ -42,6 +42,7 @@ pub use geometry::{
     node_rects, offset_fixed_boxes, position_control_caret, translate_layout_subtree,
     viewport_fixed_paths, HitRegions,
 };
+pub use grid::resolve_unmeasured_grid_tracks;
 pub(crate) use grid::*;
 pub(crate) use inline::*;
 pub(crate) use intrinsic::*;
