@@ -674,6 +674,7 @@ pub(crate) fn collect_inline_items(
                     // splits (leading/trailing/consecutive separators) are dropped, like
                     // `split_whitespace`.
                     let start = out.len();
+                    let follows_atomic = matches!(out.last(), Some(InlineItem::Atomic(_)));
                     for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
                         // A word is the atomic unit the line-filling loop wraps between, so any
                         // break opportunity *inside* it has to be expressed by emitting several
@@ -688,7 +689,10 @@ pub(crate) fn collect_inline_items(
                                 text: seg.to_string(),
                                 style: child.style.clone(),
                                 node,
-                                leads_space: i == 0,
+                                leads_space: i == 0
+                                    && (!follows_atomic
+                                        || out.len() != start
+                                        || text.starts_with(is_breaking_space)),
                                 ends_space: false,
                                 leading: 0.,
                                 trailing: 0.,

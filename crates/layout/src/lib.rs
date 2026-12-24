@@ -1115,6 +1115,26 @@ mod tests {
     }
 
     #[test]
+    fn floated_label_reserves_the_space_after_an_inline_icon() {
+        for (text, width) in [(" Label", 50.), ("   Label", 50.), ("Label", 44.)] {
+            let mut doc = dom::Document::new();
+            let label = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, label, "style", "float:left;font-size:10px");
+            let icon = doc.append_element(label, "span");
+            set_attr(
+                &mut doc,
+                icon,
+                "style",
+                "display:inline-block;width:14px;height:14px",
+            );
+            doc.append_child(label, dom::NodeData::Text(text.into()));
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, label).width, width);
+        }
+    }
+
+    #[test]
     fn shrink_to_fit_float_reserves_the_full_row_of_floated_links() {
         let mut doc = dom::Document::new();
         let nav = doc.append_element(doc.root(), "ul");
