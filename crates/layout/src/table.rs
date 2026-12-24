@@ -204,6 +204,61 @@ pub(crate) fn extract_cells(
         .collect()
 }
 
+/// A percentage-sized nested table still needs room for each unbreakable
+/// descendant and the intervening cell edges. Walk once without recursively
+/// running the full table sizing algorithm for every nested table.
+fn nested_table_floor(
+    table: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let mut pending = vec![(table, 0.0f32)];
+    let mut floor = 0.0f32;
+    while let Some((item, mut edges)) = pending.pop() {
+        if is_out_of_flow(item, styles) {
+            continue;
+        }
+        if matches!(item.content, BoxContent::Block) && explicit_width(item, styles).is_some() {
+            floor = floor.max(edges + intrinsic_width(item, styles, measurer));
+            continue;
+        }
+        if let BoxContent::Text(text) = &item.content {
+            let s = &item.style;
+            for word in text.split_whitespace() {
+                for segment in crate::linebreak::segments(word, s.word_break) {
+                    floor = floor.max(
+                        edges
+                            + run_width(
+                                measurer,
+                                segment,
+                                s.font_size,
+                                s.font_weight,
+                                s.letter_spacing,
+                                s.font_family.as_deref(),
+                            ),
+                    );
+                }
+            }
+            continue;
+        }
+        if let Some(s) = style_of(item, styles) {
+            if matches!(s.display, style::Display::Table | style::Display::TableCell) {
+                let p = item.dimensions.padding;
+                let b = item.dimensions.border;
+                edges += p.left + p.right + b.left + b.right;
+                if s.display == style::Display::Table
+                    && s.border_collapse != style::BorderCollapse::Collapse
+                {
+                    edges += 2. * s.border_spacing.max(0.);
+                }
+                floor = floor.max(edges);
+            }
+        }
+        pending.extend(item.children.iter().map(|c| (c, edges)));
+    }
+    floor
+}
+
 /// The min-content width (px) of a cell: the widest single unbreakable word in its content
 /// (so a column never gets narrower than its longest word), plus the cell's own horizontal
 /// padding/border. Used as the lower bound for auto column sizing.
@@ -233,6 +288,10 @@ pub(crate) fn cell_min_content_width(
     while let Some(children) = pending.pop() {
         for child in children {
             if is_out_of_flow(child, styles) {
+                continue;
+            }
+            if display_of(child, styles) == style::Display::Table {
+                max_word = max_word.max(nested_table_floor(child, styles, measurer));
                 continue;
             }
             if matches!(child.content, BoxContent::Block) && explicit_width(child, styles).is_some()
