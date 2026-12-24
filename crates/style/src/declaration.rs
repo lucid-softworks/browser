@@ -1184,6 +1184,16 @@ pub(crate) fn presentational_hints(
                 }
             }
         }
+        "img" => {
+            // Keep percentages relative until the containing block is known.
+            // Numeric image dimensions are handled during replaced sizing.
+            if let Some(pct) = attr("width")
+                .and_then(|v| v.strip_suffix('%')?.trim().parse::<f32>().ok())
+                .filter(|n| n.is_finite() && *n >= 0.)
+            {
+                out.push(("width".into(), format!("{pct}%")));
+            }
+        }
         "table" => {
             if let Some(b) = attr("border") {
                 // `border` (even `border=""` / `border="1"`) → a solid border of N px on the table.
