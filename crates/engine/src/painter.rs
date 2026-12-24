@@ -302,11 +302,8 @@ pub(crate) fn paint_box_opacity(
         let origin = extras.map(|e| e.transform_origin).unwrap_or((0.5, 0.5));
         let ox = border.x + origin.0 * border.width;
         let oy = border.y + origin.1 * border.height;
-        // Resolve percentage translates against the box size (parser left them at 0; CSS uses the
-        // element's own size). We re-resolve here by scaling the affine's translate columns — but
-        // since the parser already produced absolute px for px translates, only the matrix's e/f
-        // (which were 0 for %), this is a no-op for the common case. Keeping it simple: apply m
-        // about (ox, oy): T(ox,oy) * m * T(-ox,-oy).
+        // Layout already shifted this subtree by the resolved translation.
+        // Apply the remaining transform around its shifted origin.
         let pivot = Affine {
             a: m[0],
             b: m[1],

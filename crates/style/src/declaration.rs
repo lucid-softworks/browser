@@ -1842,8 +1842,10 @@ pub(crate) fn apply_declaration(
             let v = val.trim();
             if v.eq_ignore_ascii_case("none") {
                 style.transform = None;
-            } else if let Some(m) = parse_transform(v) {
-                style.transform = Some(m);
+                style.transform_percent = [0.; 4];
+            } else if let Some((matrix, percent)) = parse_transform(v) {
+                style.transform = Some(matrix);
+                style.transform_percent = percent;
             }
         }
         "transform-origin" => {

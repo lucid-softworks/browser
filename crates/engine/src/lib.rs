@@ -2729,6 +2729,33 @@ mod tests {
     }
 
     #[test]
+    fn percentage_translations_move_paint_rects_and_click_targets_together() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0">
+            <div id="panel" style="position:fixed;left:50%;top:50%;width:100px;height:60px;
+                 padding:10px;background:red;transform:translate(-50%,-50%)">
+              <div id="target" style="width:20px;height:20px;background:blue;
+                   transform:translateX(50%) translateY(5px)"></div>
+            </div>
+            <script>document.addEventListener('click',e=>document.body.dataset.hit=e.target.id)</script>"#,
+            "browser_percent_translate.html",
+            400,
+            300,
+        );
+        // A 120 x 80 border box centers at (200, 150). The child uses its own width.
+        assert_eq!(px_at(&e, 142, 112), (255, 0, 0));
+        assert_eq!(px_at(&e, 165, 130), (0, 0, 255));
+        assert_ne!(px_at(&e, 285, 185), (255, 0, 0));
+        assert_eq!(
+            e.console_eval("var r=panel.getBoundingClientRect(); [r.x,r.y,document.elementFromPoint(165,130).id].join()"),
+            "140,110,target"
+        );
+        e.render();
+        assert!(e.dispatch_click(165., 130.));
+        assert_eq!(e.body_attr("data-hit").as_deref(), Some("target"));
+    }
+
+    #[test]
     fn nested_fixed_dialog_stacks_in_nearest_context() {
         for (name, wrapper, level, expected) in [
             ("auto", "", 3, "dialog"),

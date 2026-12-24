@@ -596,6 +596,8 @@ pub struct ComputedStyle {
     /// expressed in the box's local coordinate space *before* origin adjustment. `None` = identity
     /// (no transform). A paint-time remap only; does not affect layout. Not inherited.
     pub transform: Option<[f32; 6]>,
+    /// Contributions of border-box width and height to (dx, dy), in column-major order.
+    pub transform_percent: [f32; 4],
     /// `transform-origin` as fractions of the box's own size (x, y); default (0.5, 0.5). Used to
     /// pivot the `transform`. Not inherited.
     pub transform_origin: (f32, f32),
