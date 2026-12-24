@@ -5,18 +5,16 @@ use std::collections::HashMap;
 // Grid layout (basic explicit-track, row-major placement)
 // ---------------------------------------------------------------------------------------------
 
-/// Auto margins suppress stretch and absorb leftover track space after sizing.
-/// Use the same width for row measurement and final placement.
-fn grid_auto_margin_width(
+/// Resolve a specified width or auto-margin shrink-to-fit width into a content
+/// width. Use the same conversion for row measurement and final placement.
+fn grid_item_width(
     child: &mut LayoutBox,
     cs: &style::ComputedStyle,
     w: f32,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> Option<f32> {
-    if !cs.margin_auto[1] && !cs.margin_auto[3] {
-        return None;
-    }
+    let auto_margin = cs.margin_auto[1] || cs.margin_auto[3];
     let d = &child.dimensions;
     let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
     let width = if let Some(width) = resolved_width(child, styles, w) {
@@ -25,7 +23,7 @@ fn grid_auto_margin_width(
         } else {
             width
         }
-    } else {
+    } else if auto_margin {
         let left = if cs.margin_auto[3] { 0. } else { d.margin.left };
         let right = if cs.margin_auto[1] {
             0.
@@ -33,9 +31,13 @@ fn grid_auto_margin_width(
             d.margin.right
         };
         intrinsic_width(child, styles, measurer).min(w - left - right) - edges
+    } else {
+        return None;
     };
     let cw = clamp_width(child, width.max(0.), w, styles);
-    resolve_block_margins(child, styles, w, cw, true);
+    if auto_margin {
+        resolve_block_margins(child, styles, w, cw, true);
+    }
     Some(cw)
 }
 
@@ -287,9 +289,8 @@ pub(crate) fn layout_grid(
         let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
-        let cw = grid_auto_margin_width(child, &ccs, w, styles, measurer)
-            .or(ccs.width)
-            .unwrap_or((w - edges_h).max(0.0));
+        let cw =
+            grid_item_width(child, &ccs, w, styles, measurer).unwrap_or((w - edges_h).max(0.0));
         child.dimensions.content.width = cw;
         let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
             child.dimensions.content.height
@@ -404,15 +405,15 @@ pub(crate) fn layout_grid(
 
         let child = &mut boxx.children[p.idx];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
-        let auto_width = grid_auto_margin_width(child, &ccs, w, styles, measurer);
+        let item_width = grid_item_width(child, &ccs, w, styles, measurer);
         let m = child.dimensions.margin;
         let b = child.dimensions.border;
         let pad = child.dimensions.padding;
         let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let available = (w - edges_h).max(0.);
-        let center = auto_width.is_none() && cs.justify_items == "center";
-        let cw = auto_width.or(ccs.width).unwrap_or_else(|| {
+        let center = !ccs.margin_auto[1] && !ccs.margin_auto[3] && cs.justify_items == "center";
+        let cw = item_width.unwrap_or_else(|| {
             if center {
                 intrinsic_width(child, styles, measurer).min(available)
             } else {
