@@ -3301,6 +3301,28 @@ mod tests {
     }
 
     #[test]
+    fn body_background_is_a_document_relative_url_below_author_css() {
+        let saved = DOCUMENT_BASE_URL.with(|b| b.borrow().clone());
+        set_document_base_url(Some("https://example.org/site/index.html"));
+        let src = r#"<body background=" images/tile(1).gif " bgcolor="black">"#;
+        let body = cs_of(src, "", |e| e.tag == "body");
+        set_document_base_url(saved.as_deref());
+        assert_eq!(
+            body.background_image_url.as_deref(),
+            Some("https://example.org/site/images/tile(1).gif")
+        );
+        assert_eq!(body.background_color, Some((0, 0, 0)));
+        assert!(
+            cs_of(src, "body { background-image: none }", |e| e.tag == "body")
+                .background_image_url
+                .is_none()
+        );
+        assert!(cs_of("<body background='  '>", "", |e| e.tag == "body")
+            .background_image_url
+            .is_none());
+    }
+
+    #[test]
     fn pres_bgcolor_named_and_hex() {
         let red = cs_of(
             r#"<html><body><table><tr><td bgcolor="red">x</td></tr></table></body></html>"#,

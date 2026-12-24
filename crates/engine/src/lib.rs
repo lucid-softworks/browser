@@ -236,7 +236,7 @@ pub struct Engine {
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
-    canvas_bg: Option<DecodedImage>,
+    canvas_bg: Option<(dom::NodeId, DecodedImage)>,
     navigation_css: Option<NavigationCss>,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,
@@ -2603,6 +2603,19 @@ mod tests {
         (fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2])
     }
 
+    #[test]
+    fn propagated_body_tile_is_visible_over_bgcolor_inside_and_outside_the_body() {
+        // A red 1x1 PNG tiles across the canvas. The body has an opaque black fallback.
+        let e = load_rendered(
+            r#"<body bgcolor="black" background="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"><div style="height:60px"></div></body>"#,
+            "browser_body_background_tile.html",
+            80,
+            80,
+        );
+        assert_eq!(px_at(&e, 1, 1), (255, 0, 0));
+        assert_eq!(px_at(&e, 40, 40), (255, 0, 0));
+    }
+
     /// Count non-background pixels in a node's device rect (bg taken as the top-left page color).
     #[cfg(test)]
     fn painted_pixels_in(e: &Engine, r: layout::Rect) -> usize {
@@ -4006,6 +4019,7 @@ mod tests {
             &no_canvas,
             &no_canvas,
             &no_canvas,
+            None,
             &[],
             &mut 0,
             &std::collections::HashMap::new(),
@@ -4071,6 +4085,7 @@ mod tests {
                 &no_canvas,
                 &no_canvas,
                 &no_canvas,
+                None,
                 &[],
                 &mut 0,
                 &std::collections::HashMap::new(),
@@ -4154,6 +4169,7 @@ mod tests {
             &no_canvas,
             &no_canvas,
             &no_canvas,
+            None,
             &[],
             &mut 0,
             &std::collections::HashMap::new(),

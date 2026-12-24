@@ -1167,6 +1167,23 @@ pub(crate) fn compute_element_style<'a>(
     // Inline `style=""` url()s resolve against the document base (a `style` attribute has no
     // stylesheet). Held in a local so the borrow lives across the apply loop below.
     let inline_base = DOCUMENT_BASE_URL.with(|b| b.borrow().clone());
+    // The legacy body background is an HTML URL, not a CSS token stream.
+    // Seed it before applying CSS so author rules can reset or replace it.
+    if tag_lower == "body"
+        && matches!(
+            el.namespace.as_deref(),
+            None | Some("http://www.w3.org/1999/xhtml")
+        )
+    {
+        if let Some(url) = el
+            .attrs
+            .get("background")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            style.background_image_url = Some(resolve_css_url(url, inline_base.as_deref()));
+        }
+    }
     if !inline_decls.is_empty() {
         // Inline is the sole top-level entry; the sort tiebreaks on `order` only within the
         // same origin/specificity, so the exact value is immaterial. Use MAX to keep the

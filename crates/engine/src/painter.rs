@@ -19,6 +19,7 @@ pub(crate) fn paint_box(
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     bg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
+    canvas_bg_node: Option<dom::NodeId>,
     sel_ranges: &[Option<(usize, usize)>],
     run_idx: &mut usize,
     sel_styles: &HashMap<dom::NodeId, SelStyle>,
@@ -38,6 +39,7 @@ pub(crate) fn paint_box(
         svg_bitmaps,
         mask_bitmaps,
         bg_bitmaps,
+        canvas_bg_node,
         64 * 1024 * 1024,
         1.0,
         sel_ranges,
@@ -266,6 +268,7 @@ pub(crate) fn paint_box_opacity(
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     bg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
+    canvas_bg_node: Option<dom::NodeId>,
     mask_budget: usize,
     parent_opacity: f32,
     sel_ranges: &[Option<(usize, usize)>],
@@ -420,7 +423,10 @@ pub(crate) fn paint_box_opacity(
             let is_backplate = matches!(b.content, layout::BoxContent::Text(_))
                 && (r, g, bl) == (255, 255, 255)
                 && style::forced_colors_active();
-            if !is_backplate {
+            // The canvas already painted the propagated color underneath its image.
+            // Filling the originating box again would cover that image.
+            let on_canvas = canvas_bg_node.is_some() && b.node == canvas_bg_node;
+            if !is_backplate && !on_canvas {
                 fill_box(
                     fb,
                     xf,
@@ -978,6 +984,7 @@ pub(crate) fn paint_box_opacity(
             svg_bitmaps,
             mask_bitmaps,
             bg_bitmaps,
+            canvas_bg_node,
             remaining_budget,
             opacity,
             sel_ranges,
