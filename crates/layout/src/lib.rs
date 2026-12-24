@@ -2096,6 +2096,46 @@ mod tests {
     }
 
     #[test]
+    fn column_flex_constrains_width_before_alignment_and_wrapping() {
+        for (rule, x, width) in [
+            ("width:100%;max-width:160px;align-self:center", 70., 160.),
+            ("max-width:50%", 0., 150.),
+            ("width:30px;min-width:100px;align-self:flex-end", 200., 100.),
+            ("width:100%;max-width:120px;margin-inline:auto", 90., 120.),
+        ] {
+            let mut doc = dom::Document::new();
+            let col = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                col,
+                "style",
+                "display:flex;flex-direction:column;width:300px",
+            );
+            let item = doc.append_element(col, "div");
+            set_attr(
+                &mut doc,
+                item,
+                "style",
+                &format!("box-sizing:border-box;padding:0 10px;font-size:10px;{rule}"),
+            );
+            doc.append_child(
+                item,
+                dom::NodeData::Text("one two three four five six seven eight".into()),
+            );
+            let next = doc.append_element(col, "div");
+            set_attr(&mut doc, next, "style", "height:10px");
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let r = rect_of(&root, item);
+            assert_eq!((r.x, r.width), (x, width), "{rule}");
+            assert!(
+                r.height > 12. && rect_of(&root, next).y >= r.y + r.height,
+                "{rule} {r:?}"
+            );
+        }
+    }
+
+    #[test]
     fn flex_column_stacks_vertically() {
         let mut doc = dom::Document::new();
         let root = doc.root();
