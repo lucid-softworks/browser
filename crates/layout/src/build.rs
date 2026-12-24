@@ -504,13 +504,22 @@ pub(crate) fn build_children(
         return flat;
     }
 
+    // A positioned sibling can force an inline run into an anonymous
+    // block. Its line-breaking policy still comes from the parent.
+    let wrap_run = |run| {
+        let mut anon = make_anonymous(run);
+        if let Some(parent) = parent_style {
+            anon.style.white_space = parent.white_space;
+        }
+        anon
+    };
     // Mixed: wrap consecutive inline/text runs in anonymous block boxes.
     let mut out: Vec<LayoutBox> = Vec::new();
     let mut run: Vec<LayoutBox> = Vec::new();
     for b in flat {
         if is_block_level(&b) {
             if !run.is_empty() {
-                out.push(make_anonymous(std::mem::take(&mut run)));
+                out.push(wrap_run(std::mem::take(&mut run)));
             }
             out.push(b);
         } else {
@@ -518,7 +527,7 @@ pub(crate) fn build_children(
         }
     }
     if !run.is_empty() {
-        out.push(make_anonymous(run));
+        out.push(wrap_run(run));
     }
     out
 }
@@ -948,6 +957,26 @@ pub(crate) fn build_pseudo_box(
     Some(bx)
 }
 
+/// Resolve character lengths after font selection, including controls that
+/// return before the ordinary element box is built.
+fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) {
+    if cs.width_ch.is_some() || cs.margin_ch != [0.; 4] {
+        let advance =
+            measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref());
+        let ch = if advance > 0. {
+            advance
+        } else {
+            cs.font_size * 0.5
+        };
+        bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
+        let [t, r, b, l] = cs.margin_ch;
+        bx.dimensions.margin.top += t * ch;
+        bx.dimensions.margin.right += r * ch;
+        bx.dimensions.margin.bottom += b * ch;
+        bx.dimensions.margin.left += l * ch;
+    }
+}
+
 /// Build the box (or boxes) for a single DOM node, pushing into `out`. May push nothing
 /// (hidden / non-rendered / empty text) or several (an inline element contributes its own
 /// box; its rendered text/children become that box's children).
@@ -1031,9 +1060,12 @@ pub(crate) fn build_box(
                 || el.tag.eq_ignore_ascii_case("progress")
                 || el.tag.eq_ignore_ascii_case("meter")
             {
-                if let Some(produced) =
+                if let Some(mut produced) =
                     build_replaced_or_control(doc, el, id, cs, intrinsic_sizes, focused)
                 {
+                    if produced.input_size.is_some() || produced.textarea_grid.is_some() {
+                        apply_ch_lengths(&mut produced, cs, bx_ctx.measurer);
+                    }
                     out.push(produced);
                 }
                 // For these tags we never fall through to generic element layout (img has no
@@ -1135,25 +1167,7 @@ pub(crate) fn build_box(
             bx.dimensions.margin = edges_of(cs.margin);
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
-            if cs.width_ch.is_some() || cs.margin_ch != [0.; 4] {
-                let advance = bx_ctx.measurer.text_width(
-                    "0",
-                    cs.font_size,
-                    cs.font_weight,
-                    cs.font_family.as_deref(),
-                );
-                let ch = if advance > 0. {
-                    advance
-                } else {
-                    cs.font_size * 0.5
-                };
-                bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
-                let [t, r, b, l] = cs.margin_ch;
-                bx.dimensions.margin.top += t * ch;
-                bx.dimensions.margin.right += r * ch;
-                bx.dimensions.margin.bottom += b * ch;
-                bx.dimensions.margin.left += l * ch;
-            }
+            apply_ch_lengths(&mut bx, cs, bx_ctx.measurer);
             if block_in_inline {
                 // This synthetic block only hosts the inline's block children.
                 // Vertical inline padding does not advance normal flow.
