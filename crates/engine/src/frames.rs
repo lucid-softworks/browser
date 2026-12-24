@@ -25,6 +25,14 @@ fn image_key(doc: &dom::Document) -> u64 {
 }
 
 impl Engine {
+    pub(crate) fn advance_videos(&mut self, now: Instant) -> bool {
+        let mut dirty = self.videos.advance(now);
+        for frame in self.frame_renderers.values_mut() {
+            dirty |= frame.engine.advance_videos(now);
+        }
+        dirty
+    }
+
     fn frame_pixels(&self, out: &mut Vec<js::FramePixels>) {
         for frame in self.frame_renderers.values() {
             out.push(js::FramePixels {
@@ -107,6 +115,9 @@ impl Engine {
                 };
                 renderer.resource_key = key;
                 child.load_web_fonts(&snapshot.styles, &snapshot.url, &snapshot.doc);
+                child
+                    .videos
+                    .sync(&snapshot.doc, &base_url(&snapshot.doc, &snapshot.url));
                 child.state = LoadState::Loaded {
                     url: snapshot.url,
                     doc: Some(snapshot.doc),

@@ -19,6 +19,8 @@ wurl = { path = "../wurl" }
 image = "0.25"
 jxl-oxide = "0.12.6"
 brotli = "8.0.4"
+rust_h264 = "0.6.1"
+re_mp4 = "0.6.0"
 
 [lints]
 workspace = true

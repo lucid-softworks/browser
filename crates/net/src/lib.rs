@@ -1118,7 +1118,28 @@ pub fn fetch_navigation(
 #[derive(Clone, Copy, PartialEq)]
 enum RequestKind {
     Resource,
+    Bounded(usize),
     Navigation,
+}
+
+/// Read a small HTTP resource, stopping at the first byte over budget.
+/// Never cache a partial response or materialize an unbounded cache hit.
+pub fn fetch_bounded_http(url: &str, limit: usize) -> Option<Vec<u8>> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    request_streaming_core(
+        "GET",
+        url,
+        None,
+        &[],
+        RequestKind::Bounded(limit),
+        RequestOpts::default(),
+        &mut |chunk| bytes.extend_from_slice(chunk),
+    )
+    .ok()?;
+    (bytes.len() <= limit).then_some(bytes)
 }
 
 /// Stream the response and record one network log entry per logical request.
@@ -1269,7 +1290,9 @@ fn request_streaming_inner(
         });
     }
 
-    let cache = if can_use_body_cache(&method_uc, headers, opts) {
+    let cache = if !matches!(kind, RequestKind::Bounded(_))
+        && can_use_body_cache(&method_uc, headers, opts)
+    {
         cache_path(url)
     } else {
         None
@@ -1492,7 +1515,11 @@ fn request_streaming_inner(
     // disk cache can still be populated after a successful read.
     let want_cache = status == 200 && cache.is_some();
     let mut cache_buf: Vec<u8> = Vec::new();
-    let mut reader = resp.into_reader().take(MAX_BODY_BYTES);
+    let cap = match kind {
+        RequestKind::Bounded(n) => (n as u64).saturating_add(1).min(MAX_BODY_BYTES),
+        _ => MAX_BODY_BYTES,
+    };
+    let mut reader = resp.into_reader().take(cap);
     let mut buf = [0u8; 32 * 1024];
     loop {
         let n = match reader.read(&mut buf) {
@@ -2220,6 +2247,31 @@ mod tests {
         assert_eq!(row.error, Some("file"));
         assert_eq!(row.status, 0);
         assert!(!row.ok);
+    }
+
+    #[test]
+    fn bounded_fetch_rejects_oversize_and_does_not_cache_a_prefix() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.mp4", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nclip",
+                    )
+                    .unwrap();
+            }
+        });
+        assert_eq!(fetch_bounded_http(&url, 2), None);
+        assert_eq!(fetch_bounded_http(&url, 4), Some(b"clip".to_vec()));
+        server.join().unwrap();
     }
 
     #[test]

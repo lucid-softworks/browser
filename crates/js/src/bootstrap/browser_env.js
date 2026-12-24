@@ -6963,7 +6963,17 @@
     }); }
     if (typeof el.select !== "function") { def(el, "select", function () { setTextRange(this, 0, String(this.value || "").length); }); }
     if (typeof el.requestClose !== "function") { def(el, "requestClose", function () { try { this.open = false; this.removeAttribute("open"); } catch (e) {} }); }
-    // <audio>/<video>: no media pipeline, so playback methods are accepted (play resolves immediately).
+    // Only advertise the video-only AVC profiles supported by the engine's MP4 decoder.
+    if (el.localName === "video") {
+      def(el, "play", function () { __mediaPlaying(this.__node, true); return Promise.resolve(); });
+      def(el, "pause", function () { __mediaPlaying(this.__node, false); });
+      def(el, "canPlayType", function (type) {
+        var mime = String(type).trim().toLowerCase();
+        if (mime === "video/mp4") { return "maybe"; }
+        var match = /^video\/mp4\s*;\s*codecs\s*=\s*("?)avc1\.(42|4d|64)[0-9a-f]{2}([0-9a-f]{2})\1$/.exec(mime);
+        return match && parseInt(match[3], 16) <= 42 ? "maybe" : "";
+      });
+    }
     if (typeof el.play !== "function") { def(el, "play", function () { return Promise.resolve(); }); }
     if (typeof el.pause !== "function") { def(el, "pause", fn); }
     if (typeof el.load !== "function") { def(el, "load", fn); }

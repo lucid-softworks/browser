@@ -1,0 +1,268 @@
+//! Short, progressive MP4 clips. Decode on explicit play only, with a fixed
+//! page budget. Posters remain in the image cache underneath playing frames.
+use super::{data_payload, resolve_url, DecodedImage, PageImages};
+use dom::{Document, NodeData, NodeId};
+use rust_h264::{
+    decoder::{Decoder, Frame},
+    nal::{parse_avcc, parse_avcc_config, parse_sps_info, NalUnitType},
+};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Instant};
+
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+const PAGE_PIXELS: u64 = 12 * 1024 * 1024;
+type Picture = (f64, Arc<DecodedImage>);
+
+#[derive(Default)]
+pub(super) struct Videos(HashMap<NodeId, Player>);
+
+struct Player {
+    url: String,
+    frames: Vec<Picture>,
+    index: usize,
+    elapsed: f64,
+    last: Option<Instant>,
+}
+
+impl Videos {
+    pub fn sync(&mut self, doc: &Document, base: &str) {
+        if doc.media_playing.is_empty() {
+            self.0.clear();
+            return;
+        }
+        let mut next = HashMap::new();
+        let mut remaining = PAGE_PIXELS;
+        for (&id, &playing) in doc.media_playing.iter() {
+            if next.len() >= 4 {
+                break;
+            }
+            let NodeData::Element(el) = &doc.get(id).data else {
+                continue;
+            };
+            let mut root = id;
+            while let Some(parent) = doc.get(root).parent {
+                root = parent;
+            }
+            if root != doc.root() {
+                continue;
+            }
+            let Some(src) = el
+                .attrs
+                .get("src")
+                .map(|s| s.trim())
+                .filter(|s| s.len() <= MAX_BYTES * 2)
+            else {
+                continue;
+            };
+            let url = if src.starts_with("data:") {
+                src.to_owned()
+            } else if let Some(url) = resolve_url(base, src) {
+                url
+            } else {
+                continue;
+            };
+            let mut player = if let Some(old) = self.0.remove(&id).filter(|p| p.url == url) {
+                old
+            } else if playing {
+                // Remember failures until src changes, including across unrelated reflows.
+                let frames = load(&url, remaining).unwrap_or_default();
+                Player {
+                    url,
+                    frames,
+                    index: 0,
+                    elapsed: 0.0,
+                    last: None,
+                }
+            } else {
+                continue;
+            };
+            if let Some((_, f)) = player.frames.first() {
+                let pixels = u64::from(f.w) * u64::from(f.h) * player.frames.len() as u64;
+                let Some(rest) = remaining.checked_sub(pixels) else {
+                    continue;
+                };
+                remaining = rest;
+            }
+            if playing {
+                player.last.get_or_insert_with(Instant::now);
+            } else {
+                player.last = None;
+            }
+            next.insert(id, player);
+        }
+        self.0 = next;
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let mut dirty = false;
+        for player in self.0.values_mut() {
+            let Some(last) = &mut player.last else {
+                continue;
+            };
+            player.elapsed += now.saturating_duration_since(*last).as_secs_f64();
+            *last = now;
+            let index = player
+                .frames
+                .partition_point(|(t, _)| *t <= player.elapsed)
+                .saturating_sub(1);
+            dirty |= player.index != index;
+            player.index = index;
+        }
+        dirty
+    }
+
+    pub fn frames(&self) -> impl Iterator<Item = (NodeId, &Arc<DecodedImage>)> {
+        self.0
+            .iter()
+            .filter_map(|(&id, p)| Some((id, &p.frames.get(p.index)?.1)))
+    }
+
+    pub fn overlay<'a>(&self, images: &'a PageImages) -> Cow<'a, PageImages> {
+        let mut result = Cow::Borrowed(images);
+        for (id, frame) in self.frames() {
+            result.to_mut().insert(id, frame.clone());
+        }
+        result
+    }
+}
+
+fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
+    let bytes = if url.starts_with("data:") {
+        data_payload(url)?.1
+    } else {
+        net::fetch_bounded_http(url, MAX_BYTES)?
+    };
+    if bytes.len() > MAX_BYTES {
+        return None;
+    }
+    std::panic::catch_unwind(|| decode(&bytes, budget)).ok()?
+}
+
+fn decode(bytes: &[u8], budget: u64) -> Option<Vec<Picture>> {
+    let mp4 = re_mp4::Mp4::read_bytes(bytes).ok()?;
+    if mp4.is_truncated {
+        return None;
+    }
+    let track = mp4
+        .tracks()
+        .values()
+        .find(|t| t.codec_string(&mp4).is_some_and(|s| s.starts_with("avc1.")))?;
+    if track.samples.is_empty() || track.samples.len() > 600 || track.timescale == 0 {
+        return None;
+    }
+    let config = track.raw_codec_config(&mp4)?;
+    let avc = parse_avcc_config(&config).ok()?;
+    let [sps] = avc.sps_nals.as_slice() else {
+        return None;
+    };
+    let info = parse_sps_info(sps).ok()?;
+    if info.coded_width > 1920
+        || info.coded_height > 1088
+        || !info.progressive
+        || info.reference_frames > 8
+        || info.chroma_format != 1
+        || info.bit_depth_luma != 8
+        || info.bit_depth_chroma != 8
+        || !matches!(info.profile, 66 | 77 | 100)
+        || u64::from(info.coded_width) * u64::from(info.coded_height) * track.samples.len() as u64
+            > budget
+    {
+        return None;
+    }
+    let mut decoder = Decoder::new();
+    decoder.decode_nal(sps).ok()?;
+    for pps in &avc.pps_nals {
+        if pps.nal_unit_type != NalUnitType::Pps {
+            return None;
+        }
+        decoder.decode_nal(pps).ok()?;
+    }
+    let mut frames = Vec::new();
+    let mut total = 0;
+    for sample in &track.samples {
+        total = sample.size.checked_add(total)?;
+        if total > MAX_BYTES as u64 || sample.size > 512 * 1024 {
+            return None;
+        }
+        let data = bytes.get(sample.byte_range())?;
+        for nal in parse_avcc(data, avc.length_size) {
+            match nal.nal_unit_type {
+                NalUnitType::Slice | NalUnitType::SliceIdr => {}
+                // Do not let in-band parameter sets replace the validated dimensions.
+                NalUnitType::Sps | NalUnitType::Pps => return None,
+                _ => continue,
+            }
+            if let Some(frame) = decoder.decode_nal(&nal).ok()? {
+                if frames.len() >= track.samples.len() {
+                    return None;
+                }
+                frames.push(frame);
+            }
+        }
+    }
+    frames.extend(decoder.flush());
+    if frames.len() != track.samples.len() {
+        return None;
+    }
+    // Decoder output is in decode order. Use MP4 composition times for display order.
+    let mut pictures = Vec::new();
+    for (frame, sample) in frames.into_iter().zip(&track.samples) {
+        if (frame.width, frame.height) != (info.width, info.height) {
+            return None;
+        }
+        pictures.push((
+            sample.composition_timestamp as f64 / track.timescale as f64,
+            Arc::new(rgb(frame, info.full_range, info.matrix == 1)?),
+        ));
+    }
+    pictures.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let start = pictures.first()?.0;
+    for (time, _) in &mut pictures {
+        *time -= start;
+    }
+    Some(pictures)
+}
+
+// 8-bit planar YUV 4:2:0, using the SPS range and BT.709 or BT.601 coefficients.
+fn rgb(frame: Frame, full: bool, hd: bool) -> Option<DecodedImage> {
+    let (w, h) = (frame.width, frame.height);
+    let (rv, gu, gv, bu) = if hd {
+        (1.5748, 0.1873, 0.4681, 1.8556)
+    } else {
+        (1.402, 0.3441, 0.7141, 1.772)
+    };
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y / 2 * frame.chroma_width() + x / 2) as usize;
+            let luma = f32::from(*frame.y.get((y * w + x) as usize)?);
+            let luma = if full {
+                luma
+            } else {
+                (luma - 16.) * 255. / 219.
+            };
+            let scale = if full { 1. } else { 255. / 224. };
+            let u = (f32::from(*frame.u.get(i)?) - 128.) * scale;
+            let v = (f32::from(*frame.v.get(i)?) - 128.) * scale;
+            rgba.extend_from_slice(&[
+                (luma + rv * v).round() as u8,
+                (luma - gu * u - gv * v).round() as u8,
+                (luma + bu * u).round() as u8,
+                255,
+            ]);
+        }
+    }
+    Some(DecodedImage { rgba, w, h })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_budget_includes_all_frames() {
+        let bytes = include_bytes!("../tests/fixtures/red-blue.mp4");
+        assert!(decode(bytes, 511).is_none());
+        assert_eq!(decode(bytes, 512).unwrap().len(), 2);
+        assert!(decode(&bytes[..bytes.len() - 10], PAGE_PIXELS).is_none());
+    }
+}

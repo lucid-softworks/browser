@@ -103,6 +103,8 @@ pub struct Document {
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
+    /// Explicit video play/pause requests, separate from content attributes.
+    pub media_playing: Arc<IndexMap<NodeId, bool>>,
     pages: Vec<Arc<Vec<Node>>>,
     len: usize,
 }
