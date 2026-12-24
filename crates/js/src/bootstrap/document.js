@@ -198,7 +198,7 @@
   var HTML_NS = "http://www.w3.org/1999/xhtml";
   var XML_NS = "http://www.w3.org/XML/1998/namespace";
   var XMLNS_NS = "http://www.w3.org/2000/xmlns/";
-  var __nsMeta = {}; // id -> { namespaceURI, prefix, localName, qualifiedName, isHTML }
+  var __nsMeta = Object.create(null); // id -> { namespaceURI, prefix, localName, qualifiedName, isHTML }
 
   function asciiLower(s) {
     return String(s).replace(/[A-Z]/g, function (c) { return c.toLowerCase(); });
@@ -207,86 +207,12 @@
     return String(s).replace(/[a-z]/g, function (c) { return c.toUpperCase(); });
   }
 
-  // XML `Name` / `QName` validation. Matches the behaviour browsers (and the WPT suite) actually
-  // implement, which is more lenient than the strict XML grammar: a NameStartChar is an ASCII
-  // letter / underscore or any non-ASCII codepoint (>= U+0080); a NameChar additionally allows
-  // digits, '-' and '.', and in fact any character that is not whitespace or '>' (so '<', '}', and
-  // lone surrogates are accepted mid-name). The ':' separates a prefix from a local name.
-  function isNameStartChar(cc) {
-    return (cc >= 0x41 && cc <= 0x5A) || (cc >= 0x61 && cc <= 0x7A) || cc === 0x5F || cc >= 0x80;
-  }
-  function isNameChar(cc) {
-    if (isNameStartChar(cc)) { return true; }
-    if (cc >= 0x30 && cc <= 0x39) { return true; }      // 0-9
-    if (cc === 0x2D || cc === 0x2E) { return true; }    // - .
-    // Lenient: any non-whitespace, non-'>' character is accepted mid-name.
-    if (cc === 0x3E) { return false; }                  // '>'
-    if (cc === 0x20 || cc === 0x09 || cc === 0x0A || cc === 0x0C || cc === 0x0D) { return false; }
-    return true;
-  }
-  // A valid "Name" (colons permitted as NameChar when allowColon): NameStartChar NameChar*.
-  function isValidNameImpl(s, allowColon) {
-    if (s.length === 0) { return false; }
-    if (!isNameStartChar(s.charCodeAt(0))) { return false; }
-    for (var i = 1; i < s.length; i++) {
-      var cc = s.charCodeAt(i);
-      if (cc === 0x3A) { if (!allowColon) { return false; } continue; }
-      if (!isNameChar(cc)) { return false; }
-    }
-    return true;
-  }
-  function isValidName(s) { return isValidNameImpl(s, false); }
-  // The "validate and extract" QName split is more lenient than the strict XML QName grammar (and
-  // matches what browsers/WPT implement): once a colon is found, the prefix and the local part are
-  // checked on their own. A prefix only needs to be a non-empty run of NameChars — its first
-  // character need NOT be a NameStartChar (so "0:a" is accepted). A local part must start with a
-  // NameStartChar OR a colon (so "f::oo" splits to the local part ":oo", which is accepted — the
-  // colon there is treated as part of the local name), then NameChars (colons included).
-  function isValidPrefix(p) {
-    if (p.length === 0) { return false; }
-    for (var i = 0; i < p.length; i++) { if (!isNameChar(p.charCodeAt(i))) { return false; } }
-    return true;
-  }
-  function isValidLocalPart(s) {
-    if (s.length === 0) { return false; }
-    var c0 = s.charCodeAt(0);
-    if (!(isNameStartChar(c0) || c0 === 0x3A)) { return false; }
-    for (var i = 1; i < s.length; i++) { if (!isNameChar(s.charCodeAt(i))) { return false; } }
-    return true;
-  }
-
+  var isValidNameImpl = globalThis.__validName;
+  delete globalThis.__validName;
+  var validateAndExtract = globalThis.__validateAndExtractName;
   function invalidCharacterError() {
     throw new globalThis.DOMException("The string contains invalid characters.", "InvalidCharacterError");
   }
-  function namespaceError() {
-    throw new globalThis.DOMException("The namespace is not valid.", "NamespaceError");
-  }
-
-  // "validate and extract" (DOM standard): given a namespace + qualifiedName, validate the QName and
-  // split it into [namespace, prefix, localName], enforcing the xml/xmlns special cases.
-  function validateAndExtract(ns, qualifiedName) {
-    ns = (ns === undefined || ns === null || ns === "") ? null : String(ns);
-    var qname = String(qualifiedName);
-    var prefix = null;
-    var localName = qname;
-    var ci = qname.indexOf(":");
-    if (ci >= 0) {
-      prefix = qname.slice(0, ci);
-      localName = qname.slice(ci + 1);
-      // Prefix: a non-empty run of NameChars (first char need not be a NameStartChar). Local part:
-      // starts with a NameStartChar or a colon, then NameChars (further colons permitted).
-      if (!isValidPrefix(prefix)) { invalidCharacterError(); }
-      if (!isValidLocalPart(localName)) { invalidCharacterError(); }
-    } else {
-      if (!isValidNameImpl(qname, false)) { invalidCharacterError(); }
-    }
-    if (prefix !== null && ns === null) { namespaceError(); }
-    if (prefix === "xml" && ns !== XML_NS) { namespaceError(); }
-    if ((qname === "xmlns" || prefix === "xmlns") && ns !== XMLNS_NS) { namespaceError(); }
-    if (ns === XMLNS_NS && qname !== "xmlns" && prefix !== "xmlns") { namespaceError(); }
-    return { namespace: ns, prefix: prefix, localName: localName };
-  }
-
   // The qualified name of an element id (prefix:localName, or localName), honouring metadata.
   function elQualifiedName(eid) {
     var m = __nsMeta[eid];
@@ -769,341 +695,14 @@
   }
   def(globalThis, "__normalizeNode", normalizeNode);
 
-  // Each wrapper owns its attribute storage. Captured prototype methods must
-  // access that storage without dispatching through an author's method override.
-  var getAttributeKey = Symbol("getAttribute"), setAttributeKey = Symbol("setAttribute");
-  var removeAttributeKey = Symbol("removeAttribute"), hasAttributeKey = Symbol("hasAttribute");
-  function attributeOp(receiver, key, args, required) {
-    if (!receiver || typeof receiver[key] !== "function" || __nodeType(receiver.__node) !== 1) {
-      throw new TypeError("Illegal invocation");
-    }
-    if (args.length < required) { throw new TypeError("Missing required attribute argument"); }
-    return receiver[key].apply(receiver, args);
-  }
-  def(globalThis, "__installAttributeMethods", function (proto) {
-    def(proto, "getAttribute", function getAttribute(name) { return attributeOp(this, getAttributeKey, arguments, 1); });
-    def(proto, "setAttribute", function setAttribute(name, value) { return attributeOp(this, setAttributeKey, arguments, 2); });
-    def(proto, "removeAttribute", function removeAttribute(name) { return attributeOp(this, removeAttributeKey, arguments, 1); });
-    def(proto, "hasAttribute", function hasAttribute(name) { return attributeOp(this, hasAttributeKey, arguments, 1); });
-  });
-
-  // Collection scans often inspect nodeType and look for expandos on thousands of
-  // otherwise untouched elements. Learn the interface's own keys once per HTML
-  // tag. Keep only the keys and prototype, never a reference to the sample node.
-  var collectionHandlers = Object.create(null);
-  var pendingWrapper = Symbol("pending wrapper");
-  function collectionElement(id) {
-    var tag = __collectionEntry(id);
-    if (typeof tag !== "string") { return tag || wrap(id); }
-    if (!globalThis.__enrichElement || __nsMeta[id]) { return wrap(id); }
-    var entry = collectionHandlers[tag];
-    if (!entry) {
-      var sample = wrap(id);
-      collectionHandlers[tag] = deferredHandler(Object.getOwnPropertyNames(sample), Object.getPrototypeOf(sample));
-      return sample;
-    }
-    var target = { __node: id, __nodeRealmToken: __nodeRealmToken, [pendingWrapper]: true };
-    var proxy = new Proxy(target, entry);
-    __cacheNode(id, proxy);
-    return proxy;
-  }
-  function deferredHandler(keys, proto) {
-    var names = Object.create(null);
-    for (var i = 0; i < keys.length; i++) { names[keys[i]] = true; }
-    function ready(obj) {
-      if (obj[pendingWrapper]) {
-        var proxy = __cachedNode(obj[NODE]);
-        delete obj[pendingWrapper];
-        def(obj, NODE, obj[NODE]);
-        def(obj, "__nodeRealmToken", __nodeRealmToken);
-        initializeNode(proxy, obj[NODE]);
-        globalThis.__enrichElement(proxy);
-      }
-      return obj;
-    }
-    return {
-      get: function (obj, key, receiver) {
-        if (obj[pendingWrapper]) {
-          if (key === "nodeType") { return 1; }
-          if (key === NODE || key === "__nodeRealmToken") { return obj[key]; }
-          if (typeof key === "string" && !names[key] && !(key in proto) &&
-              !key.startsWith("on") && !key.startsWith("__")) { return undefined; }
-          ready(obj);
-        }
-        return Reflect.get(obj, key, receiver);
-      },
-      set: function (obj, key, value, receiver) { return Reflect.set(ready(obj), key, value, receiver); },
-      has: function (obj, key) { return key in ready(obj); },
-      ownKeys: function (obj) { return Reflect.ownKeys(ready(obj)); },
-      getOwnPropertyDescriptor: function (obj, key) { return Reflect.getOwnPropertyDescriptor(ready(obj), key); },
-      defineProperty: function (obj, key, desc) { return Reflect.defineProperty(ready(obj), key, desc); },
-      deleteProperty: function (obj, key) { return Reflect.deleteProperty(ready(obj), key); },
-      getPrototypeOf: function (obj) { return obj[pendingWrapper] ? proto : Reflect.getPrototypeOf(obj); },
-      setPrototypeOf: function (obj, next) { return Reflect.setPrototypeOf(ready(obj), next); },
-      preventExtensions: function (obj) { return Reflect.preventExtensions(ready(obj)); }
-    };
-  }
-
-  function wrap(id) {
-    if (typeof id !== "number" || id < 0) { return null; }
-    // Reuse a live wrapper before allocating its accessors and methods. Canonicalizing only
-    // after construction creates hundreds of short-lived closures on every node lookup.
-    if (globalThis.__cachedNode) {
-      var cached = globalThis.__cachedNode(id);
-      if (cached) { return cached; }
-    }
-    var el = {};
-    def(el, NODE, id);
-    def(el, "__nodeRealmToken", __nodeRealmToken);
-
-    initializeNode(el, id);
-    return globalThis.__canonNode ? globalThis.__canonNode(el) : el;
-  }
-  function initializeNode(el, id) {
-    function uc(s) { return String(s == null ? "" : s).toUpperCase(); }
-
-    // tagName resolution, honouring createElementNS metadata. HTML-namespace elements uppercase
-    // their tagName; other namespaces preserve the qualifiedName exactly as given. Parsed elements
-    // (no metadata) are HTML by default → uppercase of the lowercased arena tag.
-    function elTagName() {
-      var m = __nsMeta[id];
-      if (m) {
-        if (m.isHTML) { return asciiUpper(m.qualifiedName); }
-        return m.qualifiedName;
-      }
-      return uc(__tag(id));
-    }
-    Object.defineProperty(el, "tagName", { get: elTagName, enumerable: true, configurable: true });
-    Object.defineProperty(el, "nodeName", { get: function () {
-      var t = __nodeType(id);
-      if (t === 3) { return "#text"; }
-      if (t === 8) { return "#comment"; }
-      if (t === 9) { return "#document"; }
-      if (t === 11) { return "#document-fragment"; }
-      if (t === 10) { var di = __doctypeInfo(id); return di ? di.name : ""; }   // DocumentType: nodeName === name
-      if (t === 7) { return __piTarget(id); }                                   // PI: nodeName === target
-      return elTagName();
-    }, enumerable: true, configurable: true });
-    // DocumentType reflection (name / publicId / systemId) and ProcessingInstruction.target.
-    if (__nodeType(id) === 10) {
-      Object.defineProperty(el, "name", { get: function () { var d = __doctypeInfo(id); return d ? d.name : ""; }, enumerable: true, configurable: true });
-      Object.defineProperty(el, "publicId", { get: function () { var d = __doctypeInfo(id); return d ? d.publicId : ""; }, enumerable: true, configurable: true });
-      Object.defineProperty(el, "systemId", { get: function () { var d = __doctypeInfo(id); return d ? d.systemId : ""; }, enumerable: true, configurable: true });
-    }
-    if (__nodeType(id) === 7) {
-      Object.defineProperty(el, "target", { get: function () { return __piTarget(id); }, enumerable: true, configurable: true });
-    }
-    Object.defineProperty(el, "namespaceURI", { get: function () {
-      var m = __nsMeta[id];
-      if (m) { return m.namespaceURI; }
-      return __nodeType(id) === 1 ? __namespaceUri(id) : null;
-    }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "prefix", { get: function () {
-      var m = __nsMeta[id];
-      return m ? m.prefix : null;
-    }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "localName", { get: function () {
-      var m = __nsMeta[id];
-      if (m) { return m.localName; }
-      return __nodeType(id) === 1 ? __tag(id) : null;
-    }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "nodeType", { get: function () { return __nodeType(id); }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "baseURI", {
-      get: function () {
-        var owner = el.ownerDocument || document;
-        return owner && owner.baseURI != null ? String(owner.baseURI) : "about:blank";
-      },
-      enumerable: true, configurable: true
-    });
-    Object.defineProperty(el, "isConnected", {
-      get: function () {
-        var current = id;
-        while (current >= 0) {
-          if (__nodeType(current) === 9) { return true; }
-          // Lightweight iframe documents use a detached arena subtree whose root wrapper carries
-          // its owning Document facade. Nodes in that subtree are connected to that document even
-          // when the host iframe itself is detached from the outer document.
-          try {
-            var wrapped = globalThis.__nodeFor(current);
-            if (wrapped && wrapped.__frameDoc && wrapped.__frameDoc.nodeType === 9) { return true; }
-          } catch (e) {}
-          current = __parent(current);
-        }
-        return false;
-      },
-      enumerable: true, configurable: true
-    });
-    // Legacy identity alias from Node. A node can be surfaced through more than one wrapper, so
-    // arena-backed nodes compare by their stable node id rather than wrapper object identity alone.
-    def(el, "isSameNode", function (other) {
-      if (this === other) { return true; }
-      return other != null && typeof other.__node === "number" && other.__node === id;
-    });
-    // Install structural equality on the core wrapper rather than during element enrichment. That
-    // keeps Node.isEqualNode available on CharacterData, DocumentFragment, and DocumentType nodes.
-    def(el, "isEqualNode", function (other) {
-      if (this === other) { return true; }
-      return typeof globalThis.__nodesEqual === "function"
-        ? globalThis.__nodesEqual(this, other)
-        : false;
-    });
-
-    // `data` mirrors textContent — used by Vue when patching text/comment anchors. This is a
-    // CharacterData property, so only install it on Text/Comment/ProcessingInstruction nodes; on
-    // element nodes `data` is a reflected content attribute (e.g. <object>.data is a URL), so leave
-    // it free for the reflection layer.
-    if (__nodeType(id) !== 1) {
-      // `data` is a [LegacyNullToEmptyString] DOMString: only `null` becomes "" (undefined -> the
-      // string "undefined", 0 -> "0", etc.).
-      Object.defineProperty(el, "data", {
-        get: function () { return __textContent(id); },
-        // Setting data is "replace data" over the whole node: adjust live ranges accordingly.
-        set: function (v) { __cdReplace(0, __textContent(id).length, v === null ? "" : String(v)); },
-        enumerable: true, configurable: true
-      });
-      // CharacterData.length: the number of UTF-16 code units in `data`.
-      Object.defineProperty(el, "length", {
-        get: function () { return __textContent(id).length; },
-        enumerable: true, configurable: true
-      });
-      // The CharacterData mutation methods all reduce to "replace data": offset/count are WebIDL
-      // `unsigned long` (ToUint32, i.e. `>>> 0`), an out-of-range offset throws IndexSizeError, and a
-      // count running past the end is clamped. Operations are in UTF-16 code units (JS string units).
-      var __cdReplace = function (offset, count, insert) {
-        var d = __textContent(id);
-        var len = d.length;
-        if (offset > len) { throw new globalThis.DOMException("The index is not in the allowed range.", "IndexSizeError"); }
-        if (offset + count > len) { count = len - offset; }
-        __setTextContent(id, d.slice(0, offset) + insert + d.slice(offset + count));
-        if (globalThis.__scheduleMODelivery) { globalThis.__scheduleMODelivery(); }
-        // Live-range step: keep any Range boundary points inside this node valid.
-        if (globalThis.__rangesReplaceData) { globalThis.__rangesReplaceData(id, offset, count, insert.length); }
-      };
-      def(el, "substringData", function (offset, count) {
-        if (arguments.length < 2) { throw new TypeError("Failed to execute 'substringData': 2 arguments required."); }
-        var d = __textContent(id), len = d.length;
-        offset = offset >>> 0; count = count >>> 0;
-        if (offset > len) { throw new globalThis.DOMException("The index is not in the allowed range.", "IndexSizeError"); }
-        var end = offset + count; if (end > len) { end = len; }
-        return d.slice(offset, end);
-      });
-      def(el, "appendData", function (data) {
-        if (arguments.length < 1) { throw new TypeError("Failed to execute 'appendData': 1 argument required."); }
-        __cdReplace(__textContent(id).length, 0, String(data));
-      });
-      // Text.splitText(offset): split this node at offset, returning the new sibling that holds the
-      // trailing data. Per the DOM "split" algorithm, the new node is inserted (live-range insert
-      // step), the split-specific live-range steps run, then the trailing data is removed from this
-      // node (live-range replace-data step).
-      if (__nodeType(id) === 3 || __nodeType(id) === 4) {
-        def(el, "splitText", function (offset) {
-          if (arguments.length < 1) { throw new TypeError("Failed to execute 'splitText' on 'Text': 1 argument required, but only 0 present."); }
-          offset = offset >>> 0;
-          var d = __textContent(id);
-          var len = d.length;
-          if (offset > len) { throw new globalThis.DOMException("The index is not in the allowed range.", "IndexSizeError"); }
-          var count = len - offset;
-          var newId = __createText(d.slice(offset));
-          var parent = __parent(id);
-          if (parent >= 0) {
-            var sibs = __children(parent);
-            var myIdx = sibs.indexOf(id);
-            var refId = (myIdx + 1 < sibs.length) ? sibs[myIdx + 1] : -1;
-            __insertBefore(parent, newId, refId);
-            if (globalThis.__rangesSplit) { globalThis.__rangesSplit(id, newId, offset, parent, myIdx); }
-          }
-          __cdReplace(offset, count, "");
-          return globalThis.__nodeFor(newId);
-        });
-      }
-      def(el, "insertData", function (offset, data) {
-        if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertData': 2 arguments required."); }
-        __cdReplace(offset >>> 0, 0, String(data));
-      });
-      def(el, "deleteData", function (offset, count) {
-        if (arguments.length < 2) { throw new TypeError("Failed to execute 'deleteData': 2 arguments required."); }
-        __cdReplace(offset >>> 0, count >>> 0, "");
-      });
-      def(el, "replaceData", function (offset, count, data) {
-        if (arguments.length < 3) { throw new TypeError("Failed to execute 'replaceData': 3 arguments required."); }
-        __cdReplace(offset >>> 0, count >>> 0, String(data));
-      });
-    }
-    Object.defineProperty(el, "nodeValue", {
-      // nodeValue is the data for the CharacterData kinds (Text=3, CDATASection=4, PI=7, Comment=8);
-      // null for everything else.
-      get: function () { var t = __nodeType(id); return (t === 3 || t === 4 || t === 7 || t === 8) ? __textContent(id) : null; },
-      set: function (v) {
-        var t = __nodeType(id);
-        var s = v == null ? "" : String(v);
-        // "Replace data" over the whole node for CharacterData kinds (adjusts live ranges).
-        if (t === 3 || t === 4 || t === 7 || t === 8) {
-          var old = __textContent(id).length;
-          __setTextContent(id, s);
-          if (globalThis.__rangesReplaceData) { globalThis.__rangesReplaceData(id, 0, old, s.length); }
-        } else { __setTextContent(id, s); }
-      },
-      enumerable: true, configurable: true
-    });
-    Object.defineProperty(el, "innerHTML", {
-      get: function () { return __innerHTML(id); },
-      set: function (v) {
-        __setInnerHTML(id, v == null ? "" : String(v));
-        if (globalThis.__scriptMarkInert) { globalThis.__scriptMarkInert(id); }
-      },
-      enumerable: true, configurable: true
-    });
-    Object.defineProperty(el, "outerHTML", {
-      get: function () { return __outerHTML(id); },
-      enumerable: true, configurable: true
-    });
-    // innerText / outerText are HTMLElement-only (not on SVG/MathML elements). The getter is the
-    // rendered-text algorithm; the setters build a fragment (text runs + <br>s). innerText replaces
-    // children; outerText replaces the element and throws NoModificationAllowedError when detached.
-    // Both attributes are [LegacyNullToEmptyString]: null -> "", undefined -> the string "undefined".
-    // The HTMLElement-only gate lives in the native primitives (which see the parsed namespace):
-    // on SVG/MathML the getter yields `undefined` and the setters are no-ops.
-    Object.defineProperty(el, "innerText", {
-      get: function () { return __innerText(id); },
-      set: function (v) { __setInnerText(id, v === null ? "" : String(v)); },
-      enumerable: true, configurable: true
-    });
-    Object.defineProperty(el, "outerText", {
-      get: function () { return __innerText(id); },
-      set: function (v) {
-        if (!__setOuterText(id, v === null ? "" : String(v))) {
-          throw new globalThis.DOMException("The object can not be modified.", "NoModificationAllowedError");
-        }
-      },
-      enumerable: true, configurable: true
-    });
-    // setHTMLUnsafe(html): parse `html` and replace this element's children, like innerHTML but
-    // without sanitization (we do not sanitize anyway). The `template`/shadowroot semantics of the
-    // real algorithm are not modeled; a plain reparse covers the WPT callers that use it as a
-    // convenience to install markup. getHTML() serializes back (≈ innerHTML).
-    def(el, "setHTMLUnsafe", function (html) {
-      __setInnerHTML(id, html == null ? "" : String(html));
-      if (globalThis.__scriptMarkInert) { globalThis.__scriptMarkInert(id); }
-    });
-    def(el, "getHTML", function () { return __innerHTML(id); });
-
-    // id / className are DOMString reflections: null/undefined stringify to "null"/"undefined".
-    Object.defineProperty(el, "id", {
-      get: function () { var v = __getAttr(id, "id"); return v == null ? "" : v; },
-      set: function (v) { __setAttr(id, "id", String(v)); },
-      enumerable: true, configurable: true
-    });
-    // `className` is a DOMString reflection for HTML/MathML, but an SVGAnimatedString for SVG (defined
-    // on SVGElement.prototype by svg.js) — so don't shadow it with an own string property there.
-    // (elNamespace honours createElementNS metadata, which the raw arena namespace doesn't carry.)
-    if (elNamespace(id) !== "http://www.w3.org/2000/svg") {
-      Object.defineProperty(el, "className", {
-        get: function () { var v = __getAttr(id, "class"); return v == null ? "" : v; },
-        set: function (v) { __setAttr(id, "class", String(v)); },
-        enumerable: true, configurable: true
-      });
-    }
-
+  // Allocate namespace bookkeeping and the live Attr map on first use.
+  // Only the receiver owns mutable state. Prototype methods can be borrowed.
+  var attributeStates = new WeakMap();
+  function attributeState(el) {
+    var saved = attributeStates.get(el);
+    if (saved) { return saved; }
+    var id = el && el.__node;
+    if (typeof id !== "number" || __nodeType(id) !== 1) { throw new TypeError("Illegal invocation"); }
     // Per-element attribute namespace metadata: keyed by the qualified-name storage key, holds
     // { namespaceURI, prefix, localName } so getAttributeNS / Attr.localName reflect correctly.
     function elIsHtml() {
@@ -1118,7 +717,7 @@
     // The arena keys attributes by one string, while DOM permits attributes in different namespaces
     // to share a qualified name. Namespace metadata therefore also records the public qualified name;
     // colliding entries receive a private storage key that never leaks through the DOM API.
-    var __attrNs = {};
+    var __attrNs = Object.create(null);
     var __attrStorageSerial = 0;
     function attrQualifiedName(key) {
       var meta = __attrNs[key];
@@ -1141,99 +740,7 @@
       do { key = qualifiedName + "\uE000" + (++__attrStorageSerial); } while (__getAttr(id, key) != null);
       return key;
     }
-    def(el, getAttributeKey, function (name) {
-      // HTML elements ASCII-lowercase the qualified name before matching (stored lowercased).
-      var nm = String(name);
-      if (elIsHtml()) { nm = asciiLower(nm); }
-      var key = attrKeyByQualifiedName(nm);
-      return key == null ? null : __getAttr(id, key);
-    });
-    def(el, setAttributeKey, function (name, value) {
-      var nm = String(name);
-      // "validate" the qualified name: reject the empty string and any name containing whitespace
-      // or '>' (matching the lenient Name production browsers/WPT accept).
-      if (nm.length === 0) { invalidCharacterError(); }
-      for (var vi = 0; vi < nm.length; vi++) {
-        var vc = nm.charCodeAt(vi);
-        if (vc === 0x3E || vc === 0x20 || vc === 0x09 || vc === 0x0A || vc === 0x0C || vc === 0x0D) { invalidCharacterError(); }
-      }
-      // HTML elements ASCII-lowercase the attribute's qualified name.
-      if (elIsHtml()) { nm = asciiLower(nm); }
-      // Capture the old value before mutating, for a custom element's attributeChangedCallback.
-      var priorKey = attrKeyByQualifiedName(nm);
-      var ceOld = (typeof globalThis.__ceNoteAttrChange === "function" && priorKey != null) ? __getAttr(id, priorKey) : null;
-      // `value` is a non-nullable DOMString in WebIDL: undefined -> "undefined", null -> "null".
-      var newVal = String(value);
-      var storageKey = attrKeyByQualifiedName(nm);
-      if (storageKey == null) { storageKey = nm; }
-      __setAttr(id, storageKey, newVal);
-      if ((nm === "id" || nm === "name") && globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
-      // Mutating an aria element-reflection content attribute directly clears any explicitly set
-      // attr-element slot, so the IDL getter falls back to ID lookup (see __aomNoteAttrChange).
-      if (typeof globalThis.__aomNoteAttrChange === "function") { globalThis.__aomNoteAttrChange(el, nm); }
-      if (typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, newVal); }
-    });
-    def(el, removeAttributeKey, function (name) {
-      var nm = String(name);
-      if (elIsHtml()) { nm = asciiLower(nm); }
-      var key = attrKeyByQualifiedName(nm);
-      var ceOld = (typeof globalThis.__ceNoteAttrChange === "function" && key != null) ? __getAttr(id, key) : null;
-      if (key != null) { __detachCachedAttr(key); __removeAttr(id, key); delete __attrNs[key]; delete __attrNodeCache[key]; }
-      if ((nm === "id" || nm === "name") && globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
-      if (typeof globalThis.__aomNoteAttrChange === "function") { globalThis.__aomNoteAttrChange(el, nm); }
-      // Only a real removal is a mutation; removing an absent attribute is a no-op (oldValue null).
-      if (ceOld != null && typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, null); }
-    });
-    def(el, hasAttributeKey, function (name) {
-      var nm = String(name);
-      if (elIsHtml()) { nm = asciiLower(nm); }
-      return attrKeyByQualifiedName(nm) != null;
-    });
-    def(el, "hasAttributes", function () { return __attrNames(id).length !== 0; });
-    def(el, "getAttributeNames", function () { return __attrNames(id).map(attrQualifiedName); });
 
-    // Namespaced attribute accessors. The arena keys attrs by their qualified name; we keep the
-    // namespace/prefix/localName split in __attrNs so getAttributeNS and Attr reflection work.
-    def(el, "setAttributeNS", function (ns, qualifiedName, value) {
-      var ex = validateAndExtract(ns, qualifiedName);
-      var existing = attrKeyByNs(ex.namespace, ex.localName);
-      if (existing != null) {
-        __setAttr(id, existing, value == null ? "" : String(value));
-        return;
-      }
-      var publicName = String(qualifiedName);
-      var key = newAttrStorageKey(publicName);
-      __setAttr(id, key, value == null ? "" : String(value));
-      __attrNs[key] = { namespaceURI: ex.namespace, prefix: ex.prefix, localName: ex.localName, qualifiedName: publicName };
-    });
-    def(el, "getAttributeNS", function (ns, localName) {
-      var want = (ns === undefined || ns === null || ns === "") ? null : String(ns);
-      var ln = String(localName);
-      var names = __attrNames(id);
-      for (var i = 0; i < names.length; i++) {
-        var k = names[i];
-        var meta = __attrNs[k];
-        var kNs = meta ? meta.namespaceURI : null;
-        var kLocal = meta ? meta.localName : k;
-        if (kNs === want && kLocal === ln) { return __getAttr(id, k); }
-      }
-      return null;
-    });
-    def(el, "hasAttributeNS", function (ns, localName) {
-      return el.getAttributeNS(ns, localName) != null;
-    });
-    def(el, "removeAttributeNS", function (ns, localName) {
-      var want = (ns === undefined || ns === null || ns === "") ? null : String(ns);
-      var ln = String(localName);
-      var names = __attrNames(id);
-      for (var i = 0; i < names.length; i++) {
-        var k = names[i];
-        var meta = __attrNs[k];
-        var kNs = meta ? meta.namespaceURI : null;
-        var kLocal = meta ? meta.localName : k;
-        if (kNs === want && kLocal === ln) { __detachCachedAttr(k); __removeAttr(id, k); delete __attrNs[k]; delete __attrNodeCache[k]; return; }
-      }
-    });
 
     // A LIVE NamedNodeMap: React (and others) do `for (var a = el.attributes; a.length;)
     // el.removeAttributeNode(a[0])`, capturing the map once and relying on removals shrinking it —
@@ -1241,7 +748,7 @@
     // A *bound* Attr node, keyed by its qualified-name storage key. `ownerElement` is live (becomes
     // null once the attribute is removed), and value get/set reads/writes the live arena attribute.
     // Cached per storage key so `el.attributes[0] === el.getAttributeNode(name)` (object identity).
-    var __attrNodeCache = {};
+    var __attrNodeCache = Object.create(null);
     var makeAttr = function (attrName) {
       if (__attrNodeCache[attrName]) { return __attrNodeCache[attrName]; }
       var meta = __attrNs[attrName];
@@ -1363,43 +870,6 @@
         return Object.getOwnPropertyDescriptor(t, prop);
       }
     });
-    Object.defineProperty(el, "attributes", {
-      get: function () {
-        if (globalThis.NamedNodeMap) { Object.setPrototypeOf(attrMap, globalThis.NamedNodeMap.prototype); }
-        return attrMap;
-      }, configurable: true
-    });
-    def(el, "removeAttributeNode", function (attr) {
-      // Spec: if attr's element isn't this element, throw NotFoundError. Then remove it and detach
-      // the SAME Attr object (it keeps its last value/name; ownerElement becomes null).
-      if (!attr || attr.nodeType !== 2) { throw new TypeError("parameter is not an Attr."); }
-      var key = (attr.__attrKey != null) ? attr.__attrKey : String(attr.name);
-      if (__getAttr(id, key) == null) { notFoundError("The attribute is not part of this element."); }
-      var finalVal = __getAttr(id, key);
-      __removeAttr(id, key); delete __attrNs[key]; delete __attrNodeCache[key];
-      // Re-bind the node's value/ownerElement to a standalone (detached) state.
-      try {
-        var stored = finalVal == null ? "" : String(finalVal);
-        var dget = function () { return stored; };
-        var dset = function (v) { stored = v == null ? "" : String(v); };
-        Object.defineProperty(attr, "value", { get: dget, set: dset, configurable: true, enumerable: true });
-        Object.defineProperty(attr, "nodeValue", { get: dget, set: dset, configurable: true, enumerable: true });
-        Object.defineProperty(attr, "textContent", { get: dget, set: dset, configurable: true, enumerable: true });
-        Object.defineProperty(attr, "ownerElement", { value: null, configurable: true, enumerable: true, writable: true });
-      } catch (e) {}
-      return attr;
-    });
-    def(el, "getAttributeNode", function (name) {
-      var nm = String(name);
-      if (elIsHtml()) { nm = asciiLower(nm); }
-      var key = attrKeyByQualifiedName(nm);
-      return key == null ? null : makeAttr(key);
-    });
-    def(el, "getAttributeNodeNS", function (ns, localName) {
-      var want = (ns === undefined || ns === null || ns === "") ? null : String(ns);
-      var key = attrKeyByNs(want, String(localName));
-      return key == null ? null : makeAttr(key);
-    });
     // setAttributeNode(attr): set/replace the attribute named by attr; per spec, throw
     // InUseAttributeError if attr is already owned by a *different* element. Returns the previously
     // set Attr (or null). For a same-name replacement, returns the old attr value.
@@ -1442,44 +912,99 @@
       __attrNodeCache[key] = attr;
       return oldAttr;
     }
-    def(el, "setAttributeNode", setAttrNodeImpl);
-    def(el, "setAttributeNodeNS", setAttrNodeImpl);
-    def(el, "toggleAttribute", function (name, force) {
-      var qn = String(name);
-      // "validate" only rejects names that don't match the (lenient) Name production: the empty
-      // string and any name containing whitespace or '>' (matching setAttribute's behaviour).
-      if (qn.length === 0) { invalidCharacterError(); }
-      for (var vi = 0; vi < qn.length; vi++) {
-        var vc = qn.charCodeAt(vi);
-        if (vc === 0x3E || vc === 0x20 || vc === 0x09 || vc === 0x0A || vc === 0x0C || vc === 0x0D) { invalidCharacterError(); }
-      }
-      if (elIsHtml()) { qn = asciiLower(qn); }
-      var key = attrKeyByQualifiedName(qn);
-      var present = key != null;
-      if (!present) {
-        if (force === undefined || force === true) { __setAttr(id, qn, ""); return true; }
-        return false;
-      }
-      if (force === undefined || force === false) {
-        __detachCachedAttr(key); __removeAttr(id, key); delete __attrNs[key]; delete __attrNodeCache[key]; return false;
-      }
-      return true;
-    });
 
-    def(el, "removeChild", function (child) {
-      var cid = nodeIdOf(child);
-      // Lightweight frame documents are still Nodes even though they do not occupy an arena slot.
-      // They cannot be a child of an arena element, so removal reaches the normal NotFoundError.
-      if (cid < 0 && (!child || typeof child.nodeType !== "number")) {
-        throw new TypeError("Failed to execute 'removeChild': parameter is not of type 'Node'.");
+    saved = { elIsHtml, attrQualifiedName, attrKeyByQualifiedName, newAttrStorageKey, __attrNs, __attrNodeCache, makeAttr, __detachCachedAttr, attrKeyByNs, setAttrNodeImpl, attrMap };
+    attributeStates.set(el, saved);
+    return saved;
+  }
+  def(globalThis, "__attributeMap", function () {
+    var map = attributeState(this).attrMap;
+    if (globalThis.NamedNodeMap) { Object.setPrototypeOf(map, globalThis.NamedNodeMap.prototype); }
+    return map;
+  });
+
+  // The CharacterData mutation methods all reduce to "replace data": offset/count are WebIDL
+  // `unsigned long` (ToUint32, i.e. `>>> 0`), an out-of-range offset throws IndexSizeError, and a
+  // count running past the end is clamped. Operations are in UTF-16 code units (JS string units).
+  var __cdReplace = function (id, offset, count, insert) {
+    var d = __textContent(id);
+    var len = d.length;
+    if (offset > len) { throw new globalThis.DOMException("The index is not in the allowed range.", "IndexSizeError"); }
+    if (offset + count > len) { count = len - offset; }
+    __setTextContent(id, d.slice(0, offset) + insert + d.slice(offset + count));
+    if (globalThis.__scheduleMODelivery) { globalThis.__scheduleMODelivery(); }
+    // Live-range step: keep any Range boundary points inside this node valid.
+    if (globalThis.__rangesReplaceData) { globalThis.__rangesReplaceData(id, offset, count, insert.length); }
+  };
+  def(globalThis, "__characterMethods", {
+    substringData: function (offset, count) {
+      var id = this.__node;
+      if (arguments.length < 2) { throw new TypeError("Failed to execute 'substringData': 2 arguments required."); }
+      var d = __textContent(id), len = d.length;
+      offset = offset >>> 0; count = count >>> 0;
+      if (offset > len) { throw new globalThis.DOMException("The index is not in the allowed range.", "IndexSizeError"); }
+      var end = offset + count; if (end > len) { end = len; }
+      return d.slice(offset, end);
+    },
+    appendData: function (data) {
+      var id = this.__node;
+      if (arguments.length < 1) { throw new TypeError("Failed to execute 'appendData': 1 argument required."); }
+      __cdReplace(id, __textContent(id).length, 0, String(data));
+    },
+    insertData: function (offset, data) {
+      var id = this.__node;
+      if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertData': 2 arguments required."); }
+      __cdReplace(id, offset >>> 0, 0, String(data));
+    },
+    deleteData: function (offset, count) {
+      var id = this.__node;
+      if (arguments.length < 2) { throw new TypeError("Failed to execute 'deleteData': 2 arguments required."); }
+      __cdReplace(id, offset >>> 0, count >>> 0, "");
+    },
+    replaceData: function (offset, count, data) {
+      var id = this.__node;
+      if (arguments.length < 3) { throw new TypeError("Failed to execute 'replaceData': 3 arguments required."); }
+      __cdReplace(id, offset >>> 0, count >>> 0, String(data));
+    },
+  });
+  def(globalThis, "__textMethods", {
+    splitText: function (offset) {
+      var id = this.__node;
+      if (arguments.length < 1) { throw new TypeError("Failed to execute 'splitText' on 'Text': 1 argument required, but only 0 present."); }
+      offset = offset >>> 0;
+      var d = __textContent(id);
+      var len = d.length;
+      if (offset > len) { throw new globalThis.DOMException("The index is not in the allowed range.", "IndexSizeError"); }
+      var count = len - offset;
+      var newId = __createText(d.slice(offset));
+      var parent = __parent(id);
+      if (parent >= 0) {
+        var sibs = __children(parent);
+        var myIdx = sibs.indexOf(id);
+        var refId = (myIdx + 1 < sibs.length) ? sibs[myIdx + 1] : -1;
+        __insertBefore(parent, newId, refId);
+        if (globalThis.__rangesSplit) { globalThis.__rangesSplit(id, newId, offset, parent, myIdx); }
       }
-      if (__parent(cid) !== id) { notFoundError("The node to be removed is not a child of this node."); }
-      __removeChild(id, cid);
-      if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
-      return child;
-    });
-    def(el, "normalize", function () { normalizeNode(id); });
-    def(el, "replaceChild", function (newNode, oldNode) {
+      __cdReplace(id, offset, count, "");
+      return globalThis.__nodeFor(newId);
+    },
+  });
+
+  // Receiver-based methods linked to their interface prototypes by Rust.
+  def(globalThis, "__nodeMethods", {
+    compareDocumentPosition: function (other) {
+      var id = this.__node;
+      if (!other || typeof other.__node !== "number") {
+        throw new TypeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.");
+      }
+      return __cmpDocPos(id, other.__node);
+    },
+    replaceChild: function (newNode, oldNode) {
+      var own = Object.getOwnPropertyDescriptor(this, "replaceChild");
+      if (own && typeof own.value === "function" && own.value !== Node.prototype.replaceChild) {
+        return own.value.apply(this, arguments);
+      }
+      var id = this.__node;
       var nid = requireNodeArg(newNode, "replaceChild"), oid = requireNodeArg(oldNode, "replaceChild");
       var pt = __nodeType(id);
       if (pt !== 1 && pt !== 9 && pt !== 11) { hierarchyRequestError(); }
@@ -1502,15 +1027,39 @@
       if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
       insertNode(id, nid, ref);
       return oldNode;
-    });
-    def(el, "remove", function () { var p = __parent(id); if (p >= 0) { __removeChild(p, id); if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); } } });
-    def(el, "append", function () { parentAppend(id, arguments); });
-    def(el, "prepend", function () { parentPrepend(id, arguments); });
-    def(el, "replaceChildren", function () { parentReplaceChildren(id, arguments); });
-    def(el, "before", function () { childBefore(id, arguments); });
-    def(el, "after", function () { childAfter(id, arguments); });
-    def(el, "replaceWith", function () { childReplaceWith(id, arguments); });
-    def(el, "cloneNode", function (deep) {
+    },
+    removeChild: function (child) {
+      var own = Object.getOwnPropertyDescriptor(this, "removeChild");
+      if (own && typeof own.value === "function" && own.value !== Node.prototype.removeChild) {
+        return own.value.apply(this, arguments);
+      }
+      var id = this.__node;
+      var cid = nodeIdOf(child);
+      // Lightweight frame documents are still Nodes even though they do not occupy an arena slot.
+      // They cannot be a child of an arena element, so removal reaches the normal NotFoundError.
+      if (cid < 0 && (!child || typeof child.nodeType !== "number")) {
+        throw new TypeError("Failed to execute 'removeChild': parameter is not of type 'Node'.");
+      }
+      if (__parent(cid) !== id) { notFoundError("The node to be removed is not a child of this node."); }
+      __removeChild(id, cid);
+      if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
+      return child;
+    },
+    normalize: function () { var id = this.__node; normalizeNode(id); },
+    lookupNamespaceURI: function (prefix) { var id = this.__node; return nodeLookupNamespaceURI(id, prefix); },
+    lookupPrefix: function (ns) { var id = this.__node; return nodeLookupPrefix(id, ns); },
+    isDefaultNamespace: function (ns) { var id = this.__node; return nodeIsDefaultNamespace(id, ns); },
+    isSameNode: function (other) { var id = this.__node;
+      if (this === other) { return true; }
+      return other != null && typeof other.__node === "number" && other.__node === id;
+    },
+    isEqualNode: function (other) {
+      if (this === other) { return true; }
+      return typeof globalThis.__nodesEqual === "function"
+        ? globalThis.__nodesEqual(this, other)
+        : false;
+    },
+    cloneNode: function (deep) { var id = this.__node;
       var nid = __cloneNode(id, !!deep);
       if (nid < 0) { return null; }
       copyNsMetaDeep(id, nid);
@@ -1519,9 +1068,196 @@
       // Route through the canonical-wrapper cache (when the browser-env layer is present) so the
       // clone has a stable identity and full enrichment (style/classList/childNodes === checks).
       return (typeof globalThis.__canonNode === "function") ? globalThis.__canonNode(w) : w;
-    });
-
-    def(el, "insertAdjacentElement", function (position, node) {
+    },
+  });
+  def(globalThis, "__parentMethods", {
+    append: function () { var id = this.__node; parentAppend(id, arguments); },
+    prepend: function () { var id = this.__node; parentPrepend(id, arguments); },
+    replaceChildren: function () { var id = this.__node; parentReplaceChildren(id, arguments); },
+  });
+  def(globalThis, "__childMethods", {
+    remove: function () { var id = this.__node; var p = __parent(id); if (p >= 0) { __removeChild(p, id); if (globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); } } },
+    before: function () { var id = this.__node; childBefore(id, arguments); },
+    after: function () { var id = this.__node; childAfter(id, arguments); },
+    replaceWith: function () { var id = this.__node; childReplaceWith(id, arguments); },
+  });
+  def(globalThis, "__elementMethods", {
+    setAttributeNodeNS: function (attr) { return attributeState(this).setAttrNodeImpl(attr); },
+    setAttributeNode: function (attr) { return attributeState(this).setAttrNodeImpl(attr); },
+    toggleAttribute: function (name, force) {
+      var el = this, id = el.__node;
+      var { elIsHtml, attrKeyByQualifiedName, __attrNs, __attrNodeCache, __detachCachedAttr } = attributeState(el);
+      var qn = String(name);
+      // "validate" only rejects names that don't match the (lenient) Name production: the empty
+      // string and any name containing whitespace or '>' (matching setAttribute's behaviour).
+      if (qn.length === 0) { invalidCharacterError(); }
+      for (var vi = 0; vi < qn.length; vi++) {
+        var vc = qn.charCodeAt(vi);
+        if (vc === 0x3E || vc === 0x20 || vc === 0x09 || vc === 0x0A || vc === 0x0C || vc === 0x0D) { invalidCharacterError(); }
+      }
+      if (elIsHtml()) { qn = asciiLower(qn); }
+      var key = attrKeyByQualifiedName(qn);
+      var present = key != null;
+      if (!present) {
+        if (force === undefined || force === true) { __setAttr(id, qn, ""); return true; }
+        return false;
+      }
+      if (force === undefined || force === false) {
+        __detachCachedAttr(key); __removeAttr(id, key); delete __attrNs[key]; delete __attrNodeCache[key]; return false;
+      }
+      return true;
+    },
+    getAttributeNodeNS: function (ns, localName) {
+      var el = this, id = el.__node;
+      var { makeAttr, attrKeyByNs } = attributeState(el);
+      var want = (ns === undefined || ns === null || ns === "") ? null : String(ns);
+      var key = attrKeyByNs(want, String(localName));
+      return key == null ? null : makeAttr(key);
+    },
+    getAttributeNode: function (name) {
+      var el = this, id = el.__node;
+      var { elIsHtml, attrKeyByQualifiedName, makeAttr } = attributeState(el);
+      var nm = String(name);
+      if (elIsHtml()) { nm = asciiLower(nm); }
+      var key = attrKeyByQualifiedName(nm);
+      return key == null ? null : makeAttr(key);
+    },
+    removeAttributeNode: function (attr) {
+      var el = this, id = el.__node;
+      var { __attrNs, __attrNodeCache } = attributeState(el);
+      // Spec: if attr's element isn't this element, throw NotFoundError. Then remove it and detach
+      // the SAME Attr object (it keeps its last value/name; ownerElement becomes null).
+      if (!attr || attr.nodeType !== 2) { throw new TypeError("parameter is not an Attr."); }
+      var key = (attr.__attrKey != null) ? attr.__attrKey : String(attr.name);
+      if (__getAttr(id, key) == null) { notFoundError("The attribute is not part of this element."); }
+      var finalVal = __getAttr(id, key);
+      __removeAttr(id, key); delete __attrNs[key]; delete __attrNodeCache[key];
+      // Re-bind the node's value/ownerElement to a standalone (detached) state.
+      try {
+        var stored = finalVal == null ? "" : String(finalVal);
+        var dget = function () { return stored; };
+        var dset = function (v) { stored = v == null ? "" : String(v); };
+        Object.defineProperty(attr, "value", { get: dget, set: dset, configurable: true, enumerable: true });
+        Object.defineProperty(attr, "nodeValue", { get: dget, set: dset, configurable: true, enumerable: true });
+        Object.defineProperty(attr, "textContent", { get: dget, set: dset, configurable: true, enumerable: true });
+        Object.defineProperty(attr, "ownerElement", { value: null, configurable: true, enumerable: true, writable: true });
+      } catch (e) {}
+      return attr;
+    },
+    removeAttributeNS: function (ns, localName) {
+      var el = this, id = el.__node;
+      var { __attrNs, __attrNodeCache, __detachCachedAttr } = attributeState(el);
+      var want = (ns === undefined || ns === null || ns === "") ? null : String(ns);
+      var ln = String(localName);
+      var names = __attrNames(id);
+      for (var i = 0; i < names.length; i++) {
+        var k = names[i];
+        var meta = __attrNs[k];
+        var kNs = meta ? meta.namespaceURI : null;
+        var kLocal = meta ? meta.localName : k;
+        if (kNs === want && kLocal === ln) { __detachCachedAttr(k); __removeAttr(id, k); delete __attrNs[k]; delete __attrNodeCache[k]; return; }
+      }
+    },
+    hasAttributeNS: function (ns, localName) {
+      var el = this, id = el.__node;
+      return el.getAttributeNS(ns, localName) != null;
+    },
+    getAttributeNS: function (ns, localName) {
+      var el = this, id = el.__node;
+      var { __attrNs } = attributeState(el);
+      var want = (ns === undefined || ns === null || ns === "") ? null : String(ns);
+      var ln = String(localName);
+      var names = __attrNames(id);
+      for (var i = 0; i < names.length; i++) {
+        var k = names[i];
+        var meta = __attrNs[k];
+        var kNs = meta ? meta.namespaceURI : null;
+        var kLocal = meta ? meta.localName : k;
+        if (kNs === want && kLocal === ln) { return __getAttr(id, k); }
+      }
+      return null;
+    },
+    setAttributeNS: function (ns, qualifiedName, value) {
+      var el = this, id = el.__node;
+      var { newAttrStorageKey, __attrNs, attrKeyByNs } = attributeState(el);
+      var ex = validateAndExtract(ns, qualifiedName);
+      var existing = attrKeyByNs(ex.namespace, ex.localName);
+      if (existing != null) {
+        __setAttr(id, existing, value == null ? "" : String(value));
+        return;
+      }
+      var publicName = String(qualifiedName);
+      var key = newAttrStorageKey(publicName);
+      __setAttr(id, key, value == null ? "" : String(value));
+      __attrNs[key] = { namespaceURI: ex.namespace, prefix: ex.prefix, localName: ex.localName, qualifiedName: publicName };
+    },
+    getAttributeNames: function () {
+      var el = this, id = el.__node;
+      if (!attributeStates.has(el)) { return __attrNames(id); }
+      return __attrNames(id).map(attributeState(el).attrQualifiedName);
+    },
+    removeAttribute: function (name) {
+      if (arguments.length < 1) { throw new TypeError("Missing required attribute argument"); }
+      var el = this, id = el.__node;
+      var { elIsHtml, attrKeyByQualifiedName, __attrNs, __attrNodeCache, __detachCachedAttr } = attributeState(el);
+      var nm = String(name);
+      if (elIsHtml()) { nm = asciiLower(nm); }
+      var key = attrKeyByQualifiedName(nm);
+      var ceOld = (typeof globalThis.__ceNoteAttrChange === "function" && key != null) ? __getAttr(id, key) : null;
+      if (key != null) { __detachCachedAttr(key); __removeAttr(id, key); delete __attrNs[key]; delete __attrNodeCache[key]; }
+      if ((nm === "id" || nm === "name") && globalThis.__documentNamedInvalidate) { globalThis.__documentNamedInvalidate(); }
+      if (typeof globalThis.__aomNoteAttrChange === "function") { globalThis.__aomNoteAttrChange(el, nm); }
+      // Only a real removal is a mutation; removing an absent attribute is a no-op (oldValue null).
+      if (ceOld != null && typeof globalThis.__ceNoteAttrChange === "function") { globalThis.__ceNoteAttrChange(el, nm, ceOld, null); }
+    },
+    getElementsByClassName: function (cls) {
+      var id = this.__node;
+      // Scope getElementsByClassName by filtering the global result to descendants of `id`.
+      var classNames = String(cls);
+      return globalThis.__makeHTMLCollection(function () {
+        var all = __getElementsByClassName(classNames);
+        var out = [];
+        for (var i = 0; i < all.length; i++) {
+          var cur = __parent(all[i]); var isDesc = false;
+          while (cur >= 0) { if (cur === id) { isDesc = true; break; } cur = __parent(cur); }
+          if (isDesc) { out.push(wrap(all[i])); }
+        }
+        return out;
+      });
+    },
+    getElementsByTagNameNS: function (ns, localName) {
+      var id = this.__node;
+      var n = ns === "*" ? "*" : (ns == null || ns === "" ? null : String(ns));
+      var ln = (localName === "*" || localName == null) ? "*" : String(localName);
+      return globalThis.__makeHTMLCollection(function () {
+        return descendantIds(id, function (eid) { return matchesTagNameNS(eid, n, ln); });
+      });
+    },
+    getElementsByTagName: function (tag) {
+      var id = this.__node;
+      var qn = String(tag);
+      return globalThis.__makeHTMLCollection(function () {
+        return tagIds(id, qn);
+      });
+    },
+    setHTMLUnsafe: function (html) {
+      var id = this.__node;
+      __setInnerHTML(id, html == null ? "" : String(html));
+      if (globalThis.__scriptMarkInert) { globalThis.__scriptMarkInert(id); }
+    },
+    getHTML: function () { var id = this.__node; return __innerHTML(id); },
+    hasAttributes: function () { var id = this.__node; return __attrNames(id).length !== 0; },
+    closest: function (sel) { var id = this.__node;
+      var cur = id;
+      while (cur >= 0) {
+        var w = wrap(cur);
+        // Only element ancestors have `matches`; skip text/document nodes (walking past them).
+        if (w && typeof w.matches === "function" && w.matches(sel)) { return w; }
+        cur = __parent(cur);
+      }
+      return null;
+    },
+    insertAdjacentElement: function (position, node) { var id = this.__node;
       var pos = String(position == null ? "" : position).toLowerCase();
       if (!node || typeof node.__node !== "number") { return null; }
       var nid = node.__node;
@@ -1532,9 +1268,8 @@
       else if (pos === "afterend") { p = __parent(id); if (p >= 0) { var sibs = __children(p); var idx = sibs.indexOf(id); var ref = (idx >= 0 && idx + 1 < sibs.length) ? sibs[idx + 1] : -1; __insertBefore(p, nid, ref); } }
       else { throw new globalThis.DOMException("Failed to execute 'insertAdjacentElement': '" + position + "' is not a valid value.", "SyntaxError"); }
       return node;
-    });
-
-    def(el, "insertAdjacentHTML", function (position, html) {
+    },
+    insertAdjacentHTML: function (position, html) { var id = this.__node;
       var pos = String(position == null ? "" : position).toLowerCase();
       if (pos !== "beforebegin" && pos !== "afterbegin" && pos !== "beforeend" && pos !== "afterend") {
         throw new globalThis.DOMException("Failed to execute 'insertAdjacentHTML': '" + position + "' is not a valid value.", "SyntaxError");
@@ -1560,109 +1295,72 @@
         var ref2 = (idx >= 0 && idx + 1 < sibs.length) ? sibs[idx + 1] : -1;
         for (var i = 0; i < parsed.length; i++) { __insertBefore(p2, parsed[i], ref2); }
       }
-    });
-
-    def(el, "insertAdjacentText", function (position, text) {
+    },
+    insertAdjacentText: function (position, text) {
       var t = document.createTextNode(text == null ? "" : String(text));
-      return el.insertAdjacentElement(position, t);
-    });
+      return this.insertAdjacentElement(position, t);
+    },
+  });
 
-    def(el, "compareDocumentPosition", function (other) {
-      if (!other || typeof other.__node !== "number") {
-        throw new TypeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.");
+  // Collection scans often inspect nodeType and look for expandos on thousands of
+  // otherwise untouched elements. Learn the interface's own keys once per HTML
+  // tag. Keep only the keys and prototype, never a reference to the sample node.
+  var collectionHandlers = Object.create(null);
+  var pendingWrapper = Symbol("pending wrapper");
+  function collectionElement(id) {
+    var tag = __collectionEntry(id);
+    if (typeof tag !== "string") { return tag || wrap(id); }
+    if (!globalThis.__enrichElement || __nsMeta[id]) { return wrap(id); }
+    var entry = collectionHandlers[tag];
+    if (!entry) {
+      var sample = wrap(id);
+      collectionHandlers[tag] = deferredHandler(Object.getOwnPropertyNames(sample), Object.getPrototypeOf(sample));
+      return sample;
+    }
+    var target = { __node: id, __nodeRealmToken: __nodeRealmToken, [pendingWrapper]: true };
+    var proxy = new Proxy(target, entry);
+    __cacheNode(id, proxy);
+    return proxy;
+  }
+  function deferredHandler(keys, proto) {
+    var names = Object.create(null);
+    for (var i = 0; i < keys.length; i++) { names[keys[i]] = true; }
+    function ready(obj) {
+      if (obj[pendingWrapper]) {
+        var proxy = __cachedNode(obj[NODE]);
+        delete obj[pendingWrapper];
+        makeNode(obj[NODE], __nsMeta[obj[NODE]], obj);
+        globalThis.__enrichElement(proxy);
       }
-      return __cmpDocPos(id, other.__node);
-    });
-
-    def(el, "getElementsByTagName", function (tag) {
-      var qn = String(tag);
-      return globalThis.__makeHTMLCollection(function () {
-        return tagIds(id, qn);
-      });
-    });
-    def(el, "getElementsByTagNameNS", function (ns, localName) {
-      var n = ns === "*" ? "*" : (ns == null || ns === "" ? null : String(ns));
-      var ln = (localName === "*" || localName == null) ? "*" : String(localName);
-      return globalThis.__makeHTMLCollection(function () {
-        return descendantIds(id, function (eid) { return matchesTagNameNS(eid, n, ln); });
-      });
-    });
-    def(el, "getElementsByClassName", function (cls) {
-      // Scope getElementsByClassName by filtering the global result to descendants of `id`.
-      var classNames = String(cls);
-      return globalThis.__makeHTMLCollection(function () {
-        var all = __getElementsByClassName(classNames);
-        var out = [];
-        for (var i = 0; i < all.length; i++) {
-          var cur = __parent(all[i]); var isDesc = false;
-          while (cur >= 0) { if (cur === id) { isDesc = true; break; } cur = __parent(cur); }
-          if (isDesc) { out.push(wrap(all[i])); }
+      return obj;
+    }
+    return {
+      get: function (obj, key, receiver) {
+        if (obj[pendingWrapper]) {
+          if (key === "nodeType") { return 1; }
+          if (key === NODE || key === "__nodeRealmToken") { return obj[key]; }
+          if (typeof key === "string" && !names[key] && !(key in proto) &&
+              !key.startsWith("on") && !key.startsWith("__")) { return undefined; }
+          ready(obj);
         }
-        return out;
-      });
-    });
+        return Reflect.get(obj, key, receiver);
+      },
+      set: function (obj, key, value, receiver) { return Reflect.set(ready(obj), key, value, receiver); },
+      has: function (obj, key) { return key in ready(obj); },
+      ownKeys: function (obj) { return Reflect.ownKeys(ready(obj)); },
+      getOwnPropertyDescriptor: function (obj, key) { return Reflect.getOwnPropertyDescriptor(ready(obj), key); },
+      defineProperty: function (obj, key, desc) { return Reflect.defineProperty(ready(obj), key, desc); },
+      deleteProperty: function (obj, key) { return Reflect.deleteProperty(ready(obj), key); },
+      getPrototypeOf: function (obj) { return obj[pendingWrapper] ? proto : Reflect.getPrototypeOf(obj); },
+      setPrototypeOf: function (obj, next) { return Reflect.setPrototypeOf(ready(obj), next); },
+      preventExtensions: function (obj) { return Reflect.preventExtensions(ready(obj)); }
+    };
+  }
 
-    def(el, "closest", function (sel) {
-      var cur = id;
-      while (cur >= 0) {
-        var w = wrap(cur);
-        // Only element ancestors have `matches`; skip text/document nodes (walking past them).
-        if (w && typeof w.matches === "function" && w.matches(sel)) { return w; }
-        cur = __parent(cur);
-      }
-      return null;
-    });
-
-    // Navigation accessors. Identity-stable lookup for related nodes: __nodeFor returns the CANONICAL (cached) wrapper,
-    // so node.parentNode / childNodes[i] / firstChild / siblings are === across repeated accesses
-    // and === the wrapper other code holds for the same node. Plain wrap() mints a fresh object
-    // each call, which breaks identity comparisons — e.g. the WPT idiom
-    // `while (node.parentNode.childNodes[i] != node) i++` never matches and spins forever.
-    function nf(x) { if (typeof x !== "number" || x < 0) { return null; } return globalThis.__nodeFor ? globalThis.__nodeFor(x) : wrap(x); }
-    function childList(elementsOnly) {
-      var kids = __children(id); var out = [];
-      for (var i = 0; i < kids.length; i++) {
-        if (!elementsOnly || __nodeType(kids[i]) === 1) { out.push(nf(kids[i])); }
-      }
-      return out;
-    }
-    var childrenCollection = null, childNodesList = null;
-    Object.defineProperty(el, "children", { get: function () {
-      if (!childrenCollection) { childrenCollection = globalThis.__makeHTMLCollection(function () { return childList(true); }); }
-      return childrenCollection;
-    }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "childNodes", { get: function () {
-      if (!childNodesList) { childNodesList = globalThis.__makeNodeList(function () { return childList(false); }, true); }
-      return childNodesList;
-    }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "parentNode", { get: function () { return nf(__parent(id)); }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "parentElement", { get: function () { var p = __parent(id); return (p >= 0 && __nodeType(p) === 1) ? nf(p) : null; }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "firstChild", { get: function () { var k = __children(id); return k.length ? nf(k[0]) : null; }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "lastChild", { get: function () { var k = __children(id); return k.length ? nf(k[k.length - 1]) : null; }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "firstElementChild", { get: function () { var c = childList(true); return c.length ? c[0] : null; }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "lastElementChild", { get: function () { var c = childList(true); return c.length ? c[c.length - 1] : null; }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "childElementCount", { get: function () { var k = __children(id), n = 0; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { n++; } } return n; }, enumerable: true, configurable: true });
-
-    function sibling(next, elementOnly) {
-      var p = __parent(id); if (p < 0) { return null; }
-      var sibs = __children(p);
-      var idx = sibs.indexOf(id); if (idx < 0) { return null; }
-      var i = idx;
-      while (true) {
-        if (next) { i++; if (i >= sibs.length) { return null; } }
-        else { i--; if (i < 0) { return null; } }
-        if (!elementOnly || __nodeType(sibs[i]) === 1) { return nf(sibs[i]); }
-      }
-    }
-    Object.defineProperty(el, "nextSibling", { get: function () { return sibling(true, false); }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "previousSibling", { get: function () { return sibling(false, false); }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "nextElementSibling", { get: function () { return sibling(true, true); }, enumerable: true, configurable: true });
-    Object.defineProperty(el, "previousElementSibling", { get: function () { return sibling(false, true); }, enumerable: true, configurable: true });
-
-    // Namespace lookup mixin (Node). DocumentType/PI/DocumentFragment wrappers also get these.
-    def(el, "lookupNamespaceURI", function (prefix) { return nodeLookupNamespaceURI(id, prefix); });
-    def(el, "lookupPrefix", function (ns) { return nodeLookupPrefix(id, ns); });
-    def(el, "isDefaultNamespace", function (ns) { return nodeIsDefaultNamespace(id, ns); });
+  var makeNode = globalThis.__makeNode;
+  delete globalThis.__makeNode;
+  function wrap(id) {
+    return typeof id === "number" ? makeNode(id, __nsMeta[id]) : null;
   }
   def(globalThis, "__wrapNode", wrap);
 
@@ -1779,33 +1477,11 @@
     a.push("\n");
     document.write.apply(document, a);
   });
-  def(document, "createElement", function (tag) {
-    // HTML document: validate the name as an XML Name, then ASCII-lowercase it. namespaceURI is the
-    // HTML namespace, prefix null, localName the lowercased name, tagName the uppercased localName.
-    var name = String(tag);
-    // createElement validates the name as an XML Name (colons permitted), without splitting it
-    // into prefix/localName. HTML documents then ASCII-lowercase the whole name.
-    if (!isValidNameImpl(name, true)) { invalidCharacterError(); }
-    var local = asciiLower(name);
-    var id = __createElement(local);
-    __nsMeta[id] = { namespaceURI: HTML_NS, prefix: null, localName: local, qualifiedName: local, isHTML: true };
-    return wrap(id);
+  __installFactories(document, __nsMeta, __nodeRealmToken, __cdReplace, function (el, name) {
+    var state = attributeStates.get(el);
+    return state ? state.attrKeyByQualifiedName(name) : null;
   });
-  def(document, "createElementNS", function (ns, qualifiedName) {
-    var ex = validateAndExtract(ns, qualifiedName);
-    var isHTML = ex.namespace === HTML_NS;
-    // The arena tag is the local name (lowercased only when HTML, to match parser behaviour).
-    var arenaTag = isHTML ? asciiLower(ex.localName) : ex.localName;
-    var id = __createElement(arenaTag);
-    __nsMeta[id] = {
-      namespaceURI: ex.namespace,
-      prefix: ex.prefix,
-      localName: ex.localName,
-      qualifiedName: String(qualifiedName),
-      isHTML: isHTML
-    };
-    return wrap(id);
-  });
+  delete globalThis.__installFactories;
   // createAttribute / createAttributeNS return an Attr node (not arena-backed) with the correct
   // name/localName/namespaceURI/prefix/value reflection.
   function makeAttrNode(namespaceURI, prefix, localName, qualifiedName, initialValue) {
@@ -1890,7 +1566,7 @@
     var nid = __createDocumentType(qn, publicId == null ? "" : String(publicId), systemId == null ? "" : String(systemId));
     return wrap(nid);
   });
-  def(globalThis, "__validateAndExtractName", validateAndExtract);
+
   def(globalThis, "__invalidCharacterError", invalidCharacterError);
   // Create an element carrying explicit namespace metadata (used by XML-flavoured documents from
   // document.implementation.createDocument, whose createElement does NOT lowercase or assign the
@@ -2017,22 +1693,6 @@
   def(document, "__setAttr", function (node, name, value) { __setAttr(node, String(name), value == null ? "" : String(value)); });
   def(document, "__removeAttr", function (node, name) { __removeAttr(node, String(name)); });
 
-  Object.defineProperty(document, "title", {
-    get: function () { return __titleText(); },
-    set: function (v) {
-      var head = __headId();
-      var t = -1;
-      var all = __getElementsByTagName("title");
-      if (all.length) { t = all[0]; }
-      if (t < 0) {
-        t = __createElement("title");
-        var parent = head >= 0 ? head : __documentElementId();
-        if (parent >= 0) { __appendChild(parent, t); }
-      }
-      if (t >= 0) { __setTextContent(t, v == null ? "" : String(v)); }
-    },
-    enumerable: true, configurable: true
-  });
   // Document namespace lookup delegates to the document element (node id 0 is the Document root).
   def(document, "lookupNamespaceURI", function (prefix) { return nodeLookupNamespaceURI(0, prefix); });
   def(document, "lookupPrefix", function (ns) { return nodeLookupPrefix(0, ns); });
@@ -2072,9 +1732,6 @@
     return globalThis.__createDocumentTypeNode(String(qualifiedName),
       publicId == null ? "" : String(publicId), systemId == null ? "" : String(systemId));
   });
-  Object.defineProperty(document, "body", { get: function () { var n = __bodyId(); return n >= 0 ? wrap(n) : null; }, enumerable: true, configurable: true });
-  Object.defineProperty(document, "documentElement", { get: function () { var n = __documentElementId(); return n >= 0 ? wrap(n) : null; }, enumerable: true, configurable: true });
-  Object.defineProperty(document, "head", { get: function () { var n = __headId(); return n >= 0 ? wrap(n) : null; }, enumerable: true, configurable: true });
   // Live child accessors over the arena document node (id 0). Canonicalize via __nodeFor so identity
   // checks (e.g. WPT common.js `indexOf`: `while (node != node.parentNode.childNodes[i]) i++`) hold.
   function __docKidFor(cid) { return (typeof globalThis.__nodeFor === "function") ? globalThis.__nodeFor(cid) : wrap(cid); }

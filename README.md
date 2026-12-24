@@ -27,7 +27,7 @@ cargo run --locked -p browser-desktop
 ```
 
 You can also open a local HTML file with a `file://` URL. Press **F12** to toggle
-the current tab’s JavaScript console.
+developer tools. Choose **Console** to run JavaScript or **Network** to inspect requests.
 
 ## Contributing
 

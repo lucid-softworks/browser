@@ -49,11 +49,32 @@ pub struct Rect {
 impl Framebuffer {
     /// Allocate a fully-opaque black framebuffer of the given size.
     pub fn new(width: u32, height: u32) -> Self {
+        Self::solid(width, height, Color::rgb(0, 0, 0))
+    }
+
+    /// Allocate directly in the canvas color, avoiding a redundant opaque-black pass.
+    pub fn solid(width: u32, height: u32, color: Color) -> Self {
+        Self::solid_reusing(width, height, color, Vec::new())
+    }
+
+    /// Recycle storage only after a shell has released the previous frame.
+    /// Every byte is overwritten, including when dimensions change.
+    pub fn solid_reusing(width: u32, height: u32, color: Color, mut pixels: Vec<u8>) -> Self {
         let stride = width * 4;
-        let mut pixels = vec![0u8; (stride * height) as usize];
-        // Opaque alpha so a CGImage built from this isn't fully transparent.
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px[3] = 255;
+        let size = stride as usize * height as usize;
+        let rgba = [color.r, color.g, color.b, color.a];
+        if pixels.capacity() < size {
+            pixels = if rgba == [color.r; 4] {
+                vec![color.r; size]
+            } else {
+                rgba.repeat(size / 4)
+            };
+        } else if rgba == [color.r; 4] {
+            pixels.clear();
+            pixels.resize(size, color.r);
+        } else {
+            pixels.resize(size, 0);
+            pixels.as_chunks_mut::<4>().0.fill(rgba);
         }
         Self {
             width,
@@ -392,6 +413,28 @@ pub trait GlyphRasterizer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn solid_frame_matches_clear() {
+        for color in [
+            Color::rgb(255, 255, 255),
+            Color {
+                r: 12,
+                g: 42,
+                b: 35,
+                a: 80,
+            },
+        ] {
+            let mut expected = Framebuffer::new(13, 3);
+            expected.clear(color);
+            assert_eq!(Framebuffer::solid(13, 3, color).pixels, expected.pixels);
+            let old = vec![91; 1024];
+            let ptr = old.as_ptr();
+            let reused = Framebuffer::solid_reusing(13, 3, color, old);
+            assert_eq!(reused.pixels.as_ptr(), ptr);
+            assert_eq!(reused.pixels, expected.pixels);
+        }
+    }
+
     use super::*;
 
     #[test]

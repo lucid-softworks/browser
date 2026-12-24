@@ -14,6 +14,7 @@ pub struct HostContext(Arc<Mutex<HostData>>);
 
 struct HostData {
     execution: crate::ExecutionControl,
+    spare: Option<crate::session::Spare>,
     shutdown: bool,
     metrics: (u32, u32, f32),
     dark: bool,
@@ -33,6 +34,7 @@ impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
             execution: crate::ExecutionControl::default(),
+            spare: None,
             shutdown: false,
             metrics: (1200, 780, 2.0),
             dark: false,
@@ -95,7 +97,25 @@ impl HostContext {
             .1
     }
 
-    /// Cancel the current page execution from any thread. A new Session installs a fresh control.
+    /// Pre-initialize a single-use session without granting it access to the current document.
+    pub fn prepare_navigation(&self) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !data.shutdown
+            && data
+                .spare
+                .as_ref()
+                .is_none_or(|spare| spare.handle.is_finished())
+        {
+            data.spare = crate::session::Spare::prepare();
+        }
+    }
+    pub(crate) fn take_spare(&self) -> Option<crate::session::Spare> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spare
+            .take()
+    }
     pub fn cancel_execution(&self) {
         self.0
             .lock()
@@ -107,6 +127,7 @@ impl HostContext {
     pub fn shutdown_execution(&self) {
         let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
         data.shutdown = true;
+        data.spare.take();
         data.execution.cancel();
     }
     pub(crate) fn new_execution(&self) -> crate::ExecutionControl {
@@ -239,11 +260,16 @@ pub fn set_font_data(bytes: Vec<u8>) -> bool {
     let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) else {
         return false;
     };
+    set_parsed_font(Arc::new(font));
+    true
+}
+
+/// Share the painter's immutable font for synchronous geometry queries.
+pub fn set_parsed_font(font: Arc<fontdue::Font>) {
     with_data(|d| {
-        d.font = Some(Arc::new(font));
+        d.font = Some(font);
         d.revision += 1;
     });
-    true
 }
 pub(crate) fn font() -> Option<Arc<fontdue::Font>> {
     with_data(|d| d.font.clone())

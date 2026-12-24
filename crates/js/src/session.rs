@@ -118,7 +118,7 @@ pub(crate) enum SessionCmd {
         reply: std::sync::mpsc::Sender<String>,
     },
     /// Stop the loop; the engine is torn down on the thread it lives on.
-    Stop,
+    Stop(Option<std::sync::mpsc::Sender<()>>),
 }
 
 /// A persistent JS runtime bound to one page. The Lumen engine + realm live for the whole session
@@ -140,6 +140,65 @@ pub struct Session {
     tx: std::sync::mpsc::Sender<SessionCmd>,
     handle: Option<std::thread::JoinHandle<()>>,
     stats: Arc<TabStats>,
+}
+
+// Lumen objects never leave the thread that allocated them. A spare runs
+// only browser-owned code, accepts a single navigation, then becomes its
+// ordinary session thread. It never returns to the spare state.
+type StartSession = Box<dyn FnOnce(Option<Engine>) + Send>;
+pub(crate) struct Spare {
+    tx: Sender<StartSession>,
+    pub(crate) handle: std::thread::JoinHandle<()>,
+}
+
+fn session_builder() -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name("js-session".into())
+        .stack_size(256 * 1024 * 1024)
+}
+
+impl Spare {
+    pub(crate) fn prepare() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<StartSession>();
+        let handle = session_builder()
+            .spawn(move || {
+                // No network, cookies, document contents, or tab settings are
+                // available during construction. A failed preparation falls back
+                // to the ordinary cold path, even if a job has already arrived.
+                let prepared = std::panic::catch_unwind(|| {
+                    let execution = ExecutionControl::default();
+                    let _guard = execution.enter(execution_budget());
+                    let mut engine = controlled_engine(&execution);
+                    install_host_state(
+                        engine.ctx(),
+                        HostState::new(Rc::new(RefCell::new(dom::Document::new()))),
+                    );
+                    prepare_environment(&mut engine, "about:blank").ok()?;
+                    Some(engine)
+                })
+                .ok()
+                .flatten();
+                if let Ok(start) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                    start(prepared);
+                }
+            })
+            .ok()?;
+        Some(Self { tx, handle })
+    }
+    fn launch(
+        spare: Option<Self>,
+        start: StartSession,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let start = if let Some(worker) = spare {
+            match worker.tx.send(start) {
+                Ok(()) => return Ok(worker.handle),
+                Err(error) => error.0,
+            }
+        } else {
+            start
+        };
+        session_builder().spawn(move || start(None))
+    }
 }
 
 impl Session {
@@ -278,6 +337,42 @@ impl Session {
         // margins, scroll_y_css, doc_height_css)` (CSS px). `None` to seed nothing.
         initial_rects: Option<LayoutSnapshot>,
     ) -> (Session, dom::Document, Vec<EvalOutput>) {
+        Self::start_with_callback(
+            doc,
+            scripts,
+            entries,
+            modules,
+            url,
+            fetcher,
+            request_fetcher,
+            ws_connector,
+            cookie_getter,
+            cookie_setter,
+            initial_rects,
+            || {},
+        )
+    }
+
+    /// Let the owner paint the parsed document while the script thread works
+    /// on its own copy-on-write snapshot.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn start_with_callback(
+        doc: dom::Document,
+        scripts: Vec<(Option<usize>, String)>,
+        entries: Vec<String>,
+        modules: impl Into<ModuleSources>,
+        url: &str,
+        fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
+        request_fetcher: crate::RequestFetcher,
+        ws_connector: WsConnector,
+        cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
+        cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+        // Layout rects to seed into HostState BEFORE the page's scripts run, so synchronous
+        // layout-dependent reads during load see real geometry. `(rects, naturals, insets,
+        // margins, scroll_y_css, doc_height_css)` (CSS px). `None` to seed nothing.
+        initial_rects: Option<LayoutSnapshot>,
+        on_started: impl FnOnce(),
+    ) -> (Session, dom::Document, Vec<EvalOutput>) {
         let url = url.to_string();
         let modules = modules.into();
         let fallback = doc.clone();
@@ -290,15 +385,15 @@ impl Session {
         let host_context = HostContext::current();
         let execution = host_context.new_execution();
         let thread_execution = execution.clone();
-        let spawn = std::thread::Builder::new()
-            .name("js-session".to_string())
-            .stack_size(256 * 1024 * 1024)
-            .spawn(move || {
+        let spawn = Spare::launch(
+            host_context.take_spare(),
+            Box::new(move |prepared| {
                 let _host = host_context.enter();
                 // Catch any panic so it never crosses the thread boundary; on panic the init
                 // channel is dropped and the caller falls back to an empty snapshot.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     session_thread_main(
+                        prepared,
                         doc,
                         scripts,
                         entries,
@@ -316,7 +411,8 @@ impl Session {
                         thread_execution,
                     );
                 }));
-            });
+            }),
+        );
 
         let handle = match spawn {
             Ok(h) => h,
@@ -339,6 +435,7 @@ impl Session {
             }
         };
 
+        on_started();
         // Block (bounded) for the initial load to finish. On timeout/panic, render the pre-script
         // DOM — matching the existing channel-timeout fallback in run_with_dom/run_modules.
         let budget = execution_budget() + std::time::Duration::from_secs(2);
@@ -669,11 +766,34 @@ impl Session {
     }
 }
 
+/// The session has stopped executing page code. Only the worker draining
+/// its old heap remains. Joining on drop keeps teardown bounded.
+pub struct RetiredSession(Option<std::thread::JoinHandle<()>>);
+impl Drop for RetiredSession {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+impl Session {
+    /// Stop all page work before the next navigation. Keep the join handle until
+    /// the caller drops this session so freeing the old heap can overlap loading.
+    pub fn retire(mut self) -> RetiredSession {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(SessionCmd::Stop(Some(tx))).is_ok() {
+            self.execution.cancel();
+            let _ = rx.recv();
+        }
+        RetiredSession(self.handle.take())
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.execution.cancel();
         // Interrupt execution before asking the runtime thread to stop and joining it.
-        let _ = self.tx.send(SessionCmd::Stop);
+        let _ = self.tx.send(SessionCmd::Stop(None));
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -682,6 +802,7 @@ impl Drop for Session {
 
 /// Own the Lumen engine and its persistent page realm on the session thread.
 pub(crate) fn session_thread_main(
+    prepared: Option<Engine>,
     doc: dom::Document,
     scripts: Vec<(Option<usize>, String)>,
     entries: Vec<String>,
@@ -718,7 +839,11 @@ pub(crate) fn session_thread_main(
     // session and is drained (non-blocking) on every drain pass alongside the fetch channel.
     let (ws_evt_tx, ws_evt_rx) = std::sync::mpsc::channel::<WsEvent>();
     let initial_operation = execution.enter(execution_budget());
-    let mut engine = controlled_engine(&execution);
+    let warm = prepared.is_some();
+    let mut engine = prepared.unwrap_or_else(|| controlled_engine(&execution));
+    if warm {
+        engine.ctx().set_execution_control(execution.clone());
+    }
     let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(move |u: &str| fetcher(u));
     let registry = install_module_loader(&mut engine, modules, fetcher.clone(), &url);
     {
@@ -734,8 +859,29 @@ pub(crate) fn session_thread_main(
             cookie_getter,
             cookie_setter,
         );
-        install_host_state(scope, state);
-        if let Err(reason) = install_browser_environment(scope, &url) {
+        let installed = if warm {
+            let global = scope.global_this();
+            // The only pre-existing DOM wrapper is the document facade.
+            // All other per-page state comes from the new navigation.
+            if let Some(document) = host_state(scope)
+                .node_wrappers
+                .borrow_mut()
+                .remove(&dom::NodeId(0))
+            {
+                state
+                    .node_wrappers
+                    .borrow_mut()
+                    .insert(dom::NodeId(0), document);
+            }
+            scope.set_realm_resource_for_host(&global, state);
+            scope.set_realm_resource_for_host(&global, Rc::new(HostContext::current()));
+            install_wrapper_gc(scope, &global);
+            bind_page(&mut engine, &url)
+        } else {
+            install_host_state(scope, state);
+            install_browser_environment(&mut engine, &url)
+        };
+        if let Err(reason) = installed {
             let error = if execution.is_cancelled() {
                 crate::execution::EXECUTION_STOPPED
             } else {
@@ -753,6 +899,7 @@ pub(crate) fn session_thread_main(
 
         // Register the page context NOW (before the initial scripts run), so a worker created during
         // page load can immediately deliver `postMessage` back into the page.
+        let scope = engine.ctx();
         let page_realm = crate::realms::Realm::current(scope)
             .unwrap_or_else(|_| panic!("page realm must be available"));
         crate::set_page_context(scope, page_realm);
@@ -766,19 +913,16 @@ pub(crate) fn session_thread_main(
 
         // Run initial classic scripts in order, then the module graph, exactly as the load path.
         let mut results: Vec<EvalOutput> = Vec::with_capacity(scripts.len() + entries.len());
-        if scripts.iter().any(|(node, _)| node.is_some()) {
-            eval_internal(scope, "__scriptPrepareParser()", "<parser-scripts>");
+        if let Some(id) = scripts.iter().find_map(|(id, _)| *id) {
+            scripts::prepare(scope, dom::NodeId(id));
         }
         for (node, source) in &scripts {
-            let current = node.map_or_else(|| "null".into(), |id| id.to_string());
-            eval_internal(
-                scope,
-                &format!("__scriptSetCurrent({current})"),
-                "<script-start>",
-            );
+            if let Some(id) = node {
+                scripts::advance(scope, Some(dom::NodeId(*id)));
+            }
             results.push(eval_source(scope, source, "<script>"));
         }
-        eval_internal(scope, "__scriptFinishParsing()", "<parser-end>");
+        scripts::advance(scope, None);
         for entry in &entries {
             results.push(run_one_entry(&mut engine, &registry, entry));
         }
@@ -786,11 +930,7 @@ pub(crate) fn session_thread_main(
         let scope = engine.ctx();
         // Load drain done; switch the timer clock to real time so subsequent ticks/events run
         // setInterval/setTimeout/rAF over actual elapsed time.
-        eval_internal(
-            scope,
-            "if (typeof __enterRealtime === 'function') { __enterRealtime(); }",
-            "<realtime>",
-        );
+        call_global_fn(scope, "__enterRealtime", &[]);
 
         // Send the initial snapshot back to Session::new's caller.
         let _ = init_tx.send((shared.borrow().clone(), results));
@@ -805,8 +945,9 @@ pub(crate) fn session_thread_main(
     engine.ctx().op_state().put(crate::eval_loop::RenderTurns);
     let mut pending_images: Vec<(dom::NodeId, u64)> = Vec::new();
     // Commands reuse the persistent Lumen page realm.
+    let mut stopped = None;
     for cmd in cmd_rx {
-        if execution.is_cancelled() {
+        if execution.is_cancelled() && !matches!(cmd, SessionCmd::Stop(_)) {
             break;
         }
         let _operation = execution.enter(execution_budget());
@@ -945,7 +1086,10 @@ pub(crate) fn session_thread_main(
                     .unwrap_or_default();
                 let _ = reply.send(value);
             }
-            SessionCmd::Stop => break,
+            SessionCmd::Stop(reply) => {
+                stopped = reply;
+                break;
+            }
         }
         // Per-tab stats for the tab tooltip: active JS time this command (CPU proxy — the thread is
         // otherwise blocked on recv) + the allocated JS bytes when available. Cheap, sampled once per command.
@@ -962,6 +1106,9 @@ pub(crate) fn session_thread_main(
     // engine so the thread-local doesn't outlive the engine it holds handles into.
     crate::clear_workers(engine.ctx());
     crate::clear_frames(engine.ctx());
+    if let Some(reply) = stopped {
+        let _ = reply.send(());
+    }
     drop(engine);
 }
 

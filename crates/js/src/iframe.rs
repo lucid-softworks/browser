@@ -163,10 +163,6 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
     snapshots
 }
 
-/// JS overlay run in the frame context after the browser env is installed: wires `parent`/`top`/
-/// `frameElement`/`postMessage`-to-parent and fires the frame's own load lifecycle.
-const FRAME_ENV_BOOTSTRAP: &str = include_str!("bootstrap/frame_env.js");
-
 /// One live iframe browsing context, keyed by the host `<iframe>` element's node id (page side).
 struct FrameRealm {
     node_id: u32,
@@ -656,13 +652,17 @@ fn build_browsing_context(
                 let _ = ctx.member_set(&document, "referrer", value);
             }
         }
-        let _ = ctx.member_set(&global, "__frameNodeId", Value::Num(node_id as f64));
-        let _ = ctx.member_set(&global, "__frameIsAuxWindow", Value::Bool(is_aux));
         if let Some(charset) = frame_charset {
             let charset = js_str(ctx, &charset);
             let _ = ctx.member_set(&global, "__documentCharset", charset);
         }
-        if !eval_internal(ctx, FRAME_ENV_BOOTSTRAP, "<frame-env>") {
+        if crate::messaging::install(
+            ctx,
+            node_id,
+            crate::messaging::Endpoint::Frame { auxiliary: is_aux },
+        )
+        .is_err()
+        {
             return false;
         }
         ctx.set_import_base_for_host(&frame_url);
@@ -691,12 +691,9 @@ fn build_browsing_context(
                 eval_source(ctx, &body, &key);
             }
         }
-        eval_internal(
-            ctx,
-            "if (typeof __fireLifecycleEvents === 'function') { __fireLifecycleEvents(); } \
-             if (typeof __enterRealtime === 'function') { __enterRealtime(); }",
-            "<frame-lifecycle>",
-        )
+        crate::worker::call_global_fn(ctx, "__fireLifecycleEvents", &[]);
+        crate::worker::call_global_fn(ctx, "__enterRealtime", &[]);
+        true
     })
     .unwrap_or_else(|error| {
         let message = error.to_rust_string_lossy(scope);
@@ -824,11 +821,7 @@ pub(crate) fn begin_frame_drain(scope: &mut Ctx) {
     });
     for realm in realms {
         let _ = with_realm(scope, &realm, |ctx| {
-            eval_internal(
-                ctx,
-                "if (typeof __beginDrain === 'function') __beginDrain();",
-                "<frame-drain>",
-            )
+            crate::worker::call_global_fn(ctx, "__beginDrain", &[]);
         });
     }
 }

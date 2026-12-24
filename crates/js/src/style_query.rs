@@ -917,69 +917,75 @@ pub(crate) fn prim_set_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     let node = arg_node(scope, &args, 0);
     let name = arg_str(scope, &args, 1);
     let value = arg_str(scope, &args, 2);
-    let state = host_state(scope);
     if let Some(n) = node {
-        state.bump_dom_version(); // invalidate getComputedStyle cache
-        update_image_request(&state, n, &name);
-        let old = if state.observers_active.get() {
-            // Capture the old value BEFORE overwriting (for `attributeOldValue`).
-            match &state.doc.borrow().get(n).data {
-                dom::NodeData::Element(e) => e.attrs.get(&name).cloned(),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
-            if attr_names_document(e, &name) {
-                state.bump_document_names();
-            }
-            e.attrs.insert(name.clone(), value);
-        }
-        state.record_mutation(MutationRec {
-            kind: "attributes",
-            target: n,
-            attr_name: Some(name),
-            old_value: old,
-            added: Vec::new(),
-            removed: Vec::new(),
-        });
+        set_dom_attribute(&host_state(scope), n, name, value);
     }
+}
+
+pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String, value: String) {
+    state.bump_dom_version(); // invalidate getComputedStyle cache
+    update_image_request(state, n, &name);
+    let old = if state.observers_active.get() {
+        // Capture the old value BEFORE overwriting (for `attributeOldValue`).
+        match &state.doc.borrow().get(n).data {
+            dom::NodeData::Element(e) => e.attrs.get(&name).cloned(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
+        if attr_names_document(e, &name) {
+            state.bump_document_names();
+        }
+        e.attrs.insert(name.clone(), value);
+    }
+    state.record_mutation(MutationRec {
+        kind: "attributes",
+        target: n,
+        attr_name: Some(name),
+        old_value: old,
+        added: Vec::new(),
+        removed: Vec::new(),
+    });
 }
 
 /// `__removeAttr(id, name)`
 pub(crate) fn prim_remove_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let node = arg_node(scope, &args, 0);
     let name = arg_str(scope, &args, 1);
-    let state = host_state(scope);
     if let Some(n) = node {
-        state.bump_dom_version(); // invalidate getComputedStyle cache
-        update_image_request(&state, n, &name);
-        let old = if state.observers_active.get() {
-            match &state.doc.borrow().get(n).data {
-                dom::NodeData::Element(e) => e.attrs.get(&name).cloned(),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
-            if attr_names_document(e, &name) {
-                state.bump_document_names();
-            }
-            // shift_remove preserves the insertion order of the remaining attributes (swap_remove,
-            // the `remove` alias on IndexMap, would not — the DOM exposes attributes in order).
-            e.attrs.shift_remove(&name);
-        }
-        state.record_mutation(MutationRec {
-            kind: "attributes",
-            target: n,
-            attr_name: Some(name),
-            old_value: old,
-            added: Vec::new(),
-            removed: Vec::new(),
-        });
+        remove_dom_attribute(&host_state(scope), n, name);
     }
+}
+
+pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: String) {
+    state.bump_dom_version(); // invalidate getComputedStyle cache
+    update_image_request(state, n, &name);
+    let old = if state.observers_active.get() {
+        match &state.doc.borrow().get(n).data {
+            dom::NodeData::Element(e) => e.attrs.get(&name).cloned(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
+        if attr_names_document(e, &name) {
+            state.bump_document_names();
+        }
+        // shift_remove preserves the insertion order of the remaining attributes (swap_remove,
+        // the `remove` alias on IndexMap, would not — the DOM exposes attributes in order).
+        e.attrs.shift_remove(&name);
+    }
+    state.record_mutation(MutationRec {
+        kind: "attributes",
+        target: n,
+        attr_name: Some(name),
+        old_value: old,
+        added: Vec::new(),
+        removed: Vec::new(),
+    });
 }
 
 /// `__attrNames(id) -> [name...]`

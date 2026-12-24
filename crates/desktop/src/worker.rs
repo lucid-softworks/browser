@@ -39,10 +39,19 @@ pub struct Frame {
     pub sequence: u64,
 }
 
+pub const REQUEST_LIMIT: usize = 256;
+
+pub struct Request {
+    pub start_ms: u64,
+    pub data: engine::NetworkRequest,
+}
+
 #[derive(Clone, Default)]
 pub struct Snapshot {
     /// Monotonic navigation identity, including reloads of the same URL.
     pub document_id: u64,
+    // A fresh queue for each navigation isolates late completions from old JS sessions.
+    pub requests: Arc<Mutex<VecDeque<Request>>>,
     pub frame: Option<Arc<Frame>>,
     pub url: String,
     pub title: String,
@@ -221,15 +230,18 @@ struct Tab {
     active: bool,
     sequence: u64,
     console_count: usize,
+    network_scope: Option<engine::NetworkScope>,
 }
 
 impl Tab {
     fn new(mailbox: Arc<Mutex<Mailbox>>, repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let mut engine = engine::Engine::new();
-        assert!(
-            engine.set_font_data(crate::platform::bundled_font().to_vec()),
-            "bundled desktop font must parse"
-        );
+        static FONT: std::sync::OnceLock<engine::SystemFont> = std::sync::OnceLock::new();
+        let font = FONT.get_or_init(|| {
+            engine::SystemFont::from_bytes(crate::platform::bundled_font().to_vec())
+                .expect("bundled desktop font must parse")
+        });
+        let engine = engine::Engine::with_default_font(font.clone());
+        engine.prepare_navigation();
         Self {
             engine,
             history: History::default(),
@@ -239,28 +251,34 @@ impl Tab {
             active: true,
             sequence: 0,
             console_count: 0,
+            network_scope: None,
         }
+    }
+
+    fn store_frame(frame: engine::Framebuffer, sequence: &mut u64, snapshot: &mut Snapshot) {
+        let row_bytes = frame.width as usize * 4;
+        let rgba = if frame.stride as usize == row_bytes {
+            frame.pixels
+        } else {
+            frame
+                .pixels
+                .chunks_exact(frame.stride as usize)
+                .flat_map(|row| row[..row_bytes].iter().copied())
+                .collect()
+        };
+        *sequence = sequence.wrapping_add(1);
+        snapshot.frame = Some(Arc::new(Frame {
+            width: frame.width,
+            height: frame.height,
+            rgba,
+            sequence: *sequence,
+        }));
     }
 
     fn publish(&mut self, render: bool) {
         if render {
-            let frame = self.engine.render();
-            let row_bytes = frame.width as usize * 4;
-            let mut rgba = Vec::with_capacity(row_bytes * frame.height as usize);
-            for row in frame
-                .pixels
-                .chunks(frame.stride as usize)
-                .take(frame.height as usize)
-            {
-                rgba.extend_from_slice(&row[..row_bytes]);
-            }
-            self.sequence = self.sequence.wrapping_add(1);
-            self.snapshot.frame = Some(Arc::new(Frame {
-                width: frame.width,
-                height: frame.height,
-                rgba,
-                sequence: self.sequence,
-            }));
+            let frame = self.engine.render_owned();
+            Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
         }
         self.snapshot.can_back = self.history.can_back();
         self.snapshot.can_forward = self.history.can_forward();
@@ -295,6 +313,30 @@ impl Tab {
 
     fn navigate(&mut self, url: String, new_entry: bool) {
         self.snapshot.document_id += 1;
+        self.network_scope = None;
+        self.snapshot.requests = Default::default();
+        let requests = self.snapshot.requests.clone();
+        let repaint = self.repaint.clone();
+        let navigation = Instant::now();
+        self.network_scope = Some(
+            engine::NetworkObserver::new(move |data| {
+                let mut queue = requests.lock().unwrap_or_else(|e| e.into_inner());
+                // A request has two updates, start and completion.
+                if queue.len() == 2 * REQUEST_LIMIT {
+                    queue.pop_front();
+                }
+                let wake = queue.is_empty();
+                queue.push_back(Request {
+                    start_ms: data.started.duration_since(navigation).as_millis() as u64,
+                    data,
+                });
+                drop(queue);
+                if wake {
+                    repaint();
+                }
+            })
+            .enter(),
+        );
         // Ignore any not-yet-published old-document logs when publishing the loading snapshot.
         self.console_count = self.engine.console_lines().len();
         self.snapshot.url = url.clone();
@@ -302,7 +344,17 @@ impl Tab {
         self.snapshot.error = None;
         self.snapshot.hover_link = None;
         self.publish(false);
-        let status = self.engine.load_url(&url);
+        // A preview supersedes the previous page. Reclaim its allocation only
+        // if neither the UI nor the mailbox still holds the old pixels.
+        let previous = self.snapshot.frame.clone();
+        let status = self.engine.load_page(&url, |frame| {
+            Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
+            self.mailbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot = Some(self.snapshot.clone());
+            (self.repaint)();
+        });
         let final_url = self.engine.current_url().unwrap_or(&url).to_owned();
         if new_entry {
             self.history.push(final_url.clone());
@@ -313,7 +365,14 @@ impl Tab {
         self.snapshot.loading = false;
         self.snapshot.error = (status < 0).then(|| "Page could not load".to_owned());
         self.console_count = 0;
-        self.publish(true);
+        let pixels = previous
+            .and_then(Arc::into_inner)
+            .map(|frame| frame.rgba)
+            .unwrap_or_default();
+        let frame = self.engine.render_reusing(pixels);
+        Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
+        self.publish(false);
+        self.engine.prepare_navigation();
     }
 
     fn follow_page_navigation(&mut self, activated_mail: Option<&str>) {
@@ -352,7 +411,6 @@ impl Tab {
     }
 
     fn run(mut self, receiver: mpsc::Receiver<Message>, shutdown: &AtomicBool) {
-        self.publish(true);
         let mut pending = None;
         let mut last_tick = Instant::now();
         while !shutdown.load(Ordering::Relaxed) {
@@ -452,11 +510,11 @@ impl Tab {
                 scale,
             } => {
                 self.engine.set_viewport(width, height, scale);
-                true
+                self.snapshot.document_id != 0
             }
             Command::Appearance(dark) => {
                 self.engine.set_color_scheme(dark);
-                true
+                self.snapshot.document_id != 0
             }
             Command::Active(active) => {
                 self.active = active;
@@ -595,6 +653,73 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("worker did not publish expected state");
+    }
+
+    #[test]
+    fn early_frame_precedes_script_and_network_includes_js_requests() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+        assert!(worker.send(Command::Navigate(url.clone())));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut socket = stream.unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                for header in reader.lines() {
+                    if header.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let (mime, body) = if line.starts_with("GET / ") {
+                    (
+                        "text/html",
+                        "<title>Early</title><p>Visible</p><script src='/app.js'></script>",
+                    )
+                } else if line.starts_with("GET /app.js ") {
+                    tx.send(socket).unwrap();
+                    continue;
+                } else {
+                    ("text/plain", "ok")
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+                if line.starts_with("GET /data ") {
+                    break;
+                }
+            }
+        });
+        let mut script = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        let preview = wait_for(&worker, |s| s.loading && s.frame.is_some());
+        assert!(preview
+            .requests
+            .lock()
+            .unwrap()
+            .back()
+            .is_some_and(|r| r.data.pending && r.data.entry.url.ends_with("/app.js")));
+        write!(script, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nConnection: close\r\n\r\nfetch('/data');").unwrap();
+        drop(script);
+        let loaded = wait_for(&worker, |s| !s.loading && s.title == "Early");
+        assert!(loaded.frame.unwrap().sequence > preview.frame.unwrap().sequence);
+        let requests = loaded.requests.lock().unwrap();
+        let paths: Vec<_> = requests
+            .iter()
+            .filter(|r| !r.data.pending)
+            .map(|r| r.data.entry.url.trim_start_matches(&url))
+            .collect();
+        assert_eq!(paths, ["", "app.js", "data"]);
+        assert_eq!(requests.back().unwrap().data.body, b"ok");
+        assert!(requests[1]
+            .data
+            .response_headers
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == "text/html"));
     }
 
     #[test]

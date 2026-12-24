@@ -505,7 +505,9 @@ fn build_module_graph(
                 let handles: Vec<_> = chunks
                     .into_iter()
                     .map(|chunk| {
+                        let observer = net::NetworkObserver::current();
                         s.spawn(move || {
+                            let _scope = observer.enter();
                             chunk
                                 .into_iter()
                                 .map(|u| {
@@ -618,7 +620,9 @@ pub fn run_modules(doc: dom::Document, page_url: &str) -> (dom::Document, Vec<St
     }
     // On-demand fetcher for dynamic imports of modules not in the pre-fetched static graph.
     // Called only on the JS isolate's own worker thread, so blocking `net::fetch` is fine here.
-    let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(|u: &str| {
+    let observer = net::NetworkObserver::current();
+    let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(move |u: &str| {
+        let _scope = observer.enter();
         net::fetch(u).ok().map(|r| {
             (
                 String::from_utf8_lossy(&r.body).into_owned(),
@@ -750,6 +754,7 @@ pub(crate) fn start_session(
     doc: dom::Document,
     base: &str,
     initial_rects: Option<js::LayoutSnapshot>,
+    mut preview: Option<impl FnOnce()>,
 ) -> (Option<js::Session>, dom::Document, Vec<String>) {
     let mut notes: Vec<String> = Vec::new();
 
@@ -772,6 +777,10 @@ pub(crate) fn start_session(
                     ));
                     continue;
                 }
+                // Do not delay early paint behind an external script fetch.
+                if let Some(paint) = preview.take() {
+                    paint();
+                }
                 fetched += 1;
                 match net::fetch(&url) {
                     Ok(resp) if resp.body.len() > MAX_SCRIPT_BYTES => notes.push(format!(
@@ -790,6 +799,11 @@ pub(crate) fn start_session(
     }
 
     // ES module graph.
+    if preview.is_some() && !collect_module_entries(&doc, base).is_empty() {
+        if let Some(paint) = preview.take() {
+            paint();
+        }
+    }
     let (entries, module_sources, mod_notes) = build_module_graph(&doc, base);
     notes.extend(mod_notes);
 
@@ -799,7 +813,9 @@ pub(crate) fn start_session(
     // scriptable document, so we now start a session even with zero author scripts — the cost is one
     // idle isolate, and it makes `Engine::console_eval` work on every loaded HTML page.
 
-    let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(|u: &str| {
+    let observer = net::NetworkObserver::current();
+    let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(move |u: &str| {
+        let _scope = observer.enter();
         net::fetch(u).ok().map(|r| {
             (
                 String::from_utf8_lossy(&r.body).into_owned(),
@@ -811,7 +827,7 @@ pub(crate) fn start_session(
     let ws_connector = build_ws_connector();
     let cookie_getter = build_cookie_getter();
     let cookie_setter = build_cookie_setter();
-    let (session, snapshot, results) = js::Session::new_with_script_nodes(
+    let (session, snapshot, results) = js::Session::start_with_callback(
         doc,
         classic,
         entries,
@@ -823,6 +839,11 @@ pub(crate) fn start_session(
         cookie_getter,
         cookie_setter,
         initial_rects,
+        || {
+            if let Some(paint) = preview {
+                paint();
+            }
+        },
     );
     for result in results {
         notes.extend(result.console);
