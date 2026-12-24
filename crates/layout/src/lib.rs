@@ -1847,6 +1847,39 @@ mod tests {
     }
 
     #[test]
+    fn row_auto_margins_absorb_positive_space_before_justification() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let a = doc.append_element(row, "div");
+        let b = doc.append_element(row, "div");
+        let c = doc.append_element(row, "div");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;justify-content:center;gap:10px",
+        );
+        for id in [a, c] {
+            set_attr(&mut doc, id, "style", "width:40px;flex-shrink:0");
+        }
+        for (rule, x) in [("margin-left:auto", 210.), ("margin:0 auto", 130.)] {
+            set_attr(
+                &mut doc,
+                b,
+                "style",
+                &format!("width:40px;flex-shrink:0;{rule}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let wide = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&wide, a).x, 0.);
+            assert_eq!(rect_of(&wide, b).x, x);
+            assert_eq!(rect_of(&wide, c).x, 260.);
+            let narrow = layout_document(&doc, &styles, 120., 200., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&narrow, b).x, 40.);
+        }
+    }
+
+    #[test]
     fn flex_row_space_between_anchors_first_and_last() {
         let mut doc = dom::Document::new();
         let root = doc.root();

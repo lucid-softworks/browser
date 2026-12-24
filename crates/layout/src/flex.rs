@@ -125,18 +125,17 @@ pub(crate) fn layout_flex_with_height(
             };
             size_replaced_viewport(&mut boxx.children[i], containing, styles);
         }
-        let child = &boxx.children[i];
+        let child = &mut boxx.children[i];
         let ccs = style_of(child, styles).cloned().unwrap_or_default();
-        // Previous layout passes can leave used auto margins on the box.
+        // Each measurement starts with zero auto margins, even on relayout.
         let mut m = child.dimensions.margin;
-        if !main_horizontal {
-            if ccs.margin_auto[3] {
-                m.left = 0.0;
-            }
-            if ccs.margin_auto[1] {
-                m.right = 0.0;
-            }
+        if ccs.margin_auto[3] {
+            m.left = 0.;
         }
+        if ccs.margin_auto[1] {
+            m.right = 0.;
+        }
+        child.dimensions.margin = m;
         let b = child.dimensions.border;
         let p = child.dimensions.padding;
         let (main_edges, cross_edges) = if main_horizontal {
@@ -559,6 +558,21 @@ pub(crate) fn layout_flex_with_height(
         } else {
             0.
         };
+        // Positive main-axis space goes to auto margins before justify-content.
+        // Distribute per line, after flex growth and shrinkage have settled.
+        let auto_count = if main_horizontal {
+            line.iter()
+                .filter_map(|&mi| style_of(&boxx.children[metas[mi].idx], styles))
+                .map(|s| usize::from(s.margin_auto[1]) + usize::from(s.margin_auto[3]))
+                .sum::<usize>()
+        } else {
+            0
+        };
+        let (free_space, share) = if auto_count > 0 && free_space > 0. {
+            (0., free_space / auto_count as f32)
+        } else {
+            (free_space, 0.)
+        };
         let leftover = free_space.max(0.0);
 
         // justify-content: leading offset + spacing between items.
@@ -651,6 +665,23 @@ pub(crate) fn layout_flex_with_height(
             // Place the child. content size along main = item_main - main_edges; along cross =
             // item_cross_outer - cross_edges.
             let child = &mut boxx.children[meta.idx];
+            let mut auto_space = 0.;
+            if main_horizontal && auto_count > 0 {
+                if let Some(s) = style_of(child, styles) {
+                    let m = &mut child.dimensions.margin;
+                    if s.margin_auto[3] {
+                        m.left = share;
+                        auto_space += share;
+                    }
+                    if s.margin_auto[1] {
+                        m.right = share;
+                        auto_space += share;
+                    }
+                    if s.margin_auto[1] || s.margin_auto[3] {
+                        child.used_margins = Some([m.top, m.right, m.bottom, m.left]);
+                    }
+                }
+            }
             if auto_inline {
                 resolve_block_margins(
                     child,
@@ -714,7 +745,7 @@ pub(crate) fn layout_flex_with_height(
             layout_item_contents_with_height(child, ctx, styles, measurer, final_height);
 
             if main_horizontal {
-                pos += item_main + main_gap + between_extra;
+                pos += item_main + auto_space + main_gap + between_extra;
             } else {
                 col_pos += main_extent + main_gap + between_extra;
             }
