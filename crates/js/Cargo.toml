@@ -10,6 +10,7 @@ default = ["backend-lumen"]
 backend-lumen = []
 
 [dependencies]
+browser-identity = { path = "../identity" }
 # Kept behind this crate's runtime and DOM boundary.
 lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.13", features = ["embed"] }
 # The real DOM, so page scripts can read and mutate the live document tree.

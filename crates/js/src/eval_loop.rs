@@ -41,6 +41,16 @@ pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) {
     eval_internal(scope, DOCUMENT_BOOTSTRAP, "<document>");
     // Timers / event loop.
     eval_internal(scope, TIMERS_BOOTSTRAP, "<timers>");
+    for (name, value) in [
+        ("__userAgent", browser_identity::user_agent()),
+        ("__navigatorPlatform", browser_identity::NAVIGATOR_PLATFORM),
+    ] {
+        let value = js_str(scope, value);
+        scope
+            .member_set(&global, name, value)
+            .ok()
+            .expect("set browser identity");
+    }
     let page_url = js_str(scope, url);
     scope
         .member_set(&global, "__pageURL", page_url)

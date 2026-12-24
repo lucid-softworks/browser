@@ -1,4 +1,4 @@
-# Desktop browser
+# Untitled Browser desktop
 
 The `browser-desktop` crate provides one Rust desktop shell for Windows, Linux, and macOS.
 [Rune](https://github.com/anomalyco/rune) owns its window, controls, text input, and GPU
@@ -33,6 +33,18 @@ The release executable is `target/release/browser` on Linux/macOS and
 .\scripts\run-browser.ps1 --url https://example.com
 ```
 
+### User agent
+
+Untitled Browser sends a platform-specific desktop string with an `UntitledBrowser/<version>`
+product token and Chrome compatibility tokens. HTTP, WebSocket handshakes and
+`navigator.userAgent` share the same default.
+
+For compatibility testing, set `UNTITLED_BROWSER_USER_AGENT` before launching the desktop app
+or WebDriver. For example, on Linux or macOS run
+`UNTITLED_BROWSER_USER_AGENT='Example/1.0' ./scripts/run-browser.sh`.
+The override accepts nonempty printable ASCII and leaves `navigator.platform` unchanged.
+An explicit request header still takes precedence for that request.
+
 ### Windows
 
 Install Rust's default **MSVC** toolchain and the **Desktop development with C++** workload
@@ -60,11 +72,11 @@ The desktop app bundles Inter as its default page font. Installed fonts still pr
 fallback glyphs. DejaVu Sans also supports the standalone engine test suite.
 
 For Chinese, Japanese and Korean text, install Noto Sans CJK (Debian/Ubuntu
-`fonts-noto-cjk`). Browser also looks for `NotoSansCJK-Regular.ttc` and
+`fonts-noto-cjk`). Untitled Browser also looks for `NotoSansCJK-Regular.ttc` and
 `NotoSansCJK-VF.otf.ttc` under `$XDG_DATA_HOME/fonts` (default `~/.local/share/fonts`).
 For a Nix package containing `share/fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc`,
-include its `share` directory in `XDG_DATA_DIRS` when launching Browser.
-Restart Browser after adding fonts.
+include its `share` directory in `XDG_DATA_DIRS` when launching Untitled Browser.
+Restart Untitled Browser after adding fonts.
 
 A missing `DISPLAY` and `WAYLAND_DISPLAY` means there is no desktop for a window. SSH,
 containers, and CI can still run the headless tools below when a Vulkan adapter is available.
@@ -75,12 +87,12 @@ To test without installing Rust, download a build from
 [Desktop Actions on main](https://github.com/lucid-softworks/browser/actions/workflows/desktop.yml?query=branch%3Amain):
 
 1. Open the newest successful **push to main** run.
-2. Under **Artifacts**, download `browser-macos-arm64` for an Apple Silicon Mac
-   (M1 or later), or `browser-macos-x86_64` for an Intel Mac. GitHub requires you to sign in
+2. Under **Artifacts**, download `untitled-browser-macos-arm64` for an Apple Silicon Mac
+   (M1 or later), or `untitled-browser-macos-x86_64` for an Intel Mac. GitHub requires you to sign in
    to download Actions artifacts. Both require macOS 13 or newer.
-3. Extract the artifact ZIP, open its `.dmg`, and drag **Browser.app** onto **Applications**.
-   The installer window places Browser on the left and Applications on the right, with a drag arrow.
-4. Eject the disk image and open Browser from Applications. To update, quit Browser and
+3. Extract the artifact ZIP, open its `.dmg`, and drag **Untitled Browser.app** onto **Applications**.
+   The installer window places Untitled Browser on the left and Applications on the right, with a drag arrow.
+4. Eject the disk image and open Untitled Browser from Applications. To update, quit Untitled Browser and
    replace the existing app with the newer build.
 
 These are ad-hoc signed development builds, **not Apple-notarized releases**. If macOS blocks

@@ -1,4 +1,4 @@
-# Browser development
+# Untitled Browser development
 
 Follow the [desktop setup guide](desktop.md) for platform dependencies, launch scripts,
 headless screenshots and engine-only builds.

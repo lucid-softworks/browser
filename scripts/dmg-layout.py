@@ -12,7 +12,7 @@ from ds_store import DSStore
 from mac_alias import Alias
 
 WINDOW_BOUNDS = "{{200, 160}, {640, 420}}"
-ICON_POSITIONS = {"Browser.app": (170, 205), "Applications": (470, 205)}
+ICON_POSITIONS = {"Untitled Browser.app": (170, 205), "Applications": (470, 205)}
 
 
 def write_layout(volume: Path, background_alias: bytes) -> None:
@@ -65,8 +65,8 @@ def main() -> None:
     args = parser.parse_args()
     volume = args.volume.resolve(strict=True)
     background = volume / ".background" / "background.png"
-    if not (volume / "Browser.app").is_dir() or not (volume / "Applications").is_symlink():
-        parser.error("The mounted image must contain Browser.app and an Applications shortcut")
+    if not (volume / "Untitled Browser.app").is_dir() or not (volume / "Applications").is_symlink():
+        parser.error("The mounted image must contain Untitled Browser.app and an Applications shortcut")
     if not background.is_file():
         parser.error("Missing .background/background.png")
     if args.verify_only:

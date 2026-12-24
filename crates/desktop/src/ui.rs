@@ -262,9 +262,9 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
                     state.address.replace_text(tab.display_url(&snapshot));
                 }
                 tx.set_title(if snapshot.title.is_empty() {
-                    "Browser".into()
+                    browser_identity::NAME.into()
                 } else {
-                    format!("{} — Browser", snapshot.title)
+                    format!("{} — {}", snapshot.title, browser_identity::NAME)
                 });
             }
             tab.snapshot = snapshot;
@@ -680,7 +680,7 @@ pub fn app() -> rune::App<Browser> {
         poll: Some(poll),
         on_key: Some(shortcuts),
         min_size: Some((640.0, 400.0)),
-        ..AppSpec::new("Browser", (1120.0, 800.0), init, view)
+        ..AppSpec::new(browser_identity::NAME, (1120.0, 800.0), init, view)
     })
     .chrome(rune::Chrome {
         full_size_content: false,
