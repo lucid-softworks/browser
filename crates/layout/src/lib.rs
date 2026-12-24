@@ -4735,6 +4735,45 @@ mod tests {
     }
 
     #[test]
+    fn search_input_preferred_width_comes_from_size_not_placeholder() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, row, "style", "display:flex;width:400px");
+        let input = doc.append_element(row, "input");
+        set_attr(&mut doc, input, "type", "search");
+        set_attr(
+            &mut doc,
+            input,
+            "style",
+            "font-size:10px;padding:0;border:0",
+        );
+        let width = |doc: &dom::Document| {
+            let styles = style::cascade(doc, &[]);
+            let tree = layout_document(doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            find_box(&tree, &|b| b.node == Some(input))
+                .unwrap()
+                .dimensions
+                .border_box()
+                .width
+        };
+        set_attr(&mut doc, input, "placeholder", "Search");
+        assert_eq!(width(&doc), 130.);
+        set_attr(
+            &mut doc,
+            input,
+            "value",
+            "a very long search query that should scroll",
+        );
+        assert_eq!(width(&doc), 130.);
+        set_attr(&mut doc, input, "size", "5");
+        assert_eq!(width(&doc), 40.);
+        set_attr(&mut doc, input, "size", "0");
+        assert_eq!(width(&doc), 130.);
+        set_attr(&mut doc, input, "style", "width:80px;padding:0;border:0");
+        assert_eq!(width(&doc), 80.);
+    }
+
+    #[test]
     fn textarea_grid_sizes_are_independent_of_text_and_respect_css() {
         let mut doc = dom::Document::new();
         let block = doc.append_element(doc.root(), "div");
