@@ -263,7 +263,7 @@ pub(crate) fn layout_grid(
     // Row heights: resolve. For auto rows, use an equal share of explicit container height if
     // set, else the tallest measured item (margin-box) in that row.
     let container_h = explicit_height(boxx, styles);
-    let placed_rows: Vec<(usize, usize)> = placed.iter().map(|p| (p.row, p.idx)).collect();
+    let placed_rows: Vec<_> = placed.iter().map(|p| (p.row, p.row_span, p.idx)).collect();
     let mut row_heights = resolve_row_heights(
         &row_tmpl,
         container_h,
@@ -524,18 +524,19 @@ pub(crate) fn resolve_row_heights(
     container_h: Option<f32>,
     gap: f32,
     num: usize,
-    placed: &[(usize, usize)], // (row, child_index)
+    placed: &[(usize, usize, usize)], // (row, span, child_index)
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
     measured_h: &[f32], // per-child laid-out content height (0 if not measured)
 ) -> Vec<f32> {
-    // Content estimate per row: max item content height among items starting in that row. Use the
+    // Establish track sizes from single-row contributions first. Use the
     // greater of the single-line intrinsic estimate and the actually-laid-out height (which
     // accounts for wrapped text and nested flex/grid/block subtrees), plus the item's own vertical
     // box edges, so the row track is tall enough to contain its items.
     let mut content_rows = vec![0.0f32; num];
-    for &(r, idx) in placed {
+    let mut spanning = Vec::new();
+    for &(r, span, idx) in placed {
         if r < num {
             let child = &boxx.children[idx];
             let est = intrinsic_cross_height(child, styles, measurer);
@@ -551,7 +552,50 @@ pub(crate) fn resolve_row_heights(
             } else {
                 est.max(measured)
             };
-            content_rows[r] = content_rows[r].max(h);
+            let span = span.min(num - r);
+            if span > 1 {
+                spanning.push((span, r, h));
+            } else {
+                content_rows[r] = content_rows[r].max(h);
+            }
+        }
+    }
+
+    // Only the deficit across a span contributes extra height. Fixed tracks
+    // and gutters already take up space. Prefer growing flexible rows when
+    // present so a sidebar cannot stretch a heading above a long article.
+    let track_space = container_h.map(|h| (h - gap * num.saturating_sub(1) as f32).max(0.));
+    spanning.sort_by_key(|&(span, _, _)| span);
+    for (span, start, height) in spanning {
+        use style::TrackSize::*;
+        let range = start..start + span;
+        let rows = &tracks[range.clone()];
+        let sizes = &mut content_rows[range];
+        let flex = rows.iter().any(|t| matches!(t, Fr(f) if *f > 0.));
+        if flex && container_h.is_some() {
+            // The definite-size solver assigns the remaining space to fr rows.
+            continue;
+        }
+        let mut deficit = height - gap * (span - 1) as f32;
+        let weight = |track: &style::TrackSize| match track {
+            Fr(f) if flex => f.max(0.),
+            Auto | MinContent if !flex => 1.,
+            Pct(_) if !flex && container_h.is_none() => 1.,
+            _ => 0.,
+        };
+        let mut total = 0.;
+        for (track, size) in rows.iter().zip(sizes.iter()) {
+            deficit -= match track {
+                Px(px) | Capped(px) => *px,
+                Pct(p) => track_space.map_or(*size, |space| space * p / 100.),
+                _ => *size,
+            };
+            total += weight(track);
+        }
+        if deficit > 0. && total > 0. {
+            for (track, size) in rows.iter().zip(sizes) {
+                *size += deficit * weight(track) / total;
+            }
         }
     }
 
