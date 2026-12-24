@@ -5197,6 +5197,36 @@ mod tests {
     }
 
     #[test]
+    fn css_table_wraps_stray_flex_children_and_direct_cells() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            table,
+            "style",
+            "display:table;width:400px;border-spacing:0",
+        );
+        let hero = doc.append_element(table, "div");
+        set_attr(&mut doc, hero, "style", "display:flex;height:80px");
+        let logo = doc.append_element(hero, "div");
+        set_attr(&mut doc, logo, "style", "width:50px;height:50px");
+        let text = doc.append_element(table, "div");
+        set_attr(&mut doc, text, "style", "height:20px");
+        let side = doc.append_element(table, "div");
+        set_attr(&mut doc, side, "style", "display:table-cell;width:100px");
+        let row = doc.append_element(table, "div");
+        set_attr(&mut doc, row, "style", "display:table-row");
+        let cell = doc.append_element(row, "div");
+        set_attr(&mut doc, cell, "style", "display:table-cell;height:30px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, logo).width, 50.);
+        assert_eq!(rect_of(&root, text).y, 80.);
+        assert!(rect_of(&root, side).x >= 50.);
+        assert_eq!(rect_of(&root, cell).y, 100.);
+    }
+
+    #[test]
     fn table_3x3_columns_align_rows_share_y() {
         // A 3x3 table: cells in the same column share x + width; cells in the same row share y.
         let mut doc = dom::Document::new();

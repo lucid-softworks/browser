@@ -91,28 +91,63 @@ pub(crate) fn collect_table_rows(
 
     // Drain the table's children so we can move cells out by value.
     let children = std::mem::take(&mut table.children);
+    // Direct cells and ordinary content need an anonymous row. Each run
+    // of non-cell siblings within that row shares one anonymous cell.
+    let mut row = Vec::new();
+    let mut loose = Vec::new();
+    let flush_cell = |row: &mut Vec<LayoutBox>, loose: &mut Vec<LayoutBox>| {
+        if !loose.is_empty() {
+            row.push(make_anonymous(std::mem::take(loose)));
+        }
+    };
     for child in children {
-        let d = style_of(&child, styles).map(|cs| cs.display);
+        let d = display_of(&child, styles);
         match d {
-            Some(style::Display::TableRow) => {
+            style::Display::TableCell => {
+                flush_cell(&mut row, &mut loose);
+                row.push(child);
+                continue;
+            }
+            style::Display::TableRow
+            | style::Display::TableHeaderGroup
+            | style::Display::TableFooterGroup
+            | style::Display::TableRowGroup
+            | style::Display::TableCaption
+            | style::Display::TableColumn
+            | style::Display::TableColumnGroup => {}
+            _ => {
+                if !is_out_of_flow(&child, styles)
+                    && !matches!(&child.content,BoxContent::Text(text) if text.chars().all(|c| c.is_ascii_whitespace()))
+                {
+                    loose.push(child);
+                }
+                continue;
+            }
+        }
+        flush_cell(&mut row, &mut loose);
+        if !row.is_empty() {
+            bodies.push(std::mem::take(&mut row));
+        }
+        match d {
+            style::Display::TableRow => {
                 bodies.push(extract_cells(child, styles));
             }
-            Some(style::Display::TableHeaderGroup) => {
+            style::Display::TableHeaderGroup => {
                 collect_group_rows(child, styles, &mut headers);
             }
-            Some(style::Display::TableFooterGroup) => {
+            style::Display::TableFooterGroup => {
                 collect_group_rows(child, styles, &mut footers);
             }
-            Some(style::Display::TableRowGroup) => {
+            style::Display::TableRowGroup => {
                 collect_group_rows(child, styles, &mut bodies);
             }
-            // Caption / column(-group) / stray content: ignored here (captions handled separately,
-            // columns don't produce rows). Anonymous or text boxes directly under a table are
-            // dropped (they have no place in the row/cell grid).
             _ => {}
         }
     }
-
+    flush_cell(&mut row, &mut loose);
+    if !row.is_empty() {
+        bodies.push(row);
+    }
     let mut rows = headers;
     rows.append(&mut bodies);
     rows.append(&mut footers);
