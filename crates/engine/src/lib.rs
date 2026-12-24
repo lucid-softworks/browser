@@ -1905,6 +1905,53 @@ mod tests {
     }
 
     #[test]
+    fn enter_activates_the_first_associated_submitter() {
+        let mut e = load_rendered(
+            r#"<body><button form="f" id="go" name="go" value="yes" formaction="https://example.org/find">Find</button>
+            <form id="f"><input type="search" id="q" name="q" value="saturn"><button>Other</button></form>
+            <script>var events=[];
+            go.addEventListener('click',e=>{events.push(e.detail);e.preventDefault()},{once:true});
+            f.addEventListener('submit',e=>events.push(e.submitter.id));q.focus()</script>"#,
+            "browser_enter_submitter.html",
+            500,
+            200,
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(e.console_eval("events.join()"), "0");
+        assert!(e.take_navigation_request().is_none());
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(e.console_eval("events.join()"), "0,go");
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/find?go=yes&q=saturn"
+        );
+    }
+
+    #[test]
+    fn enter_respects_disabled_default_and_blocking_fields() {
+        let mut e = load_rendered(
+            r#"<body><form action="https://example.org/"><input id="q" name="q"><input id="date" type="date">
+            <input type="submit" disabled><button>Other</button></form><script>q.focus()</script>"#,
+            "browser_enter_blockers.html",
+            500,
+            200,
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert!(e.take_navigation_request().is_none());
+        e.console_eval(
+            "document.querySelectorAll('input[type=submit],button').forEach(el=>el.remove())",
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert!(e.take_navigation_request().is_none());
+        e.console_eval("document.getElementById('date').remove()");
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/?q="
+        );
+    }
+
+    #[test]
     fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><script>
