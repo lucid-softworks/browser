@@ -3613,6 +3613,36 @@ mod tests {
     }
 
     #[test]
+    fn hidden_input_keeps_its_form_value_without_a_layout_box() {
+        let mut e = load_rendered(
+            r#"<form><input id="price" name="price" type="HiDdEn" value="42"
+                style="display:block!important;width:80px;height:20px"></form>"#,
+            "browser-hidden-price-input.html",
+            320,
+            120,
+        );
+        let id = e.node_by_attr_id("price").unwrap();
+        assert!(e.node_device_rect(id).is_none());
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('input')).display"),
+            "none"
+        );
+        assert_eq!(
+            e.console_eval("new FormData(document.querySelector('form')).get('price')"),
+            "42"
+        );
+        e.console_eval("document.querySelector('input').type='text'");
+        e.render();
+        assert_eq!(
+            e.console_eval("document.querySelector('input').getBoundingClientRect().width >= 80"),
+            "true"
+        );
+        e.console_eval("document.querySelector('input').type='hidden'");
+        e.render();
+        assert!(e.node_device_rect(id).is_none());
+    }
+
+    #[test]
     fn box_shadow_paints_outside_the_box() {
         // A small box offset from the top-left with a box-shadow toward the bottom-right. Pixels
         // just outside the box's lower-right should be non-background (shadow), while the far

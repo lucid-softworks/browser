@@ -1382,7 +1382,18 @@ pub(crate) fn compute_element_style<'a>(
     if matches!(style.position, Position::Absolute | Position::Fixed) {
         style.float = Float::None;
     }
-    if parent_hidden {
+    // HTML's hidden input state has a UA-important display:none rule. Apply it
+    // after author declarations, including inline !important and blockification.
+    let hidden_input = el.tag.eq_ignore_ascii_case("input")
+        && matches!(
+            el.namespace.as_deref(),
+            None | Some("http://www.w3.org/1999/xhtml")
+        )
+        && el
+            .attrs
+            .get("type")
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"));
+    if parent_hidden || hidden_input {
         style.display = Display::None;
     }
 
