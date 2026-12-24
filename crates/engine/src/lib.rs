@@ -1879,6 +1879,36 @@ mod tests {
     }
 
     #[test]
+    fn form_prototype_methods_support_borrowed_calls_and_cancellation() {
+        let mut e = load_rendered(
+            r#"<body><form id="f" action="https://example.org/find"><input id="q" name="q" value="saturn"><button id="go">Find</button></form>
+            <script>var events=[];
+            f.addEventListener('submit',e=>{events.push(e.submitter.id);e.preventDefault()})</script>"#,
+            "browser_form_prototype.html",
+            500,
+            200,
+        );
+        assert_eq!(e.console_eval("[Object.hasOwn(f,'submit'),typeof q.submit,typeof q.requestSubmit,typeof document.createElement('form').submit].join()"),"false,undefined,undefined,function");
+        assert_eq!(
+            e.console_eval("HTMLFormElement.prototype.requestSubmit.call(f,go);events.join()"),
+            "go"
+        );
+        assert!(e.take_navigation_request().is_none());
+        assert_eq!(
+            e.console_eval("try{HTMLFormElement.prototype.submit.call(q)}catch(e){e.name}"),
+            "TypeError"
+        );
+        assert_eq!(
+            e.console_eval("f.submit=null;HTMLFormElement.prototype.submit.call(f);events.join()"),
+            "go"
+        );
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/find?q=saturn"
+        );
+    }
+
+    #[test]
     fn tab_from_body_focuses_link_and_enter_uses_click_activation() {
         let mut e = load_rendered(
             r#"<body><a>placeholder</a><button disabled>skip</button>
