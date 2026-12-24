@@ -11,6 +11,8 @@
 /// `@namespace`).
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
+    /// Media list on the owning HTML style or link element, independent of nested @media.
+    pub owner_media: Option<String>,
     pub rules: Vec<Rule>,
     /// `@property --name { … }` registrations, in source order.
     pub property_rules: Vec<PropertyRule>,
@@ -108,6 +110,7 @@ fn parse_inner(css: &str, base_url: Option<&str>) -> Stylesheet {
         ff.base_url = base_url.map(|b| b.to_string());
     }
     Stylesheet {
+        owner_media: None,
         rules,
         property_rules,
         namespace_rules,

@@ -33,8 +33,8 @@ pub(crate) const MAX_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
 /// external `<link rel=stylesheet href>` whose `href` resolved to an absolute URL.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StyleSource {
-    Inline(String),
-    External(String),
+    Inline(String, Option<String>),
+    External(String, Option<String>),
 }
 
 /// Build the host `request_fetcher` capability passed into the JS runtime: it backs the rewritten
@@ -447,7 +447,10 @@ pub(crate) fn style_sources_with_links(
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             match e.tag.as_str() {
                 "style" => {
-                    out.push(StyleSource::Inline(raw_text_content(doc, id)));
+                    out.push(StyleSource::Inline(
+                        raw_text_content(doc, id),
+                        e.attrs.get("media").cloned(),
+                    ));
                     return;
                 }
                 "link" => {
@@ -464,7 +467,7 @@ pub(crate) fn style_sources_with_links(
                                 {
                                     link(id, href, &abs);
                                 }
-                                out.push(StyleSource::External(abs));
+                                out.push(StyleSource::External(abs, e.attrs.get("media").cloned()));
                             }
                         }
                     }
@@ -500,6 +503,14 @@ pub(crate) struct NavigationCss {
     bodies: HashMap<String, std::sync::Arc<str>>,
 }
 
+/// Share downloaded bytes by URL, but keep import deduplication and cycle
+/// detection scoped to the enclosing media list.
+#[derive(Default)]
+struct SheetVisits {
+    media: Option<String>,
+    seen: std::collections::HashSet<(String, Option<String>)>,
+}
+
 impl NavigationCss {
     pub(crate) fn refresh(
         &mut self,
@@ -528,31 +539,39 @@ impl NavigationCss {
         let mut sheets = Vec::new();
         let mut console = Vec::new();
 
-        // URLs already fetched (across all sources) so a file imported twice isn't refetched, and
-        // import cycles terminate.
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Import cycles terminate independently for each enclosing media list.
+        let mut visits = SheetVisits::default();
         for source in &sources {
+            let start = sheets.len();
             match source {
-                StyleSource::Inline(src) => {
+                StyleSource::Inline(src, media) => {
+                    visits.media.clone_from(media);
                     // Inline `<style>` may itself `@import` (rare, but cheap): resolve those against
                     // the page/base URL, recursively pulling them in BEFORE the inline body's rules.
-                    self.process_css_text(src, base, &mut sheets, &mut console, &mut seen);
+                    self.process_css_text(src, base, &mut sheets, &mut console, &mut visits);
                 }
-                StyleSource::External(url) => {
-                    self.fetch_css(url, &mut sheets, &mut console, &mut seen);
+                StyleSource::External(url, media) => {
+                    visits.media.clone_from(media);
+                    self.fetch_css(url, &mut sheets, &mut console, &mut visits);
                 }
+            };
+            // Imported sheets share the owner's media list. Keep this separate
+            // from each rule's media query so comma lists remain independent.
+            for sheet in &mut sheets[start..] {
+                sheet.owner_media.clone_from(&visits.media);
             }
         }
         self.sources = sources;
         self.base = base.to_owned();
-        self.bodies.retain(|url, _| seen.contains(url));
+        self.bodies
+            .retain(|url, _| visits.seen.iter().any(|(u, _)| u == url));
         (sheets, console)
     }
 
     /// Parse `text` (a CSS body fetched/found at URL `base_url`) and append its stylesheet to
     /// `sheets`, but FIRST follow each top-level `@import`: resolve the specifier against `base_url`,
     /// recursively fetch+process it, and include its rules before `text`'s own (CSS precedence:
-    /// imported styles come first / lower precedence, in import order). `seen` tracks the
+    /// imported styles come first / lower precedence, in import order). `visits` tracks the
     /// global file count cap and dedup.
     fn process_css_text(
         &mut self,
@@ -560,11 +579,11 @@ impl NavigationCss {
         base_url: &str,
         sheets: &mut Vec<css::Stylesheet>,
         console: &mut Vec<String>,
-        seen: &mut std::collections::HashSet<String>,
+        visits: &mut SheetVisits,
     ) {
         for spec in css::extract_imports(text) {
             match resolve_url(base_url, &spec) {
-                Some(abs) => self.fetch_css(&abs, sheets, console, seen),
+                Some(abs) => self.fetch_css(&abs, sheets, console, visits),
                 None => console.push(format!("[skipped @import (unresolvable): {spec}]")),
             }
         }
@@ -572,19 +591,19 @@ impl NavigationCss {
     }
 
     /// Fetch the external CSS at absolute URL `url`, then process it (following its own `@import`s).
-    /// Dedups against `seen` and enforces the [`MAX_EXTERNAL_STYLESHEETS`] fetch cap. A failed fetch
+    /// Dedups against `visits` and enforces the [`MAX_EXTERNAL_STYLESHEETS`] fetch cap. A failed fetch
     /// is a console note, not a panic.
     fn fetch_css(
         &mut self,
         url: &str,
         sheets: &mut Vec<css::Stylesheet>,
         console: &mut Vec<String>,
-        seen: &mut std::collections::HashSet<String>,
+        visits: &mut SheetVisits,
     ) {
-        if !seen.insert(url.to_string()) {
+        if !visits.seen.insert((url.to_string(), visits.media.clone())) {
             return; // already fetched (dedup / cycle guard)
         }
-        if seen.len() > MAX_EXTERNAL_STYLESHEETS {
+        if visits.seen.len() > MAX_EXTERNAL_STYLESHEETS {
             console.push(format!(
                 "[skipped stylesheet (limit {MAX_EXTERNAL_STYLESHEETS} reached): {url}]"
             ));
@@ -604,7 +623,7 @@ impl NavigationCss {
             self.bodies.insert(url.to_owned(), text.clone());
             text
         };
-        self.process_css_text(&text, url, sheets, console, seen);
+        self.process_css_text(&text, url, sheets, console, visits);
     }
 }
 
@@ -618,7 +637,9 @@ pub(crate) fn collect_inline_stylesheets(doc: &dom::Document, base: &str) -> Vec
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             if e.tag == "style" {
                 // Inline `<style>` resolves relative `url(...)` against the document base URL.
-                out.push(css::parse_with_base(&raw_text_content(doc, id), base));
+                let mut sheet = css::parse_with_base(&raw_text_content(doc, id), base);
+                sheet.owner_media = e.attrs.get("media").cloned();
+                out.push(sheet);
                 return; // a <style>'s text body isn't markup
             }
         }

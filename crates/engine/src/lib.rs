@@ -3667,12 +3667,12 @@ mod tests {
         );
         let sources = collect_style_sources(&doc, "https://a.com/x/page.html");
         assert_eq!(sources.len(), 3, "got {sources:?}");
-        assert!(matches!(&sources[0], StyleSource::Inline(s) if s.contains("color:red")));
+        assert!(matches!(&sources[0], StyleSource::Inline(s, _) if s.contains("color:red")));
         assert_eq!(
             sources[1],
-            StyleSource::External("https://a.com/theme.css".to_string())
+            StyleSource::External("https://a.com/theme.css".to_string(), None)
         );
-        assert!(matches!(&sources[2], StyleSource::Inline(s) if s.contains("color:blue")));
+        assert!(matches!(&sources[2], StyleSource::Inline(s, _) if s.contains("color:blue")));
     }
 
     #[test]
@@ -3750,6 +3750,38 @@ mod tests {
             sheets[1]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stylesheet_media_gates_linked_and_inline_rules_on_resize() {
+        let dir = std::env::temp_dir().join(format!("browser_sheet_media_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let css = dir.join("print.css");
+        std::fs::write(&css, "#box{display:none}").unwrap();
+        let shared = dir.join("shared.css");
+        std::fs::write(&shared, "#box{height:32px}").unwrap();
+        let html = format!(
+            r#"<style>#box {{ width:70px;height:20px }}</style>
+        <style media="print, screen and (min-width:700px)">@media screen {{ #box {{ width:110px }} }} @media print {{ #box {{ width:999px }} }}</style>
+        <link rel="stylesheet" media="only print" href="file://{1}">
+        <link rel="stylesheet" media="print" href="file://{0}">
+        <link rel="stylesheet" media="screen" href="file://{0}">
+        <body><div id="box">Hello</div>"#,
+            shared.display(),
+            css.display()
+        );
+        let mut engine = load_rendered(&html, "browser-sheet-media.html", 800, 600);
+        let id = engine.node_by_attr_id("box").unwrap();
+        assert_eq!(engine.node_device_rect(id).unwrap().width, 110.);
+        assert_eq!(engine.node_device_rect(id).unwrap().height, 32.);
+        assert_eq!(
+            engine.console_eval("getComputedStyle(document.getElementById('box')).display"),
+            "block"
+        );
+        engine.set_viewport(600, 600, 1.);
+        engine.render();
+        assert_eq!(engine.node_device_rect(id).unwrap().width, 70.);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3871,7 +3903,8 @@ mod tests {
         assert_eq!(
             collect_style_sources(&doc, "https://example.com/"),
             vec![StyleSource::Inline(
-                "div { color: green; height: 3px; }".into()
+                "div { color: green; height: 3px; }".into(),
+                None
             )]
         );
         assert_eq!(
@@ -3901,7 +3934,7 @@ mod tests {
         let inline = sources
             .iter()
             .find_map(|s| match s {
-                StyleSource::Inline(t) => Some(t.clone()),
+                StyleSource::Inline(t, _) => Some(t.clone()),
                 _ => None,
             })
             .expect("an inline <style> source");
@@ -3937,8 +3970,8 @@ mod tests {
         let inline = sources
             .iter()
             .find_map(|s| match s {
-                StyleSource::Inline(t) => Some(t.clone()),
-                StyleSource::External(_) => None,
+                StyleSource::Inline(t, _) => Some(t.clone()),
+                StyleSource::External(_, _) => None,
             })
             .expect("an inline <style> source");
         assert!(
