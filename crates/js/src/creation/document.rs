@@ -22,7 +22,7 @@ fn nullable(ctx: &mut Ctx, v: Option<&Value>) -> Js<Option<String>> {
     let s = text(ctx, v)?;
     Ok((!s.is_empty()).then_some(s))
 }
-fn lookup(ctx: &mut Ctx, op: &str, n: NodeId, arg: Option<&Value>) -> Js {
+pub(crate) fn lookup(ctx: &mut Ctx, op: &str, n: NodeId, arg: Option<&Value>) -> Js {
     let query = nullable(ctx, arg)?;
     let prefix = op == "lookupPrefix";
     let default = op == "isDefaultNamespace";

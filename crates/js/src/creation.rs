@@ -153,14 +153,13 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     document::install(ctx, global)?;
     let install = ctx.new_native_fn(
         "__installFactories",
-        2,
+        1,
         Rc::new(|ctx, _, args| {
-            let [replace, lookup] = args else {
+            let [lookup] = args else {
                 return Err(ctx.make_error("TypeError", "Missing document factory state"));
             };
             let g = ctx.global_this();
             ctx.set_realm_value_for_host(&g, "browser.attributeKey", lookup.clone());
-            ctx.set_realm_value_for_host(&g, "browser.replaceData", replace.clone());
             Ok(Value::Undefined)
         }),
     );

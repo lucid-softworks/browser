@@ -363,6 +363,7 @@ mod encoding;
 mod indexeddb;
 mod interfaces;
 mod modules;
+mod mutations;
 mod navigation;
 mod node_properties;
 mod primitives;
@@ -5859,6 +5860,34 @@ mod tests {
         assert_eq!(
             out.value.as_deref(),
             Some("17|22|0|25|4|200|10|42|22|0|4|90|5|1|InvalidStateError|TypeError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn native_mutations_preserve_ranges_and_fragment_order() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+          const root=document.createElement('div'), f=document.createDocumentFragment();
+          const t=document.createTextNode("a😀bc"), r=document.createRange();
+          f.append("x",t);root.appendChild(f);
+          r.setStart(t,4);r.setEnd(t,5);
+          const tail=t.splitText(3);
+          let log=[f.childNodes.length,tail.data,r.startContainer===tail,r.startOffset];
+          root.normalize();
+          log.push(root.textContent,r.startContainer===root.firstChild,r.startOffset);
+          root.firstChild.replaceData(1,3,'z');
+          log.push(root.textContent,r.startOffset);
+          try { root.firstChild.substringData(-1,1) } catch(e) { log.push(e.name) }
+          root.insertAdjacentHTML("afterbegin","<b>1</b><i>2</i>");
+          root.lastChild.before(root.children[1],root.children[0]);
+          log.push(root.textContent);log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("0|bc|true|1|xa😀bc|true|5|xzbc|3|IndexSizeError|21xzbc"),
             "{out:?}"
         );
     }

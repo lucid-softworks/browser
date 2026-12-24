@@ -621,22 +621,9 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             let frag = ctx.member_get(&interfaces.global, "DocumentFragment")?;
             let frag = ctx.member_get(&frag, "prototype")?;
             collections::queries::install_methods(ctx, &frag, 11)?;
-            for (group, targets) in [
-                ("__nodeMethods", &["Node"][..]),
-                ("__characterMethods", &["CharacterData"]),
-                ("__textMethods", &["Text"]),
-                ("__parentMethods", &["Element", "DocumentFragment"]),
-                (
-                    "__childMethods",
-                    &["Element", "CharacterData", "DocumentType"],
-                ),
-                ("__elementMethods", &["Element"]),
-            ] {
-                let methods = ctx.member_get(&interfaces.global, group)?;
-                for target in targets {
-                    interfaces.methods(ctx, target, &methods)?;
-                }
-            }
+            mutations::install(ctx)?;
+            let methods = ctx.member_get(&interfaces.global, "__elementMethods")?;
+            interfaces.methods(ctx, "Element", &methods)?;
             let Some(tables) = args.first() else {
                 return Err(ctx.make_error("TypeError", "Missing DOM methods"));
             };

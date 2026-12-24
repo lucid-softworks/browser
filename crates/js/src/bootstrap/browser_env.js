@@ -7314,50 +7314,6 @@
   }
   installNavigationGetters(NodeCtor.prototype,
     ["firstChild", "lastChild", "nextSibling", "previousSibling", "parentNode", "childNodes"]);
-  (function (proto) {
-    function nodeArg(value, method) {
-      if (!value || typeof value.nodeType !== "number") {
-        throw new TypeError("Failed to execute '" + method + "': parameter is not of type 'Node'.");
-      }
-    }
-    function own(self, name, args, fallback) {
-      var descriptor = Object.getOwnPropertyDescriptor(self, name);
-      if (descriptor && typeof descriptor.value === "function" && descriptor.value !== proto[name]) {
-        return descriptor.value.apply(self, args);
-      }
-      return fallback();
-    }
-    // Ordinary elements and fragments inherit the insertion methods so a
-    // prototype wrapper can observe the call and delegate to the original.
-    // Template contents and document facades have their own backing stores.
-    function insertionParent(self) {
-      var id = self && self.__node;
-      if (typeof id !== "number" || self.__templateSource !== undefined) { return -1; }
-      var type = __nodeType(id);
-      return type === 1 || type === 11 ? id : -1;
-    }
-    def(proto, "insertBefore", function (node, child) {
-      if (arguments.length < 2) { throw new TypeError("Failed to execute 'insertBefore': 2 arguments required."); }
-      var id = insertionParent(this);
-      if (id >= 0) { return globalThis.__insertDomBefore(id, node, child); }
-      nodeArg(node, "insertBefore");
-      if (child !== null && child !== undefined) { nodeArg(child, "insertBefore"); }
-      var self = this, args = arguments;
-      return own(self, "insertBefore", args, function () {
-        throw new globalThis.DOMException("This node type cannot contain children.", "HierarchyRequestError");
-      });
-    });
-    def(proto, "appendChild", function (node) {
-      var id = insertionParent(this);
-      if (id >= 0) {
-        return globalThis.__appendDomChild(id, node);
-      }
-      nodeArg(node, "appendChild"); var self = this, args = arguments;
-      return own(self, "appendChild", args, function () {
-        throw new globalThis.DOMException("This node type cannot contain children.", "HierarchyRequestError");
-      });
-    });
-  })(NodeCtor.prototype);
   def(globalThis, "EventTarget", function EventTarget() { installEvents(this); });
   var EventTargetCtor = defClass("EventTarget");
   Object.setPrototypeOf(NodeCtor.prototype, EventTargetCtor.prototype);
@@ -7572,11 +7528,6 @@
     partial: __partialMethods
   });
   delete globalThis.__installHtmlInterfaces;
-  delete globalThis.__nodeMethods;
-  delete globalThis.__characterMethods;
-  delete globalThis.__textMethods;
-  delete globalThis.__parentMethods;
-  delete globalThis.__childMethods;
   delete globalThis.__elementMethods;
 
   defClass("MathMLElement", ElementCtor);
