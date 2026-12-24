@@ -8,7 +8,7 @@ use std::collections::HashMap;
 /// Lay out the grid items of `boxx`. Resolves `grid-template-columns`/`rows` into pixel tracks,
 /// places items row-major into cells (honoring explicit `grid-column`/`grid-row` start lines and
 /// spans where parsed), applies gaps, and positions each item's content within its cell.
-/// Unsupported: named areas, auto-flow `dense`, implicit-track sizing beyond an equal share.
+/// Unsupported: auto-flow `dense`, implicit-track sizing beyond an equal share.
 pub(crate) fn layout_grid(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -38,16 +38,22 @@ pub(crate) fn layout_grid(
             items.len(),
         )
     };
+    if let Some(areas) = &cs.grid_areas {
+        col_tracks.resize(col_tracks.len().max(areas.columns), style::TrackSize::Auto);
+    }
     let explicit_cols = col_tracks.len().max(1);
     let mut num_cols = explicit_cols;
 
     // Determine number of rows: explicit rows, else enough to fit all items row-major.
-    let explicit_rows = expand_auto_repeat_tracks(
+    let mut explicit_rows = expand_auto_repeat_tracks(
         &cs.grid_template_rows,
         content.height,
         cs.row_gap,
         items.len(),
     );
+    if let Some(areas) = &cs.grid_areas {
+        explicit_rows.resize(explicit_rows.len().max(areas.rows), style::TrackSize::Auto);
+    }
     let num_rows = if !explicit_rows.is_empty() {
         explicit_rows.len()
     } else {

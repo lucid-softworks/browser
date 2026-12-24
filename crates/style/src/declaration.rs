@@ -839,10 +839,93 @@ pub(crate) fn parse_track_list(val: &str) -> Vec<TrackSize> {
     out
 }
 
+/// Parse quoted grid rows, retaining the track following each row. An area
+/// must fill its bounding rectangle and all rows must have the same width.
+fn template_areas(mut input: &str, allow_sizes: bool) -> Option<(GridAreas, Vec<TrackSize>)> {
+    let mut bounds = std::collections::HashMap::new();
+    let mut tracks = Vec::new();
+    let mut columns = 0;
+    while !input.trim_start().is_empty() {
+        input = input.trim_start();
+        let quote = input.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (cells, tail) = input[1..].split_once(quote)?;
+        let row = tracks.len();
+        if row >= MAX_GRID_TRACKS {
+            return None;
+        }
+        let mut width = 0;
+        for (col, name) in cells.split_whitespace().enumerate() {
+            if col >= MAX_GRID_TRACKS {
+                return None;
+            }
+            width += 1;
+            if name.chars().all(|c| c == '.') {
+                continue;
+            }
+            if !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-') || !c.is_ascii())
+            {
+                return None;
+            }
+            let (left, _, right, bottom, count) =
+                bounds.entry(name).or_insert((col, row, col, row, 0usize));
+            *left = (*left).min(col);
+            *right = (*right).max(col);
+            *bottom = row;
+            *count += 1;
+        }
+        if width == 0 || (row != 0 && width != columns) {
+            return None;
+        }
+        columns = width;
+        let end = tail.find(['"', '\'']).unwrap_or(tail.len());
+        if !allow_sizes && !tail[..end].trim().is_empty() {
+            return None;
+        }
+        tracks.push(match tail[..end].trim() {
+            "" | "min-content" | "max-content" => TrackSize::Auto,
+            track => parse_track_size(track)?,
+        });
+        input = &tail[end..];
+    }
+    let lines = |start: usize, end: usize| GridPlacement {
+        start: Some(start as i32 + 1),
+        end: GridEnd::Line(end as i32 + 2),
+        ..Default::default()
+    };
+    if tracks.is_empty() {
+        return None;
+    }
+    let mut areas = GridAreas {
+        rows: tracks.len(),
+        columns,
+        ..Default::default()
+    };
+    for (name, (left, top, right, bottom, count)) in bounds {
+        if count != (right - left + 1) * (bottom - top + 1) {
+            return None;
+        }
+        areas
+            .placements
+            .insert(name.to_owned(), (lines(top, bottom), lines(left, right)));
+    }
+    Some((areas, tracks))
+}
+
 /// Parse a single grid track size token.
 pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     let t = tok.trim();
-    if t == "auto" {
+    // Flexible tracks already use a zero minimum in the layout solver.
+    if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
+        let (min, max) = inner.split_once(',')?;
+        if parse_length(min.trim())? == 0. {
+            let fr = max.trim().strip_suffix("fr")?.parse::<f32>().ok()?;
+            return (fr.is_finite() && fr >= 0.).then_some(TrackSize::Fr(fr));
+        }
+        return None;
+    }
+    if matches!(t, "auto" | "min-content" | "max-content") {
         return Some(TrackSize::Auto);
     }
     if let Some(fr) = t.strip_suffix("fr") {
@@ -2184,17 +2267,34 @@ pub(crate) fn apply_declaration(
 
         // --- Grid ---
         "grid-template" | "grid" => {
-            // `grid-template: <rows> / <columns>` (the `grid` shorthand reduces to this for the
-            // simple track-list form used here). We don't model the `[line-names]`/areas syntax.
             if let Some((rows, cols)) = val.split_once('/') {
-                let r = parse_track_list(rows);
                 let c = parse_track_list(cols);
+                let r = if rows.trim_start().starts_with(['"', '\'']) {
+                    let Some((areas, tracks)) = template_areas(rows, true) else {
+                        return;
+                    };
+                    if areas.columns != c.len() {
+                        return;
+                    }
+                    style.grid_areas = Some(areas.into());
+                    tracks
+                } else {
+                    style.grid_areas = None;
+                    parse_track_list(rows)
+                };
                 if !r.is_empty() {
                     style.grid_template_rows = r;
                 }
                 if !c.is_empty() {
                     style.grid_template_columns = c;
                 }
+            }
+        }
+        "grid-template-areas" => {
+            if val.trim().eq_ignore_ascii_case("none") {
+                style.grid_areas = None;
+            } else if let Some((areas, _)) = template_areas(val, false) {
+                style.grid_areas = Some(areas.into());
             }
         }
         "grid-template-columns" => {
@@ -2220,7 +2320,14 @@ pub(crate) fn apply_declaration(
         "grid-row-start" => set_grid_start(&mut style.grid_row, val),
         "grid-row-end" => set_grid_end(&mut style.grid_row, val),
         "grid-area" => {
-            if let Some((row, col)) = parse_grid_area(val) {
+            if let Some(&(row, col)) = parent
+                .grid_areas
+                .as_ref()
+                .and_then(|areas| areas.placements.get(val.trim()))
+            {
+                style.grid_row = Some(row);
+                style.grid_column = Some(col);
+            } else if let Some((row, col)) = parse_grid_area(val) {
                 style.grid_row = row;
                 style.grid_column = col;
             }
@@ -2611,5 +2718,31 @@ pub(crate) fn apply_declaration(
         }
 
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod grid_template_tests {
+    use super::*;
+
+    #[test]
+    fn quoted_rows_require_a_consistent_width_and_rectangular_areas() {
+        assert!(template_areas(r#""a a" "a .""#, false).is_none());
+        assert!(template_areas(r#""a a" "b""#, false).is_none());
+        assert!(template_areas("'missing end", false).is_none());
+        let (areas, rows) = template_areas("'a b' 30px 'a B'", true).unwrap();
+        assert_eq!(areas.columns, 2);
+        assert_eq!(rows, [TrackSize::Px(30.), TrackSize::Auto]);
+        assert_eq!(areas.placements["a"].0.end, GridEnd::Line(3));
+        assert_ne!(areas.placements["b"].0, areas.placements["B"].0);
+    }
+
+    #[test]
+    fn zero_minimum_flexible_tracks_preserve_their_weight() {
+        assert_eq!(
+            parse_track_list("20px minmax(0px, 2fr) minmax(0,1fr)"),
+            [TrackSize::Px(20.), TrackSize::Fr(2.), TrackSize::Fr(1.)]
+        );
+        assert!(parse_track_size("minmax(0,-1fr)").is_none());
     }
 }
