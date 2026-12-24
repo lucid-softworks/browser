@@ -965,6 +965,9 @@ pub(crate) fn build_box(
             let mut transformed = apply_text_transform(&collapsed, transform);
             // Keep one pending separator for inline layout. Only a following item
             // on the same line can consume it.
+            if text.starts_with(|c: char| c.is_ascii_whitespace()) {
+                transformed.insert(0, ' ');
+            }
             if text.ends_with(|c: char| c.is_ascii_whitespace()) {
                 transformed.push(' ');
             }

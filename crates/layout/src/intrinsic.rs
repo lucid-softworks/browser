@@ -169,6 +169,43 @@ pub(crate) fn intrinsic_width(
             };
             line_w += ww + sp;
         }
+        // The word list inserts spaces only between words. When a line
+        // starts with an atomic inline, the first word can also have a
+        // collapsed leading space, which line filling will charge.
+        let mut after_atomic = false;
+        for child in &boxx.children {
+            if is_out_of_flow(child, styles) {
+                continue;
+            }
+            if let BoxContent::Text(text) = &child.content {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if after_atomic && text.starts_with([' ', '\n', '\r', '\t', '\x0c']) {
+                    let s = &child.style;
+                    line_w += run_width(
+                        measurer,
+                        " ",
+                        s.font_size,
+                        s.font_weight,
+                        s.letter_spacing,
+                        s.font_family.as_deref(),
+                    );
+                }
+                break;
+            }
+            if float_of(child, styles) != style::Float::None
+                || !matches!(
+                    display_of(child, styles),
+                    style::Display::InlineBlock
+                        | style::Display::InlineFlex
+                        | style::Display::InlineGrid
+                )
+            {
+                break;
+            }
+            after_atomic = true;
+        }
         max_inline = line_w;
     }
 
