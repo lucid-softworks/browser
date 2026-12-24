@@ -182,6 +182,12 @@ pub(crate) fn set_pending_scroll(y: f32) {
 pub fn take_pending_navigation() -> Option<(String, bool)> {
     with_data(|d| d.navigation.take())
 }
+/// Let a navigation already requested by a load handler take precedence.
+pub fn queue_document_refresh(url: String) {
+    with_data(|d| {
+        d.navigation.get_or_insert((url, true));
+    });
+}
 pub(crate) fn set_pending_navigation(url: String, replace: bool) {
     with_data(|d| d.navigation = Some((url, replace)));
 }

@@ -370,6 +370,56 @@ pub fn resolve_url(base: &str, href: &str) -> Option<String> {
     }
 }
 
+/// Immediate HTTP(S) redirects only. A delayed refresh requires a timer,
+/// and a reload without a new target must not spin the host's load loop.
+pub(crate) fn immediate_refresh(doc: &dom::Document, base: &str, current: &str) -> Option<String> {
+    let mut stack = vec![doc.root()];
+    while let Some(id) = stack.pop() {
+        let node = doc.get(id);
+        if let dom::NodeData::Element(el) = &node.data {
+            if matches!(el.tag.as_str(), "template" | "noscript") {
+                continue;
+            }
+            if el.tag == "meta"
+                && el
+                    .attrs
+                    .get("http-equiv")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+            {
+                if let Some(target) = el
+                    .attrs
+                    .get("content")
+                    .and_then(|v| refresh_target(v, base))
+                {
+                    return (target != current).then_some(target);
+                }
+            }
+        }
+        stack.extend(node.children.iter().rev().copied());
+    }
+    None
+}
+
+fn refresh_target(content: &str, base: &str) -> Option<String> {
+    let (delay, rest) = content.split_once([';', ','])?;
+    let delay = delay.trim();
+    if delay.is_empty() || !delay.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let mut raw = rest.trim();
+    if let Some(value) = raw
+        .get(..3)
+        .filter(|s| s.eq_ignore_ascii_case("url"))
+        .and_then(|_| raw[3..].trim_start().strip_prefix('='))
+    {
+        raw = value.trim_start();
+    }
+    if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
+        raw = raw[1..].split(quote).next()?;
+    }
+    resolve_url(base, raw).filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+}
+
 /// Determine the page's base URL: the response's `final_url`, overridden by the `href` of the
 /// first `<base href>` element (resolved against `final_url`) if one is present.
 pub fn base_url(doc: &dom::Document, final_url: &str) -> String {
