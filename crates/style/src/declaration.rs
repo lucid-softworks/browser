@@ -919,6 +919,10 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     // Flexible tracks already use a zero minimum in the layout solver.
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = inner.split_once(',')?;
+        if min.trim() == "auto" {
+            let limit = parse_length(max.trim())?;
+            return (limit.is_finite() && limit >= 0.).then_some(TrackSize::AutoCapped(limit));
+        }
         if parse_length(min.trim())? == 0. {
             if let Some(limit) = parse_length(max.trim()) {
                 return (limit.is_finite() && limit >= 0.).then_some(TrackSize::Capped(limit));

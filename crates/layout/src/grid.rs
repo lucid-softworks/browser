@@ -185,8 +185,12 @@ pub(crate) fn layout_grid(
     // Size newly created implicit columns using the existing Auto track policy.
     col_tracks.resize(num_cols, style::TrackSize::Auto);
     // Resolve single-column contributions before sharing space with other tracks.
+    let mut minima = vec![0.; num_cols];
     for (col, track) in col_tracks.iter_mut().enumerate() {
-        if !matches!(track, style::TrackSize::MinContent) {
+        if !matches!(
+            track,
+            style::TrackSize::MinContent | style::TrackSize::AutoCapped(_)
+        ) {
             continue;
         }
         let mut width = 0f32;
@@ -202,9 +206,13 @@ pub(crate) fn layout_grid(
             };
             width = width.max(contribution + margin.left + margin.right);
         }
-        *track = style::TrackSize::Px(width);
+        if let style::TrackSize::AutoCapped(limit) = track {
+            minima[col] = width.min(*limit);
+        } else {
+            *track = style::TrackSize::Px(width);
+        }
     }
-    let col_widths = resolve_tracks(&col_tracks, content.width, cs.column_gap, num_cols);
+    let col_widths = resolve_tracks(&col_tracks, content.width, cs.column_gap, &minima);
     // Placement phase order must not change painting/source order.
     placed.sort_by_key(|p| p.idx);
 
@@ -460,8 +468,8 @@ fn expand_auto_repeat_tracks(
 }
 
 /// Resolve a track list into pixel sizes within `avail`, accounting for `gap` between tracks.
-fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, num: usize) -> Vec<f32> {
-    let total_gap = gap * (num.saturating_sub(1) as f32);
+fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f32]) -> Vec<f32> {
+    let total_gap = gap * (minima.len().saturating_sub(1) as f32);
     let space = (avail - total_gap).max(0.0);
     // Fixed (px + pct) consume space first; fr share the remainder; auto gets equal share of
     // whatever's left after fixed (treated like 1fr if any fr present, else equal split).
@@ -469,12 +477,18 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, num: usize)
     let mut fr_total = 0.0f32;
     let mut auto_count = 0usize;
     let mut caps = Vec::new();
-    for t in tracks {
+    for (i, t) in tracks.iter().enumerate() {
         match t {
             style::TrackSize::Px(v) => fixed += v,
             style::TrackSize::Pct(p) => fixed += space * (p / 100.0),
             style::TrackSize::Fr(f) => fr_total += f,
             style::TrackSize::Capped(limit) => caps.push(*limit),
+            style::TrackSize::AutoCapped(limit) => {
+                // Reserve the automatic minimum before distributing growth.
+                let base = minima[i].min(*limit);
+                fixed += base;
+                caps.push(*limit - base);
+            }
             style::TrackSize::MinContent => unreachable!("resolved during placement"),
             style::TrackSize::Auto => auto_count += 1,
             style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => {}
@@ -504,8 +518,10 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, num: usize)
     };
     tracks
         .iter()
-        .map(|t| match t {
+        .enumerate()
+        .map(|(i, t)| match t {
             style::TrackSize::Px(v) => *v,
+            style::TrackSize::AutoCapped(limit) => (minima[i] + share).min(*limit),
             style::TrackSize::Pct(p) => space * (p / 100.0),
             style::TrackSize::Fr(f) => fr_unit * f,
             style::TrackSize::Capped(limit) => share.min(*limit),
@@ -586,7 +602,7 @@ pub(crate) fn resolve_row_heights(
         let mut total = 0.;
         for (track, size) in rows.iter().zip(sizes.iter()) {
             deficit -= match track {
-                Px(px) | Capped(px) => *px,
+                Px(px) | Capped(px) | AutoCapped(px) => *px,
                 Pct(p) => track_space.map_or(*size, |space| space * p / 100.),
                 _ => *size,
             };
@@ -610,7 +626,7 @@ pub(crate) fn resolve_row_heights(
                 other => *other,
             })
             .collect();
-        resolve_tracks(&measured, ch, gap, num)
+        resolve_tracks(&measured, ch, gap, &content_rows)
     } else {
         // No container height: px/pct(→0) fixed, fr→content estimate, auto→content estimate.
         tracks
@@ -620,7 +636,7 @@ pub(crate) fn resolve_row_heights(
                 style::TrackSize::Px(v) => *v,
                 style::TrackSize::Pct(_) => content_rows[i],
                 style::TrackSize::Fr(_) => content_rows[i],
-                style::TrackSize::Capped(limit) => *limit,
+                style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => *limit,
                 style::TrackSize::Auto | style::TrackSize::MinContent => content_rows[i],
                 style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
             })
@@ -751,12 +767,26 @@ pub(crate) fn abspos_grid_containing_block(
 #[cfg(test)]
 mod track_tests {
     use super::resolve_tracks;
-    use style::TrackSize::{Capped, Fr};
+    use style::TrackSize::{AutoCapped, Capped, Fr};
+
+    #[test]
+    fn capped_tracks_start_at_their_automatic_minimum() {
+        let tracks = [AutoCapped(200.), Capped(200.), Fr(1.)];
+        let minima = [80., 0., 0.];
+        assert_eq!(resolve_tracks(&tracks, 120., 0., &minima), [100., 20., 0.]);
+        assert_eq!(resolve_tracks(&tracks, 60., 0., &minima), [80., 0., 0.]);
+    }
 
     #[test]
     fn smaller_caps_free_space_for_larger_tracks_before_fractional_growth() {
         let tracks = [Capped(300.), Capped(50.), Fr(1.)];
-        assert_eq!(resolve_tracks(&tracks, 270., 10., 3), [200., 50., 0.]);
-        assert_eq!(resolve_tracks(&tracks, 420., 10., 3), [300., 50., 50.]);
+        assert_eq!(
+            resolve_tracks(&tracks, 270., 10., &[0.; 3]),
+            [200., 50., 0.]
+        );
+        assert_eq!(
+            resolve_tracks(&tracks, 420., 10., &[0.; 3]),
+            [300., 50., 50.]
+        );
     }
 }

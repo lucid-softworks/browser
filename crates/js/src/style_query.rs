@@ -638,7 +638,7 @@ fn resolved_grid_tracks(
             style::TrackSize::Px(value) => fixed += value,
             style::TrackSize::Pct(percent) => fixed += track_space * (percent / 100.0),
             style::TrackSize::Fr(fraction) => fr_total += fraction,
-            style::TrackSize::Capped(limit) => fixed += limit,
+            style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => fixed += limit,
             style::TrackSize::MinContent | style::TrackSize::Auto => auto_count += 1,
             style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => {}
         }
@@ -661,7 +661,7 @@ fn resolved_grid_tracks(
                 style::TrackSize::Px(value) => *value,
                 style::TrackSize::Pct(percent) => track_space * (percent / 100.0),
                 style::TrackSize::Fr(fraction) => fr_size * fraction,
-                style::TrackSize::Capped(limit) => *limit,
+                style::TrackSize::Capped(limit) | style::TrackSize::AutoCapped(limit) => *limit,
                 style::TrackSize::MinContent | style::TrackSize::Auto => auto_size,
                 style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
             };

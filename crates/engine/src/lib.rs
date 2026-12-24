@@ -2023,6 +2023,28 @@ mod tests {
     }
 
     #[test]
+    fn automatic_minimum_keeps_the_center_grid_track() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0;display:grid;--cap:55vw;column-gap:16px;
+                grid-template-columns:minmax(0,1fr) minmax(auto,var(--cap)) minmax(0,1fr)}
+            main {grid-column:2}
+            </style><body><main id="middle">Search</main></body>"#,
+            "browser_grid_auto_cap.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.body).gridTemplateColumns"),
+            "272px 704px 272px"
+        );
+        assert_eq!(e.console_eval("middle.getBoundingClientRect().left"), "288");
+        e.set_viewport(800, 600, 1.0);
+        e.render();
+        assert_eq!(e.console_eval("middle.getBoundingClientRect().left"), "180");
+    }
+
+    #[test]
     fn capped_grid_columns_reserve_min_content_before_expanding() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
