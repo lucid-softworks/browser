@@ -897,6 +897,26 @@ mod tests {
     }
 
     #[test]
+    fn single_flex_line_aligns_inside_a_constrained_auto_height() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            button {display:inline-flex;align-items:center;justify-content:space-between;
+                min-height:54px;box-sizing:border-box;border:1px solid;padding:0 20px;width:342px;line-height:26px}
+            span {display:block;width:20px;height:20px}
+            section {display:flex;align-items:center;min-height:60px;border:2px solid;padding:4px;margin:10px}
+            </style><button>All makes<span></span></button><section><span></span></section>"#,
+            "browser_flex_min_height_alignment.html",
+            480,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('span'),n=>n.getBoundingClientRect().top-n.parentElement.getBoundingClientRect().top).join()"),
+            "17,26"
+        );
+    }
+
+    #[test]
     fn positioned_flex_uses_height_resolved_from_insets_for_alignment() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
