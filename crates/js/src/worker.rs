@@ -147,7 +147,9 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
     );
     register_host_state(scope, &ctx_global.global, state);
     let initialized = with_realm(scope, &ctx_global, move |cscope| {
-        install_browser_environment(cscope, &script_url);
+        if install_browser_environment(cscope, &script_url).is_err() {
+            return false;
+        }
         let g = cscope.global_this();
         let _ = cscope.member_set(&g, "__workerId", Value::Num(id as f64));
         let script_url_value = js_str(cscope, &script_url);
@@ -349,7 +351,7 @@ mod retirement_tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
         );
-        install_browser_environment(ctx, "https://example.test/");
+        install_browser_environment(ctx, "https://example.test/").unwrap();
         let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
         set_page_context(ctx, page);
         for _ in 0..6 {
@@ -382,7 +384,7 @@ mod retirement_tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
         );
-        install_browser_environment(ctx, "https://example.test/");
+        install_browser_environment(ctx, "https://example.test/").unwrap();
         let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
         set_page_context(ctx, page);
         let setup = eval_source(

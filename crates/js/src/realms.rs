@@ -172,7 +172,7 @@ mod retirement_tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
         );
-        install_browser_environment(ctx, "https://example.test/");
+        install_browser_environment(ctx, "https://example.test/").unwrap();
         engine
     }
 
@@ -190,7 +190,7 @@ mod retirement_tests {
             let weak = Rc::downgrade(&state);
             register_host_state(ctx, &child.global, state);
             with_realm(ctx, &child, |ctx| {
-                install_browser_environment(ctx, "about:blank");
+                install_browser_environment(ctx, "about:blank").unwrap();
                 let result = eval_source(ctx, "function tag(s) { return s; } tag`retired template`; var cycle = new Map(); cycle.set(cycle, document); Promise.resolve(document);", "retired allocations");
                 assert!(result.error.is_none(), "{result:?}");
             })
@@ -222,7 +222,7 @@ mod retirement_tests {
         let weak = Rc::downgrade(&state);
         register_host_state(ctx, &child.global, state);
         let callback = with_realm(ctx, &child, |ctx| {
-            install_browser_environment(ctx, "about:blank");
+            install_browser_environment(ctx, "about:blank").unwrap();
             eval_value(ctx, "(function(){ return document.body.textContent; })")
                 .unwrap_or_else(|_| panic!("child function"))
         })

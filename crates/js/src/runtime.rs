@@ -117,7 +117,21 @@ pub fn run_with_dom(
                 let mut engine = controlled_engine(&execution);
                 let scope = engine.ctx();
                 install_host_state(scope, HostState::new(Rc::clone(&shared)));
-                install_browser_environment(scope, &url);
+                if let Err(reason) = install_browser_environment(scope, &url) {
+                    let error = if execution.is_cancelled() {
+                        crate::execution::EXECUTION_STOPPED
+                    } else {
+                        reason
+                    };
+                    let _ = tx.send((
+                        shared.borrow().clone(),
+                        vec![EvalOutput {
+                            error: Some(error.to_string()),
+                            ..EvalOutput::default()
+                        }],
+                    ));
+                    return;
+                }
                 let page_realm = crate::realms::Realm::current(scope)
                     .unwrap_or_else(|_| panic!("page realm must be available"));
                 crate::set_page_context(scope, page_realm);
