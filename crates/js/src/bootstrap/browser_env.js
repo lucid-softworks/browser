@@ -8092,7 +8092,7 @@
     });
     def(globalThis.IntersectionObserver.prototype, "observe", function (el) {
       var id = (el && typeof el.__node === "number") ? el.__node : -1;
-      if (id >= 0 && globalThis.__io[this._oid]) { globalThis.__io[this._oid].targets[id] = true; }
+      if (id >= 0 && globalThis.__io[this._oid]) { globalThis.__io[this._oid].targets[id] ||= true; }
     });
     def(globalThis.IntersectionObserver.prototype, "unobserve", function (el) {
       var id = (el && typeof el.__node === "number") ? el.__node : -1;
@@ -8122,6 +8122,36 @@
       if (globalThis.__ro[this._oid]) { globalThis.__ro[this._oid].targets = {}; }
     });
   }
+
+  // Child realms own their observers. Use their local viewport and CSS-pixel
+  // rectangles, and notify only on initial observation or threshold crossings.
+  def(globalThis, "__frameIntersections", function () {
+    var entries = [], w = innerWidth, h = innerHeight;
+    for (var key in __io) {
+      var io = __io[key];
+      for (var id in io.targets) {
+        var el = __nodeWrap(Number(id));
+        if (!el) { continue; }
+        var b = el.getBoundingClientRect();
+        var x = Math.max(0, b.left), y = Math.max(0, b.top);
+        var iw = Math.max(0, Math.min(w, b.right) - x);
+        var ih = Math.max(0, Math.min(h, b.bottom) - y);
+        var visible = iw > 0 && ih > 0 && el.isConnected;
+        var ratio = visible ? iw * ih / (b.width * b.height) : 0;
+        var level = 0;
+        for (var t of io.observer.thresholds) { if (ratio >= t) { level++; } }
+        var last = io.targets[id];
+        if (last.visible === visible && last.level === level) { continue; }
+        io.targets[id] = { visible: visible, level: level };
+        entries.push({kind:"io", observerId:Number(key), nodeId:Number(id),
+          x:b.x, y:b.y, width:b.width, height:b.height, ix:x, iy:y, iw:iw, ih:ih,
+          isIntersecting:visible, intersectionRatio:ratio, rootW:w, rootH:h});
+      }
+    }
+    if (!entries.length) { return false; }
+    __deliverObservations(entries);
+    return true;
+  });
 
   // Native-readable list of IO/RO targets the engine should compute geometry for.
   def(globalThis, "__observedTargets", function () {

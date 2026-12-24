@@ -186,6 +186,8 @@ struct HostState {
     /// the `__naturalSize` primitive backing `img.naturalWidth` / `img.naturalHeight`. Empty until
     /// the first push; a missing/broken image has no entry (reports 0).
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
+    /// Child-frame image completions queued for the next event-loop turn.
+    frame_image_loads: RefCell<Vec<usize>>,
     /// Rasterized RGBA pixels of each `<canvas>` (and decoded `<img>`), keyed by node id, pushed by
     /// the engine after it rasterizes the display lists. `(width, height, rgba8)` — straight-alpha,
     /// row-major, 4 bytes/pixel. Backs `ctx.getImageData` and `ctx.drawImage` sizing checks. Empty
@@ -297,6 +299,7 @@ impl HostState {
             grid_tracks: RefCell::default(),
             used_margins: RefCell::new(HashMap::new()),
             image_natural: RefCell::new(HashMap::new()),
+            frame_image_loads: RefCell::default(),
             canvas_pixels: RefCell::new(HashMap::new()),
             viewport_scroll_y: Cell::new(0.0),
             doc_height: Cell::new(0.0),

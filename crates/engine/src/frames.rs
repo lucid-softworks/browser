@@ -37,6 +37,20 @@ impl Engine {
         for frame in self.frame_renderers.values() {
             out.push(js::FramePixels {
                 generation: frame.generation,
+                images: match &frame.engine.state {
+                    LoadState::Loaded {
+                        doc: Some(doc),
+                        images,
+                        ..
+                    } => images
+                        .iter()
+                        .filter_map(|(&id, image)| {
+                            matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag=="img")
+                                .then_some((id.0, image.w as f32, image.h as f32))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 canvases: frame
                     .engine
                     .canvas_bitmaps
@@ -230,6 +244,57 @@ mod tests {
             "255,0,0,255"
         );
     }
+    #[test]
+    fn iframe_lazy_image_loads_once_after_intersection() {
+        let child = r#"<body style="margin:0;background:red">
+            <img id="photo" width="10" height="10">
+            <script>
+            let count = 0;
+            const img = document.querySelector('#photo');
+            img.addEventListener('load', () => {
+                document.body.style.background = ++count === 1 && img.naturalWidth === 1 ? 'lime' : 'blue';
+            });
+            new IntersectionObserver(([entry]) => {
+                if (entry.isIntersecting) img.src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+            }).observe(img);
+            </script>"#;
+        let mut e = page(&format!(
+            r#"<body style='margin:0'><iframe style='width:80px;height:60px;border:0' srcdoc="{}"></iframe>"#,
+            escape(child)
+        ));
+        for _ in 0..4 {
+            e.render();
+            e.tick();
+        }
+        assert_eq!(pixel(e.render(), 30, 30), [0, 255, 0]);
+    }
+
+    #[test]
+    fn iframe_observes_visibility_changes_in_its_own_viewport() {
+        let child = r#"<body style="margin:0;background:red">
+            <div id="target" style="position:absolute;top:70px;width:20px;height:10px"></div>
+            <script>
+            let calls = 0;
+            new IntersectionObserver(entries => {
+                const e = entries[0];
+                document.body.style.background = ++calls === 1 && !e.isIntersecting ? "blue" :
+                    calls === 2 && e.intersectionRatio === 1 ? "lime" : "red";
+            }).observe(document.querySelector('#target'));
+            </script>"#;
+        let mut e = page(&format!(
+            r#"<body style='margin:0'><iframe id=f style='width:80px;height:60px;border:0' srcdoc="{}"></iframe>"#,
+            escape(child)
+        ));
+        e.render();
+        e.tick();
+        assert_eq!(pixel(e.render(), 30, 30), [0, 0, 255]);
+        e.console_eval("f.contentDocument.querySelector('#target').style.top='5px'");
+        e.tick();
+        assert_eq!(pixel(e.render(), 30, 30), [0, 255, 0]);
+        e.tick();
+        assert_eq!(pixel(e.render(), 30, 30), [0, 255, 0]);
+    }
+
     #[test]
     fn iframe_tasks_have_paint_opportunities_between_them() {
         let mut e = page(
