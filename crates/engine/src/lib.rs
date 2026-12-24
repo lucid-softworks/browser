@@ -2021,6 +2021,21 @@ mod tests {
     }
 
     #[test]
+    fn center_element_centers_controls_across_the_containing_block() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            input {width:100px;box-sizing:border-box}
+            </style><body><center id="row"><input type="submit" id="go" value="Search"></center>
+            <center id="override" style="display:inline">more</center></body>"#,
+            "browser_center_row.html",
+            600,
+            300,
+        );
+        assert_eq!(e.console_eval("[row.getBoundingClientRect().width,go.getBoundingClientRect().x,getComputedStyle(override).display].join()"),"600,250,inline");
+    }
+
+    #[test]
     fn named_grid_areas_place_content_in_the_flexible_column() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
