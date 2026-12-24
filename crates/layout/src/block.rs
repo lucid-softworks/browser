@@ -144,6 +144,20 @@ pub(crate) fn collapse_block_edges(
     let d = &mut parent.dimensions;
     if d.border.top == 0. && d.padding.top == 0. {
         if let Some(child) = parent.children.iter_mut().find(in_flow).filter(adjoining) {
+            // On a leading empty block both margins adjoin the parent edge.
+            // Leaving its bottom margin in flow would charge the same gap twice.
+            if child.dimensions.margin.top >= 0.
+                && margin_collapses_through(child)
+                && style_of(child, styles).is_some_and(|s| {
+                    s.display == style::Display::Block
+                        && s.height.unwrap_or(0.) == 0.
+                        && s.height_pct.is_none()
+                        && s.min_height.is_none()
+                        && s.aspect_ratio.is_none()
+                })
+            {
+                fold(&mut d.margin.top, &mut child.dimensions.margin.bottom);
+            }
             fold(&mut d.margin.top, &mut child.dimensions.margin.top);
         }
     }
