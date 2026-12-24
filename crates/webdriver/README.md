@@ -1,6 +1,6 @@
 # webdriver
 
-A **W3C WebDriver** server for our from-scratch browser engine. It is a thin protocol adapter:
+A **W3C WebDriver** server for Untitled Browser. It is a thin protocol adapter:
 it speaks the WebDriver HTTP/JSON wire protocol and drives one [`engine::Engine`] per session. It
 runs **headless** (no window) and is intended as the basis for driving WPT's `wptrunner` and
 reftests with standard WebDriver clients.

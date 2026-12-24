@@ -664,11 +664,6 @@ mod insecure {
     }
 }
 
-/// A mainstream desktop-Safari User-Agent so sites serve us their normal content.
-const BROWSER_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
-     (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
-
 /// Maximum response body we will buffer. Deliberately well above 4 GiB: a tab is just heap
 /// in our single 64-bit process (we don't cap tabs at 4 GiB the way Chrome's V8-isolate /
 /// pointer-compression model effectively does), so the only ceiling is the machine's
@@ -1265,9 +1260,6 @@ fn request_streaming_inner(
     };
     let has_cookie_header = !cookie_header.is_empty();
 
-    // Present a mainstream browser User-Agent. Many sites (Google, etc.) serve a stripped
-    // or blocked page to unknown clients like ureq's default UA, so we look like a browser.
-    //
     // Retry policy is asymmetric, because retry cost differs hugely by failure type:
     //   * A non-2xx STATUS (403/429/5xx) comes back fast, so retrying with backoff is cheap and
     //     worthwhile — CDNs use 403/429 for bot/rate limiting and a 200+ module burst trips it.
@@ -1292,7 +1284,7 @@ fn request_streaming_inner(
             // hang the engine. Kept modest so a dead sub-resource fails fast.
             .timeout(std::time::Duration::from_secs(8));
         if !has("User-Agent") {
-            req = req.set("User-Agent", BROWSER_USER_AGENT);
+            req = req.set("User-Agent", browser_identity::user_agent());
         }
         if !has("Accept") {
             req = req.set(
@@ -1556,6 +1548,7 @@ fn cache_path(url: &str) -> Option<std::path::PathBuf> {
     // produces fresh filenames — older body-only entries are simply never looked up again, rather
     // than read and misinterpreted (which would resurrect the requested-URL-as-final_url bug).
     CACHE_MAGIC.hash(&mut h);
+    browser_identity::user_agent().hash(&mut h);
     url.hash(&mut h);
     Some(dir.join(format!("{:016x}", h.finish())))
 }
@@ -1805,7 +1798,13 @@ fn ws_connect(
     let _ = stream.set_write_timeout(Some(WS_CONNECT_TIMEOUT));
 
     // tungstenite upgrades to TLS itself for `wss://` (rustls + webpki roots).
-    match tungstenite::client_tls(url, stream) {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    request.headers_mut().insert(
+        tungstenite::http::header::USER_AGENT,
+        tungstenite::http::HeaderValue::from_static(browser_identity::user_agent()),
+    );
+    match tungstenite::client_tls(request, stream) {
         Ok((socket, _resp)) => Ok(socket),
         Err(e) => Err(format!("WebSocket handshake failed: {e}")),
     }
@@ -2139,6 +2138,37 @@ mod tests {
         assert_eq!(row.error, Some("file"));
         assert_eq!(row.status, 0);
         assert!(!row.ok);
+    }
+
+    #[test]
+    fn sends_one_user_agent_and_respects_explicit_headers() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for expected in [browser_identity::user_agent(), "Test/1"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut agents = Vec::new();
+                for line in BufReader::new(&stream).lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("user-agent") {
+                            agents.push(value.trim().to_owned());
+                        }
+                    }
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                assert_eq!(agents, [expected]);
+            }
+        });
+        fetch(&url).unwrap();
+        request("GET", &url, None, &[("uSeR-aGeNt".into(), "Test/1".into())]).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

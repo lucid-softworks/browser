@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key><string>com.lucidsoftworks.browser</string>
-    <key>CFBundleName</key><string>Browser</string>
-    <key>CFBundleDisplayName</key><string>Browser</string>
-    <key>CFBundleExecutable</key><string>Browser</string>
+    <key>CFBundleName</key><string>Untitled Browser</string>
+    <key>CFBundleDisplayName</key><string>Untitled Browser</string>
+    <key>CFBundleExecutable</key><string>Untitled Browser</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.0.0</string>
     <key>CFBundleVersion</key><string>0.0.0</string>

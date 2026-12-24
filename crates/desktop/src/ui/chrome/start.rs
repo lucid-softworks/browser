@@ -3,9 +3,9 @@ use super::{glyph, shortcuts, Browser, Chrome};
 use crate::ui::Tab;
 use rune::{col, el, icon, oklch, row, text, text_input, El, Icon, TextStyle, Tx};
 
-static COMPASS: Icon = glyph(
-    "Compass",
-    r#"<circle cx="12" cy="12" r="10.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M18 6 14 14 6 18 10 10Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M18 6 14 14 10 10Z" fill="currentColor"/>"#,
+static UNTITLED: Icon = glyph(
+    "Untitled Browser",
+    r#"<path d="M3 3h6v3H6v7a6 6 0 0 0 12 0V6h-3V3h6v10a9 9 0 0 1-18 0Z" fill="currentColor"/>"#,
 );
 static SEARCH: Icon = glyph(
     "Search",
@@ -44,10 +44,10 @@ impl Chrome {
         let brand = row()
             .items_center()
             .gap(12.0)
-            .child(icon(&COMPASS, 52.0).color(self.accent))
+            .child(icon(&UNTITLED, 44.0).color(self.accent))
             .child(
-                text("Browser")
-                    .font(TextStyle::new(36.0, 700.0))
+                text(browser_identity::NAME)
+                    .font(TextStyle::new(32.0, 700.0))
                     .color(self.ink),
             );
         let input = text_input(&tab.search, TextStyle::new(16.0, 400.0))

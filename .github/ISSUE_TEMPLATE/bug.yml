@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a crash, incorrect behavior, or regression in Browser.
+description: Report a crash, incorrect behavior, or regression in Untitled Browser.
 labels: [bug, help wanted]
 body:
   - type: markdown
@@ -11,8 +11,8 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Include the Browser version or commit, operating system, architecture, and build type.
-      placeholder: Browser 0.1.2, Linux x86-64, release build
+      description: Include the Untitled Browser version or commit, operating system, architecture, and build type.
+      placeholder: Untitled Browser 0.1.2, Linux x86-64, release build
     validations:
       required: true
   - type: textarea
