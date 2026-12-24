@@ -59,6 +59,12 @@ pub struct GridGeometry {
     pub direction: style::Direction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImageFit {
+    Cover,
+    Contain,
+}
+
 /// Everything the painter needs to draw a box, lifted out of the computed style so the
 /// painter never has to re-consult the style map.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +94,8 @@ pub struct PaintStyle {
     pub is_single_line_input: bool,
     /// Video element displaying its poster before playback.
     pub is_video_poster: bool,
+    /// Centered aspect-preserving image fit. None stretches to the content box.
+    pub image_fit: Option<ImageFit>,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
     pub is_svg: bool,
@@ -185,6 +193,7 @@ impl Default for PaintStyle {
             is_button: false,
             is_single_line_input: false,
             is_video_poster: false,
+            image_fit: None,
             is_iframe: false,
             is_svg: false,
             auto_image_ratio: None,

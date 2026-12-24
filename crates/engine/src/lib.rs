@@ -3537,6 +3537,34 @@ mod tests {
     }
 
     #[test]
+    fn positioned_image_cover_crops_to_percentage_box() {
+        let img = image::RgbaImage::from_fn(2, 4, |_, y| {
+            if y == 0 || y == 3 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 128, 0, 255])
+            }
+        });
+        let mut bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let mut url = String::from("data:image/png;base64,");
+        append_base64(&bytes, &mut url);
+        let html = format!(
+            r#"<body style="margin:0;background:white"><div style="position:relative;width:36px;min-height:36px;padding:2px"><img width="80" height="160" style="position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover" src="{url}"></div></body>"#
+        );
+        let e = load_rendered(&html, "positioned_image_cover.html", 100, 100);
+        for y in [0, 39] {
+            assert_eq!(px_at(&e, 39, y), (0, 128, 0));
+        }
+        assert_eq!(px_at(&e, 40, 10), (255, 255, 255));
+        assert_eq!(px_at(&e, 10, 40), (255, 255, 255));
+    }
+
+    #[test]
     fn data_url_png_image_decodes() {
         // Generate a 3x2 PNG, base64-encode it into a data URL, and decode it back.
         let mut img = image::RgbaImage::new(3, 2);

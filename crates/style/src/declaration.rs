@@ -2020,6 +2020,16 @@ pub(crate) fn apply_declaration(
             "inline-end" => style.clear = Clear::Right,
             _ => {}
         },
+        "object-fit" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "cover" => "cover".to_owned(),
+                "contain" => "contain".to_owned(),
+                "initial" | "unset" | "fill" => "fill".to_owned(),
+                "inherit" => parent.get_property(prop),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
         "text-overflow" => {
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "ellipsis" => "ellipsis".to_string(),

@@ -695,7 +695,12 @@ fn resolve_bg_len(l: style::BgLen, box_extent: f32) -> Option<f32> {
 }
 
 /// The rendered tile size (px) for a background image in a `box_w`×`box_h` box, per `background-size`.
-fn bg_tile_size(src: &DecodedImage, box_w: u32, box_h: u32, size: style::BgSize) -> (f32, f32) {
+pub(crate) fn bg_tile_size(
+    src: &DecodedImage,
+    box_w: u32,
+    box_h: u32,
+    size: style::BgSize,
+) -> (f32, f32) {
     let (sw, sh) = (src.w.max(1) as f32, src.h.max(1) as f32);
     let (bw, bh) = (box_w as f32, box_h as f32);
     match size {
