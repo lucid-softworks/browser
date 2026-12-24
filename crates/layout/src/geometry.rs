@@ -129,6 +129,10 @@ fn order_subtree(
             }
         }
     }
+    // Record this after lifting overlays so it reflects the final paint tree.
+    boxx.has_fixed_descendant = boxx.children.iter().any(|child| {
+        child.has_fixed_descendant || crate::position_of(child, styles) == Position::Fixed
+    });
     boxx.children.sort_by_key(|child| {
         let Some(cs) = child.node.and_then(|id| styles.get(&id)) else {
             return (1, 0);
