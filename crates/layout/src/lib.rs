@@ -3023,6 +3023,22 @@ mod tests {
     }
 
     #[test]
+    fn logical_insets_override_stale_offsets_and_resolve_at_layout() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let hero = doc.append_element(parent, "div");
+        set_attr(&mut doc, parent, "style", "width:80%;height:200px");
+        set_attr(&mut doc,hero,"style","position:relative;left:6px;inset-inline:50%;margin-left:-100px;inset-block:calc(10% + 2px) auto;height:10px");
+        let styles = style::cascade(&doc, &[]);
+        for w in [500., 750.] {
+            let tree = layout_document(&doc, &styles, w, 600., &Stub, &HashMap::new(), None);
+            let r = rect_of(&tree, hero);
+            assert_eq!(r.x, w * 0.4 - 100.);
+            assert_eq!(r.y, 22.);
+        }
+    }
+
+    #[test]
     fn relative_percentage_offset_resolves_against_containing_block() {
         // `position: relative` with a percentage offset shifts by that fraction of the containing
         // block (width for left, height for top).

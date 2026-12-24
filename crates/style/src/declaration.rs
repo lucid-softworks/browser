@@ -2606,16 +2606,31 @@ pub(crate) fn apply_declaration(
                 style.left = e.left;
             }
         }
-        "inset-block" => {
-            if let Some((a, b)) = parse_pair(val) {
-                style.top = a;
-                style.bottom = b;
+        "inset-block" | "inset-inline" => {
+            let parts = tokenize_paren_aware(val);
+            let (a, b) = match parts.as_slice() {
+                [a] => (a, a),
+                [a, b] => (a, b),
+                _ => return,
+            };
+            // Preserve percentages until layout, just like the physical longhands.
+            let first = parse_inset_value(a, style.font_size);
+            let second = parse_inset_value(b, style.font_size);
+            if (first == InsetValue::Auto && !a.eq_ignore_ascii_case("auto"))
+                || (second == InsetValue::Auto && !b.eq_ignore_ascii_case("auto"))
+            {
+                return;
             }
-        }
-        "inset-inline" => {
-            if let Some((a, b)) = parse_pair(val) {
-                style.left = a;
-                style.right = b;
+            let px = |v| match v {
+                InsetValue::Length(x) => Some(x),
+                _ => None,
+            };
+            if prop == "inset-inline" {
+                (style.left_spec, style.right_spec) = (first, second);
+                (style.left, style.right) = (px(first), px(second));
+            } else {
+                (style.top_spec, style.bottom_spec) = (first, second);
+                (style.top, style.bottom) = (px(first), px(second));
             }
         }
 
