@@ -156,11 +156,34 @@
     return out;
   }
 
+  // Keep references to schema name lists live across upgrade operations.
+  function DOMStringList() { throw new TypeError("Illegal constructor"); }
+  def(DOMStringList.prototype, "item", function (index) {
+    index = Number(index) >>> 0;
+    return index < this.length ? this[index] : null;
+  });
+  def(DOMStringList.prototype, "contains", function (name) {
+    return Array.prototype.indexOf.call(this, String(name)) >= 0;
+  });
+  def(DOMStringList.prototype, Symbol.iterator, Array.prototype.values);
+  def(DOMStringList.prototype, Symbol.toStringTag, "DOMStringList");
+  def(globalThis, "DOMStringList", DOMStringList);
+  function nameList(names, list) {
+    if (!list) list = Object.create(DOMStringList.prototype);
+    names.sort(cmpStr);
+    for (var i = names.length; i < list.length; i++) delete list[i];
+    for (var j = 0; j < names.length; j++) {
+      Object.defineProperty(list, j, { value: names[j], enumerable: true, configurable: true });
+    }
+    Object.defineProperty(list, "length", { value: names.length, configurable: true });
+    return list;
+  }
+
   // ---- transactions ------------------------------------------------------------------------
   function IDBTransaction(db, storeNames, mode) {
     evtTarget(this);
     this.db = db; this.mode = mode || "readonly"; this.error = null;
-    this.objectStoreNames = storeNames.slice().sort(cmpStr);
+    this.objectStoreNames = nameList(storeNames.slice());
     this.oncomplete = null; this.onerror = null; this.onabort = null;
     this.__data = db.__data; this.__queue = []; this.__scheduled = false;
     this.__finished = false; this.__aborted = false; this.__stores = {};
@@ -171,7 +194,7 @@
   function cmpStr(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
   def(IDBTransaction.prototype, "objectStore", function (name) {
     if (this.__finished) { throw err("InvalidStateError", "transaction finished"); }
-    if (this.objectStoreNames.indexOf(name) < 0) { throw err("NotFoundError", "no object store named " + name); }
+    if (!this.objectStoreNames.contains(name)) { throw err("NotFoundError", "no object store named " + name); }
     if (!this.__stores[name]) {
       var sd = this.__data.stores[name];
       if (!sd) { throw err("NotFoundError", "no object store named " + name); }
@@ -221,7 +244,7 @@
   function IDBObjectStore(txn, sd) {
     this.__txn = txn; this.__sd = sd;
     this.name = sd.name; this.keyPath = sd.keyPath; this.autoIncrement = sd.autoIncrement;
-    this.transaction = txn; this.indexNames = Object.keys(sd.indexes).sort(cmpStr);
+    this.transaction = txn; this.indexNames = nameList(Object.keys(sd.indexes));
   }
   def(IDBObjectStore.prototype, "__write", function (value, key, noOverwrite) {
     if (this.__txn.mode === "readonly") { throw err("ReadOnlyError", "transaction is read-only"); }
@@ -269,14 +292,14 @@
     var sd = this.__sd;
     if (sd.indexes[name]) { throw err("ConstraintError", "an index with that name already exists"); }
     sd.indexes[name] = { name: name, keyPath: keyPath, unique: !!(options && options.unique), multiEntry: !!(options && options.multiEntry) };
-    this.indexNames = Object.keys(sd.indexes).sort(cmpStr);
+    nameList(Object.keys(sd.indexes), this.indexNames);
     return new IDBIndex(this, sd.indexes[name]);
   });
   def(IDBObjectStore.prototype, "deleteIndex", function (name) {
     if (this.__txn.mode !== "versionchange") { throw err("InvalidStateError", "not in a versionchange transaction"); }
     if (!this.__sd.indexes[name]) { throw err("NotFoundError", "no index named " + name); }
     delete this.__sd.indexes[name];
-    this.indexNames = Object.keys(this.__sd.indexes).sort(cmpStr);
+    nameList(Object.keys(this.__sd.indexes), this.indexNames);
   });
   def(IDBObjectStore.prototype, "index", function (name) { var m = this.__sd.indexes[name]; if (!m) { throw err("NotFoundError", "no index named " + name); } return new IDBIndex(this, m); });
   def(IDBObjectStore.prototype, "openCursor", function (query, direction) { return openCursor(this.__txn, this.__sd, null, this, query, direction, true); });
@@ -363,7 +386,7 @@
   function IDBDatabase(name, data) {
     evtTarget(this);
     this.name = name; this.version = data.version; this.__data = data;
-    this.objectStoreNames = Object.keys(data.stores).sort(cmpStr);
+    this.objectStoreNames = nameList(Object.keys(data.stores));
     this.onversionchange = null; this.onabort = null; this.onerror = null;
     this.__closed = false; this.__upgradeTxn = null;
   }
@@ -374,15 +397,16 @@
     var keyPath = (opts && opts.keyPath !== undefined) ? opts.keyPath : null;
     var sd = { name: name, keyPath: keyPath, autoIncrement: !!(opts && opts.autoIncrement), keyGen: 1, indexes: {}, records: [] };
     data.stores[name] = sd;
-    this.objectStoreNames = Object.keys(data.stores).sort(cmpStr);
-    if (this.__upgradeTxn.objectStoreNames.indexOf(name) < 0) { this.__upgradeTxn.objectStoreNames.push(name); }
+    nameList(Object.keys(data.stores), this.objectStoreNames);
+    nameList(Object.keys(data.stores), this.__upgradeTxn.objectStoreNames);
     return new IDBObjectStore(this.__upgradeTxn, sd);
   });
   def(IDBDatabase.prototype, "deleteObjectStore", function (name) {
     if (!this.__upgradeTxn || this.__upgradeTxn.__finished) { throw err("InvalidStateError", "not in a versionchange transaction"); }
     if (!this.__data.stores[name]) { throw err("NotFoundError", "no object store named " + name); }
     delete this.__data.stores[name];
-    this.objectStoreNames = Object.keys(this.__data.stores).sort(cmpStr);
+    nameList(Object.keys(this.__data.stores), this.objectStoreNames);
+    nameList(Object.keys(this.__data.stores), this.__upgradeTxn.objectStoreNames);
   });
   def(IDBDatabase.prototype, "transaction", function (storeNames, mode) {
     if (this.__closed) { throw err("InvalidStateError", "the database connection is closed"); }

@@ -1371,6 +1371,36 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_name_lists_are_sorted_live_and_searchable() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc, vec![r#"
+            var request = indexedDB.open("lists", 1);
+            request.onupgradeneeded = function () {
+                var db = request.result, stores = db.objectStoreNames;
+                var tx = request.transaction.objectStoreNames;
+                db.createObjectStore("z");
+                var store = db.createObjectStore("a"), indexes = store.indexNames;
+                store.createIndex("name", "name");
+                console.log([stores instanceof DOMStringList,stores.contains("a"),stores.contains("A"),
+                    stores.item(0),stores[1],stores.item(2) === null,Array.from(tx).join(),
+                    indexes.contains("name")].join("|"));
+                store.deleteIndex("name");
+                db.deleteObjectStore("z");
+                console.log([stores.length,tx.contains("z"),indexes.length].join("|"));
+            };
+            request.onsuccess = function () {
+                var db = request.result;
+                console.log(db.transaction(db.objectStoreNames).objectStoreNames.item(0));
+            };
+        "#.into()], "https://example.com/");
+        let log = out[0].console.join(";");
+        assert!(
+            log.contains("true|true|false|a|z|true|a,z|true;1|false|0;a"),
+            "{log}"
+        );
+    }
+
+    #[test]
     fn indexeddb_open_store_index_cursor_roundtrip() {
         // Exercises the in-memory IndexedDB end to end: open + onupgradeneeded creates a keyPath
         // store and an index, adds rows; then a readwrite txn puts a row, and a readonly txn reads
