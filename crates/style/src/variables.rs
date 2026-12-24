@@ -52,6 +52,21 @@ pub(crate) fn element_vars(
     vars
 }
 
+/// A missing substitution invalidates the winning declaration at computed
+/// value time. For color this means inheritance, even over a UA link rule.
+pub(crate) fn resolve_declaration_value(
+    prop: &str,
+    value: &str,
+    vars: &HashMap<String, String>,
+) -> String {
+    let resolved = resolve_vars(value, vars);
+    if prop == "color" && resolved.trim().is_empty() && value.contains("var(") {
+        "unset".into()
+    } else {
+        resolved
+    }
+}
+
 /// Cyclic variables are invalid. Only a reference outside the cycle may use a fallback.
 pub(crate) fn resolve_vars(value: &str, vars: &HashMap<String, String>) -> String {
     resolve_vars_depth(value, vars, &mut Vec::new(), 0).unwrap_or_default()
