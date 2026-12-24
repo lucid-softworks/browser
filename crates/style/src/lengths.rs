@@ -443,9 +443,24 @@ pub(crate) fn set_edge(edges: &mut Edges, side: EdgeSide, val: &str, font_size: 
     }
 }
 
+/// A ch length stays unresolved until the element's font is available.
+pub(crate) fn ch_count(value: &str) -> Option<f32> {
+    let v = value.trim();
+    let (number, unit) = v.split_at_checked(v.len().checked_sub(2)?)?;
+    if !unit.eq_ignore_ascii_case("ch") {
+        return None;
+    }
+    number.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 /// Set one margin side, tracking `auto` (which resolves to 0 in the f32 — the layout resolves it).
 pub(crate) fn set_margin_side(style: &mut ComputedStyle, side: EdgeSide, idx: usize, val: &str) {
-    if val.trim().eq_ignore_ascii_case("auto") {
+    let ch = ch_count(val);
+    style.margin_ch[idx] = ch.unwrap_or(0.);
+    if ch.is_some() {
+        style.margin_auto[idx] = false;
+        set_edge(&mut style.margin, side, "0", style.font_size);
+    } else if val.trim().eq_ignore_ascii_case("auto") {
         style.margin_auto[idx] = true;
         set_edge(&mut style.margin, side, "0", style.font_size);
     } else {

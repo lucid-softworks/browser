@@ -38,7 +38,8 @@ pub(crate) fn explicit_width(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
-    style_of(boxx, styles).and_then(|cs| cs.width)
+    boxx.measured_ch_width
+        .or_else(|| style_of(boxx, styles).and_then(|cs| cs.width))
 }
 
 /// The used content width: an explicit px `width`, or a percentage `width` resolved against the
@@ -48,7 +49,8 @@ pub(crate) fn resolved_width(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     cb_width: f32,
 ) -> Option<f32> {
-    style_of(boxx, styles).and_then(|cs| cs.resolve_width(cb_width))
+    boxx.measured_ch_width
+        .or_else(|| style_of(boxx, styles).and_then(|cs| cs.resolve_width(cb_width)))
 }
 
 /// The explicit content height set on a box's node (if any).

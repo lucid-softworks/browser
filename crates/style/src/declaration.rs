@@ -2438,6 +2438,12 @@ pub(crate) fn apply_declaration(
             let (e, auto) = parse_margin_shorthand(val, style.font_size);
             style.margin = e;
             style.margin_auto = auto;
+            let mut parts = val.split_whitespace().map(|s| ch_count(s).unwrap_or(0.));
+            let t = parts.next().unwrap_or(0.);
+            let r = parts.next().unwrap_or(t);
+            let b = parts.next().unwrap_or(t);
+            let l = parts.next().unwrap_or(r);
+            style.margin_ch = [t, r, b, l];
         }
         "margin-top" => set_margin_side(style, EdgeSide::Top, 0, val),
         "margin-right" => set_margin_side(style, EdgeSide::Right, 1, val),
@@ -2561,6 +2567,7 @@ pub(crate) fn apply_declaration(
         // --- Box model: width / height ---
         "width" => {
             style.width_authored = true;
+            style.width_ch = ch_count(val).filter(|v| *v >= 0.);
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
                 style.width = None;
                 style.width_pct = Some(pct / 100.);
@@ -2664,7 +2671,9 @@ pub(crate) fn apply_declaration(
                 _ => return,
             };
             if !parts.iter().all(|v| {
-                v.eq_ignore_ascii_case("auto") || parse_length_fs(v, style.font_size).is_some()
+                v.eq_ignore_ascii_case("auto")
+                    || ch_count(v).is_some()
+                    || parse_length_fs(v, style.font_size).is_some()
             }) {
                 return;
             }

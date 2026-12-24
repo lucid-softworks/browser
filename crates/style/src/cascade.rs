@@ -880,6 +880,8 @@ pub(crate) fn compute_element_style<'a>(
         width: None,
         width_pct: None,
         width_pct_offset: 0.,
+        width_ch: None,
+        margin_ch: [0.; 4],
         aspect_ratio_set: false,
         aspect_ratio: None,
         aspect_ratio_auto: false,
@@ -1517,6 +1519,8 @@ pub(crate) fn cascade_pseudo(
     ps.width = None;
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
+    ps.width_ch = None;
+    ps.margin_ch = [0.; 4];
     ps.height = None;
     ps.height_pct = None;
     ps.height_pct_offset = 0.;
@@ -1666,6 +1670,8 @@ pub fn compute_pseudo_style(
     ps.width = None;
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
+    ps.width_ch = None;
+    ps.margin_ch = [0.; 4];
     ps.height = None;
     ps.height_pct = None;
     ps.height_pct_offset = 0.;
