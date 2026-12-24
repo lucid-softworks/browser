@@ -88,6 +88,9 @@ enum LoadState {
 struct LayoutCache {
     /// Last viewport offset sent to the script worker for these document rects, in CSS px.
     script_scroll_y: f32,
+    /// Paths to outermost viewport-fixed boxes in the cached tree.
+    fixed_paths: Vec<Vec<usize>>,
+    fixed_scroll_y: f32,
     dw: u32,
     dh: u32,
     root: layout::LayoutBox,
@@ -1037,6 +1040,37 @@ mod tests {
         assert_eq!(
             e.console_eval("action.scrollIntoView({block:'nearest'});panel.scrollTop"),
             "140"
+        );
+    }
+
+    #[test]
+    fn fixed_controls_stay_painted_and_clickable_across_viewport_scrolls() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0">
+            <div style="height:600px"></div>
+            <div style="position:fixed;top:10px;left:0;width:120px;height:50px;background:red">
+            <a id="link" href="https://example.org/" style="display:block;height:30px">Go</a></div>"#,
+            "browser_fixed_scroll_rects.html",
+            300,
+            200,
+        );
+        for scale in [1., 2.] {
+            e.set_viewport(300, 200, scale);
+            for dy in [2000., -30., 0., -2000.] {
+                e.scroll_by(dy * scale);
+                let frame = e.render();
+                let i =
+                    ((50. * scale) as usize * frame.width as usize + (80. * scale) as usize) * 4;
+                assert_eq!(&frame.pixels[i..i + 3], &[255, 0, 0]);
+                assert_eq!(e.console_eval("[link.getBoundingClientRect().top,document.elementFromPoint(10,20).id].join()"),"10,link");
+            }
+        }
+        e.scroll_by(400.);
+        e.render();
+        e.dispatch_click(20., 40.);
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/"
         );
     }
 
