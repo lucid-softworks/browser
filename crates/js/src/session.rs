@@ -885,7 +885,7 @@ pub(crate) fn session_thread_main(
                 let mut results = vec![EvalOutput::default()];
                 // Event handlers may replace the source of a later image.
                 // Recheck each revision without holding the DOM across JS.
-                let mut delivered = false;
+                let mut delivered = crate::iframe::notify_frame_images(engine.ctx());
                 for (id, rev) in pending_images.drain(..) {
                     if shared.borrow().constructed_images.get(&id) != Some(&rev) {
                         continue;

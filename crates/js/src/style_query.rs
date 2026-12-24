@@ -893,10 +893,14 @@ pub(crate) fn prim_computed_style_names(scope: &mut Ctx, args: NativeArgs, rv: &
 }
 
 fn update_image_request(state: &HostState, n: dom::NodeId, name: &str) {
-    if name == "src" && state.doc.borrow().constructed_images.contains_key(&n) {
+    if name != "src" {
+        return;
+    }
+    state.image_natural.borrow_mut().remove(&n.0);
+    state.frame_image_loads.borrow_mut().retain(|&id| id != n.0);
+    if state.doc.borrow().constructed_images.contains_key(&n) {
         let mut doc = state.doc.borrow_mut();
         Arc::make_mut(&mut doc.constructed_images).insert(n, state.dom_version.get());
-        state.image_natural.borrow_mut().remove(&n.0);
         if let Some(wrapper) = state
             .node_wrappers
             .borrow()

@@ -32,6 +32,7 @@ pub struct FrameSnapshot {
 /// Rasterized canvas pixels are returned only to the realm that owns that canvas.
 pub struct FramePixels {
     pub generation: u64,
+    pub images: Vec<(usize, f32, f32)>,
     pub canvases: Vec<(usize, u32, u32, Vec<u8>)>,
 }
 
@@ -46,6 +47,12 @@ pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
         if let Some(realm) = realm {
             let _ = with_realm(scope, &realm, move |ctx| {
                 let state = host_state(ctx);
+                let mut sizes = state.image_natural.borrow_mut();
+                for (id, w, h) in update.images {
+                    if sizes.insert(id, (w, h)).is_none() {
+                        state.frame_image_loads.borrow_mut().push(id);
+                    }
+                }
                 let mut pixels = state.canvas_pixels.borrow_mut();
                 pixels.clear();
                 for (id, w, h, rgba) in update.canvases {
@@ -824,6 +831,46 @@ pub(crate) fn begin_frame_drain(scope: &mut Ctx) {
             )
         });
     }
+}
+
+/// Deliver layout-dependent notifications once per rendering turn. Running
+/// this in the inner timer pump would repeatedly force layout before paint.
+pub(crate) fn notify_frame_images(scope: &mut Ctx) -> bool {
+    let frames = with_frames(scope, |r, _| {
+        r.borrow()
+            .iter()
+            .filter(|f| f.alive && !f.is_aux)
+            .map(|f| (f.context.clone(), f.host.clone()))
+            .collect::<Vec<_>>()
+    });
+    let mut dirty = false;
+    for (realm, host) in frames {
+        if !realm_is_active(scope, &realm) {
+            continue;
+        }
+        dirty |= with_realm(scope, &realm, move |ctx| {
+            let _host = host.enter();
+            let mut ran = false;
+            let state = host_state(ctx);
+            let ready = std::mem::take(&mut *state.frame_image_loads.borrow_mut());
+            for id in ready {
+                if state.image_natural.borrow().contains_key(&id) {
+                    eval_internal(
+                        ctx,
+                        &format!("__nodeById({id}).dispatchEvent(new Event('load'))"),
+                        "<frame-image>",
+                    );
+                    ran = true;
+                }
+            }
+            ctx.drain_microtasks_for_host();
+            ran |= inspect_string(ctx, "__frameIntersections()") == "true";
+            ctx.drain_microtasks_for_host();
+            ran
+        })
+        .unwrap_or(false);
+    }
+    dirty
 }
 
 pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
