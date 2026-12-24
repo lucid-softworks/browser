@@ -1510,6 +1510,15 @@ mod tests {
     }
 
     #[test]
+    fn lab_parses() {
+        assert_eq!(parse_color("lab(0 0 0 / 1)"), Some((0, 0, 0)));
+        assert_eq!(parse_color("lab(100 0 0 / 100%)"), Some((255, 255, 255)));
+        let (r, g, b) = parse_color("lab(50 40 30 / 0.5)").unwrap();
+        assert!(r > g && r > b, "expected warm red-ish Lab color, got {r},{g},{b}");
+        assert_eq!(parse_color("lab(0, 0, 0)"), None);
+    }
+
+    #[test]
     fn hex_alpha_drops_alpha() {
         assert_eq!(parse_color("#ff000080"), Some((255, 0, 0)));
         assert_eq!(parse_color("#f008"), Some((255, 0, 0)));

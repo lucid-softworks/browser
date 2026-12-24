@@ -1,8 +1,9 @@
 use crate::*;
 
 /// Parse a color to opaque `(r, g, b)`. Supports hex (`#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`),
-/// named colors, and the functional forms `rgb()`/`rgba()`, `hsl()`/`hsla()`, `oklch()`, and
-/// `oklab()`. Alpha is parsed but dropped (treated as opaque). Returns `None` if unrecognized.
+/// named colors, and the functional forms `rgb()`/`rgba()`, `hsl()`/`hsla()`, `oklch()`,
+/// `oklab()`, and `lab()`. Alpha is parsed but dropped (treated as opaque). Returns `None` if
+/// unrecognized.
 ///
 /// `current` supplies the value of `currentColor`; `inherited` supplies the value used for
 /// `inherit`. Keywords `transparent`/`initial` return `None` (caller treats as "no change /
@@ -211,6 +212,15 @@ pub(crate) fn parse_color_function(func: &str, inner: &str) -> Option<(u8, u8, u
             let b = parse_number(toks[2])?;
             Some(oklab_to_srgb(l, a, b))
         }
+        "lab" => {
+            if toks.len() != 3 || main.contains(',') {
+                return None;
+            }
+            let l = parse_lab_lightness(toks[0])?;
+            let a = parse_lab_axis(toks[1])?;
+            let b = parse_lab_axis(toks[2])?;
+            Some(lab_to_srgb(l, a, b))
+        }
         _ => None,
     }
 }
@@ -257,6 +267,81 @@ pub(crate) fn parse_percent_or_unit(tok: &str) -> Option<f32> {
         return p.trim().parse::<f32>().ok().map(|v| v / 100.0);
     }
     tok.trim().parse::<f32>().ok()
+}
+
+pub(crate) fn parse_lab_lightness(tok: &str) -> Option<f32> {
+    let t = tok.trim();
+    if t.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    let v = if let Some(p) = t.strip_suffix('%') {
+        p.trim().parse::<f32>().ok()?
+    } else {
+        t.parse::<f32>().ok()?
+    };
+    Some(v.clamp(0.0, 100.0))
+}
+
+pub(crate) fn parse_lab_axis(tok: &str) -> Option<f32> {
+    let t = tok.trim();
+    if t.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
+    if let Some(p) = t.strip_suffix('%') {
+        return p.trim().parse::<f32>().ok().map(|v| v * 1.25);
+    }
+    t.parse::<f32>().ok()
+}
+
+/// CIE Lab (D50: L 0..100, a, b) → sRGB 8-bit using CSS Color 4 D50→D65 Bradford adaptation
+/// and linear-sRGB matrix, clamped to `[0, 255]`.
+pub(crate) fn lab_to_srgb(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
+    const EPSILON: f32 = 216.0 / 24389.0;
+    const KAPPA: f32 = 24389.0 / 27.0;
+    const D50: [f32; 3] = [
+        0.3457 / 0.3585,
+        1.0,
+        (1.0 - 0.3457 - 0.3585) / 0.3585,
+    ];
+
+    let fy = (l + 16.0) / 116.0;
+    let fx = a / 500.0 + fy;
+    let fz = fy - b / 200.0;
+
+    let fx3 = fx * fx * fx;
+    let xr = if fx3 > EPSILON {
+        fx3
+    } else {
+        (116.0 * fx - 16.0) / KAPPA
+    };
+    let yr = if l > KAPPA * EPSILON {
+        fy * fy * fy
+    } else {
+        l / KAPPA
+    };
+    let fz3 = fz * fz * fz;
+    let zr = if fz3 > EPSILON {
+        fz3
+    } else {
+        (116.0 * fz - 16.0) / KAPPA
+    };
+
+    let x50 = xr * D50[0];
+    let y50 = yr * D50[1];
+    let z50 = zr * D50[2];
+
+    // Bradford chromatic adaptation D50 → D65.
+    let x65 = 0.955_473_45 * x50 - 0.023_098_537 * y50 + 0.063_259_31 * z50;
+    let y65 = -0.028_369_707 * x50 + 1.009_995_5 * y50 + 0.021_041_399 * z50;
+    let z65 = 0.012_314_002 * x50 - 0.020_507_696 * y50 + 1.330_366 * z50;
+
+    // CIE XYZ (D65) → linear sRGB.
+    let lr = (12831.0 / 3959.0) * x65 - (329.0 / 214.0) * y65 - (1974.0 / 3959.0) * z65;
+    let lg =
+        -(851_781.0 / 878_810.0) * x65 + (1_648_619.0 / 878_810.0) * y65 + (36_519.0 / 878_810.0) * z65;
+    let lb = (705.0 / 12_673.0) * x65 - (2585.0 / 12_673.0) * y65 + (705.0 / 667.0) * z65;
+
+    (srgb_encode(lr), srgb_encode(lg), srgb_encode(lb))
 }
 
 /// HSL (h in degrees, s/l in 0..1) → sRGB 8-bit.
