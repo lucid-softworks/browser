@@ -129,7 +129,7 @@ impl Engine {
                 rgba: frame.pixels.clone(),
             };
             if let LoadState::Loaded { images, .. } = &mut self.state {
-                images.insert(id, bitmap);
+                images.insert(id, bitmap.into());
             }
         }
         if let Some(session) = &self.session {
