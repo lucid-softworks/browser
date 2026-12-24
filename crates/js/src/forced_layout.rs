@@ -216,7 +216,9 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
                 .into_iter()
                 .map(|(id, r)| (id, (r.x, r.y, r.width, r.height))),
         );
-        state.doc_height.set(root.dimensions.border_box().height);
+        state
+            .doc_height
+            .set(layout::document_scroll_height(&root, styles));
     });
     state.rects_dom_version.set(state.dom_version.get());
 }

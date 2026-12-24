@@ -164,6 +164,35 @@ fn order_subtree(
     });
 }
 
+/// The root's normal flow height excludes absolute boxes. Include their
+/// reachable overflow without letting fixed overlays or nested scrollports
+/// extend the viewport scroll range.
+pub fn document_scroll_height(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    let mut bottom = root.dimensions.margin_box().height;
+    if !root.has_out_of_flow_descendant {
+        return bottom;
+    }
+    let mut pending = vec![(root, false)];
+    while let Some((b, inside_absolute)) = pending.pop() {
+        let positioned = match crate::style_of(b, styles).map(|s| s.position) {
+            Some(style::Position::Fixed) => continue,
+            Some(style::Position::Absolute) => true,
+            _ => inside_absolute,
+        };
+        if positioned {
+            let rect = b.dimensions.border_box();
+            bottom = bottom.max(rect.y + rect.height);
+        }
+        if !b.style.clips_overflow && (positioned || b.has_out_of_flow_descendant) {
+            pending.extend(b.children.iter().map(|child| (child, positioned)));
+        }
+    }
+    bottom
+}
+
 /// Bounding border rectangles for DOM nodes, including flattened inline ancestors.
 /// Layout emits one text box per fragment, so inline elements need the union of their
 /// descendants' fragments even though they no longer have a box in the paint tree.
