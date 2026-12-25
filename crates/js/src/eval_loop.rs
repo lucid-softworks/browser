@@ -207,11 +207,23 @@ pub(crate) struct RenderTurns;
 
 /// Evaluate in the persistent realm, capturing thrown values and console output.
 pub(crate) fn eval_source(scope: &mut Ctx, source: &str, name: &str) -> EvalOutput {
+    run_operation(scope, |ctx| {
+        let result = eval_value(ctx, source);
+        if name == "<script>" {
+            scripts::clear(ctx);
+        }
+        result
+    })
+}
+
+/// Every host operation receives the same microtask checkpoint and console
+/// capture as a script evaluated in the persistent realm.
+pub(crate) fn run_operation(
+    scope: &mut Ctx,
+    run: impl FnOnce(&mut Ctx) -> Result<Value, Value>,
+) -> EvalOutput {
     host_state(scope).console.borrow_mut().clear();
-    let result = eval_value(scope, source);
-    if name == "<script>" {
-        scripts::clear(scope);
-    }
+    let result = run(scope);
     scope.drain_microtasks_for_host();
     let (value, error) = if scope.execution_cancelled() {
         (None, Some(EXECUTION_STOPPED.to_string()))

@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::primitives::{arg_str, js_str, set_fn};
 use crate::{
-    deliver_fetch_completion, deliver_ws_event, eval_internal, eval_source, host_state,
+    deliver_fetch_completion, deliver_ws_event, eval_source, host_state,
     install_browser_environment, register_host_state, run_due_timers, with_realm, Ctx,
     FetchCompletion, HostState, NativeArgs, NativeReturn, Realm, SharedDoc, Value, ValueExt,
     WsEvent,
@@ -61,12 +61,6 @@ pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
             });
         }
     }
-}
-
-fn inspect_string(scope: &mut Ctx, source: &str) -> String {
-    crate::eval_value(scope, source)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
 }
 
 /// Snapshot visible, connected frames, including cross-origin frames (this is a browser-internal
@@ -132,14 +126,13 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             let children = snapshot_frames(scope);
             let url = state.page_url.borrow().clone();
             let styles = state.author_sheets(&state.doc.borrow());
-            let canvas_lists = inspect_string(
-                scope,
-                "JSON.stringify((globalThis.__canvasLists||function(){return []})())",
-            );
-            let element_scroll_offsets = inspect_string(
-                scope,
-                "(globalThis.__elementScrollOffsets||function(){return ''})()",
-            );
+            let canvas_lists = crate::environment::json_result(scope, "__canvasLists")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let element_scroll_offsets =
+                crate::environment::call(scope, "__elementScrollOffsets", &[])
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
             let doc = state.doc.borrow().clone();
             FrameSnapshot {
                 node_id: node as usize,
@@ -849,16 +842,21 @@ pub(crate) fn notify_frame_images(scope: &mut Ctx) -> bool {
             let ready = std::mem::take(&mut *state.frame_image_loads.borrow_mut());
             for id in ready {
                 if state.image_natural.borrow().contains_key(&id) {
-                    eval_internal(
-                        ctx,
-                        &format!("__nodeById({id}).dispatchEvent(new Event('load'))"),
-                        "<frame-image>",
-                    );
+                    if let Ok(el) =
+                        crate::environment::call(ctx, "__nodeById", &[Value::Num(id as f64)])
+                    {
+                        if let Ok(ev) = crate::environment::event(ctx, "Event", "load", &[]) {
+                            let _ = crate::environment::invoke(ctx, &el, "dispatchEvent", &[ev]);
+                        }
+                    }
                     ran = true;
                 }
             }
             ctx.drain_microtasks_for_host();
-            ran |= inspect_string(ctx, "__frameIntersections()") == "true";
+            ran |= matches!(
+                crate::environment::call(ctx, "__frameIntersections", &[]),
+                Ok(Value::Bool(true))
+            );
             ctx.drain_microtasks_for_host();
             ran
         })

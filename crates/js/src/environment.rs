@@ -12,17 +12,17 @@ type Js<T = Value> = Result<T, Value>;
 fn arg(args: &[Value], i: usize) -> &Value {
     args.get(i).unwrap_or(&Undefined)
 }
-fn global(ctx: &mut Ctx, name: &str) -> Js {
+pub(crate) fn global(ctx: &mut Ctx, name: &str) -> Js {
     ctx.member_get(&ctx.global_this(), name)
 }
-fn invoke(ctx: &mut Ctx, obj: &Value, op: &str, args: &[Value]) -> Js {
+pub(crate) fn invoke(ctx: &mut Ctx, obj: &Value, op: &str, args: &[Value]) -> Js {
     let f = ctx.member_get(obj, op)?;
     ctx.invoke(f, obj.clone(), args)
 }
-fn call(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js {
+pub(crate) fn call(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js {
     invoke(ctx, &ctx.global_this(), name, args)
 }
-fn object(ctx: &mut Ctx, fields: &[(&str, Value)]) -> Js {
+pub(crate) fn object(ctx: &mut Ctx, fields: &[(&str, Value)]) -> Js {
     let o = Value::Obj(ctx.new_object());
     for (k, v) in fields {
         ctx.member_set(&o, k, v.clone())?;
@@ -175,7 +175,7 @@ fn query(ctx: &mut Ctx, selector: &str) -> Js<Vec<Value>> {
     let list = invoke(ctx, &d, "querySelectorAll", &[Value::str(selector)])?;
     items(ctx, &list)
 }
-fn event(ctx: &mut Ctx, ctor: &str, name: &str, fields: &[(&str, Value)]) -> Js {
+pub(crate) fn event(ctx: &mut Ctx, ctor: &str, name: &str, fields: &[(&str, Value)]) -> Js {
     let c = global(ctx, ctor)?;
     let init = object(ctx, fields)?;
     ctx.construct_value(c, &[Value::str(name), init])
@@ -220,4 +220,37 @@ pub(crate) fn constructor(
     )?;
     ctx.member_set(&proto, "constructor", ctor.clone())?;
     Ok(ctor)
+}
+
+pub(crate) fn json_result(ctx: &mut Ctx, op: &str) -> Js {
+    let value = call(ctx, op, &[])?;
+    let json = global(ctx, "JSON")?;
+    invoke(ctx, &json, "stringify", &[value])
+}
+pub(crate) fn stylesheet_events(ctx: &mut Ctx, events: &[(usize, String, bool)]) -> Js {
+    let doc = global(ctx, "document")?;
+    for (id, href, ok) in events {
+        let id = Num(*id as f64);
+        let Some(n) = wrappers::node_id(ctx, &id) else {
+            continue;
+        };
+        let link = creation::document::wrap(ctx, n)?;
+        let root = ctx.member_get(&doc, "documentElement")?;
+        if !invoke(ctx, &root, "contains", std::slice::from_ref(&link))?.boolean_value(ctx)
+            || flag(ctx, &link, "disabled")?
+        {
+            continue;
+        }
+        if !matches!(activation::attr(ctx,&link,"href")?,Value::Str(v) if primitives::decode_lumen_string(&v)==*href)
+        {
+            continue;
+        }
+        if !matches!(activation::attr(ctx,&link,"rel")?,Value::Str(v) if v.split_whitespace().any(|s|s.eq_ignore_ascii_case("stylesheet")))
+        {
+            continue;
+        }
+        let e = event(ctx, "Event", if *ok { "load" } else { "error" }, &[])?;
+        invoke(ctx, &link, "dispatchEvent", &[e])?;
+    }
+    Ok(Undefined)
 }
