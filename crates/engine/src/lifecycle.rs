@@ -1185,16 +1185,21 @@ impl Engine {
 
     fn layout_snapshot(&mut self) -> Option<js::LayoutSnapshot> {
         let cache = self.layout_cache.as_mut()?;
-        let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
-        collect_node_rects(&cache.root, &self.state, &cache.styles, &mut rects);
         let inv = if self.scale > 0.0 {
             1.0 / self.scale
         } else {
             1.0
         };
-        let list: Vec<(usize, f32, f32, f32, f32)> = rects
+        let geometry = match &self.state {
+            LoadState::Loaded { doc: Some(doc), .. } => {
+                layout::client_rects(&cache.root, doc, &cache.styles, inv)
+            }
+            _ => layout::ClientRects::default(),
+        };
+        let list: Vec<(usize, f32, f32, f32, f32)> = geometry
+            .bounds
             .iter()
-            .map(|(&id, r)| (id, r.x * inv, r.y * inv, r.width * inv, r.height * inv))
+            .map(|(&id, r)| (id, r.x, r.y, r.width, r.height))
             .collect();
         // Decoded intrinsic size of each <img>, for img.naturalWidth/naturalHeight. The decoded
         // bitmap's w/h are stored in CSS px (the same values layout seeds into intrinsic_sizes).
@@ -1234,6 +1239,7 @@ impl Engine {
             _ => Vec::new(),
         };
         Some(js::LayoutSnapshot {
+            inline_fragments: geometry.fragments,
             image_requests,
             rects: list,
             applied_scroll: self

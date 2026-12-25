@@ -211,8 +211,11 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
         // Synchronous layout produces unscrolled geometry.
         state.applied_scroll.borrow_mut().clear();
         rects.clear();
+        let geometry = layout::client_rects(&root, doc, styles, 1.0);
+        *state.inline_fragments.borrow_mut() = geometry.fragments;
         rects.extend(
-            layout::node_rects(&root, doc, styles)
+            geometry
+                .bounds
                 .into_iter()
                 .map(|(id, r)| (id, (r.x, r.y, r.width, r.height))),
         );

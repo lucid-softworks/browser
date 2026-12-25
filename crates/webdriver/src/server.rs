@@ -1203,19 +1203,29 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
 }
 
 fn element_click(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let node = handle_node_js(eid)?;
-    // Read the rect center in CSS px.
-    let rect_expr = format!(
-        "(function(){{ var __n = {node}; if (!__n) return '__WD_NOELEM__'; var r = __n.getBoundingClientRect(); return JSON.stringify({{x: r.left + r.width/2, y: r.top + r.height/2}}); }})()"
-    );
+    let handle = eid
+        .parse::<usize>()
+        .map_err(|_| WdError::no_such_element())?;
     with_session(id, sessions, |s| {
-        let raw = s.engine.console_eval(&rect_expr);
-        if raw == "__WD_NOELEM__" {
-            return Err(WdError::no_such_element());
+        let _ = s.engine.render();
+        let r = s
+            .engine
+            .webdriver_first_rect(handle)
+            .ok_or_else(WdError::no_such_element)?;
+        // WebDriver's in-view center is based on the first client rectangle.
+        let left = r.x.max(0.);
+        let top = r.y.max(0.);
+        let right = (r.x + r.width).min(s.width as f32 / s.scale);
+        let bottom = (r.y + r.height).min(s.height as f32 / s.scale);
+        if left >= right || top >= bottom {
+            return Err(WdError::new(
+                400,
+                "element not interactable",
+                "Element has no visible client rectangle",
+            ));
         }
-        let v = parse(&raw).ok_or_else(|| WdError::javascript_error("bad rect"))?;
-        let cx = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-        let cy = v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32;
+        let cx = ((left + right) / 2.).floor();
+        let cy = ((top + bottom) / 2.).floor();
         // Element Click includes the pointer's down/up sequence. Controls such as
         // Closure's widgets arm on mousedown before handling the click.
         for kind in ["mousemove", "mousedown", "mouseup"] {

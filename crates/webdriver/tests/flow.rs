@@ -486,7 +486,10 @@ fn click_navigation_and_get_form_submission_preserve_history() {
 <input type="checkbox" name="unchecked">
 <select name="language"><option value="fr">French</option><option value="en" selected>English</option></select>
 <button id="submit" name="go" value="yes" style="display:block;width:200px;height:30px">Search</button>
-</form><script>
+</form>
+<div style="width:420px"><a id="wrapped" href="#news">News Releases from Berkshire<br>X</a></div>
+<script>
+document.getElementById('wrapped').addEventListener('click', function(e) {{ e.preventDefault(); window.clickedNews = true; }});
 window.navigationEvents = [];
 window.addEventListener('popstate', function() {{ navigationEvents.push('popstate'); }});
 window.addEventListener('hashchange', function() {{ navigationEvents.push('hashchange'); }});
@@ -530,6 +533,37 @@ document.getElementById('cancel').addEventListener('click', function(e) {{ e.pre
             .unwrap();
         command("POST", &format!("/element/{handle}/click"), Some("{}"));
     };
+    click("#wrapped");
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return window.clickedNews === true","args":[]}"#)
+        ),
+        Json::Bool(true),
+        "the center of the union falls outside the shorter second line"
+    );
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"var a=document.getElementById('wrapped'), r=a.getClientRects(), b=a.getBoundingClientRect(); return r.length===2 && r[0].width>r[1].width && r[0].top===b.top && r[1].bottom===b.bottom","args":[]}"#
+            )
+        ),
+        Json::Bool(true)
+    );
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"var a=document.getElementById('wrapped'); a.textContent='Short'; return a.getClientRects().length","args":[]}"#
+            )
+        ),
+        Json::Num(1.0),
+        "a synchronous layout should discard obsolete line fragments"
+    );
     click("#cancel");
     assert_eq!(command("GET", "/title", None), Json::Str("Source".into()));
     click("#filter");

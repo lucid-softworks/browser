@@ -264,10 +264,54 @@ fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
             points::rect(ctx, 0., 0., 0., 0.)
         };
     }
+    if list {
+        let state = host_state(ctx);
+        let fragments = wrappers::node_id(ctx, &raw).and_then(|id| {
+            let parts = state.inline_fragments.borrow().get(&id.0)?.clone();
+            let (x, y, _, _) = *state.layout_rects.borrow().get(&id.0)?;
+            Some((parts, x, y))
+        });
+        if let Some((parts, x, y)) = fragments {
+            // Apply the same viewport and ancestor scroll translation as __rect.
+            let dx = number(ctx, &r, "left")? - x as f64;
+            let dy = number(ctx, &r, "top")? - y as f64;
+            let mut result = Vec::with_capacity(parts.len());
+            for part in parts {
+                result.push(points::rect(
+                    ctx,
+                    part.x as f64 + dx,
+                    part.y as f64 + dy,
+                    part.width as f64,
+                    part.height as f64,
+                )?);
+            }
+            return Ok(ctx.make_array(result));
+        }
+    }
     let f = ctx.new_native_fn("toJSON", 0, Rc::new(|_, obj, _| Ok(obj)));
     ctx.member_set(&r, "toJSON", f)?;
     Ok(if list { ctx.make_array(vec![r]) } else { r })
 }
+/// Read the first client rectangle without invoking a page-provided method.
+pub(crate) fn webdriver_first_rect(ctx: &mut Ctx, handle: usize) -> Js<Option<layout::Rect>> {
+    let handles = global(ctx, "__wd_elements")?;
+    let element = ctx.member_get(&handles, &handle.to_string())?;
+    if element.as_obj().is_none() {
+        return Ok(None);
+    }
+    let list = rect(ctx, element, "getClientRects", &[])?;
+    let first = ctx.member_get(&list, "0")?;
+    if first.as_obj().is_none() {
+        return Ok(Some(layout::Rect::default()));
+    }
+    Ok(Some(layout::Rect {
+        x: number(ctx, &first, "left")? as f32,
+        y: number(ctx, &first, "top")? as f32,
+        width: number(ctx, &first, "width")? as f32,
+        height: number(ctx, &first, "height")? as f32,
+    }))
+}
+
 pub(crate) fn install(ctx: &mut Ctx, proto: &Value) -> Js<()> {
     let g = ctx.global_this();
     ctx.set_realm_resource_for_host(&g, Rc::new(Scrolled::default()));
