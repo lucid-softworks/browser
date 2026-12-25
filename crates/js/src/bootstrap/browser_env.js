@@ -6860,54 +6860,6 @@
     });
   } catch (e) {}
 
-  // --- Image / Audio / media element constructors ------------------------------------------
-  if (typeof globalThis.Image !== "function") {
-    var imageElementProto = globalThis.HTMLImageElement && globalThis.HTMLImageElement.prototype;
-    var imageStates = new WeakMap();
-    function imageError() { return new DOMException("Image decoding failed", "EncodingError"); }
-    def(globalThis, "Image", function Image(w, h) {
-      if (!new.target) throw new TypeError("Image requires new");
-      var img = document.createElement("img");
-      if (w !== undefined) img.width = w;
-      if (h !== undefined) img.height = h;
-      __registerImage(img.__node);
-      var state = { finished: 0, waiting: [] };
-      imageStates.set(img, state);
-      Object.defineProperty(img, "complete", { configurable: true, enumerable: true, get: function () {
-        return !img.getAttribute("src") || state.finished === __naturalSize(img.__node).request;
-      }});
-      def(img, "decode", function () {
-        var size = __naturalSize(img.__node);
-        if (img.complete) return size.w ? Promise.resolve() : Promise.reject(imageError());
-        return new Promise(function (resolve, reject) {
-          state.waiting.push({ request: size.request, resolve: resolve, reject: reject });
-        });
-      });
-      return img;
-    });
-    if (imageElementProto) globalThis.Image.prototype = imageElementProto;
-    def(globalThis, "__finishImage", function (id) {
-      var img = globalThis.__nodeById(id), state = imageStates.get(img);
-      if (!state) return;
-      var size = __naturalSize(id);
-      state.finished = size.request;
-      var waiting = state.waiting;
-      state.waiting = [];
-      waiting.forEach(function (job) {
-        if (job.request === size.request && size.w) job.resolve();
-        else job.reject(imageError());
-      });
-      if (img.hasAttribute("src")) img.dispatchEvent(new Event(size.w ? "load" : "error"));
-    });
-  }
-  if (typeof globalThis.Audio !== "function") {
-    def(globalThis, "Audio", function (src) {
-      this.src = src || ""; this.currentTime = 0; this.paused = true; this.volume = 1;
-      this.play = function () { return Promise.resolve(); }; this.pause = fn; this.load = fn;
-      this.canPlayType = function () { return ""; };
-      this.addEventListener = fn; this.removeEventListener = fn;
-    });
-  }
   // CSS namespace: CSS.supports (feature detection — optimistic), CSS.escape (selector escaping),
   // and no-op registerProperty. Pages reference `CSS` directly (ReferenceError otherwise).
   if (typeof globalThis.CSS === "undefined") {

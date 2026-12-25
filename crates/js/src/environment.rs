@@ -16,6 +16,7 @@ pub(super) mod form;
 pub(super) mod headers;
 mod lifecycle;
 pub(super) mod location;
+pub(super) mod media;
 pub(super) mod navigator;
 pub(super) mod network;
 pub(super) mod observers;
