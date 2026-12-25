@@ -63,7 +63,7 @@ fn usv(ctx: &mut Ctx, v: &Value) -> Js<String> {
     Ok(primitives::decode_lumen_string(&ctx.coerce_string(v)?))
 }
 
-fn parse_pairs(query: &str) -> Pairs {
+pub(super) fn parse_pairs(query: &str) -> Pairs {
     let decode = |s: &str| primitives::percent_decode_str(&s.replace('+', " "));
     query
         .strip_prefix('?')

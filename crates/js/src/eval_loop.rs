@@ -121,6 +121,11 @@ pub(crate) fn prepare_environment(
 
     environment::blob::install(host.context()).map_err(|_| "Blob")?;
     environment::clone::install(host.context()).map_err(|_| "structured clone")?;
+    environment::socket::install(host.context()).map_err(|_| "websocket")?;
+    environment::headers::install(host.context()).map_err(|_| "headers")?;
+    environment::form::install(host.context()).map_err(|_| "FormData")?;
+    environment::body::install(host.context()).map_err(|_| "fetch bodies")?;
+    environment::cache::install(host.context()).map_err(|_| "CacheStorage")?;
     environment::channel::install(host.context()).map_err(|_| "worker channels")?;
     environment::animation::install(host.context()).map_err(|_| "animation")?;
     environment::ranges::install(host.context()).map_err(|_| "ranges")?;

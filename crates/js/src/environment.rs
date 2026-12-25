@@ -5,10 +5,14 @@ use Value::{Bool, Null, Num, Undefined};
 pub(super) mod activation;
 pub(super) mod animation;
 pub(super) mod blob;
+pub(super) mod body;
+pub(super) mod cache;
 pub(super) mod canvas;
 pub(super) mod channel;
 pub(super) mod clone;
 pub(super) mod focus;
+pub(super) mod form;
+pub(super) mod headers;
 mod lifecycle;
 pub(super) mod location;
 pub(super) mod navigator;
@@ -16,6 +20,7 @@ pub(super) mod observers;
 pub(super) mod performance;
 pub(super) mod points;
 pub(super) mod ranges;
+pub(super) mod socket;
 mod viewport;
 type Js<T = Value> = Result<T, Value>;
 // A native method can be called through another window's proxy. Route
@@ -338,4 +343,11 @@ fn resolve(ctx: &mut Ctx, url: &Value, base: &Value) -> Js<Rc<str>> {
     let ctor = global(ctx, "URL")?;
     let parsed = ctx.construct_value(ctor, &[url.clone(), base.clone()])?;
     field(ctx, &parsed, "href")
+}
+fn dictionary(ctx: &mut Ctx, v: &Value) -> Js {
+    Ok(if v.boolean_value(ctx) {
+        v.clone()
+    } else {
+        ctx.new_object_with_proto(&Null)
+    })
 }

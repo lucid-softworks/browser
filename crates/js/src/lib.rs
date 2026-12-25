@@ -5703,6 +5703,32 @@ mod tests {
     }
 
     #[test]
+    fn multipart_and_cache_copies_have_independent_bodies() {
+        let (doc, _) = doc_with_body("");
+        let (_,out)=run_with_dom(doc,vec![r#"
+            (async () => {
+                const form=new FormData();
+                form.append('a','one'); form.append('a','two');
+                form.append('upload',new File(['abc'],'a.txt',{type:'text/plain'}));
+                const cache=await caches.open('forms');
+                const source=new Response(form);
+                await cache.put('/data?q=1',source);
+                await source.text();
+                const copy=await caches.match('/data?q=2',{cacheName:'forms',ignoreSearch:true});
+                const parsed=await copy.formData();
+                const f=parsed.get('upload');
+                const again=await cache.match('/data?q=1');
+                console.log([parsed.getAll('a').join(','),f.name,f.type,await f.text(),again.bodyUsed].join('|'));
+            })().catch(e=>console.log(String(e)));
+        "#.into()],"https://example.com/");
+        assert_eq!(
+            all_console(&out),
+            ["one,two|a.txt|text/plain|abc|false"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn cache_storage_put_match_keys_delete() {
         // CacheStorage/Cache: open a cache, put a Response, match it back (body intact via clone),
         // enumerate keys, then delete. Exercised on the window global (also exposed in workers).
