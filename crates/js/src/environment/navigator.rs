@@ -154,6 +154,60 @@ fn operation(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
         _ => Ok(Undefined),
     }
 }
+// Browser has no inline PDF viewer. Expose the empty legacy collections
+// so callers can still probe for a plugin or MIME type by name.
+fn plugin_collections(ctx: &mut Ctx, nav: &Value) -> Js<()> {
+    let api = wrappers::Interfaces::new(ctx)?;
+    let array = prototype(ctx, "Array")?;
+    let values = ctx.member_get(&array, "values")?;
+    for (key, class) in [("plugins", "PluginArray"), ("mimeTypes", "MimeTypeArray")] {
+        api.install(ctx, class, None, true)?;
+        let proto = prototype(ctx, class)?;
+        let list = ctx.new_object_with_proto(&proto);
+        install_iterator(ctx, &proto, values.clone())?;
+        for (method, arity) in [("length", 0), ("item", 1), ("namedItem", 1), ("refresh", 0)] {
+            if method == "refresh" && key != "plugins" {
+                continue;
+            }
+            let receiver = lumen::embed::WeakObject::new(&list);
+            let f = ctx.new_native_fn(
+                method,
+                arity,
+                Rc::new(move |ctx, obj, args| {
+                    if !receiver
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .is_some_and(|v| ctx.values_strict_equal(&obj, &v))
+                    {
+                        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                    }
+                    match method {
+                        "length" => Ok(Num(0.)),
+                        "refresh" => Ok(Undefined),
+                        _ => {
+                            let value = args.first().ok_or_else(|| {
+                                ctx.make_error("TypeError", "Expected one argument")
+                            })?;
+                            if method == "item" {
+                                ctx.coerce_number(value)?;
+                            } else {
+                                ctx.coerce_string(value)?;
+                            }
+                            Ok(Null)
+                        }
+                    }
+                }),
+            );
+            if method == "length" {
+                ctx.define_accessor_value(&proto, method, Some(f), None, true);
+            } else {
+                ctx.member_set(&proto, method, f)?;
+            }
+        }
+        ctx.member_set(nav, key, list)?;
+    }
+    Ok(())
+}
 pub(crate) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let mock = object(
         ctx,
@@ -201,11 +255,10 @@ pub(crate) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         ("hardwareConcurrency", Num(8.)),
         ("deviceMemory", Num(8.)),
         ("webdriver", Bool(false)),
-        ("plugins", ctx.make_array(vec![])),
-        ("mimeTypes", ctx.make_array(vec![])),
     ] {
         ctx.member_set(&nav, k, v)?;
     }
+    plugin_collections(ctx, &nav)?;
     let active = Value::Obj(ctx.new_object());
     for (k, sticky) in [("isActive", false), ("hasBeenActive", true)] {
         let f = ctx.new_native_fn(k, 0, Rc::new(move |ctx, _, _| activation(ctx, sticky)));
