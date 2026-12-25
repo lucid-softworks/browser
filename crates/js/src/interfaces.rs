@@ -32,7 +32,6 @@ const DOM_INTERFACES: &[&str] = &[
     "AnimationTimeline",
     "CSSStyleValue",
     "StylePropertyMap",
-    "VisualViewport",
     "Selection",
     "TextMetrics",
     "TimeRanges",

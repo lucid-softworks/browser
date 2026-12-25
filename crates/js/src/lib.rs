@@ -1264,6 +1264,53 @@ mod tests {
     }
 
     #[test]
+    fn visual_viewport_tracks_desktop_size_and_dispatches_resize() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"var vp = visualViewport, sizes = [];
+                vp.addEventListener('resize', () => sizes.push(vp.width + 'x' + vp.height));"#
+                .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        let metrics = session
+            .repl_eval(
+                "[vp instanceof VisualViewport, vp instanceof EventTarget,
+              vp.width === innerWidth, vp.height === innerHeight, vp.scale,
+              vp.pageLeft, vp.pageTop, vp.offsetLeft, vp.offsetTop].join('|')",
+            )
+            .0;
+        assert_eq!(metrics, "true|true|true|true|1|0|0|0|0");
+        session.set_viewport_scroll(80.);
+        assert_eq!(
+            session.repl_eval("vp.pageTop + ':' + vp.offsetTop").0,
+            "80:0"
+        );
+        assert_eq!(
+            session
+                .repl_eval("try { new VisualViewport() } catch (error) { error.name }")
+                .0,
+            "TypeError"
+        );
+        session.notify_viewport_changed(731, 429, 2.);
+        session.notify_viewport_changed(731, 429, 1.);
+        assert_eq!(
+            session
+                .repl_eval("[vp === window.visualViewport, ...sizes].join('|')")
+                .0,
+            "true|731x429"
+        );
+    }
+
+    #[test]
     fn parser_scripts_preserve_write_order_and_current_script() {
         let doc = html::parse("<body><script id=first></script><script id=last></script></body>");
         let first = find_by_id(&doc, doc.root(), "first").unwrap();

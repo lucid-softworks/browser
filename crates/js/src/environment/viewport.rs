@@ -226,7 +226,54 @@ fn changed(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     }
     Ok(Undefined)
 }
+const VISUAL: &str = "window.visualViewport";
+
+fn install_visual_viewport(ctx: &mut Ctx, g: &Value) -> Js<()> {
+    wrappers::Interfaces::new(ctx)?.install(ctx, "VisualViewport", Some("EventTarget"), true)?;
+    let viewport = instance(ctx, "VisualViewport")?;
+    events::handlers::target(ctx, &viewport)?;
+    ctx.set_realm_value_for_host(g, VISUAL, viewport);
+    let get = ctx.new_native_fn(
+        "get visualViewport",
+        0,
+        Rc::new(|ctx, _, _| Ok(collections::root(ctx, VISUAL))),
+    );
+    ctx.define_accessor_value(g, "visualViewport", Some(get), None, true);
+    let proto = prototype(ctx, "VisualViewport")?;
+    for key in [
+        "width",
+        "height",
+        "offsetLeft",
+        "offsetTop",
+        "pageLeft",
+        "pageTop",
+        "scale",
+    ] {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, this, _| {
+                if !ctx.values_strict_equal(&this, &collections::root(ctx, VISUAL)) {
+                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                }
+                // Desktop has no independent pinch zoom or visual viewport pan.
+                match key {
+                    "width" => global(ctx, "innerWidth"),
+                    "height" => global(ctx, "innerHeight"),
+                    "pageLeft" => global(ctx, "scrollX"),
+                    "pageTop" => global(ctx, "scrollY"),
+                    "scale" => Ok(Num(1.)),
+                    _ => Ok(Num(0.)),
+                }
+            }),
+        );
+        ctx.define_accessor_value(&proto, key, Some(get), None, true);
+    }
+    Ok(())
+}
+
 fn resize(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    let before = Viewport::current(ctx)?;
     let g = ctx.global_this();
     for (i, names) in [
         "innerWidth outerWidth",
@@ -242,11 +289,17 @@ fn resize(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
             }
         }
     }
+    let after = Viewport::current(ctx)?;
     let _ = call(ctx, "__mediaChanged", &[]);
     if let Ok(e) =
         global(ctx, "Event").and_then(|ctor| ctx.construct_value(ctor, &[Value::str("resize")]))
     {
         let _ = call(ctx, "dispatchEvent", &[e]);
+        if before.width != after.width || before.height != after.height {
+            let viewport = collections::root(ctx, VISUAL);
+            let event = event(ctx, "Event", "resize", &[])?;
+            invoke(ctx, &viewport, "dispatchEvent", &[event])?;
+        }
     }
     Ok(Undefined)
 }
@@ -277,6 +330,7 @@ fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
+    install_visual_viewport(ctx, g)?;
     for k in [
         "scrollX",
         "pageXOffset",
