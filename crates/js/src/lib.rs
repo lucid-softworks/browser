@@ -11363,6 +11363,34 @@ mod tests {
     }
 
     #[test]
+    fn mutation_errors_follow_dom_validation_order() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const p = document.createElement("p");
+            const stranger = document.createElement("div");
+            const t = document.createTextNode("");
+            const dt = document.implementation.createDocumentType("html", "", "");
+            const d = document.implementation.createHTMLDocument();
+            const a = document.createElement("a");
+            a.appendChild(p);
+            function error(f) { try { f(); } catch(e) { return e.name; } }
+            [
+              error(() => p.insertBefore(d, stranger)),
+              error(() => p.insertBefore(dt, stranger)),
+              error(() => t.replaceChild(p, stranger)),
+              error(() => p.replaceChild(a, stranger)),
+              error(() => p.replaceChild(p, stranger)),
+              error(() => p.replaceChild(dt, stranger)),
+              p.parentNode === a && !p.firstChild && !stranger.parentNode
+            ].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("NotFoundError|NotFoundError|HierarchyRequestError|HierarchyRequestError|HierarchyRequestError|NotFoundError|true"));
+    }
+
+    #[test]
     fn insert_before_throws_not_found_for_non_child_ref() {
         let out = env_eval(
             "https://example.com/",

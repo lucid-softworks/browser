@@ -113,12 +113,20 @@ pub(super) fn validate(
 ) -> Js<()> {
     let pt = ty(ctx, p);
     let nt = ty(ctx, n);
-    if !matches!(pt, 1 | 9 | 11) || nt == 9 || nt == 10 && pt != 9 {
+    // DOM pre-insert and replace both validate the parent and cycles before
+    // checking child membership. The incoming node type is checked last.
+    if !matches!(pt, 1 | 9 | 11) {
         return Err(error(ctx, "HierarchyRequestError"));
     }
     check_cycle(ctx, p, n)?;
-    if before.is_some_and(|b| parent(ctx, b) != Some(p)) {
+    if replaced
+        .or(before)
+        .is_some_and(|b| parent(ctx, b) != Some(p))
+    {
         return Err(error(ctx, "NotFoundError"));
+    }
+    if nt == 9 || nt == 10 && pt != 9 {
+        return Err(error(ctx, "HierarchyRequestError"));
     }
     if pt != 9 {
         return Ok(());
@@ -330,15 +338,13 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
         "removeChild" => Some(n),
         _ => None,
     };
-    if let Some(old) = old {
-        if parent(ctx, old) != Some(p) {
+    if op == "removeChild" {
+        if parent(ctx, n) != Some(p) {
             return Err(error(ctx, "NotFoundError"));
         }
-        if op == "removeChild" {
-            call(ctx, "__removeChild", &[number(p), number(old)])?;
-            notify(ctx, "__documentNamedInvalidate", &[])?;
-            return Ok(child.clone());
-        }
+        call(ctx, "__removeChild", &[number(p), number(n)])?;
+        notify(ctx, "__documentNamedInvalidate", &[])?;
+        return Ok(child.clone());
     }
     let before = if let Some(old) = old {
         let mut reference = next(ctx, old);
