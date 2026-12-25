@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use Value::{Bool, Null, Num, Undefined};
 type Js<T = Value> = Result<T, Value>;
 mod deferred;
+pub(super) mod files;
 pub(super) mod queries;
 
 pub(super) fn root(ctx: &Ctx, k: &str) -> Value {
@@ -175,8 +176,14 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         _ => item(ctx, &list, i),
     }
 }
-fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
+fn method(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js {
     let bag = record(ctx, &obj)?;
+    if class == "FileList" {
+        files::check(ctx, &bag)?;
+        if op == "item" && args.is_empty() {
+            return Err(ctx.make_error("TypeError", "FileList.item requires an index"));
+        }
+    }
     let arg = args.first().unwrap_or(&Undefined);
     if op == "namedItem" {
         let key = ctx.coerce_string(arg)?;
@@ -279,6 +286,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     for (class, html, factory) in [
         ("NodeList", false, "__makeNodeList"),
         ("StyleSheetList", false, ""),
+        ("FileList", false, ""),
         ("HTMLCollection", true, "__makeHTMLCollection"),
     ] {
         let ctor = api.define(ctx, class, None, true)?;
@@ -301,13 +309,13 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 ("forEach", 2)
             },
         ] {
-            if class == "StyleSheetList" && op == "forEach" {
+            if matches!(class, "StyleSheetList" | "FileList") && op == "forEach" {
                 continue;
             }
             let f = ctx.new_native_fn(
                 op,
                 n,
-                Rc::new(move |ctx, obj, args| method(ctx, obj, op, args)),
+                Rc::new(move |ctx, obj, args| method(ctx, obj, class, op, args)),
             );
             if op == "length" {
                 ctx.define_accessor_value(&p, op, Some(f), None, true);

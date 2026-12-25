@@ -968,6 +968,9 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
         if attr_names_document(e, &name) {
             state.bump_document_names();
         }
+        if name == "type" && !value.eq_ignore_ascii_case("file") {
+            state.file_lists.borrow_mut().remove(&n);
+        }
         e.attrs.insert(name.clone(), value);
     }
     state.record_mutation(MutationRec {
@@ -1003,6 +1006,9 @@ pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: Stri
     if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(n).data {
         if attr_names_document(e, &name) {
             state.bump_document_names();
+        }
+        if name == "type" {
+            state.file_lists.borrow_mut().remove(&n);
         }
         // shift_remove preserves the insertion order of the remaining attributes (swap_remove,
         // the `remove` alias on IndexMap, would not — the DOM exposes attributes in order).
