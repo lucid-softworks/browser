@@ -85,10 +85,6 @@ fn number(input: &str, float: bool) -> Option<f64> {
     (!float || n.is_finite()).then_some(n)
 }
 
-fn is(ctx: &mut Ctx, obj: &Value, key: &str, expected: &str) -> Js<bool> {
-    Ok(matches!(ctx.member_get(obj,key)?,Value::Str(s) if &*s==expected))
-}
-
 // Only the first HTML summary child of a details element gets a default
 // tab stop. Read the current arena order without materializing sibling wrappers.
 fn tab_index(ctx: &mut Ctx, id: dom::NodeId, ns: &Value) -> Value {
@@ -397,16 +393,6 @@ fn accessors(ctx: &Ctx, spec: Attr) -> (Value, Value) {
     (getter, setter)
 }
 
-fn apply(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
-    let [obj, Value::Str(tag), ..] = args else {
-        return Ok(Undefined);
-    };
-    if !is(ctx, obj, "namespaceURI", HTML)? {
-        return Ok(Undefined);
-    }
-    apply_html(ctx, obj, tag)
-}
-
 pub(super) fn apply_html(ctx: &mut Ctx, obj: &Value, tag: &str) -> Js {
     let specs = table::attributes(tag);
     if specs.is_empty() {
@@ -450,8 +436,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Js<()> {
         ctx.set_realm_value_for_host(global, key, f);
     }
     ctx.set_realm_value_for_host(global, "nonce.map", map);
-    let f = ctx.new_native_fn("__applyReflection", 2, Rc::new(apply));
-    wrappers::hidden(ctx, global, "__applyReflection", f)
+    Ok(())
 }
 
 pub(super) fn globals(ctx: &mut Ctx, element: &Value, html: &Value) -> Js<()> {

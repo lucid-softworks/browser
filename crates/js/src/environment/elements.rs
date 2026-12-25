@@ -1,6 +1,7 @@
 //! Shared element methods. Per-instance records are created only as needed.
 use super::*;
 use activation::{attr, has, tag};
+pub(crate) mod controls;
 mod internals;
 mod partial;
 fn computed(ctx: &mut Ctx, obj: &Value, k: &str) -> Js {

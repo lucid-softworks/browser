@@ -321,19 +321,5 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
 }
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let f = ctx.new_native_fn("__handleKeyInput", 6, Rc::new(handle));
-    hidden(ctx, g, "__handleKeyInput", f)?;
-    let f = ctx.new_native_fn(
-        "setTextRange",
-        4,
-        Rc::new(|ctx, _, args| {
-            range(
-                ctx,
-                arg(args, 0),
-                arg(args, 1).clone(),
-                arg(args, 2).clone(),
-                arg(args, 3),
-            )
-        }),
-    );
-    hidden(ctx, g, "__setTextRange", f)
+    hidden(ctx, g, "__handleKeyInput", f)
 }
