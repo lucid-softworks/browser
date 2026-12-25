@@ -4165,6 +4165,27 @@ mod tests {
     }
 
     #[test]
+    fn document_title_collapses_ascii_whitespace_without_changing_title_text() {
+        let raw = "\n  FFmpeg\t\r\nTools\u{000c}and\u{00a0}Libraries  ";
+        let (doc, _) = doc_with_body(raw);
+        let (_, out) = run_with_dom(
+            doc,
+            vec![
+                "document.title".to_string(),
+                "document.querySelector('title').textContent".to_string(),
+                "document.title = '  \\n\\t '; document.title".to_string(),
+            ],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("FFmpeg Tools and\u{00a0}Libraries")
+        );
+        assert_eq!(out[1].value.as_deref(), Some(raw));
+        assert_eq!(out[2].value.as_deref(), Some(""));
+    }
+
+    #[test]
     fn create_element_and_append_child_shows_up_in_document() {
         let (doc, body) = doc_with_body("");
         let (doc, out) = run_with_dom(

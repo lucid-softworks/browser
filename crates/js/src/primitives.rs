@@ -1558,6 +1558,7 @@ pub(crate) fn prim_title_text(scope: &mut Ctx, _args: NativeArgs, rv: &mut Nativ
             .map(|n| text_content(&d, n))
             .unwrap_or_default()
     };
+    let s = s.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
     let v = js_str(scope, &s);
     rv.set(v);
 }
