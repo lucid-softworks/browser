@@ -237,10 +237,58 @@ pub fn node_rects(
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> HashMap<usize, Rect> {
-    fn add(out: &mut HashMap<usize, Rect>, node: dom::NodeId, rect: Rect) {
+    collect_rects(root, doc, styles, None)
+}
+
+/// Document-space bounds and separate line boxes for wrapped inline elements.
+#[derive(Default)]
+pub struct ClientRects {
+    pub bounds: HashMap<usize, Rect>,
+    pub fragments: HashMap<usize, Vec<Rect>>,
+}
+
+pub fn client_rects(
+    root: &LayoutBox,
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    to_css: f32,
+) -> ClientRects {
+    let mut fragments = HashMap::new();
+    let mut bounds = collect_rects(root, doc, styles, Some(&mut fragments));
+    if to_css != 1.0 {
+        for r in bounds.values_mut().chain(fragments.values_mut().flatten()) {
+            r.x *= to_css;
+            r.y *= to_css;
+            r.width *= to_css;
+            r.height *= to_css;
+        }
+    }
+    ClientRects { bounds, fragments }
+}
+
+fn collect_rects(
+    root: &LayoutBox,
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    mut fragments: Option<&mut HashMap<usize, Vec<Rect>>>,
+) -> HashMap<usize, Rect> {
+    fn extend(old: &mut Rect, rect: Rect) {
+        let right = (old.x + old.width).max(rect.x + rect.width);
+        let bottom = (old.y + old.height).max(rect.y + rect.height);
+        old.x = old.x.min(rect.x);
+        old.y = old.y.min(rect.y);
+        old.width = right - old.x;
+        old.height = bottom - old.y;
+    }
+
+    fn add(
+        out: &mut HashMap<usize, Rect>,
+        fragments: &mut Option<&mut HashMap<usize, Vec<Rect>>>,
+        node: dom::NodeId,
+        rect: Rect,
+    ) {
         out.entry(node.0)
             .and_modify(|old| {
-                // CSSOM ignores empty fragments when a nonempty fragment exists.
                 if rect.width <= 0.0 || rect.height <= 0.0 {
                     return;
                 }
@@ -248,12 +296,22 @@ pub fn node_rects(
                     *old = rect;
                     return;
                 }
-                let right = (old.x + old.width).max(rect.x + rect.width);
-                let bottom = (old.y + old.height).max(rect.y + rect.height);
-                old.x = old.x.min(rect.x);
-                old.y = old.y.min(rect.y);
-                old.width = right - old.x;
-                old.height = bottom - old.y;
+                // Text runs on one line share a client rect. Until the second
+                // line, the accumulated bounds already represent the first line.
+                if let Some(lines) = fragments {
+                    let same_line =
+                        |r: &Rect| rect.y < r.y + r.height && r.y < rect.y + rect.height;
+                    if let Some(parts) = lines.get_mut(&node.0) {
+                        if let Some(last) = parts.last_mut().filter(|r| same_line(r)) {
+                            extend(last, rect);
+                        } else {
+                            parts.push(rect);
+                        }
+                    } else if !same_line(old) {
+                        lines.insert(node.0, vec![*old, rect]);
+                    }
+                }
+                extend(old, rect);
             })
             .or_insert(rect);
     }
@@ -263,6 +321,7 @@ pub fn node_rects(
         doc: &dom::Document,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         out: &mut HashMap<usize, Rect>,
+        fragments: &mut Option<&mut HashMap<usize, Vec<Rect>>>,
     ) {
         // Outside markers share their list item's node for hit testing, but
         // their ink is not a fragment of the item's CSS border box.
@@ -292,7 +351,7 @@ pub fn node_rects(
                         | crate::BoxContent::Anonymous
                 );
             if !inline_wrapper {
-                add(out, node, rect);
+                add(out, &mut None, node, rect);
             }
             // Positioned descendants have their own boxes, not fragments of an inline ancestor.
             let mut parent = if out_of_flow(node) {
@@ -309,18 +368,18 @@ pub fn node_rects(
                     break;
                 }
                 if !inline_wrapper {
-                    add(out, id, rect);
+                    add(out, fragments, id, rect);
                 }
                 parent = doc.get(id).parent;
             }
         }
         for child in &boxx.children {
-            walk(child, doc, styles, out);
+            walk(child, doc, styles, out, fragments);
         }
     }
 
     let mut out = HashMap::new();
-    walk(root, doc, styles, &mut out);
+    walk(root, doc, styles, &mut out, &mut fragments);
     out
 }
 

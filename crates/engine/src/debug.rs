@@ -23,6 +23,11 @@ impl Engine {
         }
     }
 
+    /// First viewport-relative client rect of a WebDriver element in CSS pixels.
+    pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
+        self.session.as_ref()?.webdriver_first_rect(handle)
+    }
+
     /// Devtools console REPL: evaluate `code` in the live page's JS context, adopt any DOM
     /// changes, and return the result (or error) as a display string. No-op if no live session.
     pub fn console_eval(&mut self, code: &str) -> String {

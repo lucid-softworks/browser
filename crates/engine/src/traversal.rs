@@ -595,12 +595,12 @@ pub(crate) fn compute_initial_rects(
     scale_layout_tree(&mut root, scale);
     let content_h = layout::document_scroll_height(&root, &computed);
 
-    let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
-    rects.extend(layout::node_rects(&root, doc, &computed));
     let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
-    let rect_list: Vec<(usize, f32, f32, f32, f32)> = rects
+    let geometry = layout::client_rects(&root, doc, &computed, inv);
+    let rect_list: Vec<(usize, f32, f32, f32, f32)> = geometry
+        .bounds
         .iter()
-        .map(|(&id, r)| (id, r.x * inv, r.y * inv, r.width * inv, r.height * inv))
+        .map(|(&id, r)| (id, r.x, r.y, r.width, r.height))
         .collect();
     let naturals: Vec<(usize, f32, f32)> = images
         .iter()
@@ -620,6 +620,7 @@ pub(crate) fn compute_initial_rects(
         .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
         .collect();
     Some(js::LayoutSnapshot {
+        inline_fragments: geometry.fragments,
         image_requests: Vec::new(),
         rects: rect_list,
         applied_scroll: HashMap::new(),

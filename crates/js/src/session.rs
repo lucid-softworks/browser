@@ -14,6 +14,7 @@ pub struct LayoutSnapshot {
     pub hit_regions: layout::HitRegions,
     /// Element translations already applied to descendant rects, in CSS pixels.
     pub applied_scroll: HashMap<usize, (f32, f32)>,
+    pub inline_fragments: HashMap<usize, Vec<layout::Rect>>,
     /// `(node_id, x, y, width, height)` per laid-out node, CSS px, document-absolute.
     pub rects: Vec<(usize, f32, f32, f32, f32)>,
     /// `(node_id, natural_width, natural_height)` per decoded `<img>`, CSS px. Backs
@@ -32,6 +33,7 @@ pub struct LayoutSnapshot {
 }
 impl LayoutSnapshot {
     fn install(self, state: &HostState) {
+        *state.inline_fragments.borrow_mut() = self.inline_fragments;
         *state.grid_tracks.borrow_mut() = self.grid_tracks;
         *state.hit_regions.borrow_mut() = self.hit_regions;
         *state.applied_scroll.borrow_mut() = self.applied_scroll;
@@ -103,7 +105,7 @@ pub(crate) enum SessionCmd {
     /// Push the engine's freshly-laid-out element rects (CSS px, document-absolute, top-origin)
     /// onto `HostState` so `getBoundingClientRect()` / `offsetWidth` / `scrollHeight` etc. can read
     /// real geometry. Fire-and-forget: no reply (the engine does not block on this).
-    SetRects(LayoutSnapshot),
+    SetRects(Box<LayoutSnapshot>),
     /// Cached document rects remain valid when only the viewport moves.
     SetViewportScroll(f32),
     /// Push the engine's freshly-rasterized canvas/image pixels onto `HostState` so `getImageData`
@@ -116,6 +118,10 @@ pub(crate) enum SessionCmd {
     },
     FrameSnapshots {
         reply: std::sync::mpsc::Sender<Vec<crate::FrameSnapshot>>,
+    },
+    WebDriverFirstRect {
+        handle: usize,
+        reply: std::sync::mpsc::Sender<Option<layout::Rect>>,
     },
     Inspect {
         operation: Operation,
@@ -550,7 +556,7 @@ impl Session {
     /// the DOM while the worker is idle between commands) never stalls on this. The worker stores
     /// the rects on `HostState`; the next geometry read serves them.
     pub fn set_layout_rects(&self, snapshot: LayoutSnapshot) {
-        let _ = self.tx.send(SessionCmd::SetRects(snapshot));
+        let _ = self.tx.send(SessionCmd::SetRects(Box::new(snapshot)));
     }
 
     pub fn set_viewport_scroll(&self, y_css: f32) {
@@ -640,6 +646,15 @@ impl Session {
             call(ctx, "__scrollElements", &[arr, Num(dy as f64)])
         });
         (out.value.as_deref() == Some("true"), doc, console)
+    }
+
+    /// Resolve a WebDriver handle on the runtime thread. Geometry is viewport-relative in CSS pixels.
+    pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(SessionCmd::WebDriverFirstRect { handle, reply })
+            .ok()?;
+        rx.recv_timeout(execution_budget()).ok().flatten()
     }
 
     /// Return element scroll offsets as `node:left:top;...`. Only elements whose scrolling
@@ -1128,6 +1143,10 @@ pub(crate) fn session_thread_main(
             }
             SessionCmd::FrameSnapshots { reply } => {
                 let _ = reply.send(crate::iframe::snapshot_frames(engine.ctx()));
+            }
+            SessionCmd::WebDriverFirstRect { handle, reply } => {
+                let rect = environment::scroll::webdriver_first_rect(engine.ctx(), handle);
+                let _ = reply.send(rect.ok().flatten());
             }
             SessionCmd::Inspect { operation, reply } => {
                 let scope = engine.ctx();

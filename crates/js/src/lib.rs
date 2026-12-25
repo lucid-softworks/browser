@@ -158,6 +158,8 @@ struct HostState {
     computed_cache: RefCell<Option<(u64, HashMap<dom::NodeId, style::ComputedStyle>)>>,
     /// Individual clipped fragments in paint order, in document CSS pixels.
     hit_regions: RefCell<layout::HitRegions>,
+    /// Per-line document CSS rectangles for wrapped inline elements.
+    inline_fragments: RefCell<HashMap<usize, Vec<layout::Rect>>>,
     /// Element border-box rects pushed by the engine after each (re)layout, keyed by node id.
     /// `(x, y, width, height)` in **CSS px**, document-absolute, top-origin. Empty until the first
     /// `SessionCmd::SetRects`. Read by the `__rect` / `__elemMetrics` primitives that back
@@ -293,6 +295,7 @@ impl HostState {
             document_names_version: Cell::new(0),
             computed_cache: RefCell::new(None),
             hit_regions: RefCell::default(),
+            inline_fragments: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
             applied_scroll: RefCell::default(),
             // Geometry is stale until the host seeds rectangles or a read forces layout.
