@@ -207,6 +207,13 @@ fn open(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     Ok(win)
 }
 fn history(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
+    let receiver = collections::root(ctx, "window.history");
+    if !ctx.values_strict_equal(&obj, &receiver) {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
+    if args.len() < 2 {
+        return Err(ctx.make_error("TypeError", "Expected state and title"));
+    }
     let state = match arg(args, 0) {
         Undefined => Null,
         v => v.clone(),
@@ -285,16 +292,21 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     );
     ctx.member_set(&doc, "open", f)?;
     methods(ctx, g, &[("open", 1)], open)?;
-    let h = object(
+    let api = wrappers::Interfaces::new(ctx)?;
+    api.install(ctx, "History", None, true)?;
+    let proto = prototype(ctx, "History")?;
+    let h = ctx.new_object_with_proto(&proto);
+    ctx.member_set(&h, "length", Num(1.))?;
+    ctx.member_set(&h, "scrollRestoration", Value::str("auto"))?;
+    ctx.member_set(&h, "state", Null)?;
+    ctx.set_realm_value_for_host(g, "window.history", h.clone());
+    methods(
         ctx,
-        &[
-            ("length", Num(1.)),
-            ("scrollRestoration", Value::str("auto")),
-            ("state", Null),
-        ],
+        &proto,
+        &[("pushState", 2), ("replaceState", 2)],
+        history,
     )?;
-    methods(ctx, &h, &[("pushState", 3), ("replaceState", 3)], history)?;
-    noop(ctx, &h, "back forward go")?;
+    noop(ctx, &proto, "back forward go")?;
     ctx.member_set(g, "history", h)?;
     bind_page(ctx)
 }

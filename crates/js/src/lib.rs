@@ -5837,6 +5837,31 @@ mod tests {
     }
 
     #[test]
+    fn history_prototype_methods_support_router_initialization() {
+        let out = env_eval(
+            "https://example.com/start",
+            r#"
+            const replace = History.prototype.replaceState.bind(history);
+            history.replaceState = () => { throw Error("router hook"); };
+            replace({page: 1}, "", "/first");
+            const first = history.state.page === 1 && history.length === 1 &&
+                location.pathname === "/first";
+            History.prototype.pushState.call(history, {page: 2}, "", "/second");
+            let rejected = 0;
+            for (const op of [() => new History(),
+                              () => History.prototype.replaceState.call({}, {}, "", "/bad")]) {
+                try { op(); } catch (err) { if (err instanceof TypeError) rejected++; }
+            }
+            first && history instanceof History && rejected === 2 &&
+                history.length === 2 && history.state.page === 2 &&
+                location.pathname === "/second"
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn location_is_parsed_from_url() {
         let out = env_eval(
             "https://example.com/foo?q=1#h",
