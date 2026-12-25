@@ -5813,6 +5813,32 @@ mod tests {
     }
 
     #[test]
+    fn navigator_exposes_empty_plugin_and_mime_collections() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const plugins = navigator.plugins, types = navigator.mimeTypes;
+            const absent = plugins.namedItem("Shockwave Flash") === null &&
+                types.namedItem("application/x-shockwave-flash") === null;
+            const empty = [plugins, types].every(list => list.length === 0 &&
+                !Array.isArray(list) && list.item(0) === null && list[0] === undefined &&
+                [...list].length === 0);
+            let rejected = 0;
+            for (const op of [() => plugins.item(), () => types.namedItem(),
+                              () => plugins.namedItem.call(types, "test"),
+                              () => new PluginArray(), () => new MimeTypeArray()]) {
+                try { op(); } catch (err) { if (err instanceof TypeError) rejected++; }
+            }
+            absent && empty && plugins instanceof PluginArray && types instanceof MimeTypeArray &&
+                plugins.refresh() === undefined && navigator.plugins === plugins &&
+                navigator.mimeTypes === types && rejected === 5
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn navigator_is_a_real_enumerable_object() {
         let out = env_eval(
             "https://example.com/foo?q=1#h",

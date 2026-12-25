@@ -292,9 +292,12 @@ pub(crate) fn stylesheet_events(ctx: &mut Ctx, events: &[(usize, String, bool)])
 }
 
 fn iterator(ctx: &mut Ctx, obj: &Value, method: &str) -> Js<()> {
+    let f = ctx.member_get(obj, method)?;
+    install_iterator(ctx, obj, f)
+}
+fn install_iterator(ctx: &mut Ctx, obj: &Value, f: Value) -> Js<()> {
     let sym = global(ctx, "Symbol")?;
     let key = ctx.member_get(&sym, "iterator")?;
-    let f = ctx.member_get(obj, method)?;
     let desc = object(
         ctx,
         &[
