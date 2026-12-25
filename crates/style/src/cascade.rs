@@ -1398,51 +1398,36 @@ pub(crate) fn compute_element_style<'a>(
     // override with any `--name: value` declared on this element (in cascade order, so the
     // winning declaration applies last).
     //
-    // Copy-on-write: custom properties inherit, and on token-heavy sites the inherited set is
-    // large (hundreds of entries). The vast majority of elements declare none of their own, so
-    // unless this element either declares a `--var` OR there are `@property` registrations that may
-    // reset/seed the environment, we share the parent's `Arc` untouched instead of deep-cloning it.
-    let declares_var = matches
-        .iter()
-        .any(|m| m.decls.iter().any(|(prop, _)| prop.starts_with("--")));
+    // A single @property registration applies throughout the document. Most
+    // descendants already have the required defaults, so copy the inherited
+    // map only when a declaration or a reset actually changes an entry.
+    let mut vars = Arc::clone(parent_vars);
     let has_registered = REGISTERED_PROPERTIES.with(|c| !c.borrow().is_empty());
-    let vars: Arc<HashMap<String, String>> = if !declares_var && !has_registered {
-        Arc::clone(parent_vars)
-    } else {
-        let mut vars = (**parent_vars).clone();
-        let mut declared_here: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for m in &matches {
-            for (prop, val) in m.decls {
-                if prop.starts_with("--") {
-                    declared_here.insert(prop.clone());
-                    set_custom_property(&mut vars, prop, val);
+    let mut declared_here = std::collections::HashSet::new();
+    for m in &matches {
+        for (prop, val) in m.decls {
+            if prop.starts_with("--") {
+                if has_registered {
+                    declared_here.insert(prop.as_str());
                 }
+                let value = (!val.eq_ignore_ascii_case("initial")).then_some(val);
+                update_custom_property(&mut vars, prop, value);
             }
         }
-        // Apply `@property` registrations to the custom-property environment. A registered
-        // non-inherited property that this element did NOT declare resets to its initial value
-        // (it does not inherit). Any registered property with an initial value that is still
-        // absent is seeded with that initial value (so it appears in the computed-style
-        // enumeration on every element). `*`-syntax registrations without an initial value are
-        // not seeded.
+    }
+    if has_registered {
         REGISTERED_PROPERTIES.with(|c| {
             for pr in c.borrow().iter() {
-                if !pr.inherits && !declared_here.contains(&pr.name) {
-                    if let Some(iv) = &pr.initial_value {
-                        vars.insert(pr.name.clone(), iv.clone());
-                    } else {
-                        // Non-inherited, no initial value: it must not carry an inherited value.
-                        vars.remove(&pr.name);
-                    }
-                } else if !vars.contains_key(&pr.name) {
-                    if let Some(iv) = &pr.initial_value {
-                        vars.insert(pr.name.clone(), iv.clone());
-                    }
+                // Non-inherited properties reset even when the registration
+                // has no initial value. Other missing entries are seeded.
+                if (!pr.inherits && !declared_here.contains(pr.name.as_str()))
+                    || !vars.contains_key(&pr.name)
+                {
+                    update_custom_property(&mut vars, &pr.name, pr.initial_value.as_ref());
                 }
             }
         });
-        Arc::new(vars)
-    };
+    }
 
     // Now apply the regular declarations, resolving any `var(...)` references against `vars`
     // and supplying the current/inherited color for `currentColor`/`inherit`.

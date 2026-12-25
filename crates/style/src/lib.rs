@@ -492,6 +492,29 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_registered_values_share_the_inherited_map() {
+        let doc = html::parse("<body><section><div><span></span></div></section><p></p></body>");
+        let sheet = css::parse(
+            r#"
+            @property --size { syntax: "<length>"; inherits: false; initial-value: 7px; }
+            @property --local { syntax: "*"; inherits: false; }
+            body { --theme: sky; }
+            section { --size: 9px; --local: token; }
+            p { --theme: sky; --size: 7px; }
+        "#,
+        );
+        let map = cascade(&doc, &[sheet]);
+        let props = |tag: &str| &map[&elem(&doc, |e| e.tag == tag)].custom_props;
+        assert_eq!(props("section")["--size"], "9px");
+        assert_eq!(props("section")["--local"], "token");
+        assert_eq!(props("div")["--size"], "7px");
+        assert!(!props("div").contains_key("--local"));
+        assert_eq!(props("span")["--theme"], "sky");
+        assert!(std::sync::Arc::ptr_eq(props("div"), props("span")));
+        assert!(std::sync::Arc::ptr_eq(props("body"), props("p")));
+    }
+
+    #[test]
     fn registered_property_seeds_initial_value() {
         let doc = html::parse("<html><body><div id=t></div></body></html>");
         let sheet = css::parse(
