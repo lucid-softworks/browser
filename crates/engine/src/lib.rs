@@ -3157,6 +3157,36 @@ mod tests {
     }
 
     #[test]
+    fn absolute_controls_escape_only_intervening_overflow_clips() {
+        for (name, wrapper, level, visible) in [
+            ("static", "", "auto", true),
+            ("zero", "", "0", true),
+            ("positioned", "position:relative", "auto", false),
+            ("transformed", "transform:translateX(1px)", "auto", false),
+        ] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body {{margin:0;background:white}}
+                main {{position:relative;height:60px;overflow:hidden}}
+                section {{height:0;overflow:auto;{wrapper}}}
+                a {{position:absolute;top:20px;left:0;width:80px;height:80px;background:lime;z-index:{level}}}
+            </style><main><section><div><a id="action" href="https://example.org/action"></a></div></section></main>
+            <script>void 0</script>"#
+            );
+            let mut e = load_rendered(&html, &format!("overflow_escape_{name}.html"), 150, 120);
+            assert_eq!(px_at(&e, 20, 40) == (0, 255, 0), visible, "{name}");
+            assert_eq!(e.link_at(20., 40.).is_some(), visible, "{name}");
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(20,40)?.id === 'action'"),
+                visible.to_string(),
+                "{name}"
+            );
+            assert_ne!(px_at(&e, 20, 80), (0, 255, 0), "{name}");
+            assert_eq!(e.link_at(20., 80.), None, "{name}");
+        }
+    }
+
+    #[test]
     fn absolute_controls_stack_across_auto_wrappers_and_respect_clips() {
         for (name, wrapper, expected) in [
             ("auto", "", "control"),
