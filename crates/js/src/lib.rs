@@ -7556,11 +7556,86 @@ mod tests {
             console.iter().any(|l| l == &entry),
             "import.meta.url should be {entry}, console was {console:?}"
         );
-        // resolve() builds the URL relative to the module's own URL (the exact dot-normalization
-        // depends on the environment's `URL` shim; what matters is the base is the module URL).
         assert!(
-            console.iter().any(|l| l.starts_with("https://x/sub/") && l.ends_with("other.css")),
-            "import.meta.resolve should resolve relative to the module URL, console was {console:?}"
+            console.iter().any(|l| l == "https://x/sub/other.css"),
+            "{console:?}"
+        );
+    }
+
+    #[test]
+    fn import_meta_resolver_captures_the_dependency_url_and_uses_native_url_parsing() {
+        let entry = "https://x/main.js".to_owned();
+        let modules = HashMap::from([
+            (
+                entry.clone(),
+                r#"#!/usr/bin/env js
+                import { resolve } from "./sub/dep.js";
+                globalThis.URL = null;
+                console.log(resolve("./a b"));
+                console.log(import.meta.resolve("./a"));
+                try { resolve("http://[") } catch (e) { console.log(e.name) }
+                import("./later/async.js").then(m => console.log(m.url));
+            "#
+                .to_owned(),
+            ),
+            (
+                "https://x/sub/dep.js".into(),
+                r#"export const resolve = import.meta.resolve;
+                import.meta.url = "https://changed.invalid/";"#
+                    .into(),
+            ),
+            (
+                "https://x/later/async.js".into(),
+                r#"export const url = import.meta.resolve("./dynamic");"#.into(),
+            ),
+        ]);
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            all_console(&out),
+            [
+                "https://x/sub/a%20b",
+                "https://x/a",
+                "TypeError",
+                "https://x/later/dynamic"
+            ]
+        );
+    }
+
+    #[test]
+    fn import_meta_preserves_module_source_lines() {
+        let entry = "https://x/bad.js".to_owned();
+        let modules = HashMap::from([(
+            entry.clone(),
+            "const x = import.meta.url;\nconst y = ;".to_owned(),
+        )]);
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert!(
+            out.iter().any(|o| o
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("SyntaxError: https://x/bad.js:2:"))),
+            "{out:?}"
         );
     }
 
@@ -8960,7 +9035,7 @@ mod tests {
             var fixtures = [];
             for (var i = 0; i < 2; i++) {
                 var frame = document.createElement('iframe');
-                frame.srcdoc = '<body><script type="module">import {count} from "https://example.test/counter.mjs"; document.body.setAttribute("data-count", count);</script></body>';
+                frame.srcdoc = '<body><script type="module">import {count} from "https://example.test/counter.mjs"; document.body.setAttribute("data-count", count + ":" + import.meta.resolve("./a"));</script></body>';
                 document.body.appendChild(frame);
                 fixtures.push(frame);
             }
@@ -8985,7 +9060,7 @@ mod tests {
         };
         assert_eq!(
             element.attrs.get("data-result").map(String::as_str),
-            Some("1:1,1:1:undefined")
+            Some("1:1:https://example.test/a,1:1:https://example.test/a:undefined")
         );
     }
 

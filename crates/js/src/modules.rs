@@ -47,12 +47,7 @@ impl ModuleRegistry {
         Some(source)
     }
 
-    fn load(
-        &self,
-        specifier: &str,
-        referrer: &str,
-        attr: Option<&str>,
-    ) -> Option<(String, String)> {
+    fn load(&self, specifier: &str, referrer: &str) -> Option<(String, String)> {
         let base = if referrer.is_empty() {
             &self.base_url
         } else {
@@ -62,29 +57,17 @@ impl ModuleRegistry {
             Some(resolve) => resolve(specifier, base)?,
             None => Self::resolve_specifier(specifier, base),
         };
-        self.source_for(&key).map(|source| {
-            let source = if attr.is_none() {
-                prepare_module_source(&source)
-            } else {
-                source
-            };
-            (key, source)
-        })
+        self.source_for(&key).map(|source| (key, source))
     }
 }
 
-/// Lumen supplies import.meta.url; the browser also supplies the URL resolver required by HTML.
-/// Build the resolver in the global environment and capture the module URL explicitly: author
-/// bindings named `globalThis`, `URL`, or `Function` must not shadow the resolver's intrinsics.
-pub(crate) fn prepare_module_source(source: &str) -> String {
-    const PRELUDE: &str =
-        "import.meta.resolve = (function(){}).constructor('base', 'return function(specifier) { return new globalThis.URL(specifier, base).href; };')(import.meta.url);\n";
-    if source.starts_with("#!") {
-        let split = source.find('\n').unwrap_or(source.len());
-        format!("{}\n{PRELUDE}{}", &source[..split], &source[split..])
-    } else {
-        format!("{PRELUDE}{source}")
-    }
+/// Lumen captures the original module URL for each native resolver. Use the
+/// same conversions as new URL(specifier, base) without consulting page globals.
+pub(crate) fn resolve_meta(ctx: &mut Ctx, base: &str, args: &[Value]) -> Result<Value, Value> {
+    let input = args.first().cloned().unwrap_or(Value::Undefined);
+    let url = url::parse(ctx, &[input, Value::str(base)], false)?
+        .ok_or_else(|| ctx.make_error("TypeError", "Invalid URL"))?;
+    Ok(js_str(ctx, &url.href()))
 }
 
 /// Install one loader for static dependencies and later dynamic imports.
@@ -102,9 +85,7 @@ pub(crate) fn install_module_loader(
     });
     let loader = registry.clone();
     engine.set_import_base(base_url);
-    engine.set_module_loader_attrs(move |specifier, referrer, attr| {
-        loader.load(specifier, referrer, attr)
-    });
+    engine.set_module_loader(move |specifier, referrer| loader.load(specifier, referrer));
     registry
 }
 
@@ -120,11 +101,9 @@ pub(crate) fn run_one_entry(
         None => Some(format!("entry module not found: {entry}")),
         Some(source) => {
             let loader = registry.clone();
-            match engine.eval_module_attrs(
-                &prepare_module_source(&source),
-                entry,
-                move |specifier, referrer, attr| loader.load(specifier, referrer, attr),
-            ) {
+            match engine.eval_module(&source, entry, move |specifier, referrer| {
+                loader.load(specifier, referrer)
+            }) {
                 Ok(lumen::Completion::Value(_)) => None,
                 Ok(lumen::Completion::Throw { name, message }) => Some(if name.is_empty() {
                     message

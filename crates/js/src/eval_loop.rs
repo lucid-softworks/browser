@@ -35,6 +35,7 @@ pub(crate) fn prepare_environment(scope: &mut Ctx, url: &str) -> Result<(), &'st
     encoding::install(scope).map_err(|_| "Encoding")?;
     computed::install(scope).map_err(|_| "computed style")?;
     url::install(scope).map_err(|_| "URL")?;
+    scope.set_import_meta_resolver_for_host(modules::resolve_meta);
     reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
     events::install(scope, &global).map_err(|_| "DOM events")?;
     environment::navigator::install(scope, &global)
