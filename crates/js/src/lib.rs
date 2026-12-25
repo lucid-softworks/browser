@@ -1101,6 +1101,71 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_module_scripts_load_dependencies_and_run_once() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                var s = document.createElement('script');
+                s.type = 'module'; s.src = '/assets/main.js';
+                s.onload = () => { events.push('loaded'); document.body.appendChild(s); };
+                document.head.appendChild(s);
+                events.push('inserted');
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|url| {
+                let source = match url {
+                    "https://example.com/assets/main.js" => "import {name} from './dep.js'; events.push(name, document.currentScript === null, import.meta.url);",
+                    "https://example.com/assets/dep.js" => "export const name = 'module';",
+                    _ => return None,
+                };
+                Some((source.into(), "text/javascript".into()))
+            }),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("events.join('|')").0,
+            "inserted|module|true|https://example.com/assets/main.js|loaded"
+        );
+    }
+
+    #[test]
+    fn dynamic_module_scripts_defer_inline_code_and_report_missing_sources() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                const inline = document.createElement('script');
+                inline.type = 'MODULE';
+                inline.textContent = 'export const local = 1; events.push(document.currentScript === null);';
+                document.head.appendChild(inline);
+                const missing = document.createElement('script');
+                missing.type = 'module';
+                missing.src = '/missing.js';
+                missing.onerror = () => events.push('error');
+                missing.onload = () => events.push('unexpected load');
+                document.head.appendChild(missing);
+                events.push('inserted');
+            "#.into()],
+            Vec::new(), HashMap::new(), "https://example.com/", no_fetch(),
+            no_request(), no_ws(), noop_cookie_get(), noop_cookie_set(), None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("events.join('|') + ':' + typeof local").0,
+            "inserted|true|error:undefined"
+        );
+    }
+
+    #[test]
     fn dynamic_classic_scripts_execute_once_with_current_script() {
         let doc = html::parse("<body></body>");
         let (session, _, outputs) = Session::new(
