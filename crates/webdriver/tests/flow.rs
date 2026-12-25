@@ -197,6 +197,28 @@ fn full_webdriver_flow() {
     assert_eq!(st, 200, "exec sync body: {body}");
     assert_eq!(value(&body).as_f64(), Some(2.0), "exec sync: {body}");
 
+    // Nested timers must run while the client is idle. A single tick when the
+    // next command arrives cannot complete both turns.
+    let exec = format!("/session/{sid}/execute/sync");
+    let (st, body) = request(
+        port,
+        "POST",
+        &exec,
+        Some(
+            r#"{"script":"window.done = false; setTimeout(() => setTimeout(() => window.done = true, 75), 75);","args":[]}"#,
+        ),
+    );
+    assert_eq!(st, 200, "{body}");
+    std::thread::sleep(Duration::from_millis(700));
+    let (st, body) = request(
+        port,
+        "POST",
+        &exec,
+        Some(r#"{"script":"return window.done;","args":[]}"#),
+    );
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(value(&body), Json::Bool(true), "{body}");
+
     // Execute Async: callback with a value.
     let async_body = r#"{"script":"var cb = arguments[arguments.length-1]; cb(42);","args":[]}"#;
     let (st, body) = request(
