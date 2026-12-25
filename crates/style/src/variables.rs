@@ -25,7 +25,7 @@ pub(crate) fn element_vars(
         if entry.compiled.pseudo_element.is_some() {
             continue;
         }
-        if !complex_matches(doc, node_id, &entry.compiled.selector) {
+        if !index.matches(doc, node_id, entry) {
             continue;
         }
         let origin = if entry.origin == 0 { 0 } else { 2 };

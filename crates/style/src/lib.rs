@@ -2764,6 +2764,32 @@ mod tests {
     }
 
     #[test]
+    fn has_results_refresh_between_cascades_and_across_anchors() {
+        let mut doc = html::parse(
+            "<section><i class=sale></i><b></b><b></b></section><section><b></b></section>",
+        );
+        let sheets = [css::parse(
+            "section:has(.sale) b {width: 20px} section:not(:has(.sale)) b {width: 10px}",
+        )];
+        let widths = |doc: &dom::Document| {
+            let styles = cascade(doc, &sheets);
+            (0..doc.len())
+                .map(dom::NodeId)
+                .filter(
+                    |&id| matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag == "b"),
+                )
+                .map(|id| styles[&id].width.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(widths(&doc), [20., 20., 10.]);
+        let marker = elem(&doc, |e| e.tag == "i");
+        if let dom::NodeData::Element(el) = &mut doc.get_mut(marker).data {
+            el.attrs.clear();
+        }
+        assert_eq!(widths(&doc), [10., 10., 10.]);
+    }
+
+    #[test]
     fn has_relative_selectors_follow_the_anchor() {
         let doc = html::parse("<main class=cover><i></i> text <b><em></em></b></main><aside></aside><footer></footer>");
         let id = elem(&doc, |e| e.tag == "main");
