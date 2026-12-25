@@ -5,12 +5,15 @@ use lumen::{
     Engine,
 };
 mod embedding;
+mod environment;
+mod events;
 mod execution;
 pub(crate) use embedding::*;
 use execution::{
     controlled_engine, execution_budget, ExecutionControl, EXECUTION_BUDGET, EXECUTION_STOPPED,
 };
 mod realms;
+mod reflection;
 pub(crate) use realms::*;
 
 mod inner_text;
@@ -64,10 +67,7 @@ pub struct EvalOutput {
 type SharedDoc = Rc<RefCell<dom::Document>>;
 
 /// A single DOM mutation recorded by the native mutation primitives while at least one
-/// `MutationObserver` is registered (`observers_active == true`). The JS dispatch layer
-/// (`__deliverMutations`) drains these as JSON, matches them against the JS-side observer
-/// registry, and builds the spec `MutationRecord` objects. We keep this Rust-side struct (rather
-/// than tracking mutations in JS) because the mutations happen inside the Rust DOM primitives.
+/// `MutationObserver` is registered (`observers_active == true`).
 struct MutationRec {
     /// "childList" | "attributes" | "characterData".
     kind: &'static str,
@@ -88,8 +88,9 @@ struct MutationRec {
 struct HostState {
     // Only active links from the last author-sheet collection in this document.
     linked_css: RefCell<LinkedCss>,
-    clock_origin: std::time::Instant,
+    clock_origin: Cell<std::time::Instant>,
     doc: SharedDoc,
+    attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Keep a detached image alive until its current request dispatches.
     pending_image_wrappers: RefCell<HashMap<dom::NodeId, Value>>,
@@ -135,7 +136,7 @@ struct HostState {
     /// Monotonic id source for WebSocket connections (handed to JS so it can correlate events).
     next_ws_id: AtomicU64,
     /// Queue of DOM mutations recorded for `MutationObserver`s. Only written while
-    /// `observers_active` is true. Drained as JSON by `__drainMutations` and dispatched to JS.
+    /// `observers_active` is true.
     mutations: RefCell<Vec<MutationRec>>,
     /// Cheap gate: true only while at least one `MutationObserver` is registered. When false the
     /// mutation primitives record nothing (the common case for pages with no observers).
@@ -271,9 +272,10 @@ impl HostState {
     ) -> Rc<Self> {
         Rc::new(HostState {
             linked_css: RefCell::default(),
+            attribute_names: RefCell::new(HashMap::new()),
             node_wrappers: RefCell::new(HashMap::new()),
             pending_image_wrappers: RefCell::new(HashMap::new()),
-            clock_origin: std::time::Instant::now(),
+            clock_origin: Cell::new(std::time::Instant::now()),
             doc,
             console: RefCell::new(Vec::new()),
             fetcher,
@@ -354,9 +356,14 @@ pub use iframe::{FramePixels, FrameSnapshot};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use lumen::fastalloc::ClassAlloc as ScriptAllocator;
 mod aria;
+mod collections;
+mod computed;
 mod creation;
+mod encoding;
+mod indexeddb;
 mod interfaces;
 mod modules;
+mod mutations;
 mod navigation;
 mod node_properties;
 mod primitives;
@@ -364,9 +371,14 @@ mod runtime;
 mod scripts;
 mod selector;
 mod session;
+mod storage;
 mod style_query;
 mod svg_interfaces;
 mod timers;
+mod traversal;
+mod tree;
+mod url;
+mod webcrypto;
 mod worker;
 mod wrappers;
 
@@ -595,6 +607,27 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("true|true|true|true"));
+    }
+
+    #[test]
+    fn clone_preserves_buffer_aliases_and_defers_transfer_until_success() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const bytes = new Uint8Array([3, 4, 5]);
+            const view = new DataView(bytes.buffer, 1);
+            const graph = new Map([[bytes, new Set([view, bytes])]]);
+            graph.set(graph, graph);
+            const copy = structuredClone({ graph, bytes, view });
+            let failed = false;
+            try { structuredClone({bytes, fn(){}}, {transfer:[bytes.buffer]}); }
+            catch(e) { failed = e.name === "DataCloneError"; }
+            [copy.graph.get(copy.graph)===copy.graph, copy.graph.get(copy.bytes).has(copy.view),
+             copy.bytes.buffer===copy.view.buffer, copy.view.getUint8(0), failed, bytes.byteLength].join()
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true,true,true,4,true,3"));
     }
 
     #[test]
@@ -1254,6 +1287,28 @@ mod tests {
     }
 
     #[test]
+    fn utf8_views_and_split_sequences() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let e=new TextEncoder(), d=new TextDecoder(), a=new Uint8Array(6);
+            let counts=e.encodeInto('😀x',a.subarray(1,5));
+            let read=bytes=>d.decode(new Uint8Array(bytes),{stream:true});
+            [counts.read,counts.written,a[0],a[5],d.decode(new DataView(a.buffer,1,4)),
+             d.decode(e.encode('\ud800a\udc00')),read([239]),read([187,191,240,159]),
+             read([152,128]),read([239,187,191]).length,d.decode(),
+             d.decode(new Uint8Array([226,130])),read([226,65]),d.decode()].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("2|4|0|0|😀|�a�|||😀|1||�|�A|"),
+            "{:?}",
+            out.error
+        );
+    }
+
+    #[test]
     fn text_encoder_decoder_utf8_correctness() {
         // encodeInto: real read/written counts, never a partial sequence. TextDecoder: U+FFFD on
         // invalid input, fatal throws, BOM stripped unless ignoreBOM, streaming carries a partial.
@@ -1439,6 +1494,63 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_ranges_and_key_ordering() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            var r = IDBKeyRange.bound([1], [2], true, false), log = [
+                r.includes([1]), r.includes([1,0]), r.includes([2]),
+                indexedDB.cmp(new Date(1), "a"), indexedDB.cmp([2], [1,3])
+            ];
+            var cycle = []; cycle.push(cycle);
+            for (var bad of [cycle, NaN, null, new Date(NaN)]) {
+                try { indexedDB.cmp(bad, 0); } catch(e) { log.push(e.name); }
+            }
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("false|true|true|-1|1|DataError|DataError|DataError|DataError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn indexeddb_reverse_index_cursor_and_request_errors() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            var req = indexedDB.open("queue");
+            req.addEventListener("upgradeneeded", function() {
+                var s = req.result.createObjectStore("items", {keyPath:"info.id",autoIncrement:true});
+                s.createIndex("labels","labels",{multiEntry:true});
+                var row = {labels:["a","b"]};
+                s.add(row); row.labels.length = 0;
+                s.add({labels:["b"]});
+            });
+            req.onsuccess = function() {
+                var tx = req.result.transaction("items","readwrite"), s = tx.objectStore("items");
+                var cursor = s.index("labels").openKeyCursor(IDBKeyRange.only("b"),"prev");
+                cursor.onsuccess = function(){
+                    var c = cursor.result;
+                    if(c){ console.log("key " + c.primaryKey); c.continue(); return; }
+                    var duplicate = s.add({info:{id:1}});
+                    duplicate.onerror = function(){console.log(duplicate.error.name);};
+                    s.count().onsuccess = function(){console.log("unexpected");};
+                };
+                tx.onabort = function(){console.log("aborted");};
+            };
+        "#,
+        );
+        assert_eq!(
+            out.console,
+            ["key 2", "key 1", "ConstraintError", "aborted"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn indexeddb_name_lists_are_sorted_live_and_searchable() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(doc, vec![r#"
@@ -1522,9 +1634,86 @@ mod tests {
     }
 
     #[test]
+    fn native_base64_binary_and_forgiving_padding() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            console.log(btoa(atob(" /w\nA ")) + ":" + atob("YQ"));
+            for (const bad of ["Y", "YQ=", "YQ!=", "=YQ="]) {
+                try { atob(bad); } catch (e) { console.log(e.name); }
+            }
+            try { btoa("€"); } catch (e) { console.log(e.name); }
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].console,
+            [
+                "/wA=:a",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError",
+                "InvalidCharacterError"
+            ]
+        );
+    }
+
+    #[test]
+    fn web_crypto_buffers_and_opaque_keys() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            var s = crypto.subtle, data = new Uint8Array([0,97,98,99,0]);
+            var alg = {name:"HMAC",hash:"SHA-256"};
+            function rejected(e) { console.log(e.name); }
+            s.digest("SHA-256",new DataView(data.buffer,1,3)).then(function(h) {
+                console.log(new Uint8Array(h)[0]);
+            });
+            s.importKey("raw",data.subarray(1,4),alg,false,["sign"]).then(function(k) {
+                k.usages.push("verify");
+                k.extractable = true;
+                console.log(k instanceof CryptoKey && k.__bytes === undefined);
+                s.exportKey("raw",k).catch(rejected);
+                s.verify("HMAC",k,data,data).catch(rejected);
+            });
+            s.generateKey(alg,true,["sign","verify"]).then(function(k) {
+                return s.sign("HMAC",k,data.buffer).then(function(sig) {
+                    s.verify("HMAC",k,sig,data).then(function(ok){console.log("valid "+ok);});
+                    new Uint8Array(sig)[0] ^= 1;
+                    s.verify("HMAC",k,sig,data).then(function(ok){console.log("changed "+ok);});
+                });
+            });
+            s.importKey("raw",data.subarray(1,4),alg,true,["sign"]).then(function(k) {
+                return s.exportKey("raw",k);
+            }).then(function(raw){ console.log(new Uint8Array(raw).join(",")); });
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        let mut log = out[0].console.clone();
+        log.sort();
+        assert_eq!(
+            log,
+            [
+                "186",
+                "97,98,99",
+                "InvalidAccessError",
+                "InvalidAccessError",
+                "changed false",
+                "true",
+                "valid true"
+            ],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn web_crypto_subtle_digest_and_hmac_known_vectors() {
-        // Assert SubtleCrypto against published test vectors — the surest correctness check for a
-        // hand-written hash. SHA-1/256/384/512 of "abc" and HMAC-SHA256(key="key", message=…).
+        // Published test vectors for SHA-1/256/384/512 of "abc" and HMAC-SHA256(key="key", message=…).
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(
             doc,
@@ -2052,6 +2241,102 @@ mod tests {
     }
 
     #[test]
+    fn reflected_numeric_constraints_and_nullable_keywords() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let input=document.createElement("input"), area=document.createElement("textarea");
+            let video=document.createElement("video"), progress=document.createElement("progress");
+            let result=[input.size, area.rows, video.crossOrigin===null];
+            input.size=4294967301;
+            area.rows=0;
+            video.crossOrigin="USE-CREDENTIALS";
+            result.push(input.size,area.getAttribute("rows"),video.crossOrigin);
+            video.crossOrigin=null;
+            result.push(video.hasAttribute("crossorigin"));
+            progress.setAttribute("max"," +.25e2trailing");
+            progress.max=-5;
+            result.push(progress.max);
+            progress.setAttribute("max","1e999");
+            result.push(progress.max);
+            try {input.size=0;}catch(e){result.push(e.name,input.size);}
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("20|2|true|5|2|use-credentials|false|25|1|IndexSizeError|5")
+        );
+    }
+
+    #[test]
+    fn reflected_accessors_are_shared_but_state_is_per_element() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let a=document.createElement("link"),b=document.createElement("link");
+            let descriptor=el=>Object.getOwnPropertyDescriptor(el,"href");
+            a.nonce="secret";
+            b.setAttribute("nonce","attribute");
+            descriptor(a).set.call(b,"/styles.css");
+            [descriptor(a).get===descriptor(b).get,a.href,b.href,a.nonce,b.nonce,a.hasAttribute("nonce")].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true||https://example.test/styles.css|secret|attribute|false")
+        );
+    }
+
+    #[test]
+    fn token_lists_preserve_identity_and_reentrant_changes() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let e=document.createElement("link"), list=e.relList, result=[];
+            e.relList="first second";
+            let it=list.values();
+            result.push(list instanceof DOMTokenList, list===e.relList, it.next().value);
+            e.rel="new other";
+            result.push(it.next().value);
+            list.add({toString(){e.rel="changed";return "last"}});
+            try {list.add("extra","bad token")}catch(e){result.push(e.name)}
+            result.push(list.value, 1 in list, "01" in list);
+            let output=document.createElement("output");
+            output.htmlFor="a b";
+            result.push(output.htmlFor[1],output.getAttribute("for"));
+            let svg=document.createElementNS("http://www.w3.org/2000/svg","a");
+            result.push(svg.relList===svg.relList);
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|first|other|InvalidCharacterError|changed last|true|false|b|a b|true")
+        );
+    }
+
+    #[test]
+    fn resizing_canvas_resets_commands_and_reflects_unsigned_defaults() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let canvas=document.createElement("canvas"), ctx=canvas.getContext("2d");
+            ctx.fillRect(0,0,1,1);
+            let drawn=ctx.__list.length>0;
+            canvas.width=-1;
+            canvas.height=4294967310;
+            [drawn,ctx.__list.length,canvas.width,canvas.height,canvas.getAttribute("width")].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("true|0|300|14|300"));
+    }
+
+    #[test]
     fn reflection_global_string_boolean_long_attributes() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(
@@ -2433,6 +2718,101 @@ mod tests {
         assert_eq!(out[0].value.as_deref(), Some("true"));
         // Setting a property on `window` creates a global.
         assert_eq!(out[1].value.as_deref(), Some("123"));
+    }
+
+    #[test]
+    fn event_subclasses_and_legacy_factories_keep_independent_state() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            class Gesture extends PointerEvent { label() { return this.pointerType; } }
+            let e=new Gesture("tap",{pointerType:"pen",clientX:12,ctrlKey:true});
+            let result=[e instanceof Gesture,e instanceof MouseEvent,e.label(),e.clientX,e.getModifierState("Control")];
+            let a=new MessageEvent("x"), b=document.createEvent("MessageEvent");
+            result.push(a.ports!==b.ports);
+            let items=[{name:"session"}], change=new CookieChangeEvent("change",{changed:items});
+            items.length=0;
+            result.push(Object.isFrozen(change.changed), change.changed===change.changed, change.changed.length);
+            try {Event.prototype.stopPropagation.call(Object.create(e));}catch(err){result.push(err.name);}
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|pen|12|true|true|true|true|1|TypeError")
+        );
+    }
+
+    #[test]
+    fn event_dispatch_handles_listener_replacement_and_passive_cancelation() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let t=new EventTarget(), seen=[];
+            const last=()=>seen.push("last");
+            t.addEventListener("x", e=>{
+                t.removeEventListener("x",last);
+                t.addEventListener("x",last);
+                e.preventDefault(); e.returnValue=false;
+                seen.push(e.defaultPrevented);
+                t.dispatchEvent(new Event("x"));
+            },{once:true,passive:true});
+            t.addEventListener("x",last);
+            seen.push(t.dispatchEvent(new Event("x",{cancelable:true})));
+            t.dispatchEvent(new Event("x"));
+            seen.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("false|last|true|last"));
+    }
+
+    #[test]
+    fn detached_event_path_is_scoped_snapshotted_and_cleared() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let p=document.createElement("div"), c=document.createElement("span"), log=[];
+            p.appendChild(c);
+            document.addEventListener("probe",()=>log.push("document"),true);
+            p.addEventListener("probe",e=>{log.push(e.eventPhase); c.remove();},true);
+            c.addEventListener("probe",e=>{
+                let path=e.composedPath();
+                log.push(path[0]===c,path[1]===p,path.length);
+                path.pop();
+            });
+            p.addEventListener("probe",e=>log.push(e.eventPhase,e.composedPath().length));
+            let e=new Event("probe",{bubbles:true});
+            c.dispatchEvent(e);
+            log.push(e.eventPhase,e.currentTarget===null,e.composedPath().length);
+            log.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("1|true|true|2|3|2|0|true|0"));
+    }
+
+    #[test]
+    fn event_abort_composition_preserves_first_reason_and_removes_listener() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let a=new AbortController(), b=new AbortController(), t=new EventTarget(), seen=[];
+            let signal=AbortSignal.any(new Set([a.signal,b.signal]));
+            seen.push(signal instanceof EventTarget,signal.aborted);
+            t.addEventListener("ping",()=>seen.push("ping"),{signal});
+            t.dispatchEvent(new Event("ping"));
+            const reason={id:1};
+            b.abort(reason); a.abort("ignored");
+            t.dispatchEvent(new Event("ping"));
+            try {signal.throwIfAborted()}catch(e){seen.push(e===reason)}
+            seen.push(AbortSignal.any([b.signal]).reason===reason);
+            seen.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("true|false|ping|true|true"));
     }
 
     #[test]
@@ -4842,6 +5222,118 @@ mod tests {
     }
 
     #[test]
+    fn traversal_filters_distinguish_skipping_from_pruning() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let r=document.createElement('main');
+            r.innerHTML='<div><b>a</b></div><p><i>b</i></p><u>c</u>';
+            let f={acceptNode(n){if(this!==f || n.nodeType!==1) throw Error();
+                return n.localName==='div'?3:n.localName==='p'?2:1}};
+            let w=document.createTreeWalker(r,NodeFilter.SHOW_ELEMENT,f);
+            let it=document.createNodeIterator(r,1,f), names=[], n;
+            while(n=it.nextNode()) names.push(n.localName);
+            [w.root===r,w.filter===f,w.firstChild().localName,w.nextSibling().localName,
+             w.previousSibling().localName,w.parentNode()===r,w.lastChild().localName,
+             w.previousNode().localName,w.nextNode().localName,w.nextNode()===null,
+             names.join(','),document.createNodeIterator(r,null).nextNode()===null,
+             document.createTreeWalker(r).whatToShow===NodeFilter.SHOW_ALL].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|b|u|b|true|u|b|u|true|main,b,i,u|true|true"),
+            "{:?}",
+            out.error
+        );
+    }
+
+    #[test]
+    fn traversal_repositions_live_iterators_on_removal() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let r=document.createElement('main');
+            r.innerHTML='<p><b>a</b></p><i>b</i>';
+            let a=document.createNodeIterator(r,4), b=document.createNodeIterator(r,4);
+            a.nextNode(); a.previousNode(); b.nextNode();
+            let p=r.firstChild, i=r.lastChild;
+            r.removeChild(p);
+            let checks=[a.pointerBeforeReferenceNode,a.referenceNode===i,
+                b.referenceNode===r,!b.pointerBeforeReferenceNode,b.nextNode()===i.firstChild];
+            a.nextNode(); a.previousNode(); r.removeChild(i);
+            checks.push(!a.pointerBeforeReferenceNode,a.referenceNode===r);
+            r.appendChild(p); checks.push(a.nextNode()===p.firstChild.firstChild);
+            i.appendChild(p); checks.push(a.referenceNode===r && a.nextNode()===null);
+            checks.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|true|true|true|true|true|true|true"),
+            "{:?}",
+            out.error
+        );
+    }
+
+    #[test]
+    fn traversal_filter_reentrancy_and_mutations() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            let r=document.createElement('main'), errors=[], calls=0;
+            r.innerHTML='<p></p>';
+            let w=document.createTreeWalker(r,1,n=>{
+                if(++calls===1) return w.nextNode();
+                if(calls===2) throw Error('stop');
+                if(calls===3){n.appendChild(document.createElement('i'));return 3}
+                return 1;
+            });
+            try{w.nextNode()}catch(e){errors.push(e.name)}
+            try{w.nextNode()}catch(e){errors.push(e.message)}
+            try{w.currentNode=null}catch(e){errors.push(e.name)}
+            errors.push(w.currentNode===r,w.nextNode().localName);
+            w.currentNode=r;
+            errors.push(w.nextNode()===r.firstChild);
+            errors.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("InvalidStateError|stop|TypeError|true|i|true"),
+            "{:?}",
+            out.error
+        );
+    }
+
+    #[test]
+    fn url_params_stay_live_across_iteration_and_reentrant_coercion() {
+        let result = env_eval(
+            "https://example.test/",
+            r#"
+            let u = new URL('https://example.org/?a=1&b=2');
+            let p = u.searchParams, seen = [];
+            p.forEach(function(v, k) {
+                seen.push(k + v);
+                if (k === 'a') p.append('c', '☃');
+            });
+            let it = p.keys(), a = it.next().value;
+            u.search = '?c=3&d=4';
+            let d = it.next().value;
+            p.set("z", {toString() { p.append('a','x'); return 'a b'; }});
+            p.sort();
+            [seen.join(','), a, d, p === u.searchParams, u.search, new URLSearchParams(p).toString()].join('|')
+        "#,
+        );
+        assert_eq!(
+            result.value.as_deref(),
+            Some("a1,b2,c☃|a|d|true|?a=x&c=3&d=4&z=a+b|a=x&c=3&d=4&z=a+b"),
+            "{:?}",
+            result.error
+        );
+    }
+
+    #[test]
     fn computed_inset_uses_used_value_for_positioned_box() {
         // position:absolute element with explicit top/left in a positioned container: the set sides
         // resolve to their own px; an auto side resolves to the used value derived from the
@@ -4980,6 +5472,28 @@ mod tests {
         assert_eq!(
             out.value.as_deref(),
             Some("#%EF%BF%BD|about:blank#%EF%BF%BD")
+        );
+    }
+
+    #[test]
+    fn session_storage_named_access_and_reentrant_coercion() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            var s = sessionStorage;
+            s.b = {toString:function(){s.a = 1; return "two";}};
+            var log = [s.length, s.getItem("b"), s.key(0), Object.keys(s).join(), "a" in s];
+            delete s.a;
+            log.push(s.length, s.getItem("a") === null, s.key(0));
+            s.clear();
+            log.push(s.length, Object.keys(s).length);
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("2|two|a|a,b|true|1|true|b|0|0"),
+            "{out:?}"
         );
     }
 
@@ -5189,6 +5703,32 @@ mod tests {
     }
 
     #[test]
+    fn multipart_and_cache_copies_have_independent_bodies() {
+        let (doc, _) = doc_with_body("");
+        let (_,out)=run_with_dom(doc,vec![r#"
+            (async () => {
+                const form=new FormData();
+                form.append('a','one'); form.append('a','two');
+                form.append('upload',new File(['abc'],'a.txt',{type:'text/plain'}));
+                const cache=await caches.open('forms');
+                const source=new Response(form);
+                await cache.put('/data?q=1',source);
+                await source.text();
+                const copy=await caches.match('/data?q=2',{cacheName:'forms',ignoreSearch:true});
+                const parsed=await copy.formData();
+                const f=parsed.get('upload');
+                const again=await cache.match('/data?q=1');
+                console.log([parsed.getAll('a').join(','),f.name,f.type,await f.text(),again.bodyUsed].join('|'));
+            })().catch(e=>console.log(String(e)));
+        "#.into()],"https://example.com/");
+        assert_eq!(
+            all_console(&out),
+            ["one,two|a.txt|text/plain|abc|false"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn cache_storage_put_match_keys_delete() {
         // CacheStorage/Cache: open a cache, put a Response, match it back (body intact via clone),
         // enumerate keys, then delete. Exercised on the window global (also exposed in workers).
@@ -5268,16 +5808,25 @@ mod tests {
 
     #[test]
     fn crypto_random_failure_never_returns_fallback_bytes() {
-        let out = env_eval(
-            "https://example.com/",
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        webcrypto::FAIL_RANDOM.set(true);
+        let out = eval_source(
+            ctx,
             r#"
-            __cryptoRandom = function () { return null; };
             var values = new Uint8Array([17, 23]), errors = [];
             try { crypto.getRandomValues(values); } catch (e) { errors.push(e.name); }
             try { crypto.randomUUID(); } catch (e) { errors.push(e.name); }
             errors.join(',') + ':' + values.join(',')
         "#,
+            "entropy-failure",
         );
+        webcrypto::FAIL_RANDOM.set(false);
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(
             out.value.as_deref(),
@@ -5330,6 +5879,230 @@ mod tests {
             out.value.as_deref(),
             Some("div|DIV|s|rect|svg|false|true|2|true|true|3|changed|Next|1")
         );
+    }
+
+    #[test]
+    fn svg_native_geometry_and_matrix_operations() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const el = name => document.createElementNS("http://www.w3.org/2000/svg",name);
+            const svg=el("svg"), path=el("path"), rect=el("rect");
+            path.setAttribute("d","M0 0L3 0L3 4Z M20 0h5");
+            rect.setAttribute("width","1in"); rect.setAttribute("height","4");
+            const p=path.getPointAtLength(14), b=path.getBBox();
+            const m=svg.createSVGMatrix().translate(10,20).rotate(90);
+            const q=p.matrixTransform(m), r=q.matrixTransform(m.inverse());
+            const t=svg.createSVGTransform();
+            t.setRotate(90,2,3);
+            let log=[path.getTotalLength(),p.x,p.y,b.width,b.height,
+                rect.getTotalLength(), Math.round(q.x),Math.round(q.y),
+                Math.round(r.x),Math.round(r.y),t.type,t.angle,
+                Math.round(t.matrix.e),Math.round(t.matrix.f)];
+            try {m.scale(0).inverse();} catch(e){log.push(e.name);}
+            try {SVGMatrix.prototype.rotate.call({},1);} catch(e){log.push(e.name);}
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("17|22|0|25|4|200|10|42|22|0|4|90|5|1|InvalidStateError|TypeError"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn native_attributes_preserve_namespace_collisions_and_node_identity() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=document.createElement('span'), map=el.attributes;
+            el.setAttributeNS('urn:a','p:x','first');
+            el.setAttributeNS('urn:b','p:x','second');
+            const [first,second]=map;
+            const copy=el.cloneNode();
+            let log=[map===el.attributes,Object.keys(map).join(','),map['p:x']===first,
+              copy.getAttributeNS('urn:b','x'),copy.getAttributeNames().join(',')];
+            log.push(map.removeNamedItemNS('urn:a','x')===first,first.ownerElement===null,
+              first.value,map[0]===second,el.getAttribute('p:x'));
+            first.nodeValue='new';
+            map.setNamedItemNS(first);
+            log.push(map.item(1)===first,first.ownerElement===el,el.getAttributeNS('urn:a','x'));
+            while (map.length) el.removeAttributeNode(map[0]);
+            log.push(map.length,second.textContent);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|0,1|true|second|p:x,p:x|true|true|first|true|second|true|true|new|0|second"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn native_mutations_preserve_ranges_and_fragment_order() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+          const root=document.createElement('div'), f=document.createDocumentFragment();
+          const t=document.createTextNode("a😀bc"), r=document.createRange();
+          f.append("x",t);root.appendChild(f);
+          r.setStart(t,4);r.setEnd(t,5);
+          const tail=t.splitText(3);
+          let log=[f.childNodes.length,tail.data,r.startContainer===tail,r.startOffset];
+          root.normalize();
+          log.push(root.textContent,r.startContainer===root.firstChild,r.startOffset);
+          root.firstChild.replaceData(1,3,'z');
+          log.push(root.textContent,r.startOffset);
+          try { root.firstChild.substringData(-1,1) } catch(e) { log.push(e.name) }
+          root.insertAdjacentHTML("afterbegin","<b>1</b><i>2</i>");
+          root.lastChild.before(root.children[1],root.children[0]);
+          log.push(root.textContent);log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("0|bc|true|1|xa😀bc|true|5|xzbc|3|IndexSizeError|21xzbc"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn svg_path_data_commands_and_animation() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+          const el=n=>document.createElementNS('http://www.w3.org/2000/svg',n);
+          const svg=el('svg'),p=el('path'),a=el('animate');
+          document.body.appendChild(svg);svg.appendChild(p);
+          p.setAttribute('d','m1e1-2 .5.4 A5 6 0 0112 14 Z 123');
+          let path=p.getPathData(), log=[path.length,path[1].type,path[1].values.join(','),p.pathSegList[2].sweepFlag];
+          p.setPathData(path); log.push(p.getAttribute('d'));
+          p.appendChild(a);a.setAttribute('attributeName','d');
+          a.setAttribute('from','m10 20 h10 v10 z l10 10');
+          a.setAttribute('to','M20 30 H30 V40 Z L40 50');a.setAttribute('dur','2s');
+          svg.setCurrentTime(1);
+          let list=p.animatedPathSegList;
+          log.push(list[1].x,list[2].y,list[4].x,list[4].y);
+          log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("4|l|0.5,0.4|1|m 10 -2 l 0.5 0.4 A 5 6 0 0 1 12 14 Z|25|35|30|40"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn svg_live_presentation_and_viewport_bounds() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=n=>document.createElementNS('http://www.w3.org/2000/svg',n);
+            const svg=el("svg"),g=el("g"),r=el("rect"),use=el("use");
+            document.body.appendChild(svg);svg.appendChild(g);g.appendChild(r);
+            g.setAttribute("fill","red");g.setAttribute("transform","translate(3,4)");
+            r.setAttribute("width","8");r.setAttribute("height","6");
+            r.setAttribute("transform","scale(2)");
+            const style=getComputedStyle(r), log=[style.fill,g.getBBox().width,r.getCTM().e,
+                svg.checkIntersection(r,{x:4,y:5,width:3,height:4})];
+            r.setAttribute("paint-order","stroke fill markers");
+            r.setAttribute("fill",'#0f0'); r.setAttribute("stroke-opacity","0.5");
+            log.push(style.fill,style.paintOrder,style.getPropertyValue('stroke-opacity'),
+                'strokeWidth' in style,style.length>0,[...style][0]===style.item(0));
+            try{style.fill='none'}catch(e){log.push(e.name)}
+            g.setAttribute('id','group');use.setAttribute('href','#group');g.appendChild(use);
+            log.push(g.getBBox().width);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(out.value.as_deref(),Some("rgb(255, 0, 0)|16|3|true|rgb(0, 255, 0)|stroke|0.5|true|true|true|NoModificationAllowedError|16"),"{out:?}");
+    }
+
+    #[test]
+    fn svg_lengths_and_lists_retain_their_sources() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=n=>document.createElementNS('http://www.w3.org/2000/svg',n);
+            const svg=el("svg"),g=el("g"),r=el("rect"),t=el("text");
+            const width=r.width, x=t.x.baseVal, transforms=g.transform.baseVal;
+            const l=svg.createSVGLength(); l.valueAsString="2in";
+            let log=[l.value,l.unitType]; l.convertToSpecifiedUnits(5);log.push(l.valueAsString);
+            width.baseVal.valueAsString='1in';log.push(width.animVal.value,width.baseVal.valueInSpecifiedUnits);
+            try{width.animVal.value=7}catch(e){log.push(e.name)}
+            t.setAttribute("x","1 2 3"); log.push(x.length,x.getItem(2).value);
+            g.setAttribute("transform","scale(2) translate(3,4)");
+            log.push(transforms.length,transforms.consolidate().matrix.e);
+            g.removeAttribute('transform');log.push(transforms.length);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("192|8|192px|96|1|NoModificationAllowedError|3|3|2|6|0"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn svg_native_animation_clock_and_targeting() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const el = name => document.createElementNS("http://www.w3.org/2000/svg",name);
+            const svg=el("svg"),rect=el("rect"),a=el("animate");
+            document.body.appendChild(svg); svg.appendChild(rect); svg.appendChild(a);
+            rect.setAttribute("id","shape");
+            rect.setAttribute("width","2");
+            a.setAttribute("attributeName","width"); a.setAttribute("href",'#shape');
+            a.setAttribute("begin","250ms"); a.setAttribute("dur","00:02");
+            a.setAttribute("values","10;30;40"); a.setAttribute("calcMode","paced");
+            a.setAttribute("repeatCount","2"); a.setAttribute("accumulate","sum");
+            a.setAttribute("fill","freeze");
+            svg.pauseAnimations();
+            let log=[svg.animationsPaused(),a.getStartTime(),a.getSimpleDuration(),rect.width.animVal.value];
+            for (let time of [1.25,3.25,4.25]) {
+                svg.setCurrentTime(time);log.push(rect.width.animVal.value);
+            }
+            a.removeAttribute("href");rect.appendChild(a);
+            a.setAttribute("calcMode","discrete");
+            svg.setCurrentTime(1.25);
+            log.push(rect.width.animVal.value,rect.width.baseVal.value,rect.ownerSVGElement===svg);
+            log.join("|")
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|0.25|2|2|25|65|80|30|2|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn svg_native_enumerations_lists_and_descriptors() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const el = name => document.createElementNS("http://www.w3.org/2000/svg",name);
+            const p=el("pattern"),l=el("polyline"),g=el("linearGradient");
+            const units=p.patternUnits;
+            const log=[units===p.patternUnits, units.baseVal,g.x2.baseVal.valueAsString];
+            units.baseVal=1;
+            log.push(units.animVal,p.getAttribute("patternUnits"));
+            try{units.baseVal=9;}catch(e){log.push(e.name);}
+            l.setAttribute("points","1,2 3,4");
+            log.push(l.points.length,l.points.getItem(1).y);
+            try{l.points.getItem(2);}catch(e){log.push(e.name);}
+            const d=Object.getOwnPropertyDescriptor(SVGRectElement.prototype,"width");
+            log.push(d.get.name,d.enumerable,d.configurable,SVGPointList.prototype.getItem.length);
+            try{d.get.call(l);}catch(e){log.push(e.name);}
+            log.join("|")
+        "#,
+        );
+        assert_eq!(out.value.as_deref(),Some("true|2|100%|1|userSpaceOnUse|TypeError|2|4|IndexSizeError|get width|true|true|1|TypeError"),"{out:?}");
     }
 
     #[test]
@@ -5559,6 +6332,34 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("a=1; b=2"));
+    }
+
+    #[test]
+    fn cookie_store_reports_document_and_fetch_changes() {
+        let (doc, body) = doc_with_body("");
+        let (doc,out)=run_with_dom(doc,vec![r#"
+            let changes=[];
+            cookieStore.onchange=e=>{
+                changes.push(e.changed.map(c=>c.name+'='+c.value).join(','));
+                document.body.setAttribute('data-changes',changes.join('|'));
+            };
+            document.cookie='a=1';
+            cookieStore.set('b','2');
+            globalThis.__startFetch=()=>123;
+            fetch('/test');
+            __setCookie('a=3');
+            __resolveFetch(123,JSON.stringify({ok:true,status:200,body:''}));
+            cookieStore.get({url:'/other'}).catch(e=>document.body.setAttribute('data-error',e.name));
+        "#.into()],"https://x/");
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-changes").as_deref(),
+            Some("a=1|b=2|a=3")
+        );
+        assert_eq!(
+            attr_of(&doc, body, "data-error").as_deref(),
+            Some("TypeError")
+        );
     }
 
     #[test]
@@ -5970,6 +6771,36 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn resource_observer_snapshots_buffered_and_live_batches() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const log = [];
+            __recordResourceTiming("first", "css");
+            const po = new PerformanceObserver(function(list, observer) {
+                const e = list.getEntries()[0];
+                log.push([this === po, observer === po, e.name,
+                    list.getEntriesByName(e.name, "resource").length,
+                    list.getEntriesByType("resource").length].join(","));
+                document.body.setAttribute("log", log.join("|"));
+            });
+            po.observe({type:"resource", buffered:true});
+            __recordResourceTiming("second", "css");
+            performance.clearResourceTimings();
+            log.push("sync");
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "log").as_deref(),
+            Some("sync|true,true,first,1,1|true,true,second,1,1")
+        );
     }
 
     #[test]
@@ -6955,9 +7786,14 @@ mod tests {
             "#
             .to_string(),
         );
-        // The worker script (JSON-escaped into the envelope body): reply via event.source.postMessage.
-        let worker_body = "self.skipWaiting();\\nself.addEventListener('message', function (e) { e.source.postMessage('pong:' + e.data); });";
+        // Imported global lexicals persist only in the worker. The listener can
+        // use the imported binding without leaking page globals into the worker.
         let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            let worker_body = if u.ends_with("prefix.js") {
+                "const prefix = typeof document === 'undefined' && self === globalThis ? 'pong:' : 'wrong realm:';"
+            } else {
+                "importScripts('prefix.js'); self.skipWaiting(); self.addEventListener('message', function (e) { e.source.postMessage(prefix + e.data); });"
+            };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{worker_body}"}}"#
             ))
@@ -8195,6 +9031,33 @@ mod tests {
     }
 
     #[test]
+    fn blob_views_slice_and_file_reader_use_snapshot_bytes() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const src=new Uint8Array([0,65,66,67,0]);
+            const file=new File([src.subarray(1,4)],'letters.txt',{type:'text/plain'});
+            src.fill(0);
+            const copy=structuredClone(file.slice(-2));
+            const reader=new FileReader();
+            let count=0;
+            reader.onload=()=>count++;
+            reader.onloadend=()=>document.body.setAttribute('result',
+              [file instanceof Blob, file.size,copy.size,reader.result,count].join('|'));
+            reader.readAsDataURL(copy);
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "result").as_deref(),
+            Some("true|3|2|data:text/plain;base64,QkM=|1")
+        );
+    }
+
+    #[test]
     fn dedicated_worker_from_blob_object_url() {
         // `new Worker(URL.createObjectURL(new Blob([src])))` — an inline (blob/data:) worker. The
         // page decodes the data: URL and hands the source to the worker context directly. The worker
@@ -8205,7 +9068,7 @@ mod tests {
         modules.insert(
             entry.clone(),
             r#"
-                var src = "postMessage('to:' + (typeof performance.timeOrigin));";
+                var src = "postMessage([typeof performance.timeOrigin, typeof document, typeof window, 'webkitURL' in self, btoa('A')].join('|'));";
                 var w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
                 w.onmessage = function (e) { document.body.setAttribute('data-reply', e.data); };
             "#
@@ -8229,7 +9092,10 @@ mod tests {
             dom::NodeData::Element(e) => e.attrs.get("data-reply").cloned(),
             _ => None,
         };
-        assert_eq!(reply.as_deref(), Some("to:number"));
+        assert_eq!(
+            reply.as_deref(),
+            Some("number|undefined|undefined|false|QQ==")
+        );
     }
 
     #[test]
@@ -8361,9 +9227,34 @@ mod tests {
     }
 
     #[test]
+    fn native_canvas_snapshots_styles_and_crops_transparent_pixels() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(4,4), p=c.getContext('2d');
+            const grad=p.createLinearGradient(0,0,2,2);
+            grad.addColorStop(0,'red');grad.addColorStop(1,'blue');
+            p.fillStyle=grad;p.save();p.translate(1,1);
+            p.fillStyle='#ff0000';p.fillRect(0,0,2,2);p.restore();
+            const log=[p.fillStyle===grad,p.getTransform().e,p.getImageData(-1,1,3,1).data.join(',')];
+            p.fillRect(0,0,2,2);grad.addColorStop(.5,'green');
+            log.push(p.__list[1].stops.length);
+            p.setLineDash([2,3,4]);p.save();p.setLineDash([]);p.restore();
+            log.push(p.getLineDash().join(','));c.width=4;log.push(p.__list.length);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|0|0,0,0,0,0,0,0,0,255,0,0,255|2|2,3,4,2,3,4|0"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn offscreen_canvas_2d_reads_back_drawn_pixels() {
         // An OffscreenCanvas 2D context records a display list; getImageData rasterizes it
-        // synchronously via the paint-crate rasterizer (the __rasterizeCanvas native), so a filled
+        // synchronously via the paint-crate rasterizer, so a filled
         // rect reads back as the fill color — no engine compositing pass needed.
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();
@@ -8764,6 +9655,47 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("true|Infinity|1|false"));
+    }
+
+    #[test]
+    fn native_streams_pipe_transform_and_decode_split_utf8() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const chunks=[];
+            const source=new ReadableStream({start(c){
+                c.enqueue(new Uint8Array([0x61,0xe2]));
+                c.enqueue(new Uint8Array([0x82,0xac]));
+                c.close();
+            }});
+            source.pipeThrough(new TextDecoderStream())
+              .pipeThrough(new TransformStream({transform(s,c){c.enqueue(s.toUpperCase())}}))
+              .pipeTo(new WritableStream({write(s){chunks.push(s)}}))
+              .then(()=>document.body.setAttribute('data-text',chunks.join('')));
+        "#
+            .into()],
+            "https://x/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "data-text").as_deref(), Some("A€"));
+    }
+
+    #[test]
+    fn reopening_xhr_ignores_the_previous_completion() {
+        let out = env_eval(
+            "https://x/",
+            r#"
+            let calls=0;globalThis.__startFetch=()=>++calls;
+            const x=new XMLHttpRequest();let loads=[];
+            x.onload=()=>loads.push(x.responseText);
+            x.open('GET','/one');x.send();x.open('GET','/two');x.send();
+            __resolveFetch(1,JSON.stringify({body:'old'}));
+            __resolveFetch(2,JSON.stringify({body:'new'}));
+            [x.status,loads.join()].join('|')
+        "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("200|new"));
     }
 
     #[test]
@@ -9408,12 +10340,15 @@ mod tests {
                 assert_eq!(metrics,format!("{width},400,{},{dark},{bytes}",if dark {2} else {1}));
                 let (initial,_,_) = session.repl_eval("getComputedStyle(document.getElementById('box')).width");
                 assert_eq!(initial,format!("{}px",width/2));
-                let marker = if dark { 7 } else { 3 };
-                let script = format!("__commitSelection({marker},1,{marker},4); __clearHighlights(); __addHighlight('tab{marker}',{marker}); window.scrollTo(0,{});",width/2);
-                session.repl_eval(&script);
+                let offset = if dark { 1 } else { 2 };
+                let script = format!("const text=document.getElementById('box').firstChild;
+                    getSelection().setBaseAndExtent(text,{offset},text,4);
+                    CSS.highlights.set('tab{offset}',new Highlight(getSelection().getRangeAt(0)));
+                    window.scrollTo(0,{}); text.__node",width/2);
+                let marker = session.repl_eval(&script).0.parse::<usize>().unwrap();
                 barrier.wait();
-                assert_eq!(active_selection(),Some((marker,1,marker,4)));
-                assert_eq!(active_highlights(),vec![(marker,format!("tab{marker}"))]);
+                assert_eq!(active_selection(),Some((marker,offset,marker,4)));
+                assert_eq!(active_highlights(),vec![(marker,format!("tab{offset}"))]);
                 assert_eq!(take_pending_scroll(),Some((width/2) as f32));
                 assert_eq!(take_pending_scroll(),None);
                 // Live host changes must reach the already-running session and invalidate its
@@ -9780,6 +10715,30 @@ mod tests {
     }
 
     #[test]
+    fn media_lists_recheck_viewport_and_snapshot_listeners() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            __viewportChanged(400,800,1);
+            const log=[], q=matchMedia("print, only screen and (min-width: 40em) and (min-resolution:192dpi)");
+            function second(e){log.push(e.target===q)}
+            q.addListener(function(e){log.push(e.matches);q.removeEventListener('change',second)});
+            q.addListener(second);
+            __viewportChanged(800,400,2);
+            __viewportChanged(801,400,2);
+            __viewportChanged(801,400,1);
+            log.push(q.matches,outerWidth,matchMedia("not screen and (orientation: portrait)").matches);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|false|false|801|true"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn browser_bootstrap_propagates_failed_identity_writes() {
         let mut engine = Engine::new();
         let ctx = engine.ctx();
@@ -9787,7 +10746,7 @@ mod tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body>kept</body>")))),
         );
-        assert!(eval_internal(ctx,"Object.defineProperty(globalThis, '__userAgent', {set(){throw new Error('interrupted')}})", "<setup>"));
+        assert!(eval_internal(ctx,"Object.defineProperty(globalThis, 'navigator', {set(){throw new Error('interrupted')}})", "<setup>"));
         assert_eq!(
             install_browser_environment(ctx, "https://example.test/"),
             Err("browser bootstrap: set browser identity")
@@ -10401,6 +11360,34 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("3|A|B|tail"));
+    }
+
+    #[test]
+    fn mutation_errors_follow_dom_validation_order() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const p = document.createElement("p");
+            const stranger = document.createElement("div");
+            const t = document.createTextNode("");
+            const dt = document.implementation.createDocumentType("html", "", "");
+            const d = document.implementation.createHTMLDocument();
+            const a = document.createElement("a");
+            a.appendChild(p);
+            function error(f) { try { f(); } catch(e) { return e.name; } }
+            [
+              error(() => p.insertBefore(d, stranger)),
+              error(() => p.insertBefore(dt, stranger)),
+              error(() => t.replaceChild(p, stranger)),
+              error(() => p.replaceChild(a, stranger)),
+              error(() => p.replaceChild(p, stranger)),
+              error(() => p.replaceChild(dt, stranger)),
+              p.parentNode === a && !p.firstChild && !stranger.parentNode
+            ].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("NotFoundError|NotFoundError|HierarchyRequestError|HierarchyRequestError|HierarchyRequestError|NotFoundError|true"));
     }
 
     #[test]

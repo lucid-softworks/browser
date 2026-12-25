@@ -1,6 +1,7 @@
 //! Realm-local SVG interface objects. Parents precede children. Only names
 //! and integer constants are shared across documents, never JS objects.
 use super::*;
+pub(super) mod members;
 
 const INTERFACES: &[(&str, Option<&str>)] = &[
     ("SVGLength", None),
@@ -375,23 +376,5 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
     for &(name, entries) in CONSTANTS {
         classes.constants(ctx, name, entries)?;
     }
-    let global = ctx.global_this();
-    let names = ctx.make_array(
-        INTERFACES
-            .iter()
-            .map(|(name, _)| Value::str(*name))
-            .collect(),
-    );
-    ctx.member_set(&global, "__svgInterfaceNames", names)?;
-    let lookup = ctx.new_native_fn(
-        "__svgInterface",
-        1,
-        Rc::new(|_, _, args| {
-            Ok(match args.first() {
-                Some(Value::Str(tag)) => interface(tag).map(Value::str).unwrap_or(Value::Undefined),
-                _ => Value::Undefined,
-            })
-        }),
-    );
-    ctx.member_set(&global, "__svgInterface", lookup)
+    members::prepare(ctx)
 }

@@ -1,5 +1,8 @@
 //! DOM name validation and arena allocation for Document element factories.
 use super::*;
+mod attributes;
+pub(super) mod document;
+mod transfer;
 
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -39,7 +42,8 @@ fn text(ctx: &mut Ctx, value: Option<&Value>) -> Result<String, Value> {
         .to_string())
 }
 
-struct Name {
+#[derive(Clone)]
+pub(super) struct Name {
     ns: Option<String>,
     qualified: String,
     prefix: Option<String>,
@@ -47,6 +51,15 @@ struct Name {
 }
 
 impl Name {
+    fn decoded(self) -> Self {
+        Self {
+            ns: self.ns.map(|s| decode_lumen_string(&s)),
+            prefix: self.prefix.map(|s| decode_lumen_string(&s)),
+            local: decode_lumen_string(&self.local),
+            qualified: decode_lumen_string(&self.qualified),
+        }
+    }
+
     fn extract(ctx: &mut Ctx, args: &[Value]) -> Result<Self, Value> {
         let ns = match args.first() {
             None | Some(Value::Null | Value::Undefined) => None,
@@ -101,7 +114,7 @@ impl Name {
     }
 }
 
-fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Value> {
+pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Value> {
     let name = if namespaced {
         Name::extract(ctx, args)?
     } else {
@@ -116,6 +129,9 @@ fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Valu
             qualified,
         }
     };
+    allocate(ctx, name)
+}
+fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
     let global = ctx.global_this();
     let meta = name.metadata(ctx, true)?;
     let mut tag = decode_lumen_string(&name.local);
@@ -127,7 +143,7 @@ fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Valu
             tag,
             attrs: Default::default(),
             value: None,
-            namespace: None,
+            namespace: name.ns.filter(|ns| ns != HTML),
         }),
         None,
     );
@@ -145,50 +161,13 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
         Rc::new(|ctx, _, args| Name::extract(ctx, args)?.metadata(ctx, false)),
     );
     ctx.member_set(global, "__validateAndExtractName", validate)?;
-    let valid = ctx.new_native_fn(
-        "isValidName",
-        1,
-        Rc::new(|ctx, _, args| Ok(Value::Bool(valid_name(&text(ctx, args.first())?, false)))),
-    );
-    ctx.member_set(global, "__validName", valid)?;
-    let install = ctx.new_native_fn(
-        "__installFactories",
-        5,
-        Rc::new(|ctx, _, args| {
-            let [doc, names, token, replace, lookup] = args else {
-                return Err(ctx.make_error("TypeError", "Missing document factory state"));
-            };
-            let global = ctx.global_this();
-            ctx.set_realm_value_for_host(&global, "browser.names", names.clone());
-            ctx.set_realm_value_for_host(&global, "browser.attributeKey", lookup.clone());
-            ctx.set_realm_value_for_host(&global, "browser.nodeToken", token.clone());
-            ctx.set_realm_value_for_host(&global, "browser.replaceData", replace.clone());
-            document_nodes(ctx, doc)?;
-            for (key, ns) in [("createElement", false), ("createElementNS", true)] {
-                let factory = ctx.new_native_fn(
-                    key,
-                    if ns { 2 } else { 1 },
-                    Rc::new(move |ctx, _, args| create(ctx, args, ns)),
-                );
-                ctx.member_set(doc, key, factory)?;
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    ctx.member_set(global, "__installFactories", install)
+    document::install(ctx, global)?;
+    attributes::factories(ctx, global)
 }
 
-/// Ordinary attributes live directly in the arena. Only elements with an
-/// existing NamedNodeMap can have private keys for colliding qualified names.
-fn attribute_key(ctx: &mut Ctx, obj: &Value, name: &str) -> Result<String, Value> {
-    let global = ctx.global_this();
-    let lookup = ctx
-        .realm_value_for_host(&global, "browser.attributeKey")
-        .expect("attribute lookup");
-    match ctx.invoke(lookup, Value::Undefined, &[obj.clone(), Value::str(name)])? {
-        Value::Str(key) => Ok(decode_lumen_string(&key)),
-        _ => Ok(decode_lumen_string(name)),
-    }
+fn attribute_key(ctx: &mut Ctx, id: dom::NodeId, name: &str) -> String {
+    let name = decode_lumen_string(name);
+    attributes::qualified(ctx, id, &name).unwrap_or(name)
 }
 
 pub(super) fn install_attributes(
@@ -219,7 +198,7 @@ pub(super) fn install_attributes(
                 if matches!(ctx.member_get(&obj,"namespaceURI")?, Value::Str(ns) if &*ns==HTML) {
                     name.make_ascii_lowercase();
                 }
-                let key = attribute_key(ctx, &obj, &name)?;
+                let key = attribute_key(ctx, id, &name);
                 let old = {
                     let doc = state.doc.borrow();
                     let dom::NodeData::Element(e) = &doc.get(id).data else {
@@ -236,7 +215,7 @@ pub(super) fn install_attributes(
                 let value = text(ctx, args.get(1))?;
                 // DOMString coercion can run page code and replace the attribute.
                 let key = if args[1].as_obj().is_some() {
-                    attribute_key(ctx, &obj, &name)?
+                    attribute_key(ctx, id, &name)
                 } else {
                     key
                 };
@@ -263,7 +242,7 @@ pub(super) fn install_attributes(
         );
         interfaces.builtin(ctx, proto, method, f)?;
     }
-    Ok(())
+    attributes::install(ctx, proto, interfaces)
 }
 
 fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {

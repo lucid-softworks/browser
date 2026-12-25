@@ -1,0 +1,347 @@
+//! Shared Node methods use canonical arena handles even when a page replaces
+//! a wrapper's prototype or shadows the public parentNode accessor.
+use super::*;
+use creation::document::wrap;
+use dom::{NodeData, NodeId};
+fn illegal(ctx: &mut Ctx) -> Value {
+    ctx.make_error("TypeError", "Expected a Node")
+}
+fn check(ctx: &mut Ctx, node: &Value) -> Js<Option<NodeId>> {
+    if node.as_obj().is_none() {
+        return Err(illegal(ctx));
+    }
+    let value = ctx.member_get(node, "__node")?;
+    if let Some(id) = wrappers::node_id(ctx, &value) {
+        let cached = call(ctx, "__cachedNode", &[value])?;
+        if ctx.values_strict_equal(&cached, node) {
+            return Ok(Some(id));
+        }
+    } else {
+        let ctor = global(ctx, "Node")?;
+        if ctx.instance_of_value(node, &ctor)? {
+            return Ok(None);
+        }
+    }
+    Err(illegal(ctx))
+}
+fn content(ctx: &mut Ctx, obj: Value, set: bool, args: &[Value]) -> Js {
+    check(ctx, &obj)?;
+    let kind = number(ctx, &obj, "nodeType")? as i32;
+    if matches!(kind, 9 | 10) {
+        return Ok(if set { Undefined } else { Null });
+    }
+    let source = ctx.member_get(&obj, "__templateSource")?;
+    let id = if matches!(source, Undefined) {
+        ctx.member_get(&obj, "__node")?
+    } else {
+        source
+    };
+    if !set {
+        return if kind == 2 {
+            ctx.member_get(&obj, "value")
+        } else {
+            call(ctx, "__textContent", &[id])
+        };
+    }
+    let input = arg(args, 0);
+    let text = if matches!(input, Undefined | Null) {
+        Value::str("")
+    } else {
+        Value::str(ctx.coerce_string(input)?)
+    };
+    if kind == 2 {
+        ctx.member_set(&obj, "value", text)?;
+    } else if matches!(kind, 3 | 4 | 7 | 8) {
+        let old = call(ctx, "__textContent", std::slice::from_ref(&id))?;
+        let old_len = ctx.member_get(&old, "length")?;
+        let new_len = ctx.member_get(&text, "length")?;
+        call(ctx, "__setTextContent", &[id.clone(), text])?;
+        call(ctx, "__rangesReplaceData", &[id, Num(0.), old_len, new_len])?;
+    } else {
+        call(ctx, "__setTextContent", &[id, text])?;
+    }
+    Ok(Undefined)
+}
+fn parent(ctx: &mut Ctx, id: NodeId, composed: bool) -> Js<Option<NodeId>> {
+    if !composed {
+        let shadow = global(ctx, "__shadowRootIds")?;
+        if shadow.as_obj().is_some() && flag(ctx, &shadow, &id.0.to_string())? {
+            return Ok(None);
+        }
+    }
+    let state = host_state(ctx);
+    let Some(p) = state.doc.borrow().get(id).parent else {
+        return Ok(None);
+    };
+    if matches!(&state.doc.borrow().get(p).data,NodeData::Element(e) if e.tag=="template") {
+        let tpl = wrap(ctx, p)?;
+        let frag = ctx.member_get(&tpl, "content")?;
+        if frag.as_obj().is_some() {
+            let v = ctx.member_get(&frag, "__node")?;
+            return Ok(wrappers::node_id(ctx, &v));
+        }
+    }
+    Ok(Some(p))
+}
+fn method(ctx: &mut Ctx, obj: Value, op: &'static str, args: &[Value]) -> Js {
+    if op == "hasChildNodes" {
+        let list = ctx.member_get(&obj, "childNodes")?;
+        return Ok(Bool(list.as_obj().is_some() && flag(ctx, &list, "length")?));
+    }
+    let id = check(ctx, &obj)?;
+    let v = arg(args, 0);
+    let count = host_state(ctx).doc.borrow().len();
+    if op == "contains" {
+        if args.is_empty() {
+            return Err(illegal(ctx));
+        }
+        if matches!(v, Null | Undefined) {
+            return Ok(Bool(false));
+        }
+        if ctx.values_strict_equal(&obj, v) {
+            return Ok(Bool(true));
+        }
+        let mut cur = check(ctx, v)?;
+        for _ in 0..count {
+            let Some(n) = cur else { break };
+            if id == cur {
+                return Ok(Bool(true));
+            }
+            cur = parent(ctx, n, false)?;
+        }
+        return Ok(Bool(false));
+    }
+    let Some(mut id) = id else { return Ok(obj) };
+    let composed = v.boolean_value(ctx) && flag(ctx, v, "composed")?;
+    for _ in 0..count {
+        let Some(p) = parent(ctx, id, composed)? else {
+            break;
+        };
+        id = p;
+    }
+    wrap(ctx, id)
+}
+fn navigation(ctx: &mut Ctx, proto: &Value, element: bool) {
+    let names = if element {
+        "children firstElementChild lastElementChild childElementCount nextElementSibling previousElementSibling"
+    } else {
+        "firstChild lastChild nextSibling previousSibling parentNode childNodes"
+    };
+    for key in names.split_whitespace() {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, obj, _| {
+                let raw = ctx.member_get(&obj, "__node")?;
+                let id = wrappers::node_id(ctx, &raw).ok_or_else(|| illegal(ctx))?;
+                let is_element = matches!(
+                    host_state(ctx).doc.borrow().get(id).data,
+                    NodeData::Element(_)
+                );
+                if element && !is_element {
+                    return Err(illegal(ctx));
+                }
+                let desc = collections::reflect(
+                    ctx,
+                    "getOwnPropertyDescriptor",
+                    &[obj.clone(), Value::str(key)],
+                )?;
+                if desc.as_obj().is_some() {
+                    let f = ctx.member_get(&desc, "get")?;
+                    if f.is_callable() {
+                        return ctx.invoke(f, obj, &[]);
+                    }
+                }
+                if key == "childNodes" && is_element {
+                    return node_properties::children(ctx, obj, id, false);
+                }
+                Ok(Null)
+            }),
+        );
+        ctx.define_accessor_value(proto, key, Some(get), None, true);
+    }
+}
+pub(super) fn by_id(ctx: &mut Ctx, obj: Value, args: &[Value]) -> Js {
+    let source = ctx.member_get(&obj, "__templateSource")?;
+    let raw = if matches!(source, Undefined) {
+        ctx.member_get(&obj, "__node")?
+    } else {
+        source
+    };
+    let name = Value::str(ctx.coerce_string(arg(args, 0))?);
+    let found = call(ctx, "__findElementByIdWithin", &[raw, name])?;
+    match wrappers::node_id(ctx, &found) {
+        Some(id) => wrap(ctx, id),
+        None => Ok(Null),
+    }
+}
+pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    let g = ctx.global_this();
+    let equal = ctx.new_native_fn("__nodesEqual", 2, Rc::new(equal));
+    hidden(ctx, &g, "__nodesEqual", equal)?;
+    let api = wrappers::Interfaces::new(ctx)?;
+    api.install(ctx, "EventTarget", None, false)?;
+    api.install(ctx, "Node", Some("EventTarget"), false)?;
+    api.constants(
+        ctx,
+        "Node",
+        &[
+            ("ELEMENT_NODE", 1),
+            ("ATTRIBUTE_NODE", 2),
+            ("TEXT_NODE", 3),
+            ("CDATA_SECTION_NODE", 4),
+            ("ENTITY_REFERENCE_NODE", 5),
+            ("ENTITY_NODE", 6),
+            ("PROCESSING_INSTRUCTION_NODE", 7),
+            ("COMMENT_NODE", 8),
+            ("DOCUMENT_NODE", 9),
+            ("DOCUMENT_TYPE_NODE", 10),
+            ("DOCUMENT_FRAGMENT_NODE", 11),
+            ("NOTATION_NODE", 12),
+            ("DOCUMENT_POSITION_DISCONNECTED", 1),
+            ("DOCUMENT_POSITION_PRECEDING", 2),
+            ("DOCUMENT_POSITION_FOLLOWING", 4),
+            ("DOCUMENT_POSITION_CONTAINS", 8),
+            ("DOCUMENT_POSITION_CONTAINED_BY", 16),
+            ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32),
+        ],
+    )?;
+    let node = prototype(ctx, "Node")?;
+    let get = ctx.new_native_fn(
+        "get textContent",
+        0,
+        Rc::new(|ctx, o, args| content(ctx, o, false, args)),
+    );
+    let set = ctx.new_native_fn(
+        "set textContent",
+        1,
+        Rc::new(|ctx, o, args| content(ctx, o, true, args)),
+    );
+    ctx.define_accessor_value(&node, "textContent", Some(get), Some(set), true);
+    navigation(ctx, &node, false);
+    for (k, n) in [("contains", 1), ("getRootNode", 0), ("hasChildNodes", 0)] {
+        let f = ctx.new_native_fn(
+            k,
+            n,
+            Rc::new(move |ctx, obj, args| method(ctx, obj, k, args)),
+        );
+        hidden(ctx, &node, k, f)?;
+    }
+    api.install(ctx, "CharacterData", Some("Node"), false)?;
+    for (name, key) in [("Text", "__createText"), ("Comment", "__createComment")] {
+        let ctor = ctx.new_native_fn(
+            name,
+            1,
+            Rc::new(move |ctx, _, args| {
+                let v = arg(args, 0);
+                let text = if matches!(v, Undefined) {
+                    Value::str("")
+                } else {
+                    Value::str(ctx.coerce_string(v)?)
+                };
+                let id = call(ctx, key, &[text])?;
+                call(ctx, "__nodeFor", &[id])
+            }),
+        );
+        let proto = Value::Obj(ctx.new_object());
+        ctx.set_constructor_prototype(&ctor, &proto);
+        hidden(ctx, &g, name, ctor)?;
+        api.install(ctx, name, Some("CharacterData"), false)?;
+    }
+    for (name, parent) in [
+        ("CDATASection", "Text"),
+        ("ProcessingInstruction", "CharacterData"),
+        ("DocumentFragment", "Node"),
+        ("ShadowRoot", "DocumentFragment"),
+        ("DocumentType", "Node"),
+        ("Attr", "Node"),
+        ("Element", "Node"),
+    ] {
+        api.install(ctx, name, Some(parent), false)?;
+    }
+    let frag = prototype(ctx, "DocumentFragment")?;
+    let f = ctx.new_native_fn("getElementById", 1, Rc::new(by_id));
+    hidden(ctx, &frag, "getElementById", f)?;
+    let element = prototype(ctx, "Element")?;
+    navigation(ctx, &element, true);
+    Ok(())
+}
+
+// Use a work list for deep trees and compare attribute sets independently of
+// their insertion order. XML documents and the main arena use the same path.
+fn equal(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    let mut work = vec![(arg(args, 0).clone(), arg(args, 1).clone())];
+    let mut visited = std::collections::HashSet::new();
+    while let Some((a, b)) = work.pop() {
+        if ctx.values_strict_equal(&a, &b) {
+            continue;
+        }
+        if a.as_obj().is_none() || b.as_obj().is_none() {
+            return Ok(Bool(false));
+        }
+        if !visited.insert((ctx.object_addr(&a), ctx.object_addr(&b))) {
+            continue;
+        }
+        let ty = number(ctx, &a, "nodeType")?;
+        if ty != number(ctx, &b, "nodeType")? {
+            return Ok(Bool(false));
+        }
+        let fields = match ty as i32 {
+            1 => "namespaceURI prefix localName",
+            2 => "namespaceURI prefix localName value",
+            3 | 4 | 8 => "data",
+            7 => "target data",
+            10 => "name publicId systemId",
+            _ => "",
+        };
+        for key in fields.split_whitespace() {
+            let left = ctx.member_get(&a, key)?;
+            let right = ctx.member_get(&b, key)?;
+            if !ctx.values_strict_equal(&left, &right)
+                && (left.boolean_value(ctx) || right.boolean_value(ctx))
+            {
+                return Ok(Bool(false));
+            }
+        }
+        if ty == 2. {
+            continue;
+        }
+        if ty == 1. && attrs(ctx, &a)? != attrs(ctx, &b)? {
+            return Ok(Bool(false));
+        }
+        let left = children_of(ctx, &a, "childNodes")?;
+        let right = children_of(ctx, &b, "childNodes")?;
+        if left.len() != right.len() {
+            return Ok(Bool(false));
+        }
+        work.extend(left.into_iter().zip(right));
+    }
+    Ok(Bool(true))
+}
+fn children_of(ctx: &mut Ctx, obj: &Value, k: &str) -> Js<Vec<Value>> {
+    let list = ctx.member_get(obj, k)?;
+    if list.as_obj().is_some() {
+        items(ctx, &list)
+    } else {
+        Ok(vec![])
+    }
+}
+type Attribute = (Rc<str>, Rc<str>, Rc<str>);
+fn attrs(ctx: &mut Ctx, obj: &Value) -> Js<Vec<Attribute>> {
+    let mut out = vec![];
+    for a in children_of(ctx, obj, "attributes")? {
+        let ns = if flag(ctx, &a, "namespaceURI")? {
+            field(ctx, &a, "namespaceURI")?
+        } else {
+            Rc::from("")
+        };
+        let key = if flag(ctx, &a, "localName")? {
+            "localName"
+        } else {
+            "name"
+        };
+        out.push((ns, field(ctx, &a, key)?, field(ctx, &a, "value")?));
+    }
+    out.sort_unstable();
+    Ok(out)
+}

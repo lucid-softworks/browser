@@ -37,7 +37,12 @@ fn connected(ctx: &mut Ctx, id: dom::NodeId) -> Result<Value, Value> {
     Ok(Value::Bool(false))
 }
 
-fn children(ctx: &mut Ctx, obj: Value, id: dom::NodeId, elements: bool) -> Result<Value, Value> {
+pub(crate) fn children(
+    ctx: &mut Ctx,
+    obj: Value,
+    id: dom::NodeId,
+    elements: bool,
+) -> Result<Value, Value> {
     let key = if elements {
         "__childrenList"
     } else {
@@ -234,16 +239,7 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                                     3 | 4 | 7 | 8
                                 )
                             {
-                                let old = call(ctx, "__textContent", std::slice::from_ref(&n))?;
-                                let len = ctx.member_get(&old, "length")?;
-                                let replace = ctx
-                                    .realm_value_for_host(&ctx.global_this(), "browser.replaceData")
-                                    .expect("character data helper");
-                                ctx.invoke(
-                                    replace,
-                                    Value::Undefined,
-                                    &[n, Value::Num(0.), len, value],
-                                )?;
+                                mutations::character::replace(ctx, id, 0, usize::MAX, value)?;
                             } else {
                                 call(ctx, "__setTextContent", &[n, value])?;
                             }

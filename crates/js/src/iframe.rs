@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::primitives::{arg_str, js_str, set_fn};
 use crate::{
-    deliver_fetch_completion, deliver_ws_event, eval_internal, eval_source, host_state,
+    deliver_fetch_completion, deliver_ws_event, eval_source, host_state,
     install_browser_environment, register_host_state, run_due_timers, with_realm, Ctx,
     FetchCompletion, HostState, NativeArgs, NativeReturn, Realm, SharedDoc, Value, ValueExt,
     WsEvent,
@@ -63,12 +63,6 @@ pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
     }
 }
 
-fn inspect_string(scope: &mut Ctx, source: &str) -> String {
-    crate::eval_value(scope, source)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
-}
-
 /// Snapshot visible, connected frames, including cross-origin frames (this is a browser-internal
 /// operation, never a DOM API). Child node ids stay local to their own documents.
 pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
@@ -112,15 +106,16 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             let (old_w, old_h, ratio) = crate::host_context::device_metrics();
             crate::set_device_metrics(width, height, parent_ratio as f32);
             crate::set_color_scheme_dark(parent_dark);
-            let global = scope.global_this();
             if old_w != width as f64 || old_h != height as f64 || ratio != parent_ratio {
-                let _ = scope.member_set(&global, "__innerWidth", Value::Num(width as f64));
-                let _ = scope.member_set(&global, "__innerHeight", Value::Num(height as f64));
                 crate::forced_layout::ensure_layout_fresh(&host_state(scope));
-                eval_internal(
+                crate::call_global_fn(
                     scope,
-                    &format!("__viewportChanged({width},{height},{parent_ratio})"),
-                    "<frame-resize>",
+                    "__viewportChanged",
+                    &[
+                        Value::Num(width as f64),
+                        Value::Num(height as f64),
+                        Value::Num(parent_ratio),
+                    ],
                 );
                 scope.drain_microtasks_for_host();
             }
@@ -131,14 +126,13 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
             let children = snapshot_frames(scope);
             let url = state.page_url.borrow().clone();
             let styles = state.author_sheets(&state.doc.borrow());
-            let canvas_lists = inspect_string(
-                scope,
-                "JSON.stringify((globalThis.__canvasLists||function(){return []})())",
-            );
-            let element_scroll_offsets = inspect_string(
-                scope,
-                "(globalThis.__elementScrollOffsets||function(){return ''})()",
-            );
+            let canvas_lists = crate::environment::json_result(scope, "__canvasLists")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let element_scroll_offsets =
+                crate::environment::call(scope, "__elementScrollOffsets", &[])
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
             let doc = state.doc.borrow().clone();
             FrameSnapshot {
                 node_id: node as usize,
@@ -848,16 +842,21 @@ pub(crate) fn notify_frame_images(scope: &mut Ctx) -> bool {
             let ready = std::mem::take(&mut *state.frame_image_loads.borrow_mut());
             for id in ready {
                 if state.image_natural.borrow().contains_key(&id) {
-                    eval_internal(
-                        ctx,
-                        &format!("__nodeById({id}).dispatchEvent(new Event('load'))"),
-                        "<frame-image>",
-                    );
+                    if let Ok(el) =
+                        crate::environment::call(ctx, "__nodeById", &[Value::Num(id as f64)])
+                    {
+                        if let Ok(ev) = crate::environment::event(ctx, "Event", "load", &[]) {
+                            let _ = crate::environment::invoke(ctx, &el, "dispatchEvent", &[ev]);
+                        }
+                    }
                     ran = true;
                 }
             }
             ctx.drain_microtasks_for_host();
-            ran |= inspect_string(ctx, "__frameIntersections()") == "true";
+            ran |= matches!(
+                crate::environment::call(ctx, "__frameIntersections", &[]),
+                Ok(Value::Bool(true))
+            );
             ctx.drain_microtasks_for_host();
             ran
         })
@@ -924,7 +923,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
 /// dependency: find `"body"`, then decode the following JSON string literal.
 /// Decode a `data:` URL into its document text + charset (None for a non-data URL). Handles the
 /// `data:[<mediatype>][;base64],<data>` form; the fragment is the document's, not part of the body.
-fn decode_data_url(url: &str) -> Option<(String, Option<String>)> {
+pub(super) fn decode_data_url(url: &str) -> Option<(String, Option<String>)> {
     let rest = url
         .strip_prefix("data:")
         .or_else(|| url.strip_prefix("DATA:"))?;
@@ -945,7 +944,7 @@ fn decode_data_url(url: &str) -> Option<(String, Option<String>)> {
         })
         .filter(|s| !s.is_empty());
     let bytes = if meta_l.trim_end().ends_with(";base64") {
-        base64_decode(data)?
+        crate::primitives::base64_decode(data)?
     } else {
         // application/x-www-form-urlencoded-style spaces aren't special here; just percent-decode.
         percent_decode_bytes(data)
@@ -973,35 +972,6 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
         }
     }
     out
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for &c in input.as_bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        let v = val(c)?;
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// Pull `charset=<label>` out of the envelope's `contentType` field (e.g. "text/html;charset=big5").

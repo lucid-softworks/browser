@@ -1,5 +1,7 @@
 //! Shared SVG sizing and attribute parsing for layout and rasterization.
 
+pub mod geometry;
+
 /// Parse a whitespace/comma separated number list (used by transforms, points, viewBox).
 pub fn parse_numbers(s: &str) -> Vec<f32> {
     let mut out = Vec::new();

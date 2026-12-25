@@ -1,4 +1,10 @@
 use crate::*;
+use environment::{call, global, invoke, object};
+use Value::Num;
+
+// Only owned inputs cross the thread boundary. Lumen values are created and
+// consumed on the runtime thread.
+type Operation = Box<dyn FnOnce(&mut Ctx) -> Result<Value, Value> + Send>;
 
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
@@ -85,11 +91,9 @@ pub(crate) enum SessionCmd {
         shift: bool,
         reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
-    /// Evaluate an arbitrary JS source string against the persistent context, drain the loop,
-    /// reply with the eval result (value-or-error string), snapshot + console. Used for the
-    /// interaction helpers AND the devtools console REPL.
-    Eval {
-        source: String,
+    /// Run a host operation or console evaluation and drain the event loop.
+    Run {
+        operation: Operation,
         reply: std::sync::mpsc::Sender<(EvalOutput, dom::Document, Vec<String>)>,
     },
     /// Run due timers / microtasks; reply `Some(snapshot, console)` if work ran, else `None`.
@@ -114,7 +118,7 @@ pub(crate) enum SessionCmd {
         reply: std::sync::mpsc::Sender<Vec<crate::FrameSnapshot>>,
     },
     Inspect {
-        source: String,
+        operation: Operation,
         reply: std::sync::mpsc::Sender<String>,
     },
     /// Stop the loop; the engine is torn down on the thread it lives on.
@@ -219,12 +223,15 @@ impl Session {
     }
 
     // Rendering queries must not advance timers, mutate the page, or drain future animation frames.
-    fn inspect(&self, source: &str) -> String {
+    fn inspect(
+        &self,
+        operation: impl FnOnce(&mut Ctx) -> Result<Value, Value> + Send + 'static,
+    ) -> String {
         let (tx, rx) = std::sync::mpsc::channel();
         if self
             .tx
             .send(SessionCmd::Inspect {
-                source: source.into(),
+                operation: Box::new(operation),
                 reply: tx,
             })
             .is_err()
@@ -561,7 +568,7 @@ impl Session {
     /// flag is already updated via [`set_color_scheme_dark`]; this just dispatches the JS events and
     /// drains the loop so any DOM mutations the handlers make are reflected.
     pub fn notify_color_scheme_changed(&self) -> (dom::Document, Vec<String>) {
-        self.eval_interact("(globalThis.__mediaChanged && globalThis.__mediaChanged())".to_string())
+        self.interact(|ctx| call(ctx, "__mediaChanged", &[]))
     }
 
     /// Push a resized viewport into the live context: refreshes `innerWidth`, `innerHeight` and
@@ -572,15 +579,20 @@ impl Session {
         h: u32,
         dpr: f32,
     ) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!(
-            "(globalThis.__viewportChanged && globalThis.__viewportChanged({w},{h},{dpr:?}))"
-        ))
+        self.interact(move |ctx| {
+            call(
+                ctx,
+                "__viewportChanged",
+                &[Num(w as f64), Num(h as f64), Num(dpr as f64)],
+            )
+        })
     }
 
-    /// Evaluate an arbitrary JS source string against the live context, drain the event loop, and
-    /// return a fresh DOM snapshot + console. Backs the higher-level interaction helpers below.
-    fn eval_interact(&self, source: String) -> (dom::Document, Vec<String>) {
-        let (_v, doc, console) = self.eval_full(source);
+    fn interact(
+        &self,
+        operation: impl FnOnce(&mut Ctx) -> Result<Value, Value> + Send + 'static,
+    ) -> (dom::Document, Vec<String>) {
+        let (_, doc, console) = self.run(operation);
         (doc, console)
     }
 
@@ -590,28 +602,18 @@ impl Session {
         &self,
         events: &[(usize, String, bool)],
     ) -> (dom::Document, Vec<String>) {
-        let entries = events
-            .iter()
-            .map(|(id, href, ok)| format!("[{id},{},{ok}]", js_string_literal(href)))
-            .collect::<Vec<_>>()
-            .join(",");
-        self.eval_interact(format!(r#"
-            for (const [id, href, ok] of [{entries}]) {{
-                const link = __canonNode(__wrapNode(id));
-                if (link && document.documentElement.contains(link) && !link.disabled &&
-                    link.getAttribute('href') === href && /(?:^|\s)stylesheet(?:\s|$)/i.test(link.getAttribute('rel'))) {{
-                    link.dispatchEvent(new Event(ok ? 'load' : 'error'));
-                }}
-            }}"#))
+        let events = events.to_vec();
+        self.interact(move |ctx| environment::stylesheet_events(ctx, &events))
     }
 
     /// Active end of a text control's selection, in UTF-16 code units.
     /// Inspect the existing wrapper without running another event-loop turn.
     pub fn caret_offset(&self, id: dom::NodeId) -> Option<usize> {
-        self.inspect(&format!(
-            "((el) => el && (el.selectionDirection === 'backward' ? el.selectionStart : el.selectionEnd))(__cachedNode({}))",
-            id.0
-        ))
+        self.inspect(move|ctx|{
+            let el=call(ctx,"__cachedNode",&[Num(id.0 as f64)])?;
+            let backward=matches!(ctx.member_get(&el,"selectionDirection")?,Value::Str(s) if &*s=="backward");
+            ctx.member_get(&el,if backward{"selectionStart"}else{"selectionEnd"})
+        })
         .parse()
         .ok()
     }
@@ -620,19 +622,23 @@ impl Session {
     /// (`[{kind:"io"|"ro", observerId, nodeId}, ...]`). Empty `[]` when no such observers exist —
     /// the engine uses this to skip geometry work entirely on pages without observers.
     pub fn observed_targets(&self) -> String {
-        self.inspect("JSON.stringify(__observedTargets())")
+        self.inspect(|ctx| environment::json_result(ctx, "__observedTargets"))
     }
 
     /// Return the JSON display lists of every `<canvas>` that has a 2D context, for the engine to
     /// rasterize: `[{id,width,height,commands:[...]}, ...]`. Empty `[]` when no canvas has a
     /// context. The engine gates this on the DOM actually containing a `<canvas>`.
     pub fn canvas_lists(&self) -> String {
-        self.inspect("JSON.stringify((globalThis.__canvasLists||function(){return[]})())")
+        self.inspect(|ctx| environment::json_result(ctx, "__canvasLists"))
     }
 
     /// Try the hit element and its scrollable ancestors in order, retaining scroll listener edits.
     pub fn scroll_elements(&self, ids: &[usize], dy: f32) -> (bool, dom::Document, Vec<String>) {
-        let (out, doc, console) = self.eval_full(format!("__scrollElements({ids:?}, {dy})"));
+        let ids = ids.to_vec();
+        let (out, doc, console) = self.run(move |ctx| {
+            let arr = ctx.make_array(ids.into_iter().map(|id| Num(id as f64)).collect());
+            call(ctx, "__scrollElements", &[arr, Num(dy as f64)])
+        });
         (out.value.as_deref() == Some("true"), doc, console)
     }
 
@@ -640,24 +646,34 @@ impl Session {
     /// accessors have been written are included; zero entries remain present so the engine can
     /// undo a previously-applied translation.
     pub fn element_scroll_offsets(&self) -> String {
-        self.inspect("(globalThis.__elementScrollOffsets||function(){return ''})()")
+        self.inspect(|ctx| call(ctx, "__elementScrollOffsets", &[]))
     }
 
     /// Deliver computed IntersectionObserver/ResizeObserver geometry to the page: invokes the JS
     /// observer callbacks (which may mutate the DOM), drains the loop, and returns a fresh snapshot
     /// + console. `arr_json` is the JSON array described in `__deliverObservations`.
     pub fn deliver_observations(&self, arr_json: &str) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!("__deliverObservations({arr_json})"))
+        let json = arr_json.to_string();
+        self.interact(move |ctx| {
+            let parser = global(ctx, "JSON")?;
+            let value = invoke(ctx, &parser, "parse", &[Value::str(json)])?;
+            call(ctx, "__deliverObservations", &[value])
+        })
     }
 
     /// Evaluate `source` and return the (result value / error EvalOutput, snapshot, console).
     fn eval_full(&self, source: String) -> (EvalOutput, dom::Document, Vec<String>) {
-        let (reply_tx, reply_rx) =
-            std::sync::mpsc::channel::<(EvalOutput, dom::Document, Vec<String>)>();
+        self.run(move |ctx| eval_value(ctx, &source))
+    }
+    fn run(
+        &self,
+        operation: impl FnOnce(&mut Ctx) -> Result<Value, Value> + Send + 'static,
+    ) -> (EvalOutput, dom::Document, Vec<String>) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         if self
             .tx
-            .send(SessionCmd::Eval {
-                source,
+            .send(SessionCmd::Run {
+                operation: Box::new(operation),
                 reply: reply_tx,
             })
             .is_err()
@@ -694,11 +710,11 @@ impl Session {
     /// have already fired `click`. Returns a fresh DOM snapshot + console.
     /// Toggle a `<details>` open/closed (from a `<summary>` click) + fire `toggle`. Snapshot + console.
     pub fn toggle_details(&self, node_id: usize) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!("__toggleDetails({node_id})"))
+        self.interact(move |ctx| call(ctx, "__toggleDetails", &[Num(node_id as f64)]))
     }
 
     pub fn toggle_checkbox(&self, node_id: usize) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!("__toggleCheckable({node_id})"))
+        self.interact(move |ctx| call(ctx, "__toggleCheckable", &[Num(node_id as f64)]))
     }
 
     /// Pick the `index`-th `<option>` of `<select>` `node_id`: marks it selected (clearing the
@@ -710,8 +726,13 @@ impl Session {
         node_id: usize,
         index: usize,
     ) -> (bool, dom::Document, Vec<String>) {
-        let (out, doc, console) =
-            self.eval_full(format!("Boolean(__setSelectIndex({node_id}, {index}))"));
+        let (out, doc, console) = self.run(move |ctx| {
+            call(
+                ctx,
+                "__setSelectIndex",
+                &[Num(node_id as f64), Num(index as f64)],
+            )
+        });
         let changed = out.value.as_deref() == Some("true");
         (changed, doc, console)
     }
@@ -719,11 +740,16 @@ impl Session {
     /// Fire a synthetic **bubbling** event of `kind` on `node_id` (empty props), drain the loop,
     /// and return a fresh DOM snapshot + console. Used for `change`/`submit`.
     pub fn fire_event(&self, node_id: usize, kind: &str) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!(
-            "__dispatchSyntheticEvent({}, {}, {{}})",
-            node_id,
-            js_string_literal(kind)
-        ))
+        let kind = kind.to_owned();
+        self.interact(move |ctx| {
+            let props = Value::Obj(ctx.new_object());
+            let name = js_str(ctx, &kind);
+            call(
+                ctx,
+                "__dispatchSyntheticEvent",
+                &[Num(node_id as f64), name, props],
+            )
+        })
     }
 
     /// Fire a synthetic **non-bubbling** event of `kind` on `node_id` (target only), drain the
@@ -734,11 +760,16 @@ impl Session {
         node_id: usize,
         kind: &str,
     ) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!(
-            "__dispatchSyntheticEventNonBubbling({}, {}, {{}})",
-            node_id,
-            js_string_literal(kind)
-        ))
+        let kind = kind.to_owned();
+        self.interact(move |ctx| {
+            let props = Value::Obj(ctx.new_object());
+            let name = js_str(ctx, &kind);
+            call(
+                ctx,
+                "__dispatchSyntheticEventNonBubbling",
+                &[Num(node_id as f64), name, props],
+            )
+        })
     }
 
     /// Run due timers / microtasks (e.g. for animations or deferred work) and return a fresh DOM
@@ -961,15 +992,22 @@ pub(crate) fn session_thread_main(
                 reply,
             } => {
                 let scope = engine.ctx();
-                let source = format!(
-                    "__dispatchSyntheticEvent({}, {}, {{clientX:{}, clientY:{}, button:0}})",
-                    node_id,
-                    js_string_literal(&kind),
-                    x,
-                    y,
-                );
-                // Run the dispatch as one op, then drain the loop, folding console into a result.
-                let mut results = vec![eval_source(scope, &source, "<dispatch>")];
+                let mut results = vec![run_operation(scope, |ctx| {
+                    let props = object(
+                        ctx,
+                        &[
+                            ("clientX", Num(x)),
+                            ("clientY", Num(y)),
+                            ("button", Num(0.)),
+                        ],
+                    )?;
+                    let name = js_str(ctx, &kind);
+                    call(
+                        ctx,
+                        "__dispatchSyntheticEvent",
+                        &[Num(node_id as f64), name, props],
+                    )
+                })];
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console));
@@ -983,22 +1021,28 @@ pub(crate) fn session_thread_main(
             } => {
                 let scope = engine.ctx();
                 // Native event dispatch returns to the host between keyboard events.
-                // Each eval performs a microtask checkpoint, so e.g. a framework's
+                // Each phase performs a microtask checkpoint, so e.g. a framework's
                 // keydown update is visible to keypress and the default action.
                 let mut results = Vec::new();
                 let mut allowed = true;
                 let mut leave_page = false;
                 for phase in ["keydown", "keypress", "default", "keyup"] {
-                    let source = format!(
-                        "__handleKeyInput({}, {}, {}, {}, {}, {})",
-                        node_id,
-                        js_string_literal(&key),
-                        js_string_literal(&code),
-                        js_string_literal(phase),
-                        allowed,
-                        shift,
-                    );
-                    let result = eval_source(scope, &source, "<key>");
+                    let result = run_operation(scope, |ctx| {
+                        let key = js_str(ctx, &key);
+                        let code = js_str(ctx, &code);
+                        call(
+                            ctx,
+                            "__handleKeyInput",
+                            &[
+                                Num(node_id as f64),
+                                key,
+                                code,
+                                Value::str(phase),
+                                Value::Bool(allowed),
+                                Value::Bool(shift),
+                            ],
+                        )
+                    });
                     leave_page |= result.value.as_deref() == Some("leave-page");
                     allowed = result.value.as_deref() == Some("true");
                     results.push(result);
@@ -1007,9 +1051,9 @@ pub(crate) fn session_thread_main(
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console, leave_page));
             }
-            SessionCmd::Eval { source, reply } => {
+            SessionCmd::Run { operation, reply } => {
                 let scope = engine.ctx();
-                let mut results = vec![eval_source(scope, &source, "<interact>")];
+                let mut results = vec![run_operation(scope, operation)];
                 let mut first = EvalOutput {
                     value: results[0].value.clone(),
                     error: results[0].error.clone(),
@@ -1040,11 +1084,9 @@ pub(crate) fn session_thread_main(
                         continue;
                     };
                     delivered = true;
-                    results.push(eval_source(
-                        engine.ctx(),
-                        &format!("__finishImage({})", id.0),
-                        "<image>",
-                    ));
+                    results.push(run_operation(engine.ctx(), |ctx| {
+                        call(ctx, "__finishImage", &[Num(id.0 as f64)])
+                    }));
                 }
                 let did_work =
                     drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx))
@@ -1079,9 +1121,9 @@ pub(crate) fn session_thread_main(
             SessionCmd::FrameSnapshots { reply } => {
                 let _ = reply.send(crate::iframe::snapshot_frames(engine.ctx()));
             }
-            SessionCmd::Inspect { source, reply } => {
+            SessionCmd::Inspect { operation, reply } => {
                 let scope = engine.ctx();
-                let value = eval_value(scope, &source)
+                let value = operation(scope)
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
                 let _ = reply.send(value);

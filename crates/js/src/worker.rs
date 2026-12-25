@@ -12,9 +12,6 @@ use crate::{
     WsEvent,
 };
 
-/// Lumen needs top-level lexical bindings for the browser helpers shared with workers.
-const WORKER_ENV_BOOTSTRAP: &str = include_str!("bootstrap/worker_env.js");
-
 fn install_scope(ctx: &mut Ctx, href: &Value) -> Result<(), Value> {
     let g = ctx.global_this();
     let interfaces = crate::wrappers::Interfaces::new(ctx)?;
@@ -259,7 +256,7 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             return false;
         }
         let href = js_str(cscope, &script_url);
-        if !crate::eval_loop::eval_internal(cscope, WORKER_ENV_BOOTSTRAP, "<worker-env>")
+        if crate::eval_loop::remove_globals(cscope, &["window", "document", "webkitURL"]).is_err()
             || install_scope(cscope, &href).is_err()
             || crate::messaging::install(cscope, id, crate::messaging::Endpoint::Worker).is_err()
         {

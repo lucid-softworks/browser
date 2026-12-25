@@ -85,6 +85,7 @@ fn html_interface(tag: &str) -> &'static str {
         "textarea" => "HTMLTextAreaElement",
         "form" => "HTMLFormElement",
         "label" => "HTMLLabelElement",
+        "output" => "HTMLOutputElement",
         "ul" => "HTMLUListElement",
         "ol" => "HTMLOListElement",
         "li" => "HTMLLIElement",
@@ -176,27 +177,6 @@ impl Interfaces {
             Value::Undefined,
             &[obj.clone(), key, desc.clone()],
         )?;
-        Ok(())
-    }
-
-    // The bootstrap supplies realm-local functions, including non-enumerable
-    // partial-update methods. Keep them visible to the JS garbage collector.
-    fn methods(&self, ctx: &mut Ctx, interface: &str, source: &Value) -> Result<(), Value> {
-        let ctor = ctx.member_get(&self.global, interface)?;
-        let proto = ctx.member_get(&ctor, "prototype")?;
-        let object = ctx.member_get(&self.global, "Object")?;
-        let own = ctx.member_get(&object, "getOwnPropertyNames")?;
-        let names = ctx.invoke(own, Value::Undefined, std::slice::from_ref(source))?;
-        let count = ctx
-            .member_get(&names, "length")?
-            .as_num_opt()
-            .unwrap_or_default() as usize;
-        for i in 0..count {
-            let key = ctx.member_get(&names, &i.to_string())?;
-            let name = key.to_rust_string_lossy(ctx);
-            let method = ctx.member_get(source, &name)?;
-            self.property(ctx, &proto, key, method, &self.builtin)?;
-        }
         Ok(())
     }
 
@@ -345,6 +325,10 @@ fn apply_prototype(ctx: &mut Ctx, wrapper: &Value, id: dom::NodeId) -> Result<()
         11 => "DocumentFragment",
         _ => return Ok(()),
     };
+    set_interface(ctx, wrapper, name)
+}
+
+fn set_interface(ctx: &mut Ctx, wrapper: &Value, name: &str) -> Result<(), Value> {
     let global = ctx.global_this();
     let ctor = ctx.member_get(&global, name)?;
     if ctor.is_callable() {
@@ -360,7 +344,7 @@ fn apply_prototype(ctx: &mut Ctx, wrapper: &Value, id: dom::NodeId) -> Result<()
 
 // These getters only retain primitive data. Holding a JS object inside a
 // native closure would hide an edge from Lumen's wrapper garbage collector.
-fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
+pub(crate) fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
     let get = ctx.new_native_fn(
         &format!("get {key}"),
         0,
@@ -369,7 +353,17 @@ fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
     ctx.define_accessor_value(obj, key, Some(get), None, true);
 }
 
-fn node_fields(ctx: &mut Ctx, obj: &Value, id: dom::NodeId, meta: &Value) -> Result<(), Value> {
+enum ElementName {
+    Svg(String),
+    Html(String),
+}
+
+fn node_fields(
+    ctx: &mut Ctx,
+    obj: &Value,
+    id: dom::NodeId,
+    meta: &Value,
+) -> Result<Option<ElementName>, Value> {
     use dom::NodeData::*;
     let state = host_state(ctx);
     let doc = state.doc.borrow();
@@ -441,22 +435,19 @@ fn node_fields(ctx: &mut Ctx, obj: &Value, id: dom::NodeId, meta: &Value) -> Res
     } else {
         name
     };
-    if is_svg(&ns) {
-        // SMIL, geometry and hit testing use a normalized, unprefixed name.
+    // Keep the normalized name for native initialization. Reading it back
+    // through the public getters would enter Lumen again for every element.
+    let element = if is_svg(&ns) {
         let normalized = local.to_rust_string_lossy(ctx).to_ascii_lowercase();
-        let global = ctx.global_this();
-        if let Some(define) = ctx.realm_value_for_host(&global, "browser.defineProperty") {
-            let desc = ctx.new_object_with_proto(&Value::Null);
-            ctx.member_set(&desc, "value", Value::str(normalized))?;
-            ctx.member_set(&desc, "writable", Value::Bool(true))?;
-            ctx.member_set(&desc, "configurable", Value::Bool(true))?;
-            ctx.invoke(
-                define,
-                Value::Undefined,
-                &[obj.clone(), Value::str("__localName"), desc],
-            )?;
-        }
-    }
+        hidden(ctx, obj, "__localName", Value::str(&normalized))?;
+        Some(ElementName::Svg(normalized))
+    } else if matches!(&ns, Value::Str(s) if &**s=="http://www.w3.org/1999/xhtml") {
+        Some(ElementName::Html(
+            tag.to_rust_string_lossy(ctx).to_ascii_lowercase(),
+        ))
+    } else {
+        None
+    };
     for (key, value) in [
         ("tagName", tag),
         ("nodeName", name),
@@ -466,7 +457,7 @@ fn node_fields(ctx: &mut Ctx, obj: &Value, id: dom::NodeId, meta: &Value) -> Res
     ] {
         getter(ctx, obj, key, value);
     }
-    Ok(())
+    Ok(element)
 }
 
 pub(super) fn node_id(ctx: &mut Ctx, value: &Value) -> Option<dom::NodeId> {
@@ -482,11 +473,6 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     let Some(id) = node_id(ctx, number) else {
         return Ok(Value::Null);
     };
-    if let Some(target) = args.get(2) {
-        // Deferred HTMLCollection proxies initialize their plain backing object.
-        node_fields(ctx, target, id, meta)?;
-        return Ok(Value::Undefined);
-    }
     let state = host_state(ctx);
     if let Some(cached) = state
         .node_wrappers
@@ -497,7 +483,7 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
         return Ok(cached);
     }
     let obj = Value::Obj(ctx.new_object());
-    node_fields(ctx, &obj, id, meta)?;
+    let element = node_fields(ctx, &obj, id, meta)?;
     let global = ctx.global_this();
     let token = ctx
         .realm_value_for_host(&global, "browser.nodeToken")
@@ -509,48 +495,52 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     hidden(ctx, &obj, "__node", number.clone())?;
     hidden(ctx, &obj, "__nodeRealmToken", token)?;
     // Publish before enrichment, which can re-enter the DOM for this node.
-    // During early bootstrap only the canonicalization hook is available.
-    let enrich = ctx.member_get(&global, "__enrichElement")?;
-    if enrich.is_callable() {
-        if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
-            state.node_wrappers.borrow_mut().insert(id, weak);
-        }
-        // Attribute-free SVG nodes need no inline handlers or HTML-specific
-        // initialization. All their IDL properties now live on prototypes.
-        let bare_svg = matches!(&state.doc.borrow().get(id).data, dom::NodeData::Element(el) if el.attrs.is_empty())
-            && is_svg(&ctx.member_get(&obj, "namespaceURI")?);
-        let character_or_fragment = matches!(
-            state.doc.borrow().get(id).data,
-            dom::NodeData::Text(_)
-                | dom::NodeData::Comment(_)
-                | dom::NodeData::Cdata(_)
-                | dom::NodeData::ProcessingInstruction(_)
-                | dom::NodeData::DocumentFragment
-        );
-        // These HTML interfaces have only prototype-backed properties.
-        // Inline handlers and popovers still need per-instance setup.
-        let simple_html = matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el)
-            if matches!(el.tag.as_str(),"html"|"head"|"title"|"body"|"frameset"|"div"|"span"|"p"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6")
-            && !el.attrs.keys().any(|key|key=="popover" || key.starts_with("on")))
-            && matches!(ctx.member_get(&obj,"namespaceURI")?,Value::Str(ns) if &*ns=="http://www.w3.org/1999/xhtml");
-        if bare_svg || character_or_fragment || simple_html {
-            apply_prototype(ctx, &obj, id)?;
-            let registry = ctx.new_object_with_proto(&Value::Null);
-            hidden(ctx, &obj, "__listeners", registry)?;
-            hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
-        } else {
-            ctx.invoke(enrich, Value::Undefined, std::slice::from_ref(&obj))?;
-        }
-        return Ok(obj);
+    if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
+        state.node_wrappers.borrow_mut().insert(id, weak);
     }
-    let canon = ctx.member_get(&global, "__canonNode")?;
-    if canon.is_callable() {
-        ctx.invoke(canon, Value::Undefined, &[obj])
-    } else {
-        Ok(obj)
-    }
+    initialize(ctx, id, obj, element)
 }
+pub(super) fn initialize_deferred(
+    ctx: &mut Ctx,
+    id: dom::NodeId,
+    target: &Value,
+    proxy: Value,
+) -> Result<(), Value> {
+    let element = node_fields(ctx, target, id, &Value::Undefined)?;
 
+    anchor(ctx, &proxy)?;
+    initialize(ctx, id, target.clone(), element).map(drop)
+}
+fn initialize(
+    ctx: &mut Ctx,
+    id: dom::NodeId,
+    obj: Value,
+    element: Option<ElementName>,
+) -> Result<Value, Value> {
+    use environment::elements::controls;
+    match element {
+        Some(ElementName::Svg(tag)) => {
+            set_interface(
+                ctx,
+                &obj,
+                svg_interfaces::interface(&tag).unwrap_or("SVGElement"),
+            )?;
+            controls::init(ctx, &obj, &tag)?;
+        }
+        Some(ElementName::Html(tag)) => {
+            set_interface(ctx, &obj, html_interface(&tag))?;
+            controls::init(ctx, &obj, &tag)?;
+            reflection::apply_html(ctx, &obj, &tag)?;
+        }
+        None => apply_prototype(ctx, &obj, id)?,
+    }
+    let registry = ctx.new_object_with_proto(&Value::Null);
+    hidden(ctx, &obj, "__listeners", registry)?;
+    hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
+    controls::attributes(ctx, &obj, id)?;
+
+    Ok(obj)
+}
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let object = ctx.member_get(global, "Object")?;
     let define = ctx.member_get(&object, "defineProperty")?;
@@ -559,21 +549,49 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let anchor = ctx.invoke(symbol, Value::Undefined, &[])?;
     ctx.set_realm_value_for_host(global, "browser.wrapperAnchor", anchor);
     creation::install(ctx, global)?;
-    let wrap = ctx.new_native_fn("__makeNode", 2, Rc::new(wrap));
-    ctx.member_set(global, "__makeNode", wrap)?;
-    let apply = ctx.new_native_fn(
-        "__applyNodePrototype",
-        2,
+    let lookup = ctx.new_native_fn(
+        "__nodeFor",
+        1,
+        Rc::new(
+            |ctx, _, args| match args.first().and_then(|v| node_id(ctx, v)) {
+                Some(id) => creation::document::wrap(ctx, id),
+                None => Ok(Value::Null),
+            },
+        ),
+    );
+    hidden(ctx, global, "__nodeFor", lookup)?;
+    let document = ctx.member_get(global, "document")?;
+    let weak = lumen::embed::WeakObject::new(&document).unwrap();
+    host_state(ctx)
+        .node_wrappers
+        .borrow_mut()
+        .insert(dom::NodeId(0), weak);
+    let canon = ctx.new_native_fn(
+        "__canonNode",
+        1,
         Rc::new(|ctx, _, args| {
-            if let [obj, number, ..] = args {
-                if let Some(id) = node_id(ctx, number) {
-                    apply_prototype(ctx, obj, id)?;
+            let Some(obj) = args.first() else {
+                return Ok(Value::Undefined);
+            };
+            if obj.as_obj().is_some() {
+                let raw = ctx.member_get(obj, "__node")?;
+                if let Some(id) = node_id(ctx, &raw) {
+                    let state = host_state(ctx);
+                    let mut cache = state.node_wrappers.borrow_mut();
+                    if let Some(current) = cache.get(&id).and_then(|v| v.upgrade()) {
+                        return Ok(current);
+                    }
+                    if let Some(weak) = lumen::embed::WeakObject::new(obj) {
+                        cache.insert(id, weak);
+                    }
                 }
             }
-            Ok(Value::Undefined)
+            Ok(obj.clone())
         }),
     );
-    ctx.member_set(global, "__applyNodePrototype", apply)?;
+    hidden(ctx, global, "__canonNode", canon)?;
+    let cached = ctx.member_get(global, "__cachedNode")?;
+    hidden(ctx, global, "__nodeById", cached)?;
     let install = ctx.new_native_fn(
         "__installHtmlInterfaces",
         1,
@@ -585,31 +603,24 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             let element = ctx.member_get(&interfaces.global, "Element")?;
             let proto = ctx.member_get(&element, "prototype")?;
             aria::install(ctx, &proto);
-            for (group, targets) in [
-                ("__nodeMethods", &["Node"][..]),
-                ("__characterMethods", &["CharacterData"]),
-                ("__textMethods", &["Text"]),
-                ("__parentMethods", &["Element", "DocumentFragment"]),
-                (
-                    "__childMethods",
-                    &["Element", "CharacterData", "DocumentType"],
-                ),
-                ("__elementMethods", &["Element"]),
-            ] {
-                let methods = ctx.member_get(&interfaces.global, group)?;
-                for target in targets {
-                    interfaces.methods(ctx, target, &methods)?;
-                }
-            }
+            collections::queries::install_methods(ctx, &proto, 1)?;
+            let frag = ctx.member_get(&interfaces.global, "DocumentFragment")?;
+            let frag = ctx.member_get(&frag, "prototype")?;
+            collections::queries::install_methods(ctx, &frag, 11)?;
+            mutations::install(ctx)?;
+            environment::focus::install(ctx, &proto)?;
+            environment::canvas::install(ctx)?;
+            environment::activation::forms::install(ctx)?;
             let Some(tables) = args.first() else {
                 return Err(ctx.make_error("TypeError", "Missing DOM methods"));
             };
             creation::install_attributes(ctx, &proto, &interfaces)?;
-            install_metrics(ctx, &proto, tables)?;
+            install_metrics(ctx, &proto)?;
+            environment::scroll::install(ctx, &proto)?;
             node_properties::install(ctx, &proto, true);
             install_string_reflections(ctx, &interfaces.global)?;
             let lazy = ctx.member_get(tables, "lazyProperties")?;
-            for name in ["__styleObj", "classList", "dataset"] {
+            for name in ["__styleObj", "dataset"] {
                 let descriptor = ctx.member_get(&lazy, name)?;
                 let get = ctx.member_get(&descriptor, "get")?;
                 let set = ctx.member_get(&descriptor, "set")?;
@@ -618,76 +629,18 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
                     name,
                     Some(get),
                     set.is_callable().then_some(set),
-                    name == "classList",
+                    false,
                 );
             }
-            for (target, key) in [
-                ("Element", "elementMethods"),
-                ("HTMLElement", "htmlMethods"),
-                ("HTMLVideoElement", "videoMethods"),
-                ("HTMLCanvasElement", "canvasMethods"),
-                ("HTMLAnchorElement", "linkMethods"),
-                ("HTMLAreaElement", "linkMethods"),
-                ("EventTarget", "eventMethods"),
-                ("Element", "partial"),
-                ("DocumentFragment", "partial"),
-                ("CharacterData", "partial"),
-            ] {
-                let source = ctx.member_get(tables, key)?;
-                interfaces.methods(ctx, target, &source)?;
-            }
+            environment::elements::install(ctx)?;
             // Build global reflection descriptors once. Only the HTMLOrSVGElement
             // mixin belongs on the common Element prototype.
             let html = ctx.member_get(&interfaces.global, "HTMLElement")?;
             let html_proto = ctx.member_get(&html, "prototype")?;
-            let reflect = ctx.member_get(tables, "reflect")?;
-            let globals = ctx.member_get(tables, "globals")?;
-            for key in [
-                "nonce",
-                "autofocus",
-                "tabIndex",
-                "title",
-                "lang",
-                "accessKey",
-                "translate",
-                "slot",
-                "dir",
-                "autocapitalize",
-                "enterKeyHint",
-                "inputMode",
-            ] {
-                let target = match key {
-                    "nonce" | "autofocus" | "tabIndex" => &proto,
-                    _ => &html_proto,
-                };
-                let spec = ctx.member_get(&globals, key)?;
-                ctx.invoke(
-                    reflect.clone(),
-                    Value::Undefined,
-                    &[
-                        target.clone(),
-                        Value::str(key),
-                        spec,
-                        Value::str(format!("global:{key}")),
-                    ],
-                )?;
-            }
+            reflection::globals(ctx, &proto, &html_proto)?;
             let node = ctx.member_get(&interfaces.global, "Node")?;
             let proto = ctx.member_get(&node, "prototype")?;
-            let names = ctx.member_get(tables, "handlers")?;
-            let descriptors = ctx.member_get(tables, "descriptors")?;
-            let count = ctx
-                .member_get(&names, "length")?
-                .as_num_opt()
-                .unwrap_or_default() as usize;
-            for index in 0..count {
-                let key = index.to_string();
-                let name = ctx.member_get(&names, &key)?.to_rust_string_lossy(ctx);
-                let desc = ctx.member_get(&descriptors, &key)?;
-                let get = ctx.member_get(&desc, "get")?;
-                let set = ctx.member_get(&desc, "set")?;
-                ctx.define_accessor_value(&proto, &name, Some(get), Some(set), true);
-            }
+            events::handlers::install_node(ctx, &proto)?;
             Ok(Value::Undefined)
         }),
     );
@@ -695,11 +648,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     interfaces::install(ctx, global)
 }
 
-/// Install once per realm. Keep the sticky-position resolver on a traced edge.
-fn install_metrics(ctx: &mut Ctx, proto: &Value, tables: &Value) -> Result<(), Value> {
-    let global = ctx.global_this();
-    let sticky = ctx.member_get(tables, "stickyOffset")?;
-    ctx.set_realm_value_for_host(&global, "browser.stickyOffset", sticky);
+fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
     for (name, field) in [
         ("offsetWidth", "ow"),
         ("offsetHeight", "oh"),
@@ -736,10 +685,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value, tables: &Value) -> Result<(), V
                     return ctx.invoke(wrap, Value::Undefined, &[value]);
                 }
                 if matches!(field, "ot" | "ol") {
-                    let sticky = ctx
-                        .realm_value_for_host(&global, "browser.stickyOffset")
-                        .expect("installed with metric getters");
-                    return ctx.invoke(sticky, Value::Undefined, &[this, Value::str(field), value]);
+                    return environment::scroll::sticky(ctx, &this, field == "ot", value);
                 }
                 if value.as_num_opt() == Some(0.)
                     && matches!(field, "cw" | "ow" | "sw" | "ch" | "oh" | "sh")

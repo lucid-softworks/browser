@@ -20,6 +20,7 @@ impl Realm {
     pub fn retire(self, scope: &mut Ctx) {
         crate::iframe::retire_children(scope, &self.global);
         crate::worker::retire_children(scope, &self.global);
+        crate::environment::service::retire_children(scope, &self.global);
         scope.retire_realm_for_host(&self.global);
     }
 

@@ -103,7 +103,7 @@ pub(crate) fn js_str_array(scope: &mut Ctx, items: &[String]) -> Value {
 // ---------------------------------------------------------------------------------------------
 // Native primitive callbacks. These are bare functions (callbacks receive the realm context); they
 // recover the shared DOM + console from the context slot via `host_state(scope)`. The JS
-// bootstrap (DOCUMENT_BOOTSTRAP) builds `document`/element objects on top of these.
+// native wrapper registry builds `document`/element objects on top of these.
 // ---------------------------------------------------------------------------------------------
 
 /// `__consoleLog(...args)` — push a space-joined line into the shared console buffer.
@@ -126,7 +126,12 @@ pub(crate) fn prim_create_element(scope: &mut Ctx, args: NativeArgs, rv: &mut Na
             value: None,
             tag,
             attrs: Default::default(),
-            namespace: None,
+            namespace: match args.get(1) {
+                Value::Str(ns) if !ns.is_empty() && &*ns != "http://www.w3.org/1999/xhtml" => {
+                    Some(ns.to_string())
+                }
+                _ => None,
+            },
         }),
         None,
     );
@@ -269,7 +274,7 @@ pub(crate) fn prim_pi_target(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeR
 
 /// Deep/shallow clone of `id` in the arena. The clone is parentless. Element attributes are copied;
 /// with `deep`, children are recursively cloned and appended. Returns the new node id (or the
-/// original `id` if it's out of range). `__nsMeta` is copied JS-side by the wrapper.
+/// original `id` if it's out of range). Namespace metadata is copied by the wrapper.
 pub(crate) fn clone_node_arena(
     doc: &mut dom::Document,
     id: dom::NodeId,
@@ -637,54 +642,6 @@ pub(crate) fn percent_decode_str(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Directory where `localStorage` buckets persist (one JSON file per origin).
-pub(crate) fn storage_dir() -> std::path::PathBuf {
-    // Headless test runs and separate browser profiles must not share user data.
-    if let Some(directory) = std::env::var_os("BROWSER_STORAGE_DIR") {
-        return std::path::PathBuf::from(directory);
-    }
-    let base = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".imlunahey-browser").join("localstorage")
-}
-
-/// Map a storage key (an origin like `https://example.com`) to a safe filename.
-pub(crate) fn storage_path(key: &str) -> std::path::PathBuf {
-    let safe: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = if safe.is_empty() {
-        "default".to_string()
-    } else {
-        safe
-    };
-    storage_dir().join(format!("{}.json", &safe[..safe.len().min(180)]))
-}
-
-/// `__storageLoad(key) -> string` — the persisted JSON for `key`, or `""`.
-pub(crate) fn prim_storage_load(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let key = arg_str(scope, &args, 0);
-    let content = std::fs::read_to_string(storage_path(&key)).unwrap_or_default();
-    let s = js_str(scope, &content);
-    rv.set(s);
-}
-
-/// `__storageSave(key, json)` — persist `json` for `key` (localStorage write-through).
-pub(crate) fn prim_storage_save(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let key = arg_str(scope, &args, 0);
-    let json = arg_str(scope, &args, 1);
-    let _ = std::fs::create_dir_all(storage_dir());
-    let _ = std::fs::write(storage_path(&key), json);
-}
-
 /// `__cookie()` -> string — current document.cookie value for the page URL (from the host jar).
 pub(crate) fn prim_cookie(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     let state = host_state(scope);
@@ -701,72 +658,16 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     let _ = (state.cookie_setter)(&url, &v);
 }
 
-/// `__scrollY() -> number` — the page's current vertical scroll offset (CSS px), so `window.scrollY`
-/// / `pageYOffset` / `scrollingElement.scrollTop` report the real position the engine is showing.
-pub(crate) fn prim_scroll_y(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let y = host_state(scope).viewport_scroll_y.get();
-    rv.set(Value::Num(y as f64));
-}
-
-/// `__prefersDark() -> boolean` — whether the effective OS appearance is Dark, read live from the
-/// session host flag the engine sets (`set_color_scheme_dark`). Drives the JS `matchMedia`
-/// `prefers-color-scheme` feature so it tracks the real macOS Light/Dark setting.
-pub(crate) fn prim_prefers_dark(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set(Value::Bool(color_scheme_dark()));
-}
-
-/// `__scrollSet(y)` — request a scroll to document `y` (CSS px); clamped to >= 0.
-pub(crate) fn prim_scroll_set(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let y = args.get(0).number_value(scope).unwrap_or(0.0);
-    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
-    set_pending_scroll(y.round() as f32);
-}
-
-pub(crate) fn prim_navigate(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let url = arg_str(scope, &args, 0);
-    let replace = arg_str(scope, &args, 1) == "true";
-    set_pending_navigation(url, replace);
-}
-fn prim_set_focus(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    set_script_focus(arg_node(scope, &args, 0).map(|id| id.0));
-}
-
-pub(crate) fn prim_focused_node(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set_double(focused_node().map_or(-1.0, |id| id as f64));
-}
-
-/// Fill bytes using the platform CSPRNG; never substitute predictable randomness.
-pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), getrandom::Error> {
-    getrandom::fill(buf)
-}
-
-/// `__cryptoRandom(n) -> [byte, ...]` — `n` real random bytes (for `crypto.getRandomValues`/UUID).
-pub(crate) fn prim_crypto_random(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let n = args.get(0).number_value(scope).unwrap_or(0.0);
-    let n = if n.is_finite() && n > 0.0 {
-        (n as usize).min(1 << 20)
-    } else {
-        0
-    };
-    let mut buf = vec![0u8; n];
-    if fill_random(&mut buf).is_err() {
-        // The JS boundary turns failure into OperationError without exposing any bytes.
-        rv.set_null();
-        return;
-    }
-    let arr = js_array(
-        scope,
-        buf.into_iter().map(|b| Value::Num(b as f64)).collect(),
-    );
-    rv.set(arr);
-}
-
 /// `__appendChild(parentId, childId)` — reparent child under parent.
 pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let parent = arg_node(scope, &args, 0);
     let child = arg_node(scope, &args, 1);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent.is_some() {
+            environment::ranges::live::removing(scope, child);
+            crate::traversal::before_remove(scope, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
         let old_parent = {
@@ -779,6 +680,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
             d.get_mut(parent).children.push(child);
             old_parent
         };
+        environment::ranges::live::inserted(scope, child);
         if state.observers_active.get() {
             // A move is a removal from the old parent + an addition to the new one.
             if let Some(old_parent) = old_parent {
@@ -813,6 +715,10 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
     let ref_node = arg_node(scope, &args, 2);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent.is_some() {
+            environment::ranges::live::removing(scope, child);
+            crate::traversal::before_remove(scope, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
         let old_parent = {
@@ -829,6 +735,7 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
             }
             old_parent
         };
+        environment::ranges::live::inserted(scope, child);
         if state.observers_active.get() {
             if let Some(old) = old_parent {
                 if old != parent {
@@ -860,6 +767,10 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let child = arg_node(scope, &args, 1);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent == Some(parent) {
+            environment::ranges::live::removing(scope, child);
+            crate::traversal::before_remove(scope, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
         let removed = {
@@ -881,6 +792,7 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
                 added: Vec::new(),
                 removed: vec![child],
             });
+            environment::custom::disconnect(scope, child);
         }
     }
 }
@@ -961,19 +873,6 @@ pub(crate) fn prim_node_type(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeR
     rv.set_int32(ty);
 }
 
-/// Return the frontmost painted fragment at a viewport-relative CSS point.
-fn prim_node_at_point(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let x = scope.coerce_number(&args.get(0)).unwrap_or(f64::NAN) as f32;
-    let y = scope.coerce_number(&args.get(1)).unwrap_or(f64::NAN) as f32;
-    let state = host_state(scope);
-    crate::forced_layout::ensure_layout_fresh(&state);
-    let node = state
-        .hit_regions
-        .borrow()
-        .node_at(x, y + state.viewport_scroll_y.get());
-    rv.set_int32(node.map_or(-1, |id| id.0 as i32));
-}
-
 /// `__rect(id[, scrollX, scrollY]) -> { x, y, width, height, top, left, right, bottom } | null`
 ///
 /// Looks `id` up in the engine-pushed `layout_rects`. The stored rect is document-absolute
@@ -1032,8 +931,6 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
     rv.set(obj);
 }
 
-/// Minimal standard-base64 encoder (no deps): RGBA pixel blocks are bridged to JS as a base64
-/// string which JS decodes with the built-in `atob`. Used by `__canvasPixels` for `getImageData`.
 pub(crate) fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -1056,103 +953,6 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
         });
     }
     out
-}
-
-/// `__canvasPixels(id, sx, sy, sw, sh) -> { w, h, b64 } | null`
-///
-/// Read a sub-rect of a `<canvas>`'s (or `<img>`'s) rasterized RGBA pixels, pushed back by the
-/// engine after it rasterized the display list. Returns the clipped width/height plus a base64
-/// string of `w*h*4` RGBA bytes (out-of-bounds pixels are transparent). `null` if no pixels exist
-/// yet for that node (canvas not rendered — `getImageData` then returns a zeroed buffer). Reflects
-/// the PREVIOUS frame's pixels (a one-render lag).
-pub(crate) fn prim_canvas_pixels(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let id = args.get(0).number_value(scope).unwrap_or(-1.0);
-    let sx = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
-    let sy = args.get(2).number_value(scope).unwrap_or(0.0) as i64;
-    let sw = (args.get(3).number_value(scope).unwrap_or(0.0) as i64).max(0);
-    let sh = (args.get(4).number_value(scope).unwrap_or(0.0) as i64).max(0);
-    if id < 0.0 || sw == 0 || sh == 0 {
-        rv.set_null();
-        return;
-    }
-    let state = host_state(scope);
-    let map = state.canvas_pixels.borrow();
-    let (cw, ch, px) = match map.get(&(id as usize)) {
-        Some(v) => v,
-        None => {
-            rv.set_null();
-            return;
-        }
-    };
-    let cw = *cw as i64;
-    let ch = *ch as i64;
-    // Copy the requested sub-rect, filling out-of-bounds with transparent black.
-    let mut out = vec![0u8; (sw * sh * 4) as usize];
-    for row in 0..sh {
-        let srcy = sy + row;
-        if srcy < 0 || srcy >= ch {
-            continue;
-        }
-        for col in 0..sw {
-            let srcx = sx + col;
-            if srcx < 0 || srcx >= cw {
-                continue;
-            }
-            let si = ((srcy * cw + srcx) * 4) as usize;
-            let di = ((row * sw + col) * 4) as usize;
-            out[di..di + 4].copy_from_slice(&px[si..si + 4]);
-        }
-    }
-    let obj = Value::Obj(scope.new_object());
-    let put_num = |scope: &mut Ctx, obj: &Value, k: &str, v: f64| {
-        let key = k;
-        let val = Value::Num(v);
-        let _ = scope.member_set(obj, key, val);
-    };
-    put_num(scope, &obj, "w", sw as f64);
-    put_num(scope, &obj, "h", sh as f64);
-    let b64 = base64_encode(&out);
-    let key = "b64";
-    let val = js_str(scope, &b64);
-    let _ = scope.member_set(&obj, key, val);
-    rv.set(obj);
-}
-
-/// `__rasterizeCanvas(commandsJson, width, height) -> string | null`
-///
-/// Synchronously rasterize a SINGLE canvas's 2D display list into straight-alpha RGBA8 pixels
-/// (`width*height*4` bytes) and return them base64-encoded (JS decodes with `atob`). Returns `null`
-/// if the JSON cannot be parsed into a canvas list. This powers `OffscreenCanvas` operations that
-/// must read pixels back in-Session (getImageData / convertToBlob / transferToImageBitmap) without a
-/// round-trip through the engine.
-///
-/// `commandsJson` is the SAME shape `__canvasLists()` produces for one canvas — a one-element JSON
-/// array `[{id,width,height,commands:[...]}]` — so the JS side can reuse its existing serializer.
-/// `width`/`height` are passed for the caller's convenience but the bitmap size is taken from the
-/// parsed canvas list entry (its `width`/`height`), matching `parse_canvas_lists`.
-///
-/// NOTE: text glyphs and `drawImage`-from-node are NOT rendered here yet — there is no system font
-/// or decoded-source map available in-Session, so `font = None` and an empty `sources` map are used.
-/// Those ops are simply skipped (acceptable for offscreen for now).
-pub(crate) fn prim_rasterize_canvas(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let json = arg_str(scope, &args, 0);
-    let _width = args.get(1).number_value(scope).unwrap_or(0.0);
-    let _height = args.get(2).number_value(scope).unwrap_or(0.0);
-    let lists = paint::canvas::parse_canvas_lists(&json);
-    let cv = match lists.first() {
-        Some(cv) => cv,
-        None => {
-            rv.set_null();
-            return;
-        }
-    };
-    // No system font / drawImage sources in-Session: text + drawImage-from-node are skipped.
-    let sources: std::collections::HashMap<usize, (&[u8], u32, u32)> =
-        std::collections::HashMap::new();
-    let img = paint::canvas::rasterize_canvas(cv, None, &sources);
-    let b64 = base64_encode(&img.rgba);
-    let val = js_str(scope, &b64);
-    rv.set(val);
 }
 
 fn prim_media_playing(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
@@ -1722,10 +1522,6 @@ pub(crate) fn prim_document_element_id(scope: &mut Ctx, _args: NativeArgs, rv: &
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
 }
 
-fn prim_quirks_mode(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set_bool(host_state(scope).doc.borrow().quirks_mode);
-}
-
 /// `__documentRootId() -> id` — the Document node itself (arena root). Always valid, even when the
 /// root element has been replaced/removed, so JS can find the document's children directly.
 pub(crate) fn prim_document_root_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
@@ -1753,13 +1549,6 @@ pub(crate) fn prim_head_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeRe
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
 }
 
-/// `__rootId() -> id` (the Document root node)
-pub(crate) fn prim_root_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let state = host_state(scope);
-    let root = state.doc.borrow().root();
-    rv.set_double(root.0 as f64);
-}
-
 /// `__titleText() -> string`
 pub(crate) fn prim_title_text(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     let state = host_state(scope);
@@ -1771,15 +1560,6 @@ pub(crate) fn prim_title_text(scope: &mut Ctx, _args: NativeArgs, rv: &mut Nativ
     };
     let v = js_str(scope, &s);
     rv.set(v);
-}
-
-/// Append `"key":"<escaped value>"` to a JSON object body, with a trailing comma.
-fn json_field(out: &mut String, key: &str, value: &str) {
-    out.push('"');
-    out.push_str(key);
-    out.push_str("\":");
-    json_escape_into(value, out);
-    out.push(',');
 }
 
 /// Append a JSON string literal (with surrounding quotes) for `s` to `out`.
@@ -1797,126 +1577,6 @@ pub(crate) fn json_escape_into(s: &str, out: &mut String) {
         }
     }
     out.push('"');
-}
-
-/// Serialize a parsed URL into the component record the JS `URL`/`parseURL` layer expects.
-fn url_to_record(u: &wurl::Url) -> String {
-    let mut s = String::from("{");
-    json_field(&mut s, "href", &u.href());
-    json_field(&mut s, "protocol", &format!("{}:", u.scheme()));
-    json_field(&mut s, "username", u.username());
-    json_field(&mut s, "password", u.password());
-    json_field(&mut s, "host", &u.host_str());
-    json_field(&mut s, "hostname", &u.hostname());
-    json_field(&mut s, "port", &u.port_str());
-    json_field(&mut s, "pathname", &u.path_str());
-    json_field(&mut s, "search", &u.query_str());
-    json_field(&mut s, "hash", &u.fragment_str());
-    json_field(&mut s, "origin", &u.origin());
-    s.push_str(&format!("\"opaque\":{}", u.cannot_be_a_base()));
-    s.push('}');
-    s
-}
-
-/// `__urlParse(input, base|null) -> recordJSON | null`. WHATWG URL parsing via our spec-compliant
-/// parser ([`wurl`]). Returns the component record as JSON, or null on a parse failure
-/// (the JS `URL` constructor then throws).
-pub(crate) fn prim_url_parse(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    use wurl::Url;
-    let input = arg_str(scope, &args, 0);
-    let base_arg = args.get(1);
-    // Optional 3rd arg: the document's character encoding (for query encoding in non-UTF-8 docs).
-    let enc = args.get(2);
-    let enc = if enc.is_string() {
-        Some(enc.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    let base_str = if base_arg.is_string() {
-        Some(base_arg.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    let base = base_str.as_deref().and_then(|b| Url::parse(b).ok());
-    let parsed = match (&base_str, &base) {
-        // A base was given but didn't parse -> failure.
-        (Some(_), None) => Err(()),
-        _ => match &enc {
-            Some(e) => Url::parse_in_document(&input, base.as_ref(), e),
-            None => match base.as_ref() {
-                Some(b) => Url::parse_with_base(&input, b),
-                None => Url::parse(&input),
-            },
-        },
-    };
-    match parsed {
-        Ok(u) => {
-            let rec = url_to_record(&u);
-            let v = js_str(scope, &rec);
-            rv.set(v);
-        }
-        Err(_) => rv.set_null(),
-    }
-}
-
-/// `__urlSet(href, prop, value) -> recordJSON | null`. Apply a WHATWG URL setter (protocol/username/
-/// password/host/hostname/port/pathname/search/hash) to an already-valid `href` and reserialize.
-/// Returns the updated record, or null if `href` itself doesn't parse. Invalid setter values are
-/// ignored (no-op) exactly as the URL setters specify.
-pub(crate) fn prim_url_set(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    use wurl::Url;
-    let href = arg_str(scope, &args, 0);
-    let prop = arg_str(scope, &args, 1);
-    // Pass the raw value: the parser-based setters strip ASCII tab/newline inside the basic parser
-    // (so a value like "\n\n\t" for `port` is non-empty here, runs through the parser to an empty
-    // buffer, and leaves the port unchanged — rather than being treated as the empty string), and
-    // username/password percent-encode tab/newline (%09/%0A/%0D).
-    let value = arg_str(scope, &args, 2);
-    let mut u = match Url::parse(&href) {
-        Ok(u) => u,
-        Err(_) => {
-            rv.set_null();
-            return;
-        }
-    };
-    // The href setter signals an invalid value (which the JS layer turns into a throw) by failing.
-    if prop == "href" && Url::parse(&value).is_err() {
-        rv.set_null();
-        return;
-    }
-    u.set(&prop, &value);
-    let rec = url_to_record(&u);
-    let v = js_str(scope, &rec);
-    rv.set(v);
-}
-
-/// `__formDecode(s) -> string`. application/x-www-form-urlencoded decode: `+` -> space, percent-decode
-/// each valid `%XX`, then UTF-8 decode with replacement (invalid byte sequences -> U+FFFD). Done in
-/// Rust so invalid UTF-8 (e.g. `%FE%FF`) yields replacement characters, matching the URL standard.
-pub(crate) fn prim_form_decode(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let s = arg_str(scope, &args, 0);
-    let b = s.as_bytes();
-    let mut bytes: Vec<u8> = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'+' {
-            bytes.push(b' ');
-            i += 1;
-        } else if b[i] == b'%'
-            && i + 2 < b.len()
-            && b[i + 1].is_ascii_hexdigit()
-            && b[i + 2].is_ascii_hexdigit()
-        {
-            bytes.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(0));
-            i += 3;
-        } else {
-            bytes.push(b[i]);
-            i += 1;
-        }
-    }
-    let decoded = String::from_utf8_lossy(&bytes);
-    let v = js_str(scope, &decoded);
-    rv.set(v);
 }
 
 /// `__fetch(url) -> string | null`
@@ -2191,97 +1851,6 @@ pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<()
     scope.member_set(global, "console", console)
 }
 
-/// `__observersActive(bool)` — JS sets this true when the first `MutationObserver` is registered
-/// and false when the last disconnects. Gates whether the mutation primitives record anything.
-/// `__commitSelection(startEl, startOff, endEl, endOff)` — record the active programmatic text
-/// selection (boundary *elements* + char offsets, document order) so the engine can paint the
-/// `::selection` highlight. Called by `getSelection()` mutators. Any missing/invalid boundary clears
-/// the selection.
-pub(crate) fn prim_commit_selection(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let sel = match (arg_node(scope, &args, 0), arg_node(scope, &args, 2)) {
-        (Some(s), Some(e)) => {
-            let so = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u32;
-            let eo = args.get(3).number_value(scope).unwrap_or(0.0).max(0.0) as u32;
-            Some((s.0, so, e.0, eo))
-        }
-        _ => None,
-    };
-    crate::set_active_selection(sel);
-}
-
-/// `__clearHighlights()` — drop all CSS Custom Highlight registrations (the JS worker rebuilds them
-/// from scratch on every `CSS.highlights`/`Highlight` change).
-pub(crate) fn prim_clear_highlights(_scope: &mut Ctx, _args: NativeArgs, _rv: &mut NativeReturn) {
-    crate::clear_active_highlights();
-}
-
-/// `__addHighlight(name, nodeId)` — register that `nodeId` is covered by the highlight `name`
-/// (its `::highlight(name)` pseudo applies). Called once per node in each registered highlight's
-/// ranges.
-pub(crate) fn prim_add_highlight(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let name = arg_str(scope, &args, 0);
-    if let Some(node) = arg_node(scope, &args, 1) {
-        if !name.is_empty() {
-            crate::add_active_highlight(node.0, name);
-        }
-    }
-}
-
-pub(crate) fn prim_observers_active(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let active = args.get(0).boolean_value(scope);
-    let state = host_state(scope);
-    state.observers_active.set(active);
-    if !active {
-        // No observers left: drop any pending records so they don't leak into a later session.
-        state.mutations.borrow_mut().clear();
-    }
-}
-
-/// `__drainMutations() -> string` — returns the queued mutation records as a JSON array and
-/// clears the queue. Each record: `{kind,target,attr,oldValue,added:[ids],removed:[ids]}`.
-pub(crate) fn prim_drain_mutations(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let state = host_state(scope);
-    let recs = std::mem::take(&mut *state.mutations.borrow_mut());
-    let mut json = String::from("[");
-    for (i, r) in recs.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        json.push_str("{\"kind\":");
-        json.push_str(&js_string_literal(r.kind));
-        json.push_str(",\"target\":");
-        json.push_str(&r.target.0.to_string());
-        json.push_str(",\"attr\":");
-        match &r.attr_name {
-            Some(a) => json.push_str(&js_string_literal(a)),
-            None => json.push_str("null"),
-        }
-        json.push_str(",\"oldValue\":");
-        match &r.old_value {
-            Some(v) => json.push_str(&js_string_literal(v)),
-            None => json.push_str("null"),
-        }
-        json.push_str(",\"added\":[");
-        for (j, id) in r.added.iter().enumerate() {
-            if j > 0 {
-                json.push(',');
-            }
-            json.push_str(&id.0.to_string());
-        }
-        json.push_str("],\"removed\":[");
-        for (j, id) in r.removed.iter().enumerate() {
-            if j > 0 {
-                json.push(',');
-            }
-            json.push_str(&id.0.to_string());
-        }
-        json.push_str("]}");
-    }
-    json.push(']');
-    let s = js_str(scope, &json);
-    rv.set(s);
-}
-
 /// Canonicalize numeric tokens while retaining quoted text and identifier boundaries.
 /// Work on bytes because the syntax being recognized is ASCII; non-ASCII bytes are copied verbatim.
 fn normalize_css_numbers(input: &str) -> String {
@@ -2357,11 +1926,6 @@ fn prim_normalize_css_numbers(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     rv.set(js_str(scope, &normalized));
 }
 
-fn prim_monotonic_now(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let elapsed = host_state(scope).clock_origin.elapsed().as_secs_f64() * 1000.0;
-    rv.set(Value::Num(elapsed));
-}
-
 /// `__documentNamesVersion()` — see `HostState::document_names_version`.
 fn prim_document_names_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     rv.set(Value::Num(
@@ -2371,30 +1935,6 @@ fn prim_document_names_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut Nati
 
 fn prim_dom_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     rv.set(Value::Num(host_state(scope).dom_version.get() as f64));
-}
-
-// A collection lookup needs either the existing wrapper or the interface
-// for a new one. Avoid crossing the JS boundary again for namespace and tag.
-fn prim_collection_entry(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let Some(id) = arg_node(scope, &args, 0) else {
-        return;
-    };
-    let state = host_state(scope);
-    if let Some(wrapper) = state
-        .node_wrappers
-        .borrow()
-        .get(&id)
-        .and_then(|w| w.upgrade())
-    {
-        rv.set(wrapper);
-        return;
-    }
-    let doc = state.doc.borrow();
-    if let dom::NodeData::Element(el) = &doc.get(id).data {
-        if el.namespace.is_none() && !el.tag.contains('-') {
-            rv.set(js_str(scope, &el.tag));
-        }
-    }
 }
 
 fn prim_cached_node(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
@@ -2458,10 +1998,8 @@ pub(crate) fn install_wrapper_gc(scope: &mut Ctx, global: &Value) {
 pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     install_wrapper_gc(scope, global);
     set_fn(scope, global, "__cachedNode", prim_cached_node);
-    set_fn(scope, global, "__collectionEntry", prim_collection_entry);
     set_fn(scope, global, "__cacheNode", prim_cache_node);
     set_fn(scope, global, "__cachedNodeIds", prim_cached_node_ids);
-    set_fn(scope, global, "__monotonicNow", prim_monotonic_now);
     set_fn(scope, global, "__domVersion", prim_dom_version);
     set_fn(
         scope,
@@ -2547,17 +2085,8 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__setAttr", prim_set_attr);
     set_fn(scope, global, "__removeAttr", prim_remove_attr);
     set_fn(scope, global, "__attrNames", prim_attr_names);
-    set_fn(scope, global, "__storageLoad", prim_storage_load);
-    set_fn(scope, global, "__storageSave", prim_storage_save);
     set_fn(scope, global, "__cookie", prim_cookie);
     set_fn(scope, global, "__setCookie", prim_set_cookie);
-    set_fn(scope, global, "__cryptoRandom", prim_crypto_random);
-    set_fn(scope, global, "__scrollY", prim_scroll_y);
-    set_fn(scope, global, "__prefersDark", prim_prefers_dark);
-    set_fn(scope, global, "__scrollSet", prim_scroll_set);
-    set_fn(scope, global, "__navigate", prim_navigate);
-    set_fn(scope, global, "__focusedNode", prim_focused_node);
-    set_fn(scope, global, "__setFocusedNode", prim_set_focus);
     set_fn(scope, global, "__appendChild", prim_append_child);
     set_fn(scope, global, "__insertBefore", prim_insert_before);
     set_fn(scope, global, "__removeChild", prim_remove_child);
@@ -2566,7 +2095,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__tag", prim_tag);
     set_fn(scope, global, "__namespaceUri", prim_namespace_uri);
     set_fn(scope, global, "__nodeType", prim_node_type);
-    set_fn(scope, global, "__deepestNodeAtPoint", prim_node_at_point);
     set_fn(scope, global, "__rect", prim_rect);
     set_fn(scope, global, "__mediaPlaying", prim_media_playing);
     set_fn(scope, global, "__registerImage", prim_register_image);
@@ -2577,8 +2105,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         "__detachArrayBuffer",
         prim_detach_array_buffer,
     );
-    set_fn(scope, global, "__canvasPixels", prim_canvas_pixels);
-    set_fn(scope, global, "__rasterizeCanvas", prim_rasterize_canvas);
     set_fn(scope, global, "__elemMetrics", prim_elem_metrics);
     set_fn(scope, global, "__textContent", prim_text_content);
     set_fn(scope, global, "__setTextContent", prim_set_text_content);
@@ -2628,25 +2154,15 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         prim_document_element_id,
     );
     set_fn(scope, global, "__documentRootId", prim_document_root_id);
-    set_fn(scope, global, "__quirksMode", prim_quirks_mode);
     set_fn(scope, global, "__bodyId", prim_body_id);
     set_fn(scope, global, "__headId", prim_head_id);
-    set_fn(scope, global, "__rootId", prim_root_id);
     set_fn(scope, global, "__titleText", prim_title_text);
-    set_fn(scope, global, "__urlParse", prim_url_parse);
-    set_fn(scope, global, "__urlSet", prim_url_set);
-    set_fn(scope, global, "__formDecode", prim_form_decode);
     set_fn(scope, global, "__fetch", prim_fetch);
     set_fn(scope, global, "__request", prim_request);
     set_fn(scope, global, "__startFetch", prim_start_fetch);
     set_fn(scope, global, "__wsConnect", prim_ws_connect);
     set_fn(scope, global, "__wsSend", prim_ws_send);
     set_fn(scope, global, "__wsClose", prim_ws_close);
-    set_fn(scope, global, "__observersActive", prim_observers_active);
-    set_fn(scope, global, "__commitSelection", prim_commit_selection);
-    set_fn(scope, global, "__clearHighlights", prim_clear_highlights);
-    set_fn(scope, global, "__addHighlight", prim_add_highlight);
-    set_fn(scope, global, "__drainMutations", prim_drain_mutations);
     set_fn(
         scope,
         global,
@@ -2666,6 +2182,89 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     // Iframe browsing-context bridge natives (load a frame document into its own context, post
     // across the frame<->parent boundary). Installed on every context so nested iframes work.
     crate::register_iframe_natives(scope, global);
+}
+
+pub(super) fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &c in input.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let v = val(c)?;
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn install_base64(ctx: &mut Ctx) -> Result<(), Value> {
+    let g = ctx.global_this();
+    let api = wrappers::Interfaces::new(ctx)?;
+    for (name, encode) in [("btoa", true), ("atob", false)] {
+        let f = ctx.new_native_fn(
+            name,
+            1,
+            Rc::new(move |ctx, _, args| {
+                let Some(arg) = args.first() else {
+                    return Err(ctx.make_error("TypeError", "Expected a string"));
+                };
+                let text = ctx.coerce_string(arg)?;
+                let result = if encode {
+                    text.chars()
+                        .map(|c| u8::try_from(c).ok())
+                        .collect::<Option<Vec<_>>>()
+                        .map(|data| base64_encode(&data))
+                } else {
+                    // HTML forgiving-base64 removes only ASCII whitespace and permits omitted padding.
+                    let cleaned: String =
+                        text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                    let payload = if cleaned.len().is_multiple_of(4) {
+                        cleaned
+                            .strip_suffix("==")
+                            .or_else(|| cleaned.strip_suffix('='))
+                            .unwrap_or(&cleaned)
+                    } else {
+                        &cleaned
+                    };
+                    if payload.len() % 4 == 1 || payload.contains('=') {
+                        None
+                    } else {
+                        base64_decode(payload)
+                            .map(|bytes| bytes.into_iter().map(char::from).collect())
+                    }
+                };
+                if let Some(s) = result {
+                    return Ok(Value::str(s));
+                }
+                let ctor = ctx.member_get(&ctx.global_this(), "DOMException")?;
+                Err(ctx.construct_value(
+                    ctor,
+                    &[
+                        Value::str("Invalid character"),
+                        Value::str("InvalidCharacterError"),
+                    ],
+                )?)
+            }),
+        );
+        api.builtin(ctx, &g, name, f)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

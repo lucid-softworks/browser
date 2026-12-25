@@ -62,6 +62,23 @@ impl BootstrapHost for Engine {
     }
 }
 
+pub(super) fn remove_globals(ctx: &mut Ctx, names: &[&str]) -> Result<(), Value> {
+    let g = ctx.global_this();
+    let reflect = ctx.member_get(&g, "Reflect")?;
+    let delete = ctx.member_get(&reflect, "deleteProperty")?;
+    for name in names {
+        let removed = ctx.invoke(
+            delete.clone(),
+            reflect.clone(),
+            &[g.clone(), Value::str(*name)],
+        )?;
+        if !removed.boolean_value(ctx) {
+            return Err(ctx.make_error("TypeError", "Cannot remove host binding"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_environment(
     host: &mut impl BootstrapHost,
     url: &str,
@@ -79,53 +96,56 @@ pub(crate) fn prepare_environment(
     let scope = host.context();
     // Lumen can interrupt any of these operations, including from a native
     // callback creating a child realm. Never unwind through that boundary.
-    let bootstrap = |scope: &mut Ctx, source: &str, name: &'static str| {
-        eval_internal(scope, source, name).then_some(()).ok_or(name)
-    };
-    #[derive(Clone)]
-    struct EventBrands(Value);
     let global = scope.global_this();
-    if !scope.op_state().has::<EventBrands>() {
-        let constructor = scope
-            .member_get(&global, "Symbol")
-            .map_err(|_| "browser bootstrap: Symbol")?;
-        let brands = scope
-            .invoke(constructor, Value::Undefined, &[])
-            .map_err(|_| "browser bootstrap: event brand")?;
-        scope.op_state().put(EventBrands(brands));
-    }
-    let brands = scope.op_state().get::<EventBrands>().unwrap().0.clone();
-    scope
-        .member_set(&global, "__eventBrands", brands)
-        .map_err(|_| "browser bootstrap: event brands")?;
     install_console_sink(scope, &global).map_err(|_| "console installation")?;
     install_dom_primitives(scope, &global);
     wrappers::install(scope, &global).map_err(|_| "DOM wrappers")?;
+    collections::install(scope).map_err(|_| "DOM collections")?;
+    tree::install(scope, &global).map_err(|_| "DOM tree operations")?;
     // Test harness host operations are retained privately, never exposed to page scripts.
-    bootstrap(scope, "delete globalThis.$262", "<hide-host>")?;
-    // Build `window`/`self`/`globalThis` aliases + the JS `document` over the primitives.
-    bundle!("document", DOCUMENT_BOOTSTRAP, "<document>");
+    remove_globals(scope, &["$262"]).map_err(|_| "hide host")?;
+    primitives::install_base64(scope).map_err(|_| "base64")?;
     // Timers / event loop.
     timers::install(host.context()).map_err(|_| "timers")?;
     let scope = host.context();
-    for (name, value) in [
-        ("__userAgent", browser_identity::user_agent()),
-        ("__navigatorPlatform", browser_identity::NAVIGATOR_PLATFORM),
-    ] {
-        let value = js_str(scope, value);
-        scope
-            .member_set(&global, name, value)
-            .map_err(|_| "browser bootstrap: set browser identity")?;
-    }
     configure_page(scope, url)?;
+    encoding::install(scope).map_err(|_| "Encoding")?;
+    computed::install(scope).map_err(|_| "computed style")?;
+    url::install(scope).map_err(|_| "URL")?;
+    reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
+    events::install(scope, &global).map_err(|_| "DOM events")?;
+    environment::navigator::install(scope, &global)
+        .map_err(|_| "browser bootstrap: set browser identity")?;
+    environment::install(scope).map_err(|_| "window")?;
+    environment::nodes::install(scope).map_err(|_| "Node interfaces")?;
+    environment::documents::install(scope).map_err(|_| "DOMImplementation")?;
+    environment::custom::constructor(scope).map_err(|_| "HTMLElement")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
+    environment::template::install(host.context()).map_err(|_| "template content")?;
+    environment::custom::install(host.context()).map_err(|_| "custom elements")?;
+    environment::streams::install(host.context()).map_err(|_| "streams")?;
+    environment::blob::install(host.context()).map_err(|_| "Blob")?;
+    environment::clone::install(host.context()).map_err(|_| "structured clone")?;
+    environment::socket::install(host.context()).map_err(|_| "websocket")?;
+    environment::headers::install(host.context()).map_err(|_| "headers")?;
+    environment::form::install(host.context()).map_err(|_| "FormData")?;
+    environment::body::install(host.context()).map_err(|_| "fetch bodies")?;
+    environment::cache::install(host.context()).map_err(|_| "CacheStorage")?;
+    environment::media::install(host.context()).map_err(|_| "media")?;
+    environment::network::install(host.context()).map_err(|_| "network")?;
+    environment::service::install(host.context()).map_err(|_| "service workers")?;
+    environment::cookies::install(host.context()).map_err(|_| "cookie store")?;
+    environment::channel::install(host.context()).map_err(|_| "worker channels")?;
+    environment::animation::install(host.context()).map_err(|_| "animation")?;
+    environment::ranges::install(host.context()).map_err(|_| "ranges")?;
+    environment::points::install(host.context()).map_err(|_| "viewport hit testing")?;
+    environment::observers::install(host.context()).map_err(|_| "observers")?;
+    environment::performance::install(host.context()).map_err(|_| "performance")?;
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
-    bundle!("indexeddb", INDEXEDDB_BOOTSTRAP, "<indexeddb>");
-    // Web Crypto SubtleCrypto (digest + HMAC) — depends on `crypto` from browser-env.
-    bundle!("webcrypto", WEBCRYPTO_BOOTSTRAP, "<webcrypto>");
-    // SVG DOM (SVG* interfaces, animated-attribute reflection, SMIL) — depends on browser-env.
-    bundle!("svg", SVG_BOOTSTRAP, "<svg>");
+    indexeddb::install(host.context()).map_err(|_| "IndexedDB")?;
+    webcrypto::install(host.context()).map_err(|_| "Web Crypto")?;
+    svg_interfaces::members::install(host.context()).map_err(|_| "SVG members")?;
     Ok(())
 }
 
@@ -138,45 +158,31 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     *host_state(scope).page_url.borrow_mut() = url.to_string();
     let (vw, vh, dpr) = device_metrics();
     for (name, num) in [
-        ("__innerWidth", vw),
-        ("__innerHeight", vh),
-        ("__devicePixelRatio", dpr),
+        ("innerWidth", vw),
+        ("outerWidth", vw),
+        ("innerHeight", vh),
+        ("outerHeight", vh),
+        ("devicePixelRatio", dpr),
         ("__responseBodySize", response_body_size() as f64),
     ] {
         scope
             .member_set(&global, name, Value::Num(num))
             .map_err(|_| "browser bootstrap: set metrics")?;
     }
-    scope
-        .member_set(
-            &global,
-            "__crossOriginIsolated",
-            Value::Bool(cross_origin_isolated()),
-        )
-        .map_err(|_| "browser bootstrap: set isolation")?;
     Ok(())
 }
 
 pub(crate) fn bind_page(host: &mut impl BootstrapHost, url: &str) -> Result<(), &'static str> {
     let scope = host.context();
     configure_page(scope, url)?;
-    let global = scope.global_this();
-    let bind = scope
-        .member_get(&global, "__bindPage")
-        .map_err(|_| "page binding")?;
-    scope
-        .invoke(bind, Value::Undefined, &[])
-        .map_err(|_| "page binding")?;
+    environment::location::bind_page(scope).map_err(|_| "location binding")?;
+    environment::performance::bind_page(scope).map_err(|_| "page binding")?;
+    // A prewarmed realm starts at about:blank. Open the origin bucket only
+    // after the browser has synchronized location with the navigation.
+    storage::install(scope).map_err(|_| "Web Storage")?;
     scripts::install(scope).map_err(|_| "script state")?;
     let scope = host.context();
-    let named = scope
-        .member_get(&global, "__installNamedGlobals")
-        .map_err(|_| "named globals")?;
-    if named.is_callable() {
-        scope
-            .invoke(named, Value::Undefined, &[])
-            .map_err(|_| "named globals")?;
-    }
+    collections::queries::window_names(scope).map_err(|_| "named globals")?;
     Ok(())
 }
 
@@ -188,31 +194,8 @@ pub(crate) fn install_browser_environment(
     bind_page(host, url)
 }
 
-/// Document facade and the method bodies installed by the native interface registry.
-pub(crate) const DOCUMENT_BOOTSTRAP: &str = include_str!("bootstrap/document.js");
-
-/// JS bootstrap implementing the standard browser environment (navigator/location/history/
-/// storage/screen/matchMedia/getComputedStyle/event model/observers/URL/etc.) plus the per-node
-/// wrapper cache, `style`/`classList`/`dataset` write-through, and the DOM interface class
-/// hierarchy. Engine-agnostic — reused verbatim from the prior implementation; it talks to the
-/// document via the JS `document` layer + the node-id `document.__getAttr/__setAttr/__removeAttr`
-/// helpers (now built over the native primitives in DOCUMENT_BOOTSTRAP).
+/// Remaining browser environment bindings layered on the native DOM.
 pub(crate) const BROWSER_ENV_BOOTSTRAP: &str = include_str!("bootstrap/browser_env.js");
-
-/// In-memory IndexedDB (`indexedDB`, IDBDatabase/ObjectStore/Index/Cursor/KeyRange/…). A pure-JS
-/// implementation backed by per-realm in-memory stores; values are deep-copied with `structuredClone`
-/// and requests/transactions run asynchronously on the microtask queue. Not persisted to disk.
-pub(crate) const INDEXEDDB_BOOTSTRAP: &str = include_str!("bootstrap/indexeddb.js");
-
-/// Web Crypto `crypto.subtle` (digest for SHA-1/256/384/512 and HMAC sign/verify/generate/import/
-/// export), a pure-JS implementation layered onto the `crypto` object from browser-env (whose
-/// getRandomValues already uses the OS CSPRNG via the `__cryptoRandom` native).
-pub(crate) const WEBCRYPTO_BOOTSTRAP: &str = include_str!("bootstrap/webcrypto.js");
-
-/// SVG DOM: the SVG* IDL interface constructors, animated-attribute reflection
-/// (SVGAnimatedLength.baseVal/animVal), and a SMIL animation engine. Depends on the element
-/// wrapper machinery + DOMException from <browser-env>; enrichElement calls into `__svgEnrich`.
-pub(crate) const SVG_BOOTSTRAP: &str = include_str!("bootstrap/svg.js");
 
 // ---------------------------------------------------------------------------------------------
 // Event loop drain + script evaluation against a Lumen realm.
@@ -227,11 +210,23 @@ pub(crate) struct RenderTurns;
 
 /// Evaluate in the persistent realm, capturing thrown values and console output.
 pub(crate) fn eval_source(scope: &mut Ctx, source: &str, name: &str) -> EvalOutput {
+    run_operation(scope, |ctx| {
+        let result = eval_value(ctx, source);
+        if name == "<script>" {
+            scripts::clear(ctx);
+        }
+        result
+    })
+}
+
+/// Every host operation receives the same microtask checkpoint and console
+/// capture as a script evaluated in the persistent realm.
+pub(crate) fn run_operation(
+    scope: &mut Ctx,
+    run: impl FnOnce(&mut Ctx) -> Result<Value, Value>,
+) -> EvalOutput {
     host_state(scope).console.borrow_mut().clear();
-    let result = eval_value(scope, source);
-    if name == "<script>" {
-        scripts::clear(scope);
-    }
+    let result = run(scope);
     scope.drain_microtasks_for_host();
     let (value, error) = if scope.execution_cancelled() {
         (None, Some(EXECUTION_STOPPED.to_string()))

@@ -100,6 +100,8 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
                 classes.install(ctx, name, None, false)?;
             }
             svg_interfaces::install(ctx)?;
+            reflection::tokens::install(ctx)?;
+            traversal::install(ctx)?;
             Ok(Value::Undefined)
         }),
     );

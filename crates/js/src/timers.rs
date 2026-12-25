@@ -188,7 +188,7 @@ fn clear(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Undefined)
 }
 
-fn report(ctx: &mut Ctx, error: &Value) {
+pub(super) fn report(ctx: &mut Ctx, error: &Value) {
     let message = match ctx.member_get(error, "stack") {
         Ok(v @ Value::Str(_)) => v,
         _ => Value::str(error.to_rust_string_lossy(ctx)),

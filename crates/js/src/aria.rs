@@ -49,7 +49,7 @@ const ATTRIBUTES: &[&str] = &[
     "ariaValueText",
 ];
 
-fn receiver(ctx: &mut Ctx, obj: &Value) -> Result<dom::NodeId, Value> {
+pub(crate) fn receiver(ctx: &mut Ctx, obj: &Value) -> Result<dom::NodeId, Value> {
     let id = ctx.member_get(obj, "__node")?;
     wrappers::node_id(ctx, &id)
         .filter(|id| {
