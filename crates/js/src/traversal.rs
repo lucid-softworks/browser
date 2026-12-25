@@ -116,7 +116,33 @@ impl Walk {
         })
     }
     fn at(&self, n: NodeId, r: Relation) -> Option<NodeId> {
-        navigation::related(&self.state.doc.borrow(), n, r, false)
+        let doc = self.state.doc.borrow();
+        let template =
+            |id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "template");
+        // The arena stores template children on the element. TreeWalker and
+        // NodeIterator see a separate, parentless DocumentFragment instead.
+        match r {
+            Child(_) if template(n) => None,
+            Child(_) if matches!(doc.get(n).data, dom::NodeData::DocumentFragment) => {
+                let source = self
+                    .state
+                    .template_pairs
+                    .borrow()
+                    .get(&n)
+                    .copied()
+                    .unwrap_or(n);
+                navigation::related(&doc, source, r, false)
+            }
+            Parent => {
+                let parent = navigation::related(&doc, n, Parent, false)?;
+                if template(parent) {
+                    self.state.template_pairs.borrow().get(&parent).copied()
+                } else {
+                    Some(parent)
+                }
+            }
+            _ => navigation::related(&doc, n, r, false),
+        }
     }
     fn filter(&self, ctx: &mut Ctx, n: NodeId) -> Js<u32> {
         if ctx.member_get(&self.bag, "active")?.boolean_value(ctx) {

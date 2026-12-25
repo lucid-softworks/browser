@@ -70,6 +70,16 @@ fn content(ctx: &mut Ctx, tpl: Value, _: &[Value]) -> Js {
     let doc = global(ctx, "document")?;
     let frag = invoke(ctx, &doc, "createDocumentFragment", &[])?;
     let id = ctx.member_get(&tpl, "__node")?;
+    let fragment_id = ctx.member_get(&frag, "__node")?;
+    if let (Some(template), Some(fragment)) = (
+        wrappers::node_id(ctx, &id),
+        wrappers::node_id(ctx, &fragment_id),
+    ) {
+        let state = host_state(ctx);
+        let mut pairs = state.template_pairs.borrow_mut();
+        pairs.insert(template, fragment);
+        pairs.insert(fragment, template);
+    }
     hidden(ctx, &frag, "__templateSource", id)?;
     hidden(ctx, &frag, "host", tpl.clone())?;
     for key in [
