@@ -92,13 +92,7 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             .borrow()
             .get(&id)
             .and_then(WeakObject::upgrade);
-        wrappers::wrap(ctx, Undefined, &[number, Undefined, target.clone()])?;
-        if let Some(proxy) = proxy {
-            let enrich = ctx.member_get(&ctx.global_this(), "__enrichElement")?;
-            if enrich.is_callable() {
-                ctx.invoke(enrich, Undefined, &[proxy])?;
-            }
-        }
+        wrappers::initialize_deferred(ctx, id, target, proxy.unwrap_or_else(|| target.clone()))?;
     }
     reflect(ctx, op, args)
 }

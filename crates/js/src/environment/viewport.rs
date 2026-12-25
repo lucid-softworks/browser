@@ -167,6 +167,7 @@ fn update(ctx: &mut Ctx, mql: Value, query: &str, media: &str) -> Js {
     Ok(Undefined)
 }
 fn match_media(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    let _host = enter_host(ctx);
     let q = arg(args, 0);
     let media = ctx.coerce_string(q)?;
     let query = if matches!(q, Null | Undefined) {
@@ -213,6 +214,7 @@ fn match_media(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     Ok(mql)
 }
 fn changed(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
+    let _host = enter_host(ctx);
     let registry = collections::root(ctx, "media.registry");
     let n = ctx
         .member_get(&registry, "length")?
@@ -249,6 +251,7 @@ fn resize(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
+    let _host = enter_host(ctx);
     let x = arg(args, 0);
     let y = if x.as_obj().is_some() && !x.is_callable() {
         ctx.member_get(x, "top")?

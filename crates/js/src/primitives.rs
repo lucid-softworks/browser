@@ -658,10 +658,6 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     let _ = (state.cookie_setter)(&url, &v);
 }
 
-pub(crate) fn prim_focused_node(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set_double(focused_node().map_or(-1.0, |id| id as f64));
-}
-
 /// `__appendChild(parentId, childId)` — reparent child under parent.
 pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let parent = arg_node(scope, &args, 0);
@@ -869,19 +865,6 @@ pub(crate) fn prim_node_type(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeR
         .map(|n| node_type(&state.doc.borrow().get(n).data))
         .unwrap_or(1);
     rv.set_int32(ty);
-}
-
-/// Return the frontmost painted fragment at a viewport-relative CSS point.
-fn prim_node_at_point(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let x = scope.coerce_number(&args.get(0)).unwrap_or(f64::NAN) as f32;
-    let y = scope.coerce_number(&args.get(1)).unwrap_or(f64::NAN) as f32;
-    let state = host_state(scope);
-    crate::forced_layout::ensure_layout_fresh(&state);
-    let node = state
-        .hit_regions
-        .borrow()
-        .node_at(x, y + state.viewport_scroll_y.get());
-    rv.set_int32(node.map_or(-1, |id| id.0 as i32));
 }
 
 /// `__rect(id[, scrollX, scrollY]) -> { x, y, width, height, top, left, right, bottom } | null`
@@ -1533,10 +1516,6 @@ pub(crate) fn prim_document_element_id(scope: &mut Ctx, _args: NativeArgs, rv: &
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
 }
 
-fn prim_quirks_mode(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set_bool(host_state(scope).doc.borrow().quirks_mode);
-}
-
 /// `__documentRootId() -> id` — the Document node itself (arena root). Always valid, even when the
 /// root element has been replaced/removed, so JS can find the document's children directly.
 pub(crate) fn prim_document_root_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
@@ -2143,7 +2122,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__attrNames", prim_attr_names);
     set_fn(scope, global, "__cookie", prim_cookie);
     set_fn(scope, global, "__setCookie", prim_set_cookie);
-    set_fn(scope, global, "__focusedNode", prim_focused_node);
     set_fn(scope, global, "__appendChild", prim_append_child);
     set_fn(scope, global, "__insertBefore", prim_insert_before);
     set_fn(scope, global, "__removeChild", prim_remove_child);
@@ -2152,7 +2130,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__tag", prim_tag);
     set_fn(scope, global, "__namespaceUri", prim_namespace_uri);
     set_fn(scope, global, "__nodeType", prim_node_type);
-    set_fn(scope, global, "__deepestNodeAtPoint", prim_node_at_point);
     set_fn(scope, global, "__rect", prim_rect);
     set_fn(scope, global, "__mediaPlaying", prim_media_playing);
     set_fn(scope, global, "__registerImage", prim_register_image);
@@ -2212,7 +2189,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         prim_document_element_id,
     );
     set_fn(scope, global, "__documentRootId", prim_document_root_id);
-    set_fn(scope, global, "__quirksMode", prim_quirks_mode);
     set_fn(scope, global, "__bodyId", prim_body_id);
     set_fn(scope, global, "__headId", prim_head_id);
     set_fn(scope, global, "__rootId", prim_root_id);

@@ -119,6 +119,7 @@ pub(crate) fn prepare_environment(
     environment::install(scope).map_err(|_| "window")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
+    environment::points::install(host.context()).map_err(|_| "viewport hit testing")?;
     environment::observers::install(host.context()).map_err(|_| "observers")?;
     environment::performance::install(host.context()).map_err(|_| "performance")?;
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.

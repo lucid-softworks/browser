@@ -494,11 +494,6 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     let Some(id) = node_id(ctx, number) else {
         return Ok(Value::Null);
     };
-    if let Some(target) = args.get(2) {
-        // Deferred HTMLCollection proxies initialize their plain backing object.
-        node_fields(ctx, target, id, meta)?;
-        return Ok(Value::Undefined);
-    }
     let state = host_state(ctx);
     if let Some(cached) = state
         .node_wrappers
@@ -527,64 +522,79 @@ pub(super) fn wrap(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
         if let Some(weak) = lumen::embed::WeakObject::new(&obj) {
             state.node_wrappers.borrow_mut().insert(id, weak);
         }
-        // Only these elements still need per-instance script hooks. The
-        // remainder can install their reflected attributes directly.
-        let native = match &state.doc.borrow().get(id).data {
-            dom::NodeData::Element(el) => {
-                !el.attrs
-                    .keys()
-                    .any(|key| key == "popover" || key.starts_with("on"))
-                    && match &element {
-                        Some(ElementName::Html(tag)) => !matches!(
-                            tag.as_str(),
-                            "input"
-                                | "textarea"
-                                | "select"
-                                | "script"
-                                | "style"
-                                | "link"
-                                | "dialog"
-                        ),
-                        Some(ElementName::Svg(tag)) => !matches!(tag.as_str(), "script" | "style"),
-                        None => false,
-                    }
-            }
-            dom::NodeData::Text(_)
-            | dom::NodeData::Comment(_)
-            | dom::NodeData::Cdata(_)
-            | dom::NodeData::ProcessingInstruction(_)
-            | dom::NodeData::DocumentFragment => true,
-            _ => false,
-        };
-        if native {
-            match element {
-                Some(ElementName::Svg(tag)) => set_interface(
-                    ctx,
-                    &obj,
-                    svg_interfaces::interface(&tag).unwrap_or("SVGElement"),
-                )?,
-                Some(ElementName::Html(tag)) => {
-                    set_interface(ctx, &obj, html_interface(&tag))?;
-                    reflection::apply_html(ctx, &obj, &tag)?;
-                }
-                None => apply_prototype(ctx, &obj, id)?,
-            }
-            let registry = ctx.new_object_with_proto(&Value::Null);
-            hidden(ctx, &obj, "__listeners", registry)?;
-            hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
-        } else {
-            ctx.invoke(enrich, Value::Undefined, std::slice::from_ref(&obj))?;
-        }
-        return Ok(obj);
-    }
-    let canon = ctx.member_get(&global, "__canonNode")?;
-    if canon.is_callable() {
-        ctx.invoke(canon, Value::Undefined, &[obj])
+        initialize(ctx, id, obj, element, enrich)
     } else {
-        Ok(obj)
+        let canon = ctx.member_get(&global, "__canonNode")?;
+        if canon.is_callable() {
+            ctx.invoke(canon, Value::Undefined, &[obj])
+        } else {
+            Ok(obj)
+        }
     }
 }
-
+pub(super) fn initialize_deferred(
+    ctx: &mut Ctx,
+    id: dom::NodeId,
+    target: &Value,
+    proxy: Value,
+) -> Result<(), Value> {
+    let element = node_fields(ctx, target, id, &Value::Undefined)?;
+    let enrich = ctx.member_get(&ctx.global_this(), "__enrichElement")?;
+    anchor(ctx, &proxy)?;
+    initialize(ctx, id, target.clone(), element, enrich).map(drop)
+}
+fn initialize(
+    ctx: &mut Ctx,
+    id: dom::NodeId,
+    obj: Value,
+    element: Option<ElementName>,
+    enrich: Value,
+) -> Result<Value, Value> {
+    let state = host_state(ctx);
+    // Only these elements still need per-instance script hooks. The
+    // remainder can install their reflected attributes directly.
+    let native = match &state.doc.borrow().get(id).data {
+        dom::NodeData::Element(el) => {
+            !el.attrs
+                .keys()
+                .any(|key| key == "popover" || key.starts_with("on"))
+                && match &element {
+                    Some(ElementName::Html(tag)) => !matches!(
+                        tag.as_str(),
+                        "input" | "textarea" | "select" | "script" | "style" | "link" | "dialog"
+                    ),
+                    Some(ElementName::Svg(tag)) => !matches!(tag.as_str(), "script" | "style"),
+                    None => false,
+                }
+        }
+        dom::NodeData::Text(_)
+        | dom::NodeData::Comment(_)
+        | dom::NodeData::Cdata(_)
+        | dom::NodeData::ProcessingInstruction(_)
+        | dom::NodeData::DocumentFragment => true,
+        _ => false,
+    };
+    if native {
+        match element {
+            Some(ElementName::Svg(tag)) => set_interface(
+                ctx,
+                &obj,
+                svg_interfaces::interface(&tag).unwrap_or("SVGElement"),
+            )?,
+            Some(ElementName::Html(tag)) => {
+                set_interface(ctx, &obj, html_interface(&tag))?;
+                reflection::apply_html(ctx, &obj, &tag)?;
+            }
+            None => apply_prototype(ctx, &obj, id)?,
+        }
+        let registry = ctx.new_object_with_proto(&Value::Null);
+        hidden(ctx, &obj, "__listeners", registry)?;
+        hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
+    } else {
+        ctx.invoke(enrich, Value::Undefined, std::slice::from_ref(&obj))?;
+    }
+    Ok(obj)
+}
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let object = ctx.member_get(global, "Object")?;
     let define = ctx.member_get(&object, "defineProperty")?;

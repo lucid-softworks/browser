@@ -59,6 +59,7 @@ fn focused(ctx: &mut Ctx, obj: &Value) -> Js<bool> {
     Ok(wrappers::node_id(ctx, &raw).is_some_and(|n| Some(n.0) == focused_node()))
 }
 pub(super) fn focus(ctx: &mut Ctx, obj: &Value, opts: &Value) -> Js<()> {
+    let _host = enter_host(ctx);
     if !flag(ctx, obj, "isConnected")? || focused(ctx, obj)? {
         return Ok(());
     }
@@ -227,6 +228,7 @@ pub(super) fn advance(ctx: &mut Ctx, backward: bool) -> Js<bool> {
     Ok(false)
 }
 fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
+    let _host = enter_host(ctx);
     let opts = arg(args, 0);
     match op {
         "blur" => {

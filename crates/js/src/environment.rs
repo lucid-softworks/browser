@@ -10,8 +10,15 @@ pub(super) mod location;
 pub(super) mod navigator;
 pub(super) mod observers;
 pub(super) mod performance;
+pub(super) mod points;
 mod viewport;
 type Js<T = Value> = Result<T, Value>;
+// A native method can be called through another window's proxy. Route
+// host-side effects to the method's own realm just like DOM primitives.
+fn enter_host(ctx: &Ctx) -> Option<host_context::HostContextGuard> {
+    ctx.realm_resource_for_host::<HostContext>(&ctx.global_this())
+        .map(|host| host.enter())
+}
 fn arg(args: &[Value], i: usize) -> &Value {
     args.get(i).unwrap_or(&Undefined)
 }

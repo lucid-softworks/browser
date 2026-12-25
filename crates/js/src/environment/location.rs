@@ -64,6 +64,7 @@ impl Location {
             .unwrap_or_default()
     }
     fn commit(&self, ctx: &mut Ctx, u: Url, op: &str) -> Js {
+        let _host = enter_host(ctx);
         let old = self.href();
         let href = u.href();
         if let Some(doc) = &self.detached {
