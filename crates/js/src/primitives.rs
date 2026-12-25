@@ -1352,11 +1352,7 @@ pub(crate) fn prim_inner_text(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     let node = arg_node(scope, &args, 0);
     let state = host_state(scope);
     // innerText/outerText are HTMLElement-only; leave the return value `undefined` for SVG/MathML.
-    let s = node.and_then(|n| {
-        with_cascade_map(&state, |doc, map| {
-            inner_text::is_html_element(doc, n).then(|| inner_text::inner_text(doc, map, n))
-        })
-    });
+    let s = node.and_then(|n| crate::style_query::rendered_text(&state, n));
     if let Some(s) = s {
         let v = js_str(scope, &s);
         rv.set(v);
