@@ -5,6 +5,7 @@ pub(crate) struct CachedCascade {
     styles: HashMap<dom::NodeId, style::ComputedStyle>,
     scope: CascadeScope,
     additional_branches: Vec<dom::NodeId>,
+    classes: Option<style::ClassDependencies>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -58,14 +59,17 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
                 version,
                 styles,
                 scope: target,
+                classes: None,
                 additional_branches: Vec::new(),
             });
             return;
         }
     }
+    let (styles, classes) = style::cascade_with_class_dependencies(&doc, &sheets);
     *cache = Some(CachedCascade {
         version,
-        styles: style::cascade(&doc, &sheets),
+        styles,
+        classes: Some(classes),
         scope: CascadeScope::Document,
         additional_branches: Vec::new(),
     });
@@ -971,8 +975,41 @@ pub(crate) fn prim_set_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     }
 }
 
+// Keep the DOM mutation visible to live collections and observers while
+// carrying forward only geometry and styles known to be current.
+fn preserve_class_layout(state: &HostState, n: dom::NodeId, value: &str) {
+    let version = state.dom_version.get();
+    if state.rects_dom_version.get() != version {
+        return;
+    }
+    let mut cache = state.computed_cache.borrow_mut();
+    let Some(current) = cache.as_mut().filter(|c| c.version == version) else {
+        return;
+    };
+    let Some(classes) = &current.classes else {
+        return;
+    };
+    let Some(style) = current.styles.get(&n) else {
+        return;
+    };
+    // Generated content can read attr(class) independently of selectors.
+    if style.before.is_some() || style.after.is_some() {
+        return;
+    }
+    let doc = state.doc.borrow();
+    if let dom::NodeData::Element(e) = &doc.get(n).data {
+        if !classes.affected(e.attrs.get("class").map(String::as_str), value) {
+            current.version = version.wrapping_add(1);
+            state.rects_dom_version.set(current.version);
+        }
+    }
+}
+
 pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String, value: String) {
-    state.bump_dom_version(); // invalidate getComputedStyle cache
+    if name == "class" {
+        preserve_class_layout(state, n, &value);
+    }
+    state.bump_dom_version();
     update_image_request(state, n, &name);
     let old = if state.observers_active.get() {
         // Capture the old value BEFORE overwriting (for `attributeOldValue`).
@@ -1060,6 +1097,51 @@ pub(crate) fn prim_attr_names(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
 #[cfg(test)]
 mod cascade_tests {
     use super::*;
+
+    #[test]
+    fn unreferenced_class_writes_preserve_current_layout_only() {
+        let doc = html::parse(
+            "<style>.card {width:20px} main:has(.wide) .card {width:40px}
+            [class$='-active'] {height:32px} .label::before {content:attr(class)}
+            </style><main><div class='card'></div><span class='label'></span></main>",
+        );
+        let card = find_by_tag(&doc, doc.root(), "div").unwrap();
+        let label = find_by_tag(&doc, doc.root(), "span").unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        let refresh = || {
+            with_cascade_map(&state, |_, _| {});
+            state.rects_dom_version.set(state.dom_version.get());
+        };
+        let write = |id, value: &str| set_dom_attribute(&state, id, "class".into(), value.into());
+        let fresh = || state.rects_dom_version.get() == state.dom_version.get();
+        refresh();
+        let version = state.dom_version.get();
+        write(card, "card observer");
+        assert_ne!(version, state.dom_version.get());
+        assert!(fresh());
+        assert_eq!(
+            state.computed_cache.borrow().as_ref().unwrap().version,
+            state.dom_version.get()
+        );
+        write(card, "card wide");
+        assert!(!fresh());
+        write(card, "card wide observer");
+        assert!(!fresh());
+        refresh();
+        with_computed_style(&state, card, |cs| assert_eq!(cs.unwrap().width, Some(40.)));
+        write(card, "card wide observer-active");
+        assert!(!fresh());
+        refresh();
+        with_computed_style(&state, card, |cs| assert_eq!(cs.unwrap().height, Some(32.)));
+        write(label, "label observer");
+        assert!(!fresh());
+        with_computed_style(&state, label, |cs| {
+            assert_eq!(
+                cs.unwrap().before.as_ref().unwrap().content.as_deref(),
+                Some("label observer")
+            )
+        });
+    }
 
     #[test]
     fn rendered_text_reads_include_descendants_and_skip_unrelated_branches() {

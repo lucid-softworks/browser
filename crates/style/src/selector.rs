@@ -51,6 +51,57 @@ pub(crate) enum Combinator {
     SubsequentSibling,
 }
 
+/// Class tests present in a single document cascade. A class write that
+/// changes no test cannot affect selector matching, even on related nodes.
+#[derive(Default)]
+pub struct ClassDependencies {
+    names: std::collections::HashSet<String>,
+    attributes: Vec<AttrSel>,
+}
+
+impl ClassDependencies {
+    pub(crate) fn record(&mut self, selector: &ComplexSelector) {
+        for (_, compound) in &selector.parts {
+            self.names.extend(compound.classes.iter().cloned());
+            self.attributes.extend(
+                compound
+                    .attrs
+                    .iter()
+                    .filter(|a| a.name.eq_ignore_ascii_case("class"))
+                    .cloned(),
+            );
+            for pseudo in &compound.pseudos {
+                if let Pseudo::Has(list)
+                | Pseudo::Not(list)
+                | Pseudo::Is(list)
+                | Pseudo::Where(list) = pseudo
+                {
+                    for nested in list {
+                        self.record(nested);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compare the old and new class attribute, including presence, token
+    /// membership, and raw attribute comparisons such as [class$="-active"].
+    pub fn affected(&self, old: Option<&str>, new: &str) -> bool {
+        let before = old.unwrap_or_default();
+        let changed = |from: &str, to: &str| {
+            from.split_whitespace().any(|name| {
+                self.names.contains(name) && !to.split_whitespace().any(|other| other == name)
+            })
+        };
+        changed(before, new)
+            || changed(new, before)
+            || self
+                .attributes
+                .iter()
+                .any(|a| attr_value_matches(old, a) != attr_value_matches(Some(new), a))
+    }
+}
+
 /// One attribute selector `[name OP value FLAG]`.
 #[derive(Debug, Clone)]
 pub(crate) struct AttrSel {
@@ -1563,6 +1614,10 @@ pub(crate) fn attr_matches(el: &dom::ElementData, a: &AttrSel) -> bool {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
         .map(|(_, v)| v.as_str());
+    attr_value_matches(actual, a)
+}
+
+fn attr_value_matches(actual: Option<&str>, a: &AttrSel) -> bool {
     let Some(val) = actual else {
         return false;
     };
