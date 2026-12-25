@@ -567,6 +567,39 @@ mod tests {
     }
 
     #[test]
+    fn nested_lists_drop_default_vertical_margins_but_keep_author_spacing() {
+        for outer in ["ul", "ol", "menu"] {
+            for inner in ["ul", "ol"] {
+                let markup = format!(
+                    "<{outer}><li><div><{inner} id='tags'><li>Tag</li></{inner}></div></li></{outer}>"
+                );
+                let tags = cs_of(
+                    &markup,
+                    "li #tags { display: inline-block; margin-right: .25em }",
+                    |e| e.attrs.contains_key("id"),
+                );
+                assert_eq!(
+                    (tags.margin.top, tags.margin.bottom),
+                    (0., 0.),
+                    "{outer} {inner}"
+                );
+                assert_eq!(tags.margin.right, 4.);
+                assert_eq!(tags.padding.left, 40.);
+                let custom = cs_of(&markup, "#tags { margin-block: 3px 7px }", |e| {
+                    e.attrs.contains_key("id")
+                });
+                assert_eq!((custom.margin.top, custom.margin.bottom), (3., 7.));
+            }
+        }
+        for tag in ["ul", "ol"] {
+            let top = cs_of(&format!("<{tag}><li>Item</li></{tag}>"), "", |e| {
+                e.tag == tag
+            });
+            assert_eq!((top.margin.top, top.margin.bottom), (16., 16.));
+        }
+    }
+
+    #[test]
     fn ua_ul_padding_and_list_style_and_pre_white_space() {
         let doc = html::parse(
             "<html><body><ul><li>a</li></ul><ol><li>b</li></ol><pre>code</pre></body></html>",
