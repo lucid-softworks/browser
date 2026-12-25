@@ -100,6 +100,8 @@ const PAGE_SIZE: usize = 128;
 pub struct Document {
     /// Set by the HTML parser. Editing the doctype later cannot change the mode.
     pub quirks_mode: bool,
+    /// Encoding selected when parsing a byte stream, independent of later meta edits.
+    pub source_encoding: Option<&'static str>,
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,

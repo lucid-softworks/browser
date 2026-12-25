@@ -165,83 +165,38 @@ pub fn parse(html: &str) -> Document {
     Parser::new(html).run()
 }
 
-/// Incremental HTML parser: feed bytes as they arrive, snapshot the partial DOM at any time, and
-/// finish to get the complete document.
-///
-/// Strategy (v1): re-parse the accumulated buffer. Each `feed` appends decoded text to an internal
-/// `String`; `snapshot`/`finish` run the existing one-shot [`Parser`] over everything accumulated
-/// so far. This guarantees the final DOM is byte-identical to `parse(full_input)` and yields
-/// correct progressive snapshots, at the cost of re-parsing. A resumable tokenizer is a future
-/// optimization.
+mod decoding;
+
+/// Retain original bytes until the response headers and encoding declaration are available.
+/// A snapshot can end inside a multibyte character without affecting the final parse.
 #[derive(Default)]
 pub struct StreamParser {
-    /// All input decoded as valid UTF-8 so far.
-    buffer: String,
-    /// Trailing bytes from the last `feed` that did not yet form a complete UTF-8 scalar; they
-    /// are prepended to the next chunk (or, in `finish`, decoded lossily as end-of-input).
-    carry: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 impl StreamParser {
     pub fn new() -> Self {
-        StreamParser {
-            buffer: String::new(),
-            carry: Vec::new(),
-        }
+        Self::default()
     }
 
-    /// Append a chunk of raw bytes. Handles a UTF-8 multibyte sequence split across chunk
-    /// boundaries by buffering the trailing incomplete bytes until the next `feed`/`finish`.
     pub fn feed(&mut self, chunk: &[u8]) {
-        // Combine any carried-over partial sequence with the new chunk.
-        let mut bytes = std::mem::take(&mut self.carry);
-        bytes.extend_from_slice(chunk);
-
-        match std::str::from_utf8(&bytes) {
-            Ok(s) => self.buffer.push_str(s),
-            Err(e) => {
-                let valid_up_to = e.valid_up_to();
-                // Bytes before `valid_up_to` are complete, valid UTF-8.
-                // Safe: `valid_up_to` is a valid boundary by definition.
-                self.buffer
-                    .push_str(unsafe { std::str::from_utf8_unchecked(&bytes[..valid_up_to]) });
-                let remainder = &bytes[valid_up_to..];
-                // If the trailing error is an incomplete (but possibly valid) sequence, carry it
-                // over. Otherwise it is genuinely invalid bytes that completing won't fix, so
-                // decode them now (lossily) rather than carry forever.
-                if e.error_len().is_none() {
-                    self.carry.extend_from_slice(remainder);
-                } else {
-                    self.buffer.push_str(&String::from_utf8_lossy(remainder));
-                }
-            }
-        }
+        self.bytes.extend_from_slice(chunk);
     }
 
-    /// The current partial DOM — a well-formed, renderable tree of everything parsed so far (open
-    /// elements auto-closed by the lenient tree builder so layout/paint can walk it safely).
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn snapshot(&self) -> Document {
-        // Decode any carried-over trailing bytes lossily for this point-in-time view, without
-        // consuming them from the real carry-over.
-        if self.carry.is_empty() {
-            Parser::new(&self.buffer).run()
-        } else {
-            let mut s = self.buffer.clone();
-            s.push_str(&String::from_utf8_lossy(&self.carry));
-            Parser::new(&s).run()
-        }
+        decoding::parse_bytes(&self.bytes, "")
     }
 
-    /// Consume the parser and return the final complete document (decodes any buffered trailing
-    /// bytes as the end of input).
-    pub fn finish(mut self) -> Document {
-        if !self.carry.is_empty() {
-            // End of input: any leftover bytes can no longer be completed; decode lossily.
-            let decoded = String::from_utf8_lossy(&self.carry).into_owned();
-            self.buffer.push_str(&decoded);
-            self.carry.clear();
-        }
-        Parser::new(&self.buffer).run()
+    pub fn finish(self) -> Document {
+        self.finish_with_content_type("")
+    }
+
+    pub fn finish_with_content_type(self, content_type: &str) -> Document {
+        decoding::parse_bytes(&self.bytes, content_type)
     }
 }
 

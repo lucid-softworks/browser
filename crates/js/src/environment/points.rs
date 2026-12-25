@@ -190,6 +190,9 @@ fn encoding(ctx: &mut Ctx) -> &'static str {
     let state = host_state(ctx);
     let doc = state.doc.borrow();
     let mut stack = vec![doc.root()];
+    if let Some(name) = doc.source_encoding {
+        return name;
+    }
     let mut first = false;
     let mut fallback = None;
     while let Some(id) = stack.pop() {

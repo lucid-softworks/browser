@@ -5028,6 +5028,25 @@ mod tests {
     }
 
     #[test]
+    fn document_encoding_matches_decoded_html_across_chunks() {
+        for (bytes, expected) in [
+            (&b"<meta charset=shift_jis><title>\x89\xbf\x8ai</title>"[..], "Shift_JIS|価格"),
+            (&b"<meta content='text/html; charset=windows-1255' http-equiv=Content-Type><title>\xf8\xe5\xe8\xf8</title>"[..], "windows-1255|רוטר"),
+        ] {
+            let mut parser = html::StreamParser::new();
+            for byte in bytes {
+                parser.feed(std::slice::from_ref(byte));
+            }
+            let (_, out) = run_with_dom(
+                parser.finish(),
+                vec!["document.characterSet + '|' + document.title".to_string()],
+                "https://example.com/",
+            );
+            assert_eq!(out[0].value.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn parsed_doctype_is_document_doctype() {
         // The parser produces a DocumentType node named "html" for `<!DOCTYPE html>`.
         let doc = html::parse("<!DOCTYPE html><html><head></head><body></body></html>");

@@ -324,23 +324,16 @@ impl Engine {
         let fixup = net::fixup_url(url);
         let streaming = self.frame_cb.is_some();
 
-        // Stream the body: re-parse on each chunk and paint throttled partial frames. We also
-        // accumulate the raw bytes so the non-HTML branch / content sniffing below can inspect the
-        // full body without depending on the streaming parser's internal buffer.
-        //
+        // Keep one byte buffer for partial frames, content sniffing and final decoding.
         // A schemeless address we defaulted to https that can't *connect* falls back to http once
         // (some sites are http-only), unless HSTS pins the host to https. A real HTTP error status
         // is NOT a fallback trigger. Each attempt streams into a fresh parser.
         let mut target = fixup.url;
-        let (parser, raw_body, result) = loop {
+        let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
-            let mut raw_body: Vec<u8> = Vec::new();
             let mut last_paint: Option<Instant> = None;
             let result = net::fetch_navigation(&target, &mut |chunk| {
                 parser.feed(chunk);
-                // Keep the raw bytes too: an XML/SVG/XHTML document is parsed from them by the XML
-                // parser (the HTML stream parser is only used for HTML).
-                raw_body.extend_from_slice(chunk);
                 // Partial frames are pure cost when nobody is listening — only paint when a frame
                 // callback is installed.
                 if !streaming {
@@ -370,7 +363,7 @@ impl Engine {
                     continue;
                 }
             }
-            break (parser, raw_body, result);
+            break (parser, result);
         };
 
         match result {
@@ -379,7 +372,8 @@ impl Engine {
                 // in the page's JS (and any worker it spawns). Set before the session/scripts start.
                 js::set_cross_origin_isolated(meta.cross_origin_isolated);
                 // Response body byte length → Navigation Timing's encodedBodySize / transferSize.
-                js::set_response_body_size(raw_body.len());
+                let body_size = parser.bytes().len();
+                js::set_response_body_size(body_size);
                 // HTML when the server says so, OR when the type is unknown/generic and the body
                 // sniffs as HTML (mirrors the old `content_type.contains("html")` gate, extended
                 // with a structural sniff for type-less responses).
@@ -401,13 +395,13 @@ impl Engine {
                     .next()
                     .is_some_and(|t| t.trim() == "text/plain");
                 let final_doc = if plain {
-                    plain_text_document(&raw_body)
+                    plain_text_document(parser.bytes())
                 } else if is_image {
                     html::parse(&image_viewer_html(&meta.final_url))
                 } else if is_xml {
-                    html::parse_xml(&String::from_utf8_lossy(&raw_body))
+                    html::parse_xml(&String::from_utf8_lossy(parser.bytes()))
                 } else {
-                    parser.finish()
+                    parser.finish_with_content_type(&ct)
                 };
                 let looks_html = is_image
                     || ct.contains("html")
@@ -429,7 +423,7 @@ impl Engine {
                     looks_html
                         && !is_image
                         && !is_xml
-                        && raw_body.len() <= 64 * 1024
+                        && body_size <= 64 * 1024
                         && (meta.final_url.starts_with("https://")
                             || meta.final_url.starts_with("http://"))
                         && collect_style_sources(&final_doc, &base)
