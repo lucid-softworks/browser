@@ -1,6 +1,22 @@
 use crate::*;
 use std::collections::HashMap;
 
+pub(crate) fn update_custom_property(
+    vars: &mut std::sync::Arc<HashMap<String, String>>,
+    name: &str,
+    value: Option<&String>,
+) {
+    if vars.get(name) == value {
+        return;
+    }
+    let vars = std::sync::Arc::make_mut(vars);
+    if let Some(value) = value {
+        vars.insert(name.to_owned(), value.clone());
+    } else {
+        vars.remove(name);
+    }
+}
+
 /// An explicit initial value masks inherited values. Registered properties
 /// with an initial value are seeded after the declarations have cascaded.
 pub(crate) fn set_custom_property(vars: &mut HashMap<String, String>, name: &str, value: &str) {
