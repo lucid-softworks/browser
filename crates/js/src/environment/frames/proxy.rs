@@ -240,13 +240,15 @@ fn blank_document(ctx: &mut Ctx, el: &Value) -> Js {
 }
 pub(super) fn content(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
     let window_requested = key == "contentWindow";
-    if window_requested && !flag(ctx, el, "__frameLoadedKey")? {
-        if !attr(ctx, el, "src")?.boolean_value(ctx)
+    if !flag(ctx, el, "__frameLoadedKey")? {
+        let src = attr(ctx, el, "src")?;
+        if (!src.boolean_value(ctx) || matches!(&src, Value::Str(s) if s.as_ref() == "about:blank"))
             && !attr(ctx, el, "data")?.boolean_value(ctx)
             && !activation::has(ctx, el, "srcdoc")
+            && (window_requested || flag(ctx, el, "isConnected")?)
         {
             navigation::load(ctx, el, "navigate", false)?;
-        } else {
+        } else if window_requested {
             // Detached srcdoc elements get an initial empty context. Their
             // author scripts must wait until insertion.
             if !flag(ctx, el, "__cwin")? {
@@ -281,12 +283,16 @@ pub(super) fn content(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
     if doc.as_obj().is_none() {
         return Ok(Null);
     }
-    if field(ctx, el, "__frameLoadedKey")?.as_ref() == "about:blank" {
-        return blank_document(ctx, el);
-    }
     let cached = ctx.member_get(el, "__cdocWrap")?;
     if cached.as_obj().is_some() {
         return Ok(cached);
+    }
+    // Use the child's actual document so nodes and DOMExceptions share its realm.
+    if field(ctx, el, "__frameLoadedKey")?.as_ref() == "about:blank" {
+        let win = content(ctx, el, "contentWindow")?;
+        hidden(ctx, &doc, "defaultView", win)?;
+        hidden(ctx, el, "__cdocWrap", doc.clone())?;
+        return Ok(doc);
     }
     let view = proxy(
         ctx,

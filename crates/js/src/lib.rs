@@ -8347,6 +8347,28 @@ mod tests {
     }
 
     #[test]
+    fn blank_frame_nodes_throw_in_their_own_realm() {
+        let page = html::parse(r#"<body><iframe src="about:blank"></iframe></body>"#);
+        let script = r#"
+            const f = document.querySelector("iframe");
+            const win = frames[0], doc = win.document;
+            const results = [doc === f.contentDocument, doc.defaultView === win, win.DOMException !== DOMException];
+            for (const create of ["createElement", "createTextNode", "createComment"]) {
+                const node = doc[create]("test");
+                doc.body.appendChild(node);
+                results.push(node.ownerDocument === doc);
+                try { node.removeChild(doc) }
+                catch (e) { results.push(e.name, e.constructor === win.DOMException) }
+            }
+            results.join("|")
+        "#;
+        let (_, results) = run_with_dom(page, vec![script.to_owned()], "https://example.test/");
+        let out = &results[0];
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true|true|true|true|NotFoundError|true|true|NotFoundError|true|true|NotFoundError|true"));
+    }
+
+    #[test]
     fn srcless_iframe_has_window_and_location_throws_on_invalid() {
         // A srcless <iframe> still has an about:blank browsing context: contentWindow exposes the
         // frame realm's globals (e.g. DOMException), and assigning contentWindow.location an invalid

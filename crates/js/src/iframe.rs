@@ -545,7 +545,9 @@ fn build_browsing_context(
         }
     };
 
-    let doc = if html_src.is_empty() {
+    let doc = if html_src.is_empty() && frame_url == "about:blank" {
+        html::parse("<html><head></head><body></body></html>")
+    } else if html_src.is_empty() {
         dom::Document::new()
     } else {
         html::parse(&html_src)
