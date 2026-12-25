@@ -37,7 +37,12 @@ fn connected(ctx: &mut Ctx, id: dom::NodeId) -> Result<Value, Value> {
     Ok(Value::Bool(false))
 }
 
-fn children(ctx: &mut Ctx, obj: Value, id: dom::NodeId, elements: bool) -> Result<Value, Value> {
+pub(crate) fn children(
+    ctx: &mut Ctx,
+    obj: Value,
+    id: dom::NodeId,
+    elements: bool,
+) -> Result<Value, Value> {
     let key = if elements {
         "__childrenList"
     } else {

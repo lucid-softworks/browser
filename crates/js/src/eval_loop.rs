@@ -117,6 +117,7 @@ pub(crate) fn prepare_environment(
     environment::navigator::install(scope, &global)
         .map_err(|_| "browser bootstrap: set browser identity")?;
     environment::install(scope).map_err(|_| "window")?;
+    environment::nodes::install(scope).map_err(|_| "Node interfaces")?;
     environment::custom::constructor(scope).map_err(|_| "HTMLElement")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 

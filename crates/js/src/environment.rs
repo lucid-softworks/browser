@@ -20,6 +20,7 @@ pub(super) mod location;
 pub(super) mod media;
 pub(super) mod navigator;
 pub(super) mod network;
+pub(super) mod nodes;
 pub(super) mod observers;
 pub(super) mod performance;
 pub(super) mod points;
@@ -355,4 +356,9 @@ fn dictionary(ctx: &mut Ctx, v: &Value) -> Js {
     } else {
         ctx.new_object_with_proto(&Null)
     })
+}
+
+fn prototype(ctx: &mut Ctx, name: &str) -> Js {
+    let c = global(ctx, name)?;
+    ctx.member_get(&c, "prototype")
 }
