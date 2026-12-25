@@ -7411,6 +7411,30 @@ mod tests {
     }
 
     #[test]
+    fn url_subclasses_keep_native_state_on_the_derived_receiver() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            class Route extends URL {}
+            class Query extends URLSearchParams {
+                constructor(input) { super(input); this.append("b", "2"); }
+            }
+            const route = new Route("/help?a=1", location.origin);
+            const name = String(route);
+            const query = new Query(route.searchParams);
+            route.searchParams.set("a","3");
+            let rejected = false;
+            try { URL.prototype.toString.call(Object.create(Route.prototype)) }
+            catch (e) { rejected = e instanceof TypeError }
+            [route instanceof Route, route instanceof URL, name, route.href,
+             query instanceof Query, String(query), rejected].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(),Some("true|true|https://example.com/help?a=1|https://example.com/help?a=3|true|a=1&b=2|true"));
+    }
+
+    #[test]
     fn url_and_search_params_work() {
         let out = env_eval(
             "https://example.com/",
