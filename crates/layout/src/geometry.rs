@@ -183,10 +183,14 @@ fn order_subtree(
         }
     }
     // Record this after lifting overlays so it reflects the final paint tree.
-    boxx.has_out_of_flow_descendant = boxx
-        .children
-        .iter()
-        .any(|child| child.has_out_of_flow_descendant || crate::is_out_of_flow(child, styles));
+    let border = boxx.dimensions.border_box();
+    boxx.may_overflow_vertically = boxx.children.iter().any(|child| {
+        let rect = child.dimensions.border_box();
+        child.may_overflow_vertically
+            || rect.y < border.y
+            || rect.y + rect.height > border.y + border.height
+            || crate::is_out_of_flow(child, styles)
+    });
     boxx.children.sort_by_key(|child| {
         let Some(cs) = crate::style_of(child, styles) else {
             return (1, 0);
@@ -200,30 +204,35 @@ fn order_subtree(
     });
 }
 
-/// The root's normal flow height excludes absolute boxes. Include their
-/// reachable overflow without letting fixed overlays or nested scrollports
-/// extend the viewport scroll range.
+/// A definite root height can be shorter than its in-flow content. Include
+/// visible descendant overflow as well as positioned boxes, stopping at
+/// fixed overlays and nested scrollports.
 pub fn document_scroll_height(
     root: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> f32 {
     let mut bottom = root.dimensions.margin_box().height;
-    if !root.has_out_of_flow_descendant {
+    if !root.may_overflow_vertically {
         return bottom;
     }
-    let mut pending = vec![(root, false)];
-    while let Some((b, inside_absolute)) = pending.pop() {
-        let positioned = match crate::style_of(b, styles).map(|s| s.position) {
-            Some(style::Position::Fixed) => continue,
-            Some(style::Position::Absolute) => true,
-            _ => inside_absolute,
-        };
-        if positioned {
-            let rect = b.dimensions.border_box();
-            bottom = bottom.max(rect.y + rect.height);
+    // The root's overflow applies to the viewport itself.
+    let mut pending: Vec<_> = root.children.iter().collect();
+    while let Some(b) = pending.pop() {
+        let style = crate::style_of(b, styles);
+        if style.is_some_and(|s| s.position == style::Position::Fixed) {
+            continue;
         }
-        if !b.style.clips_overflow && (positioned || b.has_out_of_flow_descendant) {
-            pending.extend(b.children.iter().map(|child| (child, positioned)));
+        let rect = b.dimensions.border_box();
+        bottom = bottom.max(rect.y + rect.height);
+        if b.may_overflow_vertically
+            && !b.style.clips_overflow
+            && !style.is_some_and(|s| {
+                s.extra_properties
+                    .get("overflow-y")
+                    .is_some_and(|v| v == "clip")
+            })
+        {
+            pending.extend(&b.children);
         }
     }
     bottom

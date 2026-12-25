@@ -1208,6 +1208,44 @@ mod tests {
     }
 
     #[test]
+    fn in_flow_overflow_extends_the_scroll_range_of_a_viewport_height_root() {
+        let mut e = load_rendered(
+            r#"<!doctype html><html style="height:100vh"><body style="margin:0">
+            <main style="height:600px"></main><footer style="height:40px;background:red"></footer>
+            </body></html>"#,
+            "browser_root_in_flow_overflow.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.documentElement.scrollHeight"),
+            "640"
+        );
+        e.scroll_by(5000.);
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "440");
+        assert_eq!(px_at(&e, 10, 180), (255, 0, 0));
+    }
+
+    #[test]
+    fn in_flow_overflow_propagates_only_through_unclipped_ancestors() {
+        let mut e = load_rendered(
+            r#"<!doctype html><html style="height:200px"><body style="margin:0;height:200px">
+            <main style="height:80px"><div style="height:450px"></div></main>
+            <aside style="height:50px;overflow:clip"><div style="height:900px"></div></aside>
+            <section style="height:50px;overflow:auto"><div style="height:800px"></div></section>
+            </body></html>"#,
+            "browser_nested_in_flow_overflow.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.documentElement.scrollHeight"),
+            "450"
+        );
+    }
+
+    #[test]
     fn absolute_content_extends_the_page_but_fixed_and_clipped_descendants_do_not() {
         let mut e = load_rendered(
             r#"<body style="margin:0"><main style="position:absolute;top:20px;height:600px">
