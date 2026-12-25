@@ -1,5 +1,6 @@
 use crate::*;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Compute a [`ComputedStyle`] for every element node in `doc`, using the built-in UA
@@ -517,7 +518,7 @@ pub(crate) struct Entry<'a> {
     /// — identical to the `order` the brute-force scan assigns.
     pub(crate) order: usize,
     /// The compiled selector this entry was indexed under (used to verify the full compound).
-    pub(crate) compiled: Compiled,
+    pub(crate) compiled: Rc<Compiled>,
     /// The rule's declarations (applied as a unit when any of its selectors match).
     pub(crate) decls: &'a [(String, String)],
     /// The owning stylesheet's base URL (for resolving relative `url(...)` in `mask-image` etc.
@@ -540,6 +541,80 @@ pub(crate) struct SelectorIndex<'a> {
     pub(crate) universal: Vec<Entry<'a>>,
 }
 
+// The theme and root font prepasses and subsequent DOM queries usually see
+// the same selectors in the same order. Keep only the last index's syntax.
+// Declarations, media conditions and matching still use the current document.
+#[derive(Default)]
+struct SelectorCache {
+    entries: Vec<(Box<str>, Option<Rc<Compiled>>)>,
+    next: usize,
+    bytes: usize,
+}
+
+impl SelectorCache {
+    fn compile(&mut self, source: &str) -> Option<Rc<Compiled>> {
+        if self.next >= 32_768 || source.len() > 2 * 1024 * 1024 - self.bytes {
+            return compile_selector(source).map(Rc::new);
+        }
+        self.bytes += source.len();
+        let i = self.next;
+        self.next += 1;
+        if let Some((old, parsed)) = self.entries.get(i) {
+            if old.as_ref() == source {
+                return parsed.clone();
+            }
+        }
+        let parsed = compile_selector(source).map(Rc::new);
+        let entry = (source.into(), parsed.clone());
+        if i == self.entries.len() {
+            self.entries.push(entry);
+        } else {
+            self.entries[i] = entry;
+        }
+        parsed
+    }
+}
+
+thread_local! {
+    static LAST_SELECTORS: std::cell::RefCell<SelectorCache> = std::cell::RefCell::default();
+}
+
+#[cfg(test)]
+mod selector_cache_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_index_builds_reuse_syntax_but_refresh_rules() {
+        let ua = css::Stylesheet::default();
+        let first = [css::parse(".foo { color: red } .bar { width: 2px }")];
+        let second = [css::parse(".foo { color: blue } .baz { width: 3px }")];
+        let before = SelectorIndex::build(&ua, &first);
+        let after = SelectorIndex::build(&ua, &second);
+        assert!(Rc::ptr_eq(
+            &before.by_class["foo"][0].compiled,
+            &after.by_class["foo"][0].compiled
+        ));
+        assert_eq!(after.by_class["foo"][0].decls[0].1, "blue");
+        assert!(!after.by_class.contains_key("bar"));
+        assert!(after.by_class.contains_key("baz"));
+        let mut disabled = second;
+        disabled[0].owner_media = Some("not all".into());
+        let empty = SelectorIndex::build(&ua, &disabled);
+        assert!(empty.by_class.is_empty());
+        LAST_SELECTORS.with_borrow(|cache| assert!(cache.entries.is_empty()));
+    }
+
+    #[test]
+    fn over_budget_selectors_still_compile_without_retaining_more_syntax() {
+        let mut cache = SelectorCache {
+            bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert!(cache.compile("article").is_some());
+        assert!(cache.entries.is_empty());
+    }
+}
+
 impl<'a> SelectorIndex<'a> {
     pub(crate) fn build(
         ua: &'a css::Stylesheet,
@@ -551,12 +626,15 @@ impl<'a> SelectorIndex<'a> {
             by_type: HashMap::new(),
             universal: Vec::new(),
         };
+        let mut cache = LAST_SELECTORS.take();
+        cache.next = 0;
+        cache.bytes = 0;
         let mut order = 0usize;
         // UA rules first, then author rules — preserving the exact global ordering the
         // brute-force scan assigns (order increments across every rule whether or not it is
         // indexed).
         for rule in &ua.rules {
-            idx.add_rule(rule, 0, order);
+            idx.add_rule(rule, 0, order, &mut cache);
             order += 1;
         }
         for sheet in author {
@@ -565,22 +643,30 @@ impl<'a> SelectorIndex<'a> {
                 continue;
             }
             for rule in &sheet.rules {
-                idx.add_rule(rule, 1, order);
+                idx.add_rule(rule, 1, order, &mut cache);
                 order += 1;
             }
         }
+        cache.entries.truncate(cache.next);
+        LAST_SELECTORS.set(cache);
         idx
     }
 
     /// Index every (indexable) selector of one rule, unless its media/container precludes it.
-    fn add_rule(&mut self, rule: &'a css::Rule, origin: u8, order: usize) {
+    fn add_rule(
+        &mut self,
+        rule: &'a css::Rule,
+        origin: u8,
+        order: usize,
+        cache: &mut SelectorCache,
+    ) {
         // media/container don't depend on the element, so evaluate once here and skip the
         // whole rule if it doesn't apply (it can never contribute to any element).
         if !(media_applies(rule.media.as_deref()) && container_applies(rule.container.as_deref())) {
             return;
         }
         for sel in &rule.selectors {
-            let Some(compiled) = compile_selector(sel) else {
+            let Some(compiled) = cache.compile(sel) else {
                 continue; // unsupported selector (e.g. pseudo-element) — drop it
             };
             // Bucket under the rightmost (subject) compound's most-selective simple part.
