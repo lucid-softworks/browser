@@ -20,7 +20,7 @@ pub(super) mod focus;
 pub(super) mod form;
 pub(super) mod frames;
 pub(super) mod headers;
-mod lifecycle;
+pub(crate) mod lifecycle;
 pub(super) mod location;
 pub(super) mod media;
 pub(super) mod navigator;
