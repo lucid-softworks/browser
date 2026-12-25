@@ -1771,7 +1771,7 @@ pub(crate) fn prim_ws_close(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
 }
 
 // ---------------------------------------------------------------------------------------------
-// Installation: register native primitives + evaluate the JS bootstrap onto a fresh context.
+// Installation: register native primitives on a fresh context.
 // ---------------------------------------------------------------------------------------------
 
 /// Define a native function on `target` under `name`.
@@ -1805,7 +1805,7 @@ pub(crate) fn set_fn(
         .unwrap_or_else(|_| panic!("native function installation"));
 }
 
-/// Install the `__consoleLog` native sink. The JS `console` object (built in the bootstrap) calls
+/// Install the `__consoleLog` native sink. The native `console` object calls
 /// it. On the no-DOM `Runtime::eval` path it is the only thing installed besides timers.
 pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<(), Value> {
     set_fn(scope, global, "__consoleLog", prim_console_log);

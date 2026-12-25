@@ -10062,7 +10062,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_bootstrap_preserves_svg_interfaces_and_body_load_handlers() {
+    fn native_setup_preserves_svg_interfaces_and_body_load_handlers() {
         let doc =
             html::parse(r#"<title>before</title><body onload="document.title='loaded'"></body>"#);
         let (doc, out) = run_with_dom(
@@ -10798,7 +10798,7 @@ mod tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body>kept</body>")))),
         );
-        assert!(eval_internal(ctx,"Object.defineProperty(globalThis, 'navigator', {set(){throw new Error('interrupted')}})", "<setup>"));
+        assert!(eval_value(ctx,"Object.defineProperty(globalThis, 'navigator', {set(){throw new Error('interrupted')}})").is_ok());
         assert_eq!(
             install_browser_environment(ctx, "https://example.test/"),
             Err("browser bootstrap: set browser identity")

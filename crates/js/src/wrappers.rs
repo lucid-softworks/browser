@@ -222,7 +222,7 @@ impl Interfaces {
         parent: Option<&Value>,
         illegal: bool,
     ) -> Result<Value, Value> {
-        // Some base interfaces already carry methods installed by browser_env.
+        // Some base interfaces already carry methods installed by earlier native bindings.
         // Keep their prototype objects so previously created wrappers stay valid.
         let existing = ctx.member_get(&self.global, name)?;
         let proto = if existing.is_callable() {

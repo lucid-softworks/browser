@@ -9,7 +9,7 @@ impl Declaration {
     fn read(&self, ctx: &mut Ctx, target: &Value) -> Js<Block> {
         let rule = ctx.member_get(target, "__styleRule")?;
         let raw = if rule.as_obj().is_some() {
-            ctx.member_get(&rule, "body")?
+            ctx.member_get(&rule, "__body")?
         } else {
             let id = ctx.member_get(target, "__styleNode")?;
             let doc = global(ctx, "document")?;
@@ -39,10 +39,9 @@ impl Declaration {
         let rule = ctx.member_get(target, "__styleRule")?;
         let v = Value::str(text.as_str());
         if rule.as_obj().is_some() {
-            ctx.member_set(&rule, "body", v)?;
-            let sheet = ctx.member_get(target, "__sheet")?;
-            let change = ctx.member_get(target, "__onChange")?;
-            ctx.invoke(change, Undefined, &[sheet])?;
+            ctx.member_set(&rule, "__body", v)?;
+            let sheet = ctx.member_get(&rule, "__sheet")?;
+            sheet::dirty(ctx, &sheet)?;
         } else {
             let id = ctx.member_get(target, "__styleNode")?;
             let doc = global(ctx, "document")?;

@@ -177,7 +177,7 @@ impl Spare {
                         engine.ctx(),
                         HostState::new(Rc::new(RefCell::new(dom::Document::new()))),
                     );
-                    prepare_environment(&mut engine, "about:blank").ok()?;
+                    prepare_environment(engine.ctx(), "about:blank").ok()?;
                     Some(engine)
                 })
                 .ok()
@@ -907,10 +907,10 @@ pub(crate) fn session_thread_main(
             scope.set_realm_resource_for_host(&global, state);
             scope.set_realm_resource_for_host(&global, Rc::new(HostContext::current()));
             install_wrapper_gc(scope, &global);
-            bind_page(&mut engine, &url)
+            bind_page(engine.ctx(), &url)
         } else {
             install_host_state(scope, state);
-            install_browser_environment(&mut engine, &url)
+            install_browser_environment(engine.ctx(), &url)
         };
         if let Err(reason) = installed {
             let error = if execution.is_cancelled() {

@@ -50,8 +50,5 @@ paint = { path = "../paint" }
 # Our from-scratch WHATWG URL parser (no external url/idna dependency).
 wurl = { path = "../wurl" }
 
-[build-dependencies]
-lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.13", features = ["embed"] }
-
 [lints]
 workspace = true

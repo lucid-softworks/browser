@@ -117,7 +117,7 @@ pub fn run_with_dom(
                 let mut engine = controlled_engine(&execution);
                 let scope = engine.ctx();
                 install_host_state(scope, HostState::new(Rc::clone(&shared)));
-                if let Err(reason) = install_browser_environment(&mut engine, &url) {
+                if let Err(reason) = install_browser_environment(engine.ctx(), &url) {
                     let error = if execution.is_cancelled() {
                         crate::execution::EXECUTION_STOPPED
                     } else {

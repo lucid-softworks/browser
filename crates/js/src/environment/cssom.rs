@@ -3,8 +3,14 @@ use super::*;
 mod block;
 pub(crate) mod calc;
 mod declaration;
+mod features;
+mod list;
+mod media;
 mod normalize;
+mod parse;
+mod rule;
 mod selector;
+mod sheet;
 mod shorthand;
 mod syntax;
 mod tables;
@@ -86,52 +92,40 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         namespace,
     )?;
     hidden(ctx, &g, "CSS", css)?;
-    methods(
-        ctx,
-        &g,
-        &[("__ruleStyle", 4), ("__normalizeSelector", 2)],
-        |ctx, _, op, args| {
-            if op == "__normalizeSelector" {
-                let s = string(ctx, arg(args, 0))?;
-                let sheet = arg(args, 1);
-                let mut ns = selector::Namespaces::default();
-                if sheet.as_obj().is_some() {
-                    let structs = ctx.member_get(sheet, "__structs")?;
-                    if structs.as_obj().is_some() {
-                        for st in items(ctx, &structs)? {
-                            if field(ctx, &st, "kind")?.as_ref() == "@namespace" {
-                                let pre = field(ctx, &st, "prelude")?;
-                                let (prefix, uri) = selector::namespace(&pre);
-                                if prefix.is_empty() {
-                                    ns.default = Some(uri.into());
-                                } else {
-                                    ns.prefixes.insert(prefix.into(), uri.into());
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(ns.normalize(&s).map_or(Null, Value::str));
-            }
-            if args.len() < 4 {
-                return Err(ctx.make_error("TypeError", "Expected a rule and sheet"));
-            }
-            let kind = match ctx.coerce_string(arg(args, 2))?.as_ref() {
-                "page" => block::Kind::Page,
-                "keyframe" => block::Kind::Keyframe,
-                "descriptor" => block::Kind::Descriptor,
-                _ => block::Kind::Style,
-            };
-            declaration::make(
-                ctx,
-                kind,
-                &[
-                    ("__styleRule", args[0].clone()),
-                    ("__sheet", args[1].clone()),
-                    ("__onChange", args[3].clone()),
-                ],
+    rule::install(ctx)?;
+    sheet::install(ctx)
+}
+
+fn index(ctx: &mut Ctx, v: &Value) -> Js<usize> {
+    Ok(ctx.coerce_number(v)? as i64 as u32 as usize)
+}
+type Property = fn(&mut Ctx, Value, &'static str, Option<&Value>) -> Js;
+fn properties(
+    ctx: &mut Ctx,
+    obj: &Value,
+    read: &[&'static str],
+    write: &[&str],
+    property: Property,
+) {
+    for &key in read {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, obj, _| {
+                let _host = enter_host(ctx);
+                property(ctx, obj, key, None)
+            }),
+        );
+        let set = write.contains(&key).then(|| {
+            ctx.new_native_fn(
+                &format!("set {key}"),
+                1,
+                Rc::new(move |ctx, obj, args| {
+                    let _host = enter_host(ctx);
+                    property(ctx, obj, key, Some(arg(args, 0)))
+                }),
             )
-        },
-    )?;
-    Ok(())
+        });
+        ctx.define_accessor_value(obj, key, Some(get), set, !matches!(key, "sheet" | "rules"));
+    }
 }
