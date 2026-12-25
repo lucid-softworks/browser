@@ -123,6 +123,7 @@ pub(crate) fn prepare_environment(
     environment::custom::constructor(scope).map_err(|_| "HTMLElement")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
+    environment::frames::install(host.context()).map_err(|_| "frames")?;
     environment::template::install(host.context()).map_err(|_| "template content")?;
     environment::custom::install(host.context()).map_err(|_| "custom elements")?;
     environment::streams::install(host.context()).map_err(|_| "streams")?;

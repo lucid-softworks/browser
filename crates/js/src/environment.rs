@@ -17,6 +17,7 @@ pub(super) mod documents;
 pub(super) mod elements;
 pub(super) mod focus;
 pub(super) mod form;
+pub(super) mod frames;
 pub(super) mod headers;
 mod lifecycle;
 pub(super) mod location;
