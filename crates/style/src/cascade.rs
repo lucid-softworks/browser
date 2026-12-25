@@ -115,6 +115,26 @@ pub fn cascade_ancestors(
     sheets: &[css::Stylesheet],
     id: dom::NodeId,
 ) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
+    cascade_path(doc, sheets, id, false)
+}
+
+/// Resolve the target's inheritance chain and all descendants for rendered text.
+/// Unlike a standalone subtree, this preserves document custom properties and
+/// ancestor visibility. The caller must fall back to a full cascade on None.
+pub fn cascade_branch(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+    id: dom::NodeId,
+) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
+    cascade_path(doc, sheets, id, true)
+}
+
+fn cascade_path(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+    id: dom::NodeId,
+    descendants: bool,
+) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
     if forced_colors_active()
         || id.0 >= doc.len()
         || !matches!(doc.get(id).data, dom::NodeData::Element(_))
@@ -138,6 +158,10 @@ pub fn cascade_ancestors(
     let mut vars = Arc::new(HashMap::new());
     let mut hidden = false;
     for node in path.into_iter().rev() {
+        if descendants && node == id {
+            cascade_node(doc, node, &parent, &vars, hidden, &index, &mut out);
+            break;
+        }
         if let dom::NodeData::Element(el) = &doc.get(node).data {
             (parent, vars) = compute_element_style(doc, node, el, &parent, &vars, hidden, &index);
             hidden |= parent.display_none;

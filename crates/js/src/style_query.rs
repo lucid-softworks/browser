@@ -3,15 +3,26 @@ use crate::*;
 pub(crate) struct CachedCascade {
     version: u64,
     styles: HashMap<dom::NodeId, style::ComputedStyle>,
-    complete: bool,
+    scope: CascadeScope,
 }
 
-fn ensure_cascade(state: &HostState, target: Option<dom::NodeId>) {
+#[derive(Clone, Copy, PartialEq)]
+enum CascadeScope {
+    Document,
+    Element(dom::NodeId),
+    Branch(dom::NodeId),
+}
+
+fn ensure_cascade(state: &HostState, target: CascadeScope) {
     sync_style_context(state);
     let version = state.dom_version.get();
     let mut cache = state.computed_cache.borrow_mut();
     let current = cache.as_ref().filter(|c| c.version == version);
-    if current.is_some_and(|c| c.complete || target.is_some_and(|id| c.styles.contains_key(&id))) {
+    if current.is_some_and(|c| {
+        c.scope == CascadeScope::Document
+            || c.scope == target
+            || matches!(target, CascadeScope::Element(id) if c.styles.contains_key(&id))
+    }) {
         return;
     }
     let doc = state.doc.borrow();
@@ -20,11 +31,16 @@ fn ensure_cascade(state: &HostState, target: Option<dom::NodeId>) {
     // A second, unrelated read at the same version promotes to a full map,
     // amortizing stylesheet setup for scripts that scan many elements.
     if current.is_none() && doc.len() >= 1024 {
-        if let Some(styles) = target.and_then(|id| style::cascade_ancestors(&doc, &sheets, id)) {
+        let partial = match target {
+            CascadeScope::Element(id) => style::cascade_ancestors(&doc, &sheets, id),
+            CascadeScope::Branch(id) => style::cascade_branch(&doc, &sheets, id),
+            CascadeScope::Document => None,
+        };
+        if let Some(styles) = partial {
             *cache = Some(CachedCascade {
                 version,
                 styles,
-                complete: false,
+                scope: target,
             });
             return;
         }
@@ -32,7 +48,7 @@ fn ensure_cascade(state: &HostState, target: Option<dom::NodeId>) {
     *cache = Some(CachedCascade {
         version,
         styles: style::cascade(&doc, &sheets),
-        complete: true,
+        scope: CascadeScope::Document,
     });
 }
 
@@ -44,7 +60,7 @@ pub(crate) fn with_computed_style<R>(
     id: dom::NodeId,
     f: impl FnOnce(Option<&style::ComputedStyle>) -> R,
 ) -> R {
-    ensure_cascade(state, Some(id));
+    ensure_cascade(state, CascadeScope::Element(id));
     let cache = state.computed_cache.borrow();
     let map = cache.as_ref().map(|c| &c.styles);
     if let Some(m) = map {
@@ -227,6 +243,17 @@ pub(crate) fn collect_facade_sheets(
     }
 }
 
+pub(crate) fn rendered_text(state: &HostState, id: dom::NodeId) -> Option<String> {
+    let doc = state.doc.borrow();
+    if !inner_text::is_html_element(&doc, id) {
+        return None;
+    }
+    ensure_cascade(state, CascadeScope::Branch(id));
+    let cache = state.computed_cache.borrow();
+    let map = &cache.as_ref().expect("cascade just populated").styles;
+    Some(inner_text::inner_text(&doc, map, id))
+}
+
 /// Like [`with_computed_style`] but exposes the whole cascade `map` plus the live `Document`, so a
 /// caller can read several elements at once (e.g. an element and its containing block, for the
 /// CSSOM resolved-value of insets). Recomputes the cascade if stale, same as `with_computed_style`.
@@ -234,7 +261,7 @@ pub(crate) fn with_cascade_map<R>(
     state: &HostState,
     f: impl FnOnce(&dom::Document, &HashMap<dom::NodeId, style::ComputedStyle>) -> R,
 ) -> R {
-    ensure_cascade(state, None);
+    ensure_cascade(state, CascadeScope::Document);
     let cache = state.computed_cache.borrow();
     let map = cache
         .as_ref()
@@ -255,7 +282,7 @@ pub(crate) fn with_pseudo_style<R>(
     pseudo_key: &str,
     f: impl FnOnce(Option<&style::ComputedStyle>) -> R,
 ) -> R {
-    ensure_cascade(state, None);
+    ensure_cascade(state, CascadeScope::Document);
     let cache = state.computed_cache.borrow();
     let map = cache
         .as_ref()
@@ -1010,6 +1037,32 @@ mod cascade_tests {
     use super::*;
 
     #[test]
+    fn rendered_text_reads_include_descendants_and_skip_unrelated_branches() {
+        let doc = html::parse(&format!(
+            "<html><head><style>section {{text-transform:uppercase}}
+             p + span {{display:none}}</style></head><body>
+             <section><div><p>hello</p><span>hidden</span></div></section>{}</body></html>",
+            "<aside>unrelated</aside>".repeat(1024)
+        ));
+        let id = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "div"))
+            .unwrap();
+        let parent = doc.get(id).parent.unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        let read = || rendered_text(&state, id).unwrap();
+        assert_eq!(read(), "HELLO");
+        assert_eq!(read(), "HELLO");
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(parent).data {
+            e.attrs.insert("style".into(), "display:none".into());
+        }
+        state.bump_dom_version();
+        assert_eq!(read(), "hellohidden");
+        with_cascade_map(&state, |_, map| assert!(map.len() >= 1024));
+    }
+
+    #[test]
     fn isolated_style_reads_skip_unrelated_subtrees_and_refresh_after_edits() {
         let doc = html::parse(&format!(
             "<html><head><style>html, body {{ font-size: 20px }}
@@ -1032,7 +1085,7 @@ mod cascade_tests {
         assert_eq!(read(), 40.);
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
         with_computed_style(&state, sibling, |cs| assert_eq!(cs.unwrap().font_size, 20.));
-        assert!(state.computed_cache.borrow().as_ref().unwrap().complete);
+        assert!(state.computed_cache.borrow().as_ref().unwrap().scope == CascadeScope::Document);
         if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(parent).data {
             e.attrs.shift_remove("class");
         }
