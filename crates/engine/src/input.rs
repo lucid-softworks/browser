@@ -25,11 +25,12 @@ impl Engine {
     /// must load another document instead. Preserves application state and notifies hash routers.
     pub fn traverse_same_document_history(&mut self, url: &str) -> bool {
         // The live realm owns the current fragment; the last fetched URL may predate it.
-        // __traverseFragmentHistory normalizes the target and rejects other documents.
-        if self.session.is_none() {
+        let Some(session) = &self.session else {
             return false;
-        }
-        if self.console_eval(&format!("__traverseFragmentHistory({})", json_str(url))) != "true" {
+        };
+        let (changed, snapshot, console) = session.traverse_fragment(url);
+        self.adopt_session_result(snapshot, console);
+        if !changed {
             return false;
         }
         if let LoadState::Loaded { url: current, .. } = &mut self.state {

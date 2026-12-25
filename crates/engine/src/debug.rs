@@ -30,7 +30,16 @@ impl Engine {
             Some(s) => s,
             None => return "(no live page)".to_string(),
         };
-        let (display, mut snapshot, console) = session.repl_eval(code);
+        let (display, snapshot, console) = session.repl_eval(code);
+        self.adopt_session_result(snapshot, console);
+        display
+    }
+
+    pub(crate) fn adopt_session_result(
+        &mut self,
+        mut snapshot: dom::Document,
+        console: Vec<String>,
+    ) {
         snapshot.prune_invalid();
         if let LoadState::Loaded {
             doc, console: c, ..
@@ -38,12 +47,11 @@ impl Engine {
         {
             *doc = Some(snapshot);
             c.extend(console);
-            self.layout_cache = None; // the eval may have mutated the DOM
+            self.layout_cache = None; // listeners may have mutated the DOM
         }
         if self.has_frame_content() {
             self.render();
         }
-        display
     }
 
     /// Network activity for the current navigation, as a JSON array (for the devtools Network tab):

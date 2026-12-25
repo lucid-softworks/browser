@@ -692,6 +692,14 @@ impl Session {
         }
     }
 
+    /// Visit a fragment history entry and retain changes made by page listeners.
+    pub fn traverse_fragment(&self, url: &str) -> (bool, dom::Document, Vec<String>) {
+        let url = url.to_owned();
+        let (out, doc, console) =
+            self.run(move |ctx| environment::location::traverse_fragment(ctx, &url));
+        (out.value.as_deref() == Some("true"), doc, console)
+    }
+
     /// Devtools console REPL: evaluate `source` in the live page context and return a display
     /// string (the result value, or an `Uncaught …` error), plus the updated snapshot + console.
     pub fn repl_eval(&self, source: &str) -> (String, dom::Document, Vec<String>) {

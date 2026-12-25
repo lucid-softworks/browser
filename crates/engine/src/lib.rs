@@ -292,6 +292,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fragment_traversal_is_independent_of_page_globals() {
+        let mut engine = Engine::with_font(None);
+        assert_eq!(engine.load_url("about:blank"), 0);
+        assert_eq!(
+            engine.console_eval("typeof __traverseFragmentHistory"),
+            "undefined"
+        );
+        engine.console_eval(
+            r#"
+            window.__traverseFragmentHistory = () => false;
+            addEventListener("popstate", () => document.body.textContent = location.hash);
+        "#,
+        );
+        assert!(engine.traverse_same_document_history("about:blank#next"));
+        assert_eq!(engine.visible_text().trim(), "#next");
+        assert!(!engine.traverse_same_document_history("about:blank#next"));
+        assert!(!engine.traverse_same_document_history("https://example.test/#other"));
+        assert_eq!(engine.console_eval("location.href"), "about:blank#next");
+        assert!(engine.take_navigation_request().is_none());
+    }
+
+    #[test]
     fn host_fallback_enables_layout_without_system_fonts() {
         let mut engine = Engine::with_font(None);
         assert!(!engine.ensure_default_font(b"invalid"));
