@@ -119,16 +119,29 @@ fn reflect_body(ctx: &mut Ctx) -> Js<()> {
     }
     Ok(())
 }
-fn run(ctx: &mut Ctx, ready: &Cell<&'static str>) -> Js {
+struct ReadyState(Cell<&'static str>);
+
+pub(crate) fn interactive(ctx: &mut Ctx) -> Js<()> {
+    let Some(ready) = ctx.realm_resource_for_host::<ReadyState>(&ctx.global_this()) else {
+        return Ok(());
+    };
+    if ready.0.get() == "loading" {
+        ready.0.set("interactive");
+        call(ctx, "__finalizeNavTiming", &[Value::str("interactive")])?;
+        let doc = global(ctx, "document")?;
+        fire(ctx, &doc, "readystatechange");
+    }
+    Ok(())
+}
+
+fn run(ctx: &mut Ctx, ready: &ReadyState) -> Js {
     let g = ctx.global_this();
     let doc = global(ctx, "document")?;
     call(ctx, "__loadStaticFrames", &[])?;
-    ready.set("interactive");
-    call(ctx, "__finalizeNavTiming", &[Value::str("interactive")])?;
-    fire(ctx, &doc, "readystatechange");
+    interactive(ctx)?;
     fire(ctx, &doc, "DOMContentLoaded");
     autofocus(ctx)?;
-    ready.set("complete");
+    ready.0.set("complete");
     fire(ctx, &doc, "readystatechange");
     for selector in ["link[rel~=stylesheet]", "link[rel~=preload]", "style"] {
         let _ = resource_loads(ctx, selector);
@@ -194,12 +207,13 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let doc = global(ctx, "document")?;
     hidden(ctx, &doc, "defaultView", g.clone())?;
     ctx.member_set(&doc, "referrer", Value::str(""))?;
-    let ready = Rc::new(Cell::new("loading"));
+    let ready = Rc::new(ReadyState(Cell::new("loading")));
+    ctx.set_realm_resource_for_host(g, ready.clone());
     let state = ready.clone();
     let get = ctx.new_native_fn(
         "get readyState",
         0,
-        Rc::new(move |_, _, _| Ok(Value::str(state.get()))),
+        Rc::new(move |_, _, _| Ok(Value::str(state.0.get()))),
     );
     ctx.define_accessor_value(&doc, "readyState", Some(get), None, true);
     let fired = Cell::new(false);

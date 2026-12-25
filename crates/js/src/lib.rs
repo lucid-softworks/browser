@@ -1264,6 +1264,58 @@ mod tests {
     }
 
     #[test]
+    fn parser_scripts_defer_external_classics_until_data_blocks_are_visible() {
+        let doc = html::parse(
+            r#"<body>
+            <script id=first src="first.js" defer></script>
+            <script id=inline defer></script>
+            <script id=second src="second.js" defer></script>
+            <script id=async src="async.js" async defer></script>
+            <script id=data type="application/json">42</script>
+        </body>"#,
+        );
+        let scripts = ["first", "inline", "second", "async"]
+            .into_iter()
+            .map(|id| {
+                let node = find_by_id(&doc, doc.root(), id).unwrap();
+                (
+                    Some(node.0),
+                    r#"var log = log || [];
+                    if (document.currentScript.id === 'inline') {
+                        document.addEventListener('readystatechange', () => log.push(document.readyState));
+                        document.addEventListener('DOMContentLoaded', () => log.push('loaded'));
+                    }
+                    var data = document.getElementById('data');
+                    log.push(document.currentScript.id + ':' + (data ? data.textContent : '-'));"#
+                        .into(),
+                )
+            })
+            .collect();
+        let (session, _, outputs) = Session::new_with_script_nodes(
+            doc,
+            scripts,
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("log.join('|')").0,
+            "inline:-|async:-|interactive|first:42|second:42|loaded|complete"
+        );
+        assert_eq!(
+            session.repl_eval("document.currentScript === null").0,
+            "true"
+        );
+    }
+
+    #[test]
     fn parser_scripts_preserve_write_order_and_current_script() {
         let doc = html::parse("<body><script id=first></script><script id=last></script></body>");
         let first = find_by_id(&doc, doc.root(), "first").unwrap();

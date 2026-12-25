@@ -965,18 +965,37 @@ pub(crate) fn session_thread_main(
             snapshot.install(&host_state(scope));
         }
 
-        // Run initial classic scripts in order, then the module graph, exactly as the load path.
+        // Run parser-blocking classics, deferred classics, then the module graph.
         let mut results: Vec<EvalOutput> = Vec::with_capacity(scripts.len() + entries.len());
-        if let Some(id) = scripts.iter().find_map(|(id, _)| *id) {
+        // Only external classic scripts without async honor defer. Keep parser
+        // scripts in source order and expose the complete DOM before deferred
+        // scripts run, including non-executable data blocks later in the page.
+        let (deferred, blocking): (Vec<_>, Vec<_>) = scripts.iter().partition(|(node, _)| {
+            node.is_some_and(|id| {
+                let doc = shared.borrow();
+                id < doc.len()
+                    && matches!(&doc.get(dom::NodeId(id)).data,
+                    dom::NodeData::Element(el) if el.attrs.contains_key("src")
+                        && el.attrs.contains_key("defer") && !el.attrs.contains_key("async"))
+            })
+        });
+        if let Some(id) = blocking.iter().find_map(|(id, _)| *id) {
             scripts::prepare(scope, dom::NodeId(id));
         }
-        for (node, source) in &scripts {
-            if let Some(id) = node {
-                scripts::advance(scope, Some(dom::NodeId(*id)));
+        for (is_deferred, group) in [(false, blocking), (true, deferred)] {
+            if is_deferred && !group.is_empty() {
+                if let Err(error) = environment::lifecycle::interactive(scope) {
+                    timers::report(scope, &error);
+                }
             }
-            results.push(eval_source(scope, source, "<script>"));
+            for (node, source) in group {
+                if let Some(id) = node {
+                    scripts::advance(scope, Some(dom::NodeId(*id)));
+                }
+                results.push(eval_source(scope, source, "<script>"));
+            }
+            scripts::advance(scope, None);
         }
-        scripts::advance(scope, None);
         for entry in &entries {
             results.push(run_one_entry(&mut engine, &registry, entry));
         }
