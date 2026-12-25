@@ -157,7 +157,7 @@ struct HostState {
     /// `None` until the first `getComputedStyle` call. Recomputed lazily when the tag != the current
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
     /// blocked, so we cannot reach the engine's cascade — we run `style::cascade` here ourselves).
-    computed_cache: RefCell<Option<(u64, HashMap<dom::NodeId, style::ComputedStyle>)>>,
+    computed_cache: RefCell<Option<style_query::CachedCascade>>,
     /// Individual clipped fragments in paint order, in document CSS pixels.
     hit_regions: RefCell<layout::HitRegions>,
     /// Per-line document CSS rectangles for wrapped inline elements.
@@ -9450,7 +9450,8 @@ mod tests {
                 var elapsed = performance.now();
                 var epoch = performance.timeOrigin + elapsed;
                 var after = Date.now();
-                b.setAttribute('data-now-pos', String(elapsed > 0));
+                // The first read can fall in the same 100 microsecond bucket as the origin.
+                b.setAttribute('data-now-nonnegative', String(Number.isFinite(elapsed) && elapsed >= 0));
                 b.setAttribute('data-origin-close', String(epoch > before - 1000 && epoch < after + 1000));
                 b.setAttribute('data-tojson', String(performance.toJSON().timeOrigin === performance.timeOrigin));
                 b.setAttribute('data-coi', typeof self.crossOriginIsolated);
@@ -9487,9 +9488,9 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            attr("data-now-pos").as_deref(),
+            attr("data-now-nonnegative").as_deref(),
             Some("true"),
-            "now() should be positive"
+            "now() should be finite and nonnegative"
         );
         assert_eq!(
             attr("data-origin-close").as_deref(),
