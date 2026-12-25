@@ -157,7 +157,7 @@ struct HostState {
     /// `None` until the first `getComputedStyle` call. Recomputed lazily when the tag != the current
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
     /// blocked, so we cannot reach the engine's cascade — we run `style::cascade` here ourselves).
-    computed_cache: RefCell<Option<(u64, HashMap<dom::NodeId, style::ComputedStyle>)>>,
+    computed_cache: RefCell<Option<style_query::CachedCascade>>,
     /// Individual clipped fragments in paint order, in document CSS pixels.
     hit_regions: RefCell<layout::HitRegions>,
     /// Per-line document CSS rectangles for wrapped inline elements.

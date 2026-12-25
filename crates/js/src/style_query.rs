@@ -1,5 +1,41 @@
 use crate::*;
 
+pub(crate) struct CachedCascade {
+    version: u64,
+    styles: HashMap<dom::NodeId, style::ComputedStyle>,
+    complete: bool,
+}
+
+fn ensure_cascade(state: &HostState, target: Option<dom::NodeId>) {
+    sync_style_context(state);
+    let version = state.dom_version.get();
+    let mut cache = state.computed_cache.borrow_mut();
+    let current = cache.as_ref().filter(|c| c.version == version);
+    if current.is_some_and(|c| c.complete || target.is_some_and(|id| c.styles.contains_key(&id))) {
+        return;
+    }
+    let doc = state.doc.borrow();
+    let sheets = state.author_sheets(&doc);
+    // An isolated read after a mutation need not style thousands of siblings.
+    // A second, unrelated read at the same version promotes to a full map,
+    // amortizing stylesheet setup for scripts that scan many elements.
+    if current.is_none() && doc.len() >= 1024 {
+        if let Some(styles) = target.and_then(|id| style::cascade_ancestors(&doc, &sheets, id)) {
+            *cache = Some(CachedCascade {
+                version,
+                styles,
+                complete: false,
+            });
+            return;
+        }
+    }
+    *cache = Some(CachedCascade {
+        version,
+        styles: style::cascade(&doc, &sheets),
+        complete: true,
+    });
+}
+
 /// Recompute the cascade if the cache is missing or stale (DOM changed since it was built), then run
 /// `f` over the cached `ComputedStyle` for `id` (`None` if `id` has no computed style — e.g. a text
 /// node or out-of-range id). Keeps the borrow of `computed_cache` scoped to this call.
@@ -8,20 +44,9 @@ pub(crate) fn with_computed_style<R>(
     id: dom::NodeId,
     f: impl FnOnce(Option<&style::ComputedStyle>) -> R,
 ) -> R {
-    sync_style_context(state);
-    let version = state.dom_version.get();
-    {
-        let mut cache = state.computed_cache.borrow_mut();
-        let fresh = matches!(&*cache, Some((v, _)) if *v == version);
-        if !fresh {
-            let doc = state.doc.borrow();
-            let sheets = state.author_sheets(&doc);
-            let map = style::cascade(&doc, &sheets);
-            *cache = Some((version, map));
-        }
-    }
+    ensure_cascade(state, Some(id));
     let cache = state.computed_cache.borrow();
-    let map = cache.as_ref().map(|(_, m)| m);
+    let map = cache.as_ref().map(|c| &c.styles);
     if let Some(m) = map {
         if let Some(cs) = m.get(&id) {
             return f(Some(cs));
@@ -209,22 +234,11 @@ pub(crate) fn with_cascade_map<R>(
     state: &HostState,
     f: impl FnOnce(&dom::Document, &HashMap<dom::NodeId, style::ComputedStyle>) -> R,
 ) -> R {
-    sync_style_context(state);
-    let version = state.dom_version.get();
-    {
-        let mut cache = state.computed_cache.borrow_mut();
-        let fresh = matches!(&*cache, Some((v, _)) if *v == version);
-        if !fresh {
-            let doc = state.doc.borrow();
-            let sheets = state.author_sheets(&doc);
-            let map = style::cascade(&doc, &sheets);
-            *cache = Some((version, map));
-        }
-    }
+    ensure_cascade(state, None);
     let cache = state.computed_cache.borrow();
     let map = cache
         .as_ref()
-        .map(|(_, m)| m)
+        .map(|c| &c.styles)
         .expect("cascade just populated");
     let doc = state.doc.borrow();
     f(&doc, map)
@@ -241,22 +255,11 @@ pub(crate) fn with_pseudo_style<R>(
     pseudo_key: &str,
     f: impl FnOnce(Option<&style::ComputedStyle>) -> R,
 ) -> R {
-    sync_style_context(state);
-    let version = state.dom_version.get();
-    {
-        let mut cache = state.computed_cache.borrow_mut();
-        let fresh = matches!(&*cache, Some((v, _)) if *v == version);
-        if !fresh {
-            let doc = state.doc.borrow();
-            let sheets = state.author_sheets(&doc);
-            let map = style::cascade(&doc, &sheets);
-            *cache = Some((version, map));
-        }
-    }
+    ensure_cascade(state, None);
     let cache = state.computed_cache.borrow();
     let map = cache
         .as_ref()
-        .map(|(_, m)| m)
+        .map(|c| &c.styles)
         .expect("cascade just populated");
     let doc = state.doc.borrow();
     let element_style = map.get(&id);
@@ -1000,4 +1003,44 @@ pub(crate) fn prim_attr_names(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
         .unwrap_or_default();
     let arr = js_str_array(scope, &names);
     rv.set(arr);
+}
+
+#[cfg(test)]
+mod cascade_tests {
+    use super::*;
+
+    #[test]
+    fn isolated_style_reads_skip_unrelated_subtrees_and_refresh_after_edits() {
+        let doc = html::parse(&format!(
+            "<html><head><style>html, body {{ font-size: 20px }}
+             .outer {{ --size: 2rem }}
+             .outer > ol {{ font-size: var(--size) }}</style></head>
+             <body><div class='outer'><ol></ol></div>{}</body></html>",
+            "<p>unrelated</p>".repeat(2048)
+        ));
+        let list = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "ol"))
+            .unwrap();
+        let sibling = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "p"))
+            .unwrap();
+        let parent = doc.get(list).parent.unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        let read = || with_computed_style(&state, list, |cs| cs.unwrap().font_size);
+        assert_eq!(read(), 40.);
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        with_computed_style(&state, sibling, |cs| assert_eq!(cs.unwrap().font_size, 20.));
+        assert!(state.computed_cache.borrow().as_ref().unwrap().complete);
+        if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(parent).data {
+            e.attrs.shift_remove("class");
+        }
+        state.bump_dom_version();
+        assert_eq!(read(), 20.);
+        with_cascade_map(&state, |_, map| {
+            assert!(map.len() >= 2048);
+            assert_eq!(map[&list].font_size, 20.);
+        });
+    }
 }

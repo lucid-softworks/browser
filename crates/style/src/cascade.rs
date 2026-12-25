@@ -34,6 +34,32 @@ pub(crate) fn cascade_document(
     if let Some(dark) = os_dark {
         set_color_scheme_dark(dark);
     }
+    prepare_document(doc, sheets);
+    let mut out = HashMap::new();
+    // Now build the (themed) UA sheet and the selector index ONCE over UA + author sheets, so every
+    // node shares it instead of re-scanning (and re-parsing) all rules per element.
+    let ua = user_agent_stylesheet();
+    let index = SelectorIndex::build(&ua, sheets);
+    // The root inherits from a fresh default style (now themed by the resolved scheme above).
+    let initial = ComputedStyle::default();
+    // Custom properties (`--name`) inherit; the root starts with an empty environment.
+    let initial_vars: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
+    cascade_node(
+        doc,
+        doc.root(),
+        &initial,
+        &initial_vars,
+        false,
+        &index,
+        &mut out,
+    );
+    if forced_colors_active() {
+        apply_forced_colors(doc, doc.root(), false, (0, 0, 0), false, &mut out);
+    }
+    (out, root_used_scheme_dark())
+}
+
+fn prepare_document(doc: &dom::Document, sheets: &[css::Stylesheet]) {
     // Collect `@property` registrations from all author sheets (later sheets / later rules win on
     // duplicate names, matching the cascade-order "last registration wins" behaviour).
     {
@@ -68,7 +94,6 @@ pub(crate) fn cascade_document(
         }
         NAMESPACE_BINDINGS.with(|c| *c.borrow_mut() = env);
     }
-    let mut out = HashMap::new();
     // Pre-pass: resolve the root's *used* color scheme (light vs dark) BEFORE the real UA sheet and
     // cascade are built, so the UA dark defaults (html/body text color in `user_agent_stylesheet`,
     // initial color via `ComputedStyle::default()`, canvas background via `ua_default_canvas_color`)
@@ -80,27 +105,46 @@ pub(crate) fn cascade_document(
     set_root_used_scheme_dark(resolve_root_color_scheme(doc, sheets));
     // Resolve the root font-size so descendants' `rem` units use it (e.g. `html{font-size:62.5%}`).
     set_root_em(resolve_root_font_size(doc, sheets));
-    // Now build the (themed) UA sheet and the selector index ONCE over UA + author sheets, so every
-    // node shares it instead of re-scanning (and re-parsing) all rules per element.
+}
+
+/// Resolve just the inheritance chain for a single computed-style read.
+/// Selector matching still sees the whole document. Detached nodes and
+/// forced-color backplates require the caller's normal document cascade.
+pub fn cascade_ancestors(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+    id: dom::NodeId,
+) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
+    if forced_colors_active()
+        || id.0 >= doc.len()
+        || !matches!(doc.get(id).data, dom::NodeData::Element(_))
+    {
+        return None;
+    }
+    let mut path = Vec::new();
+    let mut current = id;
+    while current != doc.root() {
+        if current.0 >= doc.len() || path.len() >= doc.len() {
+            return None;
+        }
+        path.push(current);
+        current = doc.get(current).parent?;
+    }
+    prepare_document(doc, sheets);
     let ua = user_agent_stylesheet();
     let index = SelectorIndex::build(&ua, sheets);
-    // The root inherits from a fresh default style (now themed by the resolved scheme above).
-    let initial = ComputedStyle::default();
-    // Custom properties (`--name`) inherit; the root starts with an empty environment.
-    let initial_vars: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
-    cascade_node(
-        doc,
-        doc.root(),
-        &initial,
-        &initial_vars,
-        false,
-        &index,
-        &mut out,
-    );
-    if forced_colors_active() {
-        apply_forced_colors(doc, doc.root(), false, (0, 0, 0), false, &mut out);
+    let mut out = HashMap::with_capacity(path.len());
+    let mut parent = ComputedStyle::default();
+    let mut vars = Arc::new(HashMap::new());
+    let mut hidden = false;
+    for node in path.into_iter().rev() {
+        if let dom::NodeData::Element(el) = &doc.get(node).data {
+            (parent, vars) = compute_element_style(doc, node, el, &parent, &vars, hidden, &index);
+            hidden |= parent.display_none;
+            out.insert(node, parent.clone());
+        }
     }
-    (out, root_used_scheme_dark())
+    Some(out)
 }
 
 /// Map one style's colors to system colors. `text_color` is the forced text color (LinkText for
