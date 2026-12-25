@@ -6117,6 +6117,37 @@ mod tests {
     }
 
     #[test]
+    fn web_locks_wait_for_callback_promises_and_release_on_errors() {
+        let out = env_eval(
+            "https://locks.example.test/",
+            r#"
+            const seen = [];
+            const first = navigator.locks.request("startup", async lock => {
+                seen.push(lock.name, lock.mode);
+                await Promise.resolve();
+                seen.push("finished");
+                return 42;
+            });
+            const second = navigator.locks.request("startup", () => {
+                seen.push("next");
+                throw new Error("failed");
+            }).catch(e => e.message);
+            const third = navigator.locks.request("startup", () => "released");
+            seen.push("sync");
+            Promise.all([first, second, third]).then(values => console.log(seen.concat(values).join(",")));
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.console, ["sync,startup,exclusive,finished,next,42,failed,released"]);
+    }
+
+    #[test]
+    fn web_locks_are_unavailable_on_insecure_origins() {
+        let out = env_eval("http://locks.example.test/", "typeof navigator.locks");
+        assert_eq!(out.value.as_deref(), Some("undefined"));
+    }
+
+    #[test]
     fn fetch_and_xhr_are_present() {
         let out = env_eval(
             "https://example.com/",
