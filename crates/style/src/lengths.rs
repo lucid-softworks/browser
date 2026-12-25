@@ -10,6 +10,23 @@ pub enum EdgeSide {
     All,
 }
 
+/// The shell exposes one CSS viewport without retractable browser chrome.
+/// Small, large and dynamic viewport sizes therefore coincide on resize.
+fn viewport_length(value: f32, unit: &str) -> Option<f32> {
+    let basis = match unit {
+        "vw" | "svw" | "lvw" | "dvw" => assumed_viewport_width(),
+        "vh" | "svh" | "lvh" | "dvh" => assumed_viewport_height(),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => {
+            assumed_viewport_width().min(assumed_viewport_height())
+        }
+        "vmax" | "svmax" | "lvmax" | "dvmax" => {
+            assumed_viewport_width().max(assumed_viewport_height())
+        }
+        _ => return None,
+    };
+    Some(value * basis / 100.0)
+}
+
 /// Evaluate a CSS length value that may use the math functions `min()`, `max()`, `clamp()`, and
 /// `calc()`, resolving to a final px `f32`. `font_size_px` is the element's font size, used to
 /// resolve `em` (and is the basis for `%` would-be percentages — but percentages in lengths are
@@ -242,15 +259,11 @@ impl<'a> MathParser<'a> {
             "rem" => Some(num * crate::cascade::root_em()),
             "em" => Some(num * self.font_size?),
             "pt" => Some(num * 4.0 / 3.0),
-            "vw" => Some(num * assumed_viewport_width() / 100.0),
             "cqh" => Some(num * self.container_height? / 100.0),
-            "vh" => Some(num * assumed_viewport_height() / 100.0),
-            "vmin" => Some(num * assumed_viewport_width().min(assumed_viewport_height()) / 100.0),
-            "vmax" => Some(num * assumed_viewport_width().max(assumed_viewport_height()) / 100.0),
             // Percentages in a length: no real basis at cascade time; approximate against the
             // assumed viewport width.
             "%" => Some(num / 100.0 * assumed_viewport_width()),
-            _ => None, // unknown unit
+            _ => viewport_length(num, &unit),
         }
     }
 }
@@ -311,14 +324,9 @@ pub(crate) fn parse_length_fs(val: &str, font_size: f32) -> Option<f32> {
     } else if let Some(em) = num("em") {
         // em resolves against the element's own font size.
         Some(em * font_size)
-    } else if let Some(vw) = num("vw") {
-        Some(vw * assumed_viewport_width() / 100.0)
-    } else if let Some(vh) = num("vh") {
-        Some(vh * assumed_viewport_height() / 100.0)
-    } else if let Some(vmin) = num("vmin") {
-        Some(vmin * assumed_viewport_width().min(assumed_viewport_height()) / 100.0)
-    } else if let Some(vmax) = num("vmax") {
-        Some(vmax * assumed_viewport_width().max(assumed_viewport_height()) / 100.0)
+    } else if v.ends_with(|c: char| c.is_ascii_alphabetic()) {
+        let number = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        viewport_length(number.trim_end().parse().ok()?, &v[number.len()..])
     } else {
         v.parse::<f32>().ok()
     }

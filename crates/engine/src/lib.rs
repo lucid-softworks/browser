@@ -1208,6 +1208,35 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_viewport_units_keep_fixed_navigation_clickable_on_resize() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            :root { --header: 60px }
+            body { margin: 0 }
+            nav { position:fixed; top:var(--header); width:25dvw; overflow:hidden;
+                  height:calc(100vh - var(--header)); height:calc(100dvh - var(--header)) }
+            a { display:block; margin-top:100px; height:40px; background:lime }
+            aside { width:10svmin; height:max(5px,10lvmax) }
+            </style><nav><a id="discover" href="/explore">Discover</a></nav><aside></aside>
+            <script>void 0</script>"#,
+            "dynamic-viewport-navigation.html",
+            400,
+            300,
+        );
+        let dimensions = "['nav','aside'].map(tag=>{let r=document.querySelector(tag).getBoundingClientRect();return [r.width,r.height]}).join()";
+        assert_eq!(e.console_eval(dimensions), "100,240,30,40");
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(30,180).id"),
+            "discover"
+        );
+        e.set_viewport(240, 480, 2.);
+        e.render();
+        assert_eq!(e.console_eval(dimensions), "60,420,24,48");
+        e.render();
+        assert!(e.link_at(60., 360.).is_some());
+    }
+
+    #[test]
     fn viewport_client_dimensions_follow_document_mode_and_resize() {
         for (doctype, target) in [("<!doctype html>", "documentElement"), ("", "body")] {
             let mut e = load_rendered(
