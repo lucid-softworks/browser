@@ -6087,6 +6087,36 @@ mod tests {
     }
 
     #[test]
+    fn xhr_and_upload_inherit_event_target_methods() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const xhr = new XMLHttpRequest(), upload = xhr.upload;
+            const proto = EventTarget.prototype;
+            const add = proto.addEventListener;
+            let calls = 0, events = [];
+            proto.addEventListener = function (...args) {
+                calls++;
+                return add.apply(this, args);
+            };
+            xhr.addEventListener("readystatechange", () => events.push(xhr.readyState));
+            upload.addEventListener("progress", () => events.push("upload"));
+            xhr.open("GET", "/test");
+            upload.dispatchEvent(new Event("progress"));
+            [xhr instanceof XMLHttpRequestEventTarget, upload instanceof XMLHttpRequestUpload,
+             upload instanceof XMLHttpRequestEventTarget, xhr instanceof EventTarget,
+             XMLHttpRequest.prototype.addEventListener === proto.addEventListener,
+             calls, ...events].join(",")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true,true,true,true,true,2,1,upload")
+        );
+    }
+
+    #[test]
     fn fetch_and_xhr_are_present() {
         let out = env_eval(
             "https://example.com/",

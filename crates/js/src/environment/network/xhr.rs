@@ -18,7 +18,7 @@ fn reset(ctx: &mut Ctx, xhr: &Value) -> Js<()> {
     hidden(ctx, xhr, "__xml", Undefined)
 }
 fn init(ctx: &mut Ctx, xhr: &Value, _: &[Value]) -> Js {
-    events::handlers::target(ctx, xhr)?;
+    events::handlers::init_listeners(ctx, xhr)?;
     for (i, k) in ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"]
         .into_iter()
         .enumerate()
@@ -26,8 +26,8 @@ fn init(ctx: &mut Ctx, xhr: &Value, _: &[Value]) -> Js {
         ctx.member_set(xhr, k, Num(i as f64))?;
     }
     reset(ctx, xhr)?;
-    let upload = object(ctx, &[])?;
-    events::handlers::target(ctx, &upload)?;
+    let upload = instance(ctx, "XMLHttpRequestUpload")?;
+    events::handlers::init_listeners(ctx, &upload)?;
     for k in [
         "onloadstart",
         "onprogress",
@@ -256,6 +256,20 @@ fn method(ctx: &mut Ctx, xhr: Value, op: &str, args: &[Value]) -> Js {
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let ctor = constructor(ctx, "XMLHttpRequest", 0, init)?;
     hidden(ctx, g, "XMLHttpRequest", ctor.clone())?;
+    let api = wrappers::Interfaces::new(ctx)?;
+    api.install(ctx, "XMLHttpRequestEventTarget", Some("EventTarget"), true)?;
+    api.install(
+        ctx,
+        "XMLHttpRequestUpload",
+        Some("XMLHttpRequestEventTarget"),
+        true,
+    )?;
+    api.install(
+        ctx,
+        "XMLHttpRequest",
+        Some("XMLHttpRequestEventTarget"),
+        false,
+    )?;
     let p = ctx.member_get(&ctor, "prototype")?;
     let get = ctx.new_native_fn("get responseXML", 0, Rc::new(xml));
     ctx.define_accessor_value(&p, "responseXML", Some(get), None, true);

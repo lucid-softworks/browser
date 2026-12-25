@@ -95,12 +95,17 @@ pub(crate) fn install_node(ctx: &mut Ctx, node: &Value) -> Js<()> {
     Ok(())
 }
 
+/// Allocate private listener storage without shadowing inherited EventTarget methods.
+pub(crate) fn init_listeners(ctx: &mut Ctx, obj: &Value) -> Js<()> {
+    let owner = ctx.new_object_with_proto(&Null);
+    wrappers::hidden(ctx, obj, "__listeners", owner)
+}
+
 pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     if obj.as_obj().is_none() || flag(ctx, obj, "__listeners")? {
         return Ok(());
     }
-    let owner = ctx.new_object_with_proto(&Null);
-    wrappers::hidden(ctx, obj, "__listeners", owner)?;
+    init_listeners(ctx, obj)?;
     if ctx.member_get(obj, "__node")?.as_num_opt().is_some()
         && ctx.member_get(obj, "dispatchEvent")?.is_callable()
     {
