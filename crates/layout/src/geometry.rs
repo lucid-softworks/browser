@@ -150,6 +150,10 @@ fn order_subtree(
     while index < boxx.children.len() {
         let child = &mut boxx.children[index];
         let style = crate::style_of(child, styles);
+        child.stacked_item = item_parent
+            && style.is_some_and(|s| {
+                matches!(s.position, Position::Static | Position::Relative) && s.z_index.is_some()
+            });
         let boundary = style.is_some_and(|s| {
             matches!(s.position, Position::Fixed | Position::Sticky)
                 || ((s.position != Position::Static || item_parent) && s.z_index.is_some())
@@ -173,7 +177,7 @@ fn order_subtree(
             if style.is_some_and(|s| {
                 (s.position == Position::Fixed
                     || (s.position == Position::Absolute && !clips.absolute)
-                    || (s.position == Position::Sticky && !clips.sticky))
+                    || ((s.position == Position::Sticky || child.stacked_item) && !clips.sticky))
                     && s.z_index.unwrap_or(0) > 0
             }) {
                 overlays.push(boxx.children.remove(index));
@@ -195,7 +199,9 @@ fn order_subtree(
         let Some(cs) = crate::style_of(child, styles) else {
             return (1, 0);
         };
-        if cs.position == style::Position::Static {
+        // An explicit stack level applies to flex and grid items even
+        // when they are statically positioned.
+        if cs.position == Position::Static && !child.stacked_item {
             (1, 0)
         } else {
             let z = cs.z_index.unwrap_or(0);
