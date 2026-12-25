@@ -114,7 +114,7 @@ impl Name {
     }
 }
 
-pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Value> {
+fn element_name(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Name, Value> {
     let name = if namespaced {
         Name::extract(ctx, args)?
     } else {
@@ -129,8 +129,28 @@ pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<
             qualified,
         }
     };
+    Ok(name)
+}
+
+pub(crate) fn create_inert(
+    ctx: &mut Ctx,
+    args: &[Value],
+    namespaced: bool,
+) -> Result<Value, Value> {
+    let name = element_name(ctx, args, namespaced)?;
     allocate(ctx, name)
 }
+
+pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Value> {
+    let name = element_name(ctx, args, namespaced)?;
+    let image = name.ns.as_deref() == Some(HTML) && name.local == "img";
+    let el = allocate(ctx, name)?;
+    if image {
+        environment::media::init_image(ctx, &el)?;
+    }
+    Ok(el)
+}
+
 fn allocate(ctx: &mut Ctx, name: Name) -> Result<Value, Value> {
     let global = ctx.global_this();
     let meta = name.metadata(ctx, true)?;

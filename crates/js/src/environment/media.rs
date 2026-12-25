@@ -45,23 +45,25 @@ fn image(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     if !ctx.is_constructing() {
         return Err(ctx.make_error("TypeError", "Image requires new"));
     }
-    let doc = global(ctx, "document")?;
-    let img = invoke(ctx, &doc, "createElement", &[Value::str("img")])?;
+    let img = creation::create(ctx, &[Value::str("img")], false)?;
     for (key, v) in ["width", "height"].into_iter().zip(args) {
         if !matches!(v, Undefined) {
             ctx.member_set(&img, key, v.clone())?;
         }
     }
-    let id = ctx.member_get(&img, "__node")?;
-    call(ctx, "__registerImage", &[id])?;
-    hidden(ctx, &img, "__finished", Num(0.))?;
-    let waiting = ctx.make_array(vec![]);
-    hidden(ctx, &img, "__decodes", waiting)?;
-    let get = ctx.new_native_fn("get complete", 0, Rc::new(complete));
-    ctx.define_accessor_value(&img, "complete", Some(get), None, true);
-    let f = ctx.new_native_fn("decode", 0, Rc::new(decode));
-    hidden(ctx, &img, "decode", f)?;
     Ok(img)
+}
+
+pub(crate) fn init_image(ctx: &mut Ctx, img: &Value) -> Js<()> {
+    let id = ctx.member_get(img, "__node")?;
+    call(ctx, "__registerImage", &[id])?;
+    hidden(ctx, img, "__finished", Num(0.))?;
+    let waiting = ctx.make_array(vec![]);
+    hidden(ctx, img, "__decodes", waiting)?;
+    let get = ctx.new_native_fn("get complete", 0, Rc::new(complete));
+    ctx.define_accessor_value(img, "complete", Some(get), None, true);
+    let f = ctx.new_native_fn("decode", 0, Rc::new(decode));
+    hidden(ctx, img, "decode", f)
 }
 fn finish(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let img = call(ctx, "__nodeById", args)?;
