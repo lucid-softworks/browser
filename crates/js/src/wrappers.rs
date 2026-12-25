@@ -650,7 +650,8 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
                 return Err(ctx.make_error("TypeError", "Missing DOM methods"));
             };
             creation::install_attributes(ctx, &proto, &interfaces)?;
-            install_metrics(ctx, &proto, tables)?;
+            install_metrics(ctx, &proto)?;
+            environment::scroll::install(ctx, &proto)?;
             node_properties::install(ctx, &proto, true);
             install_string_reflections(ctx, &interfaces.global)?;
             let lazy = ctx.member_get(tables, "lazyProperties")?;
@@ -694,11 +695,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     interfaces::install(ctx, global)
 }
 
-/// Install once per realm. Keep the sticky-position resolver on a traced edge.
-fn install_metrics(ctx: &mut Ctx, proto: &Value, tables: &Value) -> Result<(), Value> {
-    let global = ctx.global_this();
-    let sticky = ctx.member_get(tables, "stickyOffset")?;
-    ctx.set_realm_value_for_host(&global, "browser.stickyOffset", sticky);
+fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
     for (name, field) in [
         ("offsetWidth", "ow"),
         ("offsetHeight", "oh"),
@@ -735,10 +732,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value, tables: &Value) -> Result<(), V
                     return ctx.invoke(wrap, Value::Undefined, &[value]);
                 }
                 if matches!(field, "ot" | "ol") {
-                    let sticky = ctx
-                        .realm_value_for_host(&global, "browser.stickyOffset")
-                        .expect("installed with metric getters");
-                    return ctx.invoke(sticky, Value::Undefined, &[this, Value::str(field), value]);
+                    return environment::scroll::sticky(ctx, &this, field == "ot", value);
                 }
                 if value.as_num_opt() == Some(0.)
                     && matches!(field, "cw" | "ow" | "sw" | "ch" | "oh" | "sh")

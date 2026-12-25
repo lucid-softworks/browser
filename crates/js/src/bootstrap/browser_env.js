@@ -7,26 +7,6 @@
   function fn() {}
   var defClass = globalThis.__defineInterface;
   delete globalThis.__defineInterface;
-  // Numeric ids do not keep detached DOM wrappers alive. Painting only needs elements whose
-  // scroll offsets were explicitly set, not a wrapper for every node in a large static page.
-  var scrolledElementIds = new Set();
-
-  // Supply the current scroll translation, including clamping after layout changes.
-  // The layout snapshot already includes any movement applied at the last paint.
-  function clientRect(id) {
-    if (!scrolledElementIds.size) { return __rect(id); }
-    var x = 0, y = 0;
-    for (var p = __parent(id); p >= 0; p = __parent(p)) {
-      if (!scrolledElementIds.has(p)) { continue; }
-      var scroller = globalThis.__cachedNode(p);
-      if (scroller) {
-        x += scroller.scrollLeft;
-        y += scroller.scrollTop;
-      }
-    }
-    return __rect(id, x, y);
-  }
-
   // --- location (populated from globalThis.__pageURL below) --------------------------------
   var parseURL = globalThis.__urlRecord;
   delete globalThis.__urlRecord;
@@ -1896,7 +1876,6 @@
       });
     } catch (e) { return base; }
   }
-  function makeRect() { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: function () { return this; } }; }
 
   // Split CSS source into top-level rules (brace-balanced), returning one normalized cssText per
   // rule. Good enough for feature-detection libraries that read `styleEl.sheet.cssRules[i].cssText`.
@@ -3722,16 +3701,6 @@
     }
   }
   var elementMethods = {
-    // getBoundingClientRect / getClientRects: read the engine-pushed rect for this node
-    // (viewport-relative CSS px). Detached / not-laid-out nodes get __rect()===null, so fall back
-    // to the zero-rect (so they don't throw). toJSON returns the plain rect (DOMRect semantics).
-    getBoundingClientRect: function () {
-      var id = this.__node;
-      var r = (typeof id === "number") ? clientRect(id) : null;
-      if (!r) { return makeRect(); }
-      r.toJSON = function () { return this; };
-      return r;
-    },
     // computedStyleMap(): a minimal CSS Typed OM StylePropertyMapReadOnly backed by
     // getComputedStyle — `.get(prop)` returns a value whose toString() is the computed value string.
     computedStyleMap: function () {
@@ -3749,46 +3718,12 @@
         has: function (prop) { return computed(prop) !== ""; },
       };
     },
-    getClientRects: function () {
-      var id = this.__node;
-      var r = (typeof id === "number") ? clientRect(id) : null;
-      if (!r) { return []; }
-      r.toJSON = function () { return this; };
-      return [r];
-    },
     click: function () {
         if (this.hasAttribute && this.hasAttribute("disabled")) { return; }
         var ev = new globalThis.MouseEvent("click", { bubbles: true, cancelable: true, composed: true });
         this.dispatchEvent(ev);
       },
     moveBefore: function (node, ref) { return this.insertBefore(node, ref); },
-    // CSSOM View element scrolling. The accessors below clamp against the laid-out scrolling area;
-    // the engine reads the private values before paint and translates the clipped subtree.
-    scroll: function (x, y) {
-        var left, top;
-        if (x && typeof x === "object") {
-          left = x.left == null ? this.scrollLeft : Number(x.left);
-          top = x.top == null ? this.scrollTop : Number(x.top);
-        } else {
-          left = Number(x) || 0;
-          top = Number(y) || 0;
-        }
-        var oldLeft = this.scrollLeft, oldTop = this.scrollTop;
-        this.scrollLeft = left; this.scrollTop = top;
-        if (this.scrollLeft !== oldLeft || this.scrollTop !== oldTop) {
-          try { this.dispatchEvent(new Event("scroll")); } catch (e) {}
-        }
-      },
-    scrollBy: function (x, y) {
-        if (x && typeof x === "object") {
-          return this.scroll({
-            left: this.scrollLeft + (Number(x.left) || 0),
-            top: this.scrollTop + (Number(x.top) || 0),
-            behavior: x.behavior
-          });
-        }
-        return this.scroll(this.scrollLeft + (Number(x) || 0), this.scrollTop + (Number(y) || 0));
-    },
     checkVisibility: function (options) {
       // CSSOM View tests for a box, even if it is empty or outside the viewport.
       if (!this.isConnected || !__rect(this.__node)) { return false; }
@@ -3866,7 +3801,6 @@
         return internals;
     },
   };
-  elementMethods.scrollTo = elementMethods.scroll;
   var htmlMethods = {
     // Form-control methods. stepUp/stepDown adjust a numeric <input> by its step; setSelectionRange/
     // select track a text field's selection.
@@ -5347,150 +5281,9 @@
   if (typeof globalThis.MutationRecord !== "function") { def(globalThis, "MutationRecord", function () {}); }
   var NodeCtor = globalThis.Node, ElementCtor = globalThis.Element;
   applyAomElementReflection(ElementCtor.prototype);
-  // offsetTop/offsetLeft are synchronous CSSOM reads, while the native engine applies element
-  // scroll offsets between script turns. Resolve sticky positioning here as well so a scroll
-  // assignment followed immediately by an offset read observes the new sticky position.
-  function __stickyOffset(el, field, fallback) {
-    var vertical = field === "ot";
-    var cs;
-    try { cs = getComputedStyle(el); } catch (e) { return fallback; }
-    if (!cs || cs.position !== "sticky") { return fallback; }
-    function value(style, name) {
-      var direct = style && style[name];
-      if (direct) { return direct; }
-      try { return style && style.getPropertyValue(name); } catch (e) { return ""; }
-    }
-
-    var parent = el.parentElement;
-    if (!parent) { return fallback; }
-    var previous = el.previousElementSibling;
-    var parentStyle;
-    try { parentStyle = getComputedStyle(parent); } catch (e) { parentStyle = null; }
-    var parentPositioned = parentStyle && parentStyle.position && parentStyle.position !== "static";
-    var parentOrigin = Number(parent[vertical ? "offsetTop" : "offsetLeft"]) || 0;
-    var normal = previous
-      ? Number(previous[vertical ? "offsetTop" : "offsetLeft"]) +
-          Number(previous[vertical ? "offsetHeight" : "offsetWidth"]) +
-          (parentPositioned ? parentOrigin : 0)
-      : parentOrigin;
-
-    var scroller = parent;
-    while (scroller) {
-      var scrollerStyle;
-      try { scrollerStyle = getComputedStyle(scroller); } catch (e) { scrollerStyle = null; }
-      var overflow = value(scrollerStyle, vertical ? "overflow-y" : "overflow-x");
-      if (!overflow || overflow === "visible") {
-        overflow = value(scrollerStyle, "overflow");
-      }
-      if (!overflow || overflow === "visible") {
-        overflow = value(scroller.style, vertical ? "overflow-y" : "overflow-x") ||
-          value(scroller.style, "overflow");
-      }
-      if (overflow && overflow !== "visible" && overflow !== "clip") { break; }
-      scroller = scroller.parentElement;
-    }
-    if (!scroller) { return fallback; }
-
-    var startName = vertical ? "top" : "left";
-    var endName = vertical ? "bottom" : "right";
-    var startText = value(cs, startName) || value(el.style, startName);
-    var endText = value(cs, endName) || value(el.style, endName);
-    var start = !startText || startText === "auto" ? null : parseFloat(startText);
-    var end = !endText || endText === "auto" ? null : parseFloat(endText);
-    var scroll = Number(scroller[vertical ? "scrollTop" : "scrollLeft"]) || 0;
-    var viewport = Number(scroller[vertical ? "clientHeight" : "clientWidth"]) || 0;
-    var size = Number(el[vertical ? "offsetHeight" : "offsetWidth"]) || 0;
-    var parentStart = Number(parent[vertical ? "offsetTop" : "offsetLeft"]) || 0;
-    var parentSize = Number(parent[vertical ? "clientHeight" : "clientWidth"]) || 0;
-    var result = normal;
-    if (start !== null && isFinite(start)) {
-      result = Math.max(result, scroll + start);
-    } else if (end !== null && isFinite(end)) {
-      result = Math.min(result, scroll + viewport - end - size);
-    }
-    result = Math.max(parentStart, Math.min(result, parentStart + parentSize - size));
-
-    // The calculation above is in the scroll container's content coordinates. CSSOM reports
-    // offsets relative to the nearest positioned ancestor, which matters for nested stickies.
-    var offsetAncestor = el.parentElement;
-    while (offsetAncestor && offsetAncestor !== scroller) {
-      var ancestorStyle;
-      try { ancestorStyle = getComputedStyle(offsetAncestor); } catch (e) { ancestorStyle = null; }
-      if (ancestorStyle && ancestorStyle.position && ancestorStyle.position !== "static") {
-        result -= Number(offsetAncestor[vertical ? "offsetTop" : "offsetLeft"]) || 0;
-        break;
-      }
-      offsetAncestor = offsetAncestor.parentElement;
-    }
-    return result;
-  }
-  (function installScroll(el) {
-    // scrollLeft/scrollTop are accessors that clamp the assigned offset to the element's scroll
-    // range [0, scrollWidth-clientWidth] / [0, scrollHeight-clientHeight] (per CSSOM-View): a write
-    // past the maximum scrollable distance settles at the maximum (and a non-scrollable box stays
-    // at 0). The backing value lives on a private own-property; the getter re-clamps to the current
-    // range so a later layout change can't leave a stale out-of-range offset.
-      [["scrollLeft", "sw", "cw", "__scrollLeftVal"], ["scrollTop", "sh", "ch", "__scrollTopVal"]]
-        .forEach(function (spec) {
-          var prop = spec[0], sizeF = spec[1], clientF = spec[2], backing = spec[3];
-          var __sd = null;
-          try { __sd = Object.getOwnPropertyDescriptor(el, prop); } catch (eS) {}
-          if (__sd && (__sd.get || __sd.set)) { return; } // page already defined an accessor
-          var clamp = function (self, v) {
-            v = Number(v); if (!isFinite(v)) { v = 0; }
-            try {
-              var axisProp = prop === "scrollTop" ? "overflowY" : "overflowX";
-              var ov = getComputedStyle(self)[axisProp] || (self.style && (self.style[axisProp] || self.style.overflow));
-              if (!ov || ov === "visible" || ov === "clip") { return 0; }
-            } catch (e) {}
-            var m = __elemMetrics(self.__node);
-            var max = m ? Math.max(0, (m[sizeF] || 0) - (m[clientF] || 0)) : 0;
-            if (v < 0) { v = 0; } else if (v > max) { v = max; }
-            return v;
-          };
-          Object.defineProperty(el, prop, {
-            get: function () { return clamp(this, this[backing] || 0); },
-            set: function (v) {
-              Object.defineProperty(this, backing,
-                { value: clamp(this, v), writable: true, configurable: true, enumerable: false });
-              scrolledElementIds.add(this.__node);
-            },
-            configurable: true, enumerable: true
-          });
-        });
-    if (typeof globalThis.__scrollElements !== "function") {
-      globalThis.__scrollElements = function (ids, dy) {
-        for (var i = 0; i < ids.length; i++) {
-          var target = __nodeFor(ids[i]);
-          var before = target.scrollTop;
-          target.scrollTop = before + dy;
-          if (target.scrollTop !== before) {
-            target.dispatchEvent(new Event("scroll"));
-            return true;
-          }
-        }
-        return false;
-      };
-    }
-    // Called by the engine between layout and paint. Include zero-valued entries once an element
-    // has been scrolled so resetting scrollTop/Left translates its subtree back to the origin.
-    if (typeof globalThis.__elementScrollOffsets !== "function") {
-      globalThis.__elementScrollOffsets = function () {
-        var out = [];
-        scrolledElementIds.forEach(function (id) {
-          var n = globalThis.__cachedNode(id);
-          if (!n) { scrolledElementIds.delete(id); return; }
-          if (!n.isConnected) { return; }
-          out.push(String(id) + ":" + String(Number(n.scrollLeft) || 0) + ":" + String(Number(n.scrollTop) || 0));
-        });
-        return out.join(";");
-      };
-    }
-  })(ElementCtor.prototype);
   var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
   // Install shared methods before the reflection accessors capture them.
   __installHtmlInterfaces({
-    stickyOffset: __stickyOffset,
     lazyProperties: {
       __styleObj: {
         get: function () { var value = makeStyle(this.__node); def(this, "__styleObj", value); return value; }
