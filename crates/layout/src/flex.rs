@@ -52,6 +52,89 @@ pub(crate) fn flex_image_size(
     Some((h * ratio, h))
 }
 
+/// A non-wrapping row needs room for all its items on the same line.
+/// Block wrappers pass that requirement up to their flex item's auto minimum.
+fn row_minimum(
+    node: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let Some(style) = style_of(node, styles) else {
+        return 0.;
+    };
+    if style.contain_width || style.overflow_scrollport {
+        return 0.;
+    }
+    let row = matches!(
+        style.display,
+        style::Display::Flex | style::Display::InlineFlex
+    ) && matches!(
+        style.flex_direction,
+        style::FlexDirection::Row | style::FlexDirection::RowReverse
+    ) && style.flex_wrap == style::FlexWrap::NoWrap;
+    let mut width = 0f32;
+    let mut count = 0;
+    for child in &node.children {
+        if is_out_of_flow(child, styles) {
+            continue;
+        }
+        let m = child.dimensions.margin;
+        if row {
+            if matches!(&child.content, BoxContent::Text(t) if t.trim().is_empty()) {
+                continue;
+            }
+            let contribution = if explicit_width(child, styles).is_some()
+                || child.style.white_space == style::WhiteSpace::Nowrap
+            {
+                intrinsic_width(child, styles, measurer)
+            } else {
+                // Out-of-flow siblings can leave an atomic inline in an anonymous
+                // line box. Its unbreakable width includes padding and icons.
+                let mut min = crate::table::cell_min_content_width(child, styles, measurer);
+                let d = child.dimensions;
+                let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+                for line in &child.children {
+                    let inlines = if matches!(line.content, BoxContent::Anonymous) {
+                        line.children.as_slice()
+                    } else {
+                        std::slice::from_ref(line)
+                    };
+                    for inline in inlines {
+                        if inline.style.white_space == style::WhiteSpace::Nowrap
+                            && !is_out_of_flow(inline, styles)
+                        {
+                            min = min.max(intrinsic_width(inline, styles, measurer) + edges);
+                        }
+                    }
+                }
+                min
+            };
+            if count > 0 {
+                width += style.column_gap;
+            }
+            width += contribution + m.left + m.right;
+            count += 1;
+        } else if matches!(child.content, BoxContent::Block)
+            && explicit_width(child, styles).is_none()
+        {
+            let nested = row_minimum(child, styles, measurer);
+            if nested > 0. {
+                let d = child.dimensions;
+                width = width.max(
+                    nested
+                        + d.padding.left
+                        + d.padding.right
+                        + d.border.left
+                        + d.border.right
+                        + m.left
+                        + m.right,
+                );
+            }
+        }
+    }
+    width
+}
+
 /// Lay out the flex items of `boxx` (a flex container whose content rect is already positioned
 /// and width-sized). Returns the container's content height. Supports row/column (+ reverse),
 /// wrap, gap, flex-grow/shrink/basis, justify-content, align-items/align-self.
@@ -135,6 +218,7 @@ pub(crate) fn layout_flex_with_height(
     struct Item {
         idx: usize,
         base_main: f32,
+        auto_min: f32,
         hyp_main: f32, // outer size after applying min/max constraints
         grow: f32,
         shrink: f32,
@@ -249,11 +333,22 @@ pub(crate) fn layout_flex_with_height(
         } else {
             content_width()
         };
+        let auto_min = if main_horizontal
+            && ccs.min_width.is_none()
+            && (ccs.flex_basis.is_some() || ccs.flex_basis_pct.is_some())
+            && ccs.width.is_none()
+            && ccs.width_pct.is_none()
+        {
+            row_minimum(child, styles, measurer)
+        } else {
+            0.
+        };
         metas.push(Item {
+            auto_min,
             idx: i,
             base_main,
             hyp_main: if main_horizontal {
-                clamp_width(child, base_content, content.width, styles) + main_edges
+                clamp_width(child, base_content.max(auto_min), content.width, styles) + main_edges
             } else {
                 base_main
             },
@@ -369,7 +464,7 @@ pub(crate) fn layout_flex_with_height(
                     let target = item.base_main + share;
                     let bounded = clamp_width(
                         &boxx.children[item.idx],
-                        target - item.main_edges,
+                        (target - item.main_edges).max(item.auto_min),
                         content.width,
                         styles,
                     ) + item.main_edges;
