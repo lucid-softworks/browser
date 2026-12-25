@@ -120,6 +120,7 @@ pub(crate) fn prepare_environment(
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
     environment::clone::install(host.context()).map_err(|_| "structured clone")?;
+    environment::animation::install(host.context()).map_err(|_| "animation")?;
     environment::ranges::install(host.context()).map_err(|_| "ranges")?;
     environment::points::install(host.context()).map_err(|_| "viewport hit testing")?;
     environment::observers::install(host.context()).map_err(|_| "observers")?;

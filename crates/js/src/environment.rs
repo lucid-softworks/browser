@@ -3,6 +3,7 @@ use super::*;
 use wrappers::hidden;
 use Value::{Bool, Null, Num, Undefined};
 pub(super) mod activation;
+pub(super) mod animation;
 pub(super) mod canvas;
 pub(super) mod clone;
 pub(super) mod focus;
@@ -285,4 +286,44 @@ fn iterator(ctx: &mut Ctx, obj: &Value, method: &str) -> Js<()> {
         &[obj.clone(), key, desc],
     )?;
     Ok(())
+}
+/// The Promise constructor invokes its executor synchronously. Bind a
+/// traced record so no native closure owns a hidden edge to a JS object.
+struct Deferred {
+    promise: Value,
+    resolve: Value,
+    reject: Value,
+}
+fn deferred(ctx: &mut Ctx) -> Js<Deferred> {
+    let record = ctx.new_object_with_proto(&Null);
+    let executor = ctx.new_native_fn(
+        "",
+        2,
+        Rc::new(|ctx, d, args| {
+            ctx.member_set(&d, "resolve", arg(args, 0).clone())?;
+            ctx.member_set(&d, "reject", arg(args, 1).clone())?;
+            Ok(Undefined)
+        }),
+    );
+    let executor = bind(ctx, executor, std::slice::from_ref(&record))?;
+    let ctor = global(ctx, "Promise")?;
+    let promise = ctx.construct_value(ctor, &[executor])?;
+    Ok(Deferred {
+        promise,
+        resolve: ctx.member_get(&record, "resolve")?,
+        reject: ctx.member_get(&record, "reject")?,
+    })
+}
+fn instance(ctx: &mut Ctx, name: &str) -> Js {
+    let ctor = global(ctx, name)?;
+    let p = ctx.member_get(&ctor, "prototype")?;
+    Ok(ctx.new_object_with_proto(&p))
+}
+fn keys(ctx: &mut Ctx, obj: &Value) -> Js<Vec<String>> {
+    let object = global(ctx, "Object")?;
+    let list = invoke(ctx, &object, "keys", std::slice::from_ref(obj))?;
+    Ok(items(ctx, &list)?
+        .into_iter()
+        .map(|v| v.to_rust_string_lossy(ctx))
+        .collect())
 }
