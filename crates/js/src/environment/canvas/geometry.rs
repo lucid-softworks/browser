@@ -49,7 +49,7 @@ impl Matrix {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Path {
     lines: Lines,
     current: Vec<Point>,
@@ -57,6 +57,23 @@ pub(super) struct Path {
     start: Point,
 }
 impl Path {
+    pub(super) fn lines(&self) -> Lines {
+        let mut lines = self.lines.clone();
+        if !self.current.is_empty() {
+            lines.push(self.current.clone());
+        }
+        lines
+    }
+    pub(super) fn append(&mut self, lines: Lines) {
+        for line in lines {
+            if let Some(&first) = line.first() {
+                self.flush();
+                self.start = first;
+                self.pen = *line.last().unwrap();
+                self.current = line;
+            }
+        }
+    }
     fn flush(&mut self) {
         if !self.current.is_empty() {
             self.lines.push(std::mem::take(&mut self.current));
@@ -136,6 +153,9 @@ pub(super) const METHODS: &[(&str, usize)] = &[
     ("resetTransform", 0),
     ("getTransform", 0),
     ("beginPath", 0),
+    ("clip", 0),
+];
+pub(super) const PATH_METHODS: &[(&str, usize)] = &[
     ("closePath", 0),
     ("moveTo", 2),
     ("lineTo", 2),
@@ -146,7 +166,6 @@ pub(super) const METHODS: &[(&str, usize)] = &[
     ("arcTo", 5),
     ("quadraticCurveTo", 4),
     ("bezierCurveTo", 6),
-    ("clip", 0),
 ];
 pub(super) fn apply(ctx: &mut Ctx, data: &Shared, op: &str, args: &[Value]) -> Js {
     let names = ["a", "b", "c", "d", "e", "f"];
@@ -166,7 +185,14 @@ pub(super) fn apply(ctx: &mut Ctx, data: &Shared, op: &str, args: &[Value]) -> J
             "ellipse" => 7,
             "arc" => 5,
             "arcTo" => 4,
-            _ => METHODS.iter().find(|(k, _)| *k == op).unwrap().1,
+            _ => {
+                METHODS
+                    .iter()
+                    .chain(PATH_METHODS)
+                    .find(|(k, _)| *k == op)
+                    .unwrap()
+                    .1
+            }
         };
         for (i, x) in v.iter_mut().enumerate().take(n) {
             *x = ctx.coerce_number(arg(args, i))?;
@@ -178,6 +204,18 @@ pub(super) fn apply(ctx: &mut Ctx, data: &Shared, op: &str, args: &[Value]) -> J
         _ => false,
     };
     let [a, b, c, d, e, f, _] = v;
+    if op == "clip" {
+        let m = data.borrow().state.m;
+        if let Some(lines) = path2d::transformed(ctx, arg(args, 0), m) {
+            let mut path = Path {
+                lines,
+                ..Path::default()
+            };
+            let mut drawing = data.borrow_mut();
+            drawing.state.clip = path.clip(drawing.state.clip);
+            return Ok(Undefined);
+        }
+    }
     let mut drawing = data.borrow_mut();
     let Drawing { state, path, .. } = &mut *drawing;
     let m = state.m;

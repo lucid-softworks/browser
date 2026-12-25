@@ -5,6 +5,7 @@ use geometry::{Lines, Matrix, Path, Point, Rect};
 mod geometry;
 mod offscreen;
 mod paint_ops;
+mod path2d;
 mod pixels;
 
 #[derive(Clone)]
@@ -274,7 +275,7 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
         );
         ctx.define_accessor_value(&obj, name, Some(getter), Some(setter), true);
     }
-    for &(name, n) in geometry::METHODS {
+    for &(name, n) in geometry::METHODS.iter().chain(geometry::PATH_METHODS) {
         let d = drawing.clone();
         let f = ctx.new_native_fn(
             name,
@@ -407,6 +408,7 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
     }
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    path2d::install(ctx)?;
     let ctor = global(ctx, "HTMLCanvasElement")?;
     let proto = ctx.member_get(&ctor, "prototype")?;
     for (op, n) in [
