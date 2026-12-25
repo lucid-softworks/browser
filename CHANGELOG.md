@@ -4,6 +4,64 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.7](https://github.com/lucid-softworks/browser/compare/v0.1.6...v0.1.7) - 2026-12-25
+
+### Added
+
+- *(js)* support Web Locks across same-origin sessions ([#1130](https://github.com/lucid-softworks/browser/pull/1130))
+- *(js)* expose desktop visual viewport metrics and resize events ([#1106](https://github.com/lucid-softworks/browser/pull/1106))
+- *(js)* support reusable Path2D geometry in canvas drawing ([#1107](https://github.com/lucid-softworks/browser/pull/1107))
+- *(js)* expose FileList and the files property on inputs ([#1103](https://github.com/lucid-softworks/browser/pull/1103))
+
+### Fixed
+
+- *(js)* deliver load events to document-created images ([#1127](https://github.com/lucid-softworks/browser/pull/1127))
+- *(style)* resolve small, large and dynamic viewport lengths ([#1121](https://github.com/lucid-softworks/browser/pull/1121))
+- *(layout)* paint absolute descendants above earlier fixed backdrops ([#1120](https://github.com/lucid-softworks/browser/pull/1120))
+- *(engine)* deliver stylesheet events for links added after navigation ([#1119](https://github.com/lucid-softworks/browser/pull/1119))
+- *(engine)* keep the response URL separate from the resource base ([#1118](https://github.com/lucid-softworks/browser/pull/1118))
+- *(layout)* honor z-index on static flex and grid items ([#1112](https://github.com/lucid-softworks/browser/pull/1112))
+- *(layout)* let absolute descendants escape intervening overflow clips ([#1111](https://github.com/lucid-softworks/browser/pull/1111))
+- *(engine)* load late startup scripts in split bundles ([#1104](https://github.com/lucid-softworks/browser/pull/1104))
+- *(js)* read viewport client dimensions without forcing layout ([#1096](https://github.com/lucid-softworks/browser/pull/1096))
+- *(webdriver)* click the first client rectangle of wrapped links ([#1092](https://github.com/lucid-softworks/browser/pull/1092))
+- *(layout)* include visible in-flow overflow in viewport scrolling and painting ([#1091](https://github.com/lucid-softworks/browser/pull/1091))
+- *(html)* decode navigation bytes using the declared character encoding ([#1090](https://github.com/lucid-softworks/browser/pull/1090))
+- *(html)* exit foreign content on HTML breakout tags ([#1128](https://github.com/lucid-softworks/browser/pull/1128))
+- *(js)* inherit EventTarget methods on XMLHttpRequest and upload objects ([#1126](https://github.com/lucid-softworks/browser/pull/1126))
+- *(js)* preserve URL and URLSearchParams state for subclasses ([#1123](https://github.com/lucid-softworks/browser/pull/1123))
+- *(js)* return and record User Timing marks and measures ([#1122](https://github.com/lucid-softworks/browser/pull/1122))
+- *(js)* share media query listeners through MediaQueryList.prototype ([#1117](https://github.com/lucid-softworks/browser/pull/1117))
+- *(js)* expose history methods through History.prototype ([#1116](https://github.com/lucid-softworks/browser/pull/1116))
+- *(js)* expose native plugin and MIME type collections on navigator ([#1115](https://github.com/lucid-softworks/browser/pull/1115))
+- *(js)* expose nodeName and nodeType getters on Node.prototype ([#1113](https://github.com/lucid-softworks/browser/pull/1113))
+- *(js)* evaluate dynamically inserted module scripts ([#1108](https://github.com/lucid-softworks/browser/pull/1108))
+- *(js)* run deferred classics after parsing in page sessions ([#1105](https://github.com/lucid-softworks/browser/pull/1105))
+- *(js)* expose native IntersectionObserverEntry instances ([#1102](https://github.com/lucid-softworks/browser/pull/1102))
+- *(js)* traverse template contents through their document fragment ([#1094](https://github.com/lucid-softworks/browser/pull/1094))
+- *(js)* expose live element children on Document ([#1088](https://github.com/lucid-softworks/browser/pull/1088))
+- *(js)* collapse ASCII whitespace in document.title ([#1087](https://github.com/lucid-softworks/browser/pull/1087))
+- *(layout)* preserve nested flex row minimum widths ([#1109](https://github.com/lucid-softworks/browser/pull/1109))
+- *(style)* remove default block margins from nested lists ([#1093](https://github.com/lucid-softworks/browser/pull/1093))
+- *(webdriver)* advance active pages between commands ([#1110](https://github.com/lucid-softworks/browser/pull/1110))
+
+### Performance
+
+- *(js)* retain layout when class changes leave CSS matches unchanged ([#1133](https://github.com/lucid-softworks/browser/pull/1133))
+- *(js)* cache small groups of rendered text reads between mutations ([#1132](https://github.com/lucid-softworks/browser/pull/1132))
+- *(js)* reuse parsed author sheets across unrelated DOM mutations ([#1125](https://github.com/lucid-softworks/browser/pull/1125))
+- *(js)* stop CSS namespace lookup at the first style rule ([#1124](https://github.com/lucid-softworks/browser/pull/1124))
+- *(js)* limit isolated rendered text queries to the requested subtree ([#1099](https://github.com/lucid-softworks/browser/pull/1099))
+- *(js)* skip parent layout when sizing hidden frames ([#1097](https://github.com/lucid-softworks/browser/pull/1097))
+- *(style)* limit isolated computed style reads to the inheritance chain ([#1095](https://github.com/lucid-softworks/browser/pull/1095))
+- *(style)* share inherited custom properties until a value changes ([#1131](https://github.com/lucid-softworks/browser/pull/1131))
+- *(style)* reuse :has() results for repeated anchors within a cascade ([#1129](https://github.com/lucid-softworks/browser/pull/1129))
+- *(style)* reuse compiled selectors across cascade passes ([#1100](https://github.com/lucid-softworks/browser/pull/1100))
+
+### Testing
+
+- *(js)* accept zero in the first performance clock interval ([#1098](https://github.com/lucid-softworks/browser/pull/1098))
+
 ## [0.1.6](https://github.com/lucid-softworks/browser/compare/v0.1.5...v0.1.6) - 2026-12-25
 
 ### Added
