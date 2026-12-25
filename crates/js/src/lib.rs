@@ -610,6 +610,27 @@ mod tests {
     }
 
     #[test]
+    fn clone_preserves_buffer_aliases_and_defers_transfer_until_success() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const bytes = new Uint8Array([3, 4, 5]);
+            const view = new DataView(bytes.buffer, 1);
+            const graph = new Map([[bytes, new Set([view, bytes])]]);
+            graph.set(graph, graph);
+            const copy = structuredClone({ graph, bytes, view });
+            let failed = false;
+            try { structuredClone({bytes, fn(){}}, {transfer:[bytes.buffer]}); }
+            catch(e) { failed = e.name === "DataCloneError"; }
+            [copy.graph.get(copy.graph)===copy.graph, copy.graph.get(copy.bytes).has(copy.view),
+             copy.bytes.buffer===copy.view.buffer, copy.view.getUint8(0), failed, bytes.byteLength].join()
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true,true,true,4,true,3"));
+    }
+
+    #[test]
     fn structured_clone_transfers_and_detaches_array_buffer() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(

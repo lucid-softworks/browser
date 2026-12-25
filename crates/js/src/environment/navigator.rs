@@ -155,6 +155,24 @@ fn operation(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     }
 }
 pub(crate) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
+    let mock = object(
+        ctx,
+        &[
+            ("configured", Bool(false)),
+            ("contacts", Null),
+            ("busy", Bool(false)),
+        ],
+    )?;
+    ctx.member_set(g, "__contactsMock", mock)?;
+    let ctor = constructor(ctx, "WebContactsTest", 0, |_, _, _| Ok(Undefined))?;
+    let p = ctx.member_get(&ctor, "prototype")?;
+    methods(ctx, &p, &[("setSelectedContacts", 1)], |ctx, _, _, args| {
+        let mock = global(ctx, "__contactsMock")?;
+        ctx.member_set(&mock, "configured", Bool(true))?;
+        ctx.member_set(&mock, "contacts", arg(args, 0).clone())?;
+        Ok(Undefined)
+    })?;
+    ctx.member_set(g, "WebContactsTest", ctor)?;
     let ua = browser_identity::user_agent();
     let nav = object(
         ctx,
