@@ -206,7 +206,7 @@ impl Graph {
         Ok(result)
     }
 }
-fn clone(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+pub(super) fn clone(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let opts = arg(args, 1);
     let mut transfer = vec![];
     if opts.boolean_value(ctx) {

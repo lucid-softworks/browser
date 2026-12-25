@@ -6,6 +6,7 @@ use std::time::Instant;
 mod observer;
 mod resource;
 mod scheduling;
+mod user_timing;
 
 const INTERACTIVE: [&str; 3] = [
     "domInteractive",
@@ -37,9 +38,6 @@ fn construct(ctx: &mut Ctx, name: &str) -> Js {
     Ok(ctx.new_object_with_proto(&p))
 }
 fn entries(ctx: &mut Ctx, list: &Value, op: &str, args: &[Value]) -> Js {
-    if op == "getEntries" {
-        return ctx.invoke(root(ctx, "collections.slice"), list.clone(), &[]);
-    }
     let mut out = vec![];
     for e in items(ctx, list)? {
         let filter = if op == "getEntriesByName" {
@@ -49,8 +47,10 @@ fn entries(ctx: &mut Ctx, list: &Value, op: &str, args: &[Value]) -> Js {
             }
             let ty = arg(args, 1);
             ty.boolean_value(ctx).then_some(ty)
-        } else {
+        } else if op == "getEntriesByType" {
             Some(arg(args, 0))
+        } else {
+            None
         };
         if let Some(ty) = filter {
             let actual = ctx.member_get(&e, "entryType")?;
@@ -58,9 +58,10 @@ fn entries(ctx: &mut Ctx, list: &Value, op: &str, args: &[Value]) -> Js {
                 continue;
             }
         }
-        out.push(e);
+        out.push((number(ctx, &e, "startTime")?, e));
     }
-    Ok(ctx.make_array(out))
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(ctx.make_array(out.into_iter().map(|(_, e)| e).collect()))
 }
 fn serialize(ctx: &mut Ctx, obj: Value, numbers: bool) -> Js {
     let out = Value::Obj(ctx.new_object());
@@ -260,8 +261,37 @@ fn check(ctx: &mut Ctx, obj: &Value) -> Js<()> {
 }
 fn operation(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     match op {
-        "clearResourceTimings" => {
-            let list = ctx.make_array(vec![]);
+        "mark" | "measure" => {
+            check(ctx, &obj)?;
+            user_timing::record(ctx, op, args)
+        }
+        "clearResourceTimings" | "clearMarks" | "clearMeasures" => {
+            check(ctx, &obj)?;
+            let kind = match op {
+                "clearMarks" => "mark",
+                "clearMeasures" => "measure",
+                _ => "resource",
+            };
+            let name = if kind != "resource" && !matches!(arg(args, 0), Undefined) {
+                Some(Value::str(ctx.coerce_string(arg(args, 0))?))
+            } else {
+                None
+            };
+            let old = global(ctx, "__resourceEntries")?;
+            let mut keep = vec![];
+            for entry in items(ctx, &old)? {
+                if matches!(ctx.member_get(&entry,"entryType")?,Value::Str(t) if &*t == kind) {
+                    let actual = ctx.member_get(&entry, "name")?;
+                    if name
+                        .as_ref()
+                        .is_none_or(|n| ctx.values_strict_equal(n, &actual))
+                    {
+                        continue;
+                    }
+                }
+                keep.push(entry);
+            }
+            let list = ctx.make_array(keep);
             ctx.member_set(&ctx.global_this(), "__resourceEntries", list)?;
             Ok(Undefined)
         }
@@ -284,6 +314,14 @@ fn operation(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         }
     }
 }
+fn clock_now(ctx: &mut Ctx, obj: &Value) -> Js {
+    let last = number(ctx, obj, "__last")?;
+    let now = (host_state(ctx).clock_origin.get().elapsed().as_secs_f64() * 10000.).floor() / 10.;
+    let t = Num(now.max(last));
+    ctx.member_set(obj, "__last", t.clone())?;
+    Ok(t)
+}
+
 fn install_clock(ctx: &mut Ctx, g: &Value) -> Js {
     let p = prototype(ctx, "Performance")?;
 
@@ -292,12 +330,7 @@ fn install_clock(ctx: &mut Ctx, g: &Value) -> Js {
         0,
         Rc::new(move |ctx, obj, _| {
             check(ctx, &obj)?;
-            let last = number(ctx, &obj, "__last")?;
-            let now =
-                (host_state(ctx).clock_origin.get().elapsed().as_secs_f64() * 10000.).floor() / 10.;
-            let t = Num(now.max(last));
-            ctx.member_set(&obj, "__last", t.clone())?;
-            Ok(t)
+            clock_now(ctx, &obj)
         }),
     );
     ctx.member_set(&p, "now", now)?;
@@ -314,14 +347,17 @@ fn install_clock(ctx: &mut Ctx, g: &Value) -> Js {
     methods(
         ctx,
         &p,
-        &[("clearResourceTimings", 0), ("toJSON", 0)],
+        &[
+            ("mark", 1),
+            ("measure", 1),
+            ("clearMeasures", 0),
+            ("clearMarks", 0),
+            ("clearResourceTimings", 0),
+            ("toJSON", 0),
+        ],
         operation,
     )?;
-    noop(
-        ctx,
-        &p,
-        "mark measure clearMarks clearMeasures setResourceTimingBufferSize",
-    )?;
+    noop(ctx, &p, "setResourceTimingBufferSize")?;
     let perf = ctx.new_object_with_proto(&p);
     ctx.set_realm_value_for_host(g, "performance.instance", perf.clone());
     let get = ctx.new_native_fn(
@@ -382,6 +418,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         ("Performance", Some("EventTarget")),
         ("PerformanceNavigation", None),
         ("PerformanceEntry", None),
+        ("PerformanceMeasure", Some("PerformanceEntry")),
         ("PerformanceResourceTiming", Some("PerformanceEntry")),
         (
             "PerformanceNavigationTiming",
@@ -401,6 +438,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         ctx.member_set(&ctor, k, Num(n))?;
         ctx.member_set(&proto, k, Num(n))?;
     }
+    user_timing::install(ctx, &g)?;
     let perf = install_clock(ctx, &g)?;
     let memory = object(
         ctx,

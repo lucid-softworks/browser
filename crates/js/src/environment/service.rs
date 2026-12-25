@@ -28,22 +28,6 @@ fn target(ctx: &mut Ctx, kind: &str) -> Js {
     events::handlers::target(ctx, &obj)?;
     Ok(obj)
 }
-fn readonly(ctx: &mut Ctx, obj: &Value, k: &str, v: Value) -> Js<()> {
-    let desc = ctx.new_object_with_proto(&Null);
-    for (key, value) in [
-        ("value", v),
-        ("configurable", Bool(true)),
-        ("enumerable", Bool(true)),
-    ] {
-        ctx.member_set(&desc, key, value)?;
-    }
-    ctx.invoke(
-        root(ctx, "browser.defineProperty"),
-        Undefined,
-        &[obj.clone(), Value::str(k), desc],
-    )?;
-    Ok(())
-}
 fn dispatch(ctx: &mut Ctx, target: &Value, ev: Value) -> Js {
     invoke(ctx, target, "dispatchEvent", &[ev])
 }

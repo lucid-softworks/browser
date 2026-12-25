@@ -65,6 +65,22 @@ pub(crate) fn object(ctx: &mut Ctx, fields: &[(&str, Value)]) -> Js {
     }
     Ok(o)
 }
+fn readonly(ctx: &mut Ctx, obj: &Value, k: &str, v: Value) -> Js<()> {
+    let desc = ctx.new_object_with_proto(&Null);
+    for (key, value) in [
+        ("value", v),
+        ("configurable", Bool(true)),
+        ("enumerable", Bool(true)),
+    ] {
+        ctx.member_set(&desc, key, value)?;
+    }
+    ctx.invoke(
+        collections::root(ctx, "browser.defineProperty"),
+        Undefined,
+        &[obj.clone(), Value::str(k), desc],
+    )?;
+    Ok(())
+}
 fn flag(ctx: &mut Ctx, obj: &Value, k: &str) -> Js<bool> {
     Ok(ctx.member_get(obj, k)?.boolean_value(ctx))
 }
