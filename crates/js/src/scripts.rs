@@ -1,4 +1,4 @@
-//! Parser script visibility, currentScript, and dynamically inserted classics.
+//! Parser script visibility, currentScript, and dynamically inserted scripts.
 use super::*;
 use dom::NodeId;
 use std::collections::{HashSet, VecDeque};
@@ -119,7 +119,7 @@ pub(super) fn clear(ctx: &Ctx) {
 }
 
 fn run_dynamic(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
-    let [id, el, url, inline] = args else {
+    let [id, el, url, inline, module] = args else {
         return Ok(Value::Undefined);
     };
     let Some(id) = wrappers::node_id(ctx, id) else {
@@ -133,8 +133,31 @@ fn run_dynamic(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
     } else {
         inline.clone()
     };
-    let failed = matches!(source, Value::Null | Value::Undefined);
-    if !failed {
+    let mut failed = matches!(source, Value::Null | Value::Undefined);
+    if !failed && matches!(module, Value::Bool(true)) {
+        let key = if external {
+            url.to_rust_string_lossy(ctx)
+        } else {
+            let document = ctx.member_get(&global, "document")?;
+            let base = ctx
+                .member_get(&document, "baseURI")?
+                .to_rust_string_lossy(ctx);
+            format!("{base}#dynamic-module-{}", id.0)
+        };
+        let body = source.to_rust_string_lossy(ctx);
+        let scripts = scripts(ctx);
+        let old = scripts.current.replace(Position::default());
+        let result = ctx.eval_module_for_host(&body, &key);
+        scripts.current.set(old);
+        if let Err(error) = result {
+            failed = true;
+            let message = error.to_rust_string_lossy(ctx);
+            host_state(ctx)
+                .console
+                .borrow_mut()
+                .push(format!("module {key}: {message}"));
+        }
+    } else if !failed {
         let eval = ctx.member_get(&global, "eval")?;
         let scripts = scripts(ctx);
         let old = scripts.current.replace(position(ctx, id));
@@ -163,13 +186,15 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
         if scripts.started.borrow().contains(&id) {
             continue;
         }
-        let (src, inline) = {
+        let (src, inline, module) = {
             let doc = state.doc.borrow();
             let dom::NodeData::Element(el) = &doc.get(id).data else {
                 continue;
             };
             let kind = el.attrs.get("type").map_or("", String::as_str).trim();
-            if !kind.is_empty()
+            let module = kind.eq_ignore_ascii_case("module");
+            if !module
+                && !kind.is_empty()
                 && !kind.eq_ignore_ascii_case("text/javascript")
                 && !kind.eq_ignore_ascii_case("application/javascript")
             {
@@ -178,6 +203,7 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
             (
                 el.attrs.get("src").filter(|v| !v.is_empty()).cloned(),
                 text_content(&doc, id),
+                module,
             )
         };
         if src.is_none() && inline.is_empty() {
@@ -194,8 +220,15 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
         } else {
             Value::Null
         };
-        let asynchronous = matches!(url, Value::Str(_)) && !scripts.written.borrow().contains(&id);
-        let args = [number(id), el, url, js_str(ctx, &inline)];
+        let asynchronous =
+            module || (matches!(url, Value::Str(_)) && !scripts.written.borrow().contains(&id));
+        let args = [
+            number(id),
+            el,
+            url,
+            js_str(ctx, &inline),
+            Value::Bool(module),
+        ];
         if asynchronous {
             // The scheduled argument list roots the wrapper even if removed before load.
             let callback = ctx.new_native_fn("loadScript", 0, Rc::new(run_dynamic));
