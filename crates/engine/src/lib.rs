@@ -79,7 +79,7 @@ enum LoadState {
         /// Decoded `<img>` images keyed by their DOM node, including script updates.
         images: PageImages,
         /// Only final top-level documents track source changes. Child frames manage their own resources.
-        image_sources: Option<ImageSources>,
+        image_sources: Option<Box<ImageSources>>,
     },
     Failed {
         url: String,
