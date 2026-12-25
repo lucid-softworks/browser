@@ -1377,6 +1377,26 @@ mod tests {
     }
 
     #[test]
+    fn dom_parser_roundtrips_namespaces_and_mixed_content() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc,vec![r#"
+            const p = new DOMParser();
+            const xml = '<r xmlns="urn:r" xmlns:x="urn:x" x:Key="a&amp;b"><Child xmlns="">a&lt;b<![CDATA[c&d]]><!--ok--></Child></r>';
+            const d = p.parseFromString(xml, "application/xml");
+            const root = d.documentElement;
+            [root.getAttributeNS("urn:x", "Key"), root.firstChild.namespaceURI === null,
+             root.firstChild.ownerDocument === d, new XMLSerializer().serializeToString(d)].join("|")
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                r#"a&b|true|true|<r xmlns="urn:r" xmlns:x="urn:x" x:Key="a&amp;b"><Child xmlns="">a&lt;b<![CDATA[c&d]]><!--ok--></Child></r>"#
+            )
+        );
+    }
+
+    #[test]
     fn dom_parser_sets_url_readystate_and_parses_xml() {
         // Covers issue #20: DOMParser docs must have the active document's URL, readyState=complete,
         // contentType, location=null; XML must produce Document (not just X tree), preserve attrs,

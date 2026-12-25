@@ -119,6 +119,7 @@ pub(crate) fn prepare_environment(
     environment::install(scope).map_err(|_| "window")?;
     environment::nodes::install(scope).map_err(|_| "Node interfaces")?;
     environment::documents::install(scope).map_err(|_| "DOMImplementation")?;
+    environment::xml::install(scope).map_err(|_| "DOMParser")?;
     environment::custom::constructor(scope).map_err(|_| "HTMLElement")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 

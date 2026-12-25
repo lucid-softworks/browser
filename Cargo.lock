@@ -2018,6 +2018,7 @@ dependencies = [
  "layout",
  "lumen",
  "paint",
+ "quick-xml",
  "serde_json",
  "sha1",
  "sha2",
