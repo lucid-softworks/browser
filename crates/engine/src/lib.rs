@@ -3157,6 +3157,35 @@ mod tests {
     }
 
     #[test]
+    fn absolute_content_after_fixed_backdrop_paints_in_tree_order() {
+        for (name, wrapper, visible) in [
+            ("flex", "display:flex", true),
+            ("nested", "display:block", true),
+            ("context", "position:relative;z-index:-1", false),
+        ] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body {{margin:0}}
+                main {{position:relative}}
+                aside {{position:fixed;inset:0;background:red}}
+                section {{{wrapper}}}
+                a {{position:absolute;top:10px;left:10px;width:100px;height:70px;background:lime}}
+            </style><main><aside></aside><section><div><a id="feed" href="/feed"></a></div></section></main>
+            <script>void 0</script>"#
+            );
+            let mut e = load_rendered(&html, &format!("absolute_backdrop_{name}.html"), 150, 110);
+            assert_eq!(px_at(&e, 30, 40) == (0, 255, 0), visible, "{name}");
+            assert_eq!(e.link_at(30., 40.).is_some(), visible, "{name}");
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(30,40)?.id === 'feed'"),
+                visible.to_string(),
+                "{name}"
+            );
+            assert_eq!(px_at(&e, 120, 90), (255, 0, 0), "{name}");
+        }
+    }
+
+    #[test]
     fn absolute_controls_escape_only_intervening_overflow_clips() {
         for (name, wrapper, level, visible) in [
             ("static", "", "auto", true),
