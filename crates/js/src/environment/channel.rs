@@ -232,17 +232,5 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         ctx.member_set(obj, "port2", b)?;
         Ok(Undefined)
     })?;
-    hidden(ctx, &g, "MessageChannel", ctor)?;
-    methods(
-        ctx,
-        &g,
-        &[("__swClone", 1), ("__swExtractPorts", 1)],
-        |ctx, _, op, args| {
-            if op == "__swClone" {
-                clone::message(ctx, arg(args, 0).clone())
-            } else {
-                ports(ctx, arg(args, 0))
-            }
-        },
-    )
+    hidden(ctx, &g, "MessageChannel", ctor)
 }

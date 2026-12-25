@@ -474,13 +474,5 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let doc = ctx.member_get(&g, "document")?;
     let create = ctx.new_native_fn("createEvent", 1, Rc::new(create));
     api.builtin(ctx, &doc, "createEvent", create)?;
-    let state_fn = ctx.new_native_fn(
-        "__eventState",
-        1,
-        Rc::new(|ctx, _, args| {
-            let obj = arg(args, 0);
-            state(ctx, obj)?.storage(ctx)
-        }),
-    );
-    api.builtin(ctx, &g, "__eventState", state_fn)
+    Ok(())
 }

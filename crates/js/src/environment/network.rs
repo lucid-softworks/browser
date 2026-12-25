@@ -172,14 +172,16 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let f = ctx.new_native_fn(
         "fetch",
         2,
-        Rc::new(|ctx, _, args| {
-            let before = cookies::snapshot(ctx);
-            match fetch::start(ctx, args) {
-                Ok(p) => cookies::after_fetch(ctx, p, before),
-                Err(e) => promise(ctx, Err(e)),
-            }
-        }),
+        Rc::new(|ctx, _, args| fetch_request(ctx, args, true)),
     );
     hidden(ctx, &g, "fetch", f)?;
     xhr::install(ctx, &g)
+}
+
+pub(super) fn fetch_request(ctx: &mut Ctx, args: &[Value], intercept: bool) -> Js {
+    let before = cookies::snapshot(ctx);
+    match fetch::start(ctx, args, intercept) {
+        Ok(p) => cookies::after_fetch(ctx, p, before),
+        Err(e) => promise(ctx, Err(e)),
+    }
 }

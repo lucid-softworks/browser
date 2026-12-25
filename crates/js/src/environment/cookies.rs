@@ -66,7 +66,7 @@ pub(super) fn diff(ctx: &mut Ctx, store: Value, before: &Snapshot) -> Js<()> {
             } else {
                 [name, one, empty]
             };
-            let _ = call(ctx, "__deliverCookieChangeToWorkers", &args);
+            let _ = service::cookie_change(ctx, &args);
         }
     }
     Ok(())
@@ -306,10 +306,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         }),
     );
     ctx.define_accessor_value(&g, "cookieStore", Some(get), None, true);
-    let make = ctx.new_native_fn("", 0, Rc::new(|ctx, _, _| make(ctx, false)));
-    hidden(ctx, &g, "__makeWorkerCookieStore", make)?;
     let ctor = global(ctx, "ExtendableCookieChangeEvent")?;
-    hidden(ctx, &g, "__ExtendableCookieChangeEvent", ctor)?;
+    ctx.set_realm_value_for_host(&g, "service.cookieEvent", ctor);
     collections::reflect(
         ctx,
         "deleteProperty",

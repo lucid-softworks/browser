@@ -127,6 +127,7 @@ pub(crate) fn prepare_environment(
     environment::body::install(host.context()).map_err(|_| "fetch bodies")?;
     environment::cache::install(host.context()).map_err(|_| "CacheStorage")?;
     environment::network::install(host.context()).map_err(|_| "network")?;
+    environment::service::install(host.context()).map_err(|_| "service workers")?;
     environment::cookies::install(host.context()).map_err(|_| "cookie store")?;
     environment::channel::install(host.context()).map_err(|_| "worker channels")?;
     environment::animation::install(host.context()).map_err(|_| "animation")?;

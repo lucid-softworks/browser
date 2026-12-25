@@ -22,6 +22,7 @@ pub(super) mod observers;
 pub(super) mod performance;
 pub(super) mod points;
 pub(super) mod ranges;
+pub(super) mod service;
 pub(super) mod socket;
 mod viewport;
 type Js<T = Value> = Result<T, Value>;

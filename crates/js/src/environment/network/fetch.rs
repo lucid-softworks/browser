@@ -147,7 +147,7 @@ fn option(ctx: &mut Ctx, opts: &Value, input: &Value, k: &str, default: &str) ->
     }
     Ok(default.into())
 }
-pub(super) fn start(ctx: &mut Ctx, args: &[Value]) -> Js {
+pub(super) fn start(ctx: &mut Ctx, args: &[Value], intercept: bool) -> Js {
     let input = arg(args, 0);
     let mut opts = dictionary(ctx, arg(args, 1))?;
     let request = !matches!(body::state(ctx, input)?, Undefined);
@@ -168,20 +168,9 @@ pub(super) fn start(ctx: &mut Ctx, args: &[Value]) -> Js {
     if request && no_body && !matches!(ctx.member_get(&opts, "body")?, Null | Undefined) {
         return Err(ctx.make_error("TypeError", "GET and HEAD requests cannot have a body"));
     }
-    if let Ok(f) = global(ctx, "__swInterceptFetch") {
-        if f.is_callable() {
-            let res = ctx.invoke(
-                f,
-                Undefined,
-                &[
-                    Value::str(method.clone()),
-                    Value::str(url.clone()),
-                    opts.clone(),
-                ],
-            )?;
-            if res.boolean_value(ctx) {
-                return Ok(res);
-            }
+    if intercept {
+        if let Some(response) = service::intercept(ctx, &url, &opts)? {
+            return Ok(response);
         }
     }
     let signal = ctx.member_get(&opts, "signal")?;

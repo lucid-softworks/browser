@@ -42,6 +42,9 @@ struct Events(HashMap<usize, (WeakObject, Rc<Event>)>);
 #[derive(Default)]
 struct Clock(Cell<f64>);
 
+pub(crate) fn storage(ctx: &mut Ctx, obj: &Value) -> Js {
+    state(ctx, obj)?.storage(ctx)
+}
 fn state(ctx: &mut Ctx, obj: &Value) -> Js<Rc<Event>> {
     let addr = ctx.object_addr(obj);
     addr.and_then(|key| ctx.op_state().get::<Events>()?.0.get(&key))

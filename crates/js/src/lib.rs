@@ -7786,9 +7786,14 @@ mod tests {
             "#
             .to_string(),
         );
-        // The worker script (JSON-escaped into the envelope body): reply via event.source.postMessage.
-        let worker_body = "self.skipWaiting();\\nself.addEventListener('message', function (e) { e.source.postMessage('pong:' + e.data); });";
+        // Imported global lexicals persist only in the worker. The listener can
+        // use the imported binding without leaking page globals into the worker.
         let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            let worker_body = if u.ends_with("prefix.js") {
+                "const prefix = typeof document === 'undefined' && self === globalThis ? 'pong:' : 'wrong realm:';"
+            } else {
+                "importScripts('prefix.js'); self.skipWaiting(); self.addEventListener('message', function (e) { e.source.postMessage(prefix + e.data); });"
+            };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{worker_body}"}}"#
             ))
