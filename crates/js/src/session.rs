@@ -899,7 +899,10 @@ pub(crate) fn session_thread_main(
         engine.ctx().set_execution_control(execution.clone());
     }
     let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(move |u: &str| fetcher(u));
-    let registry = install_module_loader(&mut engine, modules, fetcher.clone(), &url);
+    // The script realm keeps the response URL, while relative imports use
+    // the document base just like the engine's initial module graph.
+    let module_base = document_base_url(&shared.borrow(), &url);
+    let registry = install_module_loader(&mut engine, modules, fetcher.clone(), &module_base);
     {
         let scope = engine.ctx();
         // Share one fetcher between the module loader and the JS `fetch()` primitive (as run_modules).

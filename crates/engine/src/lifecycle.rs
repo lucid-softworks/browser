@@ -482,6 +482,7 @@ impl Engine {
                     // alive so event handlers/timers keep working. Returns the initial snapshot.
                     let (session, mut snapshot, sess_console) = start_session(
                         final_doc,
+                        &meta.final_url,
                         &base,
                         initial_rects,
                         preview.map(|paint| || paint(self.render_owned())),
