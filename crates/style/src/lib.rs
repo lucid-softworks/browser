@@ -777,6 +777,26 @@ mod tests {
     }
 
     #[test]
+    fn class_dependencies_follow_nested_selectors_and_raw_attributes() {
+        let doc = html::parse("<main><div></div></main>");
+        let sheet = css::parse(
+            r#"
+            :is(.outer, :where(.parent)) > div:not(.inactive) { display:none }
+            .badge + span { color:red }
+            [class] { padding:1px }
+            [class*="dark" i] { color:white }
+        "#,
+        );
+        let (_, classes) = cascade_with_class_dependencies(&doc, &[sheet]);
+        assert!(classes.affected(None, ""));
+        for name in ["outer", "parent", "inactive", "badge", "theme-DARK"] {
+            assert!(classes.affected(Some("unused"), name), "{name}");
+            assert!(classes.affected(Some(name), "unused"), "{name}");
+        }
+        assert!(!classes.affected(Some("outer parent"), "parent observer outer"));
+    }
+
+    #[test]
     fn class_beats_type() {
         let sheet = css::parse("p { color: red } .c { color: green }");
         let doc = html::parse(r#"<html><body><p class="c">t</p></body></html>"#);

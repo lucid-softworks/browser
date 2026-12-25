@@ -10,7 +10,7 @@ pub fn cascade(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
 ) -> HashMap<dom::NodeId, ComputedStyle> {
-    cascade_document(doc, sheets, None).0
+    cascade_document(doc, sheets, None, None).0
 }
 
 /// Like [`cascade`], but `os_dark` is the OS appearance for this document (true = Dark), applied
@@ -22,7 +22,18 @@ pub fn cascade_with_root_scheme(
     sheets: &[css::Stylesheet],
     os_dark: bool,
 ) -> (HashMap<dom::NodeId, ComputedStyle>, bool) {
-    cascade_document(doc, sheets, Some(os_dark))
+    cascade_document(doc, sheets, Some(os_dark), None)
+}
+
+/// Compute styles and the class tests used to match this document. Keep
+/// these together so a later stylesheet change cannot reuse old dependencies.
+pub fn cascade_with_class_dependencies(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+) -> (HashMap<dom::NodeId, ComputedStyle>, ClassDependencies) {
+    let mut classes = ClassDependencies::default();
+    let styles = cascade_document(doc, sheets, None, Some(&mut classes)).0;
+    (styles, classes)
 }
 
 /// The shared cascade body. When `os_dark` is `Some`, update this thread's appearance first;
@@ -31,6 +42,7 @@ pub(crate) fn cascade_document(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
     os_dark: Option<bool>,
+    classes: Option<&mut ClassDependencies>,
 ) -> (HashMap<dom::NodeId, ComputedStyle>, bool) {
     if let Some(dark) = os_dark {
         set_color_scheme_dark(dark);
@@ -41,6 +53,18 @@ pub(crate) fn cascade_document(
     // node shares it instead of re-scanning (and re-parsing) all rules per element.
     let ua = user_agent_stylesheet();
     let index = SelectorIndex::build(&ua, sheets);
+    if let Some(classes) = classes {
+        for entry in index
+            .by_class
+            .values()
+            .chain(index.by_id.values())
+            .chain(index.by_type.values())
+            .flatten()
+            .chain(&index.universal)
+        {
+            classes.record(&entry.compiled.selector);
+        }
+    }
     // The root inherits from a fresh default style (now themed by the resolved scheme above).
     let initial = ComputedStyle::default();
     // Custom properties (`--name`) inherit; the root starts with an empty environment.
