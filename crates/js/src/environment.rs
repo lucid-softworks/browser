@@ -8,6 +8,7 @@ pub(super) mod focus;
 mod lifecycle;
 pub(super) mod location;
 pub(super) mod navigator;
+pub(super) mod performance;
 mod viewport;
 type Js<T = Value> = Result<T, Value>;
 fn arg(args: &[Value], i: usize) -> &Value {

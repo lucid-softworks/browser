@@ -2039,11 +2039,6 @@ fn prim_normalize_css_numbers(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     rv.set(js_str(scope, &normalized));
 }
 
-fn prim_monotonic_now(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let elapsed = host_state(scope).clock_origin.elapsed().as_secs_f64() * 1000.0;
-    rv.set(Value::Num(elapsed));
-}
-
 /// `__documentNamesVersion()` — see `HostState::document_names_version`.
 fn prim_document_names_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     rv.set(Value::Num(
@@ -2118,7 +2113,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__cachedNode", prim_cached_node);
     set_fn(scope, global, "__cacheNode", prim_cache_node);
     set_fn(scope, global, "__cachedNodeIds", prim_cached_node_ids);
-    set_fn(scope, global, "__monotonicNow", prim_monotonic_now);
     set_fn(scope, global, "__domVersion", prim_dom_version);
     set_fn(
         scope,

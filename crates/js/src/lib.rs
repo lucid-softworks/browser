@@ -91,7 +91,7 @@ struct MutationRec {
 struct HostState {
     // Only active links from the last author-sheet collection in this document.
     linked_css: RefCell<LinkedCss>,
-    clock_origin: std::time::Instant,
+    clock_origin: Cell<std::time::Instant>,
     doc: SharedDoc,
     attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
@@ -278,7 +278,7 @@ impl HostState {
             attribute_names: RefCell::new(HashMap::new()),
             node_wrappers: RefCell::new(HashMap::new()),
             pending_image_wrappers: RefCell::new(HashMap::new()),
-            clock_origin: std::time::Instant::now(),
+            clock_origin: Cell::new(std::time::Instant::now()),
             doc,
             console: RefCell::new(Vec::new()),
             fetcher,
@@ -6699,6 +6699,36 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn resource_observer_snapshots_buffered_and_live_batches() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const log = [];
+            __recordResourceTiming("first", "css");
+            const po = new PerformanceObserver(function(list, observer) {
+                const e = list.getEntries()[0];
+                log.push([this === po, observer === po, e.name,
+                    list.getEntriesByName(e.name, "resource").length,
+                    list.getEntriesByType("resource").length].join(","));
+                document.body.setAttribute("log", log.join("|"));
+            });
+            po.observe({type:"resource", buffered:true});
+            __recordResourceTiming("second", "css");
+            performance.clearResourceTimings();
+            log.push("sync");
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "log").as_deref(),
+            Some("sync|true,true,first,1,1|true,true,second,1,1")
+        );
     }
 
     #[test]

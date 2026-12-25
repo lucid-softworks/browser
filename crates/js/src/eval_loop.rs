@@ -119,6 +119,7 @@ pub(crate) fn prepare_environment(
     environment::install(scope).map_err(|_| "window")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
+    environment::performance::install(host.context()).map_err(|_| "performance")?;
     // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
     indexeddb::install(host.context()).map_err(|_| "IndexedDB")?;
     webcrypto::install(host.context()).map_err(|_| "Web Crypto")?;
@@ -146,13 +147,6 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
             .member_set(&global, name, Value::Num(num))
             .map_err(|_| "browser bootstrap: set metrics")?;
     }
-    scope
-        .member_set(
-            &global,
-            "__crossOriginIsolated",
-            Value::Bool(cross_origin_isolated()),
-        )
-        .map_err(|_| "browser bootstrap: set isolation")?;
     Ok(())
 }
 
@@ -160,13 +154,7 @@ pub(crate) fn bind_page(host: &mut impl BootstrapHost, url: &str) -> Result<(), 
     let scope = host.context();
     configure_page(scope, url)?;
     environment::location::bind_page(scope).map_err(|_| "location binding")?;
-    let global = scope.global_this();
-    let bind = scope
-        .member_get(&global, "__bindPage")
-        .map_err(|_| "page binding")?;
-    scope
-        .invoke(bind, Value::Undefined, &[])
-        .map_err(|_| "page binding")?;
+    environment::performance::bind_page(scope).map_err(|_| "page binding")?;
     // A prewarmed realm starts at about:blank. Open the origin bucket only
     // after the browser has synchronized location with the navigation.
     storage::install(scope).map_err(|_| "Web Storage")?;
