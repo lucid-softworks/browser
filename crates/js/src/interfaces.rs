@@ -83,6 +83,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let classes = Interfaces::new(ctx)?;
     classes.install(ctx, "HTMLElement", Some("Element"), false)?;
     wrappers::install_html(ctx, &classes)?;
+    collections::files::install(ctx)?;
     classes.install(ctx, "MathMLElement", Some("Element"), false)?;
     classes.install(ctx, "HTMLUnknownElement", Some("HTMLElement"), false)?;
     classes.install(ctx, "Window", Some("EventTarget"), false)?;

@@ -93,6 +93,7 @@ struct HostState {
     attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
+    file_lists: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Keep a detached image alive until its current request dispatches.
     pending_image_wrappers: RefCell<HashMap<dom::NodeId, Value>>,
@@ -278,6 +279,7 @@ impl HostState {
             linked_css: RefCell::default(),
             attribute_names: RefCell::new(HashMap::new()),
             template_pairs: RefCell::default(),
+            file_lists: RefCell::new(HashMap::new()),
             node_wrappers: RefCell::new(HashMap::new()),
             pending_image_wrappers: RefCell::new(HashMap::new()),
             clock_origin: Cell::new(std::time::Instant::now()),
@@ -2563,6 +2565,36 @@ mod tests {
             out[0].value.as_deref(),
             Some("user|pass|new%20user|p%40ss%20word|http://new%20user:p%40ss%20word@example.test/path|area|secret|mailto:name@example.test||")
         );
+    }
+
+    #[test]
+    fn file_inputs_expose_distinct_branded_lists_and_reset_on_type_change() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const a = document.createElement("input");
+            const b = document.createElement("input");
+            const checks = [a.files === null];
+            a.type = b.type = "file";
+            const list = a.files;
+            checks.push(list instanceof FileList, list.length === 0, list.item(0) === null,
+                list[0] === undefined, list === a.files, list !== b.files, [...list].length === 0);
+            b.files = list;
+            checks.push(b.files === list);
+            b.files = null;
+            checks.push(b.files === list);
+            a.type = "text";
+            a.type = "file";
+            checks.push(a.files !== list);
+            for (const f of [() => new FileList(), () => list.item(), () => a.files = [],
+                            () => FileList.prototype.item.call(document.links, 0)]) {
+                try { f(); checks.push(false) } catch (e) { checks.push(e instanceof TypeError) }
+            }
+            checks.join(",")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.unwrap(), ["true"; 15].join(","));
     }
 
     #[test]
