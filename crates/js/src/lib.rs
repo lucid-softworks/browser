@@ -3364,6 +3364,41 @@ mod tests {
     /// getLineDash mirrors setLineDash; lineDashOffset round-trips; getImageData returns the engine
     /// pixels pushed via set_canvas_pixels (the round-trip).
     #[test]
+    fn canvas_path2d_reuses_geometry_without_replacing_current_path() {
+        let src = r#"
+            const c = document.querySelector('canvas').getContext('2d');
+            c.rect(0, 0, 1, 1);
+            const p = new Path2D();
+            p.moveTo(1, 2); p.lineTo(3, 4); p.closePath();
+            const copy = new Path2D(p);
+            p.rect(5, 6, 7, 8);
+            const combined = new Path2D('M0 0 L2 1');
+            combined.addPath(copy, {e: 10});
+            c.translate(2, 3);
+            c.stroke(combined);
+            c.fill(copy);
+            c.clip(p);
+            c.fill();
+            JSON.stringify(__canvasLists());
+        "#;
+        let (_, out) = run_with_dom(
+            html::parse("<canvas></canvas>"),
+            vec![src.into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{out:?}");
+        let list = out[0].value.as_deref().unwrap();
+        for expected in [
+            r#""polylines":[[2,3,4,4],[13,5,15,7,13,5]]"#,
+            r#""polygons":[[3,5,5,7,3,5]]"#,
+            r#""polygons":[[0,0,1,0,1,1,0,1,0,0]]"#,
+            r#""clip":[3,5,11,12]"#,
+        ] {
+            assert!(list.contains(expected), "{list}");
+        }
+    }
+
+    #[test]
     fn canvas_line_dash_accessors() {
         let (mut doc, body) = doc_with_body("");
         doc.append_element(body, "canvas");

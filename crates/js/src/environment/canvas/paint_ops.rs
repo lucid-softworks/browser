@@ -323,7 +323,8 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[V
     };
     match op {
         "stroke" | "fill" => {
-            let lines = data.borrow_mut().path.snapshot();
+            let lines = path2d::transformed(ctx, arg(args, 0), s.m)
+                .unwrap_or_else(|| data.borrow_mut().path.snapshot());
             if lines.is_empty() {
                 return Ok(Undefined);
             }
