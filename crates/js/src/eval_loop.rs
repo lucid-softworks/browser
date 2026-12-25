@@ -104,6 +104,7 @@ pub(crate) fn bind_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> 
     configure_page(scope, url)?;
     environment::location::bind_page(scope).map_err(|_| "location binding")?;
     environment::performance::bind_page(scope).map_err(|_| "page binding")?;
+    environment::locks::install(scope).map_err(|_| "Web Locks")?;
     // A prewarmed realm starts at about:blank. Open the origin bucket only
     // after the browser has synchronized location with the navigation.
     storage::install(scope).map_err(|_| "Web Storage")?;

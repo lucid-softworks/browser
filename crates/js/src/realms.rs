@@ -18,6 +18,7 @@ impl Realm {
     /// Discard browsing/worker activity, then let GC reclaim the realm once escaped
     /// functions and DOM wrappers no longer reference it.
     pub fn retire(self, scope: &mut Ctx) {
+        crate::environment::locks::retire(scope, &self.global);
         crate::iframe::retire_children(scope, &self.global);
         crate::worker::retire_children(scope, &self.global);
         crate::environment::service::retire_children(scope, &self.global);

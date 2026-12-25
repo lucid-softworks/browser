@@ -22,6 +22,7 @@ pub(super) mod frames;
 pub(super) mod headers;
 pub(crate) mod lifecycle;
 pub(super) mod location;
+pub(super) mod locks;
 pub(super) mod media;
 pub(super) mod navigator;
 pub(super) mod network;
