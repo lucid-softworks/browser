@@ -152,12 +152,20 @@ pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()
     }
     Ok(())
 }
-fn legacy(ctx: &mut Ctx, key: &str) -> Js {
+pub(crate) fn shadow_sheets(ctx: &mut Ctx, id: NodeId) -> Js {
+    let resolver = ctx.new_native_fn(
+        "styleSheets",
+        0,
+        Rc::new(move |ctx, _, _| legacy(ctx, "styleSheets", id)),
+    );
+    make(ctx, "StyleSheetList", false, &[resolver, Bool(true)])
+}
+fn legacy(ctx: &mut Ctx, key: &str, root: NodeId) -> Js {
     let state = host_state(ctx);
     let mut ids = vec![];
     {
         let doc = state.doc.borrow();
-        let mut stack = vec![doc.root()];
+        let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             let node = doc.get(id);
             stack.extend(node.children.iter().rev().copied());
@@ -189,7 +197,7 @@ fn legacy(ctx: &mut Ctx, key: &str) -> Js {
             }
         }
     }
-    let ids = scoped(ctx, NodeId(0), ids)?;
+    let ids = scoped(ctx, root, ids)?;
     if key != "styleSheets" {
         return Ok(primitives::js_id_array(ctx, &ids));
     }
@@ -355,7 +363,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     ] {
         let key = if name == "plugins" { "embeds" } else { name };
         if name != "plugins" {
-            let resolver = ctx.new_native_fn(key, 0, Rc::new(move |ctx, _, _| legacy(ctx, key)));
+            let resolver = ctx.new_native_fn(
+                key,
+                0,
+                Rc::new(move |ctx, _, _| legacy(ctx, key, NodeId(0))),
+            );
             let list = if name == "styleSheets" {
                 make(ctx, "StyleSheetList", false, &[resolver, Bool(true)])?
             } else {

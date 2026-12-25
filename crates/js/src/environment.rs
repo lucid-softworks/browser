@@ -11,11 +11,14 @@ pub(super) mod canvas;
 pub(super) mod channel;
 pub(super) mod clone;
 pub(super) mod cookies;
+pub(crate) mod cssom;
 pub(super) mod custom;
+pub(super) mod dataset;
 pub(super) mod documents;
 pub(super) mod elements;
 pub(super) mod focus;
 pub(super) mod form;
+pub(super) mod frames;
 pub(super) mod headers;
 mod lifecycle;
 pub(super) mod location;
@@ -29,10 +32,12 @@ pub(super) mod points;
 pub(super) mod ranges;
 pub(super) mod scroll;
 pub(super) mod service;
+pub(super) mod shadow;
 pub(super) mod socket;
 pub(super) mod streams;
 pub(super) mod template;
 mod viewport;
+pub(super) mod xml;
 type Js<T = Value> = Result<T, Value>;
 // A native method can be called through another window's proxy. Route
 // host-side effects to the method's own realm just like DOM primitives.

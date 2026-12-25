@@ -1,0 +1,267 @@
+//! CSSOM selector serialization. Namespace bindings are local to a stylesheet.
+use super::{syntax::*, tables::*};
+use std::collections::HashMap;
+#[derive(Default)]
+pub(super) struct Namespaces {
+    pub default: Option<String>,
+    pub prefixes: HashMap<String, String>,
+}
+pub(super) fn namespace(s: &str) -> (&str, &str) {
+    let s = s.trim();
+    let (prefix, uri) = if words(s).len() > 1 {
+        s.split_once(char::is_whitespace).unwrap_or(("", s))
+    } else {
+        ("", s)
+    };
+    let uri = uri.trim();
+    let uri = uri
+        .strip_prefix("url(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(uri)
+        .trim();
+    (prefix, quoted(uri).unwrap_or(uri))
+}
+fn ident(s: &str) -> Option<&str> {
+    let mut end = 0;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if c == '\\' {
+            let (j, ch) = it.next()?;
+            end = j + ch.len_utf8();
+            if ch.is_ascii_hexdigit() {
+                for _ in 1..6 {
+                    let Some((j, _)) = it.next_if(|(_, c)| c.is_ascii_hexdigit()) else {
+                        break;
+                    };
+                    end = j + 1;
+                }
+                if let Some((j, c)) = it.next_if(|(_, c)| c.is_whitespace()) {
+                    end = j + c.len_utf8()
+                }
+            }
+        } else if !c.is_ascii()
+            || matches!(c, '_' | '-')
+            || c.is_ascii_alphabetic()
+            || i > 0 && c.is_ascii_digit()
+        {
+            end = i + c.len_utf8()
+        } else {
+            break;
+        }
+    }
+    let id = &s[..end];
+    (!matches!(id, "" | "-")).then_some(id)
+}
+fn nth(s: &str) -> Option<String> {
+    let s = s
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match s.as_str() {
+        "even" => return Some("2n".into()),
+        "odd" => return Some("2n+1".into()),
+        _ => {}
+    }
+    let Some((a, b)) = s.split_once('n') else {
+        return Some(s.parse::<i64>().ok()?.to_string());
+    };
+    let a = match a {
+        "" | "+" => 1,
+        "-" => -1,
+        _ => a.parse::<i64>().ok()?,
+    };
+    let b = if b.is_empty() {
+        0
+    } else if b.starts_with(['+', '-']) {
+        b.parse::<i64>().ok()?
+    } else {
+        return None;
+    };
+    let mut out = match a {
+        0 => return Some(b.to_string()),
+        1 => "n".into(),
+        -1 => "-n".into(),
+        _ => format!("{a}n"),
+    };
+    if b != 0 {
+        out.push_str(&format!("{b:+}"))
+    }
+    Some(out)
+}
+fn attribute(s: &str) -> Option<String> {
+    let mut name = s.trim();
+    let mut tail = String::new();
+    if let Some(i) = find(name, '=') {
+        let mut value = name[i + 1..].trim();
+        name = name[..i].trim_end();
+        if name.ends_with(['~', '|', '^', '$', '*']) {
+            tail.push(name.chars().last()?);
+            name = &name[..name.len() - 1];
+        }
+        tail.push('=');
+        let mut flag = None;
+        if let Some((v, f)) = value.rsplit_once(char::is_whitespace) {
+            if matches!(f, "i" | "I" | "s" | "S") {
+                flag = Some(f);
+                value = v.trim_end()
+            }
+        }
+        if let Some(v) = quoted(value).filter(|v| v.len() + 2 == value.len()) {
+            tail.push_str(&quote(&unescape(v)))
+        } else if ident(value) == Some(value) || numeric(value).is_some() {
+            tail.push_str(&quote(value))
+        } else {
+            return None;
+        }
+        if let Some(f) = flag {
+            tail.push(' ');
+            tail.push_str(&f.to_ascii_lowercase())
+        }
+    }
+    let (pre, local) = name.split_once('|').unwrap_or(("", name));
+    if local.is_empty() || local.contains('|') || local.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut out = String::new();
+    if !pre.is_empty() {
+        if pre != "*" && ident(pre) != Some(pre) {
+            return None;
+        }
+        out.push_str(pre);
+        out.push('|');
+    }
+    out.push_str(&escape(&unescape(local)));
+    out.push_str(&tail);
+    Some(out)
+}
+fn part(s: &str) -> Option<&str> {
+    if s.starts_with('*') {
+        Some("*")
+    } else {
+        ident(s)
+    }
+}
+impl Namespaces {
+    pub fn normalize(&self, s: &str) -> Option<String> {
+        self.list(s, 0)
+    }
+    fn list(&self, s: &str, depth: usize) -> Option<String> {
+        if depth > 48 {
+            return None;
+        }
+        Some(
+            split(s, |c| c == ',')
+                .into_iter()
+                .map(|sel| self.complex(sel, depth))
+                .collect::<Option<Vec<_>>>()?
+                .join(", "),
+        )
+    }
+    fn complex(&self, mut s: &str, depth: usize) -> Option<String> {
+        let mut out = String::new();
+        while let Some(c) = s.chars().next() {
+            if c.is_whitespace() {
+                s = s.trim_start();
+                if !s.starts_with(['>', '+', '~']) {
+                    out.push(' ')
+                }
+                continue;
+            }
+            if matches!(c, '>' | '+' | '~') {
+                if out.is_empty() || out.ends_with(' ') {
+                    return None;
+                }
+                out.push(' ');
+                out.push(c);
+                out.push(' ');
+                s = s[1..].trim_start();
+                continue;
+            }
+            match c {
+                '.' | '#' => {
+                    let name = ident(&s[1..])?;
+                    out.push(c);
+                    out.push_str(name);
+                    s = &s[1 + name.len()..];
+                }
+                '[' => {
+                    let raw = &s[1..];
+                    let i = find(raw, ']')?;
+                    out.push('[');
+                    out.push_str(&attribute(&raw[..i])?);
+                    out.push(']');
+                    s = &raw[i + 1..];
+                }
+                ':' => {
+                    let double = s.starts_with("::");
+                    s = &s[if double { 2 } else { 1 }..];
+                    let name = ident(s)?.to_ascii_lowercase();
+                    s = &s[name.len()..];
+                    let arg = if let Some(raw) = s.strip_prefix('(') {
+                        let i = find(raw, ')')?;
+                        s = &raw[i + 1..];
+                        raw[..i].trim()
+                    } else {
+                        ""
+                    };
+                    if PSEUDO_ELEMENTS.contains(&name.as_str()) && arg.is_empty() {
+                        out.push_str("::");
+                        out.push_str(&name);
+                        continue;
+                    }
+                    if double || !PSEUDO_CLASSES.contains(&name.as_str()) {
+                        return None;
+                    }
+                    out.push(':');
+                    out.push_str(&name);
+                    let arg = match name.as_str() {
+                        "not" | "is" | "where" | "has" => self.list(arg, depth + 1)?,
+                        n if n.starts_with("nth-") => nth(arg)?,
+                        _ => arg.to_string(),
+                    };
+                    if !arg.is_empty() {
+                        out.push('(');
+                        out.push_str(&arg);
+                        out.push(')')
+                    }
+                }
+                _ => {
+                    let first = if c == '|' { "" } else { part(s)? };
+                    s = &s[first.len()..];
+                    let (prefix, local) = if let Some(rest) = s.strip_prefix('|') {
+                        let local = part(rest)?;
+                        s = &rest[local.len()..];
+                        let pre = match first {
+                            "" => "|".to_owned(),
+                            "*" if self.default.is_none() => String::new(),
+                            "*" => "*|".into(),
+                            p if Some(self.prefixes.get(p)?) == self.default.as_ref() => {
+                                String::new()
+                            }
+                            p => format!("{p}|"),
+                        };
+                        (pre, local)
+                    } else {
+                        (String::new(), first)
+                    };
+                    out.push_str(&prefix);
+                    if local != "*" || !prefix.is_empty() || !s.starts_with(['.', '#', '[', ':']) {
+                        out.push_str(local)
+                    }
+                }
+            }
+        }
+        (!out.is_empty() && !out.ends_with(' ')).then_some(out)
+    }
+}
+#[test]
+fn serialize() {
+    let ns = Namespaces::default();
+    assert_eq!(
+        ns.normalize("*.a > [lang=en I]:is(:nth-child(odd), .b)")
+            .as_deref(),
+        Some(".a > [lang=\"en\" i]:is(:nth-child(2n+1), .b)")
+    );
+    assert!(ns.normalize("unknown|div").is_none());
+    assert!(ns.normalize(".a >").is_none());
+}

@@ -550,7 +550,14 @@ fn build_browsing_context(
     } else {
         html::parse(&html_src)
     };
-    let scripts = collect_scripts(&doc, &frame_url);
+    // An inline srcdoc inherits its embedder's base URL. Keep the frame's
+    // own location separate from the URL used to resolve script references.
+    let script_base = if srcdoc.is_some() {
+        page_url.clone()
+    } else {
+        frame_url.clone()
+    };
+    let scripts = collect_scripts(&doc, &script_base);
 
     let (fetch_tx, fetch_rx) = std::sync::mpsc::channel();
     let (ws_tx, ws_evt_rx) = std::sync::mpsc::channel();
@@ -659,7 +666,7 @@ fn build_browsing_context(
         {
             return false;
         }
-        ctx.set_import_base_for_host(&frame_url);
+        ctx.set_import_base_for_host(&script_base);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {
                 let Some(body) = request_fetcher("GET", &source, b"", "{}")
@@ -669,12 +676,10 @@ fn build_browsing_context(
                 };
                 (source, body)
             } else {
-                (format!("{frame_url}#inline-module-{index}"), source)
+                (format!("{script_base}#inline-module-{index}"), source)
             };
             if module {
-                if let Err(error) =
-                    ctx.eval_module_for_host(&crate::modules::prepare_module_source(&body), &key)
-                {
+                if let Err(error) = ctx.eval_module_for_host(&body, &key) {
                     let message = error.to_rust_string_lossy(ctx);
                     host_state(ctx)
                         .console

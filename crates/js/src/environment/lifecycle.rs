@@ -216,16 +216,6 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     hidden(ctx, g, "__fireLifecycleEvents", f)?;
     let f = ctx.new_native_fn("postMessage", 3, Rc::new(post));
     hidden(ctx, g, "postMessage", f)?;
-    let f = ctx.new_native_fn(
-        "fireOn",
-        2,
-        Rc::new(|ctx, _, args| {
-            let kind = ctx.coerce_string(arg(args, 1))?;
-            fire(ctx, arg(args, 0), &kind);
-            Ok(Undefined)
-        }),
-    );
-    hidden(ctx, g, "__fireOn", f)?;
     let get = ctx.new_native_fn(
         "get cookie",
         0,

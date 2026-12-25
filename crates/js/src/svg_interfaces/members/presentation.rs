@@ -164,40 +164,31 @@ fn font_size(ctx: &mut Ctx, el: &Value) -> f64 {
 }
 fn length(ctx: &mut Ctx, el: &Value, raw: &str, nonnegative: bool) -> Js<String> {
     let g = ctx.global_this();
-    let calc = ctx.member_get(&g, "__calc")?;
-    if !calc.boolean_value(ctx) {
-        return Ok(if raw.ends_with('%') {
-            raw.into()
-        } else {
-            format!("{}px", geometry::length(raw).0)
-        });
-    }
+    use crate::environment::cssom::calc::{compute, Metrics};
     let doc = ctx.member_get(el, "ownerDocument")?;
     let root = ctx.member_get(&doc, "documentElement")?;
-    let options = ctx.new_object_with_proto(&Null);
-    for (key, v) in [
-        ("fs", Num(font_size(ctx, el))),
-        ("rfs", Num(font_size(ctx, &root))),
-        ("vw", ctx.member_get(&g, "innerWidth")?),
-        ("vh", ctx.member_get(&g, "innerHeight")?),
-    ] {
-        ctx.member_set(&options, key, v)?;
-    }
-    let expr = if raw.starts_with("calc(") {
-        Value::str(raw)
-    } else {
-        Value::str(format!("calc({raw})"))
+    let metrics = Metrics {
+        fs: font_size(ctx, el),
+        rfs: font_size(ctx, &root),
+        vw: ctx
+            .member_get(&g, "innerWidth")?
+            .as_num_opt()
+            .unwrap_or_default(),
+        vh: ctx
+            .member_get(&g, "innerHeight")?
+            .as_num_opt()
+            .unwrap_or_default(),
     };
-    let Value::Str(s) = invoke(ctx, &calc, "compute", &[expr, options])? else {
+    let Some(s) = compute(raw, metrics) else {
         return Ok(raw.into());
     };
     Ok(if nonnegative && s.starts_with('-') && s.ends_with("px") {
         "0px".into()
     } else {
-        s.to_string()
+        s
     })
 }
-fn paint_order(v: &str) -> String {
+pub(crate) fn paint_order(v: &str) -> String {
     let default = ["fill", "stroke", "markers"];
     let mut full = vec![];
     for t in v.split_whitespace() {

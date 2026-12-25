@@ -222,7 +222,7 @@ impl Interfaces {
         parent: Option<&Value>,
         illegal: bool,
     ) -> Result<Value, Value> {
-        // Some base interfaces already carry methods installed by browser_env.
+        // Some base interfaces already carry methods installed by earlier native bindings.
         // Keep their prototype objects so previously created wrappers stay valid.
         let existing = ctx.member_get(&self.global, name)?;
         let proto = if existing.is_callable() {
@@ -592,60 +592,39 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     hidden(ctx, global, "__canonNode", canon)?;
     let cached = ctx.member_get(global, "__cachedNode")?;
     hidden(ctx, global, "__nodeById", cached)?;
-    let install = ctx.new_native_fn(
-        "__installHtmlInterfaces",
-        1,
-        Rc::new(|ctx, _, args| {
-            let interfaces = Interfaces::new(ctx)?;
-            for name in HTML_INTERFACES {
-                interfaces.install(ctx, name, Some("HTMLElement"), false)?;
-            }
-            let element = ctx.member_get(&interfaces.global, "Element")?;
-            let proto = ctx.member_get(&element, "prototype")?;
-            aria::install(ctx, &proto);
-            collections::queries::install_methods(ctx, &proto, 1)?;
-            let frag = ctx.member_get(&interfaces.global, "DocumentFragment")?;
-            let frag = ctx.member_get(&frag, "prototype")?;
-            collections::queries::install_methods(ctx, &frag, 11)?;
-            mutations::install(ctx)?;
-            environment::focus::install(ctx, &proto)?;
-            environment::canvas::install(ctx)?;
-            environment::activation::forms::install(ctx)?;
-            let Some(tables) = args.first() else {
-                return Err(ctx.make_error("TypeError", "Missing DOM methods"));
-            };
-            creation::install_attributes(ctx, &proto, &interfaces)?;
-            install_metrics(ctx, &proto)?;
-            environment::scroll::install(ctx, &proto)?;
-            node_properties::install(ctx, &proto, true);
-            install_string_reflections(ctx, &interfaces.global)?;
-            let lazy = ctx.member_get(tables, "lazyProperties")?;
-            for name in ["__styleObj", "dataset"] {
-                let descriptor = ctx.member_get(&lazy, name)?;
-                let get = ctx.member_get(&descriptor, "get")?;
-                let set = ctx.member_get(&descriptor, "set")?;
-                ctx.define_accessor_value(
-                    &proto,
-                    name,
-                    Some(get),
-                    set.is_callable().then_some(set),
-                    false,
-                );
-            }
-            environment::elements::install(ctx)?;
-            // Build global reflection descriptors once. Only the HTMLOrSVGElement
-            // mixin belongs on the common Element prototype.
-            let html = ctx.member_get(&interfaces.global, "HTMLElement")?;
-            let html_proto = ctx.member_get(&html, "prototype")?;
-            reflection::globals(ctx, &proto, &html_proto)?;
-            let node = ctx.member_get(&interfaces.global, "Node")?;
-            let proto = ctx.member_get(&node, "prototype")?;
-            events::handlers::install_node(ctx, &proto)?;
-            Ok(Value::Undefined)
-        }),
-    );
-    ctx.member_set(global, "__installHtmlInterfaces", install)?;
-    interfaces::install(ctx, global)
+    Ok(())
+}
+
+pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(), Value> {
+    for name in HTML_INTERFACES {
+        interfaces.install(ctx, name, Some("HTMLElement"), false)?;
+    }
+    let element = ctx.member_get(&interfaces.global, "Element")?;
+    let proto = ctx.member_get(&element, "prototype")?;
+    aria::install(ctx, &proto);
+    collections::queries::install_methods(ctx, &proto, 1)?;
+    let frag = ctx.member_get(&interfaces.global, "DocumentFragment")?;
+    let frag = ctx.member_get(&frag, "prototype")?;
+    collections::queries::install_methods(ctx, &frag, 11)?;
+    mutations::install(ctx)?;
+    environment::focus::install(ctx, &proto)?;
+    environment::canvas::install(ctx)?;
+    environment::activation::forms::install(ctx)?;
+    creation::install_attributes(ctx, &proto, interfaces)?;
+    install_metrics(ctx, &proto)?;
+    environment::scroll::install(ctx, &proto)?;
+    node_properties::install(ctx, &proto, true);
+    install_string_reflections(ctx, &interfaces.global)?;
+    environment::dataset::install(ctx, &proto);
+    environment::elements::install(ctx)?;
+    // Build global reflection descriptors once. Only the HTMLOrSVGElement
+    // mixin belongs on the common Element prototype.
+    let html = ctx.member_get(&interfaces.global, "HTMLElement")?;
+    let html_proto = ctx.member_get(&html, "prototype")?;
+    reflection::globals(ctx, &proto, &html_proto)?;
+    let node = ctx.member_get(&interfaces.global, "Node")?;
+    let proto = ctx.member_get(&node, "prototype")?;
+    events::handlers::install_node(ctx, &proto)
 }
 
 fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {

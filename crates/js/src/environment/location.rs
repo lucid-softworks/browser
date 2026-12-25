@@ -44,6 +44,23 @@ fn resolve(ctx: &mut Ctx, value: &Value) -> Js<Option<Url>> {
     let base = main_location(ctx).get(ctx, "href");
     url::parse(ctx, &[s, base], true)
 }
+/// Traverse the current realm without exposing a page-callable host command.
+pub(crate) fn traverse_fragment(ctx: &mut Ctx, target: &str) -> Js {
+    let _host = enter_host(ctx);
+    let location = main_location(ctx);
+    let old = location.href();
+    let value = js_str(ctx, target);
+    let Some(url) = resolve(ctx, &value)? else {
+        return Ok(Bool(false));
+    };
+    let href = url.href();
+    if !fragment_change(&old, &href) {
+        return Ok(Bool(false));
+    }
+    location.current.replace(Some(url));
+    notify(ctx, &old, &href)?;
+    Ok(Bool(true))
+}
 fn update_doc(ctx: &mut Ctx, doc: &Value, href: &str) -> Js<()> {
     let href = js_str(ctx, href);
     ctx.member_set(doc, "URL", href.clone())?;
@@ -75,14 +92,6 @@ impl Location {
             return Ok(Undefined);
         }
         let fragment = fragment_change(&old, &href);
-        if op == "__traverseFragmentHistory" {
-            if !fragment {
-                return Ok(Bool(false));
-            }
-            self.current.replace(Some(u));
-            notify(ctx, &old, &href)?;
-            return Ok(Bool(true));
-        }
         if op == "hash" && old == href {
             return Ok(Undefined);
         }
@@ -117,7 +126,6 @@ impl Location {
         };
         match url {
             Some(u) => self.commit(ctx, u, op),
-            None if op == "__traverseFragmentHistory" => Ok(Bool(false)),
             None => Ok(Undefined),
         }
     }
@@ -270,12 +278,6 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     ctx.define_accessor_value(g, "origin", Some(get), None, true);
     let get = ctx.new_native_fn("get baseURI", 0, Rc::new(base_uri));
     ctx.define_accessor_value(&doc, "baseURI", Some(get), None, true);
-    let f = ctx.new_native_fn(
-        "__traverseFragmentHistory",
-        1,
-        Rc::new(|ctx, _, args| main_location(ctx).action(ctx, "__traverseFragmentHistory", args)),
-    );
-    hidden(ctx, g, "__traverseFragmentHistory", f)?;
     let f = ctx.new_native_fn(
         "open",
         1,

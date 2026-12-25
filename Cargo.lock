@@ -2018,6 +2018,7 @@ dependencies = [
  "layout",
  "lumen",
  "paint",
+ "quick-xml",
  "serde_json",
  "sha1",
  "sha2",
@@ -2331,8 +2332,8 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.1.13"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.13#7fa28ef315b38ed898c56a157643cc5b7dce6fff"
+version = "0.1.14"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.14#d1ba96d52e577111a36c9e5c2521a0284220de00"
 
 [[package]]
 name = "maybe-rayon"

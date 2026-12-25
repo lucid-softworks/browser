@@ -170,13 +170,5 @@ pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
         Ok(Undefined)
     })?;
     wrappers::hidden(ctx, &g, "EventTarget", target_ctor)?;
-    let setup = ctx.new_native_fn(
-        "__installEventTarget",
-        1,
-        Rc::new(|ctx, _, args| {
-            target(ctx, arg(args, 0))?;
-            Ok(Undefined)
-        }),
-    );
-    wrappers::hidden(ctx, &g, "__installEventTarget", setup)
+    Ok(())
 }

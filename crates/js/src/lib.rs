@@ -979,6 +979,38 @@ mod tests {
     }
 
     #[test]
+    fn shadow_sheets_stay_live_and_validate_adoption_atomically() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const host = document.body.appendChild(document.createElement("div"));
+            const root = host.attachShadow({mode:"open"});
+            const list = root.styleSheets;
+            const style = root.appendChild(document.createElement("style"));
+            const s = new CSSStyleSheet();
+            s.replaceSync(":host(.on) { color: red; }");
+            root.adoptedStyleSheets.push(s);
+            let error;
+            try { root.adoptedStyleSheets.push(s, {}); } catch (e) { error = e.name; }
+            const mirror = document.querySelector("style[data-adopted-stylesheets]");
+            const result = [root.adoptedStyleSheets.length, error, list.item(0) === style.sheet,
+                document.styleSheets.length, mirror.textContent.includes('"].on')];
+            s.replaceSync(".x { color: blue; }");
+            result.push(mirror.textContent.includes("blue"));
+            root.adoptedStyleSheets.pop();
+            style.remove();
+            result.push(list.length, mirror.textContent === "");
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("1|NotAllowedError|true|0|true|true|0|true")
+        );
+    }
+
+    #[test]
     fn selectors_do_not_cross_shadow_roots() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(
@@ -1374,6 +1406,39 @@ mod tests {
             out[0].value.as_deref(),
             Some("notlive:true|body:hi|title:T|leak:null")
         );
+    }
+
+    #[test]
+    fn dom_parser_roundtrips_namespaces_and_mixed_content() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(doc,vec![r#"
+            const p = new DOMParser();
+            const xml = '<r xmlns="urn:r" xmlns:x="urn:x" x:Key="a&amp;b"><Child xmlns="">a&lt;b<![CDATA[c&d]]><!--ok--></Child></r>';
+            const d = p.parseFromString(xml, "application/xml");
+            const root = d.documentElement;
+            [root.getAttributeNS("urn:x", "Key"), root.firstChild.namespaceURI === null,
+             root.firstChild.ownerDocument === d, new XMLSerializer().serializeToString(d)].join("|")
+        "#.into()],"https://example.com/");
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                r#"a&b|true|true|<r xmlns="urn:r" xmlns:x="urn:x" x:Key="a&amp;b"><Child xmlns="">a&lt;b<![CDATA[c&d]]><!--ok--></Child></r>"#
+            )
+        );
+    }
+
+    #[test]
+    fn xml_serializer_rejects_cyclic_child_lists() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const fragment = document.createDocumentFragment();
+            Object.defineProperty(fragment, "childNodes", {value: [fragment]});
+            try { new XMLSerializer().serializeToString(fragment) } catch(e) { e.name }
+        "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("TypeError"), "{out:?}");
     }
 
     #[test]
@@ -7491,11 +7556,86 @@ mod tests {
             console.iter().any(|l| l == &entry),
             "import.meta.url should be {entry}, console was {console:?}"
         );
-        // resolve() builds the URL relative to the module's own URL (the exact dot-normalization
-        // depends on the environment's `URL` shim; what matters is the base is the module URL).
         assert!(
-            console.iter().any(|l| l.starts_with("https://x/sub/") && l.ends_with("other.css")),
-            "import.meta.resolve should resolve relative to the module URL, console was {console:?}"
+            console.iter().any(|l| l == "https://x/sub/other.css"),
+            "{console:?}"
+        );
+    }
+
+    #[test]
+    fn import_meta_resolver_captures_the_dependency_url_and_uses_native_url_parsing() {
+        let entry = "https://x/main.js".to_owned();
+        let modules = HashMap::from([
+            (
+                entry.clone(),
+                r#"#!/usr/bin/env js
+                import { resolve } from "./sub/dep.js";
+                globalThis.URL = null;
+                console.log(resolve("./a b"));
+                console.log(import.meta.resolve("./a"));
+                try { resolve("http://[") } catch (e) { console.log(e.name) }
+                import("./later/async.js").then(m => console.log(m.url));
+            "#
+                .to_owned(),
+            ),
+            (
+                "https://x/sub/dep.js".into(),
+                r#"export const resolve = import.meta.resolve;
+                import.meta.url = "https://changed.invalid/";"#
+                    .into(),
+            ),
+            (
+                "https://x/later/async.js".into(),
+                r#"export const url = import.meta.resolve("./dynamic");"#.into(),
+            ),
+        ]);
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            all_console(&out),
+            [
+                "https://x/sub/a%20b",
+                "https://x/a",
+                "TypeError",
+                "https://x/later/dynamic"
+            ]
+        );
+    }
+
+    #[test]
+    fn import_meta_preserves_module_source_lines() {
+        let entry = "https://x/bad.js".to_owned();
+        let modules = HashMap::from([(
+            entry.clone(),
+            "const x = import.meta.url;\nconst y = ;".to_owned(),
+        )]);
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        assert!(
+            out.iter().any(|o| o
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("SyntaxError: https://x/bad.js:2:"))),
+            "{out:?}"
         );
     }
 
@@ -8282,6 +8422,46 @@ mod tests {
     }
 
     #[test]
+    fn blank_frame_adoption_moves_the_original_wrapper() {
+        let page = html::parse(r#"<body><iframe src="about:blank"></iframe></body>"#);
+        let script = r#"
+            const doc = frames[0].document;
+            [false, true].every(attached => {
+                const node = doc.createElement("div");
+                if (attached) doc.body.appendChild(node);
+                if (node.ownerDocument !== doc) return false;
+                document.body.appendChild(node);
+                return node.ownerDocument === document && node === document.body.lastChild &&
+                    node.parentNode === document.body && !doc.body.contains(node);
+            })
+        "#;
+        let (_, results) = run_with_dom(page, vec![script.to_owned()], "https://example.test/");
+        assert_eq!(results[0].value.as_deref(), Some("true"), "{results:?}");
+    }
+
+    #[test]
+    fn blank_frame_nodes_throw_in_their_own_realm() {
+        let page = html::parse(r#"<body><iframe src="about:blank"></iframe></body>"#);
+        let script = r#"
+            const f = document.querySelector("iframe");
+            const win = frames[0], doc = win.document;
+            const results = [doc === f.contentDocument, doc.defaultView === win, win.DOMException !== DOMException];
+            for (const create of ["createElement", "createTextNode", "createComment"]) {
+                const node = doc[create]("test");
+                doc.body.appendChild(node);
+                results.push(node.ownerDocument === doc);
+                try { node.removeChild(doc) }
+                catch (e) { results.push(e.name, e.constructor === win.DOMException) }
+            }
+            results.join("|")
+        "#;
+        let (_, results) = run_with_dom(page, vec![script.to_owned()], "https://example.test/");
+        let out = &results[0];
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true|true|true|true|NotFoundError|true|true|NotFoundError|true|true|NotFoundError|true"));
+    }
+
+    #[test]
     fn srcless_iframe_has_window_and_location_throws_on_invalid() {
         // A srcless <iframe> still has an about:blank browsing context: contentWindow exposes the
         // frame realm's globals (e.g. DOMException), and assigning contentWindow.location an invalid
@@ -8855,7 +9035,7 @@ mod tests {
             var fixtures = [];
             for (var i = 0; i < 2; i++) {
                 var frame = document.createElement('iframe');
-                frame.srcdoc = '<body><script type="module">import {count} from "https://example.test/counter.mjs"; document.body.setAttribute("data-count", count);</script></body>';
+                frame.srcdoc = '<body><script type="module">import {count} from "https://example.test/counter.mjs"; document.body.setAttribute("data-count", count + ":" + import.meta.resolve("./a"));</script></body>';
                 document.body.appendChild(frame);
                 fixtures.push(frame);
             }
@@ -8880,7 +9060,7 @@ mod tests {
         };
         assert_eq!(
             element.attrs.get("data-result").map(String::as_str),
-            Some("1:1,1:1:undefined")
+            Some("1:1:https://example.test/a,1:1:https://example.test/a:undefined")
         );
     }
 
@@ -10010,7 +10190,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_bootstrap_preserves_svg_interfaces_and_body_load_handlers() {
+    fn native_setup_preserves_svg_interfaces_and_body_load_handlers() {
         let doc =
             html::parse(r#"<title>before</title><body onload="document.title='loaded'"></body>"#);
         let (doc, out) = run_with_dom(
@@ -10215,6 +10395,79 @@ mod tests {
             out.value.as_deref(),
             Some("3|#bar { margin: 10px; }|1|2|2|1|2")
         );
+    }
+
+    #[test]
+    fn cssom_nested_edits_preserve_lists_and_detach_removed_rules() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=document.head.appendChild(document.createElement("style"));
+            el.textContent="@media all and (COLOR) { a { color: red } }";
+            const sheet=el.sheet, list=sheet.cssRules, group=list[0], children=group.cssRules;
+            const old=children[0];
+            group.insertRule("b { display: block; }",0);
+            old.style.color="blue";
+            const ok=[list===sheet.cssRules, children[1]===old, old.parentRule===group,
+                old.parentStyleSheet===sheet,el.textContent.includes("color: blue;")];
+            group.deleteRule(1);
+            ok.push(old.parentRule===null,old.parentStyleSheet===null,children.length);
+            el.textContent="p { opacity: .5; }";
+            ok.push(sheet.cssRules===list,list[0].selectorText,group.parentStyleSheet===null);
+            ok.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|true|true|true|true|true|1|true|p|true")
+        );
+    }
+
+    #[test]
+    fn cssom_keyframes_font_features_and_namespace_bindings() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const sheet=new CSSStyleSheet({media:"print"});
+            sheet.replaceSync('@namespace svg url("urn:svg"); svg|g { fill: red } @keyframes slide { from { opacity: 0 } } @font-feature-values Example { @styleset { alt: 2 3; } }');
+            const a=sheet.cssRules[1], k=sheet.cssRules[2], f=sheet.cssRules[3];
+            a.selectorText="missing|g";
+            k.appendRule("to { opacity: 1 }");
+            const result=[sheet.media[0],a.selectorText,k.findRule("100%")===k[1],k[1].style.opacity,
+                f.styleset.get("alt").join(","),f.fontFamily];
+            k.deleteRule("0%");
+            f.styleset.set("newName",5);
+            result.push(k.length,k[0].keyText,f.cssText.includes("newName: 5;"));
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("print|svg|g|true|1|2,3|Example|1|to|true")
+        );
+    }
+
+    #[test]
+    fn cssom_link_media_and_foreign_rule_access() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=document.createElement("link");
+            el.rel="stylesheet"; el.href="data:text/css,a%7Bcolor%3Ared%7D";
+            document.head.appendChild(el);
+            const s=el.sheet;
+            s.media.appendMedium("print");
+            const link=document.createElement("link");
+            link.rel="stylesheet";link.href="https://foreign.test/theme.css";
+            document.head.appendChild(link);
+            let denied;try{link.sheet.cssRules}catch(e){denied=e.name}
+            [s.cssRules[0].style.color,el.getAttribute("media"),s.ownerNode===el,denied].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("red|print|true|SecurityError"));
     }
 
     #[test]
@@ -10746,7 +10999,7 @@ mod tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body>kept</body>")))),
         );
-        assert!(eval_internal(ctx,"Object.defineProperty(globalThis, 'navigator', {set(){throw new Error('interrupted')}})", "<setup>"));
+        assert!(eval_value(ctx,"Object.defineProperty(globalThis, 'navigator', {set(){throw new Error('interrupted')}})").is_ok());
         assert_eq!(
             install_browser_environment(ctx, "https://example.test/"),
             Err("browser bootstrap: set browser identity")

@@ -1,0 +1,180 @@
+use super::*;
+use block::{Block, Kind};
+
+struct Declaration {
+    kind: Kind,
+    cache: RefCell<Option<(Rc<str>, Block)>>,
+}
+impl Declaration {
+    fn read(&self, ctx: &mut Ctx, target: &Value) -> Js<Block> {
+        let rule = ctx.member_get(target, "__styleRule")?;
+        let raw = if rule.as_obj().is_some() {
+            ctx.member_get(&rule, "__body")?
+        } else {
+            let id = ctx.member_get(target, "__styleNode")?;
+            let doc = global(ctx, "document")?;
+            invoke(ctx, &doc, "__getAttr", &[id, Value::str("style")])?
+        };
+        let text = string(ctx, &raw)?;
+        if let Some((s, block)) = &*self.cache.borrow() {
+            if *s == text {
+                return Ok(block.clone());
+            }
+        }
+        let block = Block::parse(&text, self.kind);
+        *self.cache.borrow_mut() = Some((text, block.clone()));
+        Ok(block)
+    }
+    fn write(&self, ctx: &mut Ctx, target: &Value, block: Block, always: bool) -> Js {
+        let text = block.text(false);
+        if !always
+            && self
+                .cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, prev)| prev.text(false) == text)
+        {
+            return Ok(Undefined);
+        }
+        let rule = ctx.member_get(target, "__styleRule")?;
+        let v = Value::str(text.as_str());
+        if rule.as_obj().is_some() {
+            ctx.member_set(&rule, "__body", v)?;
+            let sheet = ctx.member_get(&rule, "__sheet")?;
+            sheet::dirty(ctx, &sheet)?;
+        } else {
+            let id = ctx.member_get(target, "__styleNode")?;
+            let doc = global(ctx, "document")?;
+            invoke(ctx, &doc, "__setAttr", &[id, Value::str("style"), v])?;
+        }
+        *self.cache.borrow_mut() = Some((text.into(), block));
+        let _ = call(ctx, "__scheduleMODelivery", &[]);
+        Ok(Undefined)
+    }
+    fn dispatch(&self, ctx: &mut Ctx, target: Value, op: &str, args: &[Value]) -> Js {
+        let _host = enter_host(ctx);
+        if op == "set cssText" {
+            let text = string(ctx, arg(args, 0))?;
+            return self.write(ctx, &target, Block::parse(&text, self.kind), true);
+        }
+        let mut block = self.read(ctx, &target)?;
+        match op {
+            "get length" => return Ok(Num(block.entries.len() as f64)),
+            "get cssText" => return Ok(Value::str(block.text(true))),
+            "item" => {
+                let n = ctx.coerce_number(arg(args, 0))? as i64 as u32;
+                return Ok(Value::str(
+                    block
+                        .entries
+                        .get_index(n as usize)
+                        .map_or("", |(k, _)| k.as_str()),
+                ));
+            }
+            _ => {}
+        }
+        let name = syntax::property(&ctx.coerce_string(arg(args, 0))?);
+        match op {
+            "getPropertyValue" => Ok(Value::str(block.value(&name))),
+            "getPropertyPriority" => Ok(Value::str(if block.important(&name) {
+                "important"
+            } else {
+                ""
+            })),
+            "removeProperty" => {
+                let old = block.value(&name);
+                block.set(&name, "", false, false);
+                self.write(ctx, &target, block, false)?;
+                Ok(Value::str(old))
+            }
+            _ => {
+                let value = string(ctx, arg(args, 1))?;
+                let imp = string(ctx, arg(args, 2))?.eq_ignore_ascii_case("important");
+                block.set(&name, &value, imp, false);
+                self.write(ctx, &target, block, false)
+            }
+        }
+    }
+}
+fn trap(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
+    let [target, prop, ..] = args else {
+        return Ok(Undefined);
+    };
+    let Value::Str(key) = prop else {
+        return collections::reflect(ctx, op, &args[..args.len() - usize::from(op != "has")]);
+    };
+    if collections::reflect(ctx, "has", &args[..2])?.boolean_value(ctx) {
+        return collections::reflect(ctx, op, &args[..if op == "set" { 3 } else { 2 }]);
+    }
+    match op {
+        "has" => Ok(Bool(validation::known(&syntax::property(key)))),
+        "set" => {
+            invoke(ctx, target, "setProperty", &args[1..3])?;
+            Ok(Bool(true))
+        }
+        _ => invoke(
+            ctx,
+            target,
+            if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) {
+                "item"
+            } else {
+                "getPropertyValue"
+            },
+            &args[1..2],
+        ),
+    }
+}
+pub(super) fn make(ctx: &mut Ctx, kind: Kind, fields: &[(&str, Value)]) -> Js {
+    let obj = instance(ctx, "CSSStyleDeclaration")?;
+    for (k, v) in fields {
+        hidden(ctx, &obj, k, v.clone())?;
+    }
+    let decl = Rc::new(Declaration {
+        kind,
+        cache: RefCell::new(None),
+    });
+    let callback = |ctx: &mut Ctx, name: &'static str, n| {
+        let decl = decl.clone();
+        let f = ctx.new_native_fn(
+            name,
+            n,
+            Rc::new(move |ctx, target, args| decl.dispatch(ctx, target, name, args)),
+        );
+        bind(ctx, f, std::slice::from_ref(&obj))
+    };
+    for (op, n) in [
+        ("getPropertyValue", 1),
+        ("getPropertyPriority", 1),
+        ("setProperty", 3),
+        ("removeProperty", 1),
+        ("item", 1),
+    ] {
+        let f = callback(ctx, op, n)?;
+        hidden(ctx, &obj, op, f)?;
+    }
+    let length = callback(ctx, "get length", 0)?;
+    let get = callback(ctx, "get cssText", 0)?;
+    let set = callback(ctx, "set cssText", 1)?;
+    ctx.define_accessor_value(&obj, "length", Some(length), None, false);
+    ctx.define_accessor_value(&obj, "cssText", Some(get), Some(set), true);
+    let handler = collections::root(ctx, "cssom.declaration");
+    ctx.construct_value(collections::root(ctx, "computed.proxy"), &[obj, handler])
+}
+pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
+    let handler = ctx.new_object_with_proto(&Null);
+    methods(ctx, &handler, &[("get", 3), ("set", 4), ("has", 2)], trap)?;
+    let g = ctx.global_this();
+    ctx.set_realm_value_for_host(&g, "cssom.declaration", handler);
+    let p = prototype(ctx, "Element")?;
+    let get = ctx.new_native_fn(
+        "get __styleObj",
+        0,
+        Rc::new(|ctx, el, _| {
+            let id = ctx.member_get(&el, "__node")?;
+            let obj = make(ctx, Kind::Style, &[("__styleNode", id)])?;
+            hidden(ctx, &el, "__styleObj", obj.clone())?;
+            Ok(obj)
+        }),
+    );
+    ctx.define_accessor_value(&p, "__styleObj", Some(get), None, false);
+    Ok(())
+}

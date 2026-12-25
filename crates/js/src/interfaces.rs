@@ -80,43 +80,60 @@ const RULE_TYPES: &[(&str, u8)] = &[
 ];
 
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
-    let define = ctx.new_native_fn(
-        "__defineInterface",
-        2,
-        Rc::new(|ctx, _, args| {
-            let Some(Value::Str(name)) = args.first() else {
-                return Ok(Value::Undefined);
-            };
-            Interfaces::new(ctx)?.define(ctx, name, args.get(1), false)
-        }),
-    );
-    ctx.member_set(global, "__defineInterface", define)?;
-    let svg = ctx.new_native_fn(
-        "__installSvgInterfaces",
+    let classes = Interfaces::new(ctx)?;
+    classes.install(ctx, "HTMLElement", Some("Element"), false)?;
+    wrappers::install_html(ctx, &classes)?;
+    classes.install(ctx, "MathMLElement", Some("Element"), false)?;
+    classes.install(ctx, "HTMLUnknownElement", Some("HTMLElement"), false)?;
+    classes.install(ctx, "Window", Some("EventTarget"), false)?;
+    let win = ctx.member_get(global, "Window")?;
+    let proto = ctx.member_get(&win, "prototype")?;
+    collections::reflect(ctx, "setPrototypeOf", &[global.clone(), proto])?;
+    classes.install(ctx, "AbstractRange", None, false)?;
+    for &name in DOM_INTERFACES {
+        classes.install(ctx, name, None, false)?;
+    }
+    svg_interfaces::install(ctx)?;
+    reflection::tokens::install(ctx)?;
+    traversal::install(ctx)?;
+    for &(name, parent) in CSS_INTERFACES {
+        classes.install(ctx, name, parent, false)?;
+    }
+    classes.constants(ctx, "CSSRule", RULE_TYPES)?;
+    let ctor = ctx.member_get(global, "CSSStyleDeclaration")?;
+    let p = ctx.member_get(&ctor, "prototype")?;
+    let array = ctx.member_get(global, "Array")?;
+    let a = ctx.member_get(&array, "prototype")?;
+    let values = ctx.member_get(&a, "values")?;
+    let symbol = ctx.member_get(global, "Symbol")?;
+    let it = ctx.member_get(&symbol, "iterator")?;
+    let desc = ctx.new_object_with_proto(&Value::Null);
+    ctx.member_set(&desc, "value", values)?;
+    ctx.member_set(&desc, "configurable", Value::Bool(true))?;
+    ctx.member_set(&desc, "writable", Value::Bool(true))?;
+    collections::reflect(ctx, "defineProperty", &[p, it, desc])?;
+    let ctor = ctx.member_get(global, "Element")?;
+    let p = ctx.member_get(&ctor, "prototype")?;
+    let get = ctx.new_native_fn(
+        "get style",
         0,
-        Rc::new(|ctx, _, _| {
-            let classes = Interfaces::new(ctx)?;
-            for &name in DOM_INTERFACES {
-                classes.install(ctx, name, None, false)?;
+        Rc::new(|ctx, el, _| ctx.member_get(&el, "__styleObj")),
+    );
+    let set = ctx.new_native_fn(
+        "set style",
+        1,
+        Rc::new(|ctx, el, args| {
+            let style = ctx.member_get(&el, "__styleObj")?;
+            if style.as_obj().is_some() {
+                let v = match args.first() {
+                    None | Some(Value::Null | Value::Undefined) => Value::str(""),
+                    Some(v) => Value::str(ctx.coerce_string(v)?),
+                };
+                ctx.member_set(&style, "cssText", v)?;
             }
-            svg_interfaces::install(ctx)?;
-            reflection::tokens::install(ctx)?;
-            traversal::install(ctx)?;
             Ok(Value::Undefined)
         }),
     );
-    ctx.member_set(global, "__installSvgInterfaces", svg)?;
-    let css = ctx.new_native_fn(
-        "__installCssInterfaces",
-        0,
-        Rc::new(|ctx, _, _| {
-            let classes = Interfaces::new(ctx)?;
-            for &(name, parent) in CSS_INTERFACES {
-                classes.install(ctx, name, parent, false)?;
-            }
-            classes.constants(ctx, "CSSRule", RULE_TYPES)?;
-            Ok(Value::Undefined)
-        }),
-    );
-    ctx.member_set(global, "__installCssInterfaces", css)
+    ctx.define_accessor_value(&p, "style", Some(get), Some(set), true);
+    Ok(())
 }

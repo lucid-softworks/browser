@@ -1,67 +1,5 @@
 use crate::*;
 
-/// Compile+run a script in the current context, ignoring the result. Used for bootstraps where a
-/// failure would be a build-time bug (we surface it via a panic in debug-style assertions).
-pub(crate) fn eval_internal(scope: &mut Ctx, source: &str, name: &str) -> bool {
-    match eval_value(scope, source) {
-        Ok(_) => true,
-        Err(error) => {
-            let text = error.to_rust_string_lossy(scope);
-            host_state(scope)
-                .console
-                .borrow_mut()
-                .push(format!("{name}: {text}"));
-            false
-        }
-    }
-}
-
-// Main page sessions own their Engine. Nested realms only have a borrowed
-// context and must evaluate in that realm through its private trampoline.
-pub(crate) trait BootstrapHost {
-    fn context(&mut self) -> &mut Ctx;
-    fn run_bundle(
-        &mut self,
-        source: &str,
-        bytes: &'static [u8],
-        index: lumen::EmbeddedIndex,
-        name: &'static str,
-    ) -> Result<(), &'static str>;
-}
-
-impl BootstrapHost for Ctx {
-    fn context(&mut self) -> &mut Ctx {
-        self
-    }
-    fn run_bundle(
-        &mut self,
-        source: &str,
-        _: &'static [u8],
-        _: lumen::EmbeddedIndex,
-        name: &'static str,
-    ) -> Result<(), &'static str> {
-        eval_internal(self, source, name).then_some(()).ok_or(name)
-    }
-}
-
-impl BootstrapHost for Engine {
-    fn context(&mut self) -> &mut Ctx {
-        self.ctx()
-    }
-    fn run_bundle(
-        &mut self,
-        _: &str,
-        bytes: &'static [u8],
-        index: lumen::EmbeddedIndex,
-        name: &'static str,
-    ) -> Result<(), &'static str> {
-        match self.eval_embedded_snapshot(bytes, index, false) {
-            Ok(lumen::Completion::Value(_)) => Ok(()),
-            _ => Err(name),
-        }
-    }
-}
-
 pub(super) fn remove_globals(ctx: &mut Ctx, names: &[&str]) -> Result<(), Value> {
     let g = ctx.global_this();
     let reflect = ctx.member_get(&g, "Reflect")?;
@@ -79,21 +17,7 @@ pub(super) fn remove_globals(ctx: &mut Ctx, names: &[&str]) -> Result<(), Value>
     Ok(())
 }
 
-pub(crate) fn prepare_environment(
-    host: &mut impl BootstrapHost,
-    url: &str,
-) -> Result<(), &'static str> {
-    macro_rules! bundle {
-        ($file:literal, $source:expr, $name:literal) => {
-            host.run_bundle(
-                $source,
-                include_bytes!(concat!(env!("OUT_DIR"), "/", $file, ".snap")),
-                include!(concat!(env!("OUT_DIR"), "/", $file, ".rs")),
-                $name,
-            )?
-        };
-    }
-    let scope = host.context();
+pub(crate) fn prepare_environment(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     // Lumen can interrupt any of these operations, including from a native
     // callback creating a child realm. Never unwind through that boundary.
     let global = scope.global_this();
@@ -106,12 +30,12 @@ pub(crate) fn prepare_environment(
     remove_globals(scope, &["$262"]).map_err(|_| "hide host")?;
     primitives::install_base64(scope).map_err(|_| "base64")?;
     // Timers / event loop.
-    timers::install(host.context()).map_err(|_| "timers")?;
-    let scope = host.context();
+    timers::install(scope).map_err(|_| "timers")?;
     configure_page(scope, url)?;
     encoding::install(scope).map_err(|_| "Encoding")?;
     computed::install(scope).map_err(|_| "computed style")?;
     url::install(scope).map_err(|_| "URL")?;
+    scope.set_import_meta_resolver_for_host(modules::resolve_meta);
     reflection::install(scope, &global).map_err(|_| "HTML reflection")?;
     events::install(scope, &global).map_err(|_| "DOM events")?;
     environment::navigator::install(scope, &global)
@@ -119,33 +43,37 @@ pub(crate) fn prepare_environment(
     environment::install(scope).map_err(|_| "window")?;
     environment::nodes::install(scope).map_err(|_| "Node interfaces")?;
     environment::documents::install(scope).map_err(|_| "DOMImplementation")?;
+    environment::xml::install(scope).map_err(|_| "DOMParser")?;
     environment::custom::constructor(scope).map_err(|_| "HTMLElement")?;
-    bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
+    interfaces::install(scope, &global).map_err(|_| "browser interfaces")?;
+    environment::cssom::install(scope).map_err(|_| "CSSOM")?;
 
-    environment::template::install(host.context()).map_err(|_| "template content")?;
-    environment::custom::install(host.context()).map_err(|_| "custom elements")?;
-    environment::streams::install(host.context()).map_err(|_| "streams")?;
-    environment::blob::install(host.context()).map_err(|_| "Blob")?;
-    environment::clone::install(host.context()).map_err(|_| "structured clone")?;
-    environment::socket::install(host.context()).map_err(|_| "websocket")?;
-    environment::headers::install(host.context()).map_err(|_| "headers")?;
-    environment::form::install(host.context()).map_err(|_| "FormData")?;
-    environment::body::install(host.context()).map_err(|_| "fetch bodies")?;
-    environment::cache::install(host.context()).map_err(|_| "CacheStorage")?;
-    environment::media::install(host.context()).map_err(|_| "media")?;
-    environment::network::install(host.context()).map_err(|_| "network")?;
-    environment::service::install(host.context()).map_err(|_| "service workers")?;
-    environment::cookies::install(host.context()).map_err(|_| "cookie store")?;
-    environment::channel::install(host.context()).map_err(|_| "worker channels")?;
-    environment::animation::install(host.context()).map_err(|_| "animation")?;
-    environment::ranges::install(host.context()).map_err(|_| "ranges")?;
-    environment::points::install(host.context()).map_err(|_| "viewport hit testing")?;
-    environment::observers::install(host.context()).map_err(|_| "observers")?;
-    environment::performance::install(host.context()).map_err(|_| "performance")?;
-    // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the prior bootstraps.
-    indexeddb::install(host.context()).map_err(|_| "IndexedDB")?;
-    webcrypto::install(host.context()).map_err(|_| "Web Crypto")?;
-    svg_interfaces::members::install(host.context()).map_err(|_| "SVG members")?;
+    environment::shadow::install(scope).map_err(|_| "shadow DOM")?;
+    environment::frames::install(scope).map_err(|_| "frames")?;
+    environment::template::install(scope).map_err(|_| "template content")?;
+    environment::custom::install(scope).map_err(|_| "custom elements")?;
+    environment::streams::install(scope).map_err(|_| "streams")?;
+    environment::blob::install(scope).map_err(|_| "Blob")?;
+    environment::clone::install(scope).map_err(|_| "structured clone")?;
+    environment::socket::install(scope).map_err(|_| "websocket")?;
+    environment::headers::install(scope).map_err(|_| "headers")?;
+    environment::form::install(scope).map_err(|_| "FormData")?;
+    environment::body::install(scope).map_err(|_| "fetch bodies")?;
+    environment::cache::install(scope).map_err(|_| "CacheStorage")?;
+    environment::media::install(scope).map_err(|_| "media")?;
+    environment::network::install(scope).map_err(|_| "network")?;
+    environment::service::install(scope).map_err(|_| "service workers")?;
+    environment::cookies::install(scope).map_err(|_| "cookie store")?;
+    environment::channel::install(scope).map_err(|_| "worker channels")?;
+    environment::animation::install(scope).map_err(|_| "animation")?;
+    environment::ranges::install(scope).map_err(|_| "ranges")?;
+    environment::points::install(scope).map_err(|_| "viewport hit testing")?;
+    environment::observers::install(scope).map_err(|_| "observers")?;
+    environment::performance::install(scope).map_err(|_| "performance")?;
+    // IndexedDB (in-memory) — depends on structuredClone + queueMicrotask from the native window bindings.
+    indexeddb::install(scope).map_err(|_| "IndexedDB")?;
+    webcrypto::install(scope).map_err(|_| "Web Crypto")?;
+    svg_interfaces::members::install(scope).map_err(|_| "SVG members")?;
     Ok(())
 }
 
@@ -172,8 +100,7 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn bind_page(host: &mut impl BootstrapHost, url: &str) -> Result<(), &'static str> {
-    let scope = host.context();
+pub(crate) fn bind_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     configure_page(scope, url)?;
     environment::location::bind_page(scope).map_err(|_| "location binding")?;
     environment::performance::bind_page(scope).map_err(|_| "page binding")?;
@@ -181,21 +108,14 @@ pub(crate) fn bind_page(host: &mut impl BootstrapHost, url: &str) -> Result<(), 
     // after the browser has synchronized location with the navigation.
     storage::install(scope).map_err(|_| "Web Storage")?;
     scripts::install(scope).map_err(|_| "script state")?;
-    let scope = host.context();
     collections::queries::window_names(scope).map_err(|_| "named globals")?;
     Ok(())
 }
 
-pub(crate) fn install_browser_environment(
-    host: &mut impl BootstrapHost,
-    url: &str,
-) -> Result<(), &'static str> {
-    prepare_environment(host, url)?;
-    bind_page(host, url)
+pub(crate) fn install_browser_environment(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
+    prepare_environment(scope, url)?;
+    bind_page(scope, url)
 }
-
-/// Remaining browser environment bindings layered on the native DOM.
-pub(crate) const BROWSER_ENV_BOOTSTRAP: &str = include_str!("bootstrap/browser_env.js");
 
 // ---------------------------------------------------------------------------------------------
 // Event loop drain + script evaluation against a Lumen realm.
