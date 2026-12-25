@@ -923,7 +923,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
 /// dependency: find `"body"`, then decode the following JSON string literal.
 /// Decode a `data:` URL into its document text + charset (None for a non-data URL). Handles the
 /// `data:[<mediatype>][;base64],<data>` form; the fragment is the document's, not part of the body.
-fn decode_data_url(url: &str) -> Option<(String, Option<String>)> {
+pub(super) fn decode_data_url(url: &str) -> Option<(String, Option<String>)> {
     let rest = url
         .strip_prefix("data:")
         .or_else(|| url.strip_prefix("DATA:"))?;

@@ -6,6 +6,7 @@ pub(super) mod activation;
 pub(super) mod animation;
 pub(super) mod blob;
 pub(super) mod canvas;
+pub(super) mod channel;
 pub(super) mod clone;
 pub(super) mod focus;
 mod lifecycle;
@@ -327,4 +328,14 @@ fn keys(ctx: &mut Ctx, obj: &Value) -> Js<Vec<String>> {
         .into_iter()
         .map(|v| v.to_rust_string_lossy(ctx))
         .collect())
+}
+fn schedule(ctx: &mut Ctx, task: Value, bindings: &[Value]) -> Js<()> {
+    let cb = bind(ctx, task, bindings)?;
+    call(ctx, "setTimeout", &[cb, Num(0.)])?;
+    Ok(())
+}
+fn resolve(ctx: &mut Ctx, url: &Value, base: &Value) -> Js<Rc<str>> {
+    let ctor = global(ctx, "URL")?;
+    let parsed = ctx.construct_value(ctor, &[url.clone(), base.clone()])?;
+    field(ctx, &parsed, "href")
 }

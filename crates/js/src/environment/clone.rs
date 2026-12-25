@@ -9,6 +9,7 @@ enum Task {
 }
 #[derive(Default)]
 struct Graph {
+    messaging: bool,
     // Hold the source as well: a getter may return a temporary object whose
     // address could otherwise be recycled while cloning the next property.
     seen: HashMap<usize, (Value, Value)>,
@@ -38,6 +39,18 @@ impl Graph {
         };
         if let Some((_, out)) = self.seen.get(&addr) {
             return Ok(out.clone());
+        }
+        if self.messaging {
+            let port = global(ctx, "MessagePort")?;
+            if ctx.instance_of_value(&v, &port)?
+                || ctx.is_array_buffer(&v)
+                || ctx.instance_of_value(&v, &root(ctx, "clone.blob"))?
+                || ctx
+                    .invoke(root(ctx, "clone.view"), Undefined, std::slice::from_ref(&v))?
+                    .boolean_value(ctx)
+            {
+                return Ok(v);
+            }
         }
         if matches!(ctx.member_get(&v, "nodeType")?, Num(_)) {
             return Err(error(ctx, "DOM nodes cannot be cloned."));
@@ -241,4 +254,14 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     ctx.set_realm_value_for_host(&g, "clone.blob", blob);
     let f = ctx.new_native_fn("structuredClone", 2, Rc::new(clone));
     hidden(ctx, &g, "structuredClone", f)
+}
+
+// MessageChannel and the service worker bridge preserve transferable
+// endpoints and binary payloads by reference inside the same realm.
+pub(super) fn message(ctx: &mut Ctx, value: Value) -> Js {
+    Graph {
+        messaging: true,
+        ..Default::default()
+    }
+    .finish(ctx, value)
 }

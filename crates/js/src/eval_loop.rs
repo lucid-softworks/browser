@@ -121,6 +121,7 @@ pub(crate) fn prepare_environment(
 
     environment::blob::install(host.context()).map_err(|_| "Blob")?;
     environment::clone::install(host.context()).map_err(|_| "structured clone")?;
+    environment::channel::install(host.context()).map_err(|_| "worker channels")?;
     environment::animation::install(host.context()).map_err(|_| "animation")?;
     environment::ranges::install(host.context()).map_err(|_| "ranges")?;
     environment::points::install(host.context()).map_err(|_| "viewport hit testing")?;
