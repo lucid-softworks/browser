@@ -32,6 +32,78 @@ const SVG_NS: &str = "http://www.w3.org/2000/svg";
 /// The MathML namespace URI (foreign content entered via a `<math>` start tag).
 const MATHML_NS: &str = "http://www.w3.org/1998/Math/MathML";
 
+// HTML §13.2.6.5. Only these start tags force the parser back out of
+// foreign content. For example, an SVG <a> stays inside the graphic.
+fn exits_foreign_content(tag: &str, attrs: &dom::AttrMap) -> bool {
+    matches!(
+        tag,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    ) || (tag == "font"
+        && ["color", "face", "size"]
+            .iter()
+            .any(|k| attrs.contains_key(*k)))
+}
+
+fn integration_point(el: &ElementData, child: &str) -> bool {
+    match el.namespace.as_deref() {
+        Some(SVG_NS) => matches!(el.tag.as_str(), "foreignobject" | "desc" | "title"),
+        Some(MATHML_NS) => match el.tag.as_str() {
+            "mi" | "mo" | "mn" | "ms" | "mtext" => !matches!(child, "mglyph" | "malignmark"),
+            "annotation-xml" => {
+                child == "svg"
+                    || el.attrs.get("encoding").is_some_and(|v| {
+                        v.eq_ignore_ascii_case("text/html")
+                            || v.eq_ignore_ascii_case("application/xhtml+xml")
+                    })
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// The SVG foreign-content attribute case-adjustment table (HTML spec §13.2.6.5 "adjust SVG
 /// attributes"). The HTML tokenizer lowercases all attribute names, but SVG defines many camelCase
 /// attribute names (`attributeName`, `viewBox`, `gradientUnits`, …); inside SVG content the parser
@@ -754,6 +826,20 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // Reprocess an HTML breakout tag at the nearest HTML ancestor
+        // or integration point, before applying HTML implied end tags.
+        if exits_foreign_content(&tag, &attrs) {
+            while let Some(&id) = self.open.last() {
+                let NodeData::Element(el) = &self.doc.get(id).data else {
+                    break;
+                };
+                if el.namespace.is_none() || integration_point(el, &tag) {
+                    break;
+                }
+                self.open.pop();
+            }
+        }
+
         // ---- skeleton handling: html / head / body and head-vs-body routing ----
         // The `<html>`, `<head>`, `<body>` tags reuse the implied elements rather than creating
         // duplicates; their attributes are merged onto the existing element.
@@ -877,22 +963,13 @@ impl<'a> Parser<'a> {
         }
 
         let parent = self.current_parent();
-        // Foreign content: an `<svg>` (or `<math>`) start tag enters the SVG (or MathML) namespace,
-        // and descendants inherit it until the foreign root closes. We don't implement the full
-        // foreign-content algorithm, but tracking the namespace this way is enough for namespaced
-        // selector matching (`@namespace svg url(...)` + `svg|rect`).
-        let namespace = {
-            let parent_ns = match &self.doc.get(parent).data {
-                NodeData::Element(e) => e.namespace.clone(),
-                _ => None,
-            };
-            if tag.eq_ignore_ascii_case("svg") {
-                Some(SVG_NS.to_string())
-            } else if tag.eq_ignore_ascii_case("math") {
-                Some(MATHML_NS.to_string())
-            } else {
-                parent_ns
+        let namespace = match &self.doc.get(parent).data {
+            NodeData::Element(el) if el.namespace.is_some() && !integration_point(el, &tag) => {
+                el.namespace.clone()
             }
+            _ if tag == "svg" => Some(SVG_NS.to_string()),
+            _ if tag == "math" => Some(MATHML_NS.to_string()),
+            _ => None,
         };
         // Inside SVG content, restore the camelCase of SVG's adjusted attribute names (the tokenizer
         // lowercases them). Rebuild the map preserving insertion order; later duplicates keep the
@@ -946,7 +1023,7 @@ impl<'a> Parser<'a> {
             return;
         }
 
-        if is_rawtext(&tag) || is_rcdata(&tag) {
+        if is_rawtext(&tag) || (!is_foreign && is_rcdata(&tag)) {
             // `<textarea>` additionally discards one newline immediately after its start
             // tag (the source-formatting LF, shared with pre/listing below).
             if tag == "textarea" && self.peek_at(0) == Some(b'\n') {
@@ -1827,6 +1904,48 @@ mod tests {
         let p = children(&doc, body_of(&doc))[0];
         assert_eq!(tag_of(&doc, p), "p");
         assert_eq!(text_of(&doc, children(&doc, p)[0]), Some("after"));
+    }
+
+    #[test]
+    fn html_div_breaks_out_of_an_unclosed_svg_sprite() {
+        let doc = parse("<body><div><svg style='visibility:hidden'><symbol><path/></symbol><style>.price{color:red}</style><div>banner</div><app-root>shop</app-root></div>");
+        let wrapper = children(&doc, body_of(&doc))[0];
+        let nodes = children(&doc, wrapper);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(tag_of(&doc, nodes[0]), "svg");
+        assert_eq!(tag_of(&doc, nodes[1]), "div");
+        assert_eq!(tag_of(&doc, nodes[2]), "app-root");
+        for &id in &nodes[1..] {
+            assert!(matches!(&doc.get(id).data, NodeData::Element(e) if e.namespace.is_none()));
+        }
+    }
+
+    #[test]
+    fn foreign_breakout_respects_integration_points_and_font_attributes() {
+        let doc = parse("<svg><a/><font/><foreignObject><svg><g><div>html</div></foreignObject><font color=red>out</font>");
+        let body = children(&doc, body_of(&doc));
+        assert_eq!(body.len(), 2);
+        let svg = children(&doc, body[0]);
+        assert_eq!(svg.len(), 3);
+        assert_eq!(tag_of(&doc, svg[0]), "a");
+        assert_eq!(tag_of(&doc, svg[1]), "font");
+        let inside = children(&doc, svg[2]);
+        assert_eq!(tag_of(&doc, inside[1]), "div");
+        for &id in &[inside[1], body[1]] {
+            assert!(matches!(&doc.get(id).data, NodeData::Element(e) if e.namespace.is_none()));
+        }
+    }
+
+    #[test]
+    fn mathml_text_integrates_html_but_keeps_mglyph_foreign() {
+        let doc = parse("<math><mi><mglyph/><span>x</span></mi><mrow><p>out");
+        let body = children(&doc, body_of(&doc));
+        assert_eq!(tag_of(&doc, body[1]), "p");
+        let items = children(&doc, children(&doc, body[0])[0]);
+        assert!(
+            matches!(&doc.get(items[0]).data, NodeData::Element(e) if e.namespace.as_deref() == Some(MATHML_NS))
+        );
+        assert!(matches!(&doc.get(items[1]).data, NodeData::Element(e) if e.namespace.is_none()));
     }
 
     #[test]
