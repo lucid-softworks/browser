@@ -1208,6 +1208,37 @@ mod tests {
     }
 
     #[test]
+    fn viewport_client_dimensions_follow_document_mode_and_resize() {
+        for (doctype, target) in [("<!doctype html>", "documentElement"), ("", "body")] {
+            let mut e = load_rendered(
+                &format!(
+                    "{doctype}<html style='width:240px;height:480px'>
+                    <body style='margin:0;width:120px;height:600px'>
+                    <div style='width:40px;height:75px'></div></body></html>"
+                ),
+                "viewport-client-dimensions.html",
+                320,
+                200,
+            );
+            let read = format!(
+                "[document.{target}.clientWidth, document.{target}.clientHeight].join(',')"
+            );
+            assert_eq!(e.console_eval(&read), "320,200", "{target}");
+            assert_eq!(
+                e.console_eval("document.querySelector('div').clientHeight"),
+                "75"
+            );
+            assert_eq!(e.console_eval("document.body.offsetHeight"), "600");
+            if target == "documentElement" {
+                assert_eq!(e.console_eval("document.body.clientWidth"), "120");
+            }
+            e.set_viewport(400, 300, 2.);
+            e.render();
+            assert_eq!(e.console_eval(&read), "400,300", "{target}");
+        }
+    }
+
+    #[test]
     fn in_flow_overflow_extends_the_scroll_range_of_a_viewport_height_root() {
         let mut e = load_rendered(
             r#"<!doctype html><html style="height:100vh"><body style="margin:0">
