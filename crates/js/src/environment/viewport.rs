@@ -113,6 +113,10 @@ fn listeners(ctx: &mut Ctx, mql: &Value) -> Js {
     )
 }
 fn listen(ctx: &mut Ctx, mql: Value, op: &str, args: &[Value]) -> Js {
+    let list = listeners(ctx, &mql)?;
+    if list.as_obj().is_none() {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
     if op == "dispatchEvent" {
         return Ok(Bool(false));
     }
@@ -124,7 +128,6 @@ fn listen(ctx: &mut Ctx, mql: Value, op: &str, args: &[Value]) -> Js {
     if !callback.is_callable() {
         return Ok(Undefined);
     }
-    let list = listeners(ctx, &mql)?;
     if op.starts_with("add") {
         invoke(ctx, &list, "push", std::slice::from_ref(callback))?;
     } else {
@@ -175,19 +178,9 @@ fn match_media(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     } else {
         media.clone()
     };
-    let mql = object(ctx, &[("media", Value::str(&*media)), ("onchange", Null)])?;
-    methods(
-        ctx,
-        &mql,
-        &[
-            ("addEventListener", 2),
-            ("removeEventListener", 2),
-            ("addListener", 1),
-            ("removeListener", 1),
-            ("dispatchEvent", 0),
-        ],
-        listen,
-    )?;
+    let mql = ctx.new_object_with_proto(&collections::root(ctx, "media.prototype"));
+    ctx.member_set(&mql, "media", Value::str(&*media))?;
+    ctx.member_set(&mql, "onchange", Null)?;
     let list = ctx.make_array(vec![]);
     ctx.invoke(
         collections::root(ctx, "collections.set"),
@@ -357,6 +350,22 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let listeners = ctx.construct_value(weak, &[])?;
     ctx.set_realm_value_for_host(g, "media.registry", registry);
     ctx.set_realm_value_for_host(g, "media.listeners", listeners);
+    let api = wrappers::Interfaces::new(ctx)?;
+    api.install(ctx, "MediaQueryList", Some("EventTarget"), true)?;
+    let proto = prototype(ctx, "MediaQueryList")?;
+    methods(
+        ctx,
+        &proto,
+        &[
+            ("addEventListener", 2),
+            ("removeEventListener", 2),
+            ("addListener", 1),
+            ("removeListener", 1),
+            ("dispatchEvent", 0),
+        ],
+        listen,
+    )?;
+    ctx.set_realm_value_for_host(g, "media.prototype", proto);
     let f = ctx.new_native_fn("matchMedia", 1, Rc::new(match_media));
     ctx.member_set(g, "matchMedia", f)?;
     let f = ctx.new_native_fn("__mediaChanged", 0, Rc::new(changed));
