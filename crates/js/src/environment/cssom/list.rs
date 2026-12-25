@@ -74,8 +74,13 @@ pub(super) fn namespaces(ctx: &mut Ctx, sheet: &Value) -> Js<selector::Namespace
     let mut ns = selector::Namespaces::default();
     if sheet.as_obj().is_some() {
         let list = ctx.member_get(sheet, "__rules")?;
-        for rule in items(ctx, &list)? {
-            if number(ctx, &rule, "type")? == 10. {
+        // Only the leading imports and namespaces matter. Copying the full
+        // rule list on each selector read makes sheet serialization quadratic.
+        let len = number(ctx, &list, "length")? as usize;
+        for i in 0..len {
+            let rule = ctx.member_get(&list, &i.to_string())?;
+            let ty = number(ctx, &rule, "type")?;
+            if ty == 10. {
                 let pre = field(ctx, &rule, "__prelude")?;
                 let (p, uri) = selector::namespace(&pre);
                 if p.is_empty() {
@@ -83,7 +88,7 @@ pub(super) fn namespaces(ctx: &mut Ctx, sheet: &Value) -> Js<selector::Namespace
                 } else {
                     ns.prefixes.insert(p.into(), uri.into());
                 }
-            } else if number(ctx, &rule, "type")? != 3. {
+            } else if ty != 3. {
                 break;
             }
         }

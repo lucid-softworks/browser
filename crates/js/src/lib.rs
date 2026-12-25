@@ -10970,6 +10970,25 @@ mod tests {
     }
 
     #[test]
+    fn cssom_selector_serialization_reads_only_the_namespace_prefix() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync('@namespace svg url("urn:svg"); svg|g { color: red } p {}');
+            const rules = sheet.cssRules;
+            const first = rules[1], last = rules[2];
+            let reads = 0;
+            Object.defineProperty(rules, "2", {get() { reads++; return last; }});
+            first.selectorText = "svg|path";
+            [first.selectorText, first.cssText.includes("svg|path"), reads].join(",")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("svg|path,true,0"));
+    }
+
+    #[test]
     fn cssom_keyframes_font_features_and_namespace_bindings() {
         let out = env_eval(
             "https://example.test/",
