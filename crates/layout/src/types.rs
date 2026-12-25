@@ -300,8 +300,8 @@ pub struct LayoutBox {
     pub node: Option<dom::NodeId>,
     pub style: PaintStyle,
     pub children: Vec<LayoutBox>,
-    /// An absolute or fixed descendant can paint outside this box, even across viewport scrolls.
-    pub has_out_of_flow_descendant: bool,
+    /// A descendant may extend above or below this box, including during scrolling.
+    pub may_overflow_vertically: bool,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
     /// Preferred character count and whether the input reserves search decoration space.
@@ -340,7 +340,7 @@ impl LayoutBox {
             node,
             style,
             children: Vec::new(),
-            has_out_of_flow_descendant: false,
+            may_overflow_vertically: false,
             children_collapse_through: false,
             input_size: None,
             textarea_grid: None,
