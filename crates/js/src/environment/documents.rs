@@ -142,8 +142,8 @@ fn factory(ctx: &mut Ctx, doc: Value, op: &'static str, args: &[Value]) -> Js {
             let ns = ctx.member_get(&doc, "__elementNs")?;
             call(ctx, "__createElementCasePreserving", &[ns, v.clone()])?
         }
-        "createElement" | "createElementNS" if flag(ctx, &doc, "__inert")? => {
-            creation::create(ctx, args, op == "createElementNS")?
+        "createElement" | "createElementNS" => {
+            creation::create_inert(ctx, args, op == "createElementNS")?
         }
         "createCDATASection" if xml || matches!(ctx.member_get(&doc, "__node")?, Undefined) => {
             let text = if matches!(v, Null | Undefined) {
@@ -164,7 +164,7 @@ fn factory(ctx: &mut Ctx, doc: Value, op: &'static str, args: &[Value]) -> Js {
         }
         "cloneNode" => {
             let mime = field(ctx, &doc, "contentType")?;
-            return bare(ctx, &mime, false);
+            return bare(ctx, &mime);
         }
         "importNode" | "adoptNode" => return Ok(v.clone()),
         "elementFromPoint" | "caretPositionFromPoint" | "caretRangeFromPoint" => return Ok(Null),
@@ -194,7 +194,7 @@ fn implementation(ctx: &mut Ctx, doc: &Value) -> Js<()> {
     )?;
     hidden(ctx, doc, "implementation", api)
 }
-pub(super) fn bare(ctx: &mut Ctx, mime: &str, inert: bool) -> Js {
+pub(super) fn bare(ctx: &mut Ctx, mime: &str) -> Js {
     let xml = mime != "text/html";
     let doc = instance(ctx, if xml { "XMLDocument" } else { "HTMLDocument" })?;
     let raw = call(ctx, "__createDocumentNode", &[])?;
@@ -204,7 +204,6 @@ pub(super) fn bare(ctx: &mut Ctx, mime: &str, inert: bool) -> Js {
         ("__node", raw.clone()),
         ("__nodeRealmToken", token),
         ("__xmlDoc", Bool(xml)),
-        ("__inert", Bool(inert)),
         (
             "__elementNs",
             if mime == "application/xhtml+xml" {
@@ -289,7 +288,7 @@ fn create(ctx: &mut Ctx, api: Value, op: &'static str, args: &[Value]) -> Js {
             return doctype(ctx, &doc, args);
         }
         "createHTMLDocument" => {
-            let doc = bare(ctx, "text/html", false)?;
+            let doc = bare(ctx, "text/html")?;
             let dt = doctype(ctx, &doc, &[Value::str("html")])?;
             let make =
                 |ctx: &mut Ctx, name: &str| invoke(ctx, &doc, "createElement", &[Value::str(name)]);
@@ -336,7 +335,7 @@ fn create(ctx: &mut Ctx, api: Value, op: &'static str, args: &[Value]) -> Js {
         SVG => "image/svg+xml",
         _ => "application/xml",
     };
-    let doc = bare(ctx, mime, false)?;
+    let doc = bare(ctx, mime)?;
     let root = if name.is_empty() {
         Null
     } else {

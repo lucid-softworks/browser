@@ -15,7 +15,7 @@ fn inert(ctx: &mut Ctx, template: &Value) -> Js {
     if doc.as_obj().is_some() {
         return Ok(doc);
     }
-    let doc = documents::bare(ctx, "text/html", true)?;
+    let doc = documents::bare(ctx, "text/html")?;
     invoke(ctx, &map, "set", &[owner, doc.clone()])?;
     invoke(ctx, &map, "set", &[doc.clone(), doc.clone()])?;
     Ok(doc)

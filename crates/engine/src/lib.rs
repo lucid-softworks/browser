@@ -79,7 +79,7 @@ enum LoadState {
         /// Decoded `<img>` images keyed by their DOM node, including script updates.
         images: PageImages,
         /// Only final top-level documents track source changes. Child frames manage their own resources.
-        image_sources: Option<ImageSources>,
+        image_sources: Option<Box<ImageSources>>,
     },
     Failed {
         url: String,
@@ -3882,6 +3882,52 @@ mod tests {
     }
 
     #[test]
+    fn document_created_image_delivers_load_after_insertion() {
+        let mut e = load_rendered(
+            r#"<body><script>
+            window.events = [];
+            window.tile = document.createElement('img');
+            tile.addEventListener('load', () => events.push('load-' + tile.naturalWidth));
+            tile.src = 'data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E';
+            document.body.appendChild(tile);
+            events.push('sync-' + tile.complete);
+            </script></body>"#,
+            "created-image.html",
+            320,
+            200,
+        );
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join()"), "sync-false,load-7");
+        assert_eq!(e.console_eval("tile.complete"), "true");
+    }
+
+    #[test]
+    fn inactive_document_images_do_not_start_page_requests() {
+        let mut e = load_rendered(
+            r#"<body><script>
+            const other = document.implementation.createHTMLDocument("");
+            const parsed = new DOMParser().parseFromString("<body>", "text/html");
+            window.events = [];
+            for (const doc of [other, parsed]) {
+                const img = doc.createElement("img");
+                img.onload = () => events.push("load");
+                img.src = 'data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E';
+                doc.body.appendChild(img);
+            }
+            events.push("created");
+            </script></body>"#,
+            "inactive-image.html",
+            320,
+            200,
+        );
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join()"), "created");
+        assert_eq!(e.decoded_image_count(), 0);
+    }
+
+    #[test]
     fn constructed_images_decode_off_tree_and_report_only_the_latest_source() {
         let mut e = load_rendered(
             r#"<body><script>
@@ -3962,6 +4008,12 @@ mod tests {
         e.console_eval("photo.remove()");
         e.render();
         assert_eq!(e.decoded_image_count(), 0);
+        e.console_eval("photo.alt = 'detached'");
+        e.render();
+        assert_eq!(e.decoded_image_count(), 0);
+        e.console_eval(&format!("photo.src = '{}'", png(6)));
+        e.render();
+        assert_eq!(e.first_decoded_image_size(), Some((6, 2)));
     }
 
     #[test]

@@ -526,7 +526,7 @@ impl Engine {
                     styles,
                     console,
                     images,
-                    image_sources: Some(sources),
+                    image_sources: Some(Box::new(sources)),
                 };
                 self.layout_cache = None; // partial frames left a stale (inline-only) cache
                                           // Build the initial layout and push the rects to the JS Session so the first

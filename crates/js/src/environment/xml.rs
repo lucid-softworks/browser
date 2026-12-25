@@ -4,7 +4,7 @@ mod parse;
 mod serialize;
 
 fn xml_document(ctx: &mut Ctx, mime: &str) -> Js {
-    let doc = documents::bare(ctx, mime, true)?;
+    let doc = documents::bare(ctx, mime)?;
     let proto = prototype(ctx, "Document")?;
     collections::reflect(ctx, "setPrototypeOf", &[doc.clone(), proto])?;
     Ok(doc)

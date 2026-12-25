@@ -797,7 +797,19 @@ pub(crate) fn collect_images(
     images
 }
 
-pub(crate) type ImageSources = HashMap<dom::NodeId, (String, bool)>;
+#[derive(Default)]
+pub(crate) struct ImageSources {
+    active: HashMap<dom::NodeId, (String, bool)>,
+    // Once a request has participated in the document walk, removing its
+    // element must release the bitmap. A new src can start a detached load.
+    connected_revision: HashMap<dom::NodeId, u64>,
+}
+
+impl ImageSources {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
 
 pub(crate) fn refresh_images(
     doc: &dom::Document,
@@ -849,8 +861,12 @@ pub(crate) fn refresh_images(
     // Include explicitly constructed images, but leave inert DOM fragments
     // alone. An image that was subsequently inserted is already in the walk.
     let connected: std::collections::HashSet<_> = targets.iter().map(|t| t.0).collect();
-    for &id in doc.constructed_images.keys() {
+    for (&id, &revision) in doc.constructed_images.iter() {
         if connected.contains(&id) {
+            sources.connected_revision.insert(id, revision);
+            continue;
+        }
+        if sources.connected_revision.get(&id) == Some(&revision) {
             continue;
         }
         let dom::NodeData::Element(el) = &doc.get(id).data else {
@@ -866,6 +882,7 @@ pub(crate) fn refresh_images(
         }
     }
     // Keep the page budget fixed and retain document order within a priority.
+    let sources = &mut sources.active;
     if targets.len() > MAX_IMAGES {
         targets.sort_by_key(|(id, _, _)| {
             let dom::NodeData::Element(el) = &doc.get(*id).data else {
@@ -913,7 +930,7 @@ pub(crate) fn refresh_images(
     }
     // Keep failed attempts too, so unrelated layout changes don't retry broken URLs.
     // Remove only managed entries: the same bitmap table also holds child frames.
-    let next: ImageSources = targets
+    let next: HashMap<_, _> = targets
         .iter()
         .map(|(id, url, object)| (*id, (url.clone(), *object)))
         .collect();
