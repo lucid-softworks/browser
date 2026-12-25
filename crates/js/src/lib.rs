@@ -7287,6 +7287,78 @@ mod tests {
     }
 
     #[test]
+    fn performance_measures_resolve_mark_names_and_numeric_ranges() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+          performance.mark("begin", {startTime:3});
+          performance.mark("begin", {startTime:2});
+          performance.mark("end", {startTime:7});
+          const a=performance.measure("phase","begin","end");
+          const b=performance.measure("other",{end:5,duration:4,detail:{id:8}});
+          const c=performance.measure("phase",{start:"begin",duration:3});
+          let log=[a instanceof PerformanceMeasure,a instanceof PerformanceEntry,
+              a.startTime,a.duration,b.startTime,b.detail.id,c.duration,
+              performance.getEntriesByType("measure").map(e=>e.name).join()];
+          performance.clearMeasures("phase");
+          log.push(performance.getEntriesByType("measure").length);
+          performance.clearMeasures();
+          log.push(performance.getEntriesByType("mark").length);
+          for(const opts of [{start:"absent"},{duration:5},{start:1,end:2,duration:1}]) {
+             try { performance.measure("bad",opts) }catch(e){log.push(e.name)}
+          }
+          document.body.setAttribute("log",log.join("|"));
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "log").as_deref(),
+            Some("true|true|2|5|1|8|3|other,phase,phase|1|3|SyntaxError|TypeError|TypeError")
+        );
+    }
+
+    #[test]
+    fn performance_marks_return_entries_and_notify_observers() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const log = [];
+            const details = {step:2};
+            const start = performance.mark("boot", {startTime:2, detail:details});
+            details.step = 3;
+            const po = new PerformanceObserver(list => {
+                log.push(list.getEntries()[0].name);
+                document.body.setAttribute("log", log.join("|"));
+            });
+            po.observe({type:"mark", buffered:true});
+            performance.mark("ready");
+            const local = new PerformanceMark("local");
+            performance.clearResourceTimings();
+            log.push(start instanceof PerformanceEntry, start instanceof PerformanceMark,
+                start.entryType, start.startTime, start.duration, start.detail.step,
+                local.detail === null, performance.getEntriesByType("mark").length,
+                performance.getEntriesByName("boot")[0] === start);
+            performance.clearMarks("boot");
+            log.push(performance.getEntriesByType("mark")[0].name);
+            performance.clearMarks();
+            log.push(performance.getEntriesByType("mark").length);
+            for (const f of [()=>performance.mark(),()=>performance.mark("bad",{startTime:-1}),
+                ()=>performance.mark("navigationStart")]) {
+                try { f() } catch(e) { log.push(e.name) }
+            }
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "log").as_deref(),Some("true|true|mark|2|0|2|true|2|true|ready|0|TypeError|TypeError|SyntaxError|boot|ready"));
+    }
+
+    #[test]
     fn resource_observer_snapshots_buffered_and_live_batches() {
         let (doc, body) = doc_with_body("");
         let (doc, out) = run_with_dom(
