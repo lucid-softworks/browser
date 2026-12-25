@@ -447,6 +447,27 @@ fn prim_window_open(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     rv.set_double(if ok { node_id as f64 } else { 0.0 });
 }
 
+fn frame_content_size(state: &HostState, id: dom::NodeId) -> (f32, f32) {
+    // A display:none frame (including one under a hidden ancestor) has no box.
+    // Use its fallback dimensions without laying out the entire parent document.
+    let fallback = |s: &style::ComputedStyle| (s.width.unwrap_or(300.0), s.height.unwrap_or(150.0));
+    if let Some(size) = crate::style_query::with_computed_style(state, id, |style| {
+        style.filter(|s| s.display_none).map(fallback)
+    }) {
+        return size;
+    }
+    crate::forced_layout::ensure_layout_fresh(state);
+    let rect = state.layout_rects.borrow().get(&id.0).copied();
+    crate::style_query::with_cascade_map(state, |_, styles| match (rect, styles.get(&id)) {
+        (Some((_, _, width, height)), Some(s)) => (
+            width - s.border.left - s.border.right - s.padding.left - s.padding.right,
+            height - s.border.top - s.border.bottom - s.padding.top - s.padding.bottom,
+        ),
+        (_, Some(s)) => fallback(s),
+        _ => (300.0, 150.0),
+    })
+}
+
 /// Build a child browsing-context realm (an `<iframe>` when `is_aux` is false, or a `window.open`
 /// auxiliary window when true): resolve the document HTML from `srcdoc`/`url`, create a fresh
 /// Lumen realm, install the browser env + frame overlay, run the document's classic scripts, and
@@ -603,31 +624,7 @@ fn build_browsing_context(
     let child_host = if is_aux {
         crate::HostContext::current()
     } else {
-        crate::forced_layout::ensure_layout_fresh(&page_state);
-        let rect = page_state
-            .layout_rects
-            .borrow()
-            .get(&(node_id as usize))
-            .copied();
-        let (width, height) = crate::style_query::with_cascade_map(&page_state, |_doc, styles| {
-            let style = styles.get(&dom::NodeId(node_id as usize));
-            match (rect, style) {
-                (Some((_, _, width, height)), Some(style)) => (
-                    width
-                        - style.border.left
-                        - style.border.right
-                        - style.padding.left
-                        - style.padding.right,
-                    height
-                        - style.border.top
-                        - style.border.bottom
-                        - style.padding.top
-                        - style.padding.bottom,
-                ),
-                (_, Some(style)) => (style.width.unwrap_or(300.0), style.height.unwrap_or(150.0)),
-                _ => (300.0, 150.0),
-            }
-        });
+        let (width, height) = frame_content_size(&page_state, dom::NodeId(node_id as usize));
         crate::HostContext::current().child_viewport(width.max(1.0) as u32, height.max(1.0) as u32)
     };
     let nav_type = nav_type.to_string();
@@ -1098,6 +1095,34 @@ fn extract_envelope_string(env: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn hidden_frame_ignores_stale_boxes_without_forcing_parent_layout() {
+        set_device_metrics(800, 600, 1.0);
+        let doc = html::parse(&format!(
+            "<html><body><div style='display:none'><iframe style='width:123px'></iframe></div>{}</body></html>",
+            "<p>unrelated</p>".repeat(1024)
+        ));
+        let id = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "iframe"))
+            .unwrap();
+        let parent = doc.get(id).parent.unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        state
+            .layout_rects
+            .borrow_mut()
+            .insert(id.0, (0., 0., 700., 500.));
+        state.bump_dom_version();
+        assert_eq!(super::frame_content_size(&state, id), (123., 150.));
+        assert_ne!(state.rects_dom_version.get(), state.dom_version.get());
+        if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(parent).data {
+            e.attrs.shift_remove("style");
+        }
+        state.bump_dom_version();
+        assert_eq!(super::frame_content_size(&state, id).0, 123.);
+        assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
+    }
 
     #[test]
     fn frame_origin_disclosure_is_limited_to_requested_web_origins() {
