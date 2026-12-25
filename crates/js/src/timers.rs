@@ -353,6 +353,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
 }
 
 pub(super) fn run_phase(ctx: &mut Ctx, phase: &str) -> bool {
+    if phase != "frame" && environment::locks::run_task(ctx) {
+        return true;
+    }
     if ctx
         .realm_resource_for_host::<RefCell<Clock>>(&ctx.global_this())
         .is_none()

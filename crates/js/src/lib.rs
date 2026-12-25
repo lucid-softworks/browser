@@ -6138,7 +6138,82 @@ mod tests {
             "#,
         );
         assert_eq!(out.error, None, "{out:?}");
-        assert_eq!(out.console, ["sync,startup,exclusive,finished,next,42,failed,released"]);
+        assert_eq!(
+            out.console,
+            ["sync,startup,exclusive,finished,next,42,failed,released"]
+        );
+    }
+
+    #[test]
+    fn web_locks_respect_writer_order_and_report_contention() {
+        let out = env_eval(
+            "https://queue.locks.test/",
+            r#"
+            const locks = navigator.locks, seen = [];
+            let release;
+            const wait = new Promise(resolve => release = resolve);
+            locks.request("x", {mode:"shared"}, () => {seen.push("a"); return wait});
+            locks.request("x", {mode:"shared"}, () => {seen.push("b"); release()});
+            locks.request("x", () => seen.push("writer"));
+            locks.request("x", {mode:"shared"}, () => console.log(seen.join(",")));
+            locks.request("x", {ifAvailable:true,mode:"shared"}, lock => console.log(lock === null));
+            locks.query().then(q => console.log(q.held.length, q.pending.length, q.pending[0].mode));
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.console, ["2 2 exclusive", "true", "a,b,writer"]);
+    }
+
+    #[test]
+    fn web_locks_cancel_waiters_and_reject_displaced_owners() {
+        let out = env_eval(
+            "https://cancel.locks.test/",
+            r#"
+            const locks = navigator.locks, aborter = new AbortController();
+            const owner = locks.request("x", () => new Promise(() => {})).catch(e => e.name);
+            const pending = locks.request("x", {signal:aborter.signal}, () => "unexpected").catch(e => e);
+            aborter.abort("cancelled");
+            const replacement = locks.request("x", {steal:true}, lock => lock.name);
+            Promise.all([owner,pending,replacement]).then(values => console.log(values.join(",")));
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.console, ["AbortError,cancelled,x"]);
+    }
+
+    #[test]
+    fn web_locks_release_on_session_drop_and_isolate_origins() {
+        let open = |url| {
+            let (session, _, outputs) = Session::new(
+                html::parse("<body>"),
+                vec![r#"var acquired = false;
+                    navigator.locks.request("x", () => {
+                        acquired = true;
+                        return new Promise(() => {});
+                    });"#
+                    .to_string()],
+                Vec::new(),
+                HashMap::new(),
+                url,
+                no_fetch(),
+                no_request(),
+                no_ws(),
+                noop_cookie_get(),
+                noop_cookie_set(),
+                None,
+            );
+            assert_eq!(outputs[0].error, None);
+            session
+        };
+        let first = open("https://session.locks.test/");
+        let second = open("https://session.locks.test/other");
+        let unrelated = open("https://other.locks.test/");
+        assert_eq!(first.repl_eval("acquired").0, "true");
+        assert_eq!(unrelated.repl_eval("acquired").0, "true");
+        assert_eq!(second.repl_eval("acquired").0, "false");
+        drop(first);
+        second.tick();
+        assert_eq!(second.repl_eval("acquired").0, "true");
     }
 
     #[test]
