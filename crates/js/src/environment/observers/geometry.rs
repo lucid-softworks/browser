@@ -156,18 +156,27 @@ impl Rect {
         let viewport = root.value(ctx)?;
         let visible = clip.unwrap_or_default().value(ctx)?;
         let time = call(ctx, "__loopNow", &[])?;
-        object(
+        let fields = object(
             ctx,
             &[
                 ("target", target),
                 ("isIntersecting", Bool(clip.is_some())),
+                // Visibility tracking is not enabled by the geometry observer.
+                ("isVisible", Bool(false)),
                 ("intersectionRatio", Num(ratio)),
                 ("boundingClientRect", bounds),
                 ("intersectionRect", visible),
                 ("rootBounds", viewport),
                 ("time", time),
             ],
-        )
+        )?;
+        let entry = ctx.new_object_with_proto(&collections::root(ctx, "intersection.prototype"));
+        ctx.invoke(
+            collections::root(ctx, "collections.set"),
+            collections::root(ctx, "intersection.entries"),
+            &[entry.clone(), fields],
+        )?;
+        Ok(entry)
     }
 }
 type Batches = BTreeMap<(bool, usize), Vec<Value>>;
@@ -281,7 +290,46 @@ fn frame(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     send(ctx, batches)?;
     Ok(Bool(any))
 }
+fn install_entry(ctx: &mut Ctx, g: &Value) -> Js<()> {
+    let ctor =
+        wrappers::Interfaces::new(ctx)?.define(ctx, "IntersectionObserverEntry", None, true)?;
+    let proto = ctx.member_get(&ctor, "prototype")?;
+    let weak = global(ctx, "WeakMap")?;
+    let entries = ctx.construct_value(weak, &[])?;
+    ctx.set_realm_value_for_host(g, "intersection.entries", entries);
+    ctx.set_realm_value_for_host(g, "intersection.prototype", proto.clone());
+    for key in [
+        "time",
+        "rootBounds",
+        "boundingClientRect",
+        "intersectionRect",
+        "isIntersecting",
+        "isVisible",
+        "intersectionRatio",
+        "target",
+    ] {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, this, _| {
+                let fields = ctx.invoke(
+                    root(ctx, "collections.get"),
+                    root(ctx, "intersection.entries"),
+                    &[this],
+                )?;
+                if matches!(fields, Undefined) {
+                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                }
+                ctx.member_get(&fields, key)
+            }),
+        );
+        ctx.define_accessor_value(&proto, key, Some(get), None, true);
+    }
+    Ok(())
+}
+
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
+    install_entry(ctx, g)?;
     for (name, n, f) in [
         (
             "__frameIntersections",

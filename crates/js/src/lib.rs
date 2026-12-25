@@ -6933,6 +6933,35 @@ mod tests {
     }
 
     #[test]
+    fn intersection_entries_expose_native_readonly_geometry() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const proto = window.IntersectionObserverEntry.prototype;
+            const getter = Object.getOwnPropertyDescriptor(proto, "isIntersecting").get;
+            let illegal = false, branded = false;
+            try { new IntersectionObserverEntry() } catch(e) { illegal = e instanceof TypeError }
+            try { getter.call({}) } catch(e) { branded = e instanceof TypeError }
+            let entry;
+            const io = new IntersectionObserver(entries => { entry = entries[0] });
+            io.observe(document.body);
+            const item = __observedTargets()[0];
+            __deliverObservations([{...item, x:1,y:2,width:40,height:20,rootW:320,rootH:200,
+                isIntersecting:true, ix:1,iy:2,iw:20,ih:20,intersectionRatio:0.5}]);
+            io.disconnect();
+            illegal && branded && "isIntersecting" in proto &&
+                entry instanceof IntersectionObserverEntry && entry.target === document.body &&
+                !Reflect.set(entry, "isIntersecting", false) && entry.isIntersecting &&
+                entry.isVisible === false && entry.intersectionRatio === 0.5 &&
+                entry.rootBounds.width === 320 && entry.boundingClientRect.right === 41 &&
+                entry.intersectionRect.width === 20 && typeof entry.time === "number"
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn observers_and_performance_do_not_throw() {
         let out = env_eval(
             "https://example.com/",
