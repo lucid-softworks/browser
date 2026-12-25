@@ -148,6 +148,10 @@ fn order_subtree(
             clips.absolute = true;
         }
     }
+    // Absolute descendants of static wrappers participate in the positioned
+    // paint order of their containing block. Otherwise sorting a static
+    // wrapper before a fixed backdrop hides even its later positioned content.
+    let positioned_parent = crate::position_of(boxx, styles) != Position::Static;
     let mut index = 0;
     while index < boxx.children.len() {
         let child = &mut boxx.children[index];
@@ -172,7 +176,7 @@ fn order_subtree(
             None
         } else if escape.is_some() {
             escape.as_deref_mut()
-        } else if child.style.clips_overflow {
+        } else if child.style.clips_overflow || positioned_parent {
             Some(&mut escaped)
         } else {
             None
