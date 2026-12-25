@@ -4139,7 +4139,7 @@ mod tests {
         );
         let base = "https://example.com/";
         let (_, logs) = run_scripts(html::parse(&html), base);
-        let (_, _, live_logs) = start_session(html::parse(&html), base, None, None::<fn()>);
+        let (_, _, live_logs) = start_session(html::parse(&html), base, base, None, None::<fn()>);
         std::fs::remove_file(path).unwrap();
         for lines in [logs, live_logs] {
             assert!(lines.iter().any(|s| s == "ready 61 60"), "{lines:?}");
@@ -4220,6 +4220,37 @@ mod tests {
         assert_eq!(
             sources[1],
             ScriptSource::External("https://a.com/x/app.js".to_string())
+        );
+    }
+
+    #[test]
+    fn base_href_keeps_the_document_url_for_page_scripts() {
+        let mut e = load_rendered(
+            r#"<!doctype html><base href="https://cdn.example/assets/">
+            <a href="help.html">Help</a>
+            <script>window.startupURL = location.href</script>"#,
+            "base_href_document.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                "startupURL.endsWith('base_href_document.html') &&
+                 startupURL === document.URL && document.documentURI === location.href"
+            ),
+            "true"
+        );
+        assert_eq!(
+            e.console_eval("new Request('config.json').url"),
+            "https://cdn.example/assets/config.json"
+        );
+        assert_eq!(
+            e.console_eval("document.baseURI"),
+            "https://cdn.example/assets/"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('a').href"),
+            "https://cdn.example/assets/help.html"
         );
     }
 

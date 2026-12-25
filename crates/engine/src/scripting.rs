@@ -786,6 +786,7 @@ pub fn run_scripts(doc: dom::Document, base: &str) -> (dom::Document, Vec<String
 #[allow(clippy::type_complexity)]
 pub(crate) fn start_session(
     doc: dom::Document,
+    document_url: &str,
     base: &str,
     initial_rects: Option<js::LayoutSnapshot>,
     mut preview: Option<impl FnOnce()>,
@@ -852,7 +853,7 @@ pub(crate) fn start_session(
         classic,
         entries,
         module_sources,
-        base,
+        document_url,
         fetcher,
         request_fetcher,
         ws_connector,
