@@ -1853,7 +1853,7 @@ pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<()
 
 /// Canonicalize numeric tokens while retaining quoted text and identifier boundaries.
 /// Work on bytes because the syntax being recognized is ASCII; non-ASCII bytes are copied verbatim.
-fn normalize_css_numbers(input: &str) -> String {
+pub(crate) fn normalize_css_numbers(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1918,12 +1918,6 @@ fn normalize_css_numbers(input: &str) -> String {
     }
     // Only complete ASCII tokens changed, so the original UTF-8 boundaries remain intact.
     String::from_utf8(out).expect("CSS numeric normalization preserves UTF-8")
-}
-
-fn prim_normalize_css_numbers(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let input = arg_str(scope, &args, 0);
-    let normalized = normalize_css_numbers(&input);
-    rv.set(js_str(scope, &normalized));
 }
 
 /// `__documentNamesVersion()` — see `HostState::document_names_version`.
@@ -2044,12 +2038,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
             array_buffer_byte_length,
         );
     }
-    set_fn(
-        scope,
-        global,
-        "__normalizeCssNumbers",
-        prim_normalize_css_numbers,
-    );
     set_fn(scope, global, "__createElement", prim_create_element);
     set_fn(scope, global, "__createText", prim_create_text);
     set_fn(scope, global, "__createComment", prim_create_comment);

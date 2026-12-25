@@ -69,7 +69,7 @@ fn readonly(ctx: &mut Ctx) -> Js {
         ],
     )?)
 }
-fn kebab(key: &str) -> String {
+pub(crate) fn kebab(key: &str) -> String {
     if key.contains('-') {
         return key.to_ascii_lowercase();
     }

@@ -11,6 +11,7 @@ pub(super) mod canvas;
 pub(super) mod channel;
 pub(super) mod clone;
 pub(super) mod cookies;
+pub(crate) mod cssom;
 pub(super) mod custom;
 pub(super) mod dataset;
 pub(super) mod documents;

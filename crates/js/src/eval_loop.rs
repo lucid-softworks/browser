@@ -122,6 +122,7 @@ pub(crate) fn prepare_environment(
     environment::xml::install(scope).map_err(|_| "DOMParser")?;
     environment::custom::constructor(scope).map_err(|_| "HTMLElement")?;
     interfaces::install(scope, &global).map_err(|_| "browser interfaces")?;
+    environment::cssom::install(scope).map_err(|_| "CSSOM")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
     environment::shadow::install(host.context()).map_err(|_| "shadow DOM")?;
