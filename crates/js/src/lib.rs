@@ -986,6 +986,35 @@ mod tests {
     }
 
     #[test]
+    fn node_identity_getters_accept_borrowed_receivers() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const getter = key => Object.getOwnPropertyDescriptor(Node.prototype, key).get;
+            const name = getter('nodeName'), kind = getter('nodeType');
+            const script = document.createElement('script');
+            const nodes = [script, document, document.createTextNode('x'),
+                document.createElementNS('urn:test', 't:Item'), document.createAttribute('id')];
+            let rejected = 0;
+            for (const get of [name, kind]) {
+                try { get.call({nodeName:'FAKE',nodeType:1}); }
+                catch (err) { if (err instanceof TypeError) rejected++; }
+            }
+            [String.prototype.toLowerCase.call(name.call(script)),
+             nodes.map(n => kind.call(n) + ':' + name.call(n)).join(','), rejected].join('|')
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("script|1:SCRIPT,9:#document,3:#text,1:t:Item,2:id|2")
+        );
+    }
+
+    #[test]
     fn prototype_child_getters_support_repeated_toolbar_updates() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(

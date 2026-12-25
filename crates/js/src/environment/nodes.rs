@@ -24,6 +24,33 @@ fn check(ctx: &mut Ctx, node: &Value) -> Js<Option<NodeId>> {
     }
     Err(illegal(ctx))
 }
+fn identity(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
+    let Some(id) = check(ctx, &obj)? else {
+        // Attr and detached document facades store their identity as data.
+        let desc = collections::reflect(ctx, "getOwnPropertyDescriptor", &[obj, Value::str(key)])?;
+        if desc.as_obj().is_some() {
+            return ctx.member_get(&desc, "value");
+        }
+        return Err(illegal(ctx));
+    };
+    // Read the arena directly so a page's own nodeName or nodeType
+    // property cannot change the result of a borrowed prototype getter.
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let data = &doc.get(id).data;
+    if key == "nodeType" {
+        return Ok(Num(node_type(data).into()));
+    }
+    let name = wrappers::arena_name(ctx, data);
+    if matches!(data, NodeData::Element(_)) {
+        drop(doc);
+        let meta = creation::document::metadata(ctx, id)?;
+        if meta.as_obj().is_some() {
+            return wrappers::qualified_name(ctx, &meta);
+        }
+    }
+    Ok(name)
+}
 fn content(ctx: &mut Ctx, obj: Value, set: bool, args: &[Value]) -> Js {
     check(ctx, &obj)?;
     let kind = number(ctx, &obj, "nodeType")? as i32;
@@ -207,6 +234,14 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         ],
     )?;
     let node = prototype(ctx, "Node")?;
+    for key in ["nodeName", "nodeType"] {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, obj, _| identity(ctx, obj, key)),
+        );
+        ctx.define_accessor_value(&node, key, Some(get), None, true);
+    }
     let get = ctx.new_native_fn(
         "get textContent",
         0,

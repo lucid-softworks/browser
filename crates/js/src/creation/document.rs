@@ -5,7 +5,7 @@ use dom::{NodeData, NodeId};
 use Value::{Bool, Null, Num, Undefined};
 type Js<T = Value> = Result<T, Value>;
 
-fn metadata(ctx: &mut Ctx, id: NodeId) -> Js {
+pub(crate) fn metadata(ctx: &mut Ctx, id: NodeId) -> Js {
     let table = ctx
         .realm_value_for_host(&ctx.global_this(), "browser.names")
         .expect("document names");
