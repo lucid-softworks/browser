@@ -11,6 +11,7 @@ pub(super) mod navigator;
 pub(super) mod observers;
 pub(super) mod performance;
 pub(super) mod points;
+pub(super) mod ranges;
 mod viewport;
 type Js<T = Value> = Result<T, Value>;
 // A native method can be called through another window's proxy. Route
@@ -263,4 +264,24 @@ pub(crate) fn stylesheet_events(ctx: &mut Ctx, events: &[(usize, String, bool)])
         invoke(ctx, &link, "dispatchEvent", &[e])?;
     }
     Ok(Undefined)
+}
+
+fn iterator(ctx: &mut Ctx, obj: &Value, method: &str) -> Js<()> {
+    let sym = global(ctx, "Symbol")?;
+    let key = ctx.member_get(&sym, "iterator")?;
+    let f = ctx.member_get(obj, method)?;
+    let desc = object(
+        ctx,
+        &[
+            ("value", f),
+            ("writable", Bool(true)),
+            ("configurable", Bool(true)),
+        ],
+    )?;
+    ctx.invoke(
+        collections::root(ctx, "browser.defineProperty"),
+        Undefined,
+        &[obj.clone(), key, desc],
+    )?;
+    Ok(())
 }

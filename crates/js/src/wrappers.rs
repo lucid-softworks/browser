@@ -603,6 +603,17 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let anchor = ctx.invoke(symbol, Value::Undefined, &[])?;
     ctx.set_realm_value_for_host(global, "browser.wrapperAnchor", anchor);
     creation::install(ctx, global)?;
+    let lookup = ctx.new_native_fn(
+        "__nodeFor",
+        1,
+        Rc::new(
+            |ctx, _, args| match args.first().and_then(|v| node_id(ctx, v)) {
+                Some(id) => creation::document::wrap(ctx, id),
+                None => Ok(Value::Null),
+            },
+        ),
+    );
+    hidden(ctx, global, "__nodeFor", lookup)?;
     let apply = ctx.new_native_fn(
         "__applyNodePrototype",
         2,

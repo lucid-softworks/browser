@@ -2,12 +2,12 @@
 //! entirely in Rust, without building JS arrays of every ancestor's children.
 use super::*;
 use dom::{Document, NodeData, NodeId};
-use Value::{Bool, Null, Num, Undefined};
+use Value::{Null, Num, Undefined};
 
 type Js = Result<Value, Value>;
 const HTML: &str = "http://www.w3.org/1999/xhtml";
 
-fn path(doc: &Document, mut id: NodeId) -> (NodeId, Vec<usize>) {
+pub(super) fn path(doc: &Document, mut id: NodeId) -> (NodeId, Vec<usize>) {
     let mut indices = Vec::new();
     while let Some(parent) = doc.get(id).parent {
         let Some(index) = doc.get(parent).children.iter().position(|c| *c == id) else {
@@ -20,42 +20,12 @@ fn path(doc: &Document, mut id: NodeId) -> (NodeId, Vec<usize>) {
     (id, indices)
 }
 
-fn position(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
+fn position(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let node = |ctx: &mut Ctx, i: usize| args.get(i).and_then(|v| wrappers::node_id(ctx, v));
     let a = node(ctx, 0);
-    let b = node(ctx, if op == "__cmpBoundary" { 2 } else { 1 });
+    let b = node(ctx, 1);
     let state = host_state(ctx);
     let doc = state.doc.borrow();
-    if op == "__rootId" || op == "__isInclusiveAncestor" {
-        let mut cur = if op == "__rootId" { a } else { b };
-        while let Some(id) = cur {
-            if op == "__isInclusiveAncestor" && cur == a {
-                return Ok(Bool(true));
-            }
-            cur = doc.get(id).parent;
-            if cur.is_none() && op == "__rootId" {
-                return Ok(Num(id.0 as f64));
-            }
-        }
-        return Ok(if op == "__rootId" {
-            Num(-1.)
-        } else {
-            Bool(false)
-        });
-    }
-    if op == "__cmpBoundary" {
-        let offset =
-            |i: usize| args.get(i).and_then(Value::as_num_opt).unwrap_or_default() as usize;
-        let (x, y) = (offset(1), offset(3));
-        if a == b {
-            return Ok(Num(x.cmp(&y) as i8 as f64));
-        }
-        let mut ax = a.map(|id| path(&doc, id).1).unwrap_or_default();
-        let mut by = b.map(|id| path(&doc, id).1).unwrap_or_default();
-        ax.push(x);
-        by.push(y);
-        return Ok(Num(ax.cmp(&by) as i8 as f64));
-    }
     const PRECEDING: u8 = 2;
     const FOLLOWING: u8 = 4;
     const DISCONNECTED: u8 = 1 | 32;
@@ -213,19 +183,8 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
 }
 
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
-    for (name, n) in [
-        ("__rootId", 1),
-        ("__cmpBoundary", 4),
-        ("__cmpDocPos", 2),
-        ("__isInclusiveAncestor", 2),
-    ] {
-        let f = ctx.new_native_fn(
-            name,
-            n,
-            Rc::new(move |ctx, _, args| position(ctx, name, args)),
-        );
-        wrappers::hidden(ctx, global, name, f)?;
-    }
+    let f = ctx.new_native_fn("__cmpDocPos", 2, Rc::new(position));
+    wrappers::hidden(ctx, global, "__cmpDocPos", f)?;
     for name in [
         "__tagIds",
         "__tagIdsNS",

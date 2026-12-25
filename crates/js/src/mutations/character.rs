@@ -11,7 +11,7 @@ fn len(ctx: &mut Ctx, s: &Value) -> Js<usize> {
         .as_num_opt()
         .unwrap_or_default() as usize)
 }
-fn slice(ctx: &mut Ctx, s: &Value, start: usize, end: usize) -> Js {
+pub(crate) fn slice(ctx: &mut Ctx, s: &Value, start: usize, end: usize) -> Js {
     let f = ctx
         .realm_value_for_host(&ctx.global_this(), "mutation.slice")
         .unwrap();

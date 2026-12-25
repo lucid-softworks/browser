@@ -104,7 +104,7 @@ fn check_cycle(ctx: &mut Ctx, p: NodeId, n: NodeId) -> Js<()> {
     }
     Ok(())
 }
-fn validate(
+pub(super) fn validate(
     ctx: &mut Ctx,
     p: NodeId,
     n: NodeId,

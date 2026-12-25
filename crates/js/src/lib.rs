@@ -10192,12 +10192,15 @@ mod tests {
                 assert_eq!(metrics,format!("{width},400,{},{dark},{bytes}",if dark {2} else {1}));
                 let (initial,_,_) = session.repl_eval("getComputedStyle(document.getElementById('box')).width");
                 assert_eq!(initial,format!("{}px",width/2));
-                let marker = if dark { 7 } else { 3 };
-                let script = format!("__commitSelection({marker},1,{marker},4); __clearHighlights(); __addHighlight('tab{marker}',{marker}); window.scrollTo(0,{});",width/2);
-                session.repl_eval(&script);
+                let offset = if dark { 1 } else { 2 };
+                let script = format!("const text=document.getElementById('box').firstChild;
+                    getSelection().setBaseAndExtent(text,{offset},text,4);
+                    CSS.highlights.set('tab{offset}',new Highlight(getSelection().getRangeAt(0)));
+                    window.scrollTo(0,{}); text.__node",width/2);
+                let marker = session.repl_eval(&script).0.parse::<usize>().unwrap();
                 barrier.wait();
-                assert_eq!(active_selection(),Some((marker,1,marker,4)));
-                assert_eq!(active_highlights(),vec![(marker,format!("tab{marker}"))]);
+                assert_eq!(active_selection(),Some((marker,offset,marker,4)));
+                assert_eq!(active_highlights(),vec![(marker,format!("tab{offset}"))]);
                 assert_eq!(take_pending_scroll(),Some((width/2) as f32));
                 assert_eq!(take_pending_scroll(),None);
                 // Live host changes must reach the already-running session and invalidate its

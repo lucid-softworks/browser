@@ -89,7 +89,7 @@ fn hit(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     let _host = enter_host(ctx);
     let position = op == "caretPositionFromPoint";
     if position && args.len() < 2 {
-        return Err(ctx.make_error("TypeError",&format!("Failed to execute 'caretPositionFromPoint' on 'Document': 2 arguments required, but only {} present.",args.len())));
+        return Err(ctx.make_error("TypeError",format!("Failed to execute 'caretPositionFromPoint' on 'Document': 2 arguments required, but only {} present.",args.len())));
     }
     let x = ctx.coerce_number(arg(args, 0))?;
     let y = ctx.coerce_number(arg(args, 1))?;

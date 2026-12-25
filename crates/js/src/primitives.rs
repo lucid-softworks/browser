@@ -665,6 +665,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
         if state.doc.borrow().get(child).parent.is_some() {
+            environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
@@ -679,6 +680,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
             d.get_mut(parent).children.push(child);
             old_parent
         };
+        environment::ranges::live::inserted(scope, child);
         if state.observers_active.get() {
             // A move is a removal from the old parent + an addition to the new one.
             if let Some(old_parent) = old_parent {
@@ -714,6 +716,7 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
         if state.doc.borrow().get(child).parent.is_some() {
+            environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
@@ -732,6 +735,7 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
             }
             old_parent
         };
+        environment::ranges::live::inserted(scope, child);
         if state.observers_active.get() {
             if let Some(old) = old_parent {
                 if old != parent {
@@ -764,6 +768,7 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
         if state.doc.borrow().get(child).parent == Some(parent) {
+            environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
@@ -1543,13 +1548,6 @@ pub(crate) fn prim_head_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeRe
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
 }
 
-/// `__rootId() -> id` (the Document root node)
-pub(crate) fn prim_root_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let state = host_state(scope);
-    let root = state.doc.borrow().root();
-    rv.set_double(root.0 as f64);
-}
-
 /// `__titleText() -> string`
 pub(crate) fn prim_title_text(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     let state = host_state(scope);
@@ -1850,40 +1848,6 @@ pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<()
     );
     scope.member_set(&console, "assert", assert)?;
     scope.member_set(global, "console", console)
-}
-
-/// `__commitSelection(startEl, startOff, endEl, endOff)` — record the active programmatic text
-/// selection (boundary *elements* + char offsets, document order) so the engine can paint the
-/// `::selection` highlight. Called by `getSelection()` mutators. Any missing/invalid boundary clears
-/// the selection.
-pub(crate) fn prim_commit_selection(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let sel = match (arg_node(scope, &args, 0), arg_node(scope, &args, 2)) {
-        (Some(s), Some(e)) => {
-            let so = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u32;
-            let eo = args.get(3).number_value(scope).unwrap_or(0.0).max(0.0) as u32;
-            Some((s.0, so, e.0, eo))
-        }
-        _ => None,
-    };
-    crate::set_active_selection(sel);
-}
-
-/// `__clearHighlights()` — drop all CSS Custom Highlight registrations (the JS worker rebuilds them
-/// from scratch on every `CSS.highlights`/`Highlight` change).
-pub(crate) fn prim_clear_highlights(_scope: &mut Ctx, _args: NativeArgs, _rv: &mut NativeReturn) {
-    crate::clear_active_highlights();
-}
-
-/// `__addHighlight(name, nodeId)` — register that `nodeId` is covered by the highlight `name`
-/// (its `::highlight(name)` pseudo applies). Called once per node in each registered highlight's
-/// ranges.
-pub(crate) fn prim_add_highlight(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let name = arg_str(scope, &args, 0);
-    if let Some(node) = arg_node(scope, &args, 1) {
-        if !name.is_empty() {
-            crate::add_active_highlight(node.0, name);
-        }
-    }
 }
 
 /// Canonicalize numeric tokens while retaining quoted text and identifier boundaries.
@@ -2191,7 +2155,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__documentRootId", prim_document_root_id);
     set_fn(scope, global, "__bodyId", prim_body_id);
     set_fn(scope, global, "__headId", prim_head_id);
-    set_fn(scope, global, "__rootId", prim_root_id);
     set_fn(scope, global, "__titleText", prim_title_text);
     set_fn(scope, global, "__fetch", prim_fetch);
     set_fn(scope, global, "__request", prim_request);
@@ -2199,9 +2162,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__wsConnect", prim_ws_connect);
     set_fn(scope, global, "__wsSend", prim_ws_send);
     set_fn(scope, global, "__wsClose", prim_ws_close);
-    set_fn(scope, global, "__commitSelection", prim_commit_selection);
-    set_fn(scope, global, "__clearHighlights", prim_clear_highlights);
-    set_fn(scope, global, "__addHighlight", prim_add_highlight);
     set_fn(
         scope,
         global,
