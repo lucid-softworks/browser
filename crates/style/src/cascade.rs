@@ -535,6 +535,7 @@ pub(crate) struct Entry<'a> {
 /// build time (those conditions don't depend on the element). Selectors that the matcher would
 /// never match (combinators etc.) are dropped entirely.
 pub(crate) struct SelectorIndex<'a> {
+    has_cache: HasCache,
     pub(crate) by_id: HashMap<String, Vec<Entry<'a>>>,
     pub(crate) by_class: HashMap<String, Vec<Entry<'a>>>,
     pub(crate) by_type: HashMap<String, Vec<Entry<'a>>>,
@@ -616,11 +617,16 @@ mod selector_cache_tests {
 }
 
 impl<'a> SelectorIndex<'a> {
+    pub(crate) fn matches(&self, doc: &dom::Document, id: dom::NodeId, entry: &Entry<'_>) -> bool {
+        match_selector(doc, id, &entry.compiled.selector, Some(&self.has_cache))
+    }
+
     pub(crate) fn build(
         ua: &'a css::Stylesheet,
         author: &'a [css::Stylesheet],
     ) -> SelectorIndex<'a> {
         let mut idx = SelectorIndex {
+            has_cache: HasCache::default(),
             by_id: HashMap::new(),
             by_class: HashMap::new(),
             by_type: HashMap::new(),
@@ -1237,7 +1243,7 @@ pub(crate) fn compute_element_style<'a>(
     let mut consider = |entry: &Entry<'a>| {
         // The compound must match the originating element either way; the pseudo just routes the
         // declarations to the element's ::before/::after style.
-        if !complex_matches(doc, node_id, &entry.compiled.selector) {
+        if !index.matches(doc, node_id, entry) {
             return;
         }
         match &entry.compiled.pseudo_element {
@@ -1803,7 +1809,7 @@ pub fn compute_pseudo_style(
         if !matches!(&entry.compiled.pseudo_element, Some(pe) if pe.key() == pseudo_key) {
             continue;
         }
-        if !complex_matches(doc, node_id, &entry.compiled.selector) {
+        if !index.matches(doc, node_id, entry) {
             continue;
         }
         let origin = if entry.origin == 0 { 0 } else { 2 };

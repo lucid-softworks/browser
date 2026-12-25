@@ -1312,7 +1312,7 @@ fn relative_matches(
     let Some((_, next)) = rest.last() else {
         return true;
     };
-    let matches = |id| compound_matches(doc, id, next) && relative_matches(doc, id, rest);
+    let matches = |id| compound_matches(doc, id, next, None) && relative_matches(doc, id, rest);
     match comb {
         Combinator::Child => doc.get(anchor).children.iter().copied().any(matches),
         Combinator::Descendant => {
@@ -1347,25 +1347,73 @@ fn relative_matches(
     }
 }
 
+/// One anchor per :has() expression bounds storage by selector count.
+/// The index owns its compiled selectors throughout a single cascade. Their
+/// addresses identify expressions without retaining results across DOM edits.
+#[derive(Default)]
+pub(crate) struct HasCache {
+    last: std::cell::RefCell<std::collections::HashMap<*const Pseudo, (dom::NodeId, bool)>>,
+}
+
+impl HasCache {
+    fn matches(&self, pseudo: &Pseudo, id: dom::NodeId, evaluate: impl FnOnce() -> bool) -> bool {
+        let key = std::ptr::from_ref(pseudo);
+        if let Some(&(anchor, result)) = self.last.borrow().get(&key) {
+            if anchor == id {
+                return result;
+            }
+        }
+        let result = evaluate();
+        self.last.borrow_mut().insert(key, (id, result));
+        result
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn has_cache_checks_expression_and_anchor_before_reuse() {
+    let cache = HasCache::default();
+    let a = Pseudo::Has(Vec::new());
+    let b = Pseudo::Has(Vec::new());
+    let one = dom::NodeId(1);
+    let two = dom::NodeId(2);
+    assert!(cache.matches(&a, one, || true));
+    assert!(cache.matches(&a, one, || panic!("repeated positive search")));
+    assert!(!cache.matches(&b, one, || false));
+    assert!(!cache.matches(&b, one, || panic!("repeated negative search")));
+    assert!(!cache.matches(&a, two, || false));
+    assert_eq!(cache.last.borrow().len(), 2);
+}
+
 /// Match a full complex selector against node `id` (right-to-left with backtracking).
 pub(crate) fn complex_matches(doc: &dom::Document, id: dom::NodeId, sel: &ComplexSelector) -> bool {
+    match_selector(doc, id, sel, None)
+}
+
+pub(crate) fn match_selector(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    sel: &ComplexSelector,
+    cache: Option<&HasCache>,
+) -> bool {
     // Subject (parts[0]) must match `id`; then recurse leftward.
     if el_of(doc, id).is_none() {
         return false;
     }
-    if !compound_matches(doc, id, &sel.parts[0].1) {
+    if !compound_matches(doc, id, &sel.parts[0].1, cache) {
         return false;
     }
-    match_from(doc, id, &sel.parts, 1)
+    match_from(doc, id, &sel.parts, 1, cache)
 }
 
 /// Match the remaining parts `sel[idx..]` against the tree, given that `sel[idx-1]` matched at
 /// `node`. Each part carries the combinator relating it to the part on its right.
-pub(crate) fn match_from(
+fn match_from(
     doc: &dom::Document,
     node: dom::NodeId,
     parts: &[(Combinator, Compound)],
     idx: usize,
+    cache: Option<&HasCache>,
 ) -> bool {
     if idx >= parts.len() {
         return true;
@@ -1375,8 +1423,8 @@ pub(crate) fn match_from(
         Combinator::Subject => true, // shouldn't happen past index 0
         Combinator::Child => {
             if let Some(p) = parent_of(doc, node) {
-                if el_of(doc, p).is_some() && compound_matches(doc, p, compound) {
-                    return match_from(doc, p, parts, idx + 1);
+                if el_of(doc, p).is_some() && compound_matches(doc, p, compound, cache) {
+                    return match_from(doc, p, parts, idx + 1, cache);
                 }
             }
             false
@@ -1386,8 +1434,8 @@ pub(crate) fn match_from(
             let mut cur = parent_of(doc, node);
             while let Some(a) = cur {
                 if el_of(doc, a).is_some()
-                    && compound_matches(doc, a, compound)
-                    && match_from(doc, a, parts, idx + 1)
+                    && compound_matches(doc, a, compound, cache)
+                    && match_from(doc, a, parts, idx + 1, cache)
                 {
                     return true;
                 }
@@ -1397,15 +1445,17 @@ pub(crate) fn match_from(
         }
         Combinator::NextSibling => {
             if let Some(s) = prev_element_sibling(doc, node) {
-                if compound_matches(doc, s, compound) {
-                    return match_from(doc, s, parts, idx + 1);
+                if compound_matches(doc, s, compound, cache) {
+                    return match_from(doc, s, parts, idx + 1, cache);
                 }
             }
             false
         }
         Combinator::SubsequentSibling => {
             for s in prev_element_siblings(doc, node) {
-                if compound_matches(doc, s, compound) && match_from(doc, s, parts, idx + 1) {
+                if compound_matches(doc, s, compound, cache)
+                    && match_from(doc, s, parts, idx + 1, cache)
+                {
                     return true;
                 }
             }
@@ -1415,7 +1465,12 @@ pub(crate) fn match_from(
 }
 
 /// Does node `id` (which must be an element) match a single compound selector?
-pub(crate) fn compound_matches(doc: &dom::Document, id: dom::NodeId, c: &Compound) -> bool {
+fn compound_matches(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    c: &Compound,
+    cache: Option<&HasCache>,
+) -> bool {
     let Some(el) = el_of(doc, id) else {
         return false;
     };
@@ -1447,7 +1502,7 @@ pub(crate) fn compound_matches(doc: &dom::Document, id: dom::NodeId, c: &Compoun
         }
     }
     for p in &c.pseudos {
-        if !pseudo_matches(doc, id, el, p) {
+        if !pseudo_matches(doc, id, el, p, cache) {
             return false;
         }
     }
@@ -1531,11 +1586,12 @@ pub(crate) fn attr_matches(el: &dom::ElementData, a: &AttrSel) -> bool {
 }
 
 /// Match a pseudo-class against an element node.
-pub(crate) fn pseudo_matches(
+fn pseudo_matches(
     doc: &dom::Document,
     id: dom::NodeId,
     el: &dom::ElementData,
     p: &Pseudo,
+    cache: Option<&HasCache>,
 ) -> bool {
     match p {
         Pseudo::Root => el.tag.eq_ignore_ascii_case("html"),
@@ -1611,9 +1667,17 @@ pub(crate) fn pseudo_matches(
                 l == *want || l.starts_with(&format!("{want}-"))
             })
             .unwrap_or(false),
-        Pseudo::Has(list) => list.iter().any(|s| relative_matches(doc, id, &s.parts)),
-        Pseudo::Not(list) => !list.iter().any(|s| complex_matches(doc, id, s)),
-        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| complex_matches(doc, id, s)),
+        Pseudo::Has(list) => {
+            let evaluate = || list.iter().any(|s| relative_matches(doc, id, &s.parts));
+            match cache {
+                Some(cache) => cache.matches(p, id, evaluate),
+                None => evaluate(),
+            }
+        }
+        Pseudo::Not(list) => !list.iter().any(|s| match_selector(doc, id, s, cache)),
+        Pseudo::Is(list) | Pseudo::Where(list) => {
+            list.iter().any(|s| match_selector(doc, id, s, cache))
+        }
         Pseudo::NeverMatch => false,
     }
 }
