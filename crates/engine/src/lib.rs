@@ -4049,6 +4049,25 @@ mod tests {
     }
 
     #[test]
+    fn split_bundles_run_late_startup_scripts_in_both_load_paths() {
+        let path = std::env::temp_dir().join(format!("split_{}.js", rand_suffix()));
+        std::fs::write(&path, "parts.push(parts.length);").unwrap();
+        let src = format!("<script src='file://{}'></script>", path.display());
+        let html = format!(
+            "<html><body><script>var parts = [];</script>{}
+             <script>console.log('ready', parts.length, parts[60])</script></body></html>",
+            src.repeat(61)
+        );
+        let base = "https://example.com/";
+        let (_, logs) = run_scripts(html::parse(&html), base);
+        let (_, _, live_logs) = start_session(html::parse(&html), base, None, None::<fn()>);
+        std::fs::remove_file(path).unwrap();
+        for lines in [logs, live_logs] {
+            assert!(lines.iter().any(|s| s == "ready 61 60"), "{lines:?}");
+        }
+    }
+
+    #[test]
     fn external_script_fetch_failure_is_noted_in_order() {
         // The src resolves but points at a nonexistent local file, so the fetch fails and we
         // emit a `[failed to load script: …]` note rather than aborting the load.
