@@ -4,6 +4,7 @@ pub(crate) struct CachedCascade {
     version: u64,
     styles: HashMap<dom::NodeId, style::ComputedStyle>,
     scope: CascadeScope,
+    additional_branches: Vec<dom::NodeId>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,6 +22,7 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     if current.is_some_and(|c| {
         c.scope == CascadeScope::Document
             || c.scope == target
+            || matches!(target, CascadeScope::Branch(id) if c.additional_branches.contains(&id))
             || matches!(target, CascadeScope::Element(id) if c.styles.contains_key(&id))
     }) {
         return;
@@ -28,8 +30,23 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     let doc = state.doc.borrow();
     let sheets = state.author_sheets(&doc);
     // An isolated read after a mutation need not style thousands of siblings.
-    // A second, unrelated read at the same version promotes to a full map,
-    // amortizing stylesheet setup for scripts that scan many elements.
+    // Card scripts often read a few labels between mutations. Keep up to
+    // three small branches at this version before promoting longer scans to
+    // a document cascade. Ancestors appear in each partial map, but only
+    // explicitly cascaded branch roots guarantee complete descendant styles.
+    if let (Some(c), CascadeScope::Branch(id)) = (current, target) {
+        if matches!(c.scope, CascadeScope::Branch(_))
+            && c.additional_branches.len() < 2
+            && c.styles.len() <= doc.len() / 8
+        {
+            if let Some(styles) = style::cascade_branch(&doc, &sheets, id) {
+                let c = cache.as_mut().expect("current branch cache");
+                c.styles.extend(styles);
+                c.additional_branches.push(id);
+                return;
+            }
+        }
+    }
     if current.is_none() && doc.len() >= 1024 {
         let partial = match target {
             CascadeScope::Element(id) => style::cascade_ancestors(&doc, &sheets, id),
@@ -41,6 +58,7 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
                 version,
                 styles,
                 scope: target,
+                additional_branches: Vec::new(),
             });
             return;
         }
@@ -49,6 +67,7 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
         version,
         styles: style::cascade(&doc, &sheets),
         scope: CascadeScope::Document,
+        additional_branches: Vec::new(),
     });
 }
 
@@ -1066,6 +1085,50 @@ mod cascade_tests {
         state.bump_dom_version();
         assert_eq!(read(), "hellohidden");
         with_cascade_map(&state, |_, map| assert!(map.len() >= 1024));
+    }
+
+    #[test]
+    fn cached_ancestors_still_need_descendant_styles_for_inner_text() {
+        let doc = html::parse(&format!(
+            "<article><span>first</span><b style='display:none'>hidden</b><i>last</i></article>{}",
+            "<aside>unrelated</aside>".repeat(1024)
+        ));
+        let span = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "span"))
+            .unwrap();
+        let article = doc.get(span).parent.unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        assert_eq!(rendered_text(&state, span).unwrap(), "first");
+        assert_eq!(rendered_text(&state, article).unwrap(), "firstlast");
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        with_cascade_map(&state, |_, map| assert!(map.len() >= 1024));
+    }
+
+    #[test]
+    fn rendered_text_caches_small_branches_and_promotes_long_scans() {
+        let doc = html::parse(&format!(
+            "<style>article {{ text-transform: uppercase }} span {{ display:none }}</style>
+             <article>a<span>hidden</span></article><section>b</section><nav>c</nav><footer>d</footer>{}",
+            "<aside>unrelated</aside>".repeat(1024)
+        ));
+        let [a, b, c, d] =
+            ["article", "section", "nav", "footer"].map(|tag| {
+                (0..doc.len()).map(dom::NodeId).find(|&id|
+                matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == tag)).unwrap()
+            });
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        let read = |id| rendered_text(&state, id).unwrap();
+        assert_eq!(read(a), "A");
+        assert_eq!(read(b), "b");
+        assert_eq!(read(a), "A");
+        assert_eq!(read(c), "c");
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        assert_eq!(read(d), "d");
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() >= 1024);
+        set_dom_attribute(&state, a, "style".into(), "text-transform:none".into());
+        assert_eq!(read(a), "a");
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
     }
 
     #[test]
