@@ -287,8 +287,10 @@ pub(super) fn content(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
     if cached.as_obj().is_some() {
         return Ok(cached);
     }
-    // Use the child's actual document so nodes and DOMExceptions share its realm.
+    // Keep initial about:blank nodes in the parent's arena. Adoption can then
+    // move the original wrapper, including its listeners and expando properties.
     if field(ctx, el, "__frameLoadedKey")?.as_ref() == "about:blank" {
+        let doc = blank_document(ctx, el)?;
         let win = content(ctx, el, "contentWindow")?;
         hidden(ctx, &doc, "defaultView", win)?;
         hidden(ctx, el, "__cdocWrap", doc.clone())?;

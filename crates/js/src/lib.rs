@@ -8347,6 +8347,24 @@ mod tests {
     }
 
     #[test]
+    fn blank_frame_adoption_moves_the_original_wrapper() {
+        let page = html::parse(r#"<body><iframe src="about:blank"></iframe></body>"#);
+        let script = r#"
+            const doc = frames[0].document;
+            [false, true].every(attached => {
+                const node = doc.createElement("div");
+                if (attached) doc.body.appendChild(node);
+                if (node.ownerDocument !== doc) return false;
+                document.body.appendChild(node);
+                return node.ownerDocument === document && node === document.body.lastChild &&
+                    node.parentNode === document.body && !doc.body.contains(node);
+            })
+        "#;
+        let (_, results) = run_with_dom(page, vec![script.to_owned()], "https://example.test/");
+        assert_eq!(results[0].value.as_deref(), Some("true"), "{results:?}");
+    }
+
+    #[test]
     fn blank_frame_nodes_throw_in_their_own_realm() {
         let page = html::parse(r#"<body><iframe src="about:blank"></iframe></body>"#);
         let script = r#"

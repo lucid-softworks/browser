@@ -30,6 +30,9 @@ fn notify(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js<()> {
     Ok(())
 }
 pub(super) fn error(ctx: &mut Ctx, name: &str) -> Value {
+    exception_in(ctx, &ctx.global_this(), name)
+}
+fn exception_in(ctx: &mut Ctx, realm: &Value, name: &str) -> Value {
     let message = match name {
         "SyntaxError" => "Invalid adjacent insertion position.",
         "NoModificationAllowedError" => "Cannot insert adjacent to a node with no parent element.",
@@ -39,7 +42,7 @@ pub(super) fn error(ctx: &mut Ctx, name: &str) -> Value {
         _ => "The operation would yield an incorrect node tree.",
     };
     match ctx
-        .member_get(&ctx.global_this(), "DOMException")
+        .member_get(realm, "DOMException")
         .and_then(|f| ctx.construct_value(f, &[Value::str(message), Value::str(name)]))
     {
         Ok(v) | Err(v) => v,
@@ -98,7 +101,7 @@ fn check_cycle(ctx: &mut Ctx, p: NodeId, n: NodeId) -> Js<()> {
     let mut current = Some(p);
     while let Some(id) = current {
         if id == src {
-            return Err(error(ctx, "HierarchyRequestError"));
+            return Err(mutation_error(ctx, p, "HierarchyRequestError"));
         }
         current = parent(ctx, id);
     }
@@ -116,17 +119,17 @@ pub(super) fn validate(
     // DOM pre-insert and replace both validate the parent and cycles before
     // checking child membership. The incoming node type is checked last.
     if !matches!(pt, 1 | 9 | 11) {
-        return Err(error(ctx, "HierarchyRequestError"));
+        return Err(mutation_error(ctx, p, "HierarchyRequestError"));
     }
     check_cycle(ctx, p, n)?;
     if replaced
         .or(before)
         .is_some_and(|b| parent(ctx, b) != Some(p))
     {
-        return Err(error(ctx, "NotFoundError"));
+        return Err(mutation_error(ctx, p, "NotFoundError"));
     }
     if nt == 9 || nt == 10 && pt != 9 {
-        return Err(error(ctx, "HierarchyRequestError"));
+        return Err(mutation_error(ctx, p, "HierarchyRequestError"));
     }
     if pt != 9 {
         return Ok(());
@@ -150,7 +153,7 @@ pub(super) fn validate(
             1 if !element => element = true,
             10 if !element && !doctype => doctype = true,
             7 | 8 => {}
-            _ => return Err(error(ctx, "HierarchyRequestError")),
+            _ => return Err(mutation_error(ctx, p, "HierarchyRequestError")),
         }
     }
     Ok(())
@@ -319,6 +322,22 @@ fn clone_node(ctx: &mut Ctx, n: NodeId, deep: bool) -> Js {
     notify(ctx, "__scriptCloneState", &[number(n), raw])?;
     creation::document::wrap(ctx, new)
 }
+// A blank frame shares the parent arena, but nodes created there retain
+// their creation realm even after adoption into another document.
+fn mutation_error(ctx: &mut Ctx, parent: NodeId, name: &str) -> Value {
+    let target = host_state(ctx)
+        .node_wrappers
+        .borrow()
+        .get(&parent)
+        .and_then(|w| w.upgrade());
+    let view = target
+        .and_then(|node| ctx.member_get(&node, "__creationDocument").ok())
+        .filter(|doc| doc.as_obj().is_some())
+        .and_then(|doc| ctx.member_get(&doc, "defaultView").ok())
+        .filter(|view| view.as_obj().is_some())
+        .unwrap_or_else(|| ctx.global_this());
+    exception_in(ctx, &view, name)
+}
 fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
     let child = arg(args, 0);
     let Some(n) = local(ctx, child)? else {
@@ -326,7 +345,7 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
             && child.as_obj().is_some()
             && ctx.member_get(child, "nodeType")?.as_num_opt().is_some()
         {
-            return Err(error(ctx, "NotFoundError"));
+            return Err(mutation_error(ctx, p, "NotFoundError"));
         }
         return Err(ctx.make_error("TypeError", "Expected a Node"));
     };
@@ -340,7 +359,7 @@ fn modify(ctx: &mut Ctx, p: NodeId, op: &str, args: &[Value]) -> Js {
     };
     if op == "removeChild" {
         if parent(ctx, n) != Some(p) {
-            return Err(error(ctx, "NotFoundError"));
+            return Err(mutation_error(ctx, p, "NotFoundError"));
         }
         call(ctx, "__removeChild", &[number(p), number(n)])?;
         notify(ctx, "__documentNamedInvalidate", &[])?;
