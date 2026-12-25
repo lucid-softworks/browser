@@ -653,6 +653,58 @@ pub fn run_modules(doc: dom::Document, page_url: &str) -> (dom::Document, Vec<St
     (doc, out)
 }
 
+#[derive(Default)]
+struct ExternalScripts {
+    requests: usize,
+    bytes: usize,
+}
+
+impl ExternalScripts {
+    fn load(&mut self, url: &str, before_fetch: impl FnOnce()) -> Result<String, String> {
+        if self.requests >= MAX_EXTERNAL_SCRIPTS {
+            return Err(format!(
+                "[skipped script (limit {MAX_EXTERNAL_SCRIPTS} reached): {url}]"
+            ));
+        }
+        if self.bytes >= MAX_EXTERNAL_SCRIPT_BYTES {
+            return Err(format!("[skipped script (byte limit reached): {url}]"));
+        }
+        before_fetch();
+        self.requests += 1;
+        let response =
+            net::fetch(url).map_err(|e| format!("[failed to load script: {url} — {e}]"))?;
+        let size = response.body.len();
+        if size > MAX_SCRIPT_BYTES {
+            return Err(format!("[skipped large script: {url} ({size} bytes)]"));
+        }
+        if size > MAX_EXTERNAL_SCRIPT_BYTES - self.bytes {
+            return Err(format!("[skipped script (byte limit exceeded): {url}]"));
+        }
+        self.bytes += size;
+        Ok(String::from_utf8_lossy(&response.body).into_owned())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exhausted_script_budgets_skip_fetch_and_preview() {
+    for mut budget in [
+        ExternalScripts {
+            requests: MAX_EXTERNAL_SCRIPTS,
+            bytes: 0,
+        },
+        ExternalScripts {
+            requests: 0,
+            bytes: MAX_EXTERNAL_SCRIPT_BYTES,
+        },
+    ] {
+        let note = budget
+            .load("https://example.test/app.js", || panic!("unexpected fetch"))
+            .unwrap_err();
+        assert!(note.starts_with("[skipped script"));
+    }
+}
+
 /// Collect the page's scripts in document order — inline `<script>` bodies and external
 /// `<script src>` (fetched against `base`) — and run them all on a single shared [`js`]
 /// context (so later scripts see earlier globals AND each other's DOM mutations). Returns the
@@ -677,7 +729,7 @@ pub fn run_scripts(doc: dom::Document, base: &str) -> (dom::Document, Vec<String
     }
     let mut slots = Vec::new();
     let mut sources: Vec<String> = Vec::new();
-    let mut fetched = 0usize;
+    let mut external = ExternalScripts::default();
     for item in classified {
         match item {
             ScriptSource::Inline(src) => {
@@ -691,31 +743,13 @@ pub fn run_scripts(doc: dom::Document, base: &str) -> (dom::Document, Vec<String
                     sources.push(src);
                 }
             }
-            ScriptSource::External(url) => {
-                if fetched >= MAX_EXTERNAL_SCRIPTS {
-                    slots.push(Slot::Note(format!(
-                        "[skipped script (limit {MAX_EXTERNAL_SCRIPTS} reached): {url}]"
-                    )));
-                    continue;
+            ScriptSource::External(url) => match external.load(&url, || {}) {
+                Ok(src) => {
+                    slots.push(Slot::Source(sources.len()));
+                    sources.push(src);
                 }
-                fetched += 1;
-                match net::fetch(&url) {
-                    Ok(resp) if resp.body.len() > MAX_SCRIPT_BYTES => {
-                        slots.push(Slot::Note(format!(
-                            "[skipped large script: {} ({} bytes)]",
-                            url,
-                            resp.body.len()
-                        )))
-                    }
-                    Ok(resp) => {
-                        slots.push(Slot::Source(sources.len()));
-                        sources.push(String::from_utf8_lossy(&resp.body).into_owned());
-                    }
-                    Err(e) => {
-                        slots.push(Slot::Note(format!("[failed to load script: {url} — {e}]")))
-                    }
-                }
-            }
+                Err(note) => slots.push(Slot::Note(note)),
+            },
         }
     }
 
@@ -760,7 +794,7 @@ pub(crate) fn start_session(
 
     // Classic scripts, in document order.
     let mut classic: Vec<(Option<usize>, String)> = Vec::new();
-    let mut fetched = 0usize;
+    let mut external = ExternalScripts::default();
     for (node, item) in collect_script_slots(&doc, base) {
         match item {
             ScriptSource::Inline(src) => {
@@ -771,28 +805,14 @@ pub(crate) fn start_session(
                 }
             }
             ScriptSource::External(url) => {
-                if fetched >= MAX_EXTERNAL_SCRIPTS {
-                    notes.push(format!(
-                        "[skipped script (limit {MAX_EXTERNAL_SCRIPTS} reached): {url}]"
-                    ));
-                    continue;
-                }
-                // Do not delay early paint behind an external script fetch.
-                if let Some(paint) = preview.take() {
-                    paint();
-                }
-                fetched += 1;
-                match net::fetch(&url) {
-                    Ok(resp) if resp.body.len() > MAX_SCRIPT_BYTES => notes.push(format!(
-                        "[skipped large script: {} ({} bytes)]",
-                        url,
-                        resp.body.len()
-                    )),
-                    Ok(resp) => classic.push((
-                        Some(node.0),
-                        String::from_utf8_lossy(&resp.body).into_owned(),
-                    )),
-                    Err(e) => notes.push(format!("[failed to load script: {url} — {e}]")),
+                match external.load(&url, || {
+                    // Do not delay early paint behind an external script fetch.
+                    if let Some(paint) = preview.take() {
+                        paint();
+                    }
+                }) {
+                    Ok(src) => classic.push((Some(node.0), src)),
+                    Err(note) => notes.push(note),
                 }
             }
         }
