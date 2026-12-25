@@ -91,6 +91,8 @@ struct HostState {
     clock_origin: Cell<std::time::Instant>,
     doc: SharedDoc,
     attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
+    // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
+    template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
     node_wrappers: RefCell<HashMap<dom::NodeId, lumen::embed::WeakObject>>,
     // Keep a detached image alive until its current request dispatches.
     pending_image_wrappers: RefCell<HashMap<dom::NodeId, Value>>,
@@ -275,6 +277,7 @@ impl HostState {
         Rc::new(HostState {
             linked_css: RefCell::default(),
             attribute_names: RefCell::new(HashMap::new()),
+            template_pairs: RefCell::default(),
             node_wrappers: RefCell::new(HashMap::new()),
             pending_image_wrappers: RefCell::new(HashMap::new()),
             clock_origin: Cell::new(std::time::Instant::now()),
@@ -857,6 +860,37 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("insert|new|connected|true|upgrade|new|attach|connected")
+        );
+    }
+
+    #[test]
+    fn traversal_uses_the_live_template_fragment_as_parent() {
+        let doc = html::parse("<body></body>");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const t = document.createElement('template');
+            t.innerHTML = '<a><!--inside--></a><template><i></i></template><!--end-->';
+            document.body.append(t, document.createElement('p'));
+            const f = t.content, w = document.createTreeWalker(document, 129);
+            w.currentNode = f;
+            const seen = [];
+            for (let n; (n = w.nextNode());) seen.push(n.localName || n.data);
+            const rooted = document.createTreeWalker(f);
+            const parent = rooted.firstChild() === f.firstChild && rooted.parentNode() === f;
+            const it = document.createNodeIterator(f, 1);
+            const first = it.nextNode() === f.firstChild;
+            t.innerHTML = '<strong>new</strong>';
+            w.currentNode = f;
+            [seen.join(','),parent,first,w.nextNode().localName].join('|')
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("a,inside,template,end|true|true|strong")
         );
     }
 
