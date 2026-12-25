@@ -27,6 +27,7 @@ pub(super) mod points;
 pub(super) mod ranges;
 pub(super) mod service;
 pub(super) mod socket;
+pub(super) mod template;
 mod viewport;
 type Js<T = Value> = Result<T, Value>;
 // A native method can be called through another window's proxy. Route

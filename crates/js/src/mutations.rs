@@ -221,6 +221,11 @@ fn arguments(ctx: &mut Ctx, args: &[Value]) -> Js<Vec<NodeId>> {
     Ok(ids)
 }
 fn variadic(ctx: &mut Ctx, n: NodeId, op: &str, args: &[Value]) -> Js {
+    let n = if matches!(op, "append" | "prepend" | "replaceChildren") {
+        source(ctx, n)?
+    } else {
+        n
+    };
     let child = matches!(op, "before" | "after" | "replaceWith" | "remove");
     let p = if child {
         let Some(p) = parent(ctx, n) else {
@@ -393,6 +398,7 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             return Err(ctx.make_error("TypeError", "Missing reference node"));
         }
         let p = require(ctx, &obj)?;
+        let p = source(ctx, p)?;
         return modify(ctx, p, op, args);
     }
     let n = require(ctx, &obj)?;

@@ -4219,7 +4219,7 @@
   // document.implementation.createHTMLDocument — used to build/parse HTML off to the side (e.g.
   // sanitizers, template parsing). We back it with real (detached) arena nodes so innerHTML /
   // appendChild / querySelector work on the returned document's tree.
-  var createTemplateDocument;
+
   if (typeof document.implementation === "undefined" || !document.implementation) {
     // Build a real (arena-backed) DocumentType whose ownerDocument is `ownerDoc`. The arena node is
     // created via the validating factory; we override its ownerDocument to the requested document.
@@ -4499,7 +4499,7 @@
     // registry. Creating a node in template contents must not run page constructors.
     var inertCreateElement = document.createElement;
     var inertCreateElementNS = document.createElementNS;
-    createTemplateDocument = function () {
+    def(globalThis,"__createTemplateDocument",function () {
       var doc = buildBareDocument("html", HTML_NS, "text/html");
       doc.createElement = function (tag) {
         return markCreationDocument(doc, inertCreateElement.call(document, tag));
@@ -4509,7 +4509,7 @@
       };
       def(doc, "defaultView", null);
       return doc;
-    };
+    });
     def(document, "implementation", {
       hasFeature: function () { return true; },
       createDocumentType: function (name, pub, sys) { return makeDoctypeFor(document, name, pub, sys); },
@@ -6339,14 +6339,6 @@
     }
   } catch (e) {}
 
-  // --- <template>.content + cross-document ownerDocument / adoption ----------------------------
-  // A <template>'s children belong to a "template contents document" (an inert document distinct
-  // from the main one). We model the content as a DocumentFragment facade over the template
-  // element's arena children, and resolve `ownerDocument` by walking ancestry: the nearest
-  // <template> ancestor maps a node to that template's contents document, an <iframe> content body
-  // maps to that frame's document, otherwise the main document. Moving a node thus updates its
-  // ownerDocument, and moving it into a *frame* document clears the moved shadow roots' adopted
-  // sheets (construct-stylesheets adoption steps) — but moving into a template does not.
   // Scope a shadow root's adopted-sheet CSS to the host's subtree: prefix each style rule's selector
   // with the host marker (so `.x` becomes a descendant of the host) and rewrite `:host`/`:host(X)` to
   // the host element itself. @-rules are passed through unscoped (their nested rules aren't rewritten
@@ -6380,122 +6372,6 @@
       return out;
     } catch (e) { return css; }
   });
-
-  try {
-    // Resolve a node id to its canonical, fully-enriched element wrapper (the one that carries
-    // tag prototype + __shadow/__frameDoc). __wrapNode builds a bare wrapper; __canonNode enriches
-    // and caches it. Reuse the cached wrapper when present.
-    def(globalThis, "__elFor", function (cid) {
-      if (cid == null || cid < 0) { return null; }
-      var c = (typeof globalThis.__nodeById === "function") ? globalThis.__nodeById(cid) : null;
-      if (c) { return c; }
-      var w = (typeof globalThis.__wrapNode === "function") ? globalThis.__wrapNode(cid) : null;
-      if (!w) { return null; }
-      return (typeof globalThis.__canonNode === "function") ? globalThis.__canonNode(w) : w;
-    });
-    // Templates in one document share an inert HTML document. Nested templates already
-    // belong to that document and must not create another one.
-    var templateDocuments = new WeakMap();
-    function __templateDocFor(tpl) {
-      var owner = tpl.ownerDocument || document;
-      var contents = templateDocuments.get(owner);
-      if (!contents) {
-        contents = createTemplateDocument();
-        templateDocuments.set(owner, contents);
-        templateDocuments.set(contents, contents);
-      }
-      return contents;
-    }
-    def(globalThis, "__ownerDocumentOf", function (node) {
-      try {
-        var id = node && node.__node;
-        if (typeof id !== "number") { return (node && node.__creationDocument) || document; }
-        var cur = id, guard = 0;
-        while (cur >= 0 && guard++ < 100000) {
-          var w = globalThis.__elFor(cur);
-          if (w) {
-            // The iframe content body (and its subtree) belongs to the frame document.
-            if (w.__frameDoc) { return w.__frameDoc; }
-            // A <template> ANCESTOR (not the node itself) puts the node in its contents document.
-            if (cur !== id && w.tagName === "TEMPLATE") { return __templateDocFor(w); }
-            // Arena-backed foreign documents are canonicalized to their Document facade.
-            if (w.nodeType === 9) { return w; }
-          }
-          cur = __parent(cur);
-        }
-      } catch (e) {}
-      return (node && node.__creationDocument) || document;
-    });
-
-    // <template>.content — a DocumentFragment facade over the template element's children.
-    if (globalThis.HTMLTemplateElement && globalThis.HTMLTemplateElement.prototype) {
-      Object.defineProperty(globalThis.HTMLTemplateElement.prototype, "content", {
-        get: function () {
-          if (this.__contentFrag) { return this.__contentFrag; }
-          var tpl = this, tplNode = tpl.__node;
-          var nodeAt = function (cid) { return globalThis.__elFor(cid); };
-          var frag = {
-            nodeType: 11,
-            host: tpl,
-            get ownerDocument() { return __templateDocFor(tpl); },
-            appendChild: function (child) { try { __appendChild(tplNode, child.__node); } catch (e) {} return child; },
-            insertBefore: function (child, ref) { try { __insertNode(tplNode, child.__node, ref ? ref.__node : -1); } catch (e) {} return child; },
-            removeChild: function (child) { try { __removeChild(child.__node); } catch (e) {} return child; },
-            append: function () { for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; this.appendChild(typeof c === "string" ? document.createTextNode(c) : c); } },
-            prepend: function () { var r = this.firstChild; for (var i = 0; i < arguments.length; i++) { var c = arguments[i]; this.insertBefore(typeof c === "string" ? document.createTextNode(c) : c, r); } },
-            get lastChild() { var k = __children(tplNode); return k.length ? nodeAt(k[k.length - 1]) : null; },
-            get childNodes() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { a.push(nodeAt(k[i])); } return a; },
-            get children() { var k = __children(tplNode), a = []; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { a.push(nodeAt(k[i])); } } return a; },
-            get firstChild() { var k = __children(tplNode); return k.length ? nodeAt(k[0]) : null; },
-            get firstElementChild() { var k = __children(tplNode); for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { return nodeAt(k[i]); } } return null; },
-            get childElementCount() { var k = __children(tplNode), n = 0; for (var i = 0; i < k.length; i++) { if (__nodeType(k[i]) === 1) { n++; } } return n; },
-            getElementById: function (gid) { var found = globalThis.__findElementByIdWithin(tplNode, String(gid)); return found >= 0 ? nodeAt(found) : null; },
-            cloneNode: function (deep) {
-              var copy = document.createDocumentFragment();
-              if (deep) {
-                var children = this.childNodes;
-                for (var i = 0; i < children.length; i++) { copy.appendChild(children[i].cloneNode(true)); }
-              }
-              return copy;
-            },
-          };
-          Object.setPrototypeOf(frag, globalThis.DocumentFragment.prototype);
-          // Give the live fragment its own identity for Node arguments. The parser and
-          // innerHTML still store its children on the template, even after first access.
-          def(frag, "__node", __createDocumentFragment());
-          def(frag, "__templateSource", tplNode);
-          __cacheNode(frag.__node, frag);
-          try { def(tpl, "__contentFrag", frag); } catch (e) { tpl.__contentFrag = frag; }
-          return frag;
-        },
-        enumerable: true, configurable: true
-      });
-    }
-
-    // Called from insertNode after a move: if a moved element with a shadow root now lives in a
-    // *frame* document (a real cross-document adoption — not a template), empty that shadow root's
-    // adoptedStyleSheets in place (keeping the same observable array object).
-    def(globalThis, "__adoptOnInsert", function (nodeId) {
-      try {
-        var od = null;
-        var walk = function (cid) {
-          if (cid == null || cid < 0) { return; }
-          // A shadow root can only have been attached to an existing wrapper. Avoid
-          // materializing every descendant merely to check whether it has one.
-          var w = __cachedNode(cid);
-          if (w && w.__shadow) {
-            var doc = globalThis.__ownerDocumentOf(w);
-            if (doc && doc.__isFrameDoc) {
-              try { var asl = w.__shadow.adoptedStyleSheets; if (asl && asl.length) { asl.splice(0, asl.length); } } catch (e) {}
-            }
-          }
-          var kids = __children(cid);
-          for (var i = 0; i < kids.length; i++) { walk(kids[i]); }
-        };
-        walk(nodeId);
-      } catch (e) {}
-    });
-  } catch (e) {}
 
   // CSS namespace: CSS.supports (feature detection — optimistic), CSS.escape (selector escaping),
   // and no-op registerProperty. Pages reference `CSS` directly (ReferenceError otherwise).
