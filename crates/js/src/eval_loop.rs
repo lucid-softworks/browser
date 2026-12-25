@@ -119,6 +119,7 @@ pub(crate) fn prepare_environment(
     environment::install(scope).map_err(|_| "window")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
+    environment::blob::install(host.context()).map_err(|_| "Blob")?;
     environment::clone::install(host.context()).map_err(|_| "structured clone")?;
     environment::animation::install(host.context()).map_err(|_| "animation")?;
     environment::ranges::install(host.context()).map_err(|_| "ranges")?;

@@ -4,6 +4,7 @@ use wrappers::hidden;
 use Value::{Bool, Null, Num, Undefined};
 pub(super) mod activation;
 pub(super) mod animation;
+pub(super) mod blob;
 pub(super) mod canvas;
 pub(super) mod clone;
 pub(super) mod focus;

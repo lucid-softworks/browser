@@ -8972,6 +8972,33 @@ mod tests {
     }
 
     #[test]
+    fn blob_views_slice_and_file_reader_use_snapshot_bytes() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const src=new Uint8Array([0,65,66,67,0]);
+            const file=new File([src.subarray(1,4)],'letters.txt',{type:'text/plain'});
+            src.fill(0);
+            const copy=structuredClone(file.slice(-2));
+            const reader=new FileReader();
+            let count=0;
+            reader.onload=()=>count++;
+            reader.onloadend=()=>document.body.setAttribute('result',
+              [file instanceof Blob, file.size,copy.size,reader.result,count].join('|'));
+            reader.readAsDataURL(copy);
+        "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "result").as_deref(),
+            Some("true|3|2|data:text/plain;base64,QkM=|1")
+        );
+    }
+
+    #[test]
     fn dedicated_worker_from_blob_object_url() {
         // `new Worker(URL.createObjectURL(new Blob([src])))` — an inline (blob/data:) worker. The
         // page decodes the data: URL and hands the source to the worker context directly. The worker
