@@ -3224,6 +3224,55 @@ mod tests {
     }
 
     #[test]
+    fn static_flex_and_grid_items_honor_stack_levels() {
+        for (display, context, level, visible) in [
+            ("flex", "", "3", true),
+            ("grid", "", "3", true),
+            ("flex", "z-index:0", "3", true),
+            ("grid", "z-index:0", "3", true),
+            ("block", "", "3", false),
+            ("flex", "", "auto", false),
+            ("flex", "", "-1", false),
+            ("flex", "overflow:hidden", "3", true),
+        ] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body {{margin:0;background:white}}
+                main {{display:{display};position:relative;{context};width:120px;height:40px}}
+                div {{position:absolute;top:0;left:0;width:120px;height:80px;background:red;z-index:1}}
+                a {{display:block;width:100px;height:60px;background:lime;z-index:{level}}}
+            </style><main><div></div><a id="action" href="https://example.org/action"></a></main>
+            <script>void 0</script>"#
+            );
+            let mut e = load_rendered(
+                &html,
+                &format!("item_stack_{display}_{level}.html"),
+                150,
+                120,
+            );
+            assert_eq!(
+                px_at(&e, 20, 30) == (0, 255, 0),
+                visible,
+                "{display} {context} {level}"
+            );
+            if context == "overflow:hidden" {
+                assert_eq!(e.link_at(20., 50.), None);
+                assert_ne!(px_at(&e, 20, 50), (0, 255, 0));
+            }
+            assert_eq!(
+                e.link_at(20., 30.).is_some(),
+                visible,
+                "{display} {context} {level}"
+            );
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(20,30)?.id === 'action'"),
+                visible.to_string(),
+                "{display} {context} {level}"
+            );
+        }
+    }
+
+    #[test]
     fn sticky_navigation_competes_with_fixed_links_in_the_same_context() {
         for (name, wrapper, level, target) in [
             ("above", "", 50, "features"),

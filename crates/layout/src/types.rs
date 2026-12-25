@@ -302,6 +302,8 @@ pub struct LayoutBox {
     pub children: Vec<LayoutBox>,
     /// A descendant may extend above or below this box, including during scrolling.
     pub may_overflow_vertically: bool,
+    /// Preserve flex/grid item stack levels when moved to an ancestor paint context.
+    pub(crate) stacked_item: bool,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
     /// Preferred character count and whether the input reserves search decoration space.
@@ -341,6 +343,7 @@ impl LayoutBox {
             style,
             children: Vec::new(),
             may_overflow_vertically: false,
+            stacked_item: false,
             children_collapse_through: false,
             input_size: None,
             textarea_grid: None,
