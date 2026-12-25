@@ -4,6 +4,38 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.6](https://github.com/lucid-softworks/browser/compare/v0.1.5...v0.1.6) - 2026-12-25
+
+### Added
+
+- *(desktop)* inspect network responses and speed up page loads ([#1031](https://github.com/lucid-softworks/browser/pull/1031))
+- *(engine)* decode short H.264 MP4 clips and report video capability ([#968](https://github.com/lucid-softworks/browser/pull/968))
+- *(style)* match relative selectors in :has() ([#1023](https://github.com/lucid-softworks/browser/pull/1023))
+
+### Changed
+
+- *(js)* finish native browser initialization and remove bootstrap snapshots ([#1035](https://github.com/lucid-softworks/browser/pull/1035))
+- *(js)* migrate browser APIs, DOM traversal and SVG geometry to Rust ([#1032](https://github.com/lucid-softworks/browser/pull/1032))
+
+### Fixed
+
+- *(style)* carry legacy centering through blocks to tables ([#1030](https://github.com/lucid-softworks/browser/pull/1030))
+- *(engine)* render plain text navigations as literal text ([#1028](https://github.com/lucid-softworks/browser/pull/1028))
+- *(engine)* respect hidden viewport overflow for wheel input and scrollbars ([#1019](https://github.com/lucid-softworks/browser/pull/1019))
+- *(engine)* resolve bare module names from inline import maps ([#1015](https://github.com/lucid-softworks/browser/pull/1015))
+- *(engine)* clip replaced images to rounded corners ([#1014](https://github.com/lucid-softworks/browser/pull/1014))
+- *(js)* deliver iframe intersections and decoded image loads ([#984](https://github.com/lucid-softworks/browser/pull/984))
+- *(layout)* stack absolute controls above lower sibling layers ([#969](https://github.com/lucid-softworks/browser/pull/969))
+- *(html)* clear stray wrappers before starting a table row ([#1029](https://github.com/lucid-softworks/browser/pull/1029))
+- *(js)* expose ByteLengthQueuingStrategy to page scripts ([#1016](https://github.com/lucid-softworks/browser/pull/1016))
+- *(layout)* preserve character sizing in nonwrapping command lines ([#1018](https://github.com/lucid-softworks/browser/pull/1018))
+- *(style)* inherit color when a CSS variable is missing ([#1021](https://github.com/lucid-softworks/browser/pull/1021))
+- *(style)* inherit currentColor and visibility over earlier declarations ([#994](https://github.com/lucid-softworks/browser/pull/994))
+
+### Maintenance
+
+- update Cargo.lock dependencies
+
 ## [0.1.5](https://github.com/lucid-softworks/browser/compare/v0.1.4...v0.1.5) - 2026-12-24
 
 ### Fixed
