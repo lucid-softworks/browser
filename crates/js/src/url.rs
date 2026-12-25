@@ -29,26 +29,21 @@ fn root(ctx: &Ctx, key: &str) -> Value {
     ctx.realm_value_for_host(&ctx.global_this(), key)
         .expect("URL intrinsic")
 }
-fn attach(ctx: &mut Ctx, is_url: bool, data: Shared) -> Value {
-    let obj = ctx.new_object_with_proto(&root(
-        ctx,
-        if is_url { "url.proto" } else { "params.proto" },
-    ));
+fn attach(ctx: &mut Ctx, obj: &Value, is_url: bool, data: Shared) {
     let all = handles(ctx);
     let mut map = all.0.borrow_mut();
     if map.len() >= map.capacity() {
         map.retain(|_, h| h.object.upgrade().is_some());
     }
-    let addr = ctx.object_addr(&obj).unwrap();
+    let addr = ctx.object_addr(obj).unwrap();
     map.insert(
         addr,
         Handle {
-            object: WeakObject::new(&obj).unwrap(),
+            object: WeakObject::new(obj).unwrap(),
             is_url,
             data,
         },
     );
-    obj
 }
 fn state(ctx: &mut Ctx, obj: &Value, is_url: bool) -> Js<Shared> {
     let all = handles(ctx);
@@ -380,24 +375,23 @@ fn update(url: &mut Url, key: &str, v: &str) -> bool {
     true
 }
 
-fn construct(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
+fn url_record(url: Url) -> Shared {
+    let pairs = parse_pairs(&url.query_str());
+    Rc::new(RefCell::new(Record {
+        url: Some(url),
+        pairs,
+    }))
+}
+
+fn parse_static(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let url = parse(ctx, args, false)?;
     if op == "canParse" {
         return Ok(Bool(url.is_some()));
     }
-    let Some(url) = url else {
-        return if op == "parse" {
-            Ok(Null)
-        } else {
-            Err(ctx.make_error("TypeError", "Invalid URL"))
-        };
-    };
-    let pairs = parse_pairs(&url.query_str());
-    let data = Rc::new(RefCell::new(Record {
-        url: Some(url),
-        pairs,
-    }));
-    Ok(attach(ctx, true, data))
+    let Some(url) = url else { return Ok(Null) };
+    let obj = ctx.new_object_with_proto(&root(ctx, "url.proto"));
+    attach(ctx, &obj, true, url_record(url));
+    Ok(obj)
 }
 fn get(ctx: &mut Ctx, obj: Value, field: &str) -> Js {
     let data = state(ctx, &obj, true)?;
@@ -411,7 +405,8 @@ fn get(ctx: &mut Ctx, obj: Value, field: &str) -> Js {
         if !matches!(saved, Undefined) {
             return Ok(saved);
         }
-        let params = attach(ctx, false, data);
+        let params = ctx.new_object_with_proto(&root(ctx, "params.proto"));
+        attach(ctx, &params, false, data);
         ctx.invoke(root(ctx, "url.set"), cache, &[obj, params.clone()])?;
         return Ok(params);
     }
@@ -496,26 +491,21 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ("URL", "url.proto", 1),
         ("URLSearchParams", "params.proto", 0),
     ] {
-        let ctor = ctx.new_native_fn(
-            name,
-            n,
-            Rc::new(move |ctx, _, args| {
-                if !ctx.is_constructing() {
-                    return Err(ctx.make_error("TypeError", "Constructor requires new"));
-                }
-                if name == "URL" {
-                    return construct(ctx, name, args);
-                }
+        // Store native state on the receiver allocated from new.target, including
+        // when a derived class delegates to the platform constructor via super().
+        let ctor = environment::constructor(ctx, name, n, move |ctx, obj, args| {
+            let record = if name == "URL" {
+                let url = parse(ctx, args, false)?
+                    .ok_or_else(|| ctx.make_error("TypeError", "Invalid URL"))?;
+                url_record(url)
+            } else {
                 let pairs = initialize(ctx, args.first().unwrap_or(&Undefined))?;
-                Ok(attach(
-                    ctx,
-                    false,
-                    Rc::new(RefCell::new(Record { url: None, pairs })),
-                ))
-            }),
-        );
-        let prototype = Value::Obj(ctx.new_object());
-        ctx.set_constructor_prototype(&ctor, &prototype);
+                Rc::new(RefCell::new(Record { url: None, pairs }))
+            };
+            attach(ctx, obj, name == "URL", record);
+            Ok(Undefined)
+        })?;
+        let prototype = ctx.member_get(&ctor, "prototype")?;
         api.builtin(ctx, &g, name, ctor.clone())?;
         api.define(ctx, name, None, false)?;
         ctx.set_realm_value_for_host(&g, key, prototype);
@@ -551,7 +541,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             Rc::new(move |ctx, _, args| match key {
                 "createObjectURL" => blob(ctx, args),
                 "revokeObjectURL" => Ok(Undefined),
-                _ => construct(ctx, key, args),
+                _ => parse_static(ctx, key, args),
             }),
         );
         define(ctx, &url_ctor, Value::str(key), f, true)?;
