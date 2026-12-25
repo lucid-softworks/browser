@@ -185,15 +185,9 @@ fn set_cookie(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let Ok(s) = ctx.coerce_string(arg(args, 0)) else {
         return Ok(Undefined);
     };
-    let v = Value::str(s);
-    let before = call(ctx, "__cookieNameOf", std::slice::from_ref(&v)).and_then(|name| {
-        let old = call(ctx, "__cookieValueOf", std::slice::from_ref(&name))?;
-        Ok([name, old])
-    });
-    let _ = call(ctx, "__setCookie", &[v]);
-    if let Ok(pair) = before {
-        let _ = call(ctx, "__cookieStoreFireDiff", &pair);
-    }
+    let before = cookies::snapshot(ctx);
+    let _ = call(ctx, "__setCookie", &[Value::str(s)]);
+    cookies::notify(ctx, &before);
     Ok(Undefined)
 }
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {

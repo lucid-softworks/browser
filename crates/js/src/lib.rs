@@ -6335,6 +6335,34 @@ mod tests {
     }
 
     #[test]
+    fn cookie_store_reports_document_and_fetch_changes() {
+        let (doc, body) = doc_with_body("");
+        let (doc,out)=run_with_dom(doc,vec![r#"
+            let changes=[];
+            cookieStore.onchange=e=>{
+                changes.push(e.changed.map(c=>c.name+'='+c.value).join(','));
+                document.body.setAttribute('data-changes',changes.join('|'));
+            };
+            document.cookie='a=1';
+            cookieStore.set('b','2');
+            globalThis.__startFetch=()=>123;
+            fetch('/test');
+            __setCookie('a=3');
+            __resolveFetch(123,JSON.stringify({ok:true,status:200,body:''}));
+            cookieStore.get({url:'/other'}).catch(e=>document.body.setAttribute('data-error',e.name));
+        "#.into()],"https://x/");
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-changes").as_deref(),
+            Some("a=1|b=2|a=3")
+        );
+        assert_eq!(
+            attr_of(&doc, body, "data-error").as_deref(),
+            Some("TypeError")
+        );
+    }
+
+    #[test]
     fn document_url_fields_populated() {
         let out = env_eval(
             "https://example.com/foo?q=1#h",
@@ -9622,6 +9650,23 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("true|Infinity|1|false"));
+    }
+
+    #[test]
+    fn reopening_xhr_ignores_the_previous_completion() {
+        let out = env_eval(
+            "https://x/",
+            r#"
+            let calls=0;globalThis.__startFetch=()=>++calls;
+            const x=new XMLHttpRequest();let loads=[];
+            x.onload=()=>loads.push(x.responseText);
+            x.open('GET','/one');x.send();x.open('GET','/two');x.send();
+            __resolveFetch(1,JSON.stringify({body:'old'}));
+            __resolveFetch(2,JSON.stringify({body:'new'}));
+            [x.status,loads.join()].join('|')
+        "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("200|new"));
     }
 
     #[test]

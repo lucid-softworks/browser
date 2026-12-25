@@ -384,12 +384,6 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         ],
         request_read,
     )?;
-    let f = ctx.new_native_fn(
-        "__requestState",
-        1,
-        Rc::new(|ctx, _, args| state(ctx, arg(args, 0))),
-    );
-    hidden(ctx, &g, "__requestState", f)?;
     let ctor = constructor(ctx, "Response", 2, response)?;
     hidden(ctx, &g, "Response", ctor.clone())?;
     ctx.set_realm_value_for_host(&g, "response.ctor", ctor.clone());

@@ -266,11 +266,5 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         ],
         operation,
     )?;
-    iterator(ctx, &p, "entries")?;
-    let f = ctx.new_native_fn(
-        "__formDataToUrlEncoded",
-        1,
-        Rc::new(|ctx, _, args| encoded(ctx, arg(args, 0))),
-    );
-    hidden(ctx, &g, "__formDataToUrlEncoded", f)
+    iterator(ctx, &p, "entries")
 }

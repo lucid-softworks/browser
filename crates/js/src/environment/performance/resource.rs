@@ -68,13 +68,8 @@ fn fetch(ctx: &mut Ctx, raw: &str, cors: bool) -> Js<()> {
     };
     let f = ctx.new_native_fn("", 0, Rc::new(record));
     let done = bind(ctx, f, &[Undefined, args[0].clone(), args[1].clone()])?;
-    let pending = global(ctx, "__pendingFetches")?;
     let key = id.to_rust_string_lossy(ctx);
-    let req = object(
-        ctx,
-        &[("url", url), ("resolve", done.clone()), ("reject", done)],
-    )?;
-    ctx.member_set(&pending, &key, req)
+    network::pending(ctx, &key, done)
 }
 fn declarations(ctx: &mut Ctx, text: &str, font: bool) -> Js<()> {
     for decl in text.split(';') {
