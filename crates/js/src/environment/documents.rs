@@ -16,8 +16,8 @@ fn html(ctx: &mut Ctx, el: &Value, name: &str) -> Js<bool> {
 }
 fn tree(ctx: &mut Ctx, doc: &Value, key: &str) -> Js {
     let id = root_id(ctx, doc)?;
-    if key == "childNodes" {
-        return node_properties::children(ctx, doc.clone(), id, false);
+    if matches!(key, "childNodes" | "children") {
+        return node_properties::children(ctx, doc.clone(), id, key == "children");
     }
     let state = host_state(ctx);
     let root = {
@@ -73,7 +73,14 @@ fn set_body(ctx: &mut Ctx, doc: Value, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 fn accessors(ctx: &mut Ctx, doc: &Value) {
-    for key in ["documentElement", "head", "body", "doctype", "childNodes"] {
+    for key in [
+        "documentElement",
+        "head",
+        "body",
+        "doctype",
+        "childNodes",
+        "children",
+    ] {
         let get = ctx.new_native_fn(
             &format!("get {key}"),
             0,
@@ -376,6 +383,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let doc = global(ctx, "document")?;
     let html = prototype(ctx, "HTMLDocument")?;
     collections::reflect(ctx, "setPrototypeOf", &[doc.clone(), html])?;
+    let id = root_id(ctx, &doc)?;
+    navigation::install_element_children(ctx, &doc, id);
     accessors(ctx, &doc);
     implementation(ctx, &doc)?;
     hidden(ctx, &doc, "isConnected", Bool(true))?;

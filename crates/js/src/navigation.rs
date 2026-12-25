@@ -41,42 +41,57 @@ pub(super) fn related(
 }
 
 pub(super) fn install(ctx: &Ctx, obj: &Value, id: dom::NodeId) {
+    install_element_children(ctx, obj, id);
     for (name, relation, elements) in [
         ("parentNode", Parent, false),
         ("parentElement", Parent, true),
         ("firstChild", Child(false), false),
         ("lastChild", Child(true), false),
-        ("firstElementChild", Child(false), true),
-        ("lastElementChild", Child(true), true),
         ("nextSibling", Sibling(false), false),
         ("previousSibling", Sibling(true), false),
         ("nextElementSibling", Sibling(false), true),
         ("previousElementSibling", Sibling(true), true),
     ] {
-        let get = ctx.new_native_fn(
-            &format!("get {name}"),
-            0,
-            Rc::new(move |ctx, _, _| {
-                let state = host_state(ctx);
-                let target = related(&state.doc.borrow(), id, relation, elements);
-                let Some(target) = target else {
-                    return Ok(Value::Null);
-                };
-                if let Some(obj) = state
-                    .node_wrappers
-                    .borrow()
-                    .get(&target)
-                    .and_then(|w| w.upgrade())
-                {
-                    return Ok(obj);
-                }
-                let global = ctx.global_this();
-                let wrap = ctx.member_get(&global, "__wrapNode")?;
-                ctx.invoke(wrap, Value::Undefined, &[Value::Num(target.0 as f64)])
-            }),
-        );
-        ctx.define_accessor_value(obj, name, Some(get), None, true);
+        install_relation(ctx, obj, id, name, relation, elements);
     }
+}
+
+fn install_relation(
+    ctx: &Ctx,
+    obj: &Value,
+    id: dom::NodeId,
+    name: &str,
+    relation: Relation,
+    elements: bool,
+) {
+    let get = ctx.new_native_fn(
+        &format!("get {name}"),
+        0,
+        Rc::new(move |ctx, _, _| {
+            let state = host_state(ctx);
+            let target = related(&state.doc.borrow(), id, relation, elements);
+            let Some(target) = target else {
+                return Ok(Value::Null);
+            };
+            if let Some(obj) = state
+                .node_wrappers
+                .borrow()
+                .get(&target)
+                .and_then(|w| w.upgrade())
+            {
+                return Ok(obj);
+            }
+            let global = ctx.global_this();
+            let wrap = ctx.member_get(&global, "__wrapNode")?;
+            ctx.invoke(wrap, Value::Undefined, &[Value::Num(target.0 as f64)])
+        }),
+    );
+    ctx.define_accessor_value(obj, name, Some(get), None, true);
+}
+
+pub(super) fn install_element_children(ctx: &Ctx, obj: &Value, id: dom::NodeId) {
+    install_relation(ctx, obj, id, "firstElementChild", Child(false), true);
+    install_relation(ctx, obj, id, "lastElementChild", Child(true), true);
     let count = ctx.new_native_fn(
         "get childElementCount",
         0,
