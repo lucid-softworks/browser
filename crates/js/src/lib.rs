@@ -4153,6 +4153,37 @@ mod tests {
     }
 
     #[test]
+    fn document_element_children_are_live_and_skip_non_elements() {
+        let doc = html::parse("<!doctype html><!--before--><html><body></body></html><!--after-->");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const root = document.documentElement;
+                const list = document.children;
+                const other = document.implementation.createHTMLDocument("");
+                const checks = [
+                    list === document.children, list instanceof HTMLCollection,
+                    Array.from(list)[0] === root, list.length === 1,
+                    document.childElementCount === 1,
+                    document.firstElementChild === root, document.lastElementChild === root,
+                    document.firstChild === document.doctype,
+                    other.children[0] === other.documentElement,
+                    other.children !== list
+                ];
+                root.remove();
+                checks.push(list.length === 0, document.childElementCount === 0,
+                    document.firstElementChild === null, document.lastElementChild === null,
+                    other.children.length === 1);
+                checks.every(Boolean)
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn document_title_returns_title_text() {
         let (doc, _) = doc_with_body("My Page");
         let (_doc, out) = run_with_dom(
