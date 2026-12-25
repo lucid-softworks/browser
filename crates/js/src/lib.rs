@@ -1429,6 +1429,19 @@ mod tests {
     }
 
     #[test]
+    fn xml_serializer_rejects_cyclic_child_lists() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const fragment = document.createDocumentFragment();
+            Object.defineProperty(fragment, "childNodes", {value: [fragment]});
+            try { new XMLSerializer().serializeToString(fragment) } catch(e) { e.name }
+        "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("TypeError"), "{out:?}");
+    }
+
+    #[test]
     fn dom_parser_sets_url_readystate_and_parses_xml() {
         // Covers issue #20: DOMParser docs must have the active document's URL, readyState=complete,
         // contentType, location=null; XML must produce Document (not just X tree), preserve attrs,
@@ -10267,6 +10280,79 @@ mod tests {
             out.value.as_deref(),
             Some("3|#bar { margin: 10px; }|1|2|2|1|2")
         );
+    }
+
+    #[test]
+    fn cssom_nested_edits_preserve_lists_and_detach_removed_rules() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=document.head.appendChild(document.createElement("style"));
+            el.textContent="@media all and (COLOR) { a { color: red } }";
+            const sheet=el.sheet, list=sheet.cssRules, group=list[0], children=group.cssRules;
+            const old=children[0];
+            group.insertRule("b { display: block; }",0);
+            old.style.color="blue";
+            const ok=[list===sheet.cssRules, children[1]===old, old.parentRule===group,
+                old.parentStyleSheet===sheet,el.textContent.includes("color: blue;")];
+            group.deleteRule(1);
+            ok.push(old.parentRule===null,old.parentStyleSheet===null,children.length);
+            el.textContent="p { opacity: .5; }";
+            ok.push(sheet.cssRules===list,list[0].selectorText,group.parentStyleSheet===null);
+            ok.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|true|true|true|true|true|1|true|p|true")
+        );
+    }
+
+    #[test]
+    fn cssom_keyframes_font_features_and_namespace_bindings() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const sheet=new CSSStyleSheet({media:"print"});
+            sheet.replaceSync('@namespace svg url("urn:svg"); svg|g { fill: red } @keyframes slide { from { opacity: 0 } } @font-feature-values Example { @styleset { alt: 2 3; } }');
+            const a=sheet.cssRules[1], k=sheet.cssRules[2], f=sheet.cssRules[3];
+            a.selectorText="missing|g";
+            k.appendRule("to { opacity: 1 }");
+            const result=[sheet.media[0],a.selectorText,k.findRule("100%")===k[1],k[1].style.opacity,
+                f.styleset.get("alt").join(","),f.fontFamily];
+            k.deleteRule("0%");
+            f.styleset.set("newName",5);
+            result.push(k.length,k[0].keyText,f.cssText.includes("newName: 5;"));
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("print|svg|g|true|1|2,3|Example|1|to|true")
+        );
+    }
+
+    #[test]
+    fn cssom_link_media_and_foreign_rule_access() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=document.createElement("link");
+            el.rel="stylesheet"; el.href="data:text/css,a%7Bcolor%3Ared%7D";
+            document.head.appendChild(el);
+            const s=el.sheet;
+            s.media.appendMedium("print");
+            const link=document.createElement("link");
+            link.rel="stylesheet";link.href="https://foreign.test/theme.css";
+            document.head.appendChild(link);
+            let denied;try{link.sheet.cssRules}catch(e){denied=e.name}
+            [s.cssRules[0].style.color,el.getAttribute("media"),s.ownerNode===el,denied].join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("red|print|true|SecurityError"));
     }
 
     #[test]

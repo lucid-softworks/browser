@@ -107,10 +107,11 @@ fn associated(ctx: &mut Ctx, el: &Value) -> Js {
     if activation::tag(ctx, el) == "link" {
         let href = attr(ctx, el, "href")?;
         let href = string(ctx, &href)?;
-        if text.is_empty() && !href.is_empty() {
+        let same_origin = origin_clean(ctx, &href).unwrap_or(false);
+        if same_origin && text.is_empty() && !href.is_empty() {
             text = linked(ctx, &href).unwrap_or_else(|_| "".into())
         }
-        let clean = origin_clean(ctx, &href).unwrap_or(false)
+        let clean = same_origin
             && !(href
                 .split(['?', '#'])
                 .next()
@@ -119,6 +120,10 @@ fn associated(ctx: &mut Ctx, el: &Value) -> Js {
                 .ends_with(".asis")
                 && !text.is_empty()
                 && !text.trim_start().to_ascii_uppercase().starts_with("HTTP/"));
+        // Keep inaccessible CSS out of the script-visible backing list and text cache.
+        if !clean {
+            text = "".into();
+        }
         hidden(ctx, &sheet, "__originClean", Bool(clean))?;
     }
     list::replace(ctx, &sheet, &Null, &text, false, 0)?;

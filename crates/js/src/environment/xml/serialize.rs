@@ -132,6 +132,8 @@ pub(super) fn serialize(ctx: &mut Ctx, node: &Value) -> Js {
         next: 1,
     };
     let mut work = vec![Step::Node(node.clone())];
+    // Script can override childNodes. A real DOM tree never visits a node twice.
+    let mut seen = std::collections::HashSet::new();
     while let Some(step) = work.pop() {
         let node = match step {
             Step::Close(name, n) => {
@@ -143,6 +145,9 @@ pub(super) fn serialize(ctx: &mut Ctx, node: &Value) -> Js {
         };
         match number(ctx, &node, "nodeType")? as u8 {
             kind @ (1 | 9 | 11) => {
+                if !seen.insert(ctx.object_addr(&node)) {
+                    return Err(ctx.make_error("TypeError", "Cyclic XML node tree"));
+                }
                 let list = ctx.member_get(&node, "childNodes")?;
                 let kids = items(ctx, &list)?;
                 if kind == 1 {
