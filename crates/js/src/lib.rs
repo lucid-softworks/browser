@@ -11417,6 +11417,30 @@ mod tests {
     }
 
     #[test]
+    fn media_query_lists_share_a_dedicated_event_target_prototype() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const query = matchMedia("(min-width: 600px)");
+            const proto = Object.getPrototypeOf(query);
+            const log = [];
+            if (!proto.addEventListener) proto.addEventListener = () => {};
+            const onChange = event => log.push(event.matches);
+            __viewportChanged(300, 600, 1);
+            proto.addEventListener.call(query, 'change', onChange);
+            __viewportChanged(900, 600, 1);
+            proto.removeListener.call(query, onChange);
+            __viewportChanged(300, 600, 1);
+            !('addEventListener' in {}) && proto === MediaQueryList.prototype &&
+                proto === Object.getPrototypeOf(matchMedia("print")) &&
+                query instanceof EventTarget && log.join(',') === 'true'
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn media_lists_recheck_viewport_and_snapshot_listeners() {
         let out = env_eval(
             "https://example.test/",
