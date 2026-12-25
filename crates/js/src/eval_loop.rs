@@ -123,6 +123,7 @@ pub(crate) fn prepare_environment(
 
     environment::template::install(host.context()).map_err(|_| "template content")?;
     environment::custom::install(host.context()).map_err(|_| "custom elements")?;
+    environment::streams::install(host.context()).map_err(|_| "streams")?;
     environment::blob::install(host.context()).map_err(|_| "Blob")?;
     environment::clone::install(host.context()).map_err(|_| "structured clone")?;
     environment::socket::install(host.context()).map_err(|_| "websocket")?;

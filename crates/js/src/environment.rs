@@ -29,6 +29,7 @@ pub(super) mod ranges;
 pub(super) mod scroll;
 pub(super) mod service;
 pub(super) mod socket;
+pub(super) mod streams;
 pub(super) mod template;
 mod viewport;
 type Js<T = Value> = Result<T, Value>;
