@@ -1966,6 +1966,75 @@ mod tests {
     }
 
     #[test]
+    fn flex_auto_minimum_keeps_nested_single_line_items_apart() {
+        for (extra, expected) in [
+            ("", 110.),
+            ("min-width:0", 16.),
+            ("overflow:auto", 16.),
+            ("max-width:80px", 80.),
+        ] {
+            let mut doc = dom::Document::new();
+            let header = doc.append_element(doc.root(), "header");
+            let nav = doc.append_element(header, "nav");
+            let row = doc.append_element(nav, "div");
+            let first = doc.append_element(row, "div");
+            let last = doc.append_element(row, "div");
+            set_attr(&mut doc, header, "style", "display:flex");
+            set_attr(&mut doc, nav, "style", &format!("flex:0 0 16px;{extra}"));
+            set_attr(&mut doc, row, "style", "display:flex;gap:10px");
+            for item in [first, last] {
+                set_attr(&mut doc, item, "style", "width:50px");
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, nav).width, expected, "{extra}");
+            if extra.is_empty() {
+                assert_eq!(rect_of(&tree, last).x - rect_of(&tree, first).x, 60.);
+            }
+        }
+    }
+
+    #[test]
+    fn flex_auto_minimum_includes_nowrap_links_beside_positioned_menus() {
+        let mut doc = dom::Document::new();
+        let header = doc.append_element(doc.root(), "header");
+        let nav = doc.append_element(header, "nav");
+        let row = doc.append_element(nav, "div");
+        set_attr(&mut doc, header, "style", "display:flex");
+        set_attr(&mut doc, nav, "style", "flex:0 0 16px");
+        set_attr(&mut doc, row, "style", "display:flex");
+        let mut links = Vec::new();
+        for label in ["Play", "Learn", "Watch"] {
+            let item = doc.append_element(row, "div");
+            let link = doc.append_element(item, "a");
+            doc.append_child(link, dom::NodeData::Text(label.into()));
+            let menu = doc.append_element(item, "div");
+            set_attr(&mut doc, item, "style", "position:relative;margin-left:8px");
+            set_attr(
+                &mut doc,
+                link,
+                "style",
+                "display:inline-flex;white-space:nowrap;padding:0 8px",
+            );
+            set_attr(
+                &mut doc,
+                menu,
+                "style",
+                "position:absolute;display:flex;width:500px",
+            );
+            links.push(link);
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        for pair in links.windows(2) {
+            let a = rect_of(&tree, pair[0]);
+            let b = rect_of(&tree, pair[1]);
+            assert!(a.width > 0. && b.x >= a.x + a.width, "{a:?} {b:?}");
+        }
+        assert!(rect_of(&tree, nav).width < 400.);
+    }
+
+    #[test]
     fn nested_flex_row_counts_in_flow_siblings_and_gaps() {
         let mut doc = dom::Document::new();
         let header = doc.append_element(doc.root(), "header");
