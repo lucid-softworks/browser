@@ -979,6 +979,38 @@ mod tests {
     }
 
     #[test]
+    fn shadow_sheets_stay_live_and_validate_adoption_atomically() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const host = document.body.appendChild(document.createElement("div"));
+            const root = host.attachShadow({mode:"open"});
+            const list = root.styleSheets;
+            const style = root.appendChild(document.createElement("style"));
+            const s = new CSSStyleSheet();
+            s.replaceSync(":host(.on) { color: red; }");
+            root.adoptedStyleSheets.push(s);
+            let error;
+            try { root.adoptedStyleSheets.push(s, {}); } catch (e) { error = e.name; }
+            const mirror = document.querySelector("style[data-adopted-stylesheets]");
+            const result = [root.adoptedStyleSheets.length, error, list.item(0) === style.sheet,
+                document.styleSheets.length, mirror.textContent.includes('"].on')];
+            s.replaceSync(".x { color: blue; }");
+            result.push(mirror.textContent.includes("blue"));
+            root.adoptedStyleSheets.pop();
+            style.remove();
+            result.push(list.length, mirror.textContent === "");
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("1|NotAllowedError|true|0|true|true|0|true")
+        );
+    }
+
+    #[test]
     fn selectors_do_not_cross_shadow_roots() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(

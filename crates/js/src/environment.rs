@@ -31,6 +31,7 @@ pub(super) mod points;
 pub(super) mod ranges;
 pub(super) mod scroll;
 pub(super) mod service;
+pub(super) mod shadow;
 pub(super) mod socket;
 pub(super) mod streams;
 pub(super) mod template;

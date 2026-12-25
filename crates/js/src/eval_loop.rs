@@ -124,6 +124,7 @@ pub(crate) fn prepare_environment(
     interfaces::install(scope, &global).map_err(|_| "browser interfaces")?;
     bundle!("browser_env", BROWSER_ENV_BOOTSTRAP, "<browser-env>");
 
+    environment::shadow::install(host.context()).map_err(|_| "shadow DOM")?;
     environment::frames::install(host.context()).map_err(|_| "frames")?;
     environment::template::install(host.context()).map_err(|_| "template content")?;
     environment::custom::install(host.context()).map_err(|_| "custom elements")?;
