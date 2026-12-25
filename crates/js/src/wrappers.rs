@@ -358,6 +358,29 @@ enum ElementName {
     Html(String),
 }
 
+pub(crate) fn arena_name(ctx: &mut Ctx, data: &dom::NodeData) -> Value {
+    use dom::NodeData::*;
+    match data {
+        Element(e) => js_str(ctx, &e.tag.to_ascii_lowercase().to_uppercase()),
+        Text(_) => Value::str("#text"),
+        Comment(_) => Value::str("#comment"),
+        Document => Value::str("#document"),
+        DocumentFragment => Value::str("#document-fragment"),
+        Cdata(_) => Value::str("#cdata-section"),
+        ProcessingInstruction(p) => js_str(ctx, &p.target),
+        DocumentType(d) => js_str(ctx, &d.name),
+    }
+}
+
+pub(crate) fn qualified_name(ctx: &mut Ctx, meta: &Value) -> Result<Value, Value> {
+    let tag = ctx.member_get(meta, "qualifiedName")?;
+    if matches!(ctx.member_get(meta, "isHTML")?, Value::Bool(true)) {
+        let upper = tag.to_rust_string_lossy(ctx).to_ascii_uppercase();
+        return Ok(js_str(ctx, &upper));
+    }
+    Ok(tag)
+}
+
 fn node_fields(
     ctx: &mut Ctx,
     obj: &Value,
@@ -378,7 +401,8 @@ fn node_fields(
     let mut prefix = Value::Null;
     let mut local = Value::Null;
     let mut tag = Value::str("");
-    let name = match data {
+    let name = arena_name(ctx, data);
+    match data {
         Element(e) => {
             let tag_name = e.tag.to_ascii_lowercase();
             local = js_str(ctx, &tag_name);
@@ -388,19 +412,9 @@ fn node_fields(
                     .as_deref()
                     .unwrap_or("http://www.w3.org/1999/xhtml"),
             );
-            tag = js_str(ctx, &tag_name.to_uppercase());
-            tag.clone()
+            tag = name.clone();
         }
-        Text(_) => Value::str("#text"),
-        Comment(_) => Value::str("#comment"),
-        Document => Value::str("#document"),
-        DocumentFragment => Value::str("#document-fragment"),
-        Cdata(_) => Value::str("#cdata-section"),
-        ProcessingInstruction(p) => {
-            let target = js_str(ctx, &p.target);
-            getter(ctx, obj, "target", target.clone());
-            target
-        }
+        ProcessingInstruction(_) => getter(ctx, obj, "target", name.clone()),
         DocumentType(d) => {
             for (key, value) in [
                 ("name", &d.name),
@@ -410,9 +424,9 @@ fn node_fields(
                 let value = js_str(ctx, value);
                 getter(ctx, obj, key, value);
             }
-            js_str(ctx, &d.name)
         }
-    };
+        _ => {}
+    }
     drop(doc);
     // createElementNS and XML factories preserve case and qualified names
     // separately from the HTML parser's arena tag.
@@ -426,11 +440,7 @@ fn node_fields(
         ns = string("namespaceURI")?;
         local = string("localName")?;
         prefix = string("prefix")?;
-        tag = string("qualifiedName")?;
-        if matches!(ctx.member_get(meta, "isHTML")?, Value::Bool(true)) {
-            let upper = tag.to_rust_string_lossy(ctx).to_ascii_uppercase();
-            tag = js_str(ctx, &upper);
-        }
+        tag = qualified_name(ctx, meta)?;
         tag.clone()
     } else {
         name
