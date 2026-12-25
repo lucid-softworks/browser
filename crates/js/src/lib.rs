@@ -67,10 +67,7 @@ pub struct EvalOutput {
 type SharedDoc = Rc<RefCell<dom::Document>>;
 
 /// A single DOM mutation recorded by the native mutation primitives while at least one
-/// `MutationObserver` is registered (`observers_active == true`). The JS dispatch layer
-/// (`__deliverMutations`) drains these as JSON, matches them against the JS-side observer
-/// registry, and builds the spec `MutationRecord` objects. We keep this Rust-side struct (rather
-/// than tracking mutations in JS) because the mutations happen inside the Rust DOM primitives.
+/// `MutationObserver` is registered (`observers_active == true`).
 struct MutationRec {
     /// "childList" | "attributes" | "characterData".
     kind: &'static str,
@@ -139,7 +136,7 @@ struct HostState {
     /// Monotonic id source for WebSocket connections (handed to JS so it can correlate events).
     next_ws_id: AtomicU64,
     /// Queue of DOM mutations recorded for `MutationObserver`s. Only written while
-    /// `observers_active` is true. Drained as JSON by `__drainMutations` and dispatched to JS.
+    /// `observers_active` is true.
     mutations: RefCell<Vec<MutationRec>>,
     /// Cheap gate: true only while at least one `MutationObserver` is registered. When false the
     /// mutation primitives record nothing (the common case for pages with no observers).

@@ -1873,8 +1873,6 @@ pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<()
     scope.member_set(global, "console", console)
 }
 
-/// `__observersActive(bool)` — JS sets this true when the first `MutationObserver` is registered
-/// and false when the last disconnects. Gates whether the mutation primitives record anything.
 /// `__commitSelection(startEl, startOff, endEl, endOff)` — record the active programmatic text
 /// selection (boundary *elements* + char offsets, document order) so the engine can paint the
 /// `::selection` highlight. Called by `getSelection()` mutators. Any missing/invalid boundary clears
@@ -1907,61 +1905,6 @@ pub(crate) fn prim_add_highlight(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
             crate::add_active_highlight(node.0, name);
         }
     }
-}
-
-pub(crate) fn prim_observers_active(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let active = args.get(0).boolean_value(scope);
-    let state = host_state(scope);
-    state.observers_active.set(active);
-    if !active {
-        // No observers left: drop any pending records so they don't leak into a later session.
-        state.mutations.borrow_mut().clear();
-    }
-}
-
-/// `__drainMutations() -> string` — returns the queued mutation records as a JSON array and
-/// clears the queue. Each record: `{kind,target,attr,oldValue,added:[ids],removed:[ids]}`.
-pub(crate) fn prim_drain_mutations(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let state = host_state(scope);
-    let recs = std::mem::take(&mut *state.mutations.borrow_mut());
-    let mut json = String::from("[");
-    for (i, r) in recs.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        json.push_str("{\"kind\":");
-        json.push_str(&js_string_literal(r.kind));
-        json.push_str(",\"target\":");
-        json.push_str(&r.target.0.to_string());
-        json.push_str(",\"attr\":");
-        match &r.attr_name {
-            Some(a) => json.push_str(&js_string_literal(a)),
-            None => json.push_str("null"),
-        }
-        json.push_str(",\"oldValue\":");
-        match &r.old_value {
-            Some(v) => json.push_str(&js_string_literal(v)),
-            None => json.push_str("null"),
-        }
-        json.push_str(",\"added\":[");
-        for (j, id) in r.added.iter().enumerate() {
-            if j > 0 {
-                json.push(',');
-            }
-            json.push_str(&id.0.to_string());
-        }
-        json.push_str("],\"removed\":[");
-        for (j, id) in r.removed.iter().enumerate() {
-            if j > 0 {
-                json.push(',');
-            }
-            json.push_str(&id.0.to_string());
-        }
-        json.push_str("]}");
-    }
-    json.push(']');
-    let s = js_str(scope, &json);
-    rv.set(s);
 }
 
 /// Canonicalize numeric tokens while retaining quoted text and identifier boundaries.
@@ -2280,11 +2223,9 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__wsConnect", prim_ws_connect);
     set_fn(scope, global, "__wsSend", prim_ws_send);
     set_fn(scope, global, "__wsClose", prim_ws_close);
-    set_fn(scope, global, "__observersActive", prim_observers_active);
     set_fn(scope, global, "__commitSelection", prim_commit_selection);
     set_fn(scope, global, "__clearHighlights", prim_clear_highlights);
     set_fn(scope, global, "__addHighlight", prim_add_highlight);
-    set_fn(scope, global, "__drainMutations", prim_drain_mutations);
     set_fn(
         scope,
         global,
