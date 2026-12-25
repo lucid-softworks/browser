@@ -3,6 +3,7 @@ use super::*;
 use wrappers::hidden;
 use Value::{Bool, Null, Num, Undefined};
 pub(super) mod activation;
+pub(super) mod canvas;
 pub(super) mod focus;
 mod lifecycle;
 pub(super) mod location;

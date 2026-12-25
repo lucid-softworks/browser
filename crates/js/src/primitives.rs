@@ -942,8 +942,6 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
     rv.set(obj);
 }
 
-/// Minimal standard-base64 encoder (no deps): RGBA pixel blocks are bridged to JS as a base64
-/// string which JS decodes with the built-in `atob`. Used by `__canvasPixels` for `getImageData`.
 pub(crate) fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -966,103 +964,6 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
         });
     }
     out
-}
-
-/// `__canvasPixels(id, sx, sy, sw, sh) -> { w, h, b64 } | null`
-///
-/// Read a sub-rect of a `<canvas>`'s (or `<img>`'s) rasterized RGBA pixels, pushed back by the
-/// engine after it rasterized the display list. Returns the clipped width/height plus a base64
-/// string of `w*h*4` RGBA bytes (out-of-bounds pixels are transparent). `null` if no pixels exist
-/// yet for that node (canvas not rendered — `getImageData` then returns a zeroed buffer). Reflects
-/// the PREVIOUS frame's pixels (a one-render lag).
-pub(crate) fn prim_canvas_pixels(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let id = args.get(0).number_value(scope).unwrap_or(-1.0);
-    let sx = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
-    let sy = args.get(2).number_value(scope).unwrap_or(0.0) as i64;
-    let sw = (args.get(3).number_value(scope).unwrap_or(0.0) as i64).max(0);
-    let sh = (args.get(4).number_value(scope).unwrap_or(0.0) as i64).max(0);
-    if id < 0.0 || sw == 0 || sh == 0 {
-        rv.set_null();
-        return;
-    }
-    let state = host_state(scope);
-    let map = state.canvas_pixels.borrow();
-    let (cw, ch, px) = match map.get(&(id as usize)) {
-        Some(v) => v,
-        None => {
-            rv.set_null();
-            return;
-        }
-    };
-    let cw = *cw as i64;
-    let ch = *ch as i64;
-    // Copy the requested sub-rect, filling out-of-bounds with transparent black.
-    let mut out = vec![0u8; (sw * sh * 4) as usize];
-    for row in 0..sh {
-        let srcy = sy + row;
-        if srcy < 0 || srcy >= ch {
-            continue;
-        }
-        for col in 0..sw {
-            let srcx = sx + col;
-            if srcx < 0 || srcx >= cw {
-                continue;
-            }
-            let si = ((srcy * cw + srcx) * 4) as usize;
-            let di = ((row * sw + col) * 4) as usize;
-            out[di..di + 4].copy_from_slice(&px[si..si + 4]);
-        }
-    }
-    let obj = Value::Obj(scope.new_object());
-    let put_num = |scope: &mut Ctx, obj: &Value, k: &str, v: f64| {
-        let key = k;
-        let val = Value::Num(v);
-        let _ = scope.member_set(obj, key, val);
-    };
-    put_num(scope, &obj, "w", sw as f64);
-    put_num(scope, &obj, "h", sh as f64);
-    let b64 = base64_encode(&out);
-    let key = "b64";
-    let val = js_str(scope, &b64);
-    let _ = scope.member_set(&obj, key, val);
-    rv.set(obj);
-}
-
-/// `__rasterizeCanvas(commandsJson, width, height) -> string | null`
-///
-/// Synchronously rasterize a SINGLE canvas's 2D display list into straight-alpha RGBA8 pixels
-/// (`width*height*4` bytes) and return them base64-encoded (JS decodes with `atob`). Returns `null`
-/// if the JSON cannot be parsed into a canvas list. This powers `OffscreenCanvas` operations that
-/// must read pixels back in-Session (getImageData / convertToBlob / transferToImageBitmap) without a
-/// round-trip through the engine.
-///
-/// `commandsJson` is the SAME shape `__canvasLists()` produces for one canvas — a one-element JSON
-/// array `[{id,width,height,commands:[...]}]` — so the JS side can reuse its existing serializer.
-/// `width`/`height` are passed for the caller's convenience but the bitmap size is taken from the
-/// parsed canvas list entry (its `width`/`height`), matching `parse_canvas_lists`.
-///
-/// NOTE: text glyphs and `drawImage`-from-node are NOT rendered here yet — there is no system font
-/// or decoded-source map available in-Session, so `font = None` and an empty `sources` map are used.
-/// Those ops are simply skipped (acceptable for offscreen for now).
-pub(crate) fn prim_rasterize_canvas(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let json = arg_str(scope, &args, 0);
-    let _width = args.get(1).number_value(scope).unwrap_or(0.0);
-    let _height = args.get(2).number_value(scope).unwrap_or(0.0);
-    let lists = paint::canvas::parse_canvas_lists(&json);
-    let cv = match lists.first() {
-        Some(cv) => cv,
-        None => {
-            rv.set_null();
-            return;
-        }
-    };
-    // No system font / drawImage sources in-Session: text + drawImage-from-node are skipped.
-    let sources: std::collections::HashMap<usize, (&[u8], u32, u32)> =
-        std::collections::HashMap::new();
-    let img = paint::canvas::rasterize_canvas(cv, None, &sources);
-    let b64 = base64_encode(&img.rgba);
-    let val = js_str(scope, &b64);
-    rv.set(val);
 }
 
 fn prim_media_playing(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
@@ -2325,8 +2226,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         "__detachArrayBuffer",
         prim_detach_array_buffer,
     );
-    set_fn(scope, global, "__canvasPixels", prim_canvas_pixels);
-    set_fn(scope, global, "__rasterizeCanvas", prim_rasterize_canvas);
     set_fn(scope, global, "__elemMetrics", prim_elem_metrics);
     set_fn(scope, global, "__textContent", prim_text_content);
     set_fn(scope, global, "__setTextContent", prim_set_text_content);

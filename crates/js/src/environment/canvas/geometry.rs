@@ -1,0 +1,233 @@
+//! Canvas paths store device coordinates as they are appended. The pen
+//! remains in user coordinates for interpolation of subsequent curves.
+use super::*;
+use std::f64::consts::TAU;
+
+pub(super) type Point = [f64; 2];
+pub(super) type Rect = [f64; 4];
+pub(super) type Lines = Vec<Vec<Point>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Matrix(pub [f64; 6]);
+impl Default for Matrix {
+    fn default() -> Self {
+        Self([1., 0., 0., 1., 0., 0.])
+    }
+}
+impl Matrix {
+    fn append(&mut self, [a, b, c, d, e, f]: [f64; 6]) {
+        let [x, y, z, w, u, v] = self.0;
+        self.0 = [
+            x * a + z * b,
+            y * a + w * b,
+            x * c + z * d,
+            y * c + w * d,
+            x * e + z * f + u,
+            y * e + w * f + v,
+        ];
+    }
+    pub fn apply(self, x: f64, y: f64) -> Point {
+        let [a, b, c, d, e, f] = self.0;
+        [a * x + c * y + e, b * x + d * y + f]
+    }
+    pub fn quad(self, [x, y, w, h]: Rect) -> Vec<Point> {
+        vec![
+            self.apply(x, y),
+            self.apply(x + w, y),
+            self.apply(x + w, y + h),
+            self.apply(x, y + h),
+        ]
+    }
+    pub fn scale(self) -> f64 {
+        let [a, b, c, d, ..] = self.0;
+        let scale = (a * d - b * c).abs().sqrt();
+        if scale > 0. {
+            scale
+        } else {
+            1.
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Path {
+    lines: Lines,
+    current: Vec<Point>,
+    pen: Point,
+    start: Point,
+}
+impl Path {
+    fn flush(&mut self) {
+        if !self.current.is_empty() {
+            self.lines.push(std::mem::take(&mut self.current));
+        }
+    }
+    pub fn snapshot(&mut self) -> Lines {
+        self.flush();
+        self.lines.clone()
+    }
+    fn add(&mut self, m: Matrix, x: f64, y: f64) {
+        self.current.push(m.apply(x, y));
+        self.pen = [x, y];
+    }
+    fn clip(&mut self, old: Option<Rect>) -> Option<Rect> {
+        // The software renderer accepts an axis-aligned clip rectangle.
+        self.flush();
+        let mut left = f64::INFINITY;
+        let mut top = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        let mut bottom = f64::NEG_INFINITY;
+        for &[x, y] in self.lines.iter().flatten() {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+        if !left.is_finite() {
+            return old;
+        }
+        if let Some([x, y, w, h]) = old {
+            left = left.max(x);
+            top = top.max(y);
+            right = right.min(x + w);
+            bottom = bottom.min(y + h);
+        }
+        Some([left, top, (right - left).max(0.), (bottom - top).max(0.)])
+    }
+    fn curve(&mut self, m: Matrix, points: &[Point]) {
+        let p = self.pen;
+        for i in 1..=16 {
+            let t = i as f64 / 16.;
+            let u = 1. - t;
+            let axis = |k: usize| match points {
+                [a, b] => u * u * p[k] + 2. * u * t * a[k] + t * t * b[k],
+                [a, b, c] => {
+                    u * u * u * p[k]
+                        + 3. * u * u * t * a[k]
+                        + 3. * u * t * t * b[k]
+                        + t * t * t * c[k]
+                }
+                _ => unreachable!(),
+            };
+            self.add(m, axis(0), axis(1));
+        }
+    }
+    fn ellipse(&mut self, m: Matrix, [x, y, rx, ry, rotation, start, end]: [f64; 7], ccw: bool) {
+        let mut span = end - start;
+        if ccw && span > 0. {
+            span -= TAU
+        } else if !ccw && span < 0. {
+            span += TAU
+        }
+        let (sr, cr) = rotation.sin_cos();
+        for i in 0..=24 {
+            let (s, c) = (start + span * (i as f64 / 24.)).sin_cos();
+            let (ex, ey) = (c * rx, s * ry);
+            self.add(m, x + ex * cr - ey * sr, y + ex * sr + ey * cr);
+        }
+    }
+}
+pub(super) const METHODS: &[(&str, usize)] = &[
+    ("translate", 2),
+    ("scale", 2),
+    ("rotate", 1),
+    ("transform", 6),
+    ("setTransform", 6),
+    ("resetTransform", 0),
+    ("getTransform", 0),
+    ("beginPath", 0),
+    ("closePath", 0),
+    ("moveTo", 2),
+    ("lineTo", 2),
+    ("rect", 4),
+    ("roundRect", 4),
+    ("arc", 6),
+    ("ellipse", 8),
+    ("arcTo", 5),
+    ("quadraticCurveTo", 4),
+    ("bezierCurveTo", 6),
+    ("clip", 0),
+];
+pub(super) fn apply(ctx: &mut Ctx, data: &Shared, op: &str, args: &[Value]) -> Js {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    if op == "getTransform" {
+        let m = data.borrow().state.m;
+        let fields = names.into_iter().zip(m.0.map(Num)).collect::<Vec<_>>();
+        return object(ctx, &fields);
+    }
+    // Coerce arguments before borrowing state. valueOf can call this same context.
+    let mut v = [0.; 7];
+    if op == "setTransform" && arg(args, 0).as_obj().is_some() {
+        for (i, key) in names.iter().enumerate() {
+            v[i] = number(ctx, &args[0], key)?;
+        }
+    } else {
+        let n = match op {
+            "ellipse" => 7,
+            "arc" => 5,
+            "arcTo" => 4,
+            _ => METHODS.iter().find(|(k, _)| *k == op).unwrap().1,
+        };
+        for (i, x) in v.iter_mut().enumerate().take(n) {
+            *x = ctx.coerce_number(arg(args, i))?;
+        }
+    }
+    let ccw = match op {
+        "arc" => arg(args, 5).boolean_value(ctx),
+        "ellipse" => arg(args, 7).boolean_value(ctx),
+        _ => false,
+    };
+    let [a, b, c, d, e, f, _] = v;
+    let mut drawing = data.borrow_mut();
+    let Drawing { state, path, .. } = &mut *drawing;
+    let m = state.m;
+    match op {
+        "translate" => state.m.append([1., 0., 0., 1., zero(a), zero(b)]),
+        "scale" => state.m.append([zero(a), 0., 0., zero(b), 0., 0.]),
+        "rotate" => {
+            let (s, c) = a.sin_cos();
+            state.m.append([c, s, -s, c, 0., 0.]);
+        }
+        "transform" => state.m.append([a, b, c, d, e, f]),
+        "setTransform" => state.m = Matrix([a, b, c, d, e, f]),
+        "resetTransform" => state.m = Matrix::default(),
+        "beginPath" => {
+            path.lines.clear();
+            path.current.clear();
+        }
+        "closePath" => {
+            if !path.current.is_empty() {
+                path.add(m, path.start[0], path.start[1])
+            }
+        }
+        "moveTo" | "lineTo" | "arcTo" => {
+            if op == "moveTo" {
+                path.flush()
+            }
+            if path.current.is_empty() {
+                path.start = [a, b]
+            }
+            path.add(m, a, b);
+            if op == "arcTo" {
+                path.add(m, c, d);
+            }
+        }
+        "rect" | "roundRect" => {
+            path.flush();
+            for [x, y] in [[a, b], [a + c, b], [a + c, b + d], [a, b + d], [a, b]] {
+                path.add(m, x, y)
+            }
+            path.flush();
+        }
+        "arc" => path.ellipse(m, [a, b, c, c, 0., d, e], ccw),
+        "ellipse" => {
+            v[4] = zero(e);
+            path.ellipse(m, v, ccw)
+        }
+        "quadraticCurveTo" => path.curve(m, &[[a, b], [c, d]]),
+        "bezierCurveTo" => path.curve(m, &[[a, b], [c, d], [e, f]]),
+        "clip" => state.clip = path.clip(state.clip),
+        _ => unreachable!(),
+    }
+    Ok(Undefined)
+}

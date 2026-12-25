@@ -172,14 +172,7 @@ pub(crate) fn bind_page(host: &mut impl BootstrapHost, url: &str) -> Result<(), 
     storage::install(scope).map_err(|_| "Web Storage")?;
     scripts::install(scope).map_err(|_| "script state")?;
     let scope = host.context();
-    let named = scope
-        .member_get(&global, "__installNamedGlobals")
-        .map_err(|_| "named globals")?;
-    if named.is_callable() {
-        scope
-            .invoke(named, Value::Undefined, &[])
-            .map_err(|_| "named globals")?;
-    }
+    collections::queries::window_names(scope).map_err(|_| "named globals")?;
     Ok(())
 }
 

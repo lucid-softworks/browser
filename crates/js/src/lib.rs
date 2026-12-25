@@ -9093,9 +9093,34 @@ mod tests {
     }
 
     #[test]
+    fn native_canvas_snapshots_styles_and_crops_transparent_pixels() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(4,4), p=c.getContext('2d');
+            const grad=p.createLinearGradient(0,0,2,2);
+            grad.addColorStop(0,'red');grad.addColorStop(1,'blue');
+            p.fillStyle=grad;p.save();p.translate(1,1);
+            p.fillStyle='#ff0000';p.fillRect(0,0,2,2);p.restore();
+            const log=[p.fillStyle===grad,p.getTransform().e,p.getImageData(-1,1,3,1).data.join(',')];
+            p.fillRect(0,0,2,2);grad.addColorStop(.5,'green');
+            log.push(p.__list[1].stops.length);
+            p.setLineDash([2,3,4]);p.save();p.setLineDash([]);p.restore();
+            log.push(p.getLineDash().join(','));c.width=4;log.push(p.__list.length);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|0|0,0,0,0,0,0,0,0,255,0,0,255|2|2,3,4,2,3,4|0"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn offscreen_canvas_2d_reads_back_drawn_pixels() {
         // An OffscreenCanvas 2D context records a display list; getImageData rasterizes it
-        // synchronously via the paint-crate rasterizer (the __rasterizeCanvas native), so a filled
+        // synchronously via the paint-crate rasterizer, so a filled
         // rect reads back as the fill color — no engine compositing pass needed.
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();

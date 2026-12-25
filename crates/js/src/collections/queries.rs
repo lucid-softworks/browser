@@ -311,6 +311,12 @@ fn invalidate(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     Ok(Undefined)
 }
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
+    let f = ctx.new_native_fn(
+        "__installNamedGlobals",
+        0,
+        Rc::new(|ctx, _, _| window_names(ctx)),
+    );
+    ctx.member_set(&ctx.global_this(), "__installNamedGlobals", f)?;
     let g = ctx.global_this();
     let doc = ctx.member_get(&g, "document")?;
     ctx.set_realm_value_for_host(&g, "collections.document", doc.clone());
@@ -363,4 +369,62 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     wrappers::hidden(ctx, &g, "__documentNamedInvalidate", f)?;
     invalidate(ctx, Undefined, &[])?;
     Ok(())
+}
+
+/// Initial Window named properties resolve live in tree order. Assignment
+/// replaces the accessor, so even a strict global assignment can shadow it.
+pub(crate) fn window_names(ctx: &mut Ctx) -> Js {
+    let names = {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        let mut stack = vec![doc.root()];
+        let mut names = vec![];
+        while let Some(id) = stack.pop() {
+            let n = doc.get(id);
+            stack.extend(n.children.iter().rev().copied());
+            if let NodeData::Element(e) = &n.data {
+                if let Some(name) = e.attrs.get("id").filter(|v| !v.is_empty()) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
+    };
+    let g = ctx.global_this();
+    for name in names {
+        let key = js_str(ctx, &name);
+        if ctx.has_own_value(&g, &key)? {
+            continue;
+        }
+        let k = ctx.coerce_string(&key)?;
+        let id = k.clone();
+        let get = ctx.new_native_fn(
+            "get",
+            0,
+            Rc::new(move |ctx, _, _| {
+                let doc = root(ctx, "collections.document");
+                environment::invoke(ctx, &doc, "getElementById", &[Value::str(&*id)])
+            }),
+        );
+        let id = k.clone();
+        let set = ctx.new_native_fn(
+            "set",
+            1,
+            Rc::new(move |ctx, _, args| {
+                let desc = ctx.new_object_with_proto(&Null);
+                for key in ["writable", "configurable", "enumerable"] {
+                    ctx.member_set(&desc, key, Bool(true))?;
+                }
+                ctx.member_set(&desc, "value", args.first().unwrap_or(&Undefined).clone())?;
+                reflect(
+                    ctx,
+                    "defineProperty",
+                    &[ctx.global_this(), Value::str(&*id), desc],
+                )?;
+                Ok(Undefined)
+            }),
+        );
+        ctx.define_accessor_value(&g, &k, Some(get), Some(set), false);
+    }
+    Ok(Undefined)
 }

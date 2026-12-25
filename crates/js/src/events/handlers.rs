@@ -95,7 +95,7 @@ pub(crate) fn install_node(ctx: &mut Ctx, node: &Value) -> Js<()> {
     Ok(())
 }
 
-pub(super) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
+pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     if obj.as_obj().is_none() || flag(ctx, obj, "__listeners")? {
         return Ok(());
     }
