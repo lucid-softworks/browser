@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -201,15 +201,42 @@ pub fn run(port: u16) -> std::io::Result<()> {
 
 /// Serve on an already-bound listener (used by tests with an ephemeral port).
 ///
-/// Single-threaded by design: an [`engine::Engine`] owns a V8 isolate that is not `Send`, so every
-/// session must live on one thread. WebDriver clients issue commands sequentially, so we handle one
-/// connection at a time. The [`Mutex`] is kept for interior-mutability ergonomics.
+/// Keep all engines and command handling on this thread. Only socket acceptance
+/// blocks on a helper thread, so timers and completed fetches can advance while
+/// a client is idle. A rendezvous channel leaves queued connections to the OS.
 pub fn serve(listener: TcpListener) -> std::io::Result<()> {
-    let sessions = Mutex::new(Sessions::default());
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
+    let (tx, rx) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("webdriver-accept".into())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let mut sessions = Mutex::new(Sessions::default());
+    let interval = Duration::from_millis(16);
+    let mut next_tick = Instant::now();
+    loop {
+        let active = &mut sessions.get_mut().unwrap().map;
+        let stream = if active.is_empty() {
+            let Ok(stream) = rx.recv() else { break };
+            stream
+        } else {
+            if Instant::now() >= next_tick {
+                for session in active.values_mut() {
+                    if !session.engine.script_execution_stopped() {
+                        session.engine.tick();
+                    }
+                }
+                next_tick = Instant::now() + interval;
+            }
+            match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+                Ok(stream) => stream,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         };
         let _ = handle_connection(stream, &sessions);
     }
