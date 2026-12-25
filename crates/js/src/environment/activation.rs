@@ -280,7 +280,7 @@ pub(crate) fn report(ctx: &mut Ctx, error: Value) -> Js<()> {
     result.map(|_| ())
 }
 
-mod keyboard;
+pub(super) mod keyboard;
 fn pick(ctx: &mut Ctx, el: &Value, id: &Value, index: &Value) -> Js<Option<bool>> {
     let list = invoke(ctx, el, "querySelectorAll", &[Value::str("option")])?;
     let options = items(ctx, &list)?;

@@ -180,27 +180,6 @@ impl Interfaces {
         Ok(())
     }
 
-    // The bootstrap supplies realm-local functions, including non-enumerable
-    // partial-update methods. Keep them visible to the JS garbage collector.
-    fn methods(&self, ctx: &mut Ctx, interface: &str, source: &Value) -> Result<(), Value> {
-        let ctor = ctx.member_get(&self.global, interface)?;
-        let proto = ctx.member_get(&ctor, "prototype")?;
-        let object = ctx.member_get(&self.global, "Object")?;
-        let own = ctx.member_get(&object, "getOwnPropertyNames")?;
-        let names = ctx.invoke(own, Value::Undefined, std::slice::from_ref(source))?;
-        let count = ctx
-            .member_get(&names, "length")?
-            .as_num_opt()
-            .unwrap_or_default() as usize;
-        for i in 0..count {
-            let key = ctx.member_get(&names, &i.to_string())?;
-            let name = key.to_rust_string_lossy(ctx);
-            let method = ctx.member_get(source, &name)?;
-            self.property(ctx, &proto, key, method, &self.builtin)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn constants(
         &self,
         ctx: &mut Ctx,
@@ -667,19 +646,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
                     false,
                 );
             }
-            for (target, key) in [
-                ("Element", "elementMethods"),
-                ("HTMLElement", "htmlMethods"),
-                ("HTMLVideoElement", "videoMethods"),
-                ("HTMLAnchorElement", "linkMethods"),
-                ("HTMLAreaElement", "linkMethods"),
-                ("Element", "partial"),
-                ("DocumentFragment", "partial"),
-                ("CharacterData", "partial"),
-            ] {
-                let source = ctx.member_get(tables, key)?;
-                interfaces.methods(ctx, target, &source)?;
-            }
+            environment::elements::install(ctx)?;
             // Build global reflection descriptors once. Only the HTMLOrSVGElement
             // mixin belongs on the common Element prototype.
             let html = ctx.member_get(&interfaces.global, "HTMLElement")?;

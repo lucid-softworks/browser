@@ -12,6 +12,7 @@ pub(super) mod channel;
 pub(super) mod clone;
 pub(super) mod cookies;
 pub(super) mod custom;
+pub(super) mod elements;
 pub(super) mod focus;
 pub(super) mod form;
 pub(super) mod headers;

@@ -1,0 +1,334 @@
+//! Shared element methods. Per-instance records are created only as needed.
+use super::*;
+use activation::{attr, has, tag};
+mod internals;
+mod partial;
+fn computed(ctx: &mut Ctx, obj: &Value, k: &str) -> Js {
+    let id = ctx.member_get(obj, "__node")?;
+    call(
+        ctx,
+        "__computedStyleProp",
+        &[id, Value::str(k), Value::str("")],
+    )
+}
+fn visible(ctx: &mut Ctx, el: &Value, opts: &Value) -> Js {
+    let raw = ctx.member_get(el, "__node")?;
+    if !flag(ctx, el, "isConnected")? || !call(ctx, "__rect", &[raw])?.boolean_value(ctx) {
+        return Ok(Bool(false));
+    }
+    let opts = dictionary(ctx, opts)?;
+    let opacity = flag(ctx, &opts, "opacityProperty")? || flag(ctx, &opts, "checkOpacity")?;
+    if (flag(ctx, &opts, "visibilityProperty")? || flag(ctx, &opts, "checkVisibilityCSS")?)
+        && !matches!(computed(ctx,el,"visibility")?,Value::Str(s) if &*s=="visible")
+    {
+        return Ok(Bool(false));
+    }
+    let mut current = el.clone();
+    let limit = host_state(ctx).doc.borrow().len();
+    for _ in 0..limit {
+        if current.as_obj().is_none() {
+            break;
+        }
+        if !ctx.values_strict_equal(&current, el)
+            && matches!(computed(ctx,&current,"content-visibility")?,Value::Str(v) if &*v=="hidden")
+        {
+            return Ok(Bool(false));
+        }
+        if opacity && matches!(computed(ctx,&current,"opacity")?,Value::Str(v) if &*v=="0") {
+            return Ok(Bool(false));
+        }
+        let mut p = ctx.member_get(&current, "assignedSlot")?;
+        if p.as_obj().is_none() {
+            p = ctx.member_get(&current, "parentElement")?
+        }
+        if p.as_obj().is_none() {
+            let parent = ctx.member_get(&current, "parentNode")?;
+            if parent.as_obj().is_some() && number(ctx, &parent, "nodeType")? == 11. {
+                p = ctx.member_get(&parent, "host")?
+            }
+        }
+        current = p;
+    }
+    Ok(Bool(true))
+}
+fn style_map(ctx: &mut Ctx, el: &Value) -> Js {
+    let map = Value::Obj(ctx.new_object());
+    let id = ctx.member_get(el, "__node")?;
+    hidden(ctx, &map, "__id", id)?;
+    methods(
+        ctx,
+        &map,
+        &[("get", 1), ("has", 1)],
+        |ctx, map, op, args| {
+            let id = ctx.member_get(&map, "__id")?;
+            let k = ctx.coerce_string(arg(args, 0))?.to_lowercase();
+            let v = call(
+                ctx,
+                "__computedStyleProp",
+                &[id, Value::str(k), Value::str(""), Bool(true)],
+            )
+            .unwrap_or(Value::str(""));
+            if op == "has" {
+                return Ok(Bool(v.boolean_value(ctx)));
+            }
+            let to_string = ctx.new_native_fn(
+                "toString",
+                0,
+                Rc::new(|ctx, obj, _| ctx.member_get(&obj, "value")),
+            );
+            object(ctx, &[("value", v), ("toString", to_string)])
+        },
+    )?;
+    Ok(map)
+}
+fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
+    if !has(ctx, el, "popover") {
+        return Err(exception(
+            ctx,
+            "NotSupportedError",
+            "The element is not a popover.",
+        ));
+    }
+    let open = flag(ctx, el, "__popoverOpen")?;
+    let show = match op {
+        "showPopover" => true,
+        "hidePopover" => false,
+        _ if matches!(v, Undefined) => !open,
+        _ => v.boolean_value(ctx),
+    };
+    if show != open {
+        let (old, new) = if show {
+            ("closed", "open")
+        } else {
+            ("open", "closed")
+        };
+        for before in [true, false] {
+            let ev = event(
+                ctx,
+                "Event",
+                if before { "beforetoggle" } else { "toggle" },
+                &[("cancelable", Bool(before))],
+            )?;
+            hidden(ctx, &ev, "oldState", Value::str(old))?;
+            hidden(ctx, &ev, "newState", Value::str(new))?;
+            if !invoke(ctx, el, "dispatchEvent", &[ev])?.boolean_value(ctx) || !before {
+                break;
+            }
+            ctx.member_set(el, "__popoverOpen", Bool(show))?;
+            let display = ctx.member_get(el, "__popoverDisplay")?;
+            let display = if !show {
+                Value::str("none")
+            } else if display.boolean_value(ctx) {
+                display
+            } else {
+                Value::str("block")
+            };
+            let style = ctx.member_get(el, "style")?;
+            ctx.member_set(&style, "display", display)?;
+        }
+    }
+    Ok(if op == "togglePopover" {
+        Bool(flag(ctx, el, "__popoverOpen")?)
+    } else {
+        Undefined
+    })
+}
+fn click(ctx: &mut Ctx, el: &Value) -> Js {
+    let link = matches!(tag(ctx, el).as_str(), "a" | "area");
+    if !link && has(ctx, el, "disabled") {
+        return Ok(Undefined);
+    }
+    let ev = event(
+        ctx,
+        "MouseEvent",
+        "click",
+        &[
+            ("bubbles", Bool(true)),
+            ("composed", Bool(true)),
+            ("cancelable", Bool(true)),
+        ],
+    )?;
+    if invoke(ctx, el, "dispatchEvent", &[ev])?.boolean_value(ctx) && link {
+        let href = attr(ctx, el, "href")?;
+        let loc = global(ctx, "location")?;
+        let base = ctx.member_get(&loc, "href")?;
+        if let Ok(href) = resolve(ctx, &href, &base) {
+            if let Some(source) = href.strip_prefix("javascript:") {
+                let code = call(ctx, "decodeURIComponent", &[Value::str(source)])
+                    .unwrap_or_else(|_| Value::str(source));
+                let task = ctx.new_native_fn(
+                    "",
+                    0,
+                    Rc::new(|ctx, _, args| {
+                        let _ = call(ctx, "eval", args);
+                        Ok(Undefined)
+                    }),
+                );
+                schedule(ctx, task, &[Undefined, code])?;
+            }
+        }
+    }
+    Ok(Undefined)
+}
+fn mp4(value: &str) -> bool {
+    let mime = value.trim().to_ascii_lowercase();
+    if mime == "video/mp4" {
+        return true;
+    }
+    let Some((mime, parameter)) = mime.split_once(';') else {
+        return false;
+    };
+    let Some((key, codecs)) = parameter.split_once('=') else {
+        return false;
+    };
+    if mime.trim() != "video/mp4" || key.trim() != "codecs" {
+        return false;
+    }
+    let codecs = codecs.trim();
+    let codecs = codecs
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(codecs);
+    let Some(id) = codecs.strip_prefix("avc1.") else {
+        return false;
+    };
+    id.len() == 6
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!(&id[..2], "42" | "4d" | "64")
+        && u8::from_str_radix(&id[4..], 16).is_ok_and(|v| v <= 42)
+}
+fn media(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
+    let video = tag(ctx, el) == "video";
+    match op {
+        "canPlayType" => Ok(Value::str(if video && mp4(&ctx.coerce_string(v)?) {
+            "maybe"
+        } else {
+            ""
+        })),
+        "play" | "pause" => {
+            if video {
+                let raw = ctx.member_get(el, "__node")?;
+                call(ctx, "__mediaPlaying", &[raw, Bool(op == "play")])?;
+            }
+            if op == "play" {
+                promise(ctx, Ok(Undefined))
+            } else {
+                Ok(Undefined)
+            }
+        }
+        "addTextTrack" => {
+            let kind = if v.boolean_value(ctx) {
+                v.clone()
+            } else {
+                Value::str("")
+            };
+            let cues = ctx.make_array(vec![]);
+            let active = ctx.make_array(vec![]);
+            let track = object(
+                ctx,
+                &[
+                    ("kind", kind),
+                    ("mode", Value::str("disabled")),
+                    ("cues", cues),
+                    ("activeCues", active),
+                ],
+            )?;
+            noop(
+                ctx,
+                &track,
+                "addCue removeCue addEventListener removeEventListener",
+            )?;
+            Ok(track)
+        }
+        "getCurrentTime" => Ok(Num(0.)),
+        _ => Ok(Undefined),
+    }
+}
+fn control(ctx: &mut Ctx, el: &Value, op: &str, args: &[Value]) -> Js {
+    let input = arg(args, 0);
+    let v = ctx.member_get(el, "value")?;
+    if matches!(op, "stepDown" | "stepUp") {
+        let step = attr(ctx, el, "step")?;
+        let step = call(ctx, "parseFloat", &[step])?
+            .as_num_opt()
+            .filter(|n| !n.is_nan() && *n != 0.)
+            .unwrap_or(1.);
+        let value = call(ctx, "parseFloat", &[v])?
+            .as_num_opt()
+            .filter(|n| !n.is_nan())
+            .unwrap_or_default();
+        let n = if matches!(input, Null | Undefined) {
+            1.
+        } else {
+            ctx.coerce_number(input)?
+        };
+        let value = Num(value + if op == "stepUp" { step * n } else { -step * n });
+        let text = ctx.coerce_string(&value)?;
+        ctx.member_set(el, "value", Value::str(text))?;
+        return Ok(Undefined);
+    }
+    let len = if v.boolean_value(ctx) {
+        let text = Value::str(ctx.coerce_string(&v)?);
+        number(ctx, &text, "length")?
+    } else {
+        0.
+    };
+    let index = |ctx: &mut Ctx, i| -> Js<f64> {
+        Ok(ctx
+            .coerce_number(arg(args, i))?
+            .trunc()
+            .rem_euclid(4294967296.) as u32 as f64)
+    };
+    let (start, end) = if op == "select" {
+        (0., len)
+    } else {
+        let end = index(ctx, 1)?.min(len);
+        (index(ctx, 0)?.min(end), end)
+    };
+    activation::keyboard::range(ctx, el, Num(start), Num(end), arg(args, 2))
+}
+fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
+    let v = arg(args, 0);
+    match op {
+        "click" => click(ctx, &el),
+        "checkVisibility" => visible(ctx, &el, v),
+        "computedStyleMap" => style_map(ctx, &el),
+        "moveBefore" => invoke(ctx, &el, "insertBefore", &[v.clone(), arg(args, 1).clone()]),
+        "attachInternals" => internals::attach(ctx, &el),
+        "showPopover" | "hidePopover" | "togglePopover" => popover(ctx, &el, op, v),
+        "requestClose" => {
+            ctx.member_set(&el, "open", Bool(false))?;
+            invoke(ctx, &el, "removeAttribute", &[Value::str("open")])
+        }
+        "select" | "setSelectionRange" | "stepDown" | "stepUp" => control(ctx, &el, op, args),
+        "matches" => {
+            if args.is_empty() || number(ctx, &el, "nodeType")? != 1. {
+                return Err(ctx.make_error("TypeError", "Expected an element and a selector"));
+            }
+            let id = ctx.member_get(&el, "__node")?;
+            let selector = ctx.coerce_string(v)?;
+            let result = call(ctx, "__elementMatches", &[id, Value::str(selector)])?;
+            if matches!(result, Null) {
+                return Err(exception(ctx, "SyntaxError", "Invalid selector"));
+            }
+            Ok(result)
+        }
+        _ => media(ctx, &el, op, v),
+    }
+}
+pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    for (kind,names) in [
+        ("Element","click checkVisibility computedStyleMap moveBefore attachInternals showPopover hidePopover togglePopover matches"),
+        ("HTMLElement","stepUp stepDown setSelectionRange select requestClose play pause load canPlayType addTextTrack pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
+        ("HTMLVideoElement","play pause canPlayType"),("HTMLAnchorElement","click"),("HTMLAreaElement","click")
+    ]{
+        let proto=prototype(ctx,kind)?;
+        for k in names.split_whitespace(){
+            let n=match k{"stepUp"|"stepDown"|"togglePopover"|"checkVisibility"|"matches"|"canPlayType"|"addTextTrack"=>1,"moveBefore"=>2,"setSelectionRange"=>3,_=>0};
+            let f=ctx.new_native_fn(k,n,Rc::new(move|ctx,el,args|operation(ctx,el,k,args)));
+            hidden(ctx,&proto,k,f.clone())?;
+            if k=="matches"{hidden(ctx,&proto,"webkitMatchesSelector",f)?;}
+        }
+    }
+    partial::install(ctx)
+}

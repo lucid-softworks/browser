@@ -74,7 +74,7 @@ fn implicit(ctx: &mut Ctx, el: &Value) -> Js<()> {
     }
     Ok(())
 }
-fn range(ctx: &mut Ctx, el: &Value, start: Value, end: Value, dir: &Value) -> Js {
+pub(crate) fn range(ctx: &mut Ctx, el: &Value, start: Value, end: Value, dir: &Value) -> Js {
     let direction = if matches!(dir,Value::Str(s) if matches!(&**s,"forward"|"backward")) {
         dir.clone()
     } else {
