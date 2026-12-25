@@ -497,24 +497,13 @@ impl Engine {
 
                 // Collect stylesheets AFTER scripts run (runtime-injected CSS is included), and
                 // images after that (script-inserted/mutated `src` are seen). Reuse CSS fetched for font discovery.
-                let mut links = Vec::new();
-                let styles = match &doc {
-                    Some(d) => {
-                        let (s, style_console) = navigation_css.collect(
-                            style_sources_with_links(d, &base, |id, href, url| {
-                                links.push((id.0, href.to_owned(), url.to_owned()))
-                            }),
-                            &base,
-                        );
-                        console.extend(style_console);
-                        s
-                    }
-                    None => Vec::new(),
-                };
-                let events: Vec<_> = links
-                    .into_iter()
-                    .map(|(id, href, url)| (id, href, navigation_css.fetched(&url)))
-                    .collect();
+                let mut styles = Vec::new();
+                if let Some(d) = &doc {
+                    let sources = navigation_css.layout_sources(d, &base);
+                    let (sheets, messages) = navigation_css.collect(sources, &base);
+                    styles = sheets;
+                    console.extend(messages);
+                }
                 self.navigation_css = Some(navigation_css);
                 let mut images = HashMap::new();
                 let mut sources = ImageSources::new();
@@ -552,15 +541,7 @@ impl Engine {
                     self.update_bg_image_bitmaps();
                 }
                 // The sheet is now applied and handlers can measure the updated layout.
-                if let Some(session) = self.session.as_ref().filter(|_| !events.is_empty()) {
-                    let (mut snapshot, lines) = session.stylesheet_events(&events);
-                    snapshot.prune_invalid();
-                    if let LoadState::Loaded { doc, console, .. } = &mut self.state {
-                        *doc = Some(snapshot);
-                        console.extend(lines);
-                        self.layout_cache = None;
-                    }
-                }
+                self.deliver_stylesheet_events();
                 // Fire the initial IntersectionObserver/ResizeObserver observations.
                 self.deliver_observations();
                 if looks_html {
@@ -767,6 +748,25 @@ impl Engine {
             },
         };
         cb(ctx, view);
+    }
+
+    /// Drain one batch after layout. Links inserted by handlers wait until the next tick.
+    pub(crate) fn deliver_stylesheet_events(&mut self) -> bool {
+        let (Some(css), Some(session)) = (&mut self.navigation_css, &self.session) else {
+            return false;
+        };
+        let events = css.take_events();
+        if events.is_empty() {
+            return false;
+        }
+        let (mut snapshot, lines) = session.stylesheet_events(&events);
+        snapshot.prune_invalid();
+        if let LoadState::Loaded { doc, console, .. } = &mut self.state {
+            *doc = Some(snapshot);
+            console.extend(lines);
+            self.layout_cache = None;
+        }
+        true
     }
 
     /// Recompute the cascade + layout for the current viewport into `layout_cache`, unless a
