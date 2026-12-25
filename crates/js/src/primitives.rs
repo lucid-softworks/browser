@@ -792,6 +792,7 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
                 added: Vec::new(),
                 removed: vec![child],
             });
+            environment::custom::disconnect(scope, child);
         }
     }
 }

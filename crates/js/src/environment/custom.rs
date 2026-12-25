@@ -1,0 +1,365 @@
+//! Custom element definitions and reactions. The construction stack and
+//! pending callbacks live in traced realm values so upgrades can reenter.
+use super::*;
+use collections::{reflect, root};
+use dom::NodeId;
+use std::collections::HashSet;
+#[derive(Default)]
+struct Definitions(RefCell<HashMap<String, HashSet<String>>>);
+fn defs(ctx: &Ctx) -> Rc<Definitions> {
+    ctx.realm_resource_for_host::<Definitions>(&ctx.global_this())
+        .unwrap()
+}
+fn name_for(ctx: &mut Ctx, ctor: &Value) -> Js {
+    let table = root(ctx, "custom.ctors");
+    for name in keys(ctx, &table)? {
+        let value = ctx.member_get(&table, &name)?;
+        if ctx.values_strict_equal(ctor, &value) {
+            return Ok(Value::str(name));
+        }
+    }
+    Ok(Null)
+}
+fn construct(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    let ctor = arg(args, 2);
+    let stack = root(ctx, "custom.stack");
+    let n = number(ctx, &stack, "length")? as usize;
+    if n > 0 {
+        let entry = ctx.member_get_index(&stack, n - 1)?;
+        let expected = ctx.member_get(&entry, "ctor")?;
+        if ctx.values_strict_equal(&expected, ctor) {
+            if flag(ctx, &entry, "used")? {
+                return Err(ctx.make_error("TypeError", "Custom element already constructed"));
+            }
+            ctx.member_set(&entry, "used", Bool(true))?;
+            return ctx.member_get(&entry, "element");
+        }
+    }
+    let name = name_for(ctx, ctor)?;
+    if matches!(name, Null) {
+        return Err(ctx.make_error("TypeError", "Illegal constructor"));
+    }
+    let el = creation::create(ctx, &[name], false)?;
+    let proto = ctx.member_get(ctor, "prototype")?;
+    reflect(ctx, "setPrototypeOf", &[el.clone(), proto])?;
+    hidden(ctx, &el, "__ceUpgraded", Bool(true))?;
+    Ok(el)
+}
+pub(crate) fn constructor(ctx: &mut Ctx) -> Js<()> {
+    let g = ctx.global_this();
+    let f = ctx.new_native_fn(
+        "HTMLElement",
+        0,
+        Rc::new(|ctx, _, _| Err(ctx.make_error("TypeError", "Illegal constructor"))),
+    );
+    let proto = Value::Obj(ctx.new_object());
+    ctx.set_constructor_prototype(&f, &proto);
+    let trap = ctx.new_native_fn("construct", 3, Rc::new(construct));
+    let handler = ctx.new_object_with_proto(&Null);
+    ctx.member_set(&handler, "construct", trap)?;
+    let ctor = ctx.construct_value(root(ctx, "collections.proxy"), &[f, handler])?;
+    ctx.member_set(&proto, "constructor", ctor.clone())?;
+    hidden(ctx, &g, "HTMLElement", ctor)?;
+    ctx.set_realm_resource_for_host(&g, Rc::new(Definitions::default()));
+    let stack = ctx.make_array(vec![]);
+    ctx.set_realm_value_for_host(&g, "custom.stack", stack);
+    for name in ["custom.ctors", "custom.pending"] {
+        let table = ctx.new_object_with_proto(&Null);
+        ctx.set_realm_value_for_host(&g, name, table);
+    }
+    Ok(())
+}
+fn react(ctx: &mut Ctx, el: &Value, method: &str, args: &[Value]) {
+    if let Ok(f) = ctx.member_get(el, method) {
+        if f.is_callable() {
+            if let Err(e) = ctx.invoke(f, el.clone(), args) {
+                let _ = activation::report(ctx, e);
+            }
+        }
+    }
+}
+fn attribute(ctx: &mut Ctx, el: &Value, key: &Value, old: Value, new: Value) -> Js<()> {
+    let name = activation::tag(ctx, el);
+    let key = ctx.coerce_string(key)?;
+    if defs(ctx)
+        .0
+        .borrow()
+        .get(&name)
+        .is_some_and(|set| set.contains(key.as_ref()))
+    {
+        react(
+            ctx,
+            el,
+            "attributeChangedCallback",
+            &[Value::str(key), old, new, Null],
+        );
+    }
+    Ok(())
+}
+fn upgrade(ctx: &mut Ctx, el: &Value) -> Js<()> {
+    if flag(ctx, el, "__ceUpgraded")? {
+        return Ok(());
+    }
+    let name = activation::tag(ctx, el);
+    let ctor = ctx.member_get(&root(ctx, "custom.ctors"), &name)?;
+    if !ctor.is_callable() {
+        return Ok(());
+    }
+    let original = reflect(ctx, "getPrototypeOf", std::slice::from_ref(el))?;
+    let proto = ctx.member_get(&ctor, "prototype")?;
+    hidden(ctx, el, "__ceUpgraded", Bool(true))?;
+    reflect(ctx, "setPrototypeOf", &[el.clone(), proto])?;
+    let entry = object(
+        ctx,
+        &[
+            ("element", el.clone()),
+            ("ctor", ctor.clone()),
+            ("used", Bool(false)),
+        ],
+    )?;
+    let stack = root(ctx, "custom.stack");
+    invoke(ctx, &stack, "push", std::slice::from_ref(&entry))?;
+    let result = ctx.construct_value(ctor, &[]);
+    invoke(ctx, &stack, "pop", &[])?;
+    if !result
+        .as_ref()
+        .is_ok_and(|v| ctx.values_strict_equal(v, el))
+    {
+        if !flag(ctx, &entry, "used")? {
+            reflect(ctx, "setPrototypeOf", &[el.clone(), original])?;
+        }
+        hidden(ctx, el, "__ceFailed", Bool(true))?;
+        let err = result.err().unwrap_or_else(|| {
+            ctx.make_error(
+                "TypeError",
+                "Custom element constructor returned a different object",
+            )
+        });
+        let console = global(ctx, "console")?;
+        let _ = invoke(ctx, &console, "error", &[err]);
+        return Ok(());
+    }
+    if defs(ctx)
+        .0
+        .borrow()
+        .get(&name)
+        .is_some_and(|s| !s.is_empty())
+    {
+        let names = invoke(ctx, el, "getAttributeNames", &[])?;
+        for key in items(ctx, &names)? {
+            let value = invoke(ctx, el, "getAttribute", std::slice::from_ref(&key))?;
+            attribute(ctx, el, &key, Null, value)?;
+        }
+    }
+    Ok(())
+}
+fn connect(ctx: &mut Ctx, el: &Value) -> Js<()> {
+    upgrade(ctx, el)?;
+    if !flag(ctx, el, "__ceUpgraded")?
+        || flag(ctx, el, "__ceFailed")?
+        || flag(ctx, el, "__ceConnectedFired")?
+    {
+        return Ok(());
+    }
+    let options = object(ctx, &[("composed", Bool(true))])?;
+    let top = invoke(ctx, el, "getRootNode", &[options])?;
+    let doc = global(ctx, "document")?;
+    if ctx.values_strict_equal(&top, &doc) {
+        hidden(ctx, el, "__ceConnectedFired", Bool(true))?;
+        react(ctx, el, "connectedCallback", &[]);
+    }
+    Ok(())
+}
+fn candidates(ctx: &mut Ctx, id: NodeId, insert: bool) -> Vec<NodeId> {
+    let Some(defs) = ctx.realm_resource_for_host::<Definitions>(&ctx.global_this()) else {
+        return vec![];
+    };
+    let defs = defs.0.borrow();
+    if defs.is_empty() {
+        return vec![];
+    }
+    let host = host_state(ctx);
+    let doc = host.doc.borrow();
+    if insert {
+        let mut p = id;
+        while p != doc.root() {
+            let node = doc.get(p);
+            if matches!(&node.data,dom::NodeData::Element(e) if e.tag=="template") {
+                return vec![];
+            }
+            let Some(parent) = node.parent else {
+                return vec![];
+            };
+            p = parent;
+        }
+    }
+    let mut pending = vec![id];
+    let mut out = vec![];
+    while let Some(id) = pending.pop() {
+        let node = doc.get(id);
+        if let dom::NodeData::Element(e) = &node.data {
+            if e.namespace.is_none() {
+                if e.tag == "template" {
+                    continue;
+                }
+                if defs.contains_key(&e.tag) {
+                    out.push(id)
+                }
+            }
+        }
+        pending.extend(node.children.iter().rev().copied());
+    }
+    out
+}
+pub(crate) fn disconnect(ctx: &mut Ctx, id: NodeId) {
+    for n in candidates(ctx, id, false) {
+        if let Ok(el) = call(ctx, "__cachedNode", &[Num(n.0 as f64)]) {
+            if el.as_obj().is_some() && flag(ctx, &el, "__ceConnectedFired").unwrap_or(false) {
+                let _ = hidden(ctx, &el, "__ceConnectedFired", Bool(false));
+                react(ctx, &el, "disconnectedCallback", &[]);
+            }
+        }
+    }
+}
+fn walk(ctx: &mut Ctx, value: &Value, insert: bool) -> Js {
+    if let Some(id) = wrappers::node_id(ctx, value) {
+        for n in candidates(ctx, id, insert) {
+            let el = creation::document::wrap(ctx, n)?;
+            connect(ctx, &el)?;
+        }
+    }
+    Ok(Undefined)
+}
+fn registry(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
+    let input = arg(args, 0);
+    if op == "getName" {
+        return name_for(ctx, input);
+    }
+    if op == "upgrade" {
+        let id = ctx.member_get(input, "__node")?;
+        return walk(ctx, &id, false);
+    }
+    let name = ctx.coerce_string(input)?;
+    let table = root(ctx, "custom.ctors");
+    let pending = root(ctx, "custom.pending");
+    let current = ctx.member_get(&table, &name)?;
+    if op == "get" {
+        return Ok(current);
+    }
+    let entry = ctx.member_get(&pending, &name)?;
+    if op == "whenDefined" {
+        if current.is_callable() {
+            return promise(ctx, Ok(current));
+        }
+        if entry.as_obj().is_some() {
+            return ctx.member_get(&entry, "promise");
+        }
+        let p = deferred(ctx)?;
+        let wait = object(
+            ctx,
+            &[("promise", p.promise.clone()), ("resolve", p.resolve)],
+        )?;
+        ctx.member_set(&pending, &name, wait)?;
+        return Ok(p.promise);
+    }
+    if !matches!(input, Value::Str(_))
+        || !name.starts_with(|c: char| c.is_ascii_lowercase())
+        || !name.contains('-')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    {
+        return Err(exception(ctx, "SyntaxError", "Invalid custom element name"));
+    }
+    let ctor = arg(args, 1);
+    if !ctor.is_callable() {
+        return Err(ctx.make_error("TypeError", "Expected a custom element constructor"));
+    }
+    if current.is_callable() {
+        return Err(exception(
+            ctx,
+            "NotSupportedError",
+            "Custom element already defined",
+        ));
+    }
+    let mut observed = HashSet::new();
+    if let Ok(list) = ctx.member_get(ctor, "observedAttributes") {
+        if list.boolean_value(ctx) {
+            for v in items(ctx, &list)? {
+                observed.insert(ctx.coerce_string(&v)?.to_string());
+            }
+        }
+    }
+    ctx.member_set(&table, &name, ctor.clone())?;
+    defs(ctx).0.borrow_mut().insert(name.to_string(), observed);
+    let doc = global(ctx, "document")?;
+    let live = invoke(
+        ctx,
+        &doc,
+        "getElementsByTagName",
+        std::slice::from_ref(input),
+    )?;
+    for el in items(ctx, &live)? {
+        connect(ctx, &el)?;
+    }
+    if entry.as_obj().is_some() {
+        invoke(ctx, &entry, "resolve", std::slice::from_ref(ctor))?;
+        reflect(ctx, "deleteProperty", &[pending, input.clone()])?;
+    }
+    Ok(Undefined)
+}
+pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    let g = ctx.global_this();
+    let api = Value::Obj(ctx.new_object());
+    methods(
+        ctx,
+        &api,
+        &[
+            ("define", 2),
+            ("get", 1),
+            ("getName", 1),
+            ("whenDefined", 1),
+            ("upgrade", 1),
+        ],
+        registry,
+    )?;
+    hidden(ctx, &g, "customElements", api)?;
+    let doc = global(ctx, "document")?;
+    for (key, ns) in [("createElement", false), ("createElementNS", true)] {
+        let f = ctx.new_native_fn(
+            key,
+            if ns { 2 } else { 1 },
+            Rc::new(move |ctx, _, args| {
+                let el = creation::create(ctx, args, ns)?;
+                if !defs(ctx).0.borrow().is_empty()
+                    && field(ctx, &el, "namespaceURI")?.as_ref() == "http://www.w3.org/1999/xhtml"
+                {
+                    upgrade(ctx, &el)?;
+                }
+                Ok(el)
+            }),
+        );
+        ctx.member_set(&doc, key, f)?;
+    }
+    for key in ["__ceOnImport", "__ceOnInsert"] {
+        let f = ctx.new_native_fn(
+            key,
+            1,
+            Rc::new(move |ctx, _, args| walk(ctx, arg(args, 0), key == "__ceOnInsert")),
+        );
+        hidden(ctx, &g, key, f)?;
+    }
+    let f = ctx.new_native_fn(
+        "__ceNoteAttrChange",
+        4,
+        Rc::new(|ctx, _, args| {
+            if let [el, key, old, new, ..] = args {
+                if flag(ctx, el, "__ceUpgraded")? {
+                    attribute(ctx, el, key, old.clone(), new.clone())?;
+                }
+            }
+            Ok(Undefined)
+        }),
+    );
+    hidden(ctx, &g, "__ceNoteAttrChange", f)
+}

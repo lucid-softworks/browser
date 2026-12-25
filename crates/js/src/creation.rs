@@ -114,7 +114,7 @@ impl Name {
     }
 }
 
-fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Value> {
+pub(crate) fn create(ctx: &mut Ctx, args: &[Value], namespaced: bool) -> Result<Value, Value> {
     let name = if namespaced {
         Name::extract(ctx, args)?
     } else {
