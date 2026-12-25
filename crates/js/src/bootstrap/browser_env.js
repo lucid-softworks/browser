@@ -1,26 +1,9 @@
 (function () {
   // Keep the shared helpers working when worker setup removes the Window globals.
-  var document = globalThis.document, window = globalThis;
+  var document = globalThis.document;
   function def(obj, name, value) {
     Object.defineProperty(obj, name, { value: value, enumerable: false, configurable: true, writable: true });
   }
-  function fn() {}
-  var defClass = globalThis.__defineInterface;
-  delete globalThis.__defineInterface;
-  // --- location (populated from globalThis.__pageURL below) --------------------------------
-  var parseURL = globalThis.__urlRecord;
-  delete globalThis.__urlRecord;
-  var installEvents = globalThis.__installEventTarget;
-  delete globalThis.__installEventTarget;
-  var fireOn = globalThis.__fireOn;
-  delete globalThis.__fireOn;
-
-  // --- write-through style / classList / dataset, backed by the real DOM attrs --------------
-  // All three read and write the element's `style` / `class` / `data-*` attributes in the shared
-  // document via the native `document.__getAttr/__setAttr/__removeAttr(node, name[, value])`
-  // helpers, keyed by the wrapper's hidden `__node` id. This is what makes JS-driven style/class
-  // changes survive into the engine's re-cascade and actually re-render.
-
   // Parse `prop: value; ...` into an ordered list of [prop, value] pairs (lowercased props).
   // Normalize a single numeric token to CSSOM canonical form: add a leading `0` before a bare
   // decimal point (`.5` -> `0.5`), drop a redundant leading zero pair only where the spec keeps it
@@ -3153,34 +3136,10 @@
     return ss;
   }
 
-  if (typeof globalThis.IntersectionObserverEntry !== "function") { def(globalThis, "IntersectionObserverEntry", function () {}); }
-  if (typeof globalThis.MutationRecord !== "function") { def(globalThis, "MutationRecord", function () {}); }
-  var ElementCtor = globalThis.Element;
-  var HTMLElementCtor = defClass("HTMLElement", ElementCtor);
-  // Install shared methods before the reflection accessors capture them.
-  __installHtmlInterfaces({
-    lazyProperties: {
-      __styleObj: {
-        get: function () { var value = makeStyle(this.__node); def(this, "__styleObj", value); return value; }
-      },
-    },
+  Object.defineProperty(Element.prototype, "__styleObj", {
+    get: function () { var value = makeStyle(this.__node); def(this, "__styleObj", value); return value; },
+    configurable: true
   });
-  delete globalThis.__installHtmlInterfaces;
-
-  defClass("MathMLElement", ElementCtor);
-  defClass("HTMLUnknownElement", HTMLElementCtor);
-  // ElementCSSInlineStyle: `style` on the prototype chain (so assert_idl_attribute passes — it must
-  // NOT be an own property). Returns the per-element cached CSSStyleDeclaration stashed by
-  // enrichElement; [PutForwards=cssText] forwards string assignment to `.style.cssText`.
-  try {
-    if (ElementCtor && ElementCtor.prototype) {
-      Object.defineProperty(ElementCtor.prototype, "style", {
-        get: function () { return this.__styleObj || null; },
-        set: function (v) { var s = this.__styleObj; if (s) { s.cssText = v == null ? "" : String(v); } },
-        enumerable: true, configurable: true
-      });
-    }
-  } catch (e) {}
   // LinkStyle mixin: `sheet` on HTMLStyleElement/HTMLLinkElement prototypes (must not be own, so
   // assert_idl_attribute passes). Lazily creates and caches the CSSStyleSheet on the element.
   try {
@@ -3244,36 +3203,6 @@
   // Document / Window and the other DOM interface constructors pages reference as globals
   // (e.g. `x instanceof Document`, `Node.prototype`, `HTMLCollection`). Defined so references and
   // instanceof checks don't throw ReferenceError.
-  defClass("Window", globalThis.EventTarget);
-  Object.setPrototypeOf(globalThis, globalThis.Window.prototype);
-  defClass("AbstractRange"); defClass("Range", globalThis.AbstractRange); defClass("StaticRange", globalThis.AbstractRange);
-  __installSvgInterfaces();
-  delete globalThis.__installSvgInterfaces;
-  // CSSStyleDeclaration is a WebIDL iterable<> (over its property names by index). Put the default
-  // iterator on the PROTOTYPE so `Symbol.iterator in CSSStyleDeclaration.prototype` holds (instances
-  // may still carry their own iterator over their live declarations).
-  try {
-    if (globalThis.CSSStyleDeclaration && globalThis.CSSStyleDeclaration.prototype) {
-      Object.defineProperty(globalThis.CSSStyleDeclaration.prototype, Symbol.iterator, {
-        value: function () {
-          var self = this, i = 0;
-          var it = { next: function () { var n = self.length >>> 0; return i < n ? { value: self[i++], done: false } : { value: undefined, done: true }; } };
-          it[Symbol.iterator] = function () { return this; };
-          return it;
-        },
-        writable: true, enumerable: false, configurable: true
-      });
-    }
-  } catch (e) {}
-
-  // --- CSSOM interface hierarchy + CSSRule type constants ------------------------------------
-  // StyleSheet <- CSSStyleSheet; CSSRule <- {CSSStyleRule, CSSGroupingRule <- {CSSMediaRule,
-  // CSSSupportsRule}, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule,
-  // CSSNamespaceRule, CSSPageRule, CSSFontFeatureValuesRule}. instanceof + .type must hold.
-  __installCssInterfaces();
-  delete globalThis.__installCssInterfaces;
-
-  // The CSSStyleSheet constructor produces a constructable sheet (no owner node).
   (function () {
     var ctor = globalThis.CSSStyleSheet;
     if (typeof ctor === "function") {

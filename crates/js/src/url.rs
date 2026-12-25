@@ -368,24 +368,6 @@ pub(super) fn parse(ctx: &mut Ctx, args: &[Value], document: bool) -> Js<Option<
 
 // Location and hyperlink reflection need a snapshot of all components.
 // Build it directly instead of serializing a URL through JSON and reparsing.
-fn snapshot(ctx: &mut Ctx, url: Option<&Url>) -> Js {
-    let obj = ctx.new_object_with_proto(&Null);
-    for key in FIELDS {
-        let value = match url {
-            Some(u) => js_str(ctx, &component(u, key)),
-            None => Value::str(match key {
-                "protocol" => ":",
-                "origin" => "null",
-                _ => "",
-            }),
-        };
-        ctx.member_set(&obj, key, value)?;
-    }
-    ctx.member_set(&obj, "opaque", Bool(url.is_some_and(Url::cannot_be_a_base)))?;
-    ctx.member_set(&obj, "__invalid", Bool(url.is_none()))?;
-    Ok(obj)
-}
-
 fn update(url: &mut Url, key: &str, v: &str) -> bool {
     if key == "href" {
         let Ok(parsed) = Url::parse(v) else {
@@ -610,14 +592,5 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         Rc::new(|ctx, this, args| params(ctx, this, "size", args)),
     );
     ctx.define_accessor_value(&sp, "size", Some(size), None, true);
-    let parse_record = ctx.new_native_fn(
-        "parseURL",
-        2,
-        Rc::new(|ctx, _, args| {
-            let url = parse(ctx, args, true)?;
-            snapshot(ctx, url.as_ref())
-        }),
-    );
-    ctx.member_set(&g, "__urlRecord", parse_record)?;
     Ok(())
 }
