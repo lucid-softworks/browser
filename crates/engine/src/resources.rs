@@ -587,6 +587,9 @@ pub(crate) struct NavigationCss {
     sources: Vec<StyleSource>,
     base: String,
     bodies: HashMap<String, std::sync::Arc<str>>,
+    // Resource bytes are shared, but each link has its own load lifecycle.
+    delivered: HashMap<dom::NodeId, (String, String)>,
+    pending: Vec<(dom::NodeId, String, String)>,
 }
 
 /// Share downloaded bytes by URL, but keep import deduplication and cycle
@@ -605,7 +608,7 @@ impl NavigationCss {
         styles: &mut Vec<css::Stylesheet>,
         console: &mut Vec<String>,
     ) {
-        let sources = collect_style_sources(doc, base);
+        let sources = self.layout_sources(doc, base);
         if self.base != base || self.sources != sources {
             let (updated, messages) = self.collect(sources, base);
             *styles = updated;
@@ -613,8 +616,32 @@ impl NavigationCss {
         }
     }
 
-    pub(crate) fn fetched(&self, url: &str) -> bool {
-        self.bodies.contains_key(url)
+    pub(crate) fn layout_sources(&mut self, doc: &dom::Document, base: &str) -> Vec<StyleSource> {
+        self.pending.clear();
+        let mut active = std::collections::HashSet::new();
+        let sources = style_sources_with_links(doc, base, |id, href, url| {
+            active.insert(id);
+            if !self
+                .delivered
+                .get(&id)
+                .is_some_and(|(old_href, old_url)| old_href == href && old_url == url)
+            {
+                self.pending.push((id, href.to_owned(), url.to_owned()));
+            }
+        });
+        self.delivered.retain(|id, _| active.contains(id));
+        sources
+    }
+
+    pub(crate) fn take_events(&mut self) -> Vec<(usize, String, bool)> {
+        self.pending
+            .drain(..)
+            .map(|(id, href, url)| {
+                let ok = self.bodies.contains_key(&url);
+                self.delivered.insert(id, (href.clone(), url));
+                (id.0, href, ok)
+            })
+            .collect()
     }
 
     pub(crate) fn collect(

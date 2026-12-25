@@ -734,6 +734,7 @@ impl Engine {
         // reads return 0/null. Cheap when the cache is already valid (`ensure_layout` → false, no push).
         self.prepare_script_layout();
         let mut dirty = self.advance_videos(Instant::now());
+        dirty |= self.deliver_stylesheet_events();
         let session = match &self.session {
             Some(s) => s,
             None => return dirty,

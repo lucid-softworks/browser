@@ -6191,6 +6191,44 @@ mod tests {
     }
 
     #[test]
+    fn late_stylesheet_events_follow_link_identity_and_href() {
+        let dir = std::env::temp_dir().join(format!("browser-late-css-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(dir.join("ready.css"), "#target { width: 137px }").unwrap();
+        std::fs::write(
+            &path,
+            "<html><head></head><body><div id=target></div></body></html>",
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        e.console_eval(r#"
+            window.events = [];
+            window.addSheet = function() {
+                const link = document.createElement('link');
+                link.rel = 'stylesheet';
+                link.href = 'ready.css';
+                link.addEventListener('load', () => events.push(document.getElementById('target').offsetWidth));
+                link.onerror = () => events.push('error');
+                document.head.appendChild(link);
+                return link;
+            };
+            window.sheetLink = addSheet();
+        "#);
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join(',')"), "137");
+        e.console_eval("sheetLink.remove(); window.sheetLink = addSheet()");
+        e.tick();
+        e.console_eval("sheetLink.href = 'missing.css'");
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join(',')"), "137,137,error");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn navigation_delivers_stylesheet_events_after_layout() {
         let dir = std::env::temp_dir().join(format!("browser-css-events-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
