@@ -620,18 +620,10 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             node_properties::install(ctx, &proto, true);
             install_string_reflections(ctx, &interfaces.global)?;
             let lazy = ctx.member_get(tables, "lazyProperties")?;
-            for name in ["__styleObj", "dataset"] {
-                let descriptor = ctx.member_get(&lazy, name)?;
-                let get = ctx.member_get(&descriptor, "get")?;
-                let set = ctx.member_get(&descriptor, "set")?;
-                ctx.define_accessor_value(
-                    &proto,
-                    name,
-                    Some(get),
-                    set.is_callable().then_some(set),
-                    false,
-                );
-            }
+            let descriptor = ctx.member_get(&lazy, "__styleObj")?;
+            let get = ctx.member_get(&descriptor, "get")?;
+            ctx.define_accessor_value(&proto, "__styleObj", Some(get), None, false);
+            environment::dataset::install(ctx, &proto);
             environment::elements::install(ctx)?;
             // Build global reflection descriptors once. Only the HTMLOrSVGElement
             // mixin belongs on the common Element prototype.

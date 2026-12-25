@@ -1858,23 +1858,6 @@
     try { it[Symbol.iterator] = function () { return this; }; } catch (e) {}
     return it;
   }
-  function makeDataset(node) {
-    // Live view over data-* attributes. dataset.fooBar <-> data-foo-bar.
-    var base = {};
-    try {
-      return new Proxy(base, {
-        get: function (t, p) {
-          if (typeof p !== "string") { return t[p]; }
-          var v = document.__getAttr(node, "data-" + camelToKebab(p));
-          return v == null ? undefined : v;
-        },
-        set: function (t, p, v) { if (typeof p === "string") { document.__setAttr(node, "data-" + camelToKebab(p), v == null ? "" : String(v)); } return true; },
-        deleteProperty: function (t, p) { if (typeof p === "string") { document.__removeAttr(node, "data-" + camelToKebab(p)); } return true; },
-        has: function (t, p) { return typeof p === "string" && document.__getAttr(node, "data-" + camelToKebab(p)) != null; }
-      });
-    } catch (e) { return base; }
-  }
-
   // Split CSS source into top-level rules (brace-balanced), returning one normalized cssText per
   // rule. Good enough for feature-detection libraries that read `styleEl.sheet.cssRules[i].cssText`.
   function parseCssRules(css) {
@@ -3190,10 +3173,6 @@
       __styleObj: {
         get: function () { var value = makeStyle(this.__node); def(this, "__styleObj", value); return value; }
       },
-      dataset: {
-        get: function () { var value = makeDataset(this.__node); def(this, "dataset", value); return value; },
-        set: function (value) { def(this, "dataset", value); }
-      }
     },
   });
   delete globalThis.__installHtmlInterfaces;
