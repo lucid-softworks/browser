@@ -344,7 +344,7 @@ fn set_interface(ctx: &mut Ctx, wrapper: &Value, name: &str) -> Result<(), Value
 
 // These getters only retain primitive data. Holding a JS object inside a
 // native closure would hide an edge from Lumen's wrapper garbage collector.
-fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
+pub(crate) fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
     let get = ctx.new_native_fn(
         &format!("get {key}"),
         0,

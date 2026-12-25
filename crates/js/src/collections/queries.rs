@@ -98,6 +98,12 @@ fn live(ctx: &mut Ctx, id: NodeId, op: &'static str, args: &[Value]) -> Js {
     make(ctx, "HTMLCollection", true, &[resolver])
 }
 pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()> {
+    let document_id = if kind == 9 {
+        let raw = ctx.member_get(target, "__node")?;
+        wrappers::node_id(ctx, &raw).unwrap_or(NodeId(0))
+    } else {
+        NodeId(0)
+    };
     for (op, n) in [
         ("querySelector", 1),
         ("querySelectorAll", 1),
@@ -112,7 +118,7 @@ pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()
             op,
             n,
             Rc::new(move |ctx, obj, args| {
-                let mut id = NodeId(0);
+                let mut id = document_id;
                 if kind != 9 {
                     let number = ctx.member_get(&obj, "__node")?;
                     id = wrappers::node_id(ctx, &number)

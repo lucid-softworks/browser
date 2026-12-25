@@ -9658,6 +9658,30 @@ mod tests {
     }
 
     #[test]
+    fn native_streams_pipe_transform_and_decode_split_utf8() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const chunks=[];
+            const source=new ReadableStream({start(c){
+                c.enqueue(new Uint8Array([0x61,0xe2]));
+                c.enqueue(new Uint8Array([0x82,0xac]));
+                c.close();
+            }});
+            source.pipeThrough(new TextDecoderStream())
+              .pipeThrough(new TransformStream({transform(s,c){c.enqueue(s.toUpperCase())}}))
+              .pipeTo(new WritableStream({write(s){chunks.push(s)}}))
+              .then(()=>document.body.setAttribute('data-text',chunks.join('')));
+        "#
+            .into()],
+            "https://x/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "data-text").as_deref(), Some("A€"));
+    }
+
+    #[test]
     fn reopening_xhr_ignores_the_previous_completion() {
         let out = env_eval(
             "https://x/",

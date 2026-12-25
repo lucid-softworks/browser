@@ -4,6 +4,7 @@ use activation::{attr, has, tag};
 pub(crate) mod controls;
 mod internals;
 mod partial;
+mod references;
 fn computed(ctx: &mut Ctx, obj: &Value, k: &str) -> Js {
     let id = ctx.member_get(obj, "__node")?;
     call(
@@ -331,5 +332,6 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             if k=="matches"{hidden(ctx,&proto,"webkitMatchesSelector",f)?;}
         }
     }
+    references::install(ctx)?;
     partial::install(ctx)
 }

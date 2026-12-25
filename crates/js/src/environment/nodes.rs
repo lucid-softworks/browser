@@ -177,6 +177,8 @@ pub(super) fn by_id(ctx: &mut Ctx, obj: Value, args: &[Value]) -> Js {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
+    let equal = ctx.new_native_fn("__nodesEqual", 2, Rc::new(equal));
+    hidden(ctx, &g, "__nodesEqual", equal)?;
     let api = wrappers::Interfaces::new(ctx)?;
     api.install(ctx, "EventTarget", None, false)?;
     api.install(ctx, "Node", Some("EventTarget"), false)?;
@@ -263,4 +265,83 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let element = prototype(ctx, "Element")?;
     navigation(ctx, &element, true);
     Ok(())
+}
+
+// Use a work list for deep trees and compare attribute sets independently of
+// their insertion order. XML documents and the main arena use the same path.
+fn equal(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    let mut work = vec![(arg(args, 0).clone(), arg(args, 1).clone())];
+    let mut visited = std::collections::HashSet::new();
+    while let Some((a, b)) = work.pop() {
+        if ctx.values_strict_equal(&a, &b) {
+            continue;
+        }
+        if a.as_obj().is_none() || b.as_obj().is_none() {
+            return Ok(Bool(false));
+        }
+        if !visited.insert((ctx.object_addr(&a), ctx.object_addr(&b))) {
+            continue;
+        }
+        let ty = number(ctx, &a, "nodeType")?;
+        if ty != number(ctx, &b, "nodeType")? {
+            return Ok(Bool(false));
+        }
+        let fields = match ty as i32 {
+            1 => "namespaceURI prefix localName",
+            2 => "namespaceURI prefix localName value",
+            3 | 4 | 8 => "data",
+            7 => "target data",
+            10 => "name publicId systemId",
+            _ => "",
+        };
+        for key in fields.split_whitespace() {
+            let left = ctx.member_get(&a, key)?;
+            let right = ctx.member_get(&b, key)?;
+            if !ctx.values_strict_equal(&left, &right)
+                && (left.boolean_value(ctx) || right.boolean_value(ctx))
+            {
+                return Ok(Bool(false));
+            }
+        }
+        if ty == 2. {
+            continue;
+        }
+        if ty == 1. && attrs(ctx, &a)? != attrs(ctx, &b)? {
+            return Ok(Bool(false));
+        }
+        let left = children_of(ctx, &a, "childNodes")?;
+        let right = children_of(ctx, &b, "childNodes")?;
+        if left.len() != right.len() {
+            return Ok(Bool(false));
+        }
+        work.extend(left.into_iter().zip(right));
+    }
+    Ok(Bool(true))
+}
+fn children_of(ctx: &mut Ctx, obj: &Value, k: &str) -> Js<Vec<Value>> {
+    let list = ctx.member_get(obj, k)?;
+    if list.as_obj().is_some() {
+        items(ctx, &list)
+    } else {
+        Ok(vec![])
+    }
+}
+type Attribute = (Rc<str>, Rc<str>, Rc<str>);
+fn attrs(ctx: &mut Ctx, obj: &Value) -> Js<Vec<Attribute>> {
+    let mut out = vec![];
+    for a in children_of(ctx, obj, "attributes")? {
+        let ns = if flag(ctx, &a, "namespaceURI")? {
+            field(ctx, &a, "namespaceURI")?
+        } else {
+            Rc::from("")
+        };
+        let key = if flag(ctx, &a, "localName")? {
+            "localName"
+        } else {
+            "name"
+        };
+        out.push((ns, field(ctx, &a, key)?, field(ctx, &a, "value")?));
+    }
+    out.sort_unstable();
+    Ok(out)
 }
