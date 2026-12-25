@@ -1222,19 +1222,11 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         let val = Value::Num(v as f64);
         let _ = scope.member_set(&obj, key, val);
     };
-    // For the document root (`<html>`/`<body>`/Document), `clientWidth`/`clientHeight` are the
-    // viewport's content box — approximated by the laid-out border box (`w`/`h`) — rather than the
-    // cascade `width`/`height` (which are `auto` → 0 for an unsized root). Without this,
-    // `documentElement.clientWidth` would read 0 and break viewport-bounds math (CSSOM-View tests).
-    let (cw, ch) = if is_root {
-        (w, h)
-    } else {
-        (client_w, client_h)
-    };
+    // Viewport client sizes are handled by the native getters before layout.
     put("ow", w);
     put("oh", h);
-    put("cw", cw);
-    put("ch", ch);
+    put("cw", client_w);
+    put("ch", client_h);
     put("cl", client_left.round());
     put("ct", client_top.round());
     put("ot", ot);

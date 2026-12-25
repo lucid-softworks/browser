@@ -627,6 +627,22 @@ pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(),
     events::handlers::install_node(ctx, &proto)
 }
 
+// CSSOM View uses the viewport for the document element in standards
+// mode and the body in quirks mode. Neither depends on the page layout.
+fn uses_viewport_client_size(doc: &dom::Document, id: dom::NodeId) -> bool {
+    let Some(root) = navigation::related(doc, doc.root(), navigation::Relation::Child(false), true)
+    else {
+        return false;
+    };
+    if !doc.quirks_mode {
+        return id == root;
+    }
+    doc.get(id).parent == Some(root)
+        && doc.get(root).children.iter().copied().find(|&n| {
+            matches!(&doc.get(n).data, dom::NodeData::Element(el) if el.tag == "body" || el.tag == "frameset")
+        }) == Some(id)
+}
+
 fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
     for (name, field) in [
         ("offsetWidth", "ow"),
@@ -647,6 +663,15 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
             Rc::new(move |ctx, this, _| {
                 let global = ctx.global_this();
                 let id = ctx.member_get(&this, "__node")?;
+                if matches!(field, "cw" | "ch")
+                    && node_id(ctx, &id).is_some_and(|n| {
+                        uses_viewport_client_size(&host_state(ctx).doc.borrow(), n)
+                    })
+                {
+                    let _host = environment::enter_host(ctx);
+                    let (width, height, _) = device_metrics();
+                    return Ok(Value::Num(if field == "cw" { width } else { height }));
+                }
                 let metrics = ctx.member_get(&global, "__elemMetrics")?;
                 let metrics = ctx.invoke(metrics, Value::Undefined, std::slice::from_ref(&id))?;
                 let value = if metrics.as_obj().is_some() {
@@ -666,9 +691,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                 if matches!(field, "ot" | "ol") {
                     return environment::scroll::sticky(ctx, &this, field == "ot", value);
                 }
-                if value.as_num_opt() == Some(0.)
-                    && matches!(field, "cw" | "ow" | "sw" | "ch" | "oh" | "sh")
-                {
+                if value.as_num_opt() == Some(0.) && matches!(field, "ow" | "sw" | "oh" | "sh") {
                     for key in ["__documentElementId", "__bodyId"] {
                         let root = ctx.member_get(&global, key)?;
                         if ctx.invoke(root, Value::Undefined, &[])?.as_num_opt() == id.as_num_opt()
