@@ -393,8 +393,17 @@ pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
     }
 }
 
+#[derive(PartialEq)]
+struct SheetSource {
+    css: Rc<str>,
+    base: String,
+    media: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct LinkedCss {
+    sources: Vec<SheetSource>,
+    parsed: Rc<[css::Stylesheet]>,
     links: HashMap<dom::NodeId, (String, Rc<str>)>,
     imports: HashMap<String, Rc<str>>,
 }
@@ -405,7 +414,7 @@ pub(crate) fn collect_author_sheets(
     fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
     page_url: &str,
     linked: &mut LinkedCss,
-) -> Vec<css::Stylesheet> {
+) -> Rc<[css::Stylesheet]> {
     // Resolve the document base URL (honoring `<base href>`) and publish it so the cascade resolves
     // relative `url(...)` in inline `style=""` attributes (which have no stylesheet of their own).
     let doc_base = document_base_url(doc, page_url);
@@ -571,24 +580,40 @@ pub(crate) fn collect_author_sheets(
         let mut seen = std::collections::HashSet::from([entry.base.clone()]);
         expand(entry.clone(), &mut seen, &mut load_import, &mut ordered);
     }
-    let mut sheets: Vec<css::Stylesheet> = Vec::new();
-    for e in &ordered {
+    // Recheck imports and style-set selection first. Only retain the last
+    // active sequence, so editing a sheet cannot grow a history of parse trees.
+    for e in ordered {
         let applies = e.alternate
             || match e.title.as_deref() {
                 None | Some("") => true,
                 Some(t) => Some(t) == preferred,
             };
         if applies && !e.css.trim().is_empty() {
-            let mut sheet = if e.base.is_empty() {
-                css::parse(&e.css)
-            } else {
-                css::parse_with_base(&e.css, &e.base)
-            };
-            sheet.owner_media.clone_from(&e.media);
-            sheets.push(sheet);
+            linked.sources.push(SheetSource {
+                css: e.css,
+                base: e.base,
+                media: e.media,
+            });
         }
     }
-    sheets
+    linked.parsed = if linked.sources == previous.sources {
+        previous.parsed
+    } else {
+        linked
+            .sources
+            .iter()
+            .map(|source| {
+                let mut sheet = if source.base.is_empty() {
+                    css::parse(&source.css)
+                } else {
+                    css::parse_with_base(&source.css, &source.base)
+                };
+                sheet.owner_media.clone_from(&source.media);
+                sheet
+            })
+            .collect()
+    };
+    Rc::clone(&linked.parsed)
 }
 
 /// Fetch the CSS text behind a stylesheet `<link href>`. `data:` URLs are decoded directly (the

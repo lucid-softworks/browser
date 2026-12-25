@@ -217,7 +217,7 @@ struct HostState {
 }
 
 impl HostState {
-    fn author_sheets(&self, doc: &dom::Document) -> Vec<css::Stylesheet> {
+    fn author_sheets(&self, doc: &dom::Document) -> Rc<[css::Stylesheet]> {
         collect_author_sheets(
             doc,
             &self.fetcher,
@@ -3804,6 +3804,39 @@ mod tests {
             assert_eq!(styles[&node].height, Some(30.));
         }
         assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn author_sheets_reuse_only_matching_ordered_parse_inputs() {
+        let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(|_| None);
+        let mut cache = LinkedCss::default();
+        let mut read = |markup: &str, base: &str| {
+            collect_author_sheets(&html::parse(markup), &fetcher, base, &mut cache)
+        };
+        let base = "https://example.test/";
+        let initial = read("<style>p{width:1px}</style><p>one</p>", base);
+        let edited = read("<style>p{width:1px}</style><div>two</div>", base);
+        assert!(Rc::ptr_eq(&initial, &edited));
+        let changed = read("<style>p{width:2px}</style>", base);
+        assert!(!Rc::ptr_eq(&edited, &changed));
+        let print = "<style media=print>p{width:2px}</style>";
+        let media = read(print, base);
+        assert_eq!(media[0].owner_media.as_deref(), Some("print"));
+        let moved = read(print, "https://example.test/sub/");
+        assert_eq!(
+            moved[0].rules[0].base_url.as_deref(),
+            Some("https://example.test/sub/")
+        );
+        let pair = read(
+            "<style>p{width:1px}</style><style>p{width:2px}</style>",
+            base,
+        );
+        let swapped = read(
+            "<style>p{width:2px}</style><style>p{width:1px}</style>",
+            base,
+        );
+        assert!(!Rc::ptr_eq(&pair, &swapped));
+        assert!(read("<p>removed</p>", base).is_empty());
     }
 
     #[test]
