@@ -94,6 +94,7 @@ pub(crate) fn order_for_paint(
         true,
         OverflowClips::default(),
         &mut Vec::new(),
+        None,
         (0., 0.),
     );
 }
@@ -104,6 +105,7 @@ fn order_subtree(
     is_context: bool,
     clips: OverflowClips,
     overlays: &mut Vec<LayoutBox>,
+    mut escape: Option<&mut Vec<LayoutBox>>,
     (mut dx, mut dy): (f32, f32),
 ) {
     use style::{Display, Position};
@@ -157,29 +159,55 @@ fn order_subtree(
                 || s.transform.is_some()
                 || s.mask_image.is_some()
         });
-        if is_context {
-            // Insert after the originating branch so the stable sort below
-            // retains tree order for overlays at equal stack levels.
-            let mut lifted = Vec::new();
-            order_subtree(child, styles, boundary, clips, &mut lifted, (dx, dy));
-            index += 1;
-            if !lifted.is_empty() {
-                let count = lifted.len();
-                boxx.children.splice(index..index, lifted);
-                index += count;
-            }
+        // A static scrollport between an absolute box and its containing
+        // block must not clip it. Collect such boxes just outside the first
+        // intervening clip, preserving any clip on the containing block.
+        let position = crate::position_of(child, styles);
+        let mut escaped = Vec::new();
+        let child_escape = if boundary || position != Position::Static {
+            None
+        } else if escape.is_some() {
+            escape.as_deref_mut()
+        } else if child.style.clips_overflow {
+            Some(&mut escaped)
         } else {
-            order_subtree(child, styles, boundary, clips, overlays, (dx, dy));
-            if style.is_some_and(|s| {
+            None
+        };
+        let mut lifted = Vec::new();
+        order_subtree(
+            child,
+            styles,
+            boundary,
+            clips,
+            if is_context { &mut lifted } else { overlays },
+            child_escape,
+            (dx, dy),
+        );
+        if !is_context
+            && style.is_some_and(|s| {
                 (s.position == Position::Fixed
                     || (s.position == Position::Absolute && !clips.absolute)
                     || (s.position == Position::Sticky && !clips.sticky))
                     && s.z_index.unwrap_or(0) > 0
-            }) {
-                overlays.push(boxx.children.remove(index));
-            } else {
-                index += 1;
+            })
+        {
+            overlays.push(boxx.children.remove(index));
+            continue;
+        }
+        if position == Position::Absolute {
+            if let Some(target) = escape.as_deref_mut() {
+                target.push(boxx.children.remove(index));
+                continue;
             }
+        }
+        // Insert after the originating branch so the stable sort retains
+        // tree order for overlays at equal stack levels.
+        index += 1;
+        let count = lifted.len() + escaped.len();
+        if count != 0 {
+            boxx.children
+                .splice(index..index, lifted.into_iter().chain(escaped));
+            index += count;
         }
     }
     // Record this after lifting overlays so it reflects the final paint tree.
