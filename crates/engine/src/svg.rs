@@ -492,7 +492,13 @@ pub fn rasterize_svg(
         styles.and_then(|m| m.get(&svg_id)),
         PaintState::default(),
     );
-    render_children(doc, svg_id, base, &root_state, &mut surf, font, styles, 0);
+    let mut context = RenderContext {
+        font,
+        styles,
+        active: Vec::new(),
+        clipping: false,
+    };
+    render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
 
     DecodedImage {
         rgba: surf.px,
@@ -527,6 +533,14 @@ fn find_by_id(doc: &Document, id: &str) -> Option<NodeId> {
     })
 }
 
+struct RenderContext<'a> {
+    font: Option<&'a SystemFont>,
+    styles: Option<&'a StyleMap>,
+    // Only references on the current branch are active. Siblings may reuse a resource.
+    active: Vec<NodeId>,
+    clipping: bool,
+}
+
 /// Recurse over an element's children, rendering each shape / group. `depth` guards runaway nesting.
 fn render_children(
     doc: &Document,
@@ -534,15 +548,14 @@ fn render_children(
     m: Affine,
     state: &PaintState,
     surf: &mut Surface,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
     depth: usize,
 ) {
     if depth > 256 {
         return;
     }
     for &child in &doc.get(parent).children {
-        render_element(doc, child, m, state, surf, font, styles, depth);
+        render_element(doc, child, m, state, surf, context, depth);
     }
 }
 
@@ -576,8 +589,7 @@ fn render_element(
     m: Affine,
     state: &PaintState,
     surf: &mut Surface,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
     depth: usize,
 ) {
     if depth > 256 {
@@ -604,16 +616,16 @@ fn render_element(
         _ => (None, None, m),
     };
     if clip_id.is_none() && mask_id.is_none() {
-        render_element_body(doc, child, m, state, surf, font, styles, depth);
+        render_element_body(doc, child, m, state, surf, context, depth);
         return;
     }
     let mut temp = Surface::new(surf.w, surf.h);
-    render_element_body(doc, child, m, state, &mut temp, font, styles, depth);
+    render_element_body(doc, child, m, state, &mut temp, context, depth);
     if let Some(id) = clip_id {
-        apply_clip(&mut temp, doc, &id, child_m, font, styles);
+        apply_clip(&mut temp, doc, &id, child_m, context, depth + 1);
     }
     if let Some(id) = mask_id {
-        apply_mask(&mut temp, doc, &id, child_m, font, styles);
+        apply_mask(&mut temp, doc, &id, child_m, context, depth + 1);
     }
     composite_over(surf, &temp);
 }
@@ -624,8 +636,8 @@ fn apply_clip(
     doc: &Document,
     clip_id: &str,
     m: Affine,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
+    depth: usize,
 ) {
     let cid = match find_by_id(doc, clip_id) {
         Some(n) => n,
@@ -637,6 +649,10 @@ fn apply_clip(
         for i in (3..temp.px.len()).step_by(4) {
             temp.px[i] = 0;
         }
+        return;
+    }
+    // Ignore only the cyclic reference. The shape still contributes its silhouette.
+    if context.active.contains(&cid) {
         return;
     }
     let mut mask = Surface::new(temp.w, temp.h);
@@ -651,7 +667,12 @@ fn apply_clip(
         fill_url: None,
         ..PaintState::default()
     };
-    render_children(doc, cid, m, &white, &mut mask, font, styles, 0);
+    context.active.push(cid);
+    let clipping = context.clipping;
+    context.clipping = true;
+    render_children(doc, cid, m, &white, &mut mask, context, depth);
+    context.clipping = clipping;
+    context.active.pop();
     for i in (0..temp.px.len()).step_by(4) {
         let cov = mask.px[i + 3] as u32;
         temp.px[i + 3] = (temp.px[i + 3] as u32 * cov / 255) as u8;
@@ -664,8 +685,8 @@ fn apply_mask(
     doc: &Document,
     mask_id: &str,
     m: Affine,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
+    depth: usize,
 ) {
     let mid = match find_by_id(doc, mask_id) {
         Some(n) => n,
@@ -674,17 +695,24 @@ fn apply_mask(
     if !matches!(&doc.get(mid).data, NodeData::Element(e) if e.tag.eq_ignore_ascii_case("mask")) {
         return;
     }
+    if context.active.contains(&mid) {
+        return;
+    }
     let mut msurf = Surface::new(temp.w, temp.h);
+    context.active.push(mid);
+    let clipping = context.clipping;
+    context.clipping = false;
     render_children(
         doc,
         mid,
         m,
         &PaintState::default(),
         &mut msurf,
-        font,
-        styles,
-        0,
+        context,
+        depth,
     );
+    context.clipping = clipping;
+    context.active.pop();
     for i in (0..temp.px.len()).step_by(4) {
         let r = msurf.px[i] as u32;
         let g = msurf.px[i + 1] as u32;
@@ -724,8 +752,7 @@ fn render_element_body(
     m: Affine,
     state: &PaintState,
     surf: &mut Surface,
-    font: Option<&SystemFont>,
-    styles: Option<&StyleMap>,
+    context: &mut RenderContext,
     depth: usize,
 ) {
     if depth > 256 {
@@ -764,36 +791,27 @@ fn render_element_body(
             Some(t) => m.then(parse_transform(t)),
             None => m,
         };
-        let child_state = apply_paint(el, styles.and_then(|mm| mm.get(&child)), state.clone());
+        // A clip uses geometry even when the referenced shape has fill="none".
+        let child_state = if context.clipping {
+            state.clone()
+        } else {
+            apply_paint(
+                el,
+                context.styles.and_then(|mm| mm.get(&child)),
+                state.clone(),
+            )
+        };
 
         match tag.as_str() {
             "g" | "a" => {
-                render_children(
-                    doc,
-                    child,
-                    child_m,
-                    &child_state,
-                    surf,
-                    font,
-                    styles,
-                    depth + 1,
-                );
+                render_children(doc, child, child_m, &child_state, surf, context, depth + 1);
             }
             // `<switch>` renders only its first child whose conditional-processing attributes pass.
             "switch" => {
                 for &c in &doc.get(child).children {
                     if let NodeData::Element(ce) = &doc.get(c).data {
                         if conditional_ok(ce) {
-                            render_element(
-                                doc,
-                                c,
-                                child_m,
-                                &child_state,
-                                surf,
-                                font,
-                                styles,
-                                depth + 1,
-                            );
+                            render_element(doc, c, child_m, &child_state, surf, context, depth + 1);
                             break;
                         }
                     }
@@ -819,16 +837,7 @@ fn render_element_body(
                 } else {
                     child_m.then(Affine::translate(x, y))
                 };
-                render_children(
-                    doc,
-                    child,
-                    inner,
-                    &child_state,
-                    surf,
-                    font,
-                    styles,
-                    depth + 1,
-                );
+                render_children(doc, child, inner, &child_state, surf, context, depth + 1);
             }
             // `<use xlink:href="#id">`: render the referenced element at this use's (x,y).
             "use" => {
@@ -836,20 +845,21 @@ fn render_element_body(
                 if let Some(id) = href.and_then(|h| h.trim().strip_prefix('#').map(str::to_string))
                 {
                     if let Some(target) = find_by_id(doc, &id) {
-                        if target != child {
+                        if target != child && !context.active.contains(&target) {
                             let ux = num_attr(el, "x", 0.0);
                             let uy = num_attr(el, "y", 0.0);
                             let use_m = child_m.then(Affine::translate(ux, uy));
+                            context.active.push(target);
                             render_element(
                                 doc,
                                 target,
                                 use_m,
                                 &child_state,
                                 surf,
-                                font,
-                                styles,
+                                context,
                                 depth + 1,
                             );
+                            context.active.pop();
                         }
                     }
                 }
@@ -932,33 +942,15 @@ fn render_element_body(
                 }
             }
             "text" | "tspan" => {
-                if let Some(font) = font {
+                if let Some(font) = context.font {
                     draw_text(doc, child, el, &child_m, &child_state, surf, font);
                 }
                 // Recurse for nested tspans.
-                render_children(
-                    doc,
-                    child,
-                    child_m,
-                    &child_state,
-                    surf,
-                    font,
-                    styles,
-                    depth + 1,
-                );
+                render_children(doc, child, child_m, &child_state, surf, context, depth + 1);
             }
             _ => {
                 // Unknown element: recurse in case it wraps shapes (defensive, e.g. <switch>).
-                render_children(
-                    doc,
-                    child,
-                    child_m,
-                    &child_state,
-                    surf,
-                    font,
-                    styles,
-                    depth + 1,
-                );
+                render_children(doc, child, child_m, &child_state, surf, context, depth + 1);
             }
         }
     }
@@ -1495,6 +1487,52 @@ mod tests {
         let doc = html::parse(html);
         let id = svg_id(&doc);
         rasterize_svg(&doc, id, w, h, None, None)
+    }
+
+    #[test]
+    fn recursive_clips_preserve_geometry_and_allow_independent_reuse() {
+        let img = render(
+            r##"<svg>
+                <defs>
+                    <clipPath id="direct">
+                        <rect width="3" height="2" clip-path="url(#direct)"/>
+                    </clipPath>
+                    <rect id="shape" width="3" height="2" fill="none" clip-path="url(#indirect)"/>
+                    <clipPath id="indirect"><use xlink:href="#shape"/></clipPath>
+                </defs>
+                <rect width="6" height="2" fill="red" clip-path="url(#direct)"/>
+                <rect transform="translate(0 2)" width="6" height="2" fill="red" clip-path="url(#indirect)"/>
+                <rect transform="translate(0 4)" width="6" height="2" fill="red" clip-path="url(#direct)"/>
+            </svg>"##,
+            6,
+            6,
+        );
+        for y in 0..6 {
+            assert_eq!(px(&img, 1, y), (255, 0, 0, 255));
+            assert_eq!(px(&img, 4, y).3, 0);
+        }
+    }
+
+    #[test]
+    fn recursive_clips_inside_a_mask_preserve_its_luminance() {
+        let img = render(
+            r#"<svg>
+                <defs>
+                    <clipPath id="a"><rect width="4" height="4" clip-path="url(#b)"/></clipPath>
+                    <clipPath id="b"><rect width="2" height="4" clip-path="url(#a)"/></clipPath>
+                    <mask id="m">
+                        <rect width="4" height="4" clip-path="url(#a)"/>
+                        <rect width="4" height="2" fill="white" clip-path="url(#a)"/>
+                    </mask>
+                </defs>
+                <rect width="4" height="4" mask="url(#m)"/>
+            </svg>"#,
+            4,
+            4,
+        );
+        assert_eq!(px(&img, 1, 1).3, 255);
+        assert_eq!(px(&img, 3, 1).3, 0);
+        assert_eq!(px(&img, 1, 3).3, 0);
     }
 
     #[test]
