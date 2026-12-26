@@ -4216,6 +4216,25 @@ mod tests {
     }
 
     #[test]
+    fn earlier_image_requests_do_not_evict_loaded_peers() {
+        let src = "data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E";
+        let html = format!(
+            "<body><img id='late'>{}<img id='preview' src='{src}'>",
+            format!("<img src='{src}'>").repeat(MAX_IMAGES - 1)
+        );
+        let mut e = load_rendered(&html, "late-image.html", 320, 200);
+        e.tick();
+        assert_eq!(
+            e.console_eval("document.getElementById('preview').naturalWidth"),
+            "7"
+        );
+        e.console_eval(&format!("document.getElementById('late').src='{src}'"));
+        e.tick();
+        assert_eq!(e.decoded_image_count(), MAX_IMAGES);
+        assert_eq!(e.console_eval("[document.getElementById('late').naturalWidth, document.getElementById('preview').naturalWidth].join()"), "0,7");
+    }
+
+    #[test]
     fn high_priority_detached_image_gets_a_slot_within_the_page_limit() {
         let src = "data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E";
         let mut html = format!("<body>{}", format!("<img src='{src}'>").repeat(MAX_IMAGES));
