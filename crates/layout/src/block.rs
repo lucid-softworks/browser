@@ -853,9 +853,16 @@ pub(crate) fn size_replaced_viewport(
     containing: Rect,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    if !boxx.style.is_iframe && !boxx.style.is_svg && !boxx.style.is_video_poster {
-        return;
+    if boxx.style.is_iframe || boxx.style.is_svg || boxx.style.is_video_poster {
+        resolve_replaced_percentages(boxx, containing, styles);
     }
+}
+
+fn resolve_replaced_percentages(
+    boxx: &mut LayoutBox,
+    containing: Rect,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) {
     let Some(cs) = style_of(boxx, styles) else {
         return;
     };
@@ -882,6 +889,17 @@ pub(crate) fn size_replaced_viewport(
         boxx.dimensions.content.height =
             (containing.height * pct + cs.height_pct_offset - edges).max(0.0);
     }
+    // Transfer a resolved dimension through the intrinsic ratio only when
+    // the other dimension is auto (including an indefinite percentage).
+    if let Some(ratio) = boxx.style.auto_image_ratio {
+        let rect = &mut boxx.dimensions.content;
+        let definite_height = cs.height_pct.is_some() && containing.height > 0.;
+        if cs.width_pct.is_some() && !definite_height {
+            rect.height = rect.width / ratio;
+        } else if cs.width_pct.is_none() && definite_height {
+            rect.width = rect.height * ratio;
+        }
+    }
 }
 
 fn layout_replaced_block(
@@ -889,7 +907,9 @@ fn layout_replaced_block(
     containing: Rect,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
-    size_replaced_viewport(boxx, containing, styles);
+    if matches!(boxx.content, BoxContent::Image(_)) {
+        resolve_replaced_percentages(boxx, containing, styles);
+    }
     // Clamp against the actual containing block before distributing auto
     // margins. An auto height follows the scaled intrinsic aspect ratio.
     if matches!(boxx.content, BoxContent::Image(_)) && !boxx.style.is_iframe {
