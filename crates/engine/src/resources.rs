@@ -881,18 +881,25 @@ pub(crate) fn refresh_images(
             targets.push((id, url, false));
         }
     }
-    // Keep the page budget fixed and retain document order within a priority.
+    // Within each priority, keep unchanged decoded requests ahead of new ones.
+    // Otherwise inserting images earlier in the DOM can erase visible bitmaps.
+    // Stable sorting preserves document order among equally ranked requests.
     let sources = &mut sources.active;
     if targets.len() > MAX_IMAGES {
-        targets.sort_by_key(|(id, _, _)| {
+        targets.sort_by_key(|(id, url, object)| {
             let dom::NodeData::Element(el) = &doc.get(*id).data else {
-                return 1;
+                return (1, true);
             };
-            match el.attrs.get("fetchpriority") {
+            let priority = match el.attrs.get("fetchpriority") {
                 Some(p) if p.eq_ignore_ascii_case("high") => 0,
                 Some(p) if p.eq_ignore_ascii_case("low") => 2,
                 _ => 1,
-            }
+            };
+            let loaded = images.contains_key(id)
+                && sources
+                    .get(id)
+                    .is_some_and(|(old, kind)| old == url && kind == object);
+            (priority, !loaded)
         });
     }
     // Multiple img elements can share one external resource, even when a
