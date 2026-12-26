@@ -335,6 +335,7 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
                 if !ok {
                     s.video.pending.clear();
                     s.failed = true;
+                    s.reported_error = true;
                 }
                 (ok, initial && s.width > 0, empty && !s.samples.is_empty())
             };
@@ -435,4 +436,60 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     );
     ctx.define_accessor_value(&p, "buffered", Some(get), None, true);
     video::install(ctx)
+}
+
+/// Collect playback transitions without holding the document or stream lock
+/// while handlers run. A handler can remove or replace a later video.
+pub(crate) fn notifications(doc: &dom::Document) -> Vec<(NodeId, Shared, &'static str)> {
+    let mut output = vec![];
+    for (&id, shared) in doc.media_streams.iter() {
+        if doc.media_playing.get(&id) != Some(&true) {
+            continue;
+        }
+        let mut s = shared.lock().unwrap();
+        let mut notify = |kind| output.push((id, shared.clone(), kind));
+        if s.failed {
+            if !s.reported_error {
+                notify("error");
+                s.reported_error = true;
+            }
+            continue;
+        }
+        let Some(&(_, end)) = s.ranges.last() else {
+            continue;
+        };
+        let finished = s.ended && s.position >= end;
+        if (s.position - s.last_update).abs() >= 0.25 || (finished && !s.reported_end) {
+            s.last_update = s.position;
+            notify("timeupdate");
+        }
+        if finished && !s.reported_end {
+            notify("ended");
+        }
+        s.reported_end = finished;
+        let stalled = !finished && s.position >= end;
+        if stalled != s.waiting && !finished {
+            notify(if stalled { "waiting" } else { "playing" });
+        }
+        s.waiting = stalled;
+    }
+    output
+}
+
+pub(crate) fn notify(ctx: &mut Ctx, id: NodeId, shared: Shared, kind: &str) -> Js {
+    if host_state(ctx)
+        .doc
+        .borrow()
+        .media_streams
+        .get(&id)
+        .is_some_and(|s| Arc::ptr_eq(s, &shared))
+    {
+        let raw = Num(id.0 as f64);
+        let video = call(ctx, "__nodeById", std::slice::from_ref(&raw))?;
+        if kind == "ended" {
+            call(ctx, "__mediaPlaying", &[raw, Bool(false)])?;
+        }
+        fire(ctx, &video, kind)?;
+    }
+    Ok(Undefined)
 }

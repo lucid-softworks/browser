@@ -2946,6 +2946,37 @@ mod tests {
     }
 
     #[test]
+    fn media_source_abort_and_detach_cancel_pending_appends() {
+        let mut e = load_rendered(
+            r#"<video></video><script>
+            var v=document.querySelector('video'),m=new MediaSource(),events=[],b;
+            v.setAttribute("src",URL.createObjectURL(m));
+            m.onsourceopen=()=>{
+                b=m.addSourceBuffer("video/mp4");
+                for(const event of ["abort","error","update","updateend"])
+                    b.addEventListener(event,()=>events.push(event));
+                b.appendBuffer(new Uint8Array(8));
+                try { b.appendBuffer(new Uint8Array(8)); } catch(e){ events.push(e.name); }
+                b.abort();
+            };
+        </script>"#,
+            "browser_mse_abort.html",
+            80,
+            80,
+        );
+        for _ in 0..6 {
+            e.tick();
+        }
+        assert_eq!(
+            e.console_eval("events.join()"),
+            "InvalidStateError,abort,updateend"
+        );
+        assert_eq!(e.console_eval("m.removeSourceBuffer(b); try { b.appendBuffer(new Uint8Array(1)); } catch(e){ e.name }"),"InvalidStateError");
+        assert_eq!(e.console_eval("m.sourceBuffers.length"), "0");
+        assert_eq!(e.console_eval("v.src='';m.readyState"), "closed");
+    }
+
+    #[test]
     fn media_source_streams_fragments_before_end_of_stream() {
         // Remuxed red-blue.mp4 using -c copy -movflags empty_moov+default_base_moof+frag_every_frame.
         let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
@@ -2961,6 +2992,9 @@ mod tests {
         var v=document.querySelector('video'), m=new MediaSource(), log=[], b;
         var data=new Uint8Array({bytes:?}), url=URL.createObjectURL(m);
         v.src=url;
+        var playback=[];
+        for(const event of ['timeupdate','waiting','playing','ended'])
+            v.addEventListener(event,()=>playback.push(event));
         m.addEventListener('sourceopen',()=>{{
             log.push('open');
             URL.revokeObjectURL(url);
@@ -3004,7 +3038,12 @@ mod tests {
         assert!(px_at(&e, 15, 15).0 > 245);
         let now = Instant::now();
         e.advance_videos(now + std::time::Duration::from_secs(3));
+        e.tick();
         assert_eq!(e.console_eval("v.currentTime"), "1");
+        assert_eq!(
+            e.console_eval("playback.slice(-2).join()"),
+            "timeupdate,waiting"
+        );
         e.console_eval(&format!(
             "b.appendBuffer(data.slice({}).buffer)",
             fragments[1]
@@ -3018,6 +3057,12 @@ mod tests {
         );
         assert!(px_at(&e, 15, 15).2 > 245);
         assert_eq!(e.console_eval("m.endOfStream(); m.readyState"), "ended");
+        e.advance_videos(now + std::time::Duration::from_secs(6));
+        e.tick();
+        assert_eq!(
+            e.console_eval("[playback.slice(-1),v.ended,v.paused,v.duration].join()"),
+            "ended,true,true,2"
+        );
         assert_eq!(
             e.console_eval("v.removeAttribute('src'); m.readyState"),
             "closed"

@@ -1171,6 +1171,13 @@ pub(crate) fn session_thread_main(
                 // Event handlers may replace the source of a later image.
                 // Recheck each revision without holding the DOM across JS.
                 let mut delivered = crate::iframe::notify_frame_images(engine.ctx());
+                let events = environment::mse::notifications(&shared.borrow());
+                for (id, stream, kind) in events {
+                    delivered = true;
+                    results.push(run_operation(engine.ctx(), |ctx| {
+                        environment::mse::notify(ctx, id, stream, kind)
+                    }));
+                }
                 for (id, rev) in pending_images.drain(..) {
                     if shared.borrow().constructed_images.get(&id) != Some(&rev) {
                         continue;
