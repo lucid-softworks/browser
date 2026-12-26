@@ -4854,6 +4854,31 @@ mod tests {
     }
 
     #[test]
+    fn webassembly_instantiates_browser_response_bytes() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                // (module (func (export "answer") (result i32) i32.const 42))
+                const bytes = Uint8Array.of(
+                    0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0,
+                    7,10,1,6,97,110,115,119,101,114,0,0, 10,6,1,4,0,65,42,11
+                );
+                const response = new Response(bytes);
+                response.arrayBuffer().then(buffer => WebAssembly.instantiate(buffer))
+                    .then(({instance}) => console.log([
+                        instance instanceof WebAssembly.Instance, instance.exports.answer(),
+                        response.bodyUsed, typeof fetch, typeof __wasm
+                    ].join())).catch(e => console.log(String(e)));
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(out[0].console, ["true,42,true,function,undefined"]);
+    }
+
+    #[test]
     fn load_clock_does_not_fast_forward_long_timeouts() {
         // The load-time virtual clock fast-forwards to fire pending short timers, but must NOT skip
         // across a far-future timer. Regression for testdriver tests: a page awaiting external input
@@ -5880,6 +5905,59 @@ mod tests {
         );
         assert_eq!(out.value.as_deref(), Some("true"), "{out:?}");
         assert_eq!(out.console, ["after"]);
+    }
+
+    #[test]
+    fn audio_context_tracks_state_and_owns_independent_pcm_channels() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const ac = new AudioContext({sampleRate: 44100});
+            const other = new AudioContext();
+            const b = ac.createBuffer(2, 800, 8000);
+            let changes = 0;
+            ac.addEventListener('statechange', () => changes++);
+            b.getChannelData(0)[3] = 0.5;
+            ac.suspend();
+            const frozen = ac.currentTime;
+            ac.suspend();
+            const paused = ac.state === 'suspended' && frozen === ac.currentTime;
+            ac.resume();
+            ac.close();
+            ac.resume().catch(e => console.log(e.name));
+            ac instanceof EventTarget && ac.sampleRate === 44100 && paused &&
+              other.state === 'running' && ac.state === 'closed' && changes === 3 &&
+              b instanceof AudioBuffer && b.numberOfChannels === 2 && b.length === 800 &&
+              b.sampleRate === 8000 && b.duration === 0.1 &&
+              b.getChannelData(0) instanceof Float32Array &&
+              b.getChannelData(0)[3] === 0.5 && b.getChannelData(1)[3] === 0
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{out:?}");
+        assert_eq!(out.console, ["InvalidStateError"]);
+    }
+
+    #[test]
+    fn web_audio_rejects_invalid_rates_dimensions_and_channels() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const b = new AudioBuffer({length: 16, sampleRate: 48000});
+            const failures = [];
+            for (const fn of [
+                () => new AudioContext({sampleRate: 0}),
+                () => new AudioBuffer({numberOfChannels: 33, length: 16, sampleRate: 48000}),
+                () => b.getChannelData(1),
+                () => b.getChannelData.call({}, 0),
+            ]) { try { fn() } catch(e) { failures.push(e.name) } }
+            failures.join(',')
+            "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("NotSupportedError,NotSupportedError,IndexSizeError,TypeError"),
+            "{out:?}"
+        );
     }
 
     #[test]

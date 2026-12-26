@@ -2038,6 +2038,8 @@ dependencies = [
  "indexmap",
  "layout",
  "lumen",
+ "lumen-host",
+ "lumen-web",
  "paint",
  "quick-xml",
  "serde_json",
@@ -2353,8 +2355,31 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.1.14"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.14#d1ba96d52e577111a36c9e5c2521a0284220de00"
+version = "0.1.15"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.15#1cda0672d087a8416dca3431da1a4046ea033c34"
+
+[[package]]
+name = "lumen-host"
+version = "0.1.15"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.15#1cda0672d087a8416dca3431da1a4046ea033c34"
+dependencies = [
+ "lumen",
+]
+
+[[package]]
+name = "lumen-tls"
+version = "0.1.15"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.15#1cda0672d087a8416dca3431da1a4046ea033c34"
+
+[[package]]
+name = "lumen-web"
+version = "0.1.15"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.15#1cda0672d087a8416dca3431da1a4046ea033c34"
+dependencies = [
+ "lumen",
+ "lumen-host",
+ "lumen-tls",
+]
 
 [[package]]
 name = "maybe-rayon"

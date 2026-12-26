@@ -16,6 +16,8 @@ pub(crate) const EXECUTION_STOPPED: &str =
 
 pub(crate) fn controlled_engine(control: &ExecutionControl) -> lumen::Engine {
     let mut engine = lumen::Engine::new();
+    // Only install the standalone store. Browser owns fetch, Response and the DOM.
+    lumen_host::install(&mut engine, &[lumen_web::wasm_extension()]);
     engine.ctx().set_execution_control(control.clone());
     engine
 }

@@ -87,6 +87,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     classes.install(ctx, "HTMLUnknownElement", Some("HTMLElement"), false)?;
     classes.install(ctx, "Window", Some("EventTarget"), false)?;
     environment::peer::install(ctx)?;
+    environment::audio::install(ctx)?;
     let win = ctx.member_get(global, "Window")?;
     let proto = ctx.member_get(&win, "prototype")?;
     collections::reflect(ctx, "setPrototypeOf", &[global.clone(), proto])?;
