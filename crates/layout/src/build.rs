@@ -705,6 +705,9 @@ pub(crate) fn build_replaced_or_control(
                             aps.font_size = 16.0;
                         }
                         let mut bx = LayoutBox::new(BoxContent::Block, aps.clone(), Some(id));
+                        // Percentage sizes resolve later in block layout. Keep unbreakable
+                        // fallback text inside the image's used box once it has a size.
+                        bx.style.clips_overflow = true;
                         bx.dimensions.margin = edges_of(cs.margin);
                         bx.dimensions.padding = edges_of(cs.padding);
                         bx.dimensions.border = edges_of(cs.border);

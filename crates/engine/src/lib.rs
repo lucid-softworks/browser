@@ -3205,6 +3205,28 @@ mod tests {
     }
 
     #[test]
+    fn image_alt_text_stays_inside_percentage_sized_avatar() {
+        let e = load_rendered(
+            r#"<style>
+            body{margin:0;background:white;display:flex}
+            div{width:30px;height:30px;flex:none}
+            img{display:block;width:100%;height:100%;color:red}
+            </style><body><div><img alt="LongUnbrokenChannelName"></div><span>Channel</span></body>"#,
+            "browser_image_alt_clip.html",
+            180,
+            60,
+        );
+        let has_red = |x| {
+            (0..30).any(|y| {
+                let (r, g, _) = px_at(&e, x, y);
+                r > g
+            })
+        };
+        assert!((0..30).any(has_red), "fallback should remain visible");
+        assert!(!(30..180).any(has_red), "fallback overlaps the label");
+    }
+
+    #[test]
     fn image_radius_clips_replaced_pixels_without_overflow_hidden() {
         let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let e = load_rendered(
