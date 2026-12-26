@@ -10246,6 +10246,37 @@ mod tests {
     }
 
     #[test]
+    fn worker_wasm_import_can_reenter_a_branching_table_function() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    // Import f(i32) and export it alongside g(i32). The table entry g
+                    // selects 7 or 9 with if/else, then branches out of its block.
+                    const bytes = Uint8Array.of(
+                        0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127,
+                        2,9,1,3,101,110,118,1,102,0,0, 3,2,1,0,
+                        7,9,2,1,102,0,0,1,103,0,1,
+                        10,24,1,22,0,2,64,32,0,4,127,65,7,5,65,9,11,33,0,12,0,0,11,32,0,11
+                    );
+                    const table = new WebAssembly.Table({element:'anyfunc', initial:1});
+                    const {f,g} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+                        env: {f: x => table.get(0)(x)}
+                    }).exports;
+                    table.set(0,g);
+                    postMessage([f(1), f(0)].join(','));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
+                worker.onmessage = e => document.body.setAttribute('data-reply', e.data);
+            "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "data-reply").as_deref(), Some("7,9"));
+    }
+
+    #[test]
     fn nested_worker_messages_use_the_creating_realm() {
         let (doc, body) = doc_with_body("");
         let (doc, out) = run_with_dom(
