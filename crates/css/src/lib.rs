@@ -1159,7 +1159,7 @@ fn skip_string(bytes: &[char], pos: usize, end: usize, quote: char) -> usize {
             return i;
         }
         if c == '\\' {
-            i += 2;
+            i = (i + 2).min(end);
             continue;
         }
         if c == quote {
@@ -1305,6 +1305,17 @@ fn strip_comments(css: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_backslash_at_eof_preserves_unterminated_declarations() {
+        for value in [r"ident\", r#""text\"#, r"'text\"] {
+            let sheet = parse(&format!("a {{ content: {value}"));
+            assert_eq!(
+                sheet.rules[0].declarations,
+                [("content".into(), value.into())]
+            );
+        }
+    }
 
     #[test]
     fn escaped_delimiters_do_not_swallow_later_utility_rules() {
