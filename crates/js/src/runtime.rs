@@ -217,6 +217,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spent_load_budget_leaves_timers_for_live_turns() {
+        use crate::eval_loop::{LoadStart, RenderTurns};
+        use std::time::{Duration, Instant};
+
+        let mut rt = Runtime::new();
+        let mut results = [
+            rt.eval("var count = 0; setTimeout(() => count++, 0); setTimeout(() => count++, 0);")
+        ];
+        assert!(results[0].error.is_none());
+        let ctx = rt.engine.ctx();
+        ctx.op_state()
+            .put(LoadStart(Instant::now() - Duration::from_secs(16)));
+        drain_runtime(&mut rt.engine, &mut results, None, None);
+        assert_eq!(rt.eval("count").value.as_deref(), Some("0"));
+
+        let ctx = rt.engine.ctx();
+        call_global_fn(ctx, "__enterRealtime", &[]);
+        ctx.op_state().put(RenderTurns);
+        for expected in ["1", "2"] {
+            assert!(drain_runtime(&mut rt.engine, &mut results, None, None));
+            assert_eq!(rt.eval("count").value.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn lexical_bindings_persist_between_scripts() {
         let mut runtime = Runtime::new();
         let first =

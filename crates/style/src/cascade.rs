@@ -68,6 +68,7 @@ pub(crate) fn cascade_document(
     cascade_node(
         doc,
         doc.root(),
+        PathFilter::default(),
         &initial,
         &initial_vars,
         false,
@@ -190,13 +191,25 @@ fn cascade_path(
     let mut parent = ComputedStyle::default();
     let mut vars = Arc::new(HashMap::new());
     let mut hidden = false;
+    let mut ancestors = PathFilter::default();
     for node in path.into_iter().rev() {
         if descendants && node == id {
-            cascade_node(doc, node, &parent, &vars, hidden, &index, &mut out);
+            cascade_node(
+                doc, node, ancestors, &parent, &vars, hidden, &index, &mut out,
+            );
             break;
         }
         if let dom::NodeData::Element(el) = &doc.get(node).data {
-            (parent, vars) = compute_element_style(doc, node, el, &parent, &vars, hidden, &index);
+            (parent, vars) = compute_element_style(
+                doc,
+                node,
+                el,
+                &parent,
+                &vars,
+                hidden,
+                &index,
+                &mut ancestors,
+            );
             hidden |= parent.display_none;
             out.insert(node, parent.clone());
         }
@@ -401,6 +414,7 @@ pub fn cascade_subtree(
     cascade_node(
         doc,
         root_id,
+        PathFilter::for_node(doc, root_id),
         &initial,
         &initial_vars,
         false,
@@ -429,8 +443,16 @@ fn resolve_root_font_size(doc: &dom::Document, index: &SelectorIndex<'_>) -> f32
     let initial_vars: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
     if let Some(html) = find_element(doc, "html") {
         if let dom::NodeData::Element(el) = &doc.get(html).data {
-            let (s, _) =
-                compute_element_style(doc, html, el, &initial, &initial_vars, false, index);
+            let (s, _) = compute_element_style(
+                doc,
+                html,
+                el,
+                &initial,
+                &initial_vars,
+                false,
+                index,
+                &mut PathFilter::for_node(doc, html),
+            );
             return s.font_size;
         }
     }
@@ -457,16 +479,32 @@ fn resolve_root_color_scheme(doc: &dom::Document, index: &SelectorIndex<'_>) -> 
     let mut scheme = ColorScheme::Normal;
     if let Some(html) = find_element(doc, "html") {
         if let dom::NodeData::Element(el) = &doc.get(html).data {
-            let (s, _) =
-                compute_element_style(doc, html, el, &initial, &initial_vars, false, index);
+            let (s, _) = compute_element_style(
+                doc,
+                html,
+                el,
+                &initial,
+                &initial_vars,
+                false,
+                index,
+                &mut PathFilter::for_node(doc, html),
+            );
             scheme = s.color_scheme;
         }
     }
     if scheme == ColorScheme::Normal {
         if let Some(body) = find_element(doc, "body") {
             if let dom::NodeData::Element(el) = &doc.get(body).data {
-                let (s, _) =
-                    compute_element_style(doc, body, el, &initial, &initial_vars, false, index);
+                let (s, _) = compute_element_style(
+                    doc,
+                    body,
+                    el,
+                    &initial,
+                    &initial_vars,
+                    false,
+                    index,
+                    &mut PathFilter::for_node(doc, body),
+                );
                 scheme = s.color_scheme;
             }
         }
@@ -539,7 +577,8 @@ pub(crate) struct Entry<'a> {
     /// Global source order, incremented across UA rules then author rules in sheet/rule order
     /// — identical to the `order` the brute-force scan assigns.
     pub(crate) order: usize,
-    /// The compiled selector this entry was indexed under (used to verify the full compound).
+    /// Keep the filter inline so rejected candidates never dereference the compiled selector.
+    required: [u16; 3],
     pub(crate) compiled: Rc<Compiled>,
     /// The rule's declarations (applied as a unit when any of its selectors match).
     pub(crate) decls: &'a [(String, String)],
@@ -607,6 +646,36 @@ thread_local! {
 #[cfg(test)]
 mod selector_cache_tests {
     use super::*;
+
+    #[test]
+    fn ancestor_filter_rejects_absent_classes_but_keeps_sibling_and_alternative_matches() {
+        let doc = html::parse(
+            "<main id='page' class='news uk' data-theme='day'><aside class='promo'></aside><section class='story'><p class='lead' title='headline'></p></section></main>",
+        );
+        let p = find_element(&doc, "p").unwrap();
+        let section = find_element(&doc, "section").unwrap();
+        let ancestors = PathFilter::default();
+        let absent = compile_selector(".missing .lead").unwrap();
+        assert!(!ancestors.allows(&absent.required));
+        let sheets = [css::parse(
+            ".news.uk > .promo + .story .lead { width: 30px }
+             :is(.other, .news) .story > p { height: 20px }
+             #page[DATA-THEME] p[TITLE] { color: red }
+             .story > .news .lead { width: 50px }",
+        )];
+        // The last selector has all the right classes in the wrong order.
+        // A positive filter result still needs the full matcher.
+        for styles in [
+            cascade(&doc, &sheets),
+            cascade_branch(&doc, &sheets, section).unwrap(),
+            cascade_ancestors(&doc, &sheets, p).unwrap(),
+            cascade_subtree(&doc, section, &sheets),
+        ] {
+            assert_eq!(styles[&p].width, Some(30.));
+            assert_eq!(styles[&p].height, Some(20.));
+            assert_eq!(styles[&p].color, (255, 0, 0));
+        }
+    }
 
     #[test]
     fn document_and_branch_share_index_with_compatible_root_passes() {
@@ -737,6 +806,7 @@ impl<'a> SelectorIndex<'a> {
             .push(Entry {
                 origin,
                 order,
+                required: compiled.required,
                 compiled,
                 decls: &rule.declarations,
                 base: rule.base_url.as_deref(),
@@ -1005,6 +1075,7 @@ pub(crate) fn assumed_container_width() -> f32 {
 pub(crate) fn cascade_node(
     doc: &dom::Document,
     id: dom::NodeId,
+    mut ancestors: PathFilter,
     parent: &ComputedStyle,
     parent_vars: &Arc<HashMap<String, String>>,
     parent_hidden: bool,
@@ -1013,8 +1084,16 @@ pub(crate) fn cascade_node(
 ) {
     let node = doc.get(id);
     let (computed, vars) = if let dom::NodeData::Element(el) = &node.data {
-        let (style, vars) =
-            compute_element_style(doc, id, el, parent, parent_vars, parent_hidden, index);
+        let (style, vars) = compute_element_style(
+            doc,
+            id,
+            el,
+            parent,
+            parent_vars,
+            parent_hidden,
+            index,
+            &mut ancestors,
+        );
         out.insert(id, style.clone());
         (style, vars)
     } else {
@@ -1029,7 +1108,7 @@ pub(crate) fn cascade_node(
         if child.0 >= doc.len() {
             continue;
         }
-        cascade_node(doc, child, &computed, &vars, hidden, index, out);
+        cascade_node(doc, child, ancestors, &computed, &vars, hidden, index, out);
     }
 }
 
@@ -1044,6 +1123,7 @@ pub(crate) fn compute_element_style<'a>(
     parent_vars: &Arc<HashMap<String, String>>,
     parent_hidden: bool,
     index: &'a SelectorIndex<'a>,
+    ancestors: &mut PathFilter,
 ) -> (ComputedStyle, Arc<HashMap<String, String>>) {
     // Legacy alignment passes through intervening blocks. A table consumes
     // centering for its own margins and resets its contents to start alignment.
@@ -1292,10 +1372,11 @@ pub(crate) fn compute_element_style<'a>(
     let mut after_matches: Vec<(u8, u32, usize, &'a [(String, String)], Option<&'a str>)> =
         Vec::new();
     let mut placeholder_matches = Vec::new();
+    ancestors.include(el);
     let mut consider = |entry: &Entry<'a>| {
         // The compound must match the originating element either way; the pseudo just routes the
         // declarations to the element's ::before/::after style.
-        if !index.matches(doc, node_id, entry) {
+        if !ancestors.allows(&entry.required) || !index.matches(doc, node_id, entry) {
             return;
         }
         match &entry.compiled.pseudo_element {

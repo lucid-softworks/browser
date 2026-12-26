@@ -267,9 +267,63 @@ impl PseudoElement {
     }
 }
 
+/// Negative filter for mandatory selector tests along the current tree path.
+/// A hash collision only sends an extra candidate to the full matcher.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PathFilter([u64; 16]);
+
+fn token(name: &str) -> u16 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write(name.as_bytes());
+    (hash.finish() % 1024) as u16
+}
+
+impl PathFilter {
+    fn add(&mut self, name: &str) {
+        let bit = token(name);
+        self.0[usize::from(bit / 64)] |= 1 << (bit % 64);
+    }
+
+    pub(crate) fn include(&mut self, el: &dom::ElementData) {
+        for name in el.classes() {
+            self.add(name);
+        }
+        if let Some(id) = el.id() {
+            self.add(id);
+        }
+        for attr in el.attrs.keys() {
+            if attr.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.add(&attr.to_ascii_lowercase());
+            } else {
+                self.add(attr);
+            }
+        }
+    }
+
+    pub(crate) fn for_node(doc: &dom::Document, node: dom::NodeId) -> Self {
+        let mut filter = Self::default();
+        let mut parent = parent_of(doc, node);
+        while let Some(id) = parent {
+            if let Some(el) = el_of(doc, id) {
+                filter.include(el);
+            }
+            parent = parent_of(doc, id);
+        }
+        filter
+    }
+
+    pub(crate) fn allows(&self, required: &[u16; 3]) -> bool {
+        required
+            .iter()
+            .all(|&bit| bit == u16::MAX || self.0[usize::from(bit / 64)] & (1 << (bit % 64)) != 0)
+    }
+}
+
 /// A compiled selector ready for the index: the parsed [`ComplexSelector`] plus its bucket key.
 #[derive(Debug, Clone)]
 pub(crate) struct Compiled {
+    pub(crate) required: [u16; 3],
     pub(crate) selector: ComplexSelector,
     pub(crate) key: BucketKey,
     pub(crate) specificity: u32,
@@ -331,7 +385,29 @@ pub(crate) fn compile_selector(sel: &str) -> Option<Compiled> {
         BucketKey::Universal
     };
     let pseudo_element = selector.pseudo_element.clone();
+    // The subject is already indexed by class, ID or tag. Attribute names
+    // and direct tests on ancestors prune large tag and universal buckets.
+    // Siblings need not be on this path and functional pseudos can have alternatives.
+    let mut required = [u16::MAX; 3];
+    let mut slots = required.iter_mut();
+    for (comb, part) in &selector.parts {
+        if matches!(comb, Combinator::Child | Combinator::Descendant) {
+            for name in part.classes.iter().chain(&part.ids) {
+                if let Some(slot) = slots.next() {
+                    *slot = token(name);
+                }
+            }
+        } else if *comb != Combinator::Subject {
+            continue;
+        }
+        for attr in &part.attrs {
+            if let Some(slot) = slots.next() {
+                *slot = token(&attr.name.to_ascii_lowercase());
+            }
+        }
+    }
     Some(Compiled {
+        required,
         selector,
         key,
         specificity,

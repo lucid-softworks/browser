@@ -896,6 +896,7 @@ pub(crate) fn session_thread_main(
     // Background socket threads deliver WebSocket events here; the receiver lives for the whole
     // session and is drained (non-blocking) on every drain pass alongside the fetch channel.
     let (ws_evt_tx, ws_evt_rx) = std::sync::mpsc::channel::<WsEvent>();
+    let load_start = std::time::Instant::now();
     let initial_operation = execution.enter(execution_budget());
     let warm = prepared.is_some();
     let mut engine = prepared.unwrap_or_else(|| controlled_engine(&execution));
@@ -1006,6 +1007,10 @@ pub(crate) fn session_thread_main(
         for entry in &entries {
             results.push(run_one_entry(&mut engine, &registry, entry));
         }
+        engine
+            .ctx()
+            .op_state()
+            .put(crate::eval_loop::LoadStart(load_start));
         drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
         let scope = engine.ctx();
         // Load drain done; switch the timer clock to real time so subsequent ticks/events run

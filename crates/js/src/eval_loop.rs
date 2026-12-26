@@ -129,6 +129,9 @@ pub(crate) const EVENT_LOOP_CAP: usize = 10_000;
 /// Batch evaluators keep their existing run-to-idle behavior.
 pub(crate) struct RenderTurns;
 
+/// The first live drain shares its operation deadline with all page scripts.
+pub(crate) struct LoadStart(pub(crate) std::time::Instant);
+
 /// Evaluate in the persistent realm, capturing thrown values and console output.
 pub(crate) fn eval_source(scope: &mut Ctx, source: &str, name: &str) -> EvalOutput {
     run_operation(scope, |ctx| {
@@ -205,11 +208,15 @@ pub(crate) fn drain_event_loop(
     // Interpreter safe points enforce the host deadline even inside a single callback.
     // These shorter budgets additionally bound cooperative event-loop work.
     let render_turn = scope.op_state().has::<RenderTurns>();
-    let start = std::time::Instant::now();
+    let load = scope.op_state().take::<LoadStart>();
+    let start = load
+        .as_ref()
+        .map_or_else(std::time::Instant::now, |load| load.0);
     // Idle budget keeps ticks snappy; the network budget is raised because a page legitimately
     // waiting on a slow request (the slowest imlunahey _serverFn is ~6.8s) needs longer than 3s.
     let idle_budget = std::time::Duration::from_millis(3000);
     let network_budget = std::time::Duration::from_millis(15000);
+    let mut budget = idle_budget;
     let mut iterations = 0usize;
     let mut did_work = false;
     // Outstanding async fetches across all dedicated workers (updated each pass by pump_workers); the
@@ -245,7 +252,7 @@ pub(crate) fn drain_event_loop(
         // ticks cheap. Worker fetches resolve inside pump_workers below, which also reports the live
         // worker in-flight count.
         let in_flight = page_in_flight + worker_in_flight;
-        let budget = if in_flight > 0 {
+        budget = if in_flight > 0 {
             network_budget
         } else {
             idle_budget
@@ -318,6 +325,12 @@ pub(crate) fn drain_event_loop(
         }
     }
 
+    // Even when a live load yields before its first timer, finish promise
+    // jobs queued by lifecycle listeners or the last task.
+    if load.is_some() {
+        scope.drain_microtasks_for_host();
+    }
+
     // One final sweep: settle any completions that landed after the loop's last check, then run a
     // microtask checkpoint so their `.then` chains progress before we snapshot.
     if resolve_completed_fetches(scope, fetch_rx) {
@@ -329,6 +342,13 @@ pub(crate) fn drain_event_loop(
         did_work = true;
         scope.drain_microtasks_for_host();
     }
+
+    // The final sweeps must not restart a backlog after a live load yielded.
+    // Pending callbacks remain in the same realm for subsequent render turns.
+    let can_run_task = || {
+        !render_turn
+            && (load.is_none() || (iterations < EVENT_LOOP_CAP && start.elapsed() < budget))
+    };
 
     // MutationObserver delivery: callbacks fire as a microtask after the task. If the task queued
     // any DOM mutations, deliver them; a delivered callback may itself mutate the DOM, so loop
@@ -345,7 +365,7 @@ pub(crate) fn drain_event_loop(
             scope.drain_microtasks_for_host();
             // A callback may have scheduled timers; let one round of due work run so e.g. a
             // setTimeout(0) inside an observer still progresses within this drain.
-            if !render_turn {
+            if can_run_task() {
                 run_due_timers(scope);
             }
             scope.drain_microtasks_for_host();
@@ -359,10 +379,10 @@ pub(crate) fn drain_event_loop(
     // loop until both go quiet (bounded).
     if !render_turn {
         let mut rounds = 0usize;
-        loop {
+        while can_run_task() {
             let (w, wif) = pump_realms(scope);
             scope.drain_microtasks_for_host();
-            let p = run_due_timers(scope);
+            let p = can_run_task() && run_due_timers(scope);
             scope.drain_microtasks_for_host();
             if w || p {
                 did_work = true;
