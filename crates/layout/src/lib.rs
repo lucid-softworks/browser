@@ -1927,6 +1927,42 @@ mod tests {
     }
 
     #[test]
+    fn contents_passes_flex_items_through_nested_wrappers() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let first = doc.append_element(row, "div");
+        let outer = doc.append_element(row, "div");
+        let inner = doc.append_element(outer, "span");
+        let item = doc.append_element(inner, "span");
+        let image = doc.append_element(inner, "img");
+        let last = doc.append_element(row, "div");
+        set_attr(&mut doc, row, "style", "display:flex;gap:5px");
+        set_attr(
+            &mut doc,
+            outer,
+            "style",
+            "display:contents;width:900px;height:800px;font-size:23px",
+        );
+        set_attr(&mut doc, inner, "style", "display:contents;padding:100px");
+        set_attr(&mut doc, image, "style", "display:contents;width:50px");
+        for id in [first, item, last] {
+            set_attr(&mut doc, id, "style", "width:40px;height:20px");
+        }
+        let styles = style::cascade(&doc, &[]);
+        assert_eq!(styles[&outer].get_property("display"), "contents");
+        assert_eq!(styles[&item].display, style::Display::Block);
+        assert_eq!(styles[&item].font_size, 23.);
+        assert_eq!(styles[&image].display, style::Display::None);
+        let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+        for id in [outer, inner, image] {
+            assert!(find_box(&tree, &|b| b.node == Some(id)).is_none());
+        }
+        assert_eq!(rect_of(&tree, row).height, 20.);
+        assert_eq!(rect_of(&tree, item).x, 45.);
+        assert_eq!(rect_of(&tree, last).x, 90.);
+    }
+
+    #[test]
     fn nested_flex_probes_bound_measurements_and_preserve_final_placement() {
         struct Count(std::cell::Cell<usize>);
         impl TextMeasurer for Count {

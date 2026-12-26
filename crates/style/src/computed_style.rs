@@ -33,6 +33,7 @@ impl Default for ComputedStyle {
             display_none: false,
             display_block: false,
             display: Display::Inline,
+            box_parent_display: Display::Inline,
             box_sizing: BoxSizing::ContentBox,
             position: Position::Static,
             float: Float::None,
@@ -441,6 +442,7 @@ impl ComputedStyle {
             // --- display / box model mode ---
             "display" => match self.display {
                 Display::None => "none",
+                Display::Contents => "contents",
                 Display::Block => "block",
                 Display::Inline => "inline",
                 Display::InlineBlock => "inline-block",

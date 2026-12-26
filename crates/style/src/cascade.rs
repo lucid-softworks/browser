@@ -1163,6 +1163,11 @@ pub(crate) fn compute_element_style<'a>(
         display_none: false, // not inherited
         display_block: false,
         display: Display::Inline,
+        box_parent_display: if parent.display == Display::Contents {
+            parent.box_parent_display
+        } else {
+            parent.display
+        },
         box_sizing: BoxSizing::ContentBox,
         position: Position::Static,
         float: Float::None,
@@ -1712,7 +1717,30 @@ pub(crate) fn compute_element_style<'a>(
     }
     // Inline outer display types become block-level for flex and grid
     // items. Preserve the inner formatting context (CSS Display §2.7).
-    blockify_item(parent.display, &mut style.display);
+    if style.display == Display::Contents {
+        if doc.get(node_id).parent == Some(doc.root()) {
+            style.display = Display::Block;
+        } else if matches!(
+            el.tag.as_str(),
+            "img"
+                | "video"
+                | "audio"
+                | "canvas"
+                | "object"
+                | "embed"
+                | "iframe"
+                | "input"
+                | "textarea"
+                | "select"
+                | "progress"
+                | "meter"
+                | "br"
+                | "wbr"
+        ) {
+            style.display = Display::None;
+        }
+    }
+    blockify_item(style.box_parent_display, &mut style.display);
     // A floated box is blockified (CSS 2.2 §9.7): a non-`none` `float` forces inline-level displays
     // to block so it lays out as a block-level float. (Absolute/fixed override float, handled below.)
     if style.float != Float::None && matches!(style.display, Display::Inline | Display::InlineBlock)

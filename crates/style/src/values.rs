@@ -45,6 +45,8 @@ impl Edges {
 /// and how the element itself participates in its parent's flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Display {
+    /// No principal box. Children participate in the surrounding formatting context.
+    Contents,
     None,
     Block,
     Inline,
@@ -391,6 +393,8 @@ pub struct ComputedStyle {
     pub display_block: bool,
     /// The full display mode. Drives layout dispatch.
     pub display: Display,
+    /// Nearest box-generating ancestor, for blockification across display:contents.
+    pub box_parent_display: Display,
     /// CSS `box-sizing`: whether `width`/`height` include padding+border. Not inherited.
     pub box_sizing: BoxSizing,
     /// CSS `visibility`. Inherited.

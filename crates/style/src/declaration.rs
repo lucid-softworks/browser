@@ -1977,6 +1977,7 @@ pub(crate) fn apply_declaration(
         "display" => match val.trim().to_ascii_lowercase().as_str() {
             "inherit" => style.display = parent.display,
             "none" => style.display = Display::None,
+            "contents" => style.display = Display::Contents,
             "block" => style.display = Display::Block,
             "inline" | "initial" | "unset" => style.display = Display::Inline,
             "inline-block" => style.display = Display::InlineBlock,

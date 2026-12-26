@@ -444,6 +444,11 @@ pub(crate) fn build_children(
         }
     }
 
+    // The surrounding formatting context groups these runs with their siblings.
+    if parent_style.is_some_and(|s| s.display == style::Display::Contents) {
+        return flat;
+    }
+
     // Each element is a flex item, including inline and replaced elements.
     // Only consecutive text runs need an anonymous item for line layout.
     if matches!(
@@ -1032,6 +1037,10 @@ pub(crate) fn build_box(
                 None => return,
             };
             if cs.display_none {
+                return;
+            }
+            if cs.display == style::Display::Contents {
+                out.extend(grow_stack(|| build_children(doc, id, bx_ctx)));
                 return;
             }
             // <br>: a forced line break. Emit a LineBreak box (inline-level, no glyphs); inline
