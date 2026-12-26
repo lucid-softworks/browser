@@ -103,6 +103,7 @@ pub(crate) fn attach(ctx: &mut Ctx, video: &Value, id: NodeId, src: &str) -> Js<
         let record = get(ctx, &source)?;
         ctx.member_set(&record, "video", Null)?;
         readonly(ctx, &source, "readyState", Value::str("closed"))?;
+        ctx.member_set(&source, "duration", Num(f64::NAN))?;
         let list = ctx.member_get(&source, "sourceBuffers")?;
         ctx.member_set(&list, "length", Num(0.))?;
         queue(ctx, &source, "sourceclose")?;
@@ -215,7 +216,12 @@ fn source_method(ctx: &mut Ctx, source: Value, op: &str, args: &[Value]) -> Js {
                     return Err(invalid(ctx));
                 }
             }
-            shared.lock().unwrap().ended = true;
+            let end = {
+                let mut s = shared.lock().unwrap();
+                s.ended = true;
+                s.ranges.last().map_or(0., |r| r.1)
+            };
+            ctx.member_set(&source, "duration", Num(end))?;
             readonly(ctx, &source, "readyState", Value::str("ended"))?;
             queue(ctx, &source, "sourceended")?;
             Ok(Undefined)
@@ -334,6 +340,10 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
             };
             readonly(ctx, &b, "updating", Bool(false))?;
             if metadata {
+                let source = ctx.member_get(&info, "owner")?;
+                if number(ctx, &source, "duration")?.is_nan() {
+                    ctx.member_set(&source, "duration", Num(f64::INFINITY))?;
+                }
                 queue(ctx, video, "loadedmetadata")?;
             }
             if loaded {
@@ -345,6 +355,13 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
                 if !flag(ctx, video, "paused")? {
                     queue(ctx, video, "playing")?;
                 }
+            }
+            if !ok {
+                let source = ctx.member_get(&info, "owner")?;
+                shared.lock().unwrap().ended = true;
+                readonly(ctx, &source, "readyState", Value::str("ended"))?;
+                queue(ctx, &source, "sourceended")?;
+                queue(ctx, video, "error")?;
             }
             fire(ctx, &b, if ok { "update" } else { "error" })?;
             fire(ctx, &b, "updateend")?;
@@ -387,6 +404,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         }),
     );
     hidden(ctx, &ctor, "isTypeSupported", query)?;
+    readonly(ctx, &ctor, "canConstructInDedicatedWorker", Bool(false))?;
     hidden(ctx, &g, "MediaSource", ctor)?;
     methods(
         ctx,

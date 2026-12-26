@@ -36,6 +36,25 @@ fn word(b: &[u8]) -> Option<usize> {
     Some(u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize)
 }
 
+// MSE initialization segments must have empty sample tables. Check them
+// before the reader expands a constant-size stsz into individual samples.
+fn empty_tables(mut boxes: &[u8], path: &[[u8; 4]]) -> Option<()> {
+    while !boxes.is_empty() {
+        let n = word(boxes)?;
+        let payload = boxes.get(8..n)?;
+        let kind = &boxes[4..8];
+        if let Some((first, rest)) = path.split_first() {
+            if kind == first {
+                empty_tables(payload, rest)?;
+            }
+        } else if kind == b"stsz" && word(payload.get(8..)?)? != 0 {
+            return None;
+        }
+        boxes = &boxes[n..];
+    }
+    Some(())
+}
+
 // A trun can specify billions of samples without per-sample fields.
 // Bound the aggregate count before the demuxer expands default values.
 fn check_runs(mut b: &[u8], depth: u8, remaining: &mut usize) -> Option<()> {
@@ -72,6 +91,7 @@ pub(super) fn append(stream: &mut Stream, bytes: &[u8], offset: f64) -> Option<(
                 if stream.video.init.len() + n > 1024 * 1024 {
                     return None;
                 }
+                empty_tables(data, &[*b"trak", *b"mdia", *b"minf", *b"stbl"])?;
                 stream.video.init.extend_from_slice(&b[..n]);
                 let movie = re_mp4::Mp4::read_bytes(&stream.video.init).ok()?;
                 let track = movie.tracks().values().find(|t| {
@@ -102,7 +122,9 @@ pub(super) fn append(stream: &mut Stream, bytes: &[u8], offset: f64) -> Option<(
                 if scale == 0. || track.samples.is_empty() || config.len() > 65536 {
                     return None;
                 }
+                let mut available = data.len();
                 for sample in &track.samples {
+                    available = available.checked_sub(usize::try_from(sample.size).ok()?)?;
                     let range = sample.byte_range();
                     if range.start < file.len() - data.len()
                         || sample.size == 0
@@ -134,4 +156,29 @@ pub(super) fn append(stream: &mut Stream, bytes: &[u8], offset: f64) -> Option<(
         stream.rebuild_ranges();
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn incremental_boxes_and_discontinuous_timestamps() {
+        let mut s = Stream::default();
+        let bytes = include_bytes!("../../../../engine/tests/fixtures/red-blue-fragmented.mp4");
+        for part in bytes.chunks(7) {
+            append(&mut s, part, 10.).unwrap();
+        }
+        assert_eq!(s.ranges, [(10., 12.)]);
+        assert!(s.video.pending.is_empty());
+        let i = bytes.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        append(&mut s, &bytes[i..], 15.).unwrap();
+        assert_eq!(s.ranges, [(10., 12.), (15., 17.)]);
+    }
+    #[test]
+    fn invalid_sizes_and_default_sample_counts_are_bounded() {
+        let mut s = Stream::default();
+        assert!(append(&mut s, b"\0\0\0\x07moof", 0.).is_none());
+        assert!(check_runs(b"\0\0\0\x10trun\0\0\0\0\xff\xff\xff\xff", 1, &mut 10).is_none());
+        assert!(!room(&mut s, LIMIT + 1));
+    }
 }

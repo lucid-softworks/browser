@@ -47,23 +47,33 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     ));
                 }
                 let shared = stream(ctx, &video)?;
+                if matches!(key, "buffered" | "seekable" | "played") {
+                    let ranges = shared
+                        .map(|s| {
+                            let s = s.lock().unwrap();
+                            if key == "played" {
+                                s.played.clone()
+                            } else {
+                                s.ranges.clone()
+                            }
+                        })
+                        .unwrap_or_default();
+                    return time_ranges(ctx, ranges);
+                }
+                if key == "duration" && shared.is_some() {
+                    let record = get(ctx, &video)?;
+                    let source = ctx.member_get(&record, "owner")?;
+                    return ctx.member_get(&source, "duration");
+                }
                 let s = shared.as_ref().map(|s| s.lock().unwrap());
                 let empty = Stream::default();
                 let s = s.as_deref().unwrap_or(&empty);
                 let end = s.ranges.last().map_or(0., |r| r.1);
                 Ok(match key {
                     "currentTime" => Num(s.position),
-                    "buffered" | "seekable" => return time_ranges(ctx, s.ranges.clone()),
-                    "played" => return time_ranges(ctx, s.played.clone()),
                     "videoWidth" => Num(s.width as f64),
                     "videoHeight" => Num(s.height as f64),
-                    "duration" => Num(if s.ended {
-                        end
-                    } else if s.width > 0 {
-                        f64::INFINITY
-                    } else {
-                        f64::NAN
-                    }),
+                    "duration" => Num(f64::NAN),
                     "readyState" => Num(if !s.samples.is_empty() {
                         4.
                     } else if s.width > 0 {

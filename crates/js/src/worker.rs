@@ -256,7 +256,17 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             return false;
         }
         let href = js_str(cscope, &script_url);
-        if crate::eval_loop::remove_globals(cscope, &["window", "document", "webkitURL"]).is_err()
+        if crate::eval_loop::remove_globals(
+            cscope,
+            &[
+                "window",
+                "document",
+                "webkitURL",
+                "MediaSource",
+                "SourceBuffer",
+            ],
+        )
+        .is_err()
             || install_scope(cscope, &href).is_err()
             || crate::messaging::install(cscope, id, crate::messaging::Endpoint::Worker).is_err()
         {
