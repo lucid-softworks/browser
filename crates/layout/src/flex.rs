@@ -121,9 +121,20 @@ fn row_minimum(
         {
             // An atomic inline contributes its outer width even when it clips its label.
             width = width.max(intrinsic_width(child, styles, measurer) + m.left + m.right);
-        } else if matches!(child.content, BoxContent::Block)
-            && explicit_width(child, styles).is_none()
-        {
+        } else if matches!(child.content, BoxContent::Block) {
+            // A definite-width block contributes its outer width even when
+            // its flex-item wrapper has an automatic width and flex basis.
+            if let Some(w) = explicit_width(child, styles) {
+                let d = child.dimensions;
+                let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+                let outer = if box_sizing_of(child, styles) == style::BoxSizing::BorderBox {
+                    w.max(edges)
+                } else {
+                    w + edges
+                };
+                width = width.max(outer + m.left + m.right);
+                continue;
+            }
             let nested = row_minimum(child, styles, measurer);
             if nested > 0. {
                 let d = child.dimensions;
@@ -342,7 +353,8 @@ pub(crate) fn layout_flex_with_height(
         };
         let auto_min = if main_horizontal
             && ccs.min_width.is_none()
-            && (ccs.flex_basis.is_some()
+            && (ccs.display == style::Display::Block
+                || ccs.flex_basis.is_some()
                 || ccs.flex_basis_pct.is_some()
                 || (matches!(
                     ccs.display,
