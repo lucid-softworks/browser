@@ -7,6 +7,17 @@ fn truncate(ctx: &mut Ctx, el: &Value) -> Js {
     hidden(ctx, el, "__history", next.clone())?;
     Ok(next)
 }
+
+pub(super) fn begin_load(ctx: &mut Ctx, el: &Value) -> Js<f64> {
+    let generation = ctx
+        .member_get(el, "__frameLoadGeneration")?
+        .as_num_opt()
+        .unwrap_or_default()
+        + 1.;
+    hidden(ctx, el, "__frameLoadGeneration", Num(generation))?;
+    Ok(generation)
+}
+
 pub(super) fn load(ctx: &mut Ctx, el: &Value, nav: &str, sync: bool) -> Js<()> {
     if el.as_obj().is_none() {
         return Ok(());
@@ -39,12 +50,7 @@ pub(super) fn load(ctx: &mut Ctx, el: &Value, nav: &str, sync: bool) -> Js<()> {
     }
     hidden(ctx, el, "__frameLoadedKey", key.clone())?;
     hidden(ctx, el, "__cdocWrap", Undefined)?;
-    let generation = ctx
-        .member_get(el, "__frameLoadGeneration")?
-        .as_num_opt()
-        .unwrap_or_default()
-        + 1.;
-    hidden(ctx, el, "__frameLoadGeneration", Num(generation))?;
+    let generation = begin_load(ctx, el)?;
     if !flag(ctx, el, "__history")? {
         let empty = ctx.make_array(vec![]);
         hidden(ctx, el, "__history", empty)?;
@@ -65,8 +71,22 @@ pub(super) fn load(ctx: &mut Ctx, el: &Value, nav: &str, sync: bool) -> Js<()> {
         &[id, url.clone(), srcdoc.clone(), Value::str(nav)],
     )
     .is_ok_and(|v| v.boolean_value(ctx));
+    if finish_load(ctx, el, generation, ok, sync)? && ok && matches!(srcdoc, Null | Undefined) {
+        let _ = refresh(ctx, el, &url, generation);
+    }
+    Ok(())
+}
+
+/// Return false if a newer load superseded this one.
+pub(super) fn finish_load(
+    ctx: &mut Ctx,
+    el: &Value,
+    generation: f64,
+    ok: bool,
+    sync: bool,
+) -> Js<bool> {
     if number(ctx, el, "__frameLoadGeneration")? != generation {
-        return Ok(());
+        return Ok(false);
     }
     let timer = ctx.member_get(el, "__pendingLoadTimer")?;
     if !matches!(timer, Null | Undefined) {
@@ -91,11 +111,9 @@ pub(super) fn load(ctx: &mut Ctx, el: &Value, nav: &str, sync: bool) -> Js<()> {
         let timer = call(ctx, "setTimeout", &[task, Num(0.)])?;
         hidden(ctx, el, "__pendingLoadTimer", timer)?;
     }
-    if ok && matches!(srcdoc, Null | Undefined) {
-        let _ = refresh(ctx, el, &url, generation);
-    }
-    Ok(())
+    Ok(true)
 }
+
 fn refresh(ctx: &mut Ctx, el: &Value, url: &Value, generation: f64) -> Js<()> {
     let doc = frame_get(ctx, el, "document")?;
     if doc.as_obj().is_none() {
