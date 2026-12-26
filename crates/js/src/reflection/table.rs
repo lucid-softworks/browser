@@ -441,6 +441,7 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
             Attr("valueType", "valuetype", Text),
         ],
         "video" => &[
+            Attr("disablePictureInPicture", "disablepictureinpicture", Flag),
             Attr("src", "src", Url),
             Attr(
                 "crossOrigin",

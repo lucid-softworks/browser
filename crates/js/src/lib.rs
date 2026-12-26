@@ -87,6 +87,8 @@ struct MutationRec {
 /// Callbacks recover an Rc through host_state; RefCell permits DOM mutation on the session thread.
 struct HostState {
     // Only active links from the last author-sheet collection in this document.
+    pip_activation: Cell<bool>,
+    pip_sequence: Cell<u64>,
     linked_css: RefCell<LinkedCss>,
     clock_origin: Cell<std::time::Instant>,
     doc: SharedDoc,
@@ -276,6 +278,8 @@ impl HostState {
         cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     ) -> Rc<Self> {
         Rc::new(HostState {
+            pip_activation: Cell::new(false),
+            pip_sequence: Cell::new(0),
             linked_css: RefCell::default(),
             attribute_names: RefCell::new(HashMap::new()),
             template_pairs: RefCell::default(),

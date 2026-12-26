@@ -11,22 +11,59 @@ pub enum Command {
     Back,
     Forward,
     Reload,
-    Viewport { width: u32, height: u32, scale: f32 },
+    Viewport {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
     Appearance(bool),
     Active(bool),
-    Click { x: f32, y: f32 },
-    Mouse { kind: String, x: f32, y: f32 },
-    Move { x: f32, y: f32 },
-    Wheel { x: f32, y: f32, dy: f32 },
+    Click {
+        x: f32,
+        y: f32,
+    },
+    Mouse {
+        kind: String,
+        x: f32,
+        y: f32,
+    },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        dy: f32,
+    },
     Scroll(f32),
-    Key { key: String, code: String },
-    Tab { backward: bool },
+    Key {
+        key: String,
+        code: String,
+    },
+    Tab {
+        backward: bool,
+    },
     Text(String),
-    SelectionStart { x: f32, y: f32 },
-    SelectionExtend { x: f32, y: f32 },
+    SelectionStart {
+        x: f32,
+        y: f32,
+    },
+    SelectionExtend {
+        x: f32,
+        y: f32,
+    },
     ClearSelection,
     CopySelection,
-    Select { node_id: usize, index: usize },
+    Select {
+        node_id: usize,
+        index: usize,
+    },
+    PictureInPicture {
+        document_id: u64,
+        sequence: u64,
+        size: Option<(u32, u32)>,
+    },
     Eval(String),
     Close,
 }
@@ -53,6 +90,7 @@ pub struct Snapshot {
     // A fresh queue for each navigation isolates late completions from old JS sessions.
     pub requests: Arc<Mutex<VecDeque<Request>>>,
     pub frame: Option<Arc<Frame>>,
+    pub pip: Option<engine::PictureInPictureFrame>,
     pub url: String,
     pub title: String,
     pub loading: bool,
@@ -90,7 +128,10 @@ enum Message {
 }
 
 impl Worker {
-    pub fn spawn(repaint: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Self> {
+    pub fn spawn(
+        repaint: Arc<dyn Fn() + Send + Sync>,
+        picture_in_picture: bool,
+    ) -> std::io::Result<Self> {
         let interrupt = Arc::new(Mutex::new(None));
         let thread_interrupt = interrupt.clone();
         let (commands, receiver) = mpsc::sync_channel(256);
@@ -103,7 +144,7 @@ impl Worker {
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let tab = Tab::new(worker_mailbox.clone(), repaint.clone());
+                    let tab = Tab::new(worker_mailbox.clone(), repaint.clone(),picture_in_picture);
                     *thread_interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(tab.engine.interrupt_handle());
                     tab.run(receiver, &worker_shutdown);
                 }));
@@ -234,13 +275,20 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(mailbox: Arc<Mutex<Mailbox>>, repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
+    fn new(
+        mailbox: Arc<Mutex<Mailbox>>,
+        repaint: Arc<dyn Fn() + Send + Sync>,
+        picture_in_picture: bool,
+    ) -> Self {
         static FONT: std::sync::OnceLock<engine::SystemFont> = std::sync::OnceLock::new();
         let font = FONT.get_or_init(|| {
             engine::SystemFont::from_bytes(crate::platform::bundled_font().to_vec())
                 .expect("bundled desktop font must parse")
         });
-        let engine = engine::Engine::with_default_font(font.clone());
+        let mut engine = engine::Engine::with_default_font(font.clone());
+        if picture_in_picture {
+            engine.enable_picture_in_picture();
+        }
         engine.prepare_navigation();
         Self {
             engine,
@@ -280,6 +328,11 @@ impl Tab {
             let frame = self.engine.render_owned();
             Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
         }
+        self.snapshot.pip = if self.snapshot.loading {
+            None
+        } else {
+            self.engine.picture_in_picture_frame()
+        };
         self.snapshot.can_back = self.history.can_back();
         self.snapshot.can_forward = self.history.can_forward();
         self.snapshot.text_focus = self.engine.has_text_focus();
@@ -414,7 +467,7 @@ impl Tab {
         let mut pending = None;
         let mut last_tick = Instant::now();
         while !shutdown.load(Ordering::Relaxed) {
-            let delay = if self.active {
+            let delay = if self.active || self.snapshot.pip.is_some() {
                 Duration::from_millis(16)
             } else {
                 Duration::from_millis(250)
@@ -577,6 +630,14 @@ impl Tab {
                 false
             }
             Command::Select { node_id, index } => self.engine.set_select_index(node_id, index),
+            Command::PictureInPicture {
+                document_id,
+                sequence,
+                size,
+            } => {
+                document_id == self.snapshot.document_id
+                    && self.engine.update_picture_in_picture(sequence, size)
+            }
             Command::Eval(code) => {
                 let result = self.engine.console_eval(&code);
                 self.event(Event::Console {
@@ -621,7 +682,7 @@ mod tests {
             "function spin(n) { var i = 0; while (i < n) i++; return i; }
              for (var k = 0; k < 100; k++) spin(k); spin(Infinity);",
         ] {
-            let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+            let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
             assert!(worker.send(Command::Navigate("about:blank".into())));
             assert!(worker.synchronize(Duration::from_secs(15)));
             let mailbox = Arc::downgrade(&worker.mailbox);
@@ -660,7 +721,7 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", server.local_addr().unwrap());
-        let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -724,7 +785,7 @@ mod tests {
 
     #[test]
     fn engine_stays_off_ui_and_produces_owned_frames() {
-        let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
         assert!(worker.send(Command::Viewport {
             width: 320,
             height: 200,
@@ -755,7 +816,7 @@ mod tests {
 
     #[test]
     fn synchronization_publishes_prior_input_before_acknowledging() {
-        let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
         assert!(worker.send(Command::Navigate("about:blank".into())));
         assert!(worker.send(Command::Viewport {
             width: 250,
@@ -797,7 +858,7 @@ mod tests {
             .replace('\\', "/");
         let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
         let url = format!("file:///{}", absolute.trim_start_matches('/'));
-        let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         wait_for(&worker, |s| !s.loading && s.url == url);
         let mails = |command| {
@@ -848,7 +909,7 @@ mod tests {
             .replace('\\', "/");
         let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
         let url = format!("file:///{}", absolute.trim_start_matches('/'));
-        let worker = Worker::spawn(Arc::new(|| {})).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         wait_for(&worker, |s| !s.loading && s.url == url);
         assert!(worker.send(Command::Click { x: 30.0, y: 25.0 }));

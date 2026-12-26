@@ -29,6 +29,7 @@ pub(super) mod network;
 pub(super) mod nodes;
 pub(super) mod observers;
 pub(super) mod performance;
+pub(super) mod pip;
 pub(super) mod points;
 pub(super) mod ranges;
 pub(super) mod scroll;

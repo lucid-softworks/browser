@@ -107,6 +107,9 @@ pub struct Document {
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
     /// Explicit video play/pause requests, separate from content attributes.
     pub media_playing: Arc<IndexMap<NodeId, bool>>,
+    /// Native window support and the selected video for this document.
+    pub picture_in_picture_enabled: bool,
+    pub picture_in_picture: Option<(NodeId, u64)>,
     pages: Vec<Arc<Vec<Node>>>,
     len: usize,
 }

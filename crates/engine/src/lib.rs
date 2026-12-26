@@ -10,6 +10,7 @@ mod error_page;
 mod font;
 mod frames;
 mod media;
+pub use media::PictureInPictureFrame;
 mod svg;
 mod woff2;
 
@@ -247,6 +248,7 @@ pub struct Engine {
     canvas_bg: Option<(dom::NodeId, DecodedImage)>,
     navigation_css: Option<NavigationCss>,
     videos: media::Videos,
+    picture_in_picture_enabled: bool,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,
     frame_canvas_lists: Option<String>,
@@ -2849,6 +2851,88 @@ mod tests {
     }
 
     #[test]
+    fn video_picture_in_picture_lifecycle() {
+        let mut src = "data:video/mp4;base64,".to_owned();
+        append_base64(include_bytes!("../tests/fixtures/red-blue.mp4"), &mut src);
+        let path = std::env::temp_dir().join("browser_pip_clip.html");
+        std::fs::write(
+            &path,
+            format!(
+                r#"<body style="margin:0">
+        <button style="display:block;width:60px;height:60px">Open</button><video width="16" height="16" src="{src}"></video>
+        <script>
+        const v = document.querySelector("video"), log = [];
+        v.play();
+        v.addEventListener("enterpictureinpicture", e => log.push(e.pictureInPictureWindow.width));
+        v.addEventListener("leavepictureinpicture", () => log.push("leave"));
+        const button = document.querySelector("button"); button.onclick = () => v.requestPictureInPicture().then(w => {{
+          log.push(w instanceof PictureInPictureWindow && document.pictureInPictureElement === v);
+          w.addEventListener("resize", () => log.push(w.height));
+        }}, e => log.push(e.name));
+        </script>"#
+            ),
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        e.enable_picture_in_picture();
+        e.set_viewport(80, 80, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        std::fs::remove_file(path).unwrap();
+        e.render();
+        assert_eq!(e.console_eval("document.pictureInPictureEnabled"), "true");
+        e.console_eval("button.click()");
+        assert_eq!(e.console_eval("log.join()"), "NotAllowedError");
+        e.render();
+        assert!(e.dispatch_click(15., 15.));
+        e.render();
+        let frame = e.picture_in_picture_frame().unwrap();
+        assert!(frame.pixels().2[0] > 245);
+        assert!(e.advance_videos(Instant::now() + std::time::Duration::from_secs(2)));
+        let blue = e.picture_in_picture_frame().unwrap();
+        assert!(!frame.same_image(&blue));
+        assert!(blue.pixels().2[2] > 245);
+        assert_eq!(frame.pixels().0, 16);
+        assert_eq!(
+            e.console_eval("document.pictureInPictureElement === null"),
+            "true"
+        );
+        assert!(e.update_picture_in_picture(frame.sequence, Some((320, 180))));
+        assert_eq!(e.console_eval("log.join()"), "NotAllowedError,320,true");
+        assert!(e.update_picture_in_picture(frame.sequence, Some((400, 225))));
+        e.console_eval("document.exitPictureInPicture()");
+        assert_eq!(
+            e.console_eval("log.join()"),
+            "NotAllowedError,320,true,225,leave"
+        );
+        assert!(e.picture_in_picture_frame().is_none());
+        e.render();
+        assert!(e.dispatch_click(15., 15.));
+        e.render();
+        let next = e.picture_in_picture_frame().unwrap();
+        assert!(!e.update_picture_in_picture(frame.sequence, None));
+        assert!(e.update_picture_in_picture(next.sequence, Some((320, 180))));
+        assert!(e.update_picture_in_picture(next.sequence, None));
+        assert_eq!(
+            e.console_eval("document.pictureInPictureElement === null"),
+            "true"
+        );
+        assert!(e.picture_in_picture_frame().is_none());
+
+        for setup in [
+            "v.disablePictureInPicture = true",
+            "v.disablePictureInPicture = false; v.src = 'data:video/mp4,broken'",
+        ] {
+            e.console_eval("log.length = 0");
+            e.console_eval(setup);
+            e.render();
+            assert!(e.dispatch_click(15., 15.));
+            e.render();
+            assert!(e.picture_in_picture_frame().is_none());
+            assert_eq!(e.console_eval("log.join()"), "InvalidStateError", "{setup}");
+        }
+    }
+
+    #[test]
     fn video_mp4_capability_and_timed_frames() {
         // Two 16x16 solid frames (red, blue), one second each, AVC baseline, no audio.
         let mut src = "data:video/mp4;base64,".to_owned();
@@ -2870,6 +2954,10 @@ mod tests {
             "browser_mp4_clip.html",
             80,
             80,
+        );
+        assert_eq!(
+            e.console_eval("'pictureInPictureEnabled' in document"),
+            "false"
         );
         let (r, g, b) = px_at(&e, 15, 15);
         assert!(r > 245 && g < 10 && b < 10, "{r} {g} {b}");

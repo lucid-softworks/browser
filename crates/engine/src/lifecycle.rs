@@ -100,6 +100,7 @@ impl Engine {
             canvas_bg: None,
             navigation_css: None,
             videos: media::Videos::default(),
+            picture_in_picture_enabled: false,
             frame_renderers: HashMap::new(),
             frame_snapshots: None,
             frame_canvas_lists: None,
@@ -394,7 +395,7 @@ impl Engine {
                     .split(';')
                     .next()
                     .is_some_and(|t| t.trim() == "text/plain");
-                let final_doc = if plain {
+                let mut final_doc = if plain {
                     plain_text_document(parser.bytes())
                 } else if is_image {
                     html::parse(&image_viewer_html(&meta.final_url))
@@ -480,6 +481,16 @@ impl Engine {
                     };
                     // Start a persistent JS runtime: runs classic scripts + ES modules and stays
                     // alive so event handlers/timers keep working. Returns the initial snapshot.
+                    final_doc.picture_in_picture_enabled = self.picture_in_picture_enabled
+                        && !meta.headers.iter().any(|(name, value)| {
+                            name == "permissions-policy"
+                                && value.split(',').any(|directive| {
+                                    directive.split_once('=').is_some_and(|(key, list)| {
+                                        key.trim() == "picture-in-picture"
+                                            && !matches!(list.trim(), "*" | "(self)")
+                                    })
+                                })
+                        });
                     let (session, mut snapshot, sess_console) = start_session(
                         final_doc,
                         &meta.final_url,

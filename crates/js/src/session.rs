@@ -594,6 +594,15 @@ impl Session {
         })
     }
 
+    /// The desktop window reported its content size, or closed.
+    pub fn update_picture_in_picture(
+        &self,
+        sequence: u64,
+        size: Option<(u32, u32)>,
+    ) -> (dom::Document, Vec<String>) {
+        self.interact(move |ctx| environment::pip::update(ctx, sequence, size))
+    }
+
     fn interact(
         &self,
         operation: impl FnOnce(&mut Ctx) -> Result<Value, Value> + Send + 'static,
@@ -1042,6 +1051,7 @@ pub(crate) fn session_thread_main(
             } => {
                 let scope = engine.ctx();
                 let mut results = vec![run_operation(scope, |ctx| {
+                    host_state(ctx).pip_activation.set(kind == "click");
                     let props = object(
                         ctx,
                         &[
@@ -1057,6 +1067,7 @@ pub(crate) fn session_thread_main(
                         &[Num(node_id as f64), name, props],
                     )
                 })];
+                host_state(scope).pip_activation.set(false);
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console));
@@ -1075,6 +1086,7 @@ pub(crate) fn session_thread_main(
                 let mut results = Vec::new();
                 let mut allowed = true;
                 let mut leave_page = false;
+                host_state(scope).pip_activation.set(key != "Escape");
                 for phase in ["keydown", "keypress", "default", "keyup"] {
                     let result = run_operation(scope, |ctx| {
                         let key = js_str(ctx, &key);
@@ -1096,6 +1108,7 @@ pub(crate) fn session_thread_main(
                     allowed = result.value.as_deref() == Some("true");
                     results.push(result);
                 }
+                host_state(scope).pip_activation.set(false);
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console, leave_page));

@@ -254,6 +254,70 @@ fn rgb(frame: Frame, full: bool, hd: bool) -> Option<DecodedImage> {
     Some(DecodedImage { rgba, w, h })
 }
 
+/// A decoded frame shared with the native window without copying page pixels.
+#[derive(Clone)]
+pub struct PictureInPictureFrame {
+    pub sequence: u64,
+    image: Arc<DecodedImage>,
+}
+
+impl PictureInPictureFrame {
+    pub fn pixels(&self) -> (u32, u32, &[u8]) {
+        (self.image.w, self.image.h, &self.image.rgba)
+    }
+    pub fn same_image(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.image, &other.image)
+    }
+}
+
+impl super::Engine {
+    /// Opt in before navigation only when the host can create a floating window.
+    pub fn enable_picture_in_picture(&mut self) {
+        self.picture_in_picture_enabled = true;
+    }
+
+    fn presentation(&self) -> Option<(NodeId, u64)> {
+        match &self.state {
+            super::LoadState::Loaded { doc: Some(doc), .. } => doc.picture_in_picture,
+            _ => None,
+        }
+    }
+
+    /// Called after rendering, when the player list reflects source changes and removals.
+    pub fn picture_in_picture_frame(&mut self) -> Option<PictureInPictureFrame> {
+        let (id, sequence) = self.presentation()?;
+        if let super::LoadState::Loaded { doc: Some(doc), .. } = &self.state {
+            if matches!(&doc.get(id).data,NodeData::Element(el) if el.attrs.contains_key("disablepictureinpicture"))
+            {
+                self.update_picture_in_picture(sequence, None);
+                return None;
+            }
+        }
+        let image = self
+            .videos
+            .frames()
+            .find(|(node, _)| *node == id)
+            .map(|(_, image)| image.clone());
+        if image.is_none() {
+            self.update_picture_in_picture(sequence, None);
+        }
+        image.map(|image| PictureInPictureFrame { sequence, image })
+    }
+
+    pub fn update_picture_in_picture(&mut self, sequence: u64, size: Option<(u32, u32)>) -> bool {
+        if self.presentation().map(|(_, s)| s) != Some(sequence) {
+            return false;
+        }
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let _host = self.js_context.enter();
+        let (doc, console) = session.update_picture_in_picture(sequence, size);
+        self.adopt_session_result(doc, console);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

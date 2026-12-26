@@ -12,6 +12,7 @@ use crate::worker::{Command, Event, Snapshot, Worker};
 
 mod chrome;
 mod network;
+mod pip;
 
 struct Tab {
     id: u64,
@@ -20,6 +21,7 @@ struct Tab {
     worker: Option<Worker>,
     snapshot: Snapshot,
     pixels: Pixels,
+    pip: Option<pip::Presentation>,
     last_frame: u64,
     network: network::Panel,
     console: Vec<String>,
@@ -122,16 +124,16 @@ impl Browser {
         self.reveal_tab(tx);
     }
     fn add_tab(&mut self, url: String) {
-        let worker = self
-            .waker
-            .clone()
-            .and_then(|wake| match Worker::spawn(wake) {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    self.status = Some(format!("Could not open tab: {error}"));
-                    None
-                }
-            });
+        let worker =
+            self.waker
+                .clone()
+                .and_then(|wake| match Worker::spawn(wake, !rune::is_headless()) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        self.status = Some(format!("Could not open tab: {error}"));
+                        None
+                    }
+                });
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.push(Tab {
@@ -141,6 +143,7 @@ impl Browser {
             worker,
             snapshot: Snapshot::default(),
             pixels: Pixels::default(),
+            pip: None,
             last_frame: 0,
             network: Default::default(),
             console: Vec::new(),
@@ -276,6 +279,7 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
             tab.snapshot = snapshot;
             changed = true;
         }
+        pip::sync(tab, state.waker.as_ref());
         changed |= tab.network.drain(&tab.snapshot);
         for event in events {
             match event {
