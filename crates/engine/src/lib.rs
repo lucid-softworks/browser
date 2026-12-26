@@ -2930,6 +2930,101 @@ mod tests {
     }
 
     #[test]
+    fn media_source_type_support() {
+        let mut e = load_rendered("<video></video>", "browser_mse_types.html", 80, 80);
+        assert_eq!(
+            e.console_eval(
+                r#"[
+            'video/mp4','video/mp4; codecs="avc1.42E01E"','video/mp4; codecs="avc1.64002A"',
+            'video','video/webm','video/mp4; codecs="av01.0.05M.08"',
+            'video/mp4; codecs="avc1.640033"', 'video/mp4; codecs="avc1.420000"',
+            'video/mp4; codecs="avc1.42001e,mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"'
+        ].map(t=>+MediaSource.isTypeSupported(t)).join('')"#
+            ),
+            "1110000000"
+        );
+    }
+
+    #[test]
+    fn media_source_streams_fragments_before_end_of_stream() {
+        // Remuxed red-blue.mp4 using -c copy -movflags empty_moov+default_base_moof+frag_every_frame.
+        let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let fragments: Vec<_> = bytes
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, b)| (b == b"moof").then(|| i - 4))
+            .collect();
+        let mut e = load_rendered(
+            &format!(
+                r#"<body style="margin:0"><video style="display:block" width="32" height="32"></video>
+        <script>
+        var v=document.querySelector('video'), m=new MediaSource(), log=[], b;
+        var data=new Uint8Array({bytes:?}), url=URL.createObjectURL(m);
+        v.src=url;
+        m.addEventListener('sourceopen',()=>{{
+            log.push('open');
+            URL.revokeObjectURL(url);
+            b=m.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            b.onerror=()=>log.push('error');
+            b.onupdateend=()=>log.push('end');
+            b.appendBuffer(data.subarray(0,{init}));
+            log.push(b.updating);
+            v.play();
+        }});
+        </script>"#,
+                init = fragments[0]
+            ),
+            "browser_mse_fragments.html",
+            80,
+            80,
+        );
+        let pump = |e: &mut Engine| {
+            for _ in 0..6 {
+                e.tick();
+                e.render();
+            }
+        };
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("log.join()"),
+            "open,true,end",
+            "{:?}",
+            e.console_lines()
+        );
+        assert_eq!(
+            e.console_eval("v.videoWidth + ',' + b.buffered.length"),
+            "16,0"
+        );
+        e.console_eval(&format!(
+            "b.appendBuffer(data.subarray({},{}))",
+            fragments[0], fragments[1]
+        ));
+        pump(&mut e);
+        assert_eq!(e.console_eval("b.buffered.end(0)"), "1");
+        assert!(px_at(&e, 15, 15).0 > 245);
+        let now = Instant::now();
+        e.advance_videos(now + std::time::Duration::from_secs(3));
+        assert_eq!(e.console_eval("v.currentTime"), "1");
+        e.console_eval(&format!(
+            "b.appendBuffer(data.slice({}).buffer)",
+            fragments[1]
+        ));
+        pump(&mut e);
+        e.advance_videos(now + std::time::Duration::from_millis(3200));
+        e.render();
+        assert_eq!(
+            e.console_eval("v.buffered.end(0) + ',' + m.readyState"),
+            "2,open"
+        );
+        assert!(px_at(&e, 15, 15).2 > 245);
+        assert_eq!(e.console_eval("m.endOfStream(); m.readyState"), "ended");
+        assert_eq!(
+            e.console_eval("v.removeAttribute('src'); m.readyState"),
+            "closed"
+        );
+    }
+
+    #[test]
     fn video_mp4_capability_and_timed_frames() {
         // Two 16x16 solid frames (red, blue), one second each, AVC baseline, no audio.
         let mut src = "data:video/mp4;base64,".to_owned();

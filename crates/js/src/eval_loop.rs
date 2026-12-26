@@ -61,6 +61,7 @@ pub(crate) fn prepare_environment(scope: &mut Ctx, url: &str) -> Result<(), &'st
     environment::body::install(scope).map_err(|_| "fetch bodies")?;
     environment::cache::install(scope).map_err(|_| "CacheStorage")?;
     environment::media::install(scope).map_err(|_| "media")?;
+    environment::mse::install(scope).map_err(|_| "MediaSource")?;
     environment::network::install(scope).map_err(|_| "network")?;
     environment::service::install(scope).map_err(|_| "service workers")?;
     environment::cookies::install(scope).map_err(|_| "cookie store")?;

@@ -1,1 +1,420 @@
+//! Window MediaSource bindings. Realm roots keep object URLs alive until
+//! revocation. A separate weak association owns each active attachment.
+use super::*;
+use collections::root;
+use dom::{stream::Stream, NodeId};
+use std::sync::{Arc, Mutex};
 mod segments;
+mod video;
+
+type Shared = Arc<Mutex<Stream>>;
+
+fn supported(mime: &str) -> bool {
+    elements::mp4(mime)
+}
+fn room(stream: &mut Stream, len: usize, audio: bool) -> bool {
+    !audio && segments::room(stream, len)
+}
+fn append(stream: &mut Stream, bytes: &[u8], offset: f64, audio: bool) -> Option<()> {
+    if audio {
+        return None;
+    }
+    segments::append(stream, bytes, offset)
+}
+
+fn get(ctx: &mut Ctx, key: &Value) -> Js {
+    ctx.invoke(
+        root(ctx, "collections.get"),
+        root(ctx, "mse.records"),
+        std::slice::from_ref(key),
+    )
+}
+fn set(ctx: &mut Ctx, key: &Value, record: Value) -> Js<()> {
+    ctx.invoke(
+        root(ctx, "collections.set"),
+        root(ctx, "mse.records"),
+        &[key.clone(), record],
+    )?;
+    Ok(())
+}
+fn invalid(ctx: &mut Ctx) -> Value {
+    exception(ctx, "InvalidStateError", "Media source is not available")
+}
+fn fire(ctx: &mut Ctx, obj: &Value, kind: &str) -> Js<()> {
+    let ev = event(ctx, "Event", kind, &[])?;
+    invoke(ctx, obj, "dispatchEvent", &[ev])?;
+    Ok(())
+}
+fn queue(ctx: &mut Ctx, obj: &Value, kind: &'static str) -> Js<()> {
+    let task = ctx.new_native_fn(
+        "",
+        0,
+        Rc::new(move |ctx, obj, _| {
+            fire(ctx, &obj, kind)?;
+            Ok(Undefined)
+        }),
+    );
+    schedule(ctx, task, std::slice::from_ref(obj))
+}
+pub(crate) fn url(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
+    let Some(urls) = ctx.realm_value_for_host(&ctx.global_this(), "mse.urls") else {
+        return Ok(None);
+    };
+    let record = get(ctx, obj)?;
+    if matches!(record, Undefined) || !flag(ctx, &record, "source")? {
+        return Ok(None);
+    }
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| invalid(ctx))?;
+    let location = global(ctx, "location")?;
+    let origin = field(ctx, &location, "origin")?;
+    let key = format!("blob:{origin}/{:032x}", u128::from_be_bytes(bytes));
+    ctx.member_set(&urls, &key, obj.clone())?;
+    Ok(Some(Value::from_string(key)))
+}
+pub(crate) fn revoke(ctx: &mut Ctx, args: &[Value]) -> Js {
+    let key = ctx.coerce_string(arg(args, 0))?;
+    if let Some(urls) = ctx.realm_value_for_host(&ctx.global_this(), "mse.urls") {
+        collections::reflect(ctx, "deleteProperty", &[urls, Value::str(&*key)])?;
+    }
+    Ok(Undefined)
+}
+
+fn stream(ctx: &mut Ctx, video: &Value) -> Js<Option<Shared>> {
+    let raw = ctx.member_get(video, "__node")?;
+    let Some(id) = wrappers::node_id(ctx, &raw) else {
+        return Ok(None);
+    };
+    Ok(host_state(ctx).doc.borrow().media_streams.get(&id).cloned())
+}
+pub(crate) fn attach(ctx: &mut Ctx, video: &Value, id: NodeId, src: &str) -> Js<()> {
+    let state = host_state(ctx);
+    if !matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="video") {
+        return Ok(());
+    }
+    let Some(urls) = ctx.realm_value_for_host(&ctx.global_this(), "mse.urls") else {
+        return Ok(());
+    };
+    let old = get(ctx, video)?;
+    if !matches!(old, Undefined) {
+        let source = ctx.member_get(&old, "owner")?;
+        set(ctx, video, Undefined)?;
+        Arc::make_mut(&mut state.doc.borrow_mut().media_streams).shift_remove(&id);
+        let record = get(ctx, &source)?;
+        ctx.member_set(&record, "video", Null)?;
+        readonly(ctx, &source, "readyState", Value::str("closed"))?;
+        let list = ctx.member_get(&source, "sourceBuffers")?;
+        ctx.member_set(&list, "length", Num(0.))?;
+        queue(ctx, &source, "sourceclose")?;
+    }
+    if !src.starts_with("blob:") {
+        return Ok(());
+    }
+    let source = ctx.member_get(&urls, src)?;
+    if matches!(source, Undefined) {
+        return Ok(());
+    }
+    let record = get(ctx, &source)?;
+    if flag(ctx, &record, "video")? {
+        return Ok(());
+    }
+    ctx.member_set(&record, "video", video.clone())?;
+    let attached = object(ctx, &[("owner", source.clone())])?;
+    set(ctx, video, attached)?;
+    Arc::make_mut(&mut state.doc.borrow_mut().media_streams).insert(id, Shared::default());
+    let task = ctx.new_native_fn(
+        "",
+        0,
+        Rc::new(|ctx, source, args| {
+            let record = get(ctx, &source)?;
+            let video = ctx.member_get(&record, "video")?;
+            if ctx.values_strict_equal(&video, arg(args, 0))
+                && &*field(ctx, &source, "readyState")? == "closed"
+            {
+                readonly(ctx, &source, "readyState", Value::str("open"))?;
+                fire(ctx, &source, "sourceopen")?;
+            }
+            Ok(Undefined)
+        }),
+    );
+    schedule(ctx, task, &[source, video.clone()])
+}
+
+fn source_method(ctx: &mut Ctx, source: Value, op: &str, args: &[Value]) -> Js {
+    let record = get(ctx, &source)?;
+    if matches!(record, Undefined) || !flag(ctx, &record, "source")? {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
+    let video = ctx.member_get(&record, "video")?;
+    if !video.boolean_value(ctx) {
+        return Err(invalid(ctx));
+    }
+    let shared = stream(ctx, &video)?.ok_or_else(|| invalid(ctx))?;
+    let list = ctx.member_get(&source, "sourceBuffers")?;
+    let buffers = items(ctx, &list)?;
+    match op {
+        "addSourceBuffer" => {
+            let mime = ctx.coerce_string(arg(args, 0))?;
+            if mime.is_empty() {
+                return Err(ctx.make_error("TypeError", "Empty media type"));
+            }
+            if !supported(&mime) {
+                return Err(exception(
+                    ctx,
+                    "NotSupportedError",
+                    "Unsupported media type",
+                ));
+            }
+            if &*field(ctx, &source, "readyState")? != "open" {
+                return Err(invalid(ctx));
+            }
+            let audio = mime.trim().to_ascii_lowercase().starts_with("audio/");
+            for b in buffers {
+                let info = get(ctx, &b)?;
+                if flag(ctx, &info, "audio")? == audio {
+                    return Err(exception(ctx, "QuotaExceededError", "Track already exists"));
+                }
+            }
+            let b = instance(ctx, "SourceBuffer")?;
+            events::handlers::init_listeners(ctx, &b)?;
+            let info = object(
+                ctx,
+                &[
+                    ("owner", source),
+                    ("audio", Bool(audio)),
+                    ("serial", Num(0.)),
+                ],
+            )?;
+            set(ctx, &b, info)?;
+            readonly(ctx, &b, "updating", Bool(false))?;
+            ctx.member_set(&b, "timestampOffset", Num(0.))?;
+            ctx.member_set(&b, "mode", Value::str("segments"))?;
+            invoke(ctx, &list, "push", std::slice::from_ref(&b))?;
+            Ok(b)
+        }
+        "removeSourceBuffer" => {
+            let b = arg(args, 0);
+            let Some(index) = buffers.iter().position(|v| ctx.values_strict_equal(v, b)) else {
+                return Err(exception(ctx, "NotFoundError", "Unknown SourceBuffer"));
+            };
+            invoke(ctx, &list, "splice", &[Num(index as f64), Num(1.)])?;
+            set(ctx, b, Undefined)?;
+            let mut s = shared.lock().unwrap();
+            s.video = Default::default();
+            s.samples.clear();
+            s.ranges.clear();
+            s.generation += 1;
+            Ok(Undefined)
+        }
+        _ => {
+            if &*field(ctx, &source, "readyState")? != "open" {
+                return Err(invalid(ctx));
+            }
+            for b in buffers {
+                if flag(ctx, &b, "updating")? {
+                    return Err(invalid(ctx));
+                }
+            }
+            shared.lock().unwrap().ended = true;
+            readonly(ctx, &source, "readyState", Value::str("ended"))?;
+            queue(ctx, &source, "sourceended")?;
+            Ok(Undefined)
+        }
+    }
+}
+fn attached(ctx: &mut Ctx, b: &Value) -> Js<(Value, Value, Shared)> {
+    let info = get(ctx, b)?;
+    if matches!(info, Undefined) {
+        return Err(invalid(ctx));
+    }
+    let source = ctx.member_get(&info, "owner")?;
+    if matches!(source, Undefined) {
+        return Err(invalid(ctx));
+    }
+    let record = get(ctx, &source)?;
+    let video = ctx.member_get(&record, "video")?;
+    if !video.boolean_value(ctx) {
+        return Err(invalid(ctx));
+    }
+    let list = ctx.member_get(&source, "sourceBuffers")?;
+    if !items(ctx, &list)?
+        .iter()
+        .any(|v| ctx.values_strict_equal(v, b))
+    {
+        return Err(invalid(ctx));
+    }
+    let shared = stream(ctx, &video)?.ok_or_else(|| invalid(ctx))?;
+    Ok((info, video, shared))
+}
+fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
+    let (info, video, shared) = attached(ctx, &b)?;
+    let audio = flag(ctx, &info, "audio")?;
+    let serial = number(ctx, &info, "serial")? + 1.;
+    let updating = flag(ctx, &b, "updating")?;
+    if op == "abort" {
+        ctx.member_set(&info, "serial", Num(serial))?;
+        shared.lock().unwrap().video.pending.clear();
+        if updating {
+            readonly(ctx, &b, "updating", Bool(false))?;
+            queue(ctx, &b, "abort")?;
+            queue(ctx, &b, "updateend")?;
+        }
+        return Ok(Undefined);
+    }
+    if updating || shared.lock().unwrap().failed {
+        return Err(invalid(ctx));
+    }
+    let source = ctx.member_get(&info, "owner")?;
+    let offset = number(ctx, &b, "timestampOffset")?;
+    if !offset.is_finite() {
+        return Err(ctx.make_error("TypeError", "Invalid timestamp offset"));
+    }
+    let mut removal = None;
+    let bytes = if op == "remove" {
+        let start = ctx.coerce_number(arg(args, 0))?;
+        let end = ctx.coerce_number(arg(args, 1))?;
+        if !start.is_finite() || start < 0. || end.is_nan() || end <= start {
+            return Err(ctx.make_error("TypeError", "Invalid time range"));
+        }
+        removal = Some((start, end));
+        Vec::new()
+    } else {
+        let bytes = encoding::bytes(ctx, arg(args, 0))?;
+        if !room(&mut shared.lock().unwrap(), bytes.len(), audio) {
+            return Err(exception(ctx, "QuotaExceededError", "SourceBuffer is full"));
+        }
+        bytes
+    };
+    if shared.lock().unwrap().ended {
+        shared.lock().unwrap().ended = false;
+        readonly(ctx, &source, "readyState", Value::str("open"))?;
+        queue(ctx, &source, "sourceopen")?;
+    }
+    ctx.member_set(&info, "serial", Num(serial))?;
+    readonly(ctx, &b, "updating", Bool(true))?;
+    let payload = std::cell::RefCell::new(bytes);
+    let task = ctx.new_native_fn(
+        "",
+        0,
+        Rc::new(move |ctx, b, args| {
+            let bytes = payload.take();
+            let Ok((info, _, shared)) = attached(ctx, &b) else {
+                return Ok(Undefined);
+            };
+            if number(ctx, &info, "serial")? != serial {
+                return Ok(Undefined);
+            }
+            fire(ctx, &b, "updatestart")?;
+            if number(ctx, &info, "serial")? != serial || attached(ctx, &b).is_err() {
+                return Ok(Undefined);
+            }
+            let video = arg(args, 0);
+            let (ok, metadata, loaded) = {
+                let mut s = shared.lock().unwrap();
+                let empty = s.samples.is_empty();
+                let initial = s.width == 0;
+                let ok = if let Some((start, end)) = removal {
+                    s.samples.retain(|f| f.pts < start || f.pts >= end);
+                    s.rebuild_ranges();
+                    s.generation += 1;
+                    true
+                } else {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        append(&mut s, &bytes, offset, audio)
+                    }))
+                    .ok()
+                    .flatten()
+                    .is_some()
+                };
+                if !ok {
+                    s.video.pending.clear();
+                    s.failed = true;
+                }
+                (ok, initial && s.width > 0, empty && !s.samples.is_empty())
+            };
+            readonly(ctx, &b, "updating", Bool(false))?;
+            if metadata {
+                queue(ctx, video, "loadedmetadata")?;
+            }
+            if loaded {
+                queue(ctx, video, "loadeddata")?;
+                queue(ctx, video, "canplay")?;
+                if flag(ctx, video, "autoplay")? {
+                    invoke(ctx, video, "play", &[])?;
+                }
+                if !flag(ctx, video, "paused")? {
+                    queue(ctx, video, "playing")?;
+                }
+            }
+            fire(ctx, &b, if ok { "update" } else { "error" })?;
+            fire(ctx, &b, "updateend")?;
+            Ok(Undefined)
+        }),
+    );
+    schedule(ctx, task, &[b, video])?;
+    Ok(Undefined)
+}
+
+pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    let g = ctx.global_this();
+    let weak = global(ctx, "WeakMap")?;
+    let records = ctx.construct_value(weak, &[])?;
+    ctx.set_realm_value_for_host(&g, "mse.records", records);
+    let urls = ctx.new_object_with_proto(&Null);
+    ctx.set_realm_value_for_host(&g, "mse.urls", urls);
+    let ctor = constructor(ctx, "MediaSource", 0, |ctx, obj, _| {
+        events::handlers::init_listeners(ctx, obj)?;
+        let record = object(ctx, &[("source", Bool(true)), ("video", Null)])?;
+        set(ctx, obj, record)?;
+        let list = ctx.make_array(vec![]);
+        readonly(ctx, obj, "sourceBuffers", list.clone())?;
+        readonly(ctx, obj, "activeSourceBuffers", list)?;
+        readonly(ctx, obj, "readyState", Value::str("closed"))?;
+        ctx.member_set(obj, "duration", Num(f64::NAN))?;
+        Ok(Undefined)
+    })?;
+    let p = ctx.member_get(&ctor, "prototype")?;
+    let parent = prototype(ctx, "EventTarget")?;
+    collections::reflect(ctx, "setPrototypeOf", &[p.clone(), parent])?;
+    let query = ctx.new_native_fn(
+        "isTypeSupported",
+        1,
+        Rc::new(|ctx, _, args| {
+            if args.is_empty() {
+                return Err(ctx.make_error("TypeError", "Missing media type"));
+            }
+            Ok(Bool(supported(&ctx.coerce_string(&args[0])?)))
+        }),
+    );
+    hidden(ctx, &ctor, "isTypeSupported", query)?;
+    hidden(ctx, &g, "MediaSource", ctor)?;
+    methods(
+        ctx,
+        &p,
+        &[
+            ("addSourceBuffer", 1),
+            ("removeSourceBuffer", 1),
+            ("endOfStream", 0),
+        ],
+        source_method,
+    )?;
+    wrappers::Interfaces::new(ctx)?.install(ctx, "SourceBuffer", Some("EventTarget"), true)?;
+    let p = prototype(ctx, "SourceBuffer")?;
+    methods(
+        ctx,
+        &p,
+        &[("appendBuffer", 1), ("abort", 0), ("remove", 2)],
+        buffer_method,
+    )?;
+    let get = ctx.new_native_fn(
+        "get buffered",
+        0,
+        Rc::new(|ctx, b, _| {
+            let (_, _, shared) = attached(ctx, &b)?;
+            let ranges = shared.lock().unwrap().ranges.clone();
+            video::time_ranges(ctx, ranges)
+        }),
+    );
+    ctx.define_accessor_value(&p, "buffered", Some(get), None, true);
+    video::install(ctx)
+}

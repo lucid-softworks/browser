@@ -172,7 +172,7 @@ fn click(ctx: &mut Ctx, el: &Value) -> Js {
     }
     Ok(Undefined)
 }
-fn mp4(value: &str) -> bool {
+pub(super) fn mp4(value: &str) -> bool {
     let mime = value.trim().to_ascii_lowercase();
     if mime == "video/mp4" {
         return true;
@@ -197,7 +197,8 @@ fn mp4(value: &str) -> bool {
     id.len() == 6
         && id.bytes().all(|b| b.is_ascii_hexdigit())
         && matches!(&id[..2], "42" | "4d" | "64")
-        && u8::from_str_radix(&id[4..], 16).is_ok_and(|v| v <= 42)
+        && u8::from_str_radix(&id[4..], 16)
+            .is_ok_and(|v| matches!(v, 9..=13 | 20..=22 | 30..=32 | 40..=42))
 }
 fn media(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
     let video = tag(ctx, el) == "video";

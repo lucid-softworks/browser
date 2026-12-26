@@ -240,6 +240,9 @@ pub(super) fn install_attributes(
                     key
                 };
                 style_query::set_dom_attribute(&state, id, key, decode_lumen_string(&value));
+                if name == "src" {
+                    environment::mse::attach(ctx, &obj, id, &value)?;
+                }
                 if matches!(name.as_str(), "id" | "name") {
                     call_global_fn(ctx, "__documentNamedInvalidate", &[]);
                 }

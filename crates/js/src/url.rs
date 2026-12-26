@@ -428,6 +428,9 @@ fn set(ctx: &mut Ctx, obj: Value, field: &str, v: &Value) -> Js {
 }
 fn blob(ctx: &mut Ctx, args: &[Value]) -> Js {
     if let Some(obj) = args.first().filter(|v| v.as_obj().is_some()) {
+        if let Some(url) = environment::mse::url(ctx, obj)? {
+            return Ok(url);
+        }
         let bytes = ctx.member_get(obj, "__blobBytes")?;
         if bytes.as_obj().is_some() {
             let data = if let Some(bytes) = ctx.typed_array_bytes(&bytes) {
@@ -540,7 +543,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             1,
             Rc::new(move |ctx, _, args| match key {
                 "createObjectURL" => blob(ctx, args),
-                "revokeObjectURL" => Ok(Undefined),
+                "revokeObjectURL" => environment::mse::revoke(ctx, args),
                 _ => parse_static(ctx, key, args),
             }),
         );
