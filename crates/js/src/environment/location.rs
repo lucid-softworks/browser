@@ -16,6 +16,14 @@ fn main_location(ctx: &Ctx) -> Rc<Location> {
     ctx.realm_resource_for_host(&ctx.global_this())
         .expect("window location")
 }
+pub(crate) fn origin(ctx: &Ctx) -> String {
+    main_location(ctx)
+        .current
+        .borrow()
+        .as_ref()
+        .map_or_else(|| "null".into(), Url::origin)
+}
+
 fn emit(ctx: &mut Ctx, class: &str, kind: &str, dict: Value) -> Js {
     let ctor = global(ctx, class)?;
     let event = ctx.construct_value(ctor, &[Value::str(kind), dict])?;

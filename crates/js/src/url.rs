@@ -459,6 +459,16 @@ fn blob(ctx: &mut Ctx, args: &[Value]) -> Js {
                 Value::Str(s) if !s.is_empty() => &**s,
                 _ => "application/octet-stream",
             };
+            // Other consumers (e.g. image decoding) still require data URLs.
+            if matches!(
+                mime.split(';').next().unwrap_or_default().trim(),
+                "text/javascript"
+                    | "application/javascript"
+                    | "text/ecmascript"
+                    | "application/ecmascript"
+            ) {
+                return worker::script_url(ctx, &data);
+            }
             return Ok(Value::str(format!(
                 "data:{mime};base64,{}",
                 primitives::base64_encode(&data)
@@ -543,7 +553,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             1,
             Rc::new(move |ctx, _, args| match key {
                 "createObjectURL" => blob(ctx, args),
-                "revokeObjectURL" => environment::mse::revoke(ctx, args),
+                "revokeObjectURL" => {
+                    let url = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
+                    worker::revoke_script(ctx, &url);
+                    environment::mse::revoke(ctx, &[Value::str(url)])
+                }
                 _ => parse_static(ctx, key, args),
             }),
         );

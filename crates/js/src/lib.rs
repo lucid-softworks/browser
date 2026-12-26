@@ -10305,10 +10305,75 @@ mod tests {
     }
 
     #[test]
+    fn blob_worker_fetch_uses_creator_origin_for_cors() {
+        let (doc, body) = doc_with_body("");
+        let entry = "https://example.test/app.js".to_string();
+        let script = r#"
+            const src = `fetch('https://cdn.test/module.wasm')
+                .then(r => r.arrayBuffer())
+                .then(b => postMessage(b.byteLength), () => postMessage('failed'))`;
+            const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'application/javascript'})));
+            worker.onmessage = e => document.body.setAttribute('data-bytes', e.data);
+        "#;
+        let fetcher: crate::RequestFetcher = Arc::new(|_, url, _, headers| {
+            let headers: serde_json::Value = serde_json::from_str(headers).ok()?;
+            if url != "https://cdn.test/module.wasm" || headers["Origin"] != "https://example.test"
+            {
+                return None;
+            }
+            Some(r#"{"status":200,"headers":[["Access-Control-Allow-Origin","https://example.test"]],"bodyBase64":"AGFzbQ=="}"#.into())
+        });
+        let (_session, snapshot, out) = Session::new(
+            doc,
+            vec![],
+            vec![entry.clone()],
+            std::collections::HashMap::from([(entry, script.to_string())]),
+            "https://example.test/",
+            no_fetch(),
+            fetcher,
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert_eq!(attr_of(&snapshot, body, "data-bytes").as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn worker_object_urls_preserve_origin_until_revoked() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const code = 'postMessage([origin, location.origin, location.protocol].join("|"))';
+            const blob = new Blob([code], {type:'text/javascript;charset=utf-8'});
+            const url = URL.createObjectURL(blob);
+            const live = new Worker(url);
+            live.onmessage = e => document.body.setAttribute('data-worker', e.data);
+            URL.revokeObjectURL(url);
+            const dead = new Worker(url);
+            dead.onerror = () => document.body.setAttribute('data-revoked', 'yes');
+            const opaque = new Worker('data:text/javascript,' + encodeURIComponent(code));
+            opaque.onmessage = e => document.body.setAttribute('data-opaque', e.data);
+        "#
+            .into()],
+            "https://example.test:8443/path",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-worker").as_deref(),
+            Some("https://example.test:8443|https://example.test:8443|blob:")
+        );
+        assert_eq!(attr_of(&doc, body, "data-revoked").as_deref(), Some("yes"));
+        assert_eq!(
+            attr_of(&doc, body, "data-opaque").as_deref(),
+            Some("null|null|data:")
+        );
+    }
+
+    #[test]
     fn dedicated_worker_from_blob_object_url() {
-        // `new Worker(URL.createObjectURL(new Blob([src])))` — an inline (blob/data:) worker. The
-        // page decodes the data: URL and hands the source to the worker context directly. The worker
-        // reports back its performance.timeOrigin type, proving it ran with a working environment.
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();
         let mut modules = std::collections::HashMap::new();
