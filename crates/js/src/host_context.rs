@@ -23,6 +23,8 @@ struct HostData {
     selection: Option<(usize, u32, usize, u32)>,
     highlights: Vec<(usize, String)>,
     scroll: Option<f32>,
+    history_position: (usize, usize),
+    history_changes: Option<Vec<(String, bool)>>,
     navigation: Option<(String, bool)>,
     interaction: (Option<usize>, Option<usize>),
     revision: u64,
@@ -44,6 +46,8 @@ impl Default for HostContext {
             highlights: Vec::new(),
             scroll: None,
             navigation: None,
+            history_position: (0, 1),
+            history_changes: None,
             interaction: (None, None),
             revision: 0,
             font: None,
@@ -64,6 +68,22 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    /// Subscribe to synchronous history edits. Hosts that do not consume them never queue any.
+    pub fn track_history(&self, index: usize, length: usize) {
+        let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        data.history_position = (index, length);
+        data.history_changes = Some(Vec::new());
+    }
+    pub fn take_history_changes(&self) -> Vec<(String, bool)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history_changes
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Use this document's font selection for synchronous layout. Child
     /// documents have their own font sets and do not inherit this snapshot.
     pub fn set_page_measurer(&self, measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>) {
@@ -207,6 +227,16 @@ pub fn take_pending_navigation() -> Option<(String, bool)> {
 pub fn queue_document_refresh(url: String) {
     with_data(|d| {
         d.navigation.get_or_insert((url, true));
+    });
+}
+pub(crate) fn initial_history_position() -> (usize, usize) {
+    with_data(|d| d.history_position)
+}
+pub(crate) fn record_history_change(url: String, replace: bool) {
+    with_data(|d| {
+        if let Some(changes) = &mut d.history_changes {
+            changes.push((url, replace));
+        }
     });
 }
 pub(crate) fn set_pending_navigation(url: String, replace: bool) {

@@ -65,6 +65,7 @@ fn window_engine(width: u32, height: u32, scale: f32) -> Result<engine::Engine, 
             "No usable page font",
         ));
     }
+    engine.track_history(0, 1);
     engine.set_viewport(width, height, scale);
     engine.load_url("about:blank");
     for _ in 0..5 {
@@ -74,6 +75,17 @@ fn window_engine(width: u32, height: u32, scale: f32) -> Result<engine::Engine, 
 }
 
 impl Session {
+    fn record_navigation(&mut self, url: String, replace: bool) {
+        if replace {
+            self.history[self.history_index] = url.clone();
+        } else {
+            self.history.truncate(self.history_index + 1);
+            self.history.push(url.clone());
+            self.history_index += 1;
+        }
+        self.url = url;
+    }
+
     /// Create a fresh background window at `about:blank` and return its handle. Does not switch to
     /// it (the W3C `New Window` command leaves the current window unchanged).
     fn new_window(&mut self) -> Result<String, WdError> {
@@ -454,18 +466,14 @@ fn with_session<T>(
 fn settle_navigation(session: &mut Session) {
     // Bound script redirect chains; each document also has its own execution deadline.
     for _ in 0..5 {
+        for (url, replace) in session.engine.take_history_changes() {
+            session.record_navigation(url, replace);
+        }
         let Some((url, replace)) = session.engine.take_navigation_request() else {
             break;
         };
         let same_document = engine::Engine::is_fragment_navigation(&session.url, &url);
-        if replace {
-            session.history[session.history_index] = url.clone();
-        } else {
-            session.history.truncate(session.history_index + 1);
-            session.history.push(url.clone());
-            session.history_index = session.history.len() - 1;
-        }
-        session.url = url.clone();
+        session.record_navigation(url.clone(), replace);
         if !same_document {
             load_and_wait(session, &url, Duration::from_secs(8));
         }
@@ -703,10 +711,7 @@ fn navigate(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         .to_string();
 
     with_session(id, sessions, |s| {
-        s.history.truncate(s.history_index + 1);
-        s.history.push(url.clone());
-        s.history_index = s.history.len() - 1;
-        s.url = url.clone();
+        s.record_navigation(url.clone(), false);
         load_and_wait(s, &url, Duration::from_secs(8));
         Ok(Json::Null)
     })
@@ -714,6 +719,9 @@ fn navigate(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
 /// Load a top-level document and wait for its initial event-loop work to settle.
 fn load_and_wait(session: &mut Session, url: &str, timeout: Duration) {
+    session
+        .engine
+        .track_history(session.history_index, session.history.len());
     session.engine.load_url(url);
     let start = Instant::now();
     while start.elapsed() < timeout && !session.engine.script_execution_stopped() {
@@ -748,7 +756,7 @@ fn traverse_history(id: &str, delta: isize, sessions: &Mutex<Sessions>) -> WdRes
         s.history_index = next;
         let url = s.history[next].clone();
         s.url = url.clone();
-        if !s.engine.traverse_same_document_history(&url) {
+        if !s.engine.traverse_history_entry(&url, delta) {
             load_and_wait(s, &url, Duration::from_secs(8));
         }
         Ok(Json::Null)

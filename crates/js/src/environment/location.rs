@@ -7,6 +7,9 @@ use wurl::Url;
 struct Location {
     current: RefCell<Option<Url>>,
     initial: RefCell<String>,
+    entries: RefCell<Vec<String>>,
+    index: std::cell::Cell<usize>,
+    offset: std::cell::Cell<usize>,
     detached: Option<lumen::embed::WeakObject>,
 }
 fn main_location(ctx: &Ctx) -> Rc<Location> {
@@ -23,6 +26,9 @@ fn notify(ctx: &mut Ctx, old: &str, new: &str) -> Js<()> {
     let state = ctx.member_get(&history, "state")?;
     let dict = object(ctx, &[("state", state)])?;
     emit(ctx, "PopStateEvent", "popstate", dict)?;
+    if !fragment_change(old, new) {
+        return Ok(());
+    }
     let dict = object(
         ctx,
         &[("oldURL", Value::str(old)), ("newURL", Value::str(new))],
@@ -45,7 +51,7 @@ fn resolve(ctx: &mut Ctx, value: &Value) -> Js<Option<Url>> {
     url::parse(ctx, &[s, base], true)
 }
 /// Traverse the current realm without exposing a page-callable host command.
-pub(crate) fn traverse_fragment(ctx: &mut Ctx, target: &str) -> Js {
+pub(crate) fn traverse_history_entry(ctx: &mut Ctx, target: &str, delta: isize) -> Js {
     let _host = enter_host(ctx);
     let location = main_location(ctx);
     let old = location.href();
@@ -54,10 +60,20 @@ pub(crate) fn traverse_fragment(ctx: &mut Ctx, target: &str) -> Js {
         return Ok(Bool(false));
     };
     let href = url.href();
-    if !fragment_change(&old, &href) {
+    let next = location.index.get().checked_add_signed(delta);
+    if let Some(i) = next.filter(|&i| delta != 0 && location.entries.borrow().get(i) == Some(&href))
+    {
+        let states = collections::root(ctx, "history.states");
+        let state = ctx.member_get(&states, &i.to_string())?;
+        let history = collections::root(ctx, "window.history");
+        ctx.member_set(&history, "state", state)?;
+        location.index.set(i);
+    } else if !fragment_change(&old, &href) {
         return Ok(Bool(false));
     }
     location.current.replace(Some(url));
+    let doc = global(ctx, "document")?;
+    update_doc(ctx, &doc, &href)?;
     notify(ctx, &old, &href)?;
     Ok(Bool(true))
 }
@@ -67,6 +83,32 @@ fn update_doc(ctx: &mut Ctx, doc: &Value, href: &str) -> Js<()> {
     ctx.member_set(doc, "documentURI", href)
 }
 impl Location {
+    // Keep JS values in a realm root so the collector can trace and release them.
+    fn record(&self, ctx: &mut Ctx, href: &str, state: Value, replace: bool) -> Js<()> {
+        let i = self.index.get() + usize::from(!replace);
+        let len = {
+            let mut entries = self.entries.borrow_mut();
+            if replace {
+                entries[i] = href.to_owned();
+            } else {
+                entries.truncate(i);
+                entries.push(href.to_owned());
+            }
+            entries.len()
+        };
+        self.index.set(i);
+        let states = collections::root(ctx, "history.states");
+        ctx.member_set(&states, "length", Num(len as f64))?;
+        ctx.member_set(&states, &i.to_string(), state.clone())?;
+        let history = collections::root(ctx, "window.history");
+        ctx.member_set(&history, "state", state)?;
+        if !replace {
+            ctx.member_set(&history, "length", Num((self.offset.get() + len) as f64))?;
+        }
+        let doc = global(ctx, "document")?;
+        update_doc(ctx, &doc, href)
+    }
+
     fn get(&self, ctx: &mut Ctx, key: &str) -> Value {
         self.current
             .borrow()
@@ -99,6 +141,7 @@ impl Location {
         if !mail {
             self.current.replace(Some(u));
             if fragment {
+                self.record(ctx, &href, Null, op == "replace")?;
                 notify(ctx, &old, &href)?;
             }
         }
@@ -216,20 +259,32 @@ fn history(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     }
     let state = match arg(args, 0) {
         Undefined => Null,
-        v => v.clone(),
+        v => clone::clone(ctx, Undefined, std::slice::from_ref(v))?,
     };
-    ctx.member_set(&obj, "state", state)?;
-    if op == "pushState" {
-        let n = ctx.member_get(&obj, "length")?;
-        let n = ctx.coerce_number(&n)?;
-        ctx.member_set(&obj, "length", Num(n + 1.))?;
-    }
+    let _host = enter_host(ctx);
+    let location = main_location(ctx);
     let a = arg(args, 2);
     if !matches!(a, Null | Undefined) && !matches!(a,Value::Str(s) if s.is_empty()) {
-        if let Some(u) = resolve(ctx, a)? {
-            main_location(ctx).current.replace(Some(u));
+        let u = resolve(ctx, a)?
+            .ok_or_else(|| exception(ctx, "SecurityError", "Invalid history URL"))?;
+        if location
+            .current
+            .borrow()
+            .as_ref()
+            .is_none_or(|old| old.origin() != u.origin() || old.scheme() != u.scheme())
+        {
+            return Err(exception(
+                ctx,
+                "SecurityError",
+                "History URL must be same-origin",
+            ));
         }
+        location.current.replace(Some(u));
     }
+    let href = location.href();
+    let replace = op == "replaceState";
+    location.record(ctx, &href, state, replace)?;
+    record_history_change(href, replace);
     Ok(Undefined)
 }
 fn base_uri(ctx: &mut Ctx, doc: Value, _: &[Value]) -> Js {
@@ -254,6 +309,14 @@ pub(crate) fn bind_page(ctx: &mut Ctx) -> Js<()> {
     let href = loc.href();
     let doc = global(ctx, "document")?;
     update_doc(ctx, &doc, &href)?;
+    loc.entries.replace(vec![href.clone()]);
+    loc.index.set(0);
+    let (offset, length) = initial_history_position();
+    loc.offset.set(offset);
+    let history = collections::root(ctx, "window.history");
+    ctx.member_set(&history, "length", Num(length as f64))?;
+    let states = ctx.make_array(vec![Null]);
+    ctx.set_realm_value_for_host(&ctx.global_this(), "history.states", states);
     loc.initial.replace(href);
     let name = js_str(ctx, &hostname);
     ctx.member_set(&doc, "domain", name)

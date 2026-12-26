@@ -492,7 +492,20 @@ fn click_navigation_and_get_form_submission_preserve_history() {
                 }
                 headers.push(byte[0]);
             }
-            let page = "<html><title>Destination</title><body>Arrived</body></html>";
+            let page = r#"<html><title>Destination</title><body>
+                <a id="products" href="/products">Our Products</a>
+                <script>
+                window.routes = [];
+                addEventListener('popstate', e => routes.push(e.state.page));
+                addEventListener('hashchange', () => routes.push('hash'));
+                document.getElementById('products').addEventListener('click', e => {
+                    e.preventDefault();
+                    const state = {page:'home'};
+                    history.replaceState(state, '', '/home');
+                    state.page = 'mutated';
+                    history.pushState({page:'products'}, '', '/products');
+                });
+                </script></body></html>"#;
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             let _ = stream.write_all(response.as_bytes());
         }
@@ -642,6 +655,53 @@ document.getElementById('cancel').addEventListener('click', function(e) {{ e.pre
     assert_eq!(
         command("GET", "/title", None),
         Json::Str("Destination".into())
+    );
+    click("#products");
+    let base = target.strip_suffix("/destination").unwrap();
+    assert_eq!(
+        command("GET", "/url", None),
+        Json::Str(format!("{base}/products"))
+    );
+    command("POST", "/back", Some("{}"));
+    assert_eq!(
+        command("GET", "/url", None),
+        Json::Str(format!("{base}/home"))
+    );
+    command("POST", "/forward", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"return [location.pathname,history.state.page,routes.join(',')].join('|')","args":[]}"#
+            )
+        ),
+        Json::Str("/products|products|home,products".into())
+    );
+    command("POST", "/back", Some("{}"));
+    // Pushing a new state at the same URL must discard the old forward entry.
+    command(
+        "POST",
+        "/execute/sync",
+        Some(r#"{"script":"history.pushState({page:'new'}, '')","args":[]}"#),
+    );
+    command("POST", "/forward", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return history.state.page + history.length","args":[]}"#)
+        ),
+        Json::Str("new4".into())
+    );
+    command("POST", "/back", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return history.state.page","args":[]}"#)
+        ),
+        Json::Str("home".into())
     );
     command("POST", "/back", Some("{}"));
     assert_eq!(command("GET", "/title", None), Json::Str("Source".into()));

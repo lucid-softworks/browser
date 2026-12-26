@@ -1,6 +1,20 @@
 use crate::*;
 
 impl Engine {
+    /// Receive ordered pushState and replaceState edits for the host's session history.
+    pub fn track_history(&self, index: usize, length: usize) {
+        self.js_context.track_history(index, length);
+    }
+    pub fn take_history_changes(&mut self) -> Vec<(String, bool)> {
+        let changes = self.js_context.take_history_changes();
+        if let Some((href, _)) = changes.last() {
+            if let LoadState::Loaded { url, .. } = &mut self.state {
+                url.clone_from(href);
+            }
+        }
+        changes
+    }
+
     /// Whether two URL spellings identify different fragments of the same document.
     /// Normalize first: Windows file paths and JS URL serialization use different separators.
     pub fn is_fragment_navigation(from: &str, to: &str) -> bool {
@@ -24,11 +38,16 @@ impl Engine {
     /// Traverse a fragment history entry in the existing JS realm. Return false when the host
     /// must load another document instead. Preserves application state and notifies hash routers.
     pub fn traverse_same_document_history(&mut self, url: &str) -> bool {
+        self.traverse_history_entry(url, 0)
+    }
+
+    /// Use the traversal direction to disambiguate adjacent entries with identical URLs.
+    pub fn traverse_history_entry(&mut self, url: &str, delta: isize) -> bool {
         // The live realm owns the current fragment; the last fetched URL may predate it.
         let Some(session) = &self.session else {
             return false;
         };
-        let (changed, snapshot, console) = session.traverse_fragment(url);
+        let (changed, snapshot, console) = session.traverse_history_entry(url, delta);
         self.adopt_session_result(snapshot, console);
         if !changed {
             return false;
