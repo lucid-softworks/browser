@@ -136,7 +136,7 @@ struct WorkerRealm {
 
 #[derive(Default)]
 struct WorkerReg {
-    /// The page (top-level) context, so a worker's `postMessage` can re-enter it to deliver.
+    /// Fallback for the iframe bridge. Worker replies use their own parent.
     page_context: Option<Realm>,
     realms: Vec<WorkerRealm>,
 }
@@ -251,6 +251,7 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         cookie_setter,
     );
     register_host_state(scope, &ctx_global.global, state);
+    let context = ctx_global.clone();
     let initialized = with_realm(scope, &ctx_global, move |cscope| {
         // Each worker needs its own store before either a blob script or importScripts runs.
         if lumen_web::install_wasm_in_realm(cscope).is_err()
@@ -275,6 +276,17 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         {
             return false;
         }
+        // Top-level code may immediately reply or create a nested worker.
+        with_workers(cscope, |r, _scope| {
+            r.borrow_mut().realms.push(WorkerRealm {
+                id,
+                context,
+                parent,
+                fetch_rx,
+                ws_evt_rx,
+                alive: true,
+            })
+        });
         if let Some(src) = inline_src {
             let source = js_str(cscope, &src);
             call_global_fn(cscope, "__runWorkerScript", &[source, href]);
@@ -291,16 +303,6 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         return;
     }
 
-    with_workers(scope, |r, _scope| {
-        r.borrow_mut().realms.push(WorkerRealm {
-            id,
-            context: ctx_global,
-            parent,
-            fetch_rx,
-            ws_evt_rx,
-            alive: true,
-        })
-    });
     rv.set_bool(true);
 }
 
@@ -327,11 +329,13 @@ fn prim_run_worker_script(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeRet
 fn prim_worker_post_to_worker(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let value = args.get(1);
-    let ctx_g = with_workers(scope, |r, _scope| {
+    // Worker IDs are allocated independently by each owner realm.
+    let owner = scope.object_addr(&scope.global_this());
+    let ctx_g = with_workers(scope, |r, ctx| {
         r.borrow()
             .realms
             .iter()
-            .find(|w| w.id == id && w.alive)
+            .find(|w| w.id == id && w.alive && ctx.object_addr(&w.parent.global) == owner)
             .map(|w| w.context.clone())
     });
     if let Some(ctx_g) = ctx_g {
@@ -341,14 +345,23 @@ fn prim_worker_post_to_worker(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     }
 }
 
-/// `__workerPostToParent(id, value)`. Worker → page: enter the page context and deliver. Called in a
+/// `__workerPostToParent(id, value)`. Worker → page: enter the owner context and deliver. Called in a
 /// worker context.
 fn prim_worker_post_to_parent(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0);
     let value = args.get(1);
-    let page_g = with_workers(scope, |r, _scope| r.borrow().page_context.clone());
-    if let Some(page_g) = page_g {
-        let _ = with_realm(scope, &page_g, move |cscope| {
+    let sender = scope.object_addr(&scope.global_this());
+    let parent = with_workers(scope, |r, ctx| {
+        r.borrow()
+            .realms
+            .iter()
+            .find(|w| {
+                w.alive && f64::from(w.id) == id && ctx.object_addr(&w.context.global) == sender
+            })
+            .map(|w| w.parent.clone())
+    });
+    if let Some(parent) = parent {
+        let _ = with_realm(scope, &parent, move |cscope| {
             call_global_fn(cscope, "__workerDeliver", &[Value::Num(id), value]);
         });
     }
