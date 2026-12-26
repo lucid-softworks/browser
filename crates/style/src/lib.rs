@@ -1214,6 +1214,49 @@ mod tests {
     }
 
     #[test]
+    fn border_shorthand_resets_omitted_style_on_controls() {
+        let doc = html::parse("<button></button><input><select></select><textarea></textarea>");
+        let sheet = css::parse(
+            "button { border: medium }
+             input { border: 4px red }
+             select { border-top: hidden 2px; border-left: blue }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let border = |tag: &str| map[&elem(&doc, |e| e.tag == tag)].border;
+        assert_eq!(border("button"), Edges::all(0.0));
+        assert_eq!(border("input"), Edges::all(0.0));
+        assert_eq!(
+            border("select"),
+            Edges {
+                top: 0.,
+                left: 0.,
+                ..Edges::all(1.)
+            }
+        );
+        assert_eq!(border("textarea"), Edges::all(1.0));
+    }
+
+    #[test]
+    fn visible_border_shorthands_resolve_keyword_and_default_widths() {
+        let doc = html::parse("<button></button>");
+        let sheet = css::parse(
+            "button { border: solid; border-right: thin dotted; border-bottom: thick solid;
+                      border-left: medium dashed; border-top: invalid }",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let b = elem(&doc, |e| e.tag == "button");
+        assert_eq!(
+            map[&b].border,
+            Edges {
+                top: 3.,
+                right: 1.,
+                bottom: 5.,
+                left: 3.
+            }
+        );
+    }
+
+    #[test]
     fn border_none_is_zero() {
         let sheet = css::parse("div { border: none }");
         let doc = html::parse(r#"<html><body><div>t</div></body></html>"#);

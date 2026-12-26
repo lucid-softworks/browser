@@ -538,9 +538,7 @@ pub(crate) fn parse_edges_shorthand(val: &str, font_size: f32) -> Option<Edges> 
     }
 }
 
-/// Apply a `border` (or per-side `border-top` etc.) shorthand: extract a width (the first
-/// length token; `none`/`0` → 0) and a color (the first parseable color token). Border style
-/// is ignored. Tokens that are neither are skipped.
+/// Apply a border shorthand only after validating all its components.
 pub(crate) fn apply_border_shorthand(
     style: &mut ComputedStyle,
     val: &str,
@@ -548,48 +546,59 @@ pub(crate) fn apply_border_shorthand(
     current_color: (u8, u8, u8),
     inherited_color: (u8, u8, u8),
 ) {
-    let mut width: Option<f32> = None;
+    let mut width = None;
+    let mut visible = None;
     let mut color = None;
-    let mut saw_none = false;
     for token in tokenize_paren_aware(val) {
-        let tok = token.as_str();
-        let lower = tok.to_ascii_lowercase();
-        if lower == "none" || lower == "hidden" {
-            saw_none = true;
+        let lower = token.to_ascii_lowercase();
+        let line_style = match lower.as_str() {
+            "none" | "hidden" => Some(false),
+            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => {
+                Some(true)
+            }
+            _ => None,
+        };
+        if let Some(show) = line_style {
+            if visible.replace(show).is_some() {
+                return;
+            }
             continue;
         }
-        // Border-style keywords carry no geometry; skip them.
-        if matches!(
-            lower.as_str(),
-            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-        ) {
+        let length = match lower.as_str() {
+            "thin" => Some(1.0),
+            "medium" => Some(3.0),
+            "thick" => Some(5.0),
+            _ => parse_length_fs(&token, style.font_size),
+        };
+        if let Some(px) = length {
+            if px < 0.0 || width.replace(px).is_some() {
+                return;
+            }
             continue;
         }
-        if width.is_none() {
-            if let Some(px) = parse_length(tok) {
-                width = Some(px);
-                continue;
-            }
-        }
-        if color.is_none() {
-            if let Some(c) = parse_border_color(tok, current_color, inherited_color) {
-                color = Some(c);
-            }
+        let Some(c) = parse_border_color(&token, current_color, inherited_color) else {
+            return;
+        };
+        if color.replace(c).is_some() {
+            return;
         }
     }
-    let w = if saw_none && width.is_none() {
-        Some(0.0)
+    if width.is_none() && visible.is_none() && color.is_none() {
+        return;
+    }
+    // Omitted style resets to none, even over an existing UA border. A visible
+    // style without an explicit width gets the initial width (medium).
+    let w = if visible == Some(true) {
+        width.unwrap_or(3.0)
     } else {
-        width
+        0.0
     };
-    if let Some(w) = w {
-        match side {
-            EdgeSide::Top => style.border.top = w,
-            EdgeSide::Right => style.border.right = w,
-            EdgeSide::Bottom => style.border.bottom = w,
-            EdgeSide::Left => style.border.left = w,
-            EdgeSide::All => style.border = Edges::all(w),
-        }
+    match side {
+        EdgeSide::Top => style.border.top = w,
+        EdgeSide::Right => style.border.right = w,
+        EdgeSide::Bottom => style.border.bottom = w,
+        EdgeSide::Left => style.border.left = w,
+        EdgeSide::All => style.border = Edges::all(w),
     }
     if let Some(c) = color {
         set_border_color(style, side, c);
