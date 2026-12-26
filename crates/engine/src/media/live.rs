@@ -61,11 +61,7 @@ impl Live {
         let previous = s.position;
         s.position = (s.position + delta).min(end);
         if s.position > previous {
-            if let Some(last) = s.played.last_mut().filter(|r| r.1 == previous) {
-                last.1 = s.position;
-            } else {
-                s.played.push((previous, s.position));
-            }
+            s.record_played(previous, s.position);
         }
         let Some(target) = s.samples.iter().rposition(|f| f.pts <= s.position) else {
             return Some(false);

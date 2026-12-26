@@ -431,7 +431,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         Rc::new(|ctx, b, _| {
             let (_, _, shared) = attached(ctx, &b)?;
             let ranges = shared.lock().unwrap().ranges.clone();
-            video::time_ranges(ctx, ranges)
+            time_ranges(ctx, ranges)
         }),
     );
     ctx.define_accessor_value(&p, "buffered", Some(get), None, true);

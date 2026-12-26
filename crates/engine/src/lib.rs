@@ -3035,7 +3035,10 @@ mod tests {
             fragments[0], fragments[1]
         ));
         pump(&mut e);
-        assert_eq!(e.console_eval("b.buffered.end(0)"), "1");
+        assert_eq!(
+            e.console_eval("var firstRange = b.buffered; firstRange.end(0)"),
+            "1"
+        );
         assert!(px_at(&e, 15, 15).0 > 245);
         let now = Instant::now();
         e.advance_videos(now + std::time::Duration::from_secs(3));
@@ -3057,6 +3060,10 @@ mod tests {
             "2,open"
         );
         assert!(px_at(&e, 15, 15).2 > 245);
+        assert_eq!(
+            e.console_eval("firstRange.end(0) === 1 && v.buffered.start === TimeRanges.prototype.start && b.buffered.end(0) === 2"),
+            "true"
+        );
         assert_eq!(e.console_eval("m.endOfStream(); m.readyState"), "ended");
         e.advance_videos(now + std::time::Duration::from_secs(6));
         e.tick();

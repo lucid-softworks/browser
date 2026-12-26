@@ -36,6 +36,21 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Keep played ranges sorted and disjoint even when playback seeks backwards.
+    pub fn record_played(&mut self, start: f64, end: f64) {
+        let first = self.played.partition_point(|r| r.1 < start);
+        let after = self.played.partition_point(|r| r.0 <= end);
+        if first == after {
+            self.played.insert(first, (start, end));
+        } else {
+            self.played[first] = (
+                start.min(self.played[first].0),
+                end.max(self.played[after - 1].1),
+            );
+            self.played.drain(first + 1..after);
+        }
+    }
+
     pub fn rebuild_ranges(&mut self) {
         let mut ranges: Vec<_> = self
             .samples
@@ -51,5 +66,21 @@ impl Stream {
                 self.ranges.push((start, end));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_merges_played_intervals_across_seeks() {
+        let mut stream = Stream::default();
+        stream.record_played(4., 6.);
+        stream.record_played(0., 2.);
+        stream.record_played(1., 2.);
+        assert_eq!(stream.played, [(0., 2.), (4., 6.)]);
+        stream.record_played(2., 4.);
+        assert_eq!(stream.played, [(0., 6.)]);
     }
 }

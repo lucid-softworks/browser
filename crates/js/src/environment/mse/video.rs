@@ -1,27 +1,6 @@
 use super::*;
 
-pub(super) fn time_ranges(ctx: &mut Ctx, ranges: Vec<(f64, f64)>) -> Js {
-    let result = instance(ctx, "TimeRanges")?;
-    readonly(ctx, &result, "length", Num(ranges.len() as f64))?;
-    for key in ["start", "end"] {
-        let ranges = ranges.clone();
-        let f = ctx.new_native_fn(
-            key,
-            1,
-            Rc::new(move |ctx, _, args| {
-                let i = ctx.coerce_number(arg(args, 0))? as i64;
-                let Some((start, end)) = ranges.get(i as usize) else {
-                    return Err(exception(ctx, "IndexSizeError", "No such time range"));
-                };
-                Ok(Num(if key == "start" { *start } else { *end }))
-            }),
-        );
-        hidden(ctx, &result, key, f)?;
-    }
-    Ok(result)
-}
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
-    wrappers::Interfaces::new(ctx)?.install(ctx, "TimeRanges", None, true)?;
     let p = prototype(ctx, "HTMLVideoElement")?;
     for key in [
         "currentTime",
