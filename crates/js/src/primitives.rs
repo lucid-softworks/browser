@@ -2310,6 +2310,26 @@ mod lumen_tests {
     }
 
     #[test]
+    fn dom_array_allocation_preserves_constructor_interruption() {
+        let control = ExecutionControl::default();
+        let mut engine = controlled_engine(&control);
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        let ctor = ctx.member_get(&ctx.global_this(), "Array").ok().unwrap();
+        let output = run_operation(ctx, |ctx| {
+            control.cancel();
+            // The old host path called this constructor and panicked on interruption.
+            assert!(ctx.construct_value(ctor, &[Value::Num(1.0)]).is_err());
+            Ok(js_id_array(ctx, &[dom::NodeId(0)]))
+        });
+        assert_eq!(output.error.as_deref(), Some(EXECUTION_STOPPED));
+        assert!(output.value.is_none());
+    }
+
+    #[test]
     fn dom_arrays_use_the_realms_original_constructor() {
         let (_, output) = run_with_dom(
             html::parse("<body><p>one</p><p>two</p></body>"),
