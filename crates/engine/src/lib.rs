@@ -3367,6 +3367,36 @@ mod tests {
     }
 
     #[test]
+    fn clipped_flex_row_stacks_nested_panels_in_tree_order() {
+        for (name, wrapper, visible) in [
+            ("auto", "", true),
+            ("context", "z-index:0", false),
+            ("clip", "overflow:hidden", false),
+        ] {
+            let html = format!(
+                r#"<style>
+                body {{margin:0}}
+                main {{display:flex;position:relative;overflow:hidden;width:160px;height:80px}}
+                section {{position:relative;z-index:1;background:red;width:160px}}
+                aside {{position:relative;width:0;{wrapper}}}
+                a {{position:absolute;right:0;top:0;width:60px;height:100px;background:lime;z-index:1}}
+                </style><main><section></section><div><aside><a id="panel" href="/panel"></a></aside></div></main>
+                <script>void 0</script>"#
+            );
+            let mut e = load_rendered(&html, &format!("clipped_panel_{name}.html"), 180, 120);
+            assert_eq!(px_at(&e, 130, 30) == (0, 255, 0), visible, "{name}");
+            assert_eq!(e.link_at(130., 30.).is_some(), visible, "{name}");
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(130,30)?.id === 'panel'"),
+                visible.to_string(),
+                "{name}"
+            );
+            assert_ne!(px_at(&e, 130, 90), (0, 255, 0), "{name}");
+            assert_eq!(e.link_at(130., 90.), None, "{name}");
+        }
+    }
+
+    #[test]
     fn static_flex_and_grid_items_honor_stack_levels() {
         for (display, context, level, visible) in [
             ("flex", "", "3", true),
@@ -3445,6 +3475,7 @@ mod tests {
     fn nested_fixed_dialog_stacks_in_nearest_context() {
         for (name, wrapper, level, expected) in [
             ("auto", "", 3, "dialog"),
+            ("clip", "overflow:hidden;height:40px", 3, "dialog"),
             ("lower", "", 1, "backdrop"),
             ("equal", "", 2, "backdrop"),
             ("local", "z-index:0", 3, "backdrop"),

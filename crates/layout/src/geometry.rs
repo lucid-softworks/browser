@@ -131,27 +131,25 @@ fn order_subtree(
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         )
     });
-    // Never lift sticky descendants out of a clipping or scrolling ancestor.
-    // A new stacking context collects its own overlays inside the clip.
-    // An absolute descendant escapes overflow between it and its containing
-    // block. Keep it local if the containing block itself is inside a clip.
-    let mut clips = if is_context {
+    let positioned_parent = crate::position_of(boxx, styles) != Position::Static;
+    // A positioned clip contains absolute descendants. Collect overlays here
+    // so they can stack across siblings without escaping the padding box.
+    // Static clips may sit between an absolute box and its containing block.
+    let collect_here = is_context || (positioned_parent && boxx.style.clips_overflow);
+    let sticky = clips.sticky || boxx.style.clips_overflow;
+    let clips = OverflowClips {
+        sticky,
+        absolute: clips.absolute || (sticky && positioned_parent),
+    };
+    // A new collection point already preserves the outer clips.
+    let descendant_clips = if collect_here {
         OverflowClips::default()
     } else {
         clips
     };
-    if !is_context {
-        clips.sticky |= boxx.style.clips_overflow;
-        if clips.sticky
-            && crate::style_of(boxx, styles).is_some_and(|s| s.position != Position::Static)
-        {
-            clips.absolute = true;
-        }
-    }
     // Absolute descendants of static wrappers participate in the positioned
     // paint order of their containing block. Otherwise sorting a static
     // wrapper before a fixed backdrop hides even its later positioned content.
-    let positioned_parent = crate::position_of(boxx, styles) != Position::Static;
     let mut index = 0;
     while index < boxx.children.len() {
         let child = &mut boxx.children[index];
@@ -186,11 +184,22 @@ fn order_subtree(
             child,
             styles,
             boundary,
-            clips,
-            if is_context { &mut lifted } else { overlays },
+            descendant_clips,
+            if collect_here { &mut lifted } else { overlays },
             child_escape,
             (dx, dy),
         );
+        // Overflow alone does not trap viewport-fixed overlays. Forward them
+        // to the stacking context even when other overlays stay in this clip.
+        if collect_here && !is_context {
+            for overlay in lifted.drain(..) {
+                if crate::position_of(&overlay, styles) == Position::Fixed {
+                    overlays.push(overlay);
+                } else {
+                    escaped.push(overlay);
+                }
+            }
+        }
         if !is_context
             && style.is_some_and(|s| {
                 (s.position == Position::Fixed
