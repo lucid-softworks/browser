@@ -237,12 +237,14 @@ pub fn serve(listener: TcpListener) -> std::io::Result<()> {
             stream
         } else {
             if Instant::now() >= next_tick {
+                // Rendering already consumes part of the frame interval.
+                // Still check the request channel after every frame.
+                next_tick = Instant::now() + interval;
                 for session in active.values_mut() {
                     if !session.engine.script_execution_stopped() {
                         session.engine.tick();
                     }
                 }
-                next_tick = Instant::now() + interval;
             }
             match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
                 Ok(stream) => stream,
@@ -734,16 +736,26 @@ fn load_and_wait(session: &mut Session, url: &str, timeout: Duration) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    for _ in 0..10 {
-        if session.engine.script_execution_stopped() {
-            break;
-        }
-        session.engine.tick();
-    }
+    settle_initial_content(&mut session.engine, start, timeout);
     // HTTP redirects belong to the current history entry, rather than adding another entry.
     if let Some(url) = session.engine.current_url() {
         session.url = url.to_owned();
         session.history[session.history_index] = session.url.clone();
+    }
+}
+
+fn settle_initial_content(engine: &mut engine::Engine, start: Instant, timeout: Duration) {
+    // A script-only shell can reach readyState complete before its first
+    // content. After the usual settling turns, drain active startup work
+    // only until the first content, an idle turn or the navigation deadline.
+    for turn in 1.. {
+        if engine.script_execution_stopped() || start.elapsed() >= timeout {
+            break;
+        }
+        let active = engine.tick();
+        if turn >= 10 && (!active || engine.has_layout_content()) {
+            break;
+        }
     }
 }
 
@@ -1538,4 +1550,29 @@ fn get_timeouts(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
             ("implicit", Json::Num(0.0)),
         ]))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_shell_settles_until_content_then_yields() {
+        let mut engine = window_engine(160, 100, 1.).ok().unwrap();
+        engine.console_eval(
+            r#"
+            let turns = 0;
+            function step() {
+                document.body.setAttribute('data-step', ++turns);
+                if (turns === 18) document.body.textContent = 'ready';
+                if (turns < 25) setTimeout(step, 0);
+            }
+            setTimeout(step, 0);
+        "#,
+        );
+        assert!(!engine.has_layout_content());
+        settle_initial_content(&mut engine, Instant::now(), Duration::from_secs(5));
+        assert_eq!(engine.visible_text(), "ready");
+        assert_eq!(engine.console_eval("turns"), "18");
+    }
 }

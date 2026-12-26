@@ -130,6 +130,10 @@ pub(crate) const EVENT_LOOP_CAP: usize = 10_000;
 /// Batch evaluators keep their existing run-to-idle behavior.
 pub(crate) struct RenderTurns;
 
+/// Only an explicit host tick has spare time for more than one task.
+/// Script evaluation and input commands retain a single task boundary.
+pub(crate) struct HostTick;
+
 /// The first live drain shares its operation deadline with all page scripts.
 pub(crate) struct LoadStart(pub(crate) std::time::Instant);
 
@@ -209,6 +213,8 @@ pub(crate) fn drain_event_loop(
     // Interpreter safe points enforce the host deadline even inside a single callback.
     // These shorter budgets additionally bound cooperative event-loop work.
     let render_turn = scope.op_state().has::<RenderTurns>();
+    let tick = scope.op_state().take::<HostTick>().is_some();
+    let initial_version = tick.then(|| host_state(scope).dom_version.get());
     let load = scope.op_state().take::<LoadStart>();
     let start = load
         .as_ref()
@@ -278,6 +284,19 @@ pub(crate) fn drain_event_loop(
         if render_turn {
             did_work |= ran || wran;
             scope.drain_microtasks_for_host();
+            // Let cooperative schedulers resume work within this frame.
+            // Yield at a DOM change or a pending animation frame, and keep
+            // the microtask checkpoint above between individual tasks.
+            if tick
+                && ran
+                && !wran
+                && iterations < EVENT_LOOP_CAP
+                && start.elapsed() < std::time::Duration::from_millis(12)
+                && initial_version == Some(host_state(scope).dom_version.get())
+                && !timers::has_frame(scope)
+            {
+                continue;
+            }
             // A backlog of timeouts must not postpone rendering callbacks.
             // Checkpoint between callbacks so cancellation remains observable.
             while iterations < EVENT_LOOP_CAP

@@ -1155,6 +1155,7 @@ pub(crate) fn session_thread_main(
                         call(ctx, "__finishImage", &[Num(id.0 as f64)])
                     }));
                 }
+                engine.ctx().op_state().put(crate::eval_loop::HostTick);
                 let did_work =
                     drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx))
                         || delivered;
@@ -1226,7 +1227,7 @@ pub(crate) fn session_thread_main(
 }
 
 #[cfg(test)]
-mod cancellation_tests {
+mod session_tests {
     use super::*;
     fn session() -> Session {
         Session::new(
@@ -1244,6 +1245,30 @@ mod cancellation_tests {
         )
         .0
     }
+    #[test]
+    fn tick_checkpoints_between_tasks_and_yields_on_mutation() {
+        let session = session();
+        let (output, _, _) = session.eval_full(
+            r#"
+            let events = [];
+            setTimeout(() => events.push('command'), 0);
+            setTimeout(() => Promise.resolve().then(() => events.push('promise')), 0);
+            setTimeout(() => {
+                events.push('paint');
+                document.body.setAttribute('data-events', events.join(','));
+                console.log(document.body.getAttribute('data-events'));
+            }, 0);
+            setTimeout(() => console.log('later'), 0);
+        "#
+            .into(),
+        );
+        assert_eq!(output.error, None);
+        let (_, first) = session.tick().unwrap();
+        assert_eq!(first, ["command,promise,paint"]);
+        let (_, second) = session.tick().unwrap();
+        assert_eq!(second, ["later"]);
+    }
+
     #[test]
     fn timer_and_promise_deadlines_stop_threads_and_preserve_the_document() {
         for source in [

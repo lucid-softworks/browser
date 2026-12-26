@@ -38,6 +38,22 @@ impl LayoutCache {
 }
 
 impl Engine {
+    /// Whether the current layout contains text, replaced content or a control.
+    /// Used by headless navigation to distinguish empty app shells from content.
+    pub fn has_layout_content(&self) -> bool {
+        fn contains_content(b: &layout::LayoutBox) -> bool {
+            use layout::BoxContent;
+            match &b.content {
+                BoxContent::Text(text) if !text.trim().is_empty() => true,
+                BoxContent::Image(_) | BoxContent::Widget(_) => true,
+                _ => b.children.iter().any(contains_content),
+            }
+        }
+        self.layout_cache
+            .as_ref()
+            .is_some_and(|cache| contains_content(&cache.root))
+    }
+
     /// Prepare one single-use, blank script environment while the tab is idle.
     pub fn prepare_navigation(&self) {
         self.js_context.prepare_navigation();
@@ -887,32 +903,22 @@ impl Engine {
             scale_layout_tree(&mut root, self.scale);
             let content_h = layout::document_scroll_height(&root, &computed);
             let hidden = viewport_scroll_hidden(d, &computed);
-            Some((
-                root,
-                content_h,
-                root_scheme_dark,
-                computed,
-                styles.clone(),
-                hidden,
-            ))
+            Some((root, content_h, root_scheme_dark, computed, hidden))
         } else {
             None
         };
         self.layout_cache = computed.map(
-            |(root, content_h, root_scheme_dark, styles, sheets, viewport_scroll_hidden)| {
-                LayoutCache {
-                    viewport_scroll_hidden,
-                    script_scroll_y: 0.,
-                    fixed_scroll_y: 0.,
-                    fixed_paths: layout::viewport_fixed_paths(&root, &styles),
-                    dw,
-                    dh,
-                    root,
-                    content_h,
-                    root_scheme_dark,
-                    styles,
-                    sheets,
-                }
+            |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
+                viewport_scroll_hidden,
+                script_scroll_y: 0.,
+                fixed_scroll_y: 0.,
+                fixed_paths: layout::viewport_fixed_paths(&root, &styles),
+                dw,
+                dh,
+                root,
+                content_h,
+                root_scheme_dark,
+                styles,
             },
         );
         true
@@ -1442,7 +1448,11 @@ impl Engine {
                     );
                 }
                 LoadState::Loaded {
-                    url, doc, images, ..
+                    url,
+                    doc,
+                    images,
+                    styles: sheets,
+                    ..
                 } => {
                     let left = 0.0;
                     let page_max_y = dh as f32;
@@ -1459,34 +1469,28 @@ impl Engine {
                         // mouse-drag selection paints the default highlight.
                         let active_sel = js::active_selection();
                         let highlights = js::active_highlights();
-                        let (mut sel_ranges, mut sel_styles) = if let Some((sn, so, en, eo)) =
-                            active_sel
-                        {
-                            let runs = collect_text_runs(&cache.root);
-                            let ranges = js_selection_ranges(&runs, sn, so, en, eo);
-                            let styles =
-                                selection_styles(&runs, &ranges, doc, &cache.styles, &cache.sheets);
-                            (ranges, styles)
-                        } else if self.selection.is_some() {
-                            let runs = collect_text_runs(&cache.root);
-                            (
-                                self.selection_ranges(&runs),
-                                std::collections::HashMap::new(),
-                            )
-                        } else {
-                            (Vec::new(), std::collections::HashMap::new())
-                        };
+                        let (mut sel_ranges, mut sel_styles) =
+                            if let Some((sn, so, en, eo)) = active_sel {
+                                let runs = collect_text_runs(&cache.root);
+                                let ranges = js_selection_ranges(&runs, sn, so, en, eo);
+                                let styles =
+                                    selection_styles(&runs, &ranges, doc, &cache.styles, sheets);
+                                (ranges, styles)
+                            } else if self.selection.is_some() {
+                                let runs = collect_text_runs(&cache.root);
+                                (
+                                    self.selection_ranges(&runs),
+                                    std::collections::HashMap::new(),
+                                )
+                            } else {
+                                (Vec::new(), std::collections::HashMap::new())
+                            };
                         // CSS Custom Highlight API: each registered `::highlight(name)` paints its
                         // highlighted runs on top of any selection (later-registered wins on overlap).
                         if !highlights.is_empty() {
                             let runs = collect_text_runs(&cache.root);
-                            let (hr, hs) = highlight_styles(
-                                &runs,
-                                &highlights,
-                                doc,
-                                &cache.styles,
-                                &cache.sheets,
-                            );
+                            let (hr, hs) =
+                                highlight_styles(&runs, &highlights, doc, &cache.styles, sheets);
                             if sel_ranges.len() < hr.len() {
                                 sel_ranges.resize(hr.len(), None);
                             }

@@ -138,6 +138,23 @@ impl Document {
         self.len
     }
 
+    /// A cheap sufficient check for unchanged snapshots. All node writes
+    /// go through copy-on-write pages, including writes to detached nodes.
+    pub fn shares_snapshot(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self.quirks_mode == other.quirks_mode
+            && self.source_encoding == other.source_encoding
+            && self.picture_in_picture == other.picture_in_picture
+            && self.picture_in_picture_enabled == other.picture_in_picture_enabled
+            && Arc::ptr_eq(&self.constructed_images, &other.constructed_images)
+            && Arc::ptr_eq(&self.media_playing, &other.media_playing)
+            && self
+                .pages
+                .iter()
+                .zip(&other.pages)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
     /// Drop any child/parent references that point outside the arena. Page JS (via the engine's
     /// DOM bindings) can, in pathological cases, leave a stale or garbage node id in a `children`
     /// list; walking it later would panic with an out-of-bounds index. Call this once after
@@ -209,6 +226,13 @@ mod tests {
         }
         let mut snapshot = doc.clone();
         snapshot.prune_invalid();
+        assert!(snapshot.shares_snapshot(&doc));
+        let mut edited = snapshot.clone();
+        edited.get_mut(NodeId(PAGE_SIZE)).parent = None;
+        assert!(!edited.shares_snapshot(&doc));
+        let mut requested = doc.clone();
+        Arc::make_mut(&mut requested.constructed_images).insert(NodeId(1), 1);
+        assert!(!requested.shares_snapshot(&doc));
         assert!(Arc::ptr_eq(&snapshot.pages[0], &doc.pages[0]));
         let appended = doc.append_element(doc.root(), "p");
         assert_eq!(snapshot.len(), appended.0);

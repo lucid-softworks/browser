@@ -4864,6 +4864,7 @@ mod tests {
         let (_doc, out) = run_with_dom(
             doc,
             vec![r#"setTimeout(() => console.log("short"), 0);
+                    setTimeout(() => setTimeout(() => console.log("chained"), 3000), 3000);
                     setTimeout(() => console.log("LONG-fired"), 10000);"#
                 .to_string()],
             "https://example.com/",
@@ -4875,8 +4876,8 @@ mod tests {
             "short timer should run: {all:?}"
         );
         assert!(
-            !all.iter().any(|l| l == "LONG-fired"),
-            "10s timer must NOT be fast-forwarded during load: {all:?}"
+            !all.iter().any(|l| l == "LONG-fired" || l == "chained"),
+            "long deadlines must wait even after shorter timers fire: {all:?}"
         );
     }
 

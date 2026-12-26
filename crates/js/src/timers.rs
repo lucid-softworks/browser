@@ -94,19 +94,18 @@ impl Clock {
                 return None;
             }
         } else {
-            // Long timeouts must wait for real time, including test harness deadlines.
-            if task.when - now > 5000. {
+            // Bound the whole virtual load. A chain of short timeouts must
+            // not advance past long deadlines while waiting for host work.
+            if task.when > 5000. {
                 return None;
             }
             self.virtual_ms = now.max(task.when);
         }
         if task.kind == Kind::Interval {
             self.tasks[index].fired = true;
-            self.tasks[index].when = if self.real_start.is_some() {
-                task.when
-            } else {
-                self.virtual_ms
-            } + task.delay;
+            // A late interval gets one turn, not a backlog of missed firings.
+            // Otherwise a short interval can permanently outrank queued tasks.
+            self.tasks[index].when = now.max(self.virtual_ms) + task.delay;
         } else {
             self.tasks.swap_remove(index);
             self.free.push(task.slot);
@@ -119,6 +118,14 @@ fn clock(ctx: &Ctx) -> Rc<RefCell<Clock>> {
     ctx.realm_resource_for_host(&ctx.global_this())
         .expect("realm timer clock")
 }
+pub(super) fn has_frame(ctx: &Ctx) -> bool {
+    clock(ctx)
+        .borrow()
+        .tasks
+        .iter()
+        .any(|task| task.kind == Kind::Frame)
+}
+
 fn roots(ctx: &Ctx) -> Value {
     ctx.realm_value_for_host(&ctx.global_this(), "browser.timerSlots")
         .expect("realm timer slots")
@@ -366,4 +373,39 @@ pub(super) fn run_phase(ctx: &mut Ctx, phase: &str) -> bool {
         run(ctx, Value::Undefined, &[Value::str(phase)]),
         Ok(Value::Bool(true))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overdue_interval_yields_to_already_queued_tasks() {
+        let mut clock = Clock::default();
+        clock.enter_realtime(0.);
+        let interval = Task {
+            id: 1,
+            slot: 0,
+            argc: 0,
+            kind: Kind::Interval,
+            delay: 10.,
+            when: 10.,
+            fired: false,
+        };
+        clock.tasks.push(interval);
+        clock.tasks.push(Task {
+            id: 2,
+            slot: 1,
+            kind: Kind::Timeout,
+            when: 80.,
+            ..interval
+        });
+
+        assert_eq!(clock.due("task", 100.).unwrap().id, 1);
+        clock.begin();
+        assert_eq!(clock.due("task", 101.).unwrap().id, 2);
+        clock.begin();
+        assert!(clock.due("task", 109.).is_none());
+        assert_eq!(clock.due("task", 110.).unwrap().id, 1);
+    }
 }
