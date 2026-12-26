@@ -114,6 +114,13 @@ fn row_minimum(
             }
             width += contribution + m.left + m.right;
             count += 1;
+        } else if display_of(child, styles) == style::Display::InlineFlex
+            && (child.style.white_space == style::WhiteSpace::Nowrap
+                || style_of(child, styles)
+                    .is_some_and(|cs| cs.get_property("white-space") == "nowrap"))
+        {
+            // An atomic inline contributes its outer width even when it clips its label.
+            width = width.max(intrinsic_width(child, styles, measurer) + m.left + m.right);
         } else if matches!(child.content, BoxContent::Block)
             && explicit_width(child, styles).is_none()
         {
@@ -335,7 +342,15 @@ pub(crate) fn layout_flex_with_height(
         };
         let auto_min = if main_horizontal
             && ccs.min_width.is_none()
-            && (ccs.flex_basis.is_some() || ccs.flex_basis_pct.is_some())
+            && (ccs.flex_basis.is_some()
+                || ccs.flex_basis_pct.is_some()
+                || (matches!(
+                    ccs.display,
+                    style::Display::Flex | style::Display::InlineFlex
+                ) && matches!(
+                    ccs.flex_direction,
+                    style::FlexDirection::Column | style::FlexDirection::ColumnReverse
+                )))
             && ccs.width.is_none()
             && ccs.width_pct.is_none()
         {

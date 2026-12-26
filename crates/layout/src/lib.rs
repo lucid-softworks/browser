@@ -2010,6 +2010,55 @@ mod tests {
     }
 
     #[test]
+    fn flex_auto_basis_column_reserves_width_for_widest_nowrap_control() {
+        for extra in ["", "min-width:0", "overflow:auto"] {
+            let mut doc = dom::Document::new();
+            let row = doc.append_element(doc.root(), "div");
+            let copy = doc.append_element(row, "div");
+            let column = doc.append_element(row, "div");
+            set_attr(&mut doc, row, "style", "display:flex;width:240px");
+            doc.append_child(copy, dom::NodeData::Text("word ".repeat(40)));
+            set_attr(
+                &mut doc,
+                column,
+                "style",
+                &format!("display:flex;flex-direction:column;{extra}"),
+            );
+            for label in ["Customize", "Reject"] {
+                let wrapper = doc.append_element(column, "div");
+                set_attr(&mut doc, wrapper, "style", "width:100%");
+                let group = doc.append_element(wrapper, "div");
+                set_attr(&mut doc, group, "style", "min-width:0");
+                let control = doc.append_element(group, "button");
+                set_attr(
+                    &mut doc,
+                    control,
+                    "style",
+                    "display:inline-flex;white-space-collapse:collapse;text-wrap-mode:nowrap;width:100%;overflow:hidden;padding:0;border:0",
+                );
+                let inner = doc.append_element(control, "div");
+                set_attr(
+                    &mut doc,
+                    inner,
+                    "style",
+                    "display:flex;padding:0 8px;font-size:16px",
+                );
+                doc.append_child(inner, dom::NodeData::Text(label.into()));
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+            let width = rect_of(&tree, column).width;
+            let widest = Stub.text_width("Customize", 16., 400., None) + 16.;
+            if extra.is_empty() {
+                assert!((width - widest).abs() < 0.01, "width={width}");
+            } else {
+                assert!(width < widest, "{extra} width={width}");
+            }
+            assert!((rect_of(&tree, copy).width + width - 240.).abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn flex_auto_minimum_keeps_nested_single_line_items_apart() {
         for (extra, expected) in [
             ("", 110.),
