@@ -578,7 +578,12 @@ pub(crate) fn layout_flex_with_height(
             let measured = cached.unwrap_or_else(|| {
                 let mut probe = child.clone();
                 probe.dimensions = dimensions;
-                let height = layout_flex_item_contents(&mut probe, ctx, styles, measurer);
+                // Baseline probes walk laid-out descendants, even inside another measurement.
+                let probe_ctx = Ctx {
+                    measuring_flex: !baseline,
+                    ..ctx
+                };
+                let height = layout_flex_item_contents(&mut probe, probe_ctx, styles, measurer);
                 if baseline {
                     let last = resolved == style::AlignSelf::LastBaseline;
                     item_baseline[mi] = Some(flex_item_baseline(&probe, last, vertical_wm, styles));
@@ -900,7 +905,9 @@ pub(crate) fn layout_flex_with_height(
             } else {
                 child_height
             };
-            layout_item_contents_with_height(child, ctx, styles, measurer, final_height);
+            if !ctx.measuring_flex {
+                layout_item_contents_with_height(child, ctx, styles, measurer, final_height);
+            }
 
             if main_horizontal {
                 pos += item_main + auto_space + main_gap + between_extra;

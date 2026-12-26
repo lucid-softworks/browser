@@ -8,6 +8,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ctx<'a> {
     pub(crate) flex_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, FlexProbe>>,
+    /// A temporary flex measurement needs item extents but discards descendant positions.
+    pub(crate) measuring_flex: bool,
     pub(crate) positioned: Rect,
     /// Nearest size query container's content height, falling back to the viewport.
     pub(crate) query_height: f32,

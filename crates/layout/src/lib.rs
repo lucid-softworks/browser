@@ -95,6 +95,7 @@ pub fn layout_document(
     // The initial containing block (for absolutes with no positioned ancestor) is the viewport.
     let ctx = Ctx {
         flex_probes: &Default::default(),
+        measuring_flex: false,
         positioned: viewport,
         query_height: viewport.height,
         quirks_table_basis: None,
@@ -1937,32 +1938,39 @@ mod tests {
                 Stub.line_height(px, family)
             }
         }
-        let mut doc = dom::Document::new();
-        let mut parent = doc.root();
-        for _ in 0..10 {
-            parent = doc.append_element(parent, "div");
+        for wrapped in [false, true] {
+            let mut doc = dom::Document::new();
+            let mut parent = doc.root();
+            for _ in 0..10 {
+                // Block wrappers prevent adjacent flex containers from sharing a probe.
+                if wrapped {
+                    parent = doc.append_element(parent, "div");
+                    set_attr(&mut doc, parent, "style", "width:210px;height:32px");
+                }
+                parent = doc.append_element(parent, "div");
+                set_attr(
+                    &mut doc,
+                    parent,
+                    "style",
+                    "display:flex;width:200px;height:32px;margin-left:2px;flex-shrink:0",
+                );
+            }
+            let leaf = doc.append_element(parent, "div");
             set_attr(
                 &mut doc,
-                parent,
+                leaf,
                 "style",
-                "display:flex;width:200px;height:32px;margin-left:2px;flex-shrink:0",
+                "width:100px;font-size:10px;line-height:15px",
             );
+            doc.append_child(leaf, dom::NodeData::Text("hello".into()));
+            let measurer = Count(std::cell::Cell::new(0));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 600., 400., &measurer, &HashMap::new(), None);
+            let r = rect_of(&tree, leaf);
+            assert_eq!((r.x, r.width, r.height), (20., 100., 32.));
+            let calls = measurer.0.get();
+            assert!((1..100).contains(&calls), "text measured {calls} times");
         }
-        let leaf = doc.append_element(parent, "div");
-        set_attr(
-            &mut doc,
-            leaf,
-            "style",
-            "width:100px;font-size:10px;line-height:15px",
-        );
-        doc.append_child(leaf, dom::NodeData::Text("hello".into()));
-        let measurer = Count(std::cell::Cell::new(0));
-        let styles = style::cascade(&doc, &[]);
-        let tree = layout_document(&doc, &styles, 600., 400., &measurer, &HashMap::new(), None);
-        let r = rect_of(&tree, leaf);
-        assert_eq!((r.x, r.width, r.height), (20., 100., 32.));
-        let calls = measurer.0.get();
-        assert!((1..100).contains(&calls), "text measured {calls} times");
     }
 
     #[test]
