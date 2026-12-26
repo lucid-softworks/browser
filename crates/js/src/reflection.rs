@@ -350,8 +350,8 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
             if matches!(kind, FrameUrl) {
                 ctx.member_set(&obj, "__frameLoadedKey", Undefined)?;
                 ctx.member_set(&obj, "__cwinReal", Undefined)?;
-                let _ = ctx.invoke(load, global, &[obj]);
-            } else if ctx.member_get(&obj, "isConnected")?.boolean_value(ctx) {
+            }
+            if ctx.member_get(&obj, "isConnected")?.boolean_value(ctx) {
                 ctx.invoke(load, global, &[obj])?;
             }
         }

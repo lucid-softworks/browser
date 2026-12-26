@@ -278,6 +278,11 @@ pub(crate) fn drain_event_loop(
         } else {
             run_due_timers(scope)
         };
+        // The microtask queue is shared by all realms. Finish the page task
+        // before a child frame or worker can drain it against its own globals.
+        if ran {
+            scope.drain_microtasks_for_host();
+        }
         let (wran, wif) = pump_realms(scope);
         worker_in_flight = wif;
         iterations += 1;

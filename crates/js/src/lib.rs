@@ -9187,6 +9187,37 @@ mod tests {
     }
 
     #[test]
+    fn timer_await_resumes_in_page_before_pumping_iframes() {
+        let page = html::parse("<body><iframe></iframe></body>");
+        let script = r#"
+            var pageSetting = "parent";
+            setTimeout(async () => {
+                const owner = window;
+                await Promise.resolve();
+                owner.document.title = [window === owner, location.pathname, pageSetting].join();
+            }, 0);
+        "#;
+        let (session, _, outputs) = Session::new(
+            page,
+            vec![script.into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/home",
+            no_fetch(),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert_eq!(
+            session.repl_eval("document.title").0,
+            "true,/home,parent",
+            "{outputs:?}"
+        );
+    }
+
+    #[test]
     fn blank_frame_adoption_moves_the_original_wrapper() {
         let page = html::parse(r#"<body><iframe src="about:blank"></iframe></body>"#);
         let script = r#"
@@ -9447,6 +9478,44 @@ mod tests {
         assert_eq!(
             e.attrs.get("data-ref").map(String::as_str),
             Some("https://parent.test/")
+        );
+    }
+
+    #[test]
+    fn iframe_messages_use_initial_name_and_sender_origin() {
+        let (doc, _) = doc_with_body("");
+        let script = r#"
+            const messages = [];
+            addEventListener("message", e => messages.push(e.data + ":" + e.origin));
+            for (const mode of ["remote", "local", "opaque"]) {
+                const frame = document.createElement("iframe");
+                if (mode === "opaque") frame.setAttribute("sandbox", "allow-scripts");
+                if (mode === "remote") frame.src = "https://redirect.test/start";
+                else frame.srcdoc = "<script>parent.postMessage(window.name, '*')<\/script>";
+                frame.name = mode;
+                document.body.appendChild(frame);
+            }
+        "#;
+        let (session, _, outputs) = Session::new(
+            doc,
+            vec![script.into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://parent.test/path",
+            no_fetch(),
+            Arc::new(|_, url, _, _| {
+                assert_eq!(url, "https://redirect.test/start");
+                Some(r#"{"ok":true,"status":200,"url":"https://player.test:8443/embed","body":"<script>parent.postMessage(window.name, '*')</script>"}"#.into())
+            }),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert_eq!(
+            session.repl_eval("messages.sort().join('|')").0,
+            "local:https://parent.test|opaque:null|remote:https://player.test:8443",
+            "{outputs:?}",
         );
     }
 

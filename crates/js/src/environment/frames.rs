@@ -78,45 +78,47 @@ fn operation(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
             ctx.member_set(&map, &key, win.clone())?;
             return Ok(win);
         }
-        "__frameDeliverToParent" => {
-            let key = ctx.coerce_string(id)?;
-            let map = global(ctx, "__framesByNode")?;
-            let el = ctx.member_get(&map, &key)?;
-            let src = if el.as_obj().is_some() {
-                ctx.member_get(&el, "contentWindow")?
-            } else {
-                let opened = global(ctx, "__openedWindowsById")?;
-                ctx.member_get(&opened, &key)?
-            };
-            let value = arg(args, 1);
-            let data = call(ctx, "structuredClone", std::slice::from_ref(value))
-                .unwrap_or_else(|_| value.clone());
-            let dispatch = ctx.new_native_fn(
-                "deliver",
-                0,
-                Rc::new(|ctx, _, args| {
-                    let ports = ctx.make_array(vec![]);
-                    let ev = event(
-                        ctx,
-                        "MessageEvent",
-                        "message",
-                        &[
-                            ("data", args[0].clone()),
-                            ("origin", Value::str("")),
-                            ("lastEventId", Value::str("")),
-                            ("source", args[1].clone()),
-                            ("ports", ports),
-                        ],
-                    )?;
-                    call(ctx, "dispatchEvent", &[ev])
-                }),
-            );
-            schedule(ctx, dispatch, &[Undefined, data, src])?;
-        }
         _ => unreachable!(),
     }
     Ok(Undefined)
 }
+/// Queue the sender's origin together with the cloned data, before navigation
+/// can replace the sending realm. Only the host supplies this metadata.
+pub(crate) fn deliver_to_parent(ctx: &mut Ctx, id: Value, value: Value, origin: Value) -> Js<()> {
+    let _host = enter_host(ctx);
+    let key = ctx.coerce_string(&id)?;
+    let map = global(ctx, "__framesByNode")?;
+    let el = ctx.member_get(&map, &key)?;
+    let src = if el.as_obj().is_some() {
+        ctx.member_get(&el, "contentWindow")?
+    } else {
+        let opened = global(ctx, "__openedWindowsById")?;
+        ctx.member_get(&opened, &key)?
+    };
+    let data = call(ctx, "structuredClone", std::slice::from_ref(&value)).unwrap_or(value);
+    let dispatch = ctx.new_native_fn(
+        "deliver",
+        0,
+        Rc::new(|ctx, _, args| {
+            let ports = ctx.make_array(vec![]);
+            let ev = event(
+                ctx,
+                "MessageEvent",
+                "message",
+                &[
+                    ("data", args[0].clone()),
+                    ("origin", args[2].clone()),
+                    ("lastEventId", Value::str("")),
+                    ("source", args[1].clone()),
+                    ("ports", ports),
+                ],
+            )?;
+            call(ctx, "dispatchEvent", &[ev])
+        }),
+    );
+    schedule(ctx, dispatch, &[Undefined, data, src, origin])
+}
+
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     for name in ["__framesByNode", "__openedWindowsById"] {
@@ -133,7 +135,6 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             ("__loadFrameEl", 3),
             ("__frameLocationProxy", 1),
             ("__makeOpenedWindow", 1),
-            ("__frameDeliverToParent", 2),
         ],
         operation,
     )?;

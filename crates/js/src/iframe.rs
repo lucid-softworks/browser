@@ -498,17 +498,20 @@ fn build_browsing_context(
     // A sandboxed <iframe> without `allow-same-origin` has an opaque origin; storage APIs
     // (e.g. cookieStore) must then throw SecurityError. Read the element's `sandbox` attribute from
     // the parent document. (Auxiliary windows have synthetic node ids and are never sandboxed here.)
+    let mut frame_name = String::new();
     let opaque_origin = !is_aux && {
         let doc = page_state.doc.borrow();
         match &doc.get(dom::NodeId(node_id as usize)).data {
-            dom::NodeData::Element(e) => e
-                .attrs
-                .get("sandbox")
-                .map(|s| {
-                    !s.split_whitespace()
-                        .any(|t| t.eq_ignore_ascii_case("allow-same-origin"))
-                })
-                .unwrap_or(false),
+            dom::NodeData::Element(e) => {
+                frame_name = e.attrs.get("name").cloned().unwrap_or_default();
+                e.attrs
+                    .get("sandbox")
+                    .map(|s| {
+                        !s.split_whitespace()
+                            .any(|t| t.eq_ignore_ascii_case("allow-same-origin"))
+                    })
+                    .unwrap_or(false)
+            }
             _ => false,
         }
     };
@@ -609,6 +612,21 @@ fn build_browsing_context(
         page_state.cookie_getter.clone(),
         page_state.cookie_setter.clone(),
     );
+    let origin = if opaque_origin {
+        "null".to_owned()
+    } else if srcdoc.is_some() || frame_url == "about:blank" {
+        scope
+            .realm_value_for_host(&parent.global, "browser.frameOrigin")
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| serialized_origin(&page_url))
+    } else {
+        serialized_origin(&frame_url)
+    };
+    scope.set_realm_value_for_host(
+        &ctx_global.global,
+        "browser.frameOrigin",
+        Value::str(origin),
+    );
     register_host_state(scope, &ctx_global.global, state);
     let parent_addr = scope.object_addr(&parent.global);
     let had_prev = with_frames(scope, |r, scope| {
@@ -633,6 +651,7 @@ fn build_browsing_context(
         let _host = child_host.enter();
         let global = ctx.global_this();
         for (key, value) in [
+            ("name", js_str(ctx, &frame_name)),
             ("__navType", js_str(ctx, &nav_type)),
             ("__hadPreviousDoc", Value::Bool(had_prev)),
             ("__redirectCount", Value::Num(redirect_count)),
@@ -760,11 +779,20 @@ fn prim_frame_post_to_frame(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     }
 }
 
+fn serialized_origin(url: &str) -> String {
+    wurl::Url::parse(url)
+        .map(|url| url.origin())
+        .unwrap_or_else(|_| "null".into())
+}
+
 /// `__framePostToParent(nodeId, value)`. Frame → page: deliver a message to the page window, with
 /// the source frame's node id so the page can set `event.source` to its contentWindow.
 fn prim_frame_post_to_parent(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let node_id = args.get(0).number_value(scope).unwrap_or(0.0);
     let value = args.get(1);
+    let origin = scope
+        .realm_value_for_host(&scope.global_this(), "browser.frameOrigin")
+        .unwrap_or_else(|| Value::str("null"));
     let caller_addr = scope.object_addr(&scope.global_this());
     let page_g = with_frames(scope, |r, scope| {
         r.borrow()
@@ -775,10 +803,11 @@ fn prim_frame_post_to_parent(scope: &mut Ctx, args: NativeArgs, _rv: &mut Native
     .or_else(|| crate::worker::page_context(scope));
     if let Some(page_g) = page_g {
         let _ = with_realm(scope, &page_g, move |ctx| {
-            crate::worker::call_global_fn(
+            let _ = crate::environment::frames::deliver_to_parent(
                 ctx,
-                "__frameDeliverToParent",
-                &[Value::Num(node_id), value],
+                Value::Num(node_id),
+                value,
+                origin,
             );
         });
     }
