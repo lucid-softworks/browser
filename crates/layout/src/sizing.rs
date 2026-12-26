@@ -165,6 +165,16 @@ pub(crate) fn display_of(
             } else if cs.display == style::Display::Inline && cs.display_block {
                 // Legacy flag set without the enum being updated.
                 style::Display::Block
+            } else if boxx.style.is_single_line_input {
+                // The outer display participates in its parent's formatting
+                // context. The editor itself always lays out one inline line.
+                match cs.display {
+                    style::Display::Flex | style::Display::Grid => style::Display::Block,
+                    style::Display::InlineFlex | style::Display::InlineGrid => {
+                        style::Display::InlineBlock
+                    }
+                    _ => cs.display,
+                }
             } else {
                 cs.display
             }

@@ -844,6 +844,8 @@ pub(crate) fn build_replaced_or_control(
         let single_line = is_input && text_field;
         let mut ps = ps;
         if single_line {
+            // The field paints its decoration once for both the text and caret.
+            clear_box_effects(&mut ps);
             // A value or placeholder is one unwrapped line, even in a narrow flex item.
             ps.white_space = style::WhiteSpace::Pre;
             bx.style.clips_overflow = true;
@@ -1331,16 +1333,20 @@ pub(crate) fn nearest_element_style(
                     style::Position::Absolute | style::Position::Fixed
                 )
             {
-                run.background_color = None;
-                run.extras = None;
-                run.opacity = 1.;
-                run.clips_overflow = false;
+                clear_box_effects(&mut run);
             }
             return run;
         }
         id = parent;
     }
     PaintStyle::default()
+}
+
+fn clear_box_effects(run: &mut PaintStyle) {
+    run.background_color = None;
+    run.extras = None;
+    run.opacity = 1.;
+    run.clips_overflow = false;
 }
 
 /// The `white-space` of the nearest element ancestor of node `id` (defaults to Normal). Resolved at

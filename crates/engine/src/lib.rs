@@ -5637,6 +5637,53 @@ mod tests {
     }
 
     #[test]
+    fn flex_and_grid_inputs_keep_one_centered_editor_and_one_shadow() {
+        for display in ["flex", "inline-flex", "grid", "inline-grid"] {
+            let mut e = load_rendered(
+                &format!(
+                    r#"<!doctype html><style>
+                    body {{ margin:0 }}
+                    input {{ display:{display}; width:180px; height:48px; padding:0 12px;
+                        border:0; background:white; box-shadow:inset 0 0 0 2px red;
+                        font:16px/20px sans-serif; color:blue }}
+                    input::placeholder {{ color:blue }}
+                </style><input type="search" id="field" placeholder="Search">"#
+                ),
+                "browser_single_line_editor.html",
+                240,
+                80,
+            );
+            for script in ["", "field.focus()", "field.value='Search'"] {
+                if !script.is_empty() {
+                    e.console_eval(script);
+                    e.render();
+                }
+                let rows: Vec<_> = (0..48)
+                    .filter(|&y| {
+                        (10..120).any(|x| {
+                            let (r, _, b) = px_at(&e, x, y);
+                            b > r
+                        })
+                    })
+                    .collect();
+                assert!(
+                    !rows.is_empty() && rows.iter().all(|y| (11..37).contains(y)),
+                    "{display} {script}: {rows:?}"
+                );
+                let (r, _, b) = px_at(&e, 0, 24);
+                assert!(r > b, "missing outer shadow in {display} {script}");
+                assert!(
+                    (3..150).all(|x| (3..45).all(|y| {
+                        let (r, _, b) = px_at(&e, x, y);
+                        r <= b
+                    })),
+                    "duplicate shadow in {display} {script}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn empty_input_centers_and_colors_only_its_placeholder() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
