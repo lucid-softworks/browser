@@ -1,4 +1,4 @@
-//! Constructed images retain decode callbacks until the matching request finishes.
+//! Native media constructors, playback ranges and image decode callbacks.
 use super::*;
 fn error(ctx: &mut Ctx) -> Value {
     exception(ctx, "EncodingError", "Image decoding failed")
@@ -96,6 +96,7 @@ fn finish(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    install_time_ranges(ctx)?;
     let g = ctx.global_this();
     let ctor = ctx.new_native_fn("Image", 2, Rc::new(image));
     let html = global(ctx, "HTMLImageElement")?;
@@ -120,4 +121,74 @@ fn audio(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         ctx.member_set(&el, "src", src.clone())?;
     }
     Ok(el)
+}
+
+const SNAPSHOTS: &str = "media.timeRanges";
+
+/// Store a snapshot of normalized intervals, independent of subsequent playback.
+pub(crate) fn time_ranges(ctx: &mut Ctx, ranges: Vec<(f64, f64)>) -> Js {
+    let obj = instance(ctx, "TimeRanges")?;
+    let endpoints = ctx.make_array(
+        ranges
+            .into_iter()
+            .flat_map(|(start, end)| [Num(start), Num(end)])
+            .collect(),
+    );
+    let snapshots = collections::root(ctx, SNAPSHOTS);
+    invoke(ctx, &snapshots, "set", &[obj.clone(), endpoints])?;
+    Ok(obj)
+}
+
+fn range_member(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
+    let snapshots = collections::root(ctx, SNAPSHOTS);
+    let data = invoke(ctx, &snapshots, "get", &[obj])?;
+    if matches!(data, Undefined) {
+        return Err(ctx.make_error("TypeError", "Expected a TimeRanges object"));
+    }
+    let len = number(ctx, &data, "length")? / 2.;
+    if op == "length" {
+        return Ok(Num(len));
+    }
+    let Some(raw) = args.first() else {
+        return Err(ctx.make_error("TypeError", "A range index is required"));
+    };
+    let index = ctx.coerce_number(raw)?.trunc().rem_euclid(4294967296.) as u32;
+    if f64::from(index) >= len {
+        return Err(exception(
+            ctx,
+            "IndexSizeError",
+            "Range index out of bounds",
+        ));
+    }
+    let offset = index * 2 + u32::from(op == "end");
+    ctx.member_get(&data, &offset.to_string())
+}
+
+fn install_time_ranges(ctx: &mut Ctx) -> Js<()> {
+    let weak = global(ctx, "WeakMap")?;
+    let map = ctx.construct_value(weak, &[])?;
+    ctx.set_realm_value_for_host(&ctx.global_this(), SNAPSHOTS, map);
+    let proto = prototype(ctx, "TimeRanges")?;
+    let length = ctx.new_native_fn(
+        "get length",
+        0,
+        Rc::new(|ctx, obj, args| range_member(ctx, obj, "length", args)),
+    );
+    ctx.define_accessor_value(&proto, "length", Some(length), None, true);
+    methods(ctx, &proto, &[("start", 1), ("end", 1)], range_member)?;
+    let media = prototype(ctx, "HTMLMediaElement")?;
+    for name in ["buffered", "played", "seekable"] {
+        let getter = ctx.new_native_fn(
+            &format!("get {name}"),
+            0,
+            Rc::new(|ctx, el, _| {
+                if !matches!(activation::tag(ctx, &el).as_str(), "audio" | "video") {
+                    return Err(ctx.make_error("TypeError", "Expected a media element"));
+                }
+                super::time_ranges(ctx, Vec::new())
+            }),
+        );
+        ctx.define_accessor_value(&media, name, Some(getter), None, true);
+    }
+    Ok(())
 }

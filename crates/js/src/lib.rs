@@ -5718,6 +5718,45 @@ mod tests {
     }
 
     #[test]
+    fn media_time_ranges_are_independent_read_only_snapshots() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<video></video>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let ranges = environment::time_ranges(ctx, vec![(0.25, 1.), (2., 3.5)])
+            .unwrap_or_else(|_| panic!("failed to expose media ranges"));
+        ctx.member_set(&ctx.global_this(), "ranges", ranges)
+            .unwrap_or_else(|_| panic!("failed to expose media ranges"));
+        let out = eval_source(
+            ctx,
+            r#"
+            const v = document.querySelector('video');
+            function throws(name, fn) {
+                try { fn(); } catch (error) { return error.name === name; }
+                return false;
+            }
+            const empty = [v.played, v.buffered, v.seekable, new Audio().played];
+            [empty.every(r => r instanceof TimeRanges && r.length === 0 &&
+                throws('IndexSizeError', () => r.start(0)) &&
+                throws('IndexSizeError', () => r.end(0))),
+             v.played !== v.played, !Reflect.set(ranges, 'length', 0),
+             ranges.length === 2, ranges.start(0) === 0.25, ranges.end(1) === 3.5,
+             ranges.start(1.9) === 2, ranges.end(4294967296) === 1,
+             throws('IndexSizeError', () => ranges.start(-1)),
+             throws('TypeError', () => ranges.end()),
+             throws('TypeError', () => new TimeRanges()),
+             throws('TypeError', () => ranges.start.call({}, 0))
+            ].every(Boolean)
+        "#,
+            "media-ranges",
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{:?}", out.error);
+    }
+
+    #[test]
     fn media_elements_share_playback_methods_and_audio_constructs_a_node() {
         let out = env_eval(
             "https://example.test/",

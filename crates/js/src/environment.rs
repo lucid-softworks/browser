@@ -25,6 +25,7 @@ pub(crate) mod lifecycle;
 pub(super) mod location;
 pub(super) mod locks;
 pub(super) mod media;
+pub(crate) use media::time_ranges;
 pub(super) mod navigator;
 pub(super) mod network;
 pub(super) mod nodes;

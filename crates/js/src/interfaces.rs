@@ -34,7 +34,6 @@ const DOM_INTERFACES: &[&str] = &[
     "StylePropertyMap",
     "Selection",
     "TextMetrics",
-    "TimeRanges",
     "ValidityState",
     "HTMLFormControlsCollection",
     "RadioNodeList",
@@ -92,6 +91,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let proto = ctx.member_get(&win, "prototype")?;
     collections::reflect(ctx, "setPrototypeOf", &[global.clone(), proto])?;
     classes.install(ctx, "AbstractRange", None, false)?;
+    classes.install(ctx, "TimeRanges", None, true)?;
     for &name in DOM_INTERFACES {
         classes.install(ctx, name, None, false)?;
     }
