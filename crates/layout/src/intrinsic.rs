@@ -179,10 +179,13 @@ pub(crate) fn intrinsic_width(
     let mut words: Vec<InlineWord> = Vec::new();
     // Atomic children contribute their own intrinsic width below, including their text.
     collect_inline_words(&boxx.children, &mut words, &|child| {
-        !matches!(
-            display_of(child, styles),
-            style::Display::InlineBlock | style::Display::InlineFlex | style::Display::InlineGrid
-        )
+        matches!(child.content, BoxContent::Inline)
+            && !matches!(
+                display_of(child, styles),
+                style::Display::InlineBlock
+                    | style::Display::InlineFlex
+                    | style::Display::InlineGrid
+            )
     });
     if !words.is_empty() {
         let mut line_w = 0.0f32;

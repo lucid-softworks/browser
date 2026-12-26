@@ -3662,6 +3662,33 @@ mod tests {
     }
 
     #[test]
+    fn auto_inline_block_wraps_paragraphs_without_splitting_words() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let panel = doc.append_element(body, "div");
+        let p = doc.append_element(panel, "p");
+        doc.append_child(p, dom::NodeData::Text("hello world again".into()));
+        let styles = HashMap::from([
+            (body, block_style(true)),
+            (
+                panel,
+                style::ComputedStyle {
+                    display: style::Display::InlineBlock,
+                    ..Default::default()
+                },
+            ),
+            (p, block_style(true)),
+        ]);
+        for (available, expected) in [(80., 80.), (32., 48.)] {
+            let root =
+                layout_document(&doc, &styles, available, 600., &Stub, &HashMap::new(), None);
+            let rect = rect_of(&root, panel);
+            assert!((rect.width - expected).abs() < 0.1, "{rect:?}");
+            assert!(rect.height > 32., "{rect:?}");
+        }
+    }
+
+    #[test]
     fn inline_block_sits_inline_with_intrinsic_width() {
         // body > p > [ "ab", inline-block span("XY"), "cd" ]
         let mut doc = dom::Document::new();

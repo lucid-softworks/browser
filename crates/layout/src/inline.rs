@@ -610,7 +610,7 @@ pub(crate) fn collect_inline_items(
             // Lay the atomic box out as a block at a tentative origin (0,0); it'll be repositioned on
             // its line. An atomic box with an EXPLICIT width (px or %) resolves it against the inline
             // formatting context's width (`cb_width`) — so e.g. `width:73%` works. An AUTO-width
-            // atomic shrink-to-fits to its intrinsic (max-content) width.
+            // inline-block fits the available width between its intrinsic limits.
             let m = child.dimensions.margin;
             // A textarea resolves its own auto size from its grid. Keep the real
             // containing block for percentage constraints on that intrinsic size.
@@ -618,7 +618,16 @@ pub(crate) fn collect_inline_items(
             let width = if textarea || resolved_width(&child, styles, cb_width).is_some() {
                 cb_width
             } else {
-                intrinsic_width(&child, styles, measurer) + m.left + m.right
+                let preferred = intrinsic_width(&child, styles, measurer) + m.left + m.right;
+                if preferred > cb_width && display_of(&child, styles) == style::Display::InlineBlock
+                {
+                    let minimum = crate::table::cell_min_content_width(&child, styles, measurer)
+                        + m.left
+                        + m.right;
+                    preferred.min(cb_width.max(minimum))
+                } else {
+                    preferred
+                }
             };
             let containing = Rect {
                 x: 0.0,
@@ -830,8 +839,8 @@ pub(crate) fn collect_inline_items(
     }
 }
 
-/// Recursively collect words from an inline subtree (used by intrinsic sizing). Inline element
-/// boxes contribute their children's words.
+/// Collect words for intrinsic sizing. Min-content needs the widest word
+/// across paragraphs, while max-content measures each block separately.
 pub(crate) fn collect_inline_words(
     children: &[LayoutBox],
     out: &mut Vec<InlineWord>,
@@ -854,7 +863,7 @@ pub(crate) fn collect_inline_words(
                     }
                 }
             }
-            BoxContent::Inline if descend(child) => {
+            BoxContent::Inline | BoxContent::Block | BoxContent::Anonymous if descend(child) => {
                 collect_inline_words(&child.children, out, descend);
             }
             _ => {}

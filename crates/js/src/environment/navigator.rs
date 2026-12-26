@@ -228,23 +228,24 @@ pub(crate) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     })?;
     ctx.member_set(g, "WebContactsTest", ctor)?;
     let ua = browser_identity::user_agent();
-    let nav = object(
-        ctx,
-        &[
-            ("userAgent", Value::str(ua)),
-            (
-                "appVersion",
-                Value::str(ua.strip_prefix("Mozilla/").unwrap_or(ua)),
-            ),
-            ("appName", Value::str("Netscape")),
-            ("appCodeName", Value::str("Mozilla")),
-            ("product", Value::str("Gecko")),
-            ("platform", Value::str(browser_identity::NAVIGATOR_PLATFORM)),
-            ("vendor", Value::str("")),
-            ("vendorSub", Value::str("")),
-            ("language", Value::str("en-US")),
-        ],
-    )?;
+    wrappers::Interfaces::new(ctx)?.install(ctx, "Navigator", None, true)?;
+    let nav = instance(ctx, "Navigator")?;
+    for (k, v) in [
+        ("userAgent", Value::str(ua)),
+        (
+            "appVersion",
+            Value::str(ua.strip_prefix("Mozilla/").unwrap_or(ua)),
+        ),
+        ("appName", Value::str("Netscape")),
+        ("appCodeName", Value::str("Mozilla")),
+        ("product", Value::str("Gecko")),
+        ("platform", Value::str(browser_identity::NAVIGATOR_PLATFORM)),
+        ("vendor", Value::str("")),
+        ("vendorSub", Value::str("")),
+        ("language", Value::str("en-US")),
+    ] {
+        ctx.member_set(&nav, k, v)?;
+    }
     let langs = ctx.make_array(vec![Value::str("en-US"), Value::str("en")]);
     for (k, v) in [
         ("languages", langs),

@@ -5858,6 +5858,52 @@ mod tests {
     }
 
     #[test]
+    fn startup_can_probe_browser_prototypes_and_clear_console_output() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            console.log('before');
+            console.clear();
+            console.log('after');
+            let illegal = false;
+            try { new Navigator(); } catch (e) { illegal = e instanceof TypeError; }
+            illegal && Object.getPrototypeOf(navigator) === Navigator.prototype &&
+              navigator instanceof Navigator && navigator.constructor === Navigator &&
+              Object.prototype.toString.call(navigator) === '[object Navigator]' &&
+              Object.getPrototypeOf(RTCPeerConnection.prototype) === EventTarget.prototype
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{out:?}");
+        assert_eq!(out.console, ["after"]);
+    }
+
+    #[test]
+    fn peer_connections_have_independent_state_and_report_unavailable_transport() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const pc = new RTCPeerConnection(), other = new RTCPeerConnection({});
+            let fired = false;
+            pc.addEventListener('probe', () => fired = true);
+            pc.dispatchEvent(new Event('probe'));
+            pc.createOffer().catch(e => console.log(e.name));
+            pc.close();
+            pc.close();
+            pc.createOffer().catch(e => console.log(e.name));
+            let illegal = false;
+            try { pc.close.call({}); } catch (e) { illegal = e instanceof TypeError; }
+            fired && illegal && pc instanceof EventTarget && pc.connectionState === 'closed' &&
+              pc.iceConnectionState === 'closed' && pc.signalingState === 'closed' &&
+              other.connectionState === 'new' && other.signalingState === 'stable' &&
+              other.getSenders().length === 0 && other.getReceivers().length === 0 &&
+              other.getTransceivers().length === 0
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{out:?}");
+        assert_eq!(out.console, ["NotSupportedError", "InvalidStateError"]);
+    }
+
+    #[test]
     fn navigator_uses_the_network_identity() {
         let ua = browser_identity::user_agent();
         let out = env_eval(
@@ -6029,7 +6075,8 @@ mod tests {
     fn match_media_returns_non_matching_list() {
         let out = env_eval(
             "https://example.com/",
-            "matchMedia('(max-width: 600px)').matches === false",
+            "!matchMedia('(max-width: 600px)').matches && \
+             matchMedia('(min-width:601px)and (min-height:1px)').matches",
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("true"));

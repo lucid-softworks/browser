@@ -303,7 +303,9 @@ pub(crate) fn cell_min_content_width(
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     let mut words: Vec<InlineWord> = Vec::new();
-    collect_inline_words(&boxx.children, &mut words, &|_| true);
+    collect_inline_words(&boxx.children, &mut words, &|child| {
+        !is_out_of_flow(child, styles) && display_of(child, styles) != style::Display::Table
+    });
     let mut max_word = 0.0f32;
     for w in &words {
         for token in w.text.split_whitespace() {

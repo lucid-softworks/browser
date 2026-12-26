@@ -1839,6 +1839,9 @@ pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<()
     ] {
         scope.member_set(&console, method, log.clone())?;
     }
+    set_fn(scope, &console, "clear", |scope, _, _| {
+        host_state(scope).console.borrow_mut().clear();
+    });
     for method in ["groupEnd", "count", "time", "timeEnd"] {
         set_fn(scope, &console, method, |_, _, _| {});
     }

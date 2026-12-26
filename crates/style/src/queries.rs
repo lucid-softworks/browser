@@ -33,6 +33,11 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
     if lower.contains(['\n', '\r', '\t', '\x0c']) {
         lower = lower.replace(['\n', '\r', '\t', '\x0c'], " ");
     }
+    // A closing parenthesis terminates a CSS token, so minifiers can
+    // omit whitespace before the next conjunction.
+    if lower.contains(")and ") {
+        lower = lower.replace(")and ", ") and ");
+    }
     // The leading modifier negates the entire conjunction, not just
     // the media type. Comma-separated alternatives are handled above.
     if let Some(query) = lower.strip_prefix("not ") {
@@ -386,6 +391,22 @@ mod tests {
             assert!(media_applies(Some(
                 "print, screen\x0cand\t(min-height: 800px)"
             )));
+        }
+        set_viewport_metrics(saved.0, saved.1, saved.2);
+    }
+
+    #[test]
+    fn compact_media_conjunctions_keep_mobile_rules_off_desktop() {
+        let saved = viewport_metrics();
+        let query = "(max-width:599.98px)and (orientation:portrait),(max-width:959.98px)AND (orientation:landscape)";
+        for (w, h, expected) in [
+            (1280., 800., false),
+            (800., 600., true),
+            (700., 900., false),
+            (390., 800., true),
+        ] {
+            set_viewport_metrics(w, h, 1.);
+            assert_eq!(media_applies(Some(query)), expected);
         }
         set_viewport_metrics(saved.0, saved.1, saved.2);
     }

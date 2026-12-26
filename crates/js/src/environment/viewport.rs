@@ -22,7 +22,11 @@ impl Viewport {
     fn matches(&self, query: &str) -> bool {
         query.trim().is_empty()
             || query.to_ascii_lowercase().split(',').any(|q| {
-                let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
+                let q = q
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace(")and ", ") and ");
                 let neg = q.starts_with("not ");
                 let q = q.strip_prefix("not ").unwrap_or(&q);
                 let q = q.strip_prefix("only ").unwrap_or(q);
