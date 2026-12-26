@@ -22,9 +22,9 @@ pub fn extract_visible_text(doc: &dom::Document) -> String {
 /// files); the rest are skipped with a note. Sized to accommodate `@import` manifests (a single
 /// `<link>` can pull in many component CSS files) while still capping runaway / cyclic imports.
 pub(crate) const MAX_EXTERNAL_STYLESHEETS: usize = 100;
-/// Split bundles can put the startup script after dozens of small chunks.
+/// Split bundles can put the startup script after more than a hundred small chunks.
 /// Bound request count separately from the aggregate external source size.
-pub(crate) const MAX_EXTERNAL_SCRIPTS: usize = 100;
+pub(crate) const MAX_EXTERNAL_SCRIPTS: usize = 256;
 /// Preserve the previous worst-case source budget (24 scripts of 32 MiB each).
 pub(crate) const MAX_EXTERNAL_SCRIPT_BYTES: usize = 768 * 1024 * 1024;
 /// Skip fetched script bodies larger than this (mirrors the inline-script cap). Large SPA
