@@ -25,6 +25,36 @@ fn image_key(doc: &dom::Document) -> u64 {
 }
 
 impl Engine {
+    /// Descend through the painted content boxes. Border and padding still
+    /// belong to the embedding document. Return viewport CSS pixels in the
+    /// innermost frame, whose bitmap may be scaled to fit the replaced box.
+    pub(crate) fn frame_mouse_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<(u64, dom::NodeId, f64, f64)> {
+        if self.frame_renderers.is_empty() {
+            return None;
+        }
+        let hit = deepest_box_at(&self.layout_cache.as_ref()?.root, x, y + self.scroll_y)?;
+        let frame = self.frame_renderers.get(&hit.node?)?;
+        let rect = hit.dimensions.content;
+        let dx = x - rect.x;
+        let dy = y + self.scroll_y - rect.y;
+        if dx < 0. || dy < 0. || dx >= rect.width || dy >= rect.height {
+            return None;
+        }
+        let child = &frame.engine;
+        let x = dx * child.vp_w as f32 / rect.width;
+        let y = dy * child.vp_h as f32 / rect.height;
+        let px = x * child.scale;
+        let py = y * child.scale;
+        child.frame_mouse_target(px, py).or_else(|| {
+            let target = child.mouse_target(px, py)?;
+            Some((frame.generation, target, x.into(), y.into()))
+        })
+    }
+
     pub(crate) fn advance_videos(&mut self, now: Instant) -> bool {
         let mut dirty = self.videos.advance(now);
         for frame in self.frame_renderers.values_mut() {
@@ -192,6 +222,61 @@ mod tests {
         let i = y * fb.stride as usize + x * 4;
         [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
     }
+    #[test]
+    fn iframe_pointer_sequence_uses_child_coordinates_and_bubbles_only_inside() {
+        let child = r#"<body style="margin:0"><button style="width:80px;height:60px">Go</button>
+            <script>
+                const seen = [];
+                for (const kind of ['mousemove', 'mousedown', 'mouseup', 'click']) {
+                    document.body.addEventListener(kind, e => {
+                        seen.push(e.type);
+                        if (kind === 'click') parent.postMessage([seen.join('/'), e.target.tagName, e.clientX, e.clientY].join(), '*');
+                    });
+                }
+            </script>"#;
+        let mut e = page(&format!(
+            r#"<body style="margin:0">
+            <iframe style="position:absolute;left:10px;top:20px;border:4px solid;width:80px;height:60px" srcdoc="{}"></iframe>
+            <script>var clicks=0; document.onclick=()=>clicks++; onmessage=e=>document.title=e.data;</script>"#,
+            escape(child)
+        ));
+        e.set_viewport(200, 160, 2.);
+        e.render();
+        assert!(e.frame_mouse_target(22., 60.).is_none(), "frame border");
+        e.dispatch_move(68., 88.);
+        e.dispatch_mouse("mousedown", 68., 88.);
+        e.dispatch_mouse("mouseup", 68., 88.);
+        e.dispatch_click(68., 88.);
+        e.tick();
+        assert_eq!(
+            e.console_eval("document.title + ':' + clicks"),
+            "mousemove/mousedown/mouseup/click,BUTTON,20,20:0"
+        );
+    }
+
+    #[test]
+    fn nested_frame_click_respects_parent_overlay() {
+        let inner = r#"<body style="margin:0"><button style="width:60px;height:40px" onclick="parent.postMessage('hit','*')">Go</button>"#;
+        let child = format!(
+            r#"<body style="margin:0"><iframe style="border:0;width:60px;height:40px" srcdoc="{}"></iframe>
+            <script>addEventListener('message', e=>parent.postMessage(e.data,'*'))</script>"#,
+            escape(inner)
+        );
+        let mut e = page(&format!(
+            r#"<body style="margin:0"><iframe style="border:0;width:100px;height:80px" srcdoc="{}"></iframe>
+            <div style="position:absolute;top:0;left:0;width:20px;height:20px;z-index:1"></div>
+            <script>addEventListener('message', e=>document.title=e.data)</script>"#,
+            escape(&child)
+        ));
+        e.render();
+        assert!(e.frame_mouse_target(10., 10.).is_none());
+        e.dispatch_click(30., 20.);
+        for _ in 0..3 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("document.title"), "hit");
+    }
+
     #[test]
     fn iframe_paints_live_content_clipped_in_parent_stacking_order() {
         let child = "<body style='margin:0;background:red'><div style='width:300px;height:300px;background:red'></div></body>";

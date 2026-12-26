@@ -72,7 +72,14 @@ impl layout::TextMeasurer for PageMeasurer {
 /// searched first in reverse paint order so the deepest / topmost box wins; a box's own border box is
 /// its hit area.
 pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<dom::NodeId> {
-    let target = b.node.filter(|_| b.style.accepts_pointer_events());
+    deepest_box_at(b, x, y)?.node
+}
+
+pub(crate) fn deepest_box_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<&layout::LayoutBox> {
+    let target = b
+        .node
+        .filter(|_| b.style.accepts_pointer_events())
+        .map(|_| b);
     // A clipping box prevents descendants outside its padding box from receiving pointer input.
     if b.style.clips_overflow {
         let r = b.dimensions.padding_box();
@@ -86,7 +93,7 @@ pub(crate) fn deepest_node_at(b: &layout::LayoutBox, x: f32, y: f32) -> Option<d
     // The painter draws later siblings on top. Hit-test that same stack from front to back,
     // matching DOM elementFromPoint and allowing an overlapping button to receive its click.
     for c in b.children.iter().rev() {
-        if let Some(n) = deepest_node_at(c, x, y) {
+        if let Some(n) = deepest_box_at(c, x, y) {
             return Some(n);
         }
     }

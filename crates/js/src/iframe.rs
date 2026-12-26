@@ -36,6 +36,21 @@ pub struct FramePixels {
     pub canvases: Vec<(usize, u32, u32, Vec<u8>)>,
 }
 
+/// A node index alone is ambiguous across documents. Ignore input for a
+/// rendered generation that has been replaced since the last paint.
+pub(crate) fn frame_for_input(
+    scope: &mut Ctx,
+    generation: u64,
+) -> Option<(Realm, crate::HostContext)> {
+    with_frames(scope, |frames, _| {
+        frames
+            .borrow()
+            .iter()
+            .find(|f| f.alive && f.generation == generation)
+            .map(|f| (f.context.clone(), f.host.clone()))
+    })
+}
+
 pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
     for update in updates {
         let realm = with_frames(scope, |r, _| {

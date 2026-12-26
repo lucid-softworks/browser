@@ -125,7 +125,7 @@ impl Engine {
 
     // Text fragments retain their DOM node for selection. Mouse events
     // over a painted label target its enclosing element, just like elementFromPoint.
-    fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
+    pub(crate) fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
         let root = &self.layout_cache.as_ref()?.root;
         let mut id = deepest_node_at(root, x, y + self.scroll_y)?;
         let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
@@ -185,38 +185,54 @@ impl Engine {
         self.scroll_by(dy);
     }
 
-    /// Dispatch a synthetic `click` (device pixel coords, viewport-relative) into the live page
-    /// JS: hit-tests the cached layout for the deepest node, fires the page's `click` handlers
-    /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated
-    /// snapshot and invalidates the layout cache. Returns `true` if a re-render is warranted.
     /// Dispatch a raw mouse event of `kind` (e.g. "mousedown", "mouseup", "dblclick",
     /// "contextmenu") to the node under `(x, y)` (device px), with bubbling — no focus/toggle/submit
     /// side effects (those are `dispatch_click`'s job). Returns whether a re-render is warranted.
     pub fn dispatch_mouse(&mut self, kind: &str, x: f32, y: f32) -> bool {
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse(kind, Some(generation), node, cx, cy);
+        }
         let Some(node) = self.mouse_target(x, y) else {
             return false;
         };
-        let session = match &self.session {
-            Some(s) => s,
-            None => return false,
-        };
-        let cx = (x / self.scale) as f64;
-        let cy = (y / self.scale) as f64;
-        let (mut snapshot, console) = session.dispatch_event(node.0, kind, cx, cy);
-        snapshot.prune_invalid();
-        if let LoadState::Loaded {
-            doc, console: c, ..
-        } = &mut self.state
-        {
-            *doc = Some(snapshot);
-            c.extend(console);
-            self.layout_cache = None;
-            true
-        } else {
-            false
-        }
+        self.send_mouse(
+            kind,
+            None,
+            node,
+            (x / self.scale).into(),
+            (y / self.scale).into(),
+        )
     }
 
+    fn send_mouse(
+        &mut self,
+        kind: &str,
+        frame: Option<u64>,
+        node: dom::NodeId,
+        cx: f64,
+        cy: f64,
+    ) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let (mut snapshot, lines) = session.dispatch_mouse_in(frame, node.0, kind, cx, cy);
+        snapshot.prune_invalid();
+        if let LoadState::Loaded { doc, console, .. } = &mut self.state {
+            *doc = Some(snapshot);
+            console.extend(lines);
+            self.layout_cache = None;
+            return true;
+        }
+        false
+    }
+
+    /// Dispatch a synthetic `click` (device pixel coords, viewport-relative) into the live page
+    /// JS: hit-tests the cached layout for the deepest node, fires the page's `click` handlers
+    /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated
+    /// snapshot and invalidates the layout cache. Returns `true` if a re-render is warranted.
     pub fn dispatch_click(&mut self, x: f32, y: f32) -> bool {
         let _host = self.js_context.enter();
         if let LoadState::Failed { retry, .. } = &mut self.state {
@@ -228,6 +244,13 @@ impl Engine {
                 && y < button.y + button.height;
             *retry |= hit;
             return hit;
+        }
+        // A preceding mouseup can invalidate layout in the same input batch.
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse("click", Some(generation), node, cx, cy);
         }
         // Hit-test in layout (document) coordinates: header_h = 0, left = 0, so add scroll_y.
         let Some(node) = self.mouse_target(x, y) else {
@@ -524,6 +547,12 @@ impl Engine {
     /// one, adopts the updated snapshot, and invalidates the layout cache. Returns `true` if the
     /// hovered node changed (a re-render may be warranted); `false` (cheap no-op) if unchanged.
     pub fn dispatch_move(&mut self, x: f32, y: f32) -> bool {
+        if self.layout_cache.is_none() && !self.frame_renderers.is_empty() {
+            self.render();
+        }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse("mousemove", Some(generation), node, cx, cy);
+        }
         self.sync_script_focus();
         let _host = self.js_context.enter();
         let node = match self.layout_cache.as_ref() {

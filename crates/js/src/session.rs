@@ -78,6 +78,7 @@ impl LayoutSnapshot {
 pub(crate) enum SessionCmd {
     /// Dispatch a synthetic bubbling event to a node, drain the loop, reply with snapshot + console.
     Dispatch {
+        frame: Option<u64>,
         node_id: usize,
         kind: String,
         x: f64,
@@ -491,8 +492,21 @@ impl Session {
         client_x: f64,
         client_y: f64,
     ) -> (dom::Document, Vec<String>) {
+        self.dispatch_mouse_in(None, node_id, kind, client_x, client_y)
+    }
+
+    /// Dispatch to the page or to the live frame matching a rendered generation.
+    pub fn dispatch_mouse_in(
+        &self,
+        frame: Option<u64>,
+        node_id: usize,
+        kind: &str,
+        client_x: f64,
+        client_y: f64,
+    ) -> (dom::Document, Vec<String>) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(dom::Document, Vec<String>)>();
         let cmd = SessionCmd::Dispatch {
+            frame,
             node_id,
             kind: kind.to_string(),
             x: client_x,
@@ -1048,6 +1062,7 @@ pub(crate) fn session_thread_main(
         let __cmd_t0 = std::time::Instant::now();
         match cmd {
             SessionCmd::Dispatch {
+                frame,
                 node_id,
                 kind,
                 x,
@@ -1055,24 +1070,41 @@ pub(crate) fn session_thread_main(
                 reply,
             } => {
                 let scope = engine.ctx();
-                let mut results = vec![run_operation(scope, |ctx| {
-                    host_state(ctx).pip_activation.set(kind == "click");
-                    let props = object(
-                        ctx,
-                        &[
-                            ("clientX", Num(x)),
-                            ("clientY", Num(y)),
-                            ("button", Num(0.)),
-                        ],
-                    )?;
-                    let name = js_str(ctx, &kind);
-                    call(
-                        ctx,
-                        "__dispatchSyntheticEvent",
-                        &[Num(node_id as f64), name, props],
-                    )
-                })];
-                host_state(scope).pip_activation.set(false);
+                let dispatch = move |scope: &mut Ctx| {
+                    let result = run_operation(scope, |ctx| {
+                        host_state(ctx).pip_activation.set(kind == "click");
+                        let props = object(
+                            ctx,
+                            &[
+                                ("clientX", Num(x)),
+                                ("clientY", Num(y)),
+                                ("button", Num(0.)),
+                            ],
+                        )?;
+                        let name = js_str(ctx, &kind);
+                        call(
+                            ctx,
+                            "__dispatchSyntheticEvent",
+                            &[Num(node_id as f64), name, props],
+                        )
+                    });
+                    host_state(scope).pip_activation.set(false);
+                    result
+                };
+                let output = if let Some(generation) = frame {
+                    crate::iframe::frame_for_input(scope, generation)
+                        .and_then(|(realm, host)| {
+                            with_realm(scope, &realm, move |ctx| {
+                                let _host = host.enter();
+                                dispatch(ctx)
+                            })
+                            .ok()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    dispatch(scope)
+                };
+                let mut results = vec![output];
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console));
