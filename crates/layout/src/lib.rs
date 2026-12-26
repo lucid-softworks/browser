@@ -2550,6 +2550,32 @@ mod tests {
     }
 
     #[test]
+    fn auto_height_flex_row_measures_percentage_wrapper_from_content() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let item = doc.append_element(row, "div");
+        let wrapper = doc.append_element(item, "div");
+        let card = doc.append_element(wrapper, "article");
+        doc.append_child(card, dom::NodeData::Text("Preview".into()));
+        let sibling = doc.append_element(row, "div");
+        let fill = doc.append_element(sibling, "div");
+        set_attr(&mut doc, sibling, "style", "width:50%");
+        set_attr(&mut doc, fill, "style", "height:100%");
+        let next = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, row, "style", "display:flex;flex-wrap:wrap");
+        set_attr(&mut doc, item, "style", "width:50%");
+        set_attr(&mut doc, wrapper, "style", "height:100%");
+        set_attr(&mut doc, card, "style", "height:280px");
+        set_attr(&mut doc, next, "style", "height:30px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, row).height, 280.);
+        assert_eq!(rect_of(&tree, wrapper).height, 280.);
+        assert_eq!(rect_of(&tree, fill).height, 280.);
+        assert_eq!(rect_of(&tree, next).y, 280.);
+    }
+
+    #[test]
     fn flex_column_stacks_vertically() {
         let mut doc = dom::Document::new();
         let root = doc.root();
