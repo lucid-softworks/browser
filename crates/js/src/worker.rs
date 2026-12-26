@@ -172,6 +172,14 @@ pub(crate) fn script_url(ctx: &mut Ctx, bytes: &[u8]) -> Result<Value, Value> {
 }
 
 pub(crate) fn revoke_script(ctx: &mut Ctx, url: &str) {
+    if !url.starts_with("blob:")
+        || !url.starts_with(&format!(
+            "blob:{}/",
+            crate::environment::location::origin(ctx)
+        ))
+    {
+        return;
+    }
     with_workers(ctx, |r, _| {
         r.borrow_mut().scripts.remove(url);
     });

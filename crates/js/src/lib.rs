@@ -10312,7 +10312,7 @@ mod tests {
             const src = `fetch('https://cdn.test/module.wasm')
                 .then(r => r.arrayBuffer())
                 .then(b => postMessage(b.byteLength), () => postMessage('failed'))`;
-            const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'application/javascript'})));
+            const worker = new Worker(URL.createObjectURL(new Blob([src])));
             worker.onmessage = e => document.body.setAttribute('data-bytes', e.data);
         "#;
         let fetcher: crate::RequestFetcher = Arc::new(|_, url, _, headers| {
