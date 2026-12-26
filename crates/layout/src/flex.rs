@@ -561,6 +561,15 @@ pub(crate) fn layout_flex_with_height(
             } else {
                 (cross, main)
             };
+            // A row item’s estimated line height is not a definite percentage basis.
+            // Measure auto-height blocks from their contents before stretching them
+            // to the final line height, when percentage descendants can resolve.
+            if main_horizontal
+                && matches!(child.content, BoxContent::Block)
+                && explicit_height(child, styles).is_none()
+            {
+                dimensions.content.height = 0.;
+            }
             let resolved = match meta.align {
                 style::AlignSelf::Auto => align_items_to_self(cs.align_items),
                 other => other,
