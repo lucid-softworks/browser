@@ -25,6 +25,7 @@ pub(crate) mod lifecycle;
 pub(super) mod location;
 pub(super) mod locks;
 pub(super) mod media;
+pub(super) mod mse;
 pub(super) mod navigator;
 pub(super) mod network;
 pub(super) mod nodes;

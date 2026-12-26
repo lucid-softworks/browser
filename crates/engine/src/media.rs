@@ -1,4 +1,4 @@
-//! Short, progressive MP4 clips. Decode on explicit play only, with a fixed
+//! Progressive MP4 clips and streaming AVC access units. Decode on explicit play only, with a fixed
 //! page budget. Posters remain in the image cache underneath playing frames.
 use super::{data_payload, resolve_url, DecodedImage, PageImages};
 use dom::{Document, NodeData, NodeId};
@@ -16,6 +16,7 @@ type Picture = (f64, Arc<DecodedImage>);
 pub(super) struct Videos(HashMap<NodeId, Player>);
 
 struct Player {
+    live: Option<Box<Live>>,
     url: String,
     frames: Vec<Picture>,
     index: usize,
@@ -53,19 +54,33 @@ impl Videos {
             else {
                 continue;
             };
-            let url = if src.starts_with("data:") {
+            let stream = doc.media_streams.get(&id);
+            let url = if stream.is_some() || src.starts_with("data:") {
                 src.to_owned()
             } else if let Some(url) = resolve_url(base, src) {
                 url
             } else {
                 continue;
             };
-            let mut player = if let Some(old) = self.0.remove(&id).filter(|p| p.url == url) {
+            let mut player = if let Some(old) = self.0.remove(&id).filter(|p| {
+                p.url == url
+                    && match (&p.live, stream) {
+                        (Some(live), Some(stream)) => Arc::ptr_eq(&live.stream, stream),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }) {
                 old
             } else if playing {
                 // Remember failures until src changes, including across unrelated reflows.
-                let frames = load(&url, remaining).unwrap_or_default();
+                let live = stream.map(|s| Box::new(Live::new(s.clone())));
+                let frames = if live.is_some() {
+                    Vec::new()
+                } else {
+                    load(&url, remaining).unwrap_or_default()
+                };
                 Player {
+                    live,
                     url,
                     frames,
                     index: 0,
@@ -75,6 +90,11 @@ impl Videos {
             } else {
                 continue;
             };
+            if let Some(live) = &mut player.live {
+                if playing && player.frames.is_empty() {
+                    live.advance(0., &mut player.frames);
+                }
+            }
             if let Some((_, f)) = player.frames.first() {
                 let pixels = u64::from(f.w) * u64::from(f.h) * player.frames.len() as u64;
                 let Some(rest) = remaining.checked_sub(pixels) else {
@@ -98,8 +118,13 @@ impl Videos {
             let Some(last) = &mut player.last else {
                 continue;
             };
-            player.elapsed += now.saturating_duration_since(*last).as_secs_f64();
+            let delta = now.saturating_duration_since(*last).as_secs_f64();
             *last = now;
+            if let Some(live) = &mut player.live {
+                dirty |= live.advance(delta, &mut player.frames);
+                continue;
+            }
+            player.elapsed += delta;
             let index = player
                 .frames
                 .partition_point(|(t, _)| *t <= player.elapsed)
@@ -137,6 +162,42 @@ fn load(url: &str, budget: u64) -> Option<Vec<Picture>> {
     std::panic::catch_unwind(|| decode(&bytes, budget)).ok()?
 }
 
+fn configure(
+    config: &[u8],
+    count: u64,
+    budget: u64,
+) -> Option<(Decoder, rust_h264::nal::SpsInfo, usize)> {
+    let avc = parse_avcc_config(config).ok()?;
+    let [sps] = avc.sps_nals.as_slice() else {
+        return None;
+    };
+    let info = parse_sps_info(sps).ok()?;
+    if info.coded_width > 1920
+        || info.coded_height > 1088
+        || !info.progressive
+        || info.reference_frames > 8
+        || info.chroma_format != 1
+        || info.bit_depth_luma != 8
+        || info.bit_depth_chroma != 8
+        || !matches!(info.profile, 66 | 77 | 100)
+        || u64::from(info.coded_width) * u64::from(info.coded_height) * count > budget
+    {
+        return None;
+    }
+    let mut decoder = Decoder::new();
+    decoder.decode_nal(sps).ok()?;
+    for pps in &avc.pps_nals {
+        if pps.nal_unit_type != NalUnitType::Pps {
+            return None;
+        }
+        decoder.decode_nal(pps).ok()?;
+    }
+    Some((decoder, info, avc.length_size))
+}
+
+mod live;
+use live::Live;
+
 fn decode(bytes: &[u8], budget: u64) -> Option<Vec<Picture>> {
     let mp4 = re_mp4::Mp4::read_bytes(bytes).ok()?;
     if mp4.is_truncated {
@@ -150,32 +211,7 @@ fn decode(bytes: &[u8], budget: u64) -> Option<Vec<Picture>> {
         return None;
     }
     let config = track.raw_codec_config(&mp4)?;
-    let avc = parse_avcc_config(&config).ok()?;
-    let [sps] = avc.sps_nals.as_slice() else {
-        return None;
-    };
-    let info = parse_sps_info(sps).ok()?;
-    if info.coded_width > 1920
-        || info.coded_height > 1088
-        || !info.progressive
-        || info.reference_frames > 8
-        || info.chroma_format != 1
-        || info.bit_depth_luma != 8
-        || info.bit_depth_chroma != 8
-        || !matches!(info.profile, 66 | 77 | 100)
-        || u64::from(info.coded_width) * u64::from(info.coded_height) * track.samples.len() as u64
-            > budget
-    {
-        return None;
-    }
-    let mut decoder = Decoder::new();
-    decoder.decode_nal(sps).ok()?;
-    for pps in &avc.pps_nals {
-        if pps.nal_unit_type != NalUnitType::Pps {
-            return None;
-        }
-        decoder.decode_nal(pps).ok()?;
-    }
+    let (mut decoder, info, length_size) = configure(&config, track.samples.len() as u64, budget)?;
     let mut frames = Vec::new();
     let mut total = 0;
     for sample in &track.samples {
@@ -184,7 +220,7 @@ fn decode(bytes: &[u8], budget: u64) -> Option<Vec<Picture>> {
             return None;
         }
         let data = bytes.get(sample.byte_range())?;
-        for nal in parse_avcc(data, avc.length_size) {
+        for nal in parse_avcc(data, length_size) {
             match nal.nal_unit_type {
                 NalUnitType::Slice | NalUnitType::SliceIdr => {}
                 // Do not let in-band parameter sets replace the validated dimensions.

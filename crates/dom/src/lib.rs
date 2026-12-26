@@ -94,6 +94,7 @@ pub struct Node {
 // Structural sharing keeps a render snapshot proportional to the number of pages,
 // even when a long-lived script has detached many subtrees. Node IDs never move.
 const PAGE_SIZE: usize = 128;
+pub mod stream;
 
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
@@ -107,6 +108,7 @@ pub struct Document {
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
     /// Explicit video play/pause requests, separate from content attributes.
     pub media_playing: Arc<IndexMap<NodeId, bool>>,
+    pub media_streams: Arc<IndexMap<NodeId, Arc<std::sync::Mutex<stream::Stream>>>>,
     /// Native window support and the selected video for this document.
     pub picture_in_picture_enabled: bool,
     pub picture_in_picture: Option<(NodeId, u64)>,
@@ -148,6 +150,7 @@ impl Document {
             && self.picture_in_picture_enabled == other.picture_in_picture_enabled
             && Arc::ptr_eq(&self.constructed_images, &other.constructed_images)
             && Arc::ptr_eq(&self.media_playing, &other.media_playing)
+            && Arc::ptr_eq(&self.media_streams, &other.media_streams)
             && self
                 .pages
                 .iter()

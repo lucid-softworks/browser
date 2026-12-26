@@ -10,6 +10,7 @@ default = ["backend-lumen"]
 backend-lumen = []
 
 [dependencies]
+re_mp4 = "0.6.0"
 quick-xml = "0.41"
 browser-identity = { path = "../identity" }
 # Kept behind this crate's runtime and DOM boundary.
