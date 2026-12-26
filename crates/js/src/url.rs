@@ -456,8 +456,31 @@ fn blob(ctx: &mut Ctx, args: &[Value]) -> Js {
             };
             let mime = ctx.member_get(obj, "type")?;
             let mime = match &mime {
-                Value::Str(s) if !s.is_empty() => &**s,
+                Value::Str(s) => &**s,
                 _ => "application/octet-stream",
+            };
+            // Classic workers are also constructed from untyped text Blobs.
+            // Keep the data URL path for binary and other typed resources.
+            let essence = mime
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                essence.as_str(),
+                "text/javascript"
+                    | "application/javascript"
+                    | "text/ecmascript"
+                    | "application/ecmascript"
+            ) || (mime.is_empty() && std::str::from_utf8(&data).is_ok())
+            {
+                return worker::script_url(ctx, &data);
+            }
+            let mime = if mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                mime
             };
             return Ok(Value::str(format!(
                 "data:{mime};base64,{}",
@@ -543,7 +566,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             1,
             Rc::new(move |ctx, _, args| match key {
                 "createObjectURL" => blob(ctx, args),
-                "revokeObjectURL" => environment::mse::revoke(ctx, args),
+                "revokeObjectURL" => {
+                    let url = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
+                    worker::revoke_script(ctx, &url);
+                    environment::mse::revoke(ctx, &[Value::str(url)])
+                }
                 _ => parse_static(ctx, key, args),
             }),
         );

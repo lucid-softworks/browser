@@ -139,6 +139,7 @@ struct WorkerReg {
     /// Fallback for the iframe bridge. Worker replies use their own parent.
     page_context: Option<Realm>,
     realms: Vec<WorkerRealm>,
+    scripts: std::collections::HashMap<String, String>,
 }
 
 #[derive(Clone, Default)]
@@ -155,6 +156,35 @@ fn with_workers<T>(
     callback(&registry, scope)
 }
 
+/// Keep script bytes outside the URL. A nested worker may consume a URL created
+/// by its parent, so the registry lives alongside the session's worker realms.
+pub(crate) fn script_url(ctx: &mut Ctx, bytes: &[u8]) -> Result<Value, Value> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| ctx.make_error("Error", "Cannot allocate object URL"))?;
+    let origin = crate::environment::location::origin(ctx);
+    let url = format!("blob:{origin}/{:032x}", u128::from_be_bytes(id));
+    with_workers(ctx, |r, _| {
+        r.borrow_mut()
+            .scripts
+            .insert(url.clone(), String::from_utf8_lossy(bytes).into_owned());
+    });
+    Ok(Value::from_string(url))
+}
+
+pub(crate) fn revoke_script(ctx: &mut Ctx, url: &str) {
+    if !url.starts_with("blob:")
+        || !url.starts_with(&format!(
+            "blob:{}/",
+            crate::environment::location::origin(ctx)
+        ))
+    {
+        return;
+    }
+    with_workers(ctx, |r, _| {
+        r.borrow_mut().scripts.remove(url);
+    });
+}
+
 /// Register the page (top-level) context so worker → page message delivery can find it. Called once
 /// after the session context is created.
 pub(crate) fn set_page_context(scope: &mut Ctx, ctx: Realm) {
@@ -166,6 +196,7 @@ pub fn clear_workers(scope: &mut Ctx) {
     with_workers(scope, |r, _scope| {
         let mut reg = r.borrow_mut();
         reg.realms.clear();
+        reg.scripts.clear();
         reg.page_context = None;
     });
 }
@@ -212,7 +243,16 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let script_url = arg_str(scope, &args, 1);
     // Optional inline source (e.g. a decoded data:/blob: worker) to run instead of fetching.
-    let inline_src: Option<String> = {
+    let inline_src: Option<String> = if script_url.starts_with("blob:") {
+        let key = script_url.split('#').next().unwrap_or_default();
+        let origin = crate::environment::location::origin(scope);
+        let source = with_workers(scope, |r, _| r.borrow().scripts.get(key).cloned());
+        if source.is_none() || !key.starts_with(&format!("blob:{origin}/")) {
+            rv.set_bool(false);
+            return;
+        }
+        source
+    } else {
         let a = args.get(2);
         if a.is_string() {
             Some(a.to_rust_string_lossy(scope))
