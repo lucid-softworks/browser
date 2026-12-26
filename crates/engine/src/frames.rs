@@ -55,6 +55,12 @@ impl Engine {
         })
     }
 
+    pub(crate) fn child_needs_audio_ticks(&self) -> bool {
+        self.frame_renderers
+            .values()
+            .any(|frame| frame.engine.needs_audio_ticks())
+    }
+
     pub(crate) fn advance_videos(&mut self, now: Instant) -> bool {
         let mut dirty = self.videos.advance(now);
         for frame in self.frame_renderers.values_mut() {
@@ -143,6 +149,7 @@ impl Engine {
             }
             let child = &mut renderer.engine;
             child.js_context = snapshot.host;
+            child.open_audio = self.open_audio;
             if child.is_dark != self.is_dark {
                 child.layout_cache = None;
             }
@@ -159,9 +166,11 @@ impl Engine {
                 };
                 renderer.resource_key = key;
                 child.load_web_fonts(&snapshot.styles, &snapshot.url, &snapshot.doc);
-                child
-                    .videos
-                    .sync(&snapshot.doc, &base_url(&snapshot.doc, &snapshot.url));
+                child.videos.sync(
+                    &snapshot.doc,
+                    &base_url(&snapshot.doc, &snapshot.url),
+                    child.open_audio,
+                );
                 child.state = LoadState::Loaded {
                     url: snapshot.url,
                     doc: Some(snapshot.doc),

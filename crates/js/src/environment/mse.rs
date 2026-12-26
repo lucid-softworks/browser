@@ -10,14 +10,46 @@ mod video;
 type Shared = Arc<Mutex<Stream>>;
 
 fn supported(mime: &str) -> bool {
-    elements::mp4(mime)
+    if elements::mp4(mime) {
+        return true;
+    }
+    let lower = mime.trim().to_ascii_lowercase();
+    let Some((kind, params)) = lower.split_once(';') else {
+        return false;
+    };
+    let Some((key, value)) = params.split_once('=') else {
+        return false;
+    };
+    if key.trim() != "codecs" {
+        return false;
+    }
+    let value = value.trim();
+    let codecs = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value);
+    if kind.trim() == "audio/mp4" {
+        return codecs == "mp4a.40.2";
+    }
+    let Some((a, b)) = codecs.split_once(',') else {
+        return false;
+    };
+    let video = match (a.trim(), b.trim()) {
+        ("mp4a.40.2", v) | (v, "mp4a.40.2") => v,
+        _ => return false,
+    };
+    kind.trim() == "video/mp4" && elements::mp4(&format!("video/mp4; codecs={video}"))
 }
 fn room(stream: &mut Stream, len: usize, audio: bool) -> bool {
-    !audio && segments::room(stream, len)
+    if audio {
+        segments::audio_room(stream, len)
+    } else {
+        segments::room(stream, len)
+    }
 }
 fn append(stream: &mut Stream, bytes: &[u8], offset: f64, audio: bool) -> Option<()> {
     if audio {
-        return None;
+        return segments::append_audio(stream, bytes, offset);
     }
     segments::append(stream, bytes, offset)
 }
@@ -122,7 +154,13 @@ pub(crate) fn attach(ctx: &mut Ctx, video: &Value, id: NodeId, src: &str) -> Js<
     ctx.member_set(&record, "video", video.clone())?;
     let attached = object(ctx, &[("owner", source.clone())])?;
     set(ctx, video, attached)?;
-    Arc::make_mut(&mut state.doc.borrow_mut().media_streams).insert(id, Shared::default());
+    let stream = Stream {
+        muted: flag(ctx, video, "muted")?,
+        volume: Some(number(ctx, video, "volume")? as f32),
+        ..Default::default()
+    };
+    Arc::make_mut(&mut state.doc.borrow_mut().media_streams)
+        .insert(id, Arc::new(Mutex::new(stream)));
     let task = ctx.new_native_fn(
         "",
         0,
@@ -199,11 +237,19 @@ fn source_method(ctx: &mut Ctx, source: Value, op: &str, args: &[Value]) -> Js {
                 return Err(exception(ctx, "NotFoundError", "Unknown SourceBuffer"));
             };
             invoke(ctx, &list, "splice", &[Num(index as f64), Num(1.)])?;
+            let info = get(ctx, b)?;
+            let audio = flag(ctx, &info, "audio")?;
             set(ctx, b, Undefined)?;
             let mut s = shared.lock().unwrap();
-            s.video = Default::default();
-            s.samples.clear();
-            s.ranges.clear();
+            *s.input(audio) = Default::default();
+            if audio || s.muxed {
+                s.audio_samples.clear();
+            }
+            if !audio {
+                s.samples.clear();
+                s.muxed = false;
+            }
+            s.rebuild_ranges();
             s.generation += 1;
             Ok(Undefined)
         }
@@ -259,7 +305,7 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
     let updating = flag(ctx, &b, "updating")?;
     if op == "abort" {
         ctx.member_set(&info, "serial", Num(serial))?;
-        shared.lock().unwrap().video.pending.clear();
+        shared.lock().unwrap().input(audio).pending.clear();
         if updating {
             readonly(ctx, &b, "updating", Bool(false))?;
             queue(ctx, &b, "abort")?;
@@ -317,10 +363,15 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
             let video = arg(args, 0);
             let (ok, metadata, loaded) = {
                 let mut s = shared.lock().unwrap();
-                let empty = s.samples.is_empty();
-                let initial = s.width == 0;
+                let empty = s.ranges.is_empty();
+                let initial = s.width == 0 && s.audio.init.is_empty();
                 let ok = if let Some((start, end)) = removal {
-                    s.samples.retain(|f| f.pts < start || f.pts >= end);
+                    if !audio {
+                        s.samples.retain(|f| f.pts < start || f.pts >= end);
+                    }
+                    if audio || s.muxed {
+                        s.audio_samples.retain(|f| f.pts < start || f.pts >= end);
+                    }
                     s.rebuild_ranges();
                     s.generation += 1;
                     true
@@ -333,11 +384,15 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
                     .is_some()
                 };
                 if !ok {
-                    s.video.pending.clear();
+                    s.input(audio).pending.clear();
                     s.failed = true;
                     s.reported_error = true;
                 }
-                (ok, initial && s.width > 0, empty && !s.samples.is_empty())
+                (
+                    ok,
+                    initial && (s.width > 0 || !s.audio.init.is_empty()),
+                    empty && !s.ranges.is_empty(),
+                )
             };
             readonly(ctx, &b, "updating", Bool(false))?;
             if metadata {
@@ -429,8 +484,19 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         "get buffered",
         0,
         Rc::new(|ctx, b, _| {
-            let (_, _, shared) = attached(ctx, &b)?;
-            let ranges = shared.lock().unwrap().ranges.clone();
+            let (info, _, shared) = attached(ctx, &b)?;
+            let audio = flag(ctx, &info, "audio")?;
+            let ranges = {
+                let s = shared.lock().unwrap();
+                if audio {
+                    &s.audio_ranges
+                } else if s.muxed {
+                    &s.ranges
+                } else {
+                    &s.video_ranges
+                }
+                .clone()
+            };
             time_ranges(ctx, ranges)
         }),
     );

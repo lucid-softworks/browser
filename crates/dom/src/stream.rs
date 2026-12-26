@@ -20,6 +20,13 @@ pub struct Input {
 #[derive(Debug, Default)]
 pub struct Stream {
     pub video: Input,
+    pub audio: Input,
+    pub muxed: bool,
+    pub video_ranges: Vec<(f64, f64)>,
+    pub audio_ranges: Vec<(f64, f64)>,
+    pub audio_samples: VecDeque<Sample>,
+    pub volume: Option<f32>,
+    pub muted: bool,
     pub played: Vec<(f64, f64)>,
     pub samples: VecDeque<Sample>,
     pub position: f64,
@@ -52,21 +59,54 @@ impl Stream {
     }
 
     pub fn rebuild_ranges(&mut self) {
-        let mut ranges: Vec<_> = self
-            .samples
-            .iter()
-            .map(|s| (s.pts, s.pts + s.duration))
-            .collect();
-        ranges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        self.ranges.clear();
-        for (start, end) in ranges {
-            if let Some(last) = self.ranges.last_mut().filter(|r| start <= r.1 + 0.001) {
-                last.1 = last.1.max(end);
-            } else {
-                self.ranges.push((start, end));
+        self.video_ranges = ranges(&self.samples);
+        self.audio_ranges = ranges(&self.audio_samples);
+        self.ranges = if self.video.init.is_empty() {
+            self.audio_ranges.clone()
+        } else if !self.muxed && self.audio.init.is_empty() {
+            self.video_ranges.clone()
+        } else {
+            let mut overlap = vec![];
+            let mut audio = self.audio_ranges.iter().peekable();
+            for &(start, end) in &self.video_ranges {
+                while let Some(&&(a, b)) = audio.peek() {
+                    if a >= end {
+                        break;
+                    }
+                    if b > start {
+                        overlap.push((start.max(a), end.min(b)))
+                    }
+                    if b > end {
+                        break;
+                    }
+                    audio.next();
+                }
             }
+            overlap
+        };
+    }
+
+    pub fn input(&mut self, audio: bool) -> &mut Input {
+        if audio {
+            &mut self.audio
+        } else {
+            &mut self.video
         }
     }
+}
+
+fn ranges(track: &VecDeque<Sample>) -> Vec<(f64, f64)> {
+    let mut ranges: Vec<_> = track.iter().map(|s| (s.pts, s.pts + s.duration)).collect();
+    ranges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = vec![];
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut().filter(|r| start <= r.1 + 0.001) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
 }
 
 #[cfg(test)]

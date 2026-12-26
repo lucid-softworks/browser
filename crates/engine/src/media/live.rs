@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 pub(super) struct Live {
     pub stream: Arc<Mutex<Stream>>,
+    pub audio: audio::Audio,
     codec: Option<(Decoder, SpsInfo, usize)>,
     config: Arc<[u8]>,
     next: usize,
@@ -15,9 +16,10 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub fn new(stream: Arc<Mutex<Stream>>) -> Self {
+    pub fn new(stream: Arc<Mutex<Stream>>, open: Option<audio::OpenAudio>) -> Self {
         Self {
             stream,
+            audio: audio::Audio::new(open),
             codec: None,
             config: Arc::default(),
             next: 0,
@@ -29,7 +31,8 @@ impl Live {
     pub fn advance(&mut self, delta: f64, frames: &mut Vec<Picture>) -> bool {
         let shared = self.stream.clone();
         let mut stream = shared.lock().unwrap();
-        if stream.failed || stream.samples.is_empty() {
+        if stream.failed || stream.ranges.is_empty() {
+            self.audio.reset();
             return false;
         }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -38,6 +41,7 @@ impl Live {
             Ok(Some(changed)) => changed,
             _ => {
                 stream.failed = true;
+                self.audio.reset();
                 false
             }
         }
@@ -63,6 +67,7 @@ impl Live {
         if s.position > previous {
             s.record_played(previous, s.position);
         }
+        self.audio.advance(s, end)?;
         let Some(target) = s.samples.iter().rposition(|f| f.pts <= s.position) else {
             return Some(false);
         };

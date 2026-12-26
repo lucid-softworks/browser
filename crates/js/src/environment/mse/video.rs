@@ -2,6 +2,57 @@ use super::*;
 
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let p = prototype(ctx, "HTMLVideoElement")?;
+    for (key, storage) in [("volume", "__mediaVolume"), ("muted", "__mediaMuted")] {
+        let get = ctx.new_native_fn(
+            "get",
+            0,
+            Rc::new(move |ctx, video, _| {
+                let value = ctx.member_get(&video, storage)?;
+                if !matches!(value, Undefined) {
+                    return Ok(value);
+                }
+                if key == "volume" {
+                    Ok(Num(1.))
+                } else {
+                    Ok(Bool(flag(ctx, &video, "defaultMuted")?))
+                }
+            }),
+        );
+        let set = ctx.new_native_fn(
+            "set",
+            1,
+            Rc::new(move |ctx, video, args| {
+                let value = if key == "volume" {
+                    let n = ctx.coerce_number(arg(args, 0))?;
+                    if !n.is_finite() {
+                        return Err(ctx.make_error("TypeError", "Invalid volume"));
+                    }
+                    if !(0.0..=1.0).contains(&n) {
+                        return Err(exception(ctx, "IndexSizeError", "Invalid volume"));
+                    }
+                    Num(n)
+                } else {
+                    Bool(arg(args, 0).boolean_value(ctx))
+                };
+                let old = ctx.member_get(&video, key)?;
+                let changed = !ctx.values_strict_equal(&old, &value);
+                hidden(ctx, &video, storage, value.clone())?;
+                if let Some(shared) = stream(ctx, &video)? {
+                    let mut s = shared.lock().unwrap();
+                    match value {
+                        Num(n) => s.volume = Some(n as f32),
+                        Bool(m) => s.muted = m,
+                        _ => unreachable!(),
+                    }
+                }
+                if changed {
+                    queue(ctx, &video, "volumechange")?;
+                }
+                Ok(Undefined)
+            }),
+        );
+        ctx.define_accessor_value(&p, key, Some(get), Some(set), true);
+    }
     for key in [
         "currentTime",
         "buffered",
@@ -53,9 +104,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     "videoWidth" => Num(s.width as f64),
                     "videoHeight" => Num(s.height as f64),
                     "duration" => Num(f64::NAN),
-                    "readyState" => Num(if !s.samples.is_empty() {
+                    "readyState" => Num(if !s.ranges.is_empty() {
                         4.
-                    } else if s.width > 0 {
+                    } else if s.width > 0 || !s.audio.init.is_empty() {
                         1.
                     } else {
                         0.

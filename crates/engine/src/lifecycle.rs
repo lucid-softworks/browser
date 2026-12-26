@@ -116,6 +116,7 @@ impl Engine {
             canvas_bg: None,
             navigation_css: None,
             videos: media::Videos::default(),
+            open_audio: None,
             picture_in_picture_enabled: false,
             frame_renderers: HashMap::new(),
             frame_snapshots: None,
@@ -837,7 +838,7 @@ impl Engine {
                 css.refresh(doc, &base, styles, console);
             }
             refresh_images(doc, &base, console, sources, images);
-            self.videos.sync(doc, &base);
+            self.videos.sync(doc, &base, self.open_audio);
         }
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (

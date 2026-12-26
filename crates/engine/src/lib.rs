@@ -10,6 +10,7 @@ mod error_page;
 mod font;
 mod frames;
 mod media;
+pub use media::audio::{AudioOutput, OpenAudio};
 pub use media::PictureInPictureFrame;
 mod svg;
 mod woff2;
@@ -245,6 +246,7 @@ pub struct Engine {
     canvas_bg: Option<(dom::NodeId, DecodedImage)>,
     navigation_css: Option<NavigationCss>,
     videos: media::Videos,
+    open_audio: Option<OpenAudio>,
     picture_in_picture_enabled: bool,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,
@@ -2930,6 +2932,86 @@ mod tests {
     }
 
     #[test]
+    fn media_source_aac_output_and_track_removal() {
+        // ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=0.25
+        // -c:a aac -profile:a aac_low -movflags empty_moov+default_base_moof
+        // -frag_duration 100000 tone.mp4
+        static PCM: std::sync::Mutex<Vec<[f32; 2]>> = std::sync::Mutex::new(Vec::new());
+        struct Capture;
+        impl AudioOutput for Capture {
+            fn sample_rate(&self) -> u32 {
+                48000
+            }
+            fn write(&mut self, frames: &[[f32; 2]]) {
+                PCM.lock().unwrap().extend(frames)
+            }
+            fn clear(&mut self) {
+                PCM.lock().unwrap().clear()
+            }
+        }
+        let audio = include_bytes!("../tests/fixtures/tone.mp4");
+        let video = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let mut e = load_rendered(
+            &format!(
+                r#"<video></video><script>
+        var v=document.querySelector('video'), m=new MediaSource(), a, b;
+        v.volume=0.5;
+        v.src=URL.createObjectURL(m);
+        m.onsourceopen=()=>{{
+            a=m.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+            b=m.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            a.appendBuffer(new Uint8Array({audio:?}));
+            b.appendBuffer(new Uint8Array({video:?}));
+        }};
+        </script>"#
+            ),
+            "browser_aac.html",
+            80,
+            80,
+        );
+        e.set_audio_output(|| Some(Box::new(Capture)));
+        let pump = |e: &mut Engine| {
+            for _ in 0..6 {
+                e.tick();
+                e.render();
+            }
+        };
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("a.buffered.end(0)>0.24 && b.buffered.end(0)===2 && v.buffered.end(0)===a.buffered.end(0)"),
+            "true", "{:?}", e.console_lines()
+        );
+        e.console_eval("v.play()");
+        pump(&mut e);
+        {
+            let pcm = PCM.lock().unwrap();
+            assert!(pcm.len() > 3000, "{} frames", pcm.len());
+            let peak = pcm.iter().map(|p| p[0].abs()).fold(0., f32::max);
+            assert!((0.04..0.10).contains(&peak), "{peak}");
+            assert!(pcm.iter().all(|p| p[0] == p[1]));
+        }
+        e.console_eval("v.muted=true");
+        pump(&mut e);
+        assert!(PCM.lock().unwrap().is_empty());
+        e.console_eval("v.currentTime=0.05;v.muted=false");
+        pump(&mut e);
+        assert!(!PCM.lock().unwrap().is_empty());
+        e.console_eval("v.pause()");
+        pump(&mut e);
+        assert!(PCM.lock().unwrap().is_empty());
+        e.console_eval("a.remove(0,1)");
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("a.buffered.length+','+b.buffered.length+','+v.buffered.length"),
+            "0,1,0"
+        );
+        assert_eq!(
+            e.console_eval("m.removeSourceBuffer(a);v.buffered.end(0)"),
+            "2"
+        );
+    }
+
+    #[test]
     fn media_source_type_support() {
         let mut e = load_rendered("<video></video>", "browser_mse_types.html", 80, 80);
         assert_eq!(
@@ -2938,10 +3020,11 @@ mod tests {
             'video/mp4','video/mp4; codecs="avc1.42E01E"','video/mp4; codecs="avc1.64002A"',
             'video','video/webm','video/mp4; codecs="av01.0.05M.08"',
             'video/mp4; codecs="avc1.640033"', 'video/mp4; codecs="avc1.420000"',
-            'video/mp4; codecs="avc1.42001e,mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"'
+            'video/mp4; codecs="avc1.42001e,mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"',
+            'audio/mp4; codecs="mp4a.40.5"', 'video/mp4; codecs="av01.0.05M.08,mp4a.40.2"'
         ].map(t=>+MediaSource.isTypeSupported(t)).join('')"#
             ),
-            "1110000000"
+            "111000001100"
         );
     }
 

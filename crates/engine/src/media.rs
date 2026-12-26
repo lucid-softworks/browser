@@ -24,8 +24,22 @@ struct Player {
     last: Option<Instant>,
 }
 
+impl crate::Engine {
+    /// Install a lazy device factory before starting playback.
+    pub fn set_audio_output(&mut self, open: audio::OpenAudio) {
+        self.open_audio = Some(open);
+    }
+
+    /// Keep feeding the device when a playing tab is in the background.
+    pub fn needs_audio_ticks(&self) -> bool {
+        self.videos.0.values().any(|player| {
+            player.last.is_some() && player.live.as_ref().is_some_and(|live| live.audio.active())
+        }) || self.child_needs_audio_ticks()
+    }
+}
+
 impl Videos {
-    pub fn sync(&mut self, doc: &Document, base: &str) {
+    pub fn sync(&mut self, doc: &Document, base: &str, open: Option<audio::OpenAudio>) {
         if doc.media_playing.is_empty() {
             self.0.clear();
             return;
@@ -73,7 +87,7 @@ impl Videos {
                 old
             } else if playing {
                 // Remember failures until src changes, including across unrelated reflows.
-                let live = stream.map(|s| Box::new(Live::new(s.clone())));
+                let live = stream.map(|s| Box::new(Live::new(s.clone(), open)));
                 let frames = if live.is_some() {
                     Vec::new()
                 } else {
@@ -106,6 +120,9 @@ impl Videos {
                 player.last.get_or_insert_with(Instant::now);
             } else {
                 player.last = None;
+                if let Some(live) = &mut player.live {
+                    live.audio.pause();
+                }
             }
             next.insert(id, player);
         }
@@ -195,6 +212,7 @@ fn configure(
     Some((decoder, info, avc.length_size))
 }
 
+pub(crate) mod audio;
 mod live;
 use live::Live;
 

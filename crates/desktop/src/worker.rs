@@ -286,6 +286,7 @@ impl Tab {
                 .expect("bundled desktop font must parse")
         });
         let mut engine = engine::Engine::with_default_font(font.clone());
+        engine.set_audio_output(crate::audio::open);
         if picture_in_picture {
             engine.enable_picture_in_picture();
         }
@@ -467,11 +468,12 @@ impl Tab {
         let mut pending = None;
         let mut last_tick = Instant::now();
         while !shutdown.load(Ordering::Relaxed) {
-            let delay = if self.active || self.snapshot.pip.is_some() {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(250)
-            };
+            let delay =
+                if self.active || self.snapshot.pip.is_some() || self.engine.needs_audio_ticks() {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(250)
+                };
             let received = match pending.take() {
                 Some(command) => Ok(command),
                 None => receiver.recv_timeout(delay.saturating_sub(last_tick.elapsed())),
