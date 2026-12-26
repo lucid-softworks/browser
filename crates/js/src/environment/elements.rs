@@ -321,8 +321,8 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     for (kind,names) in [
         ("Element","click checkVisibility computedStyleMap moveBefore attachInternals showPopover hidePopover togglePopover matches"),
-        ("HTMLElement","stepUp stepDown setSelectionRange select requestClose play pause load canPlayType addTextTrack pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
-        ("HTMLVideoElement","play pause canPlayType"),("HTMLAnchorElement","click"),("HTMLAreaElement","click")
+        ("HTMLElement","stepUp stepDown setSelectionRange select requestClose pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
+        ("HTMLMediaElement","play pause load canPlayType addTextTrack"),("HTMLAnchorElement","click"),("HTMLAreaElement","click")
     ]{
         let proto=prototype(ctx,kind)?;
         for k in names.split_whitespace(){
@@ -331,6 +331,14 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             hidden(ctx,&proto,k,f.clone())?;
             if k=="matches"{hidden(ctx,&proto,"webkitMatchesSelector",f)?;}
         }
+    }
+    let media = prototype(ctx, "HTMLMediaElement")?;
+    for (name, value) in [
+        ("currentTime", Num(0.)),
+        ("volume", Num(1.)),
+        ("paused", Bool(true)),
+    ] {
+        hidden(ctx, &media, name, value)?;
     }
     references::install(ctx)?;
     partial::install(ctx)
