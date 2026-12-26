@@ -383,7 +383,7 @@ pub(crate) fn paint_box_opacity(
         if let Some(ex) = extras {
             for sh in &ex.box_shadows {
                 if !sh.inset {
-                    paint_box_shadow(fb, xf, border, radius, sh, opacity, false);
+                    paint_box_shadow(fb, xf, &b.dimensions, radius, sh, opacity);
                 }
             }
         }
@@ -668,12 +668,11 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
-        // (a2) INSET box-shadows: painted inside the box AFTER the background (best-effort: a
-        // feathered inner band, no rounded clipping).
+        // Inset shadows sit above the background and below the content.
         if let Some(ex) = extras {
             for sh in &ex.box_shadows {
                 if sh.inset {
-                    paint_box_shadow(fb, xf, border, radius, sh, opacity, true);
+                    paint_box_shadow(fb, xf, &b.dimensions, radius, sh, opacity);
                 }
             }
         }
@@ -1984,15 +1983,14 @@ pub(crate) fn lerp_u8(a: u8, b: u8, f: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-/// Outer shadows exclude the rounded border box. Inset shadows use an inner feathered band.
+/// Outer shadows exclude the border box. Sharp inset shadows follow the padding edge.
 pub(crate) fn paint_box_shadow(
     fb: &mut Framebuffer,
     xf: &Affine,
-    border: layout::Rect,
+    dimensions: &layout::Dimensions,
     radius: f32,
     sh: &style::BoxShadow,
     opacity: f32,
-    inset: bool,
 ) {
     let base_a = scale_alpha(sh.color.a, opacity);
     if base_a == 0 {
@@ -2004,7 +2002,8 @@ pub(crate) fn paint_box_shadow(
         b: sh.color.b,
         a,
     };
-    if !inset {
+    let border = dimensions.border_box();
+    if !sh.inset {
         // Outer: core rect = border box, offset by (dx,dy), inflated by spread.
         let bx = border.x + sh.dx - sh.spread;
         let by = border.y + sh.dy - sh.spread;
@@ -2021,6 +2020,34 @@ pub(crate) fn paint_box_shadow(
             0.
         };
         fb.fill_outer_shadow(core, core_radius, original, radius, sh.blur, col(base_a));
+    } else if sh.blur <= 0. {
+        let padding = dimensions.padding_box();
+        let clip = xf_rect(xf, padding.x, padding.y, padding.width, padding.height);
+        // The painter uses a single radius, exact for uniform borders.
+        let r = (radius.min(border.width.min(border.height) * 0.5) - dimensions.border.top).max(0.);
+        let scale = xf.a.abs();
+        if sh.dx == 0. && sh.dy == 0. {
+            fb.stroke_round_rect(clip, r * scale, sh.spread * scale, col(base_a));
+            return;
+        }
+
+        // Only the transparent hole moves. Subtract it from the fixed padding
+        // box using the same rounded coverage difference as an outer shadow.
+        let w = padding.width - 2. * sh.spread;
+        let h = padding.height - 2. * sh.spread;
+        if w <= 0. || h <= 0. {
+            fb.fill_round_rect(clip, r * scale, col(base_a));
+            return;
+        }
+        let hole = xf_rect(
+            xf,
+            padding.x + sh.dx + sh.spread,
+            padding.y + sh.dy + sh.spread,
+            w,
+            h,
+        );
+        let hole_radius = if r > 0. { (r - sh.spread).max(0.) } else { 0. };
+        fb.fill_outer_shadow(clip, r * scale, hole, hole_radius * scale, 0., col(base_a));
     } else {
         // Inset (best-effort): a feathered band just inside the border box, offset by (dx,dy).
         let inner = xf_rect(xf, border.x, border.y, border.width, border.height);
