@@ -5785,6 +5785,34 @@ mod tests {
     }
 
     #[test]
+    fn sharp_inset_shadow_follows_the_rounded_padding_edge() {
+        let fb = render_html(
+            r#"<body style="margin:0;background:white"><div style="width:40px;height:40px;border:2px solid blue;border-radius:10px;box-shadow:inset 0 0 0 1px silver"></div>"#,
+            64,
+            64,
+        );
+        assert_eq!(px_rgb(&fb, 20, 1), [0, 0, 255]);
+        assert_eq!(px_rgb(&fb, 20, 2), [192; 3]);
+        assert_eq!(px_rgb(&fb, 20, 3), [255; 3]);
+        assert_eq!(px_rgb(&fb, 2, 2), [255; 3]);
+        // The curved part of the ring crosses the diagonal.
+        assert!(px_rgb(&fb, 4, 4)[2] < 255);
+    }
+
+    #[test]
+    fn sharp_inset_shadow_offsets_the_hole_and_clips_to_the_box() {
+        let fb = render_html(
+            r#"<body style="margin:0;background:white"><div style="width:40px;height:40px;opacity:0.5;box-shadow:inset 4px 0 0 -1px black"></div>"#,
+            64,
+            64,
+        );
+        assert_eq!(px_rgb(&fb, 2, 20), [127; 3]);
+        assert_eq!(px_rgb(&fb, 3, 20), [255; 3]);
+        assert_eq!(px_rgb(&fb, 39, 20), [255; 3]);
+        assert_eq!(px_rgb(&fb, 43, 20), [255; 3]);
+    }
+
+    #[test]
     fn outer_shadows_leave_transparent_cards_clear() {
         for shadow in ["8px 0 0", "0 0 7px", "0 0 0 4px"] {
             let fb = render_html(
