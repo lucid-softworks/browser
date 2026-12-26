@@ -2364,26 +2364,26 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.1.15"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.15#1cda0672d087a8416dca3431da1a4046ea033c34"
+version = "0.1.17"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.17#194c5ad19ed59d0efdbd0dd2c13006dca62204de"
 
 [[package]]
 name = "lumen-host"
-version = "0.1.15"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.15#1cda0672d087a8416dca3431da1a4046ea033c34"
+version = "0.1.17"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.17#194c5ad19ed59d0efdbd0dd2c13006dca62204de"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-tls"
-version = "0.1.15"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.15#1cda0672d087a8416dca3431da1a4046ea033c34"
+version = "0.1.17"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.17#194c5ad19ed59d0efdbd0dd2c13006dca62204de"
 
 [[package]]
 name = "lumen-web"
-version = "0.1.15"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.15#1cda0672d087a8416dca3431da1a4046ea033c34"
+version = "0.1.17"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.17#194c5ad19ed59d0efdbd0dd2c13006dca62204de"
 dependencies = [
  "lumen",
  "lumen-host",

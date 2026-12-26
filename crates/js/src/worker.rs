@@ -252,7 +252,10 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
     );
     register_host_state(scope, &ctx_global.global, state);
     let initialized = with_realm(scope, &ctx_global, move |cscope| {
-        if install_browser_environment(cscope, &script_url).is_err() {
+        // Each worker needs its own store before either a blob script or importScripts runs.
+        if lumen_web::install_wasm_in_realm(cscope).is_err()
+            || install_browser_environment(cscope, &script_url).is_err()
+        {
             return false;
         }
         let href = js_str(cscope, &script_url);

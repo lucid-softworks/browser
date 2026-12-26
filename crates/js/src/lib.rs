@@ -10212,6 +10212,40 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_worker_instantiates_wasm_without_changing_page_instances() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                // (module (func (export "answer") (result i32) i32.const 42))
+                const bytes = Uint8Array.of(
+                    0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0,
+                    7,10,1,6,97,110,115,119,101,114,0,0, 10,6,1,4,0,65,42,11
+                );
+                const page = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+                const src = `
+                    const initial = typeof WebAssembly;
+                    onmessage = async e => {
+                        WebAssembly.workerOnly = true;
+                        const {instance} = await WebAssembly.instantiate(Uint8Array.from(e.data));
+                        postMessage([initial, instance.exports.answer(), typeof __wasm]);
+                    };
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
+                worker.onmessage = e => document.body.setAttribute('data-reply',
+                    [...e.data, page.exports.answer(), typeof WebAssembly.workerOnly].join());
+                worker.postMessage(Array.from(bytes));
+            "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("object,42,undefined,42,undefined")
+        );
+    }
+
+    #[test]
     fn dedicated_worker_from_blob_object_url() {
         // `new Worker(URL.createObjectURL(new Blob([src])))` — an inline (blob/data:) worker. The
         // page decodes the data: URL and hands the source to the worker context directly. The worker
