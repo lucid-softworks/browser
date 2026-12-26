@@ -47,12 +47,8 @@ pub(crate) fn cascade_document(
     if let Some(dark) = os_dark {
         set_color_scheme_dark(dark);
     }
-    prepare_document(doc, sheets);
+    let index = prepare_document(doc, sheets);
     let mut out = HashMap::new();
-    // Now build the (themed) UA sheet and the selector index ONCE over UA + author sheets, so every
-    // node shares it instead of re-scanning (and re-parsing) all rules per element.
-    let ua = user_agent_stylesheet();
-    let index = SelectorIndex::build(&ua, sheets);
     if let Some(classes) = classes {
         for entry in index
             .by_class
@@ -84,7 +80,7 @@ pub(crate) fn cascade_document(
     (out, root_used_scheme_dark())
 }
 
-fn prepare_document(doc: &dom::Document, sheets: &[css::Stylesheet]) {
+fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> SelectorIndex<'a> {
     // Collect `@property` registrations from all author sheets (later sheets / later rules win on
     // duplicate names, matching the cascade-order "last registration wins" behaviour).
     {
@@ -119,17 +115,31 @@ fn prepare_document(doc: &dom::Document, sheets: &[css::Stylesheet]) {
         }
         NAMESPACE_BINDINGS.with(|c| *c.borrow_mut() = env);
     }
-    // Pre-pass: resolve the root's *used* color scheme (light vs dark) BEFORE the real UA sheet and
-    // cascade are built, so the UA dark defaults (html/body text color in `user_agent_stylesheet`,
-    // initial color via `ComputedStyle::default()`, canvas background via `ua_default_canvas_color`)
-    // are seeded for this whole cascade. `color-scheme` is often gated behind
-    // `@media (prefers-color-scheme: dark)`, so we cascade `<html>` (then `<body>`) for real to read
-    // the property, then combine with the OS flag. `<meta name="color-scheme">` is a fallback opt-in
-    // mapped like the property. See `resolve_root_color_scheme` (it runs with light defaults so its
-    // own read can't depend on the result).
-    set_root_used_scheme_dark(resolve_root_color_scheme(doc, sheets));
-    // Resolve the root font-size so descendants' `rem` units use it (e.g. `html{font-size:62.5%}`).
-    set_root_em(resolve_root_font_size(doc, sheets));
+    // The UA rules depend only on the used theme. Share those immutable
+    // sheets, but never carry selector matches across document mutations.
+    static LIGHT: std::sync::OnceLock<css::Stylesheet> = std::sync::OnceLock::new();
+    static DARK: std::sync::OnceLock<css::Stylesheet> = std::sync::OnceLock::new();
+    set_root_used_scheme_dark(false);
+    let mut ua = LIGHT.get_or_init(user_agent_stylesheet);
+    let mut index = SelectorIndex::build(ua, sheets);
+    let dark = resolve_root_color_scheme(doc, &index);
+    set_root_used_scheme_dark(dark);
+    if dark {
+        ua = DARK.get_or_init(user_agent_stylesheet);
+    }
+
+    // Rule inclusion can depend on the rem basis through math expressions
+    // in media/container queries. Rebuild only when an input has changed.
+    let previous_em = root_em();
+    set_root_em(16.0);
+    if dark || previous_em != root_em() {
+        index = SelectorIndex::build(ua, sheets);
+    }
+    set_root_em(resolve_root_font_size(doc, &index));
+    if root_em() != 16.0 {
+        index = SelectorIndex::build(ua, sheets);
+    }
+    index
 }
 
 /// Resolve just the inheritance chain for a single computed-style read.
@@ -175,9 +185,7 @@ fn cascade_path(
         path.push(current);
         current = doc.get(current).parent?;
     }
-    prepare_document(doc, sheets);
-    let ua = user_agent_stylesheet();
-    let index = SelectorIndex::build(&ua, sheets);
+    let index = prepare_document(doc, sheets);
     let mut out = HashMap::with_capacity(path.len());
     let mut parent = ComputedStyle::default();
     let mut vars = Arc::new(HashMap::new());
@@ -413,6 +421,22 @@ pub fn viewport_metrics() -> (f32, f32, f32) {
     )
 }
 
+/// Resolve the root element's used `font-size` (px) — the `rem` basis. Computed with `rem` = the
+/// 16px initial (per spec, `rem` on the root refers to the initial value), so the result can't
+/// depend on itself. Falls back to 16 when there's no `<html>` element.
+fn resolve_root_font_size(doc: &dom::Document, index: &SelectorIndex<'_>) -> f32 {
+    let initial = ComputedStyle::default();
+    let initial_vars: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
+    if let Some(html) = find_element(doc, "html") {
+        if let dom::NodeData::Element(el) = &doc.get(html).data {
+            let (s, _) =
+                compute_element_style(doc, html, el, &initial, &initial_vars, false, index);
+            return s.font_size;
+        }
+    }
+    16.0
+}
+
 /// Resolve the root's *used* color scheme (true = dark) for one cascade. Reads the page's
 /// `color-scheme` opt-in (which determines whether the UA renders a dark canvas + light text) and
 /// combines it with the OS appearance:
@@ -426,33 +450,7 @@ pub fn viewport_metrics() -> (f32, f32, f32) {
 ///
 /// Runs the pre-pass with the dark UA defaults *disabled* (`set_root_used_scheme_dark(false)`) so
 /// the property read doesn't depend on its own result. The caller stores the returned value.
-/// Resolve the root element's used `font-size` (px) — the `rem` basis. Computed with `rem` = the
-/// 16px initial (per spec, `rem` on the root refers to the initial value), so the result can't
-/// depend on itself. Falls back to 16 when there's no `<html>` element.
-pub(crate) fn resolve_root_font_size(doc: &dom::Document, sheets: &[css::Stylesheet]) -> f32 {
-    set_root_em(16.0);
-    let ua = user_agent_stylesheet();
-    let index = SelectorIndex::build(&ua, sheets);
-    let initial = ComputedStyle::default();
-    let initial_vars: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
-    if let Some(html) = find_element(doc, "html") {
-        if let dom::NodeData::Element(el) = &doc.get(html).data {
-            let (s, _) =
-                compute_element_style(doc, html, el, &initial, &initial_vars, false, &index);
-            return s.font_size;
-        }
-    }
-    16.0
-}
-
-pub(crate) fn resolve_root_color_scheme(doc: &dom::Document, sheets: &[css::Stylesheet]) -> bool {
-    // Read the property with light defaults so the pre-pass result can't depend on itself.
-    set_root_used_scheme_dark(false);
-    // Build a (light-themed) UA sheet + index just for this read. `color-scheme` only ever comes
-    // from author CSS / inline style / meta, so the UA rules don't affect the result, but we still
-    // index over UA + author to match real selectors (e.g. `:root { color-scheme: dark }`).
-    let ua = user_agent_stylesheet();
-    let index = SelectorIndex::build(&ua, sheets);
+fn resolve_root_color_scheme(doc: &dom::Document, index: &SelectorIndex<'_>) -> bool {
     let initial = ComputedStyle::default();
     let initial_vars: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
 
@@ -460,7 +458,7 @@ pub(crate) fn resolve_root_color_scheme(doc: &dom::Document, sheets: &[css::Styl
     if let Some(html) = find_element(doc, "html") {
         if let dom::NodeData::Element(el) = &doc.get(html).data {
             let (s, _) =
-                compute_element_style(doc, html, el, &initial, &initial_vars, false, &index);
+                compute_element_style(doc, html, el, &initial, &initial_vars, false, index);
             scheme = s.color_scheme;
         }
     }
@@ -468,7 +466,7 @@ pub(crate) fn resolve_root_color_scheme(doc: &dom::Document, sheets: &[css::Styl
         if let Some(body) = find_element(doc, "body") {
             if let dom::NodeData::Element(el) = &doc.get(body).data {
                 let (s, _) =
-                    compute_element_style(doc, body, el, &initial, &initial_vars, false, &index);
+                    compute_element_style(doc, body, el, &initial, &initial_vars, false, index);
                 scheme = s.color_scheme;
             }
         }
@@ -601,12 +599,40 @@ impl SelectorCache {
 }
 
 thread_local! {
+    #[cfg(test)]
+    static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAST_SELECTORS: std::cell::RefCell<SelectorCache> = std::cell::RefCell::default();
 }
 
 #[cfg(test)]
 mod selector_cache_tests {
     use super::*;
+
+    #[test]
+    fn document_and_branch_share_index_with_compatible_root_passes() {
+        let doc = html::parse("<html><body><p>text</p></body></html>");
+        let p = find_element(&doc, "p").unwrap();
+        let light = [css::parse("p {width:2rem}")];
+        set_root_em(16.);
+        INDEX_BUILDS.set(0);
+        let styles = cascade(&doc, &light);
+        assert_eq!(styles[&p].width, Some(32.));
+        assert_eq!(INDEX_BUILDS.get(), 1);
+        INDEX_BUILDS.set(0);
+        let branch = cascade_branch(&doc, &light, p).unwrap();
+        assert_eq!(branch[&p].width, Some(32.));
+        assert_eq!(INDEX_BUILDS.get(), 1);
+
+        let dark = [css::parse(
+            "html {color-scheme:dark; font-size:20px} p {width:2rem}",
+        )];
+        let styles = cascade(&doc, &dark);
+        assert_eq!(styles[&p].width, Some(40.));
+        assert_eq!(styles[&p].color, (232, 232, 232));
+        let styles = cascade(&doc, &light);
+        assert_eq!(styles[&p].width, Some(32.));
+        assert_eq!(styles[&p].color, (0, 0, 0));
+    }
 
     #[test]
     fn repeated_index_builds_reuse_syntax_but_refresh_rules() {
@@ -649,6 +675,8 @@ impl<'a> SelectorIndex<'a> {
         ua: &'a css::Stylesheet,
         author: &'a [css::Stylesheet],
     ) -> SelectorIndex<'a> {
+        #[cfg(test)]
+        INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
         let mut idx = SelectorIndex {
             has_cache: HasCache::default(),
             by_id: HashMap::new(),
