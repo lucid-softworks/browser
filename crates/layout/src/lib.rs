@@ -2156,6 +2156,70 @@ mod tests {
     }
 
     #[test]
+    fn column_auto_margin_reserves_nested_content_before_pushing_footer() {
+        let mut doc = dom::Document::new();
+        let page = doc.append_element(doc.root(), "div");
+        let panel = doc.append_element(page, "div");
+        let card = doc.append_element(panel, "div");
+        let body = doc.append_element(card, "div");
+        let content = doc.append_element(body, "div");
+        let footer = doc.append_element(page, "footer");
+        set_attr(&mut doc, panel, "style", "display:flex;margin-bottom:auto");
+        set_attr(&mut doc, card, "style", "width:200px;padding:10px");
+        set_attr(&mut doc, body, "style", "height:100%");
+        set_attr(&mut doc, content, "style", "height:180px");
+        set_attr(&mut doc, footer, "style", "height:40px;flex:none");
+        for (height, footer_y) in [(400, 360.), (210, 200.)] {
+            set_attr(
+                &mut doc,
+                page,
+                "style",
+                &format!("display:flex;flex-direction:column;height:{height}px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 500., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, panel).height, 200.);
+            assert_eq!(rect_of(&tree, body).height, 180.);
+            assert_eq!(rect_of(&tree, footer).y, footer_y);
+        }
+    }
+
+    #[test]
+    fn column_auto_margins_share_space_after_sizing_and_before_justification() {
+        let mut doc = dom::Document::new();
+        let column = doc.append_element(doc.root(), "div");
+        let panel = doc.append_element(column, "main");
+        let footer = doc.append_element(column, "footer");
+        set_attr(&mut doc, footer, "style", "height:40px;flex:none");
+        for (height, margin, top, bottom, footer_y) in [
+            (400, "100px auto auto", 100., 170., 360.),
+            (400, "auto", 135., 135., 360.),
+            (130, "auto", 0., 0., 90.),
+            (110, "auto", 0., 0., 80.),
+        ] {
+            set_attr(
+                &mut doc,
+                column,
+                "style",
+                &format!("display:flex;flex-direction:column;gap:10px;height:{height}px;justify-content:center"),
+            );
+            set_attr(
+                &mut doc,
+                panel,
+                "style",
+                &format!("width:100px;height:80px;flex:none;margin:{margin}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 500., &Stub, &HashMap::new(), None);
+            let item = find_box(&tree, &|b| b.node == Some(panel)).unwrap();
+            assert_eq!(item.used_margins, Some([top, 100., bottom, 100.]));
+            let offset = if height < 130 { -10. } else { 0. };
+            assert_eq!(rect_of(&tree, panel).y, top + offset);
+            assert_eq!(rect_of(&tree, footer).y, footer_y);
+        }
+    }
+
+    #[test]
     fn row_auto_margins_absorb_positive_space_before_justification() {
         let mut doc = dom::Document::new();
         let row = doc.append_element(doc.root(), "div");

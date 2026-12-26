@@ -248,6 +248,12 @@ pub(crate) fn layout_flex_with_height(
         if ccs.margin_auto[1] {
             m.right = 0.;
         }
+        if ccs.margin_auto[0] {
+            m.top = 0.;
+        }
+        if ccs.margin_auto[2] {
+            m.bottom = 0.;
+        }
         child.dimensions.margin = m;
         let b = child.dimensions.border;
         let p = child.dimensions.padding;
@@ -541,6 +547,16 @@ pub(crate) fn layout_flex_with_height(
             let mut dimensions = child.dimensions;
             let main = (item_main - meta.main_edges).max(0.);
             let cross = (meta.cross - meta.cross_edges).max(0.);
+            // An estimated line height is not a definite percentage basis. Let
+            // auto-height row items measure their in-flow children before stretch.
+            let cross = if main_horizontal
+                && explicit_height(child, styles).is_none()
+                && matches!(child.content, BoxContent::Block)
+            {
+                0.
+            } else {
+                cross
+            };
             (dimensions.content.width, dimensions.content.height) = if main_horizontal {
                 (main, cross)
             } else {
@@ -710,14 +726,12 @@ pub(crate) fn layout_flex_with_height(
         };
         // Positive main-axis space goes to auto margins before justify-content.
         // Distribute per line, after flex growth and shrinkage have settled.
-        let auto_count = if main_horizontal {
-            line.iter()
-                .filter_map(|&mi| style_of(&boxx.children[metas[mi].idx], styles))
-                .map(|s| usize::from(s.margin_auto[1]) + usize::from(s.margin_auto[3]))
-                .sum::<usize>()
-        } else {
-            0
-        };
+        let (start, end) = if main_horizontal { (3, 1) } else { (0, 2) };
+        let auto_count = line
+            .iter()
+            .filter_map(|&mi| style_of(&boxx.children[metas[mi].idx], styles))
+            .map(|s| usize::from(s.margin_auto[start]) + usize::from(s.margin_auto[end]))
+            .sum::<usize>();
         let (free_space, share) = if auto_count > 0 && free_space > 0. {
             (0., free_space / auto_count as f32)
         } else {
@@ -828,23 +842,6 @@ pub(crate) fn layout_flex_with_height(
             // Place the child. content size along main = item_main - main_edges; along cross =
             // item_cross_outer - cross_edges.
             let child = &mut boxx.children[meta.idx];
-            let mut auto_space = 0.;
-            if main_horizontal && auto_count > 0 {
-                if let Some(s) = style_of(child, styles) {
-                    let m = &mut child.dimensions.margin;
-                    if s.margin_auto[3] {
-                        m.left = share;
-                        auto_space += share;
-                    }
-                    if s.margin_auto[1] {
-                        m.right = share;
-                        auto_space += share;
-                    }
-                    if s.margin_auto[1] || s.margin_auto[3] {
-                        child.used_margins = Some([m.top, m.right, m.bottom, m.left]);
-                    }
-                }
-            }
             if auto_inline {
                 resolve_block_margins(
                     child,
@@ -853,6 +850,28 @@ pub(crate) fn layout_flex_with_height(
                     (item_cross_outer - meta.cross_edges).max(0.0),
                     true,
                 );
+            }
+            let mut auto_space = 0.;
+            if auto_count > 0 {
+                if let Some(s) = style_of(child, styles) {
+                    let m = &mut child.dimensions.margin;
+                    let (before, after) = if main_horizontal {
+                        (&mut m.left, &mut m.right)
+                    } else {
+                        (&mut m.top, &mut m.bottom)
+                    };
+                    if s.margin_auto[start] {
+                        *before = share;
+                        auto_space += share;
+                    }
+                    if s.margin_auto[end] {
+                        *after = share;
+                        auto_space += share;
+                    }
+                    if s.margin_auto[start] || s.margin_auto[end] {
+                        child.used_margins = Some([m.top, m.right, m.bottom, m.left]);
+                    }
+                }
             }
             let m = child.dimensions.margin;
             let b = child.dimensions.border;
@@ -912,7 +931,7 @@ pub(crate) fn layout_flex_with_height(
             if main_horizontal {
                 pos += item_main + auto_space + main_gap + between_extra;
             } else {
-                col_pos += main_extent + main_gap + between_extra;
+                col_pos += main_extent + auto_space + main_gap + between_extra;
             }
         }
         if !main_horizontal {
