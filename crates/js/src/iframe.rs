@@ -548,13 +548,13 @@ fn build_browsing_context(
     }
 
     // Resolve the frame's document HTML + its base URL (+ the response's charset, if any).
-    let (html_src, frame_url, frame_charset) = match &srcdoc {
-        Some(s) => (s.clone(), url.to_string(), None),
+    let (doc, frame_url, frame_charset) = match &srcdoc {
+        Some(s) => (parse_frame_text(s), url.to_string(), None),
         None => {
             if let Some((html, charset)) = decode_data_url(url) {
-                (html, url.to_string(), charset)
+                (parse_frame_text(&html), url.to_string(), charset)
             } else if url.is_empty() || url == "about:blank" {
-                (String::new(), "about:blank".to_string(), None)
+                (dom::Document::new(), "about:blank".to_string(), None)
             } else {
                 // Fetch the document HTML via the host fetcher (envelope JSON: {ok,status,body,...}).
                 // The envelope's `url` is the post-redirect final URL — use it as the frame's base.
@@ -566,29 +566,17 @@ fn build_browsing_context(
                     headers.push('}');
                     headers
                 };
-                match request_fetcher("GET", url, b"", &headers) {
-                    Some(env) => match extract_envelope_body(&env) {
-                        Some(body) => {
-                            let final_u = extract_envelope_url(&env).filter(|u| !u.is_empty());
-                            (
-                                body,
-                                final_u.unwrap_or_else(|| url.to_string()),
-                                extract_envelope_charset(&env),
-                            )
-                        }
-                        None => return false,
-                    },
-                    None => return false,
-                }
+                let Some((doc, final_url)) = request_fetcher("GET", url, b"", &headers)
+                    .and_then(|env| parse_frame_response(&env))
+                else {
+                    return false;
+                };
+                let charset = doc.source_encoding.map(str::to_owned);
+                (doc, final_url.unwrap_or_else(|| url.to_string()), charset)
             }
         }
     };
 
-    let doc = if html_src.is_empty() {
-        dom::Document::new()
-    } else {
-        html::parse(&html_src)
-    };
     // An inline srcdoc inherits its embedder's base URL. Keep the frame's
     // own location separate from the URL used to resolve script references.
     let script_base = if srcdoc.is_some() {
@@ -1020,25 +1008,37 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
     out
 }
 
-/// Pull `charset=<label>` out of the envelope's `contentType` field (e.g. "text/html;charset=big5").
-fn extract_envelope_charset(env: &str) -> Option<String> {
-    let key = "\"contentType\"";
-    let after = &env[env.find(key)? + key.len()..];
-    let start = after.find('"')? + 1;
-    let value = &after[start..];
-    let end = value.find('"')?;
-    let ct = &value[..end];
-    let cs = ct.to_ascii_lowercase();
-    let idx = cs.find("charset=")? + "charset=".len();
-    let label: String = cs[idx..]
-        .chars()
-        .take_while(|&c| c != ';' && c != ' ')
-        .collect();
-    if label.is_empty() {
-        None
+fn parse_frame_text(text: &str) -> dom::Document {
+    if text.is_empty() {
+        dom::Document::new()
     } else {
-        Some(label)
+        html::parse(text)
     }
+}
+
+/// The text field is lossy for non-UTF-8 responses. Use the original bytes
+/// so frame navigation honors the same BOM, header and meta rules as the page.
+fn parse_frame_response(env: &str) -> Option<(dom::Document, Option<String>)> {
+    let response: serde_json::Value = serde_json::from_str(env).ok()?;
+    let url = response["url"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
+    let decoded;
+    let bytes = match response["bodyBase64"].as_str() {
+        Some(encoded) => {
+            decoded = crate::primitives::base64_decode(encoded)?;
+            decoded.as_slice()
+        }
+        None => response["body"].as_str()?.as_bytes(),
+    };
+    let content_type = response["contentType"].as_str().unwrap_or_default();
+    let doc = if bytes.is_empty() {
+        dom::Document::new()
+    } else {
+        html::parse_bytes(bytes, content_type)
+    };
+    Some((doc, url))
 }
 
 fn extract_envelope_body(env: &str) -> Option<String> {
@@ -1073,11 +1073,6 @@ fn same_origin(a: &str, b: &str) -> bool {
         }
         _ => false,
     }
-}
-
-/// The post-redirect final URL recorded in the response envelope (`"url"` field).
-fn extract_envelope_url(env: &str) -> Option<String> {
-    extract_envelope_string(env, "\"url\"")
 }
 
 fn extract_envelope_string(env: &str, key: &str) -> Option<String> {
@@ -1300,5 +1295,36 @@ mod retirement_tests {
         }
         clear_frames(ctx);
         crate::clear_workers(ctx);
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn frame_batches_decode_original_bytes_without_sharing_state() {
+        for (label, pair, expected) in [
+            ("big5", [0xa4, 0x40], "一"),
+            ("euc-kr", [0xb0, 0xa1], "가"),
+            ("euc-jp", [0xa4, 0xa2], "あ"),
+        ] {
+            let mut bytes = format!("<meta charset={label}><body>").into_bytes();
+            bytes.extend(pair.repeat(1000));
+            // A final incomplete sequence must not affect the next document.
+            bytes.push(pair[0]);
+            let env = serde_json::json!({
+                "contentType": "text/html",
+                "body": String::from_utf8_lossy(&bytes),
+                "bodyBase64": crate::primitives::base64_encode(&bytes),
+            });
+            let (doc, _) = parse_frame_response(&env.to_string()).unwrap();
+            assert!(doc.source_encoding.unwrap().eq_ignore_ascii_case(label));
+            let text = expected.repeat(1000) + "�";
+            assert!(
+                (0..doc.len()).any(|id| matches!(&doc.get(dom::NodeId(id)).data,
+                dom::NodeData::Text(value) if value == &text))
+            );
+        }
     }
 }

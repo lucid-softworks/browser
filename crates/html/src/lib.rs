@@ -238,6 +238,7 @@ pub fn parse(html: &str) -> Document {
 }
 
 mod decoding;
+pub use decoding::parse_bytes;
 
 /// Retain original bytes until the response headers and encoding declaration are available.
 /// A snapshot can end inside a multibyte character without affecting the final parse.
