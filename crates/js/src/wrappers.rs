@@ -39,8 +39,6 @@ const HTML_INTERFACES: &[&str] = &[
     "HTMLFrameSetElement",
     "HTMLHtmlElement",
     "HTMLCanvasElement",
-    "HTMLVideoElement",
-    "HTMLAudioElement",
     "HTMLMediaElement",
     "HTMLSourceElement",
     "HTMLTrackElement",
@@ -608,6 +606,9 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
 pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(), Value> {
     for name in HTML_INTERFACES {
         interfaces.install(ctx, name, Some("HTMLElement"), false)?;
+    }
+    for name in ["HTMLAudioElement", "HTMLVideoElement"] {
+        interfaces.install(ctx, name, Some("HTMLMediaElement"), false)?;
     }
     let element = ctx.member_get(&interfaces.global, "Element")?;
     let proto = ctx.member_get(&element, "prototype")?;

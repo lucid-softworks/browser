@@ -5718,6 +5718,29 @@ mod tests {
     }
 
     #[test]
+    fn media_elements_share_playback_methods_and_audio_constructs_a_node() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const audio = new Audio("clip.mp3"), video = document.createElement("video");
+            document.body.appendChild(audio);
+            [audio instanceof Audio, audio instanceof HTMLAudioElement,
+             audio instanceof HTMLMediaElement, video instanceof HTMLMediaElement,
+             HTMLVideoElement.__proto__ === HTMLMediaElement,
+             video.play === HTMLMediaElement.prototype.play,
+             audio.canPlayType === video.canPlayType, !("play" in document.body),
+             document.querySelector("audio") === audio, audio.preload === "auto",
+             audio.src === "https://example.test/clip.mp3",
+             !new Audio().hasAttribute("src"), new Audio("").hasAttribute("src"),
+             audio.paused, audio.volume === 1, audio.currentTime === 0,
+             (() => { try { Audio(); } catch(e) { return e instanceof TypeError; } })()
+            ].every(Boolean)
+            "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"), "{:?}", out.error);
+    }
+
+    #[test]
     fn traversal_filters_distinguish_skipping_from_pruning() {
         let out = env_eval(
             "https://example.test/",

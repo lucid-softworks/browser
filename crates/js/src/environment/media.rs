@@ -104,35 +104,20 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     hidden(ctx, &g, "Image", ctor)?;
     let f = ctx.new_native_fn("__finishImage", 1, Rc::new(finish));
     hidden(ctx, &g, "__finishImage", f)?;
-    let audio = constructor(ctx, "Audio", 1, |ctx, obj, args| {
-        let src = arg(args, 0);
-        let src = if src.boolean_value(ctx) {
-            src.clone()
-        } else {
-            Value::str("")
-        };
-        for (k, v) in [
-            ("src", src),
-            ("currentTime", Num(0.)),
-            ("volume", Num(1.)),
-            ("paused", Bool(true)),
-        ] {
-            ctx.member_set(obj, k, v)?;
-        }
-        noop(ctx, obj, "pause load addEventListener removeEventListener")?;
-        methods(
-            ctx,
-            obj,
-            &[("play", 0), ("canPlayType", 0)],
-            |ctx, _, op, _| {
-                if op == "play" {
-                    promise(ctx, Ok(Undefined))
-                } else {
-                    Ok(Value::str(""))
-                }
-            },
-        )?;
-        Ok(Undefined)
-    })?;
-    hidden(ctx, &g, "Audio", audio)
+    let ctor = ctx.new_native_fn("Audio", 0, Rc::new(audio));
+    let proto = prototype(ctx, "HTMLAudioElement")?;
+    ctx.set_constructor_prototype(&ctor, &proto);
+    hidden(ctx, &g, "Audio", ctor)
+}
+
+fn audio(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    if !ctx.is_constructing() {
+        return Err(ctx.make_error("TypeError", "Audio requires new"));
+    }
+    let el = creation::create(ctx, &[Value::str("audio")], false)?;
+    ctx.member_set(&el, "preload", Value::str("auto"))?;
+    if let Some(src) = args.first().filter(|v| !matches!(v, Undefined)) {
+        ctx.member_set(&el, "src", src.clone())?;
+    }
+    Ok(el)
 }
