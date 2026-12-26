@@ -1134,6 +1134,59 @@ mod tests {
     }
 
     #[test]
+    fn queued_scripts_check_their_document_at_execution() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<body><iframe></iframe></body>"),
+            vec![r#"
+                var events = [];
+                const other = document.implementation.createHTMLDocument('');
+                function prepare(name, module) {
+                    const parent = document.createElement('div');
+                    const script = document.createElement('script');
+                    script.id = name;
+                    if (module) script.type = 'module';
+                    script.src = '/' + name + '.js';
+                    script.onload = () => events.push(name + ':load');
+                    script.onerror = () => events.push(name + ':error');
+                    parent.appendChild(script);
+                    document.body.appendChild(parent);
+                    return parent;
+                }
+                other.body.appendChild(prepare('away', false));
+                const detached = prepare('detached', true);
+                other.body.appendChild(detached);
+                detached.remove();
+                const frame = document.querySelector('iframe').contentDocument;
+                frame.body.appendChild(prepare('adopted', true));
+                const back = prepare('back', true);
+                other.body.appendChild(back);
+                document.body.appendChild(back);
+                prepare('removed', false).remove();
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.com/",
+            Box::new(|url| {
+                let name = url
+                    .strip_prefix("https://example.com/")?
+                    .strip_suffix(".js")?;
+                Some((format!("events.push('{name}');"), "text/javascript".into()))
+            }),
+            no_request(),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|o| o.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("events.join('|')").0,
+            "back|back:load|removed|removed:load"
+        );
+    }
+
+    #[test]
     fn dynamic_module_scripts_load_dependencies_and_run_once() {
         let (session, _, outputs) = Session::new(
             html::parse("<body></body>"),
