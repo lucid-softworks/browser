@@ -4,6 +4,34 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.8](https://github.com/lucid-softworks/browser/compare/v0.1.7...v0.1.8) - 2026-12-26
+
+### Added
+
+- *(media)* play fragmented AAC-LC on the MediaSource clock ([#1162](https://github.com/lucid-softworks/browser/pull/1162))
+- *(engine)* stream fragmented AVC video through MediaSource ([#1161](https://github.com/lucid-softworks/browser/pull/1161))
+- *(desktop)* support video Picture-in-Picture ([#1138](https://github.com/lucid-softworks/browser/pull/1138))
+- *(js)* enable WebAssembly and Web Audio contexts for browser startup ([#1148](https://github.com/lucid-softworks/browser/pull/1148))
+
+### Fixed
+
+- *(layout)* stack nested overlays within positioned overflow clips ([#1159](https://github.com/lucid-softworks/browser/pull/1159))
+- *(engine)* load startup scripts after large split bundles ([#1144](https://github.com/lucid-softworks/browser/pull/1144))
+- *(engine)* route mouse input into rendered iframe documents ([#1143](https://github.com/lucid-softworks/browser/pull/1143))
+- *(engine)* let cooperative startup tasks reach first content ([#1140](https://github.com/lucid-softworks/browser/pull/1140))
+- *(webdriver)* restore History API entries on Back and Forward ([#1135](https://github.com/lucid-softworks/browser/pull/1135))
+- *(js)* expose media playback ranges as TimeRanges snapshots ([#1158](https://github.com/lucid-softworks/browser/pull/1158))
+- *(js)* give audio and video their shared media element interface ([#1156](https://github.com/lucid-softworks/browser/pull/1156))
+- *(js)* preserve the page realm and iframe sender origin during startup ([#1142](https://github.com/lucid-softworks/browser/pull/1142))
+- *(engine)* render the signed-out GeForce NOW startup prompt ([#1139](https://github.com/lucid-softworks/browser/pull/1139))
+- *(js)* keep layout-heavy pages responsive after initial scripts ([#1137](https://github.com/lucid-softworks/browser/pull/1137))
+- *(layout)* preserve nowrap controls in auto-sized flex columns ([#1160](https://github.com/lucid-softworks/browser/pull/1160))
+- *(layout)* flatten display contents wrappers before grouping child boxes ([#1146](https://github.com/lucid-softworks/browser/pull/1146))
+
+### Performance
+
+- *(layout)* avoid placing descendants during flex measurement ([#1145](https://github.com/lucid-softworks/browser/pull/1145))
+
 ## [0.1.7](https://github.com/lucid-softworks/browser/compare/v0.1.6...v0.1.7) - 2026-12-26
 
 ### Added
