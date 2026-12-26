@@ -10246,6 +10246,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_worker_messages_use_the_creating_realm() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                function url(code) {
+                    return URL.createObjectURL(new Blob([code], {type:'text/javascript'}));
+                }
+                const inner = url("onmessage = e => postMessage('inner:' + e.data)");
+                const outer = new Worker(url(`
+                    const child = new Worker(${JSON.stringify(inner)});
+                    child.onmessage = e => postMessage('reply:' + e.data);
+                    onmessage = e => child.postMessage('outer:' + e.data);
+                `));
+                outer.onmessage = e => document.body.setAttribute('data-reply', e.data);
+                outer.postMessage('ping');
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("reply:inner:outer:ping")
+        );
+    }
+
+    #[test]
     fn dedicated_worker_from_blob_object_url() {
         // `new Worker(URL.createObjectURL(new Blob([src])))` — an inline (blob/data:) worker. The
         // page decodes the data: URL and hands the source to the worker context directly. The worker
