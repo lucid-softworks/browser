@@ -2983,7 +2983,8 @@ mod tests {
         let fragments: Vec<_> = bytes
             .windows(4)
             .enumerate()
-            .filter_map(|(i, b)| (b == b"moof").then(|| i - 4))
+            .filter(|(_, b)| *b == b"moof")
+            .map(|(i, _)| i - 4)
             .collect();
         let mut e = load_rendered(
             &format!(
