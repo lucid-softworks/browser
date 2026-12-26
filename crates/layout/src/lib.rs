@@ -2077,6 +2077,31 @@ mod tests {
     }
 
     #[test]
+    fn flex_auto_minimum_reserves_fixed_width_block_content() {
+        for (extra, expected) in [
+            ("", 240.),
+            ("min-width:0", 1280. * 240. / 1520.),
+            ("overflow:auto", 1280. * 240. / 1520.),
+            ("max-width:220px", 220.),
+        ] {
+            let mut doc = dom::Document::new();
+            let row = doc.append_element(doc.root(), "div");
+            let wrapper = doc.append_element(row, "div");
+            let sidebar = doc.append_element(wrapper, "div");
+            let main = doc.append_element(row, "main");
+            set_attr(&mut doc, row, "style", "display:flex");
+            set_attr(&mut doc, wrapper, "style", extra);
+            set_attr(&mut doc, sidebar, "style", "width:240px");
+            set_attr(&mut doc, main, "style", "width:100%;overflow:hidden");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 1280., 800., &Stub, &HashMap::new(), None);
+            let rect = rect_of(&tree, main);
+            assert!((rect.x - expected).abs() < 0.01, "{extra} {rect:?}");
+            assert!((rect.x + rect.width - 1280.).abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn flex_auto_minimum_keeps_nested_single_line_items_apart() {
         for (extra, expected) in [
             ("", 110.),
