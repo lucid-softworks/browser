@@ -434,6 +434,24 @@ mod tests {
     }
 
     #[test]
+    fn text_wrap_mode_controls_inherited_line_breaks() {
+        for (mode, height) in [("nowrap", 12.), ("wrap", 24.)] {
+            let mut doc = dom::Document::new();
+            let label = doc.append_element(doc.root(), "div");
+            let css = format!(
+                "width:32px;font-size:10px;line-height:12px;white-space-collapse:collapse;\
+                 text-wrap-mode:{mode};overflow:hidden;text-overflow:ellipsis"
+            );
+            set_attr(&mut doc, label, "style", &css);
+            let span = doc.append_element(label, "span");
+            doc.append_child(span, dom::NodeData::Text("Game   name".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, label).height, height);
+        }
+    }
+
+    #[test]
     fn nowrap_collapses_spaces_and_only_breaks_at_br() {
         let mut doc = dom::Document::new();
         let label = doc.append_element(doc.root(), "div");
@@ -4509,6 +4527,65 @@ mod tests {
         let txt = txt.expect("input value must render as a Text box");
         // The rendered text traces back to the input element.
         assert_eq!(txt.node, Some(input));
+    }
+
+    #[test]
+    fn block_image_fills_sized_wrapper_in_centered_flex_row() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        let item = doc.append_element(row, "div");
+        let wrapper = doc.append_element(item, "div");
+        let img = doc.append_element(wrapper, "img");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;align-items:center;height:46px",
+        );
+        set_attr(&mut doc, item, "style", "flex:none");
+        set_attr(
+            &mut doc,
+            wrapper,
+            "style",
+            "width:30px;height:30px;max-height:100%",
+        );
+        set_attr(
+            &mut doc,
+            img,
+            "style",
+            "display:block;width:100%;height:100%;max-width:100%",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let intrinsic = HashMap::from([(img, (70., 70.))]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &intrinsic, None);
+        for node in [item, wrapper, img] {
+            let r = rect_of(&tree, node);
+            assert_eq!(
+                (r.width, r.height, r.y),
+                (30., 30., rect_of(&tree, row).y + 8.)
+            );
+        }
+    }
+
+    #[test]
+    fn block_image_percentages_transfer_ratio_only_to_auto_dimensions() {
+        for (css, expected) in [
+            ("width:50%", (100., 50.)),
+            ("height:50%", (80., 40.)),
+            ("width:50%;height:50%", (100., 40.)),
+            ("width:50%;height:20px", (100., 20.)),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let img = doc.append_element(parent, "img");
+            set_attr(&mut doc, parent, "style", "width:200px;height:80px");
+            set_attr(&mut doc, img, "style", &format!("display:block;{css}"));
+            let styles = style::cascade(&doc, &[]);
+            let intrinsic = HashMap::from([(img, (400., 200.))]);
+            let tree = layout_document(&doc, &styles, 800., 600., &Stub, &intrinsic, None);
+            let r = rect_of(&tree, img);
+            assert_eq!((r.width, r.height), expected, "{css}");
+        }
     }
 
     #[test]

@@ -1529,6 +1529,15 @@ pub(crate) fn apply_declaration(
             _ => lower,
         };
         let computed = canonicalize_text_value(prop, computed, style, parent);
+        if prop == "text-wrap-mode" {
+            style.white_space = match (style.white_space, computed.as_str()) {
+                (WhiteSpace::Normal, "nowrap") => WhiteSpace::Nowrap,
+                (WhiteSpace::Nowrap, "wrap") => WhiteSpace::Normal,
+                (WhiteSpace::PreWrap, "nowrap") => WhiteSpace::Pre,
+                (WhiteSpace::Pre, "wrap") => WhiteSpace::PreWrap,
+                (current, _) => current,
+            };
+        }
         if prop == "text-align" {
             match computed.as_str() {
                 "start" => style.text_align = TextAlign::Start,

@@ -134,10 +134,15 @@ pub(crate) fn clamp_height(
         0.0
     };
     let mut h = height;
-    if let Some(max) = cs.max_height {
+    // An indefinite block size cannot resolve a percentage constraint.
+    // Keep absolute limits even when the percentage basis is unavailable.
+    let applicable = |limit: &style::SizeConstraint| {
+        cb_height > 0. || matches!(limit, style::SizeConstraint::Px(_))
+    };
+    if let Some(max) = cs.max_height.filter(applicable) {
         h = h.min(max.resolve(cb_height) - edges);
     }
-    if let Some(min) = cs.min_height {
+    if let Some(min) = cs.min_height.filter(applicable) {
         h = h.max(min.resolve(cb_height) - edges);
     }
     h.max(0.0)
