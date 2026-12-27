@@ -2755,6 +2755,37 @@ mod tests {
     }
 
     #[test]
+    fn anchor_insets_serialize_name_first_without_moving_the_box() {
+        let doc = html::parse(
+            r#"<div style="anchor-name:--a;width:20px"></div>
+               <div id="target" style="position:absolute"></div>
+               <script>
+                 const target = document.querySelector('#target'), s = target.style;
+                 s.left = 'anchor(--a right, 2px)';
+                 const before = target.getBoundingClientRect().left;
+                 s.left = 'anchor(right --a, 2px)';
+                 console.log(s.left, before === target.getBoundingClientRect().left);
+                 s.setProperty('inset-inline-end', 'anchor(min(20%, 80%) --A, anchor(left --B, 0))');
+                 console.log(s.getPropertyValue('inset-inline-end'));
+                 s.top = 'calc(anchor(top --a, 1px) + 10%)';
+                 console.log(s.top);
+                 s.top = 'calc((anchor(--a top) + anchor(bottom --b)) / 2)';
+                 console.log(s.top);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                "anchor(--a right, 2px) true",
+                "anchor(--A min(20%, 80%), anchor(--B left, 0px))",
+                "calc(10% + anchor(--a top, 1px))",
+                "calc(0.5 * (anchor(--a top) + anchor(--b bottom)))"
+            ]
+        );
+    }
+
+    #[test]
     fn relative_calc_insets_need_a_definite_block_height() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
