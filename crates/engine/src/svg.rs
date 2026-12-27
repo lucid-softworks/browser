@@ -22,8 +22,10 @@
 //! - Paint: `fill` (color | `none`, default black), `stroke` (color | `none`), `stroke-width`
 //!   (default 1), `fill-opacity` / `stroke-opacity` / `opacity`, `fill-rule` (nonzero | evenodd).
 //!
-//! ## Skipped (no-op, never crashes)
-//! `<defs>` / gradients / `<use>` / `<symbol>` / `<clipPath>` / `<mask>` / filters / patterns,
+//! - Pattern fills with user-space tile coordinates, including patternTransform.
+//!
+//! ## Skipped
+//! Filters, object-bounding-box patterns,
 //! `currentColor` (treated as black), CSS class/external-stylesheet styling, percentage lengths
 //! outside rectangle geometry, and other `preserveAspectRatio` alignments.
 
@@ -154,6 +156,15 @@ fn fill_subpaths(surf: &mut Surface, subpaths: &[Vec<(f32, f32)>], color: Color,
     if color.a == 0 {
         return;
     }
+    fill_sampled(surf, subpaths, evenodd, |_, _| color);
+}
+
+fn fill_sampled(
+    surf: &mut Surface,
+    subpaths: &[Vec<(f32, f32)>],
+    evenodd: bool,
+    sample: impl Fn(i32, i32) -> Color,
+) {
     let mut miny = f32::MAX;
     let mut maxy = f32::MIN;
     for p in subpaths {
@@ -191,7 +202,7 @@ fn fill_subpaths(surf: &mut Surface, subpaths: &[Vec<(f32, f32)>], color: Color,
         if evenodd {
             let mut i = 0;
             while i + 1 < xs.len() {
-                span(surf, xs[i].0, xs[i + 1].0, y, color);
+                span(surf, xs[i].0, xs[i + 1].0, y, &sample);
                 i += 2;
             }
         } else {
@@ -211,7 +222,7 @@ fn fill_subpaths(surf: &mut Surface, subpaths: &[Vec<(f32, f32)>], color: Color,
                         j += 1;
                     }
                     if j >= 1 {
-                        span(surf, start, xs[j - 1].0, y, color);
+                        span(surf, start, xs[j - 1].0, y, &sample);
                     }
                     wind = w2;
                     i = j;
@@ -224,11 +235,11 @@ fn fill_subpaths(surf: &mut Surface, subpaths: &[Vec<(f32, f32)>], color: Color,
 }
 
 #[inline]
-fn span(surf: &mut Surface, sx: f32, ex: f32, y: i32, color: Color) {
+fn span(surf: &mut Surface, sx: f32, ex: f32, y: i32, sample: &impl Fn(i32, i32) -> Color) {
     let sxi = sx.round().max(0.0) as i32;
     let exi = (ex.round() as i32).min(surf.w as i32);
     for x in sxi..exi {
-        surf.blend(x, y, color);
+        surf.blend(x, y, sample(x, y));
     }
 }
 
@@ -505,6 +516,7 @@ pub fn rasterize_svg(
         viewport: (out_w as f32 / base.a, out_h as f32 / base.d),
         active: Vec::new(),
         clipping: false,
+        pattern_pixels: MAX_DIM * MAX_DIM,
     };
     render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
 
@@ -566,6 +578,8 @@ struct RenderContext<'a> {
     // Only references on the current branch are active. Siblings may reuse a resource.
     active: Vec<NodeId>,
     clipping: bool,
+    // Bound the combined allocation of nested pattern tiles.
+    pattern_pixels: u32,
 }
 
 /// Recurse over an element's children, rendering each shape / group. `depth` guards runaway nesting.
@@ -829,6 +843,22 @@ fn render_element_body(
             )
         };
 
+        let mut paint =
+            |context: &mut RenderContext, subpaths: &[Vec<(f32, f32)>], closed: &[bool]| {
+                let pattern = child_state
+                    .fill_url
+                    .as_deref()
+                    .and_then(|id| render_pattern(doc, id, child_m, context, depth + 1));
+                paint_shape(
+                    doc,
+                    surf,
+                    subpaths,
+                    closed,
+                    &child_state,
+                    &child_m,
+                    pattern.as_ref(),
+                );
+            };
         match tag.as_str() {
             "g" | "a" => {
                 render_children(doc, child, child_m, &child_state, surf, context, depth + 1);
@@ -922,7 +952,7 @@ fn render_element_body(
                     ry = rx;
                 }
                 let pts = flatten_rect(x, y, w, h, rx.unwrap_or(0.0), ry.unwrap_or(0.0), &child_m);
-                paint_shape(doc, surf, &[pts], &[true], &child_state, &child_m);
+                paint(context, &[pts], &[true]);
             }
             "circle" => {
                 let cx = num_attr(el, "cx", 0.0);
@@ -932,7 +962,7 @@ fn render_element_body(
                     return;
                 }
                 let pts = flatten_ellipse(cx, cy, r, r, &child_m);
-                paint_shape(doc, surf, &[pts], &[true], &child_state, &child_m);
+                paint(context, &[pts], &[true]);
             }
             "ellipse" => {
                 let cx = num_attr(el, "cx", 0.0);
@@ -943,7 +973,7 @@ fn render_element_body(
                     return;
                 }
                 let pts = flatten_ellipse(cx, cy, rx, ry, &child_m);
-                paint_shape(doc, surf, &[pts], &[true], &child_state, &child_m);
+                paint(context, &[pts], &[true]);
             }
             "line" => {
                 let x1 = num_attr(el, "x1", 0.0);
@@ -974,12 +1004,12 @@ fn render_element_body(
                     return;
                 }
                 let closed = tag == "polygon";
-                paint_shape(doc, surf, &[pts], &[closed], &child_state, &child_m);
+                paint(context, &[pts], &[closed]);
             }
             "path" => {
                 if let Some(d) = attr(el, "d") {
                     let (subpaths, closed) = flatten_path(d, &child_m);
-                    paint_shape(doc, surf, &subpaths, &closed, &child_state, &child_m);
+                    paint(context, &subpaths, &closed);
                 }
             }
             "text" | "tspan" => {
@@ -1326,6 +1356,95 @@ fn fill_subpaths_gradient(
     }
 }
 
+struct Pattern {
+    tile: Surface,
+    device_to_tile: Affine,
+}
+
+impl Pattern {
+    fn sample(&self, x: i32, y: i32) -> Color {
+        let (u, v) = self.device_to_tile.apply(x as f32 + 0.5, y as f32 + 0.5);
+        let col = u.floor().rem_euclid(self.tile.w as f32) as u32;
+        let row = v.floor().rem_euclid(self.tile.h as f32) as u32;
+        let i = ((row * self.tile.w + col) * 4) as usize;
+        let px = &self.tile.px[i..];
+        Color {
+            r: px[0],
+            g: px[1],
+            b: px[2],
+            a: px[3],
+        }
+    }
+}
+
+/// Rasterize one repeating tile, then map device pixel centers back through
+/// the complete shape and pattern transforms. Reflections, translations and
+/// shears affect the paint exactly as they affect the shape.
+fn render_pattern(
+    doc: &Document,
+    id: &str,
+    m: Affine,
+    context: &mut RenderContext,
+    depth: usize,
+) -> Option<Pattern> {
+    let node = find_by_id(doc, id)?;
+    let NodeData::Element(el) = &doc.get(node).data else {
+        return None;
+    };
+    if !el.tag.eq_ignore_ascii_case("pattern")
+        || context.active.contains(&node)
+        || !attr(el, "patternUnits")
+            .is_some_and(|units| units.eq_ignore_ascii_case("userSpaceOnUse"))
+        || attr(el, "patternContentUnits")
+            .is_some_and(|units| units.eq_ignore_ascii_case("objectBoundingBox"))
+    {
+        return None;
+    }
+    let (width, height) = (num_attr(el, "width", 0.), num_attr(el, "height", 0.));
+    if !(width > 0. && height > 0. && width.is_finite() && height.is_finite()) {
+        return None;
+    }
+    let pattern = attr(el, "patternTransform")
+        .map(parse_transform)
+        .unwrap_or_else(Affine::identity);
+    let to_device = m.then(pattern).then(Affine::translate(
+        num_attr(el, "x", 0.),
+        num_attr(el, "y", 0.),
+    ));
+    let inverse = to_device.invert()?;
+    // Size the tile along each transformed basis vector independently.
+    let extent = |v: f32| v.ceil().clamp(1., MAX_DIM as f32) as u32;
+    let w = extent(width * to_device.a.hypot(to_device.b));
+    let h = extent(height * to_device.c.hypot(to_device.d));
+    if w == 0 || h == 0 {
+        return None;
+    }
+    context.pattern_pixels = context.pattern_pixels.checked_sub(w * h)?;
+    let mut tile = Surface::new(w, h);
+    let scale = Affine::scale(w as f32 / width, h as f32 / height);
+    let state = apply_paint(
+        el,
+        context.styles.and_then(|s| s.get(&node)),
+        PaintState::default(),
+    );
+    context.active.push(node);
+    render_children(
+        doc,
+        node,
+        scale.then(viewbox_affine(el, width, height)),
+        &state,
+        &mut tile,
+        context,
+        depth,
+    );
+    context.active.pop();
+    context.pattern_pixels += w * h;
+    Some(Pattern {
+        tile,
+        device_to_tile: scale.then(inverse),
+    })
+}
+
 /// Fill (all subpaths together, honoring fill-rule) then stroke (each subpath) a flattened shape.
 fn paint_shape(
     doc: &Document,
@@ -1334,6 +1453,7 @@ fn paint_shape(
     closed: &[bool],
     state: &PaintState,
     m: &Affine,
+    pattern: Option<&Pattern>,
 ) {
     // Gradient fill takes precedence over the solid fallback when the ref resolves.
     let mut gradient = state
@@ -1377,6 +1497,10 @@ fn paint_shape(
             state.evenodd,
             state.fill_opacity * state.opacity,
         );
+    } else if let Some(pattern) = pattern {
+        fill_sampled(surf, subpaths, state.evenodd, |x, y| {
+            apply_alpha(pattern.sample(x, y), state.fill_opacity * state.opacity)
+        });
     } else if let Some(col) = state.fill_color() {
         fill_subpaths(surf, subpaths, col, state.evenodd);
     }
@@ -1528,6 +1652,61 @@ mod tests {
         let doc = html::parse(html);
         let id = svg_id(&doc);
         rasterize_svg(&doc, id, w, h, None, None)
+    }
+
+    #[test]
+    fn matrix_scales_and_translates_pattern_and_shape_together() {
+        for (scale, width) in [(2., 8), (0.5, 2)] {
+            let image = render(
+                &format!(
+                    r##"<svg>
+                <defs><pattern id="stripe" patternUnits="userSpaceOnUse" width="4" height="3">
+                    <rect width="2" height="3" fill="red"/>
+                    <rect x="2" width="2" height="3" fill="blue"/>
+                </pattern></defs>
+                <g transform="translate(1 1)">
+                    <rect width="4" height="3" fill="url(#stripe)" transform="matrix({scale} 0 0 1 2 1)"/>
+                </g>
+            </svg>"##
+                ),
+                12,
+                6,
+            );
+            for y in 0..6 {
+                for x in 0..12 {
+                    let expected = if !(2..5).contains(&y) || !(3..3 + width).contains(&x) {
+                        (0, 0, 0, 0)
+                    } else if x < 3 + width / 2 {
+                        (255, 0, 0, 255)
+                    } else {
+                        (0, 0, 255, 255)
+                    };
+                    assert_eq!(px(&image, x, y), expected, "scale {scale} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_pattern_survives_a_cyclic_child_and_sibling_reuse() {
+        let image = render(
+            r##"<svg>
+            <pattern id="p" patternUnits="userSpaceOnUse" width="2" height="2">
+                <rect width="2" height="2" fill="url(#p)"/>
+                <rect width="1" height="2" fill="blue"/>
+            </pattern>
+            <rect width="4" height="2" fill="url(#p)"/>
+            <rect width="4" height="2" fill="url(#p)" transform="matrix(-1 0 0 1 4 2)"/>
+        </svg>"##,
+            4,
+            4,
+        );
+        for y in 0..4 {
+            for x in 0..4 {
+                let opaque = (x % 2 == 0) == (y < 2);
+                assert_eq!(px(&image, x, y).3, if opaque { 255 } else { 0 });
+            }
+        }
     }
 
     #[test]
