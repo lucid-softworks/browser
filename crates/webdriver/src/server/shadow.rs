@@ -2,7 +2,7 @@
 use super::*;
 use engine::{WebDriverShadow, WebDriverShadowError};
 
-fn resolve(s: &Session, command: WebDriverShadow) -> Result<u64, WdError> {
+pub(super) fn resolve(s: &Session, command: WebDriverShadow) -> Result<u64, WdError> {
     use WebDriverShadowError::*;
     if s.closed_window {
         return Err(WdError::no_such_window());
@@ -11,8 +11,9 @@ fn resolve(s: &Session, command: WebDriverShadow) -> Result<u64, WdError> {
         .webdriver_shadow(s.frames.last().copied(), command)
         .map_err(|e| match e {
             NoSuchWindow => WdError::no_such_window(),
+            NoSuchFrame => WdError::new(404, "no such frame", "Unknown frame"),
             NoSuchElement => WdError::no_such_element(),
-            StaleElement => WdError::new(404, "stale element reference", "Detached host"),
+            StaleElement => WdError::new(404, "stale element reference", "Detached element"),
             NoSuchRoot => WdError::new(404, "no such shadow root", "Unknown shadow root"),
             DetachedRoot => WdError::new(404, "detached shadow root", "Detached shadow root"),
             InvalidSelector => {
@@ -21,7 +22,7 @@ fn resolve(s: &Session, command: WebDriverShadow) -> Result<u64, WdError> {
         })
 }
 
-const SHADOW_KEY: &str = "shadow-6066-11e4-a52e-4f735466cecf";
+pub(super) const SHADOW_KEY: &str = "shadow-6066-11e4-a52e-4f735466cecf";
 
 pub(super) fn get(s: &Session, eid: &str) -> WdResult {
     // Check that the selected realm is still live before rejecting an unknown element.
