@@ -4774,6 +4774,21 @@ mod tests {
     }
 
     #[test]
+    fn clip_path_rejects_invalid_shapes_without_replacing_the_previous_value() {
+        let mut e = load_rendered("<div></div>", "clip-path-parsing.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.clipPath='fill-box';const first=s.clipPath;
+            s.clipPath='content-box circle(8px at 20% 30%)';
+            for(const v of ['auto','circle(-2px)','inset(0 round -2%)','polygon(1%)','fill-box view-box','path("M0 0 L")']){
+                if(CSS.supports('clip-path',v))return v;
+                s.clipPath=v;
+            }
+            return first+'|'+s.clipPath;
+        })()"#),"fill-box|circle(8px at 20% 30%) content-box");
+    }
+
+    #[test]
     fn shape_insets_compute_offsets_and_elliptical_radii_independently() {
         let doc = html::parse(
             r#"<body><script>
