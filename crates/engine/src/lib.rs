@@ -4960,6 +4960,33 @@ mod tests {
     }
 
     #[test]
+    fn mathml_scriptlevel_computes_from_parent_depth() {
+        let doc = html::parse(
+            r#"<math><mrow><mi>x</mi></mrow></math>
+            <script>
+            const math=document.querySelector('math'), row=math.firstElementChild;
+            const style=getComputedStyle(row.firstElementChild);
+            const depth=()=>style.getPropertyValue('math-depth');
+            console.log(depth(),style.getPropertyValue('math-style'));
+            math.setAttribute('scriptlevel','2');
+            row.setAttribute('scriptlevel','+3');
+            console.log(depth());
+            row.setAttribute('scriptlevel','-4');
+            console.log(depth());
+            row.setAttribute('scriptlevel','1');
+            console.log(depth());
+            row.setAttribute('scriptlevel','2.0');
+            console.log(depth());
+            math.removeAttribute('scriptlevel');
+            math.setAttribute('displaystyle','true');
+            console.log(depth(),style.getPropertyValue('math-style'));
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["0 compact", "5", "-2", "1", "2", "0 normal"]);
+    }
+
+    #[test]
     fn mathml_presentation_hints_follow_live_attribute_changes() {
         let doc = html::parse(
             r#"<math dir="rtl" mathcolor="green" mathsize="30Px">

@@ -414,6 +414,8 @@ impl ComputedStyle {
             return value.clone();
         }
         let extra_initial = match name.as_str() {
+            "math-depth" => Some("0"),
+            "math-style" => Some("normal"),
             "hanging-punctuation"
             | "hyphens"
             | "text-fit"

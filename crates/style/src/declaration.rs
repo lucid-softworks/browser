@@ -1301,6 +1301,49 @@ pub(crate) fn presentational_hints(
                 out.push((property.into(), value.to_ascii_lowercase()));
             }
         }
+        if tag == "math" {
+            let block = el
+                .attrs
+                .get("display")
+                .is_some_and(|v| v.eq_ignore_ascii_case("block"));
+            out.push((
+                "math-style".into(),
+                if block { "normal" } else { "compact" }.into(),
+            ));
+        }
+        // Non-base children of script containers get an implicit increment.
+        // An explicit scriptlevel replaces it, relative to the parent depth.
+        if let Some(parent) = doc.get(node_id).parent.map(|id| doc.get(id)) {
+            if matches!(&parent.data, dom::NodeData::Element(e) if matches!(e.tag.as_str(), "msub"|"msup"|"msubsup"|"mmultiscripts"))
+                && parent
+                    .children
+                    .iter()
+                    .find(|&&id| matches!(doc.get(id).data, dom::NodeData::Element(_)))
+                    != Some(&node_id)
+            {
+                out.push(("math-depth".into(), "add(1)".into()));
+                out.push(("math-style".into(), "compact".into()));
+            }
+        }
+        if let Some(value) = el.attrs.get("displaystyle") {
+            match value.to_ascii_lowercase().as_str() {
+                "true" => out.push(("math-style".into(), "normal".into())),
+                "false" => out.push(("math-style".into(), "compact".into())),
+                _ => {}
+            }
+        }
+        if let Some((raw, n)) = el
+            .attrs
+            .get("scriptlevel")
+            .and_then(|s| s.parse::<i32>().ok().map(|n| (s, n)))
+        {
+            let depth = if raw.starts_with(['+', '-']) {
+                format!("add({n})")
+            } else {
+                n.to_string()
+            };
+            out.push(("math-depth".into(), depth));
+        }
         return out;
     }
     if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
@@ -2204,6 +2247,53 @@ pub(crate) fn apply_declaration(
             "baseline" | "initial" | "unset" => style.vertical_align = VerticalAlign::Baseline,
             _ => {}
         },
+        "math-style" => {
+            let value = val.trim().to_ascii_lowercase();
+            match value.as_str() {
+                "normal" | "compact" => {
+                    style.extra_properties.insert(prop.into(), value);
+                }
+                "initial" => {
+                    style.extra_properties.remove(prop);
+                }
+                "inherit" | "unset" => {
+                    style
+                        .extra_properties
+                        .insert(prop.into(), parent.get_property(prop));
+                }
+                _ => {}
+            }
+        }
+        "math-depth" => {
+            let value = val.trim().to_ascii_lowercase();
+            let inherited = || parent.get_property(prop).parse::<i32>().unwrap_or_default();
+            let depth = match value.as_str() {
+                "initial" => Some(0),
+                "inherit" | "unset" => Some(inherited()),
+                "auto-add" => Some(
+                    inherited()
+                        .saturating_add(i32::from(parent.get_property("math-style") == "compact")),
+                ),
+                _ => {
+                    if let Some(delta) =
+                        value.strip_prefix("add(").and_then(|s| s.strip_suffix(')'))
+                    {
+                        delta
+                            .trim()
+                            .parse::<i32>()
+                            .ok()
+                            .map(|d| inherited().saturating_add(d))
+                    } else {
+                        value.parse::<i32>().ok()
+                    }
+                }
+            };
+            if let Some(depth) = depth {
+                style
+                    .extra_properties
+                    .insert(prop.into(), depth.to_string());
+            }
+        }
         "direction" => match val.trim().to_ascii_lowercase().as_str() {
             "ltr" => style.direction = Direction::Ltr,
             "rtl" => style.direction = Direction::Rtl,
