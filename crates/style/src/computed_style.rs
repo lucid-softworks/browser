@@ -571,6 +571,7 @@ impl ComputedStyle {
             // --- typography ---
             "font-family" => self.font_family.clone().unwrap_or_default(),
             "font-size" => px(self.font_size),
+            "font-variant-caps" | "font-stretch" => "normal".into(),
             "font-weight" => self.font_weight.to_string(),
             "font-style" => if self.italic { "italic" } else { "normal" }.to_string(),
             // `unicode-bidi` is not modeled beyond its initial value; report the initial keyword.
@@ -817,12 +818,15 @@ impl ComputedStyle {
                         .join(", ")
                 }
             }
-            "font" => format!(
-                "{} {} / {} sans-serif",
-                if self.italic { "italic" } else { "normal" },
-                px(self.font_size),
-                match self.line_height { Some(v) => px(v), None => "normal".to_string() },
-            ),
+            "font" => FontShorthand {
+                style: self.get_property("font-style"),
+                caps: self.get_property("font-variant-caps"),
+                weight: if self.font_weight == 400. { "normal".into() } else { self.get_property("font-weight") },
+                stretch: self.get_property("font-stretch"),
+                size: px(self.font_size),
+                line_height: self.get_property("line-height"),
+                family: self.font_family.clone().unwrap_or_else(|| "sans-serif".into()),
+            }.serialize(),
 
             // Anything else this struct does not model: report empty so feature detection sees
             // "unsupported/untracked" (which is the correct, honest answer for those callers).

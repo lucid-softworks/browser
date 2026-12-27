@@ -177,6 +177,23 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
     let s = lower.as_str();
     let parts = match name {
         "flex" => return flex(if matches!(s, "none" | "auto") { s } else { v }),
+        "font" => {
+            let f = style::parse_font_shorthand(v)?;
+            return Some(
+                keys.iter()
+                    .map(|&key| match key {
+                        "font-style" => f.style.clone(),
+                        "font-variant-caps" => f.caps.clone(),
+                        "font-weight" => f.weight.clone(),
+                        "font-stretch" => f.stretch.clone(),
+                        "font-size" => f.size.clone(),
+                        "line-height" => f.line_height.clone(),
+                        "font-family" => f.family.clone(),
+                        _ => "normal".into(),
+                    })
+                    .collect(),
+            );
+        }
         "font-variant" => return variant(s),
         "contain-intrinsic-size" => return intrinsic(v),
         "marker" => vec![v; 3],
@@ -330,6 +347,29 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
             omit(v, &["medium", "none", "currentcolor"], "medium")
         }
         "outline" => omit(v, &["currentcolor", "none", "medium"], "medium"),
+        "font" => {
+            let [font_style, ligatures, caps, other @ .., weight, stretch, size, line_height, family] =
+                v
+            else {
+                return String::new();
+            };
+            if *ligatures != "normal"
+                || !matches!(*caps, "normal" | "small-caps")
+                || other.iter().any(|&v| v != "normal")
+            {
+                return String::new();
+            }
+            style::FontShorthand {
+                style: (*font_style).into(),
+                caps: (*caps).into(),
+                weight: (*weight).into(),
+                stretch: (*stretch).into(),
+                size: (*size).into(),
+                line_height: (*line_height).into(),
+                family: (*family).into(),
+            }
+            .serialize()
+        }
         "font-variant" => {
             let value = omit(v, &["normal"; 7], "normal");
             if v.contains(&"none") && (v[0] != "none" || value != "none") {

@@ -429,9 +429,6 @@ fn tokens_with_offsets(s: &str) -> Vec<(usize, &str)> {
 
 /// Whether `t` is one of the optional keywords that may precede `<font-size>`: a `font-style`,
 /// `font-variant-css2`, `font-weight` or `font-stretch` value.
-///
-/// Only style and weight are modelled by `ComputedStyle`; the rest have to be recognised anyway,
-/// because a token that isn't recognised at all makes the whole declaration invalid.
 fn is_font_prefix_keyword(t: &str) -> bool {
     matches!(
         t,
@@ -456,60 +453,51 @@ fn is_font_prefix_keyword(t: &str) -> bool {
 /// Resolve the size, weight and family list of a canvas font shorthand.
 pub fn canvas_font(value: &str) -> Option<(f32, f32, String)> {
     let value = value.trim();
-    let font = parse_font_shorthand(value, &value.to_ascii_lowercase(), 16., 400., None)?;
-    Some((font.size, font.weight, font.family))
+    let font = parse_font_shorthand(value)?;
+    Some((
+        parse_font_size(&font.size, 16.)?,
+        parse_font_weight(&font.weight, 400.)?,
+        font.family,
+    ))
 }
 
-/// The longhand values a valid `font` shorthand resolves to.
-struct FontShorthand {
-    size: f32,
-    line_height: Option<f32>,
-    line_height_ratio: Option<f32>,
-    family: String,
-    weight: f32,
-    italic: bool,
+/// Specified longhands retain relative lengths and weights until the cascade.
+pub struct FontShorthand {
+    pub style: String,
+    pub caps: String,
+    pub weight: String,
+    pub stretch: String,
+    pub size: String,
+    pub line_height: String,
+    pub family: String,
 }
 
-/// Extract the family without resolving relative lengths. CSSOM validates
-/// declarations before a parent font or viewport is available.
-pub fn font_shorthand_family(value: &str) -> Option<String> {
-    let lower = value.to_ascii_lowercase();
-    let mut tokens = tokens_with_offsets(&lower).into_iter().peekable();
-    while tokens.next_if(|(_, t)| is_font_prefix_keyword(t)).is_some() {}
-    let (offset, size) = tokens.next()?;
-    let mut end = offset + size.len();
-    let height = size.split_once('/').map(|(_, h)| h).or_else(|| {
-        let (off, next) = tokens.next_if(|(_, t)| t.starts_with('/'))?;
-        end = off + next.len();
-        next.strip_prefix('/')
-    });
-    if height == Some("") {
-        let (off, line) = tokens.next()?;
-        end = off + line.len();
+impl FontShorthand {
+    /// Reconstruct a shorthand in canonical order, omitting initial components.
+    pub fn serialize(&self) -> String {
+        let mut parts = Vec::new();
+        for value in [&self.style, &self.caps, &self.weight, &self.stretch] {
+            if value != "normal" {
+                parts.push(value.as_str());
+            }
+        }
+        parts.push(&self.size);
+        if self.line_height != "normal" {
+            parts.extend(["/", self.line_height.as_str()]);
+        }
+        parts.push(&self.family);
+        parts.join(" ")
     }
-    serialize_font_family(value[end..].trim())
 }
 
 /// Parse the supported CSS2-style `font` shorthand (stretch keywords, no oblique angles):
 /// `[ <font-style> || <font-variant-css2> || <font-weight> || <font-stretch> ]? <font-size>
 ///  [ / <line-height> ]? <font-family>`.
-///
-/// `lower` must be `trimmed` ASCII-lowercased, which leaves byte offsets aligned between the two, so
-/// keywords can be matched case-insensitively while the family is taken from the original — family
-/// names are case-preserving.
-fn parse_font_shorthand(
-    trimmed: &str,
-    lower: &str,
-    parent_px: f32,
-    parent_weight: f32,
-    used_size: Option<f32>,
-) -> Option<FontShorthand> {
-    let toks = tokens_with_offsets(lower);
+pub fn parse_font_shorthand(trimmed: &str) -> Option<FontShorthand> {
+    let lower = trimmed.to_ascii_lowercase();
+    let toks = tokens_with_offsets(&lower);
     let mut i = 0;
-    let mut italic = false;
-    let mut weight = 400.;
-    // `normal` can fill any unused category; it must not reset an explicit weight/style.
-    let mut categories = [false; 4];
+    let mut categories = ["normal"; 4];
     let mut normals = 0;
     while let Some(&(_, t)) = toks.get(i) {
         if t.contains('/') || !is_font_prefix_keyword(t) {
@@ -519,23 +507,17 @@ fn parse_font_shorthand(
             normals += 1;
         } else {
             let category = match t {
-                "italic" | "oblique" => {
-                    italic = true;
-                    0
-                }
+                "italic" | "oblique" => 0,
                 "small-caps" => 1,
-                _ if parse_font_weight(t, parent_weight).is_some() => {
-                    weight = parse_font_weight(t, parent_weight)?;
-                    2
-                }
+                _ if parse_font_weight(t, 400.).is_some() => 2,
                 _ => 3,
             };
-            if categories[category] {
+            if categories[category] != "normal" {
                 return None;
             }
-            categories[category] = true;
+            categories[category] = t;
         }
-        if normals + categories.iter().filter(|&&used| used).count() > 4 {
+        if normals + categories.iter().filter(|&&v| v != "normal").count() > 4 {
             return None;
         }
         i += 1;
@@ -560,7 +542,8 @@ fn parse_font_shorthand(
         Some((s, lh)) => (s, Some(lh)),
         None => (size_tok, None),
     };
-    let size = parse_font_size(size_str, parent_px).filter(|n| n.is_finite() && *n >= 0.0)?;
+    // Validate the syntax here, resolving against the actual parent only at cascade time.
+    parse_font_size(size_str, 16.).filter(|n| n.is_finite() && *n >= 0.0)?;
     // Byte offset just past the last token consumed; whatever follows is the family.
     let mut consumed = size_off + size_tok.len();
 
@@ -580,8 +563,7 @@ fn parse_font_shorthand(
             None => None,
         },
     };
-    let mut line_height = None;
-    let mut line_height_ratio = None;
+    let mut line_height = "normal";
     if let Some(rest) = after_slash {
         let lh = if rest.is_empty() {
             // The value is its own token; a trailing slash with nothing after it is invalid.
@@ -591,33 +573,27 @@ fn parse_font_shorthand(
         } else {
             rest
         };
-        // Relative line-height uses the winning cascaded font size in the main pass.
-        if lh.starts_with('-') {
-            return None;
-        }
-        line_height_ratio = lh.parse().ok();
-        line_height = parse_line_height(lh, used_size.unwrap_or(size));
-        if line_height.is_some_and(|n| !n.is_finite() || n < 0.0) {
-            return None;
-        }
-        if line_height.is_none() && lh != "normal" {
-            return None;
+        if lh != "normal" {
+            if lh.starts_with('-') {
+                return None;
+            }
+            parse_line_height(lh, 16.).filter(|n| n.is_finite() && *n >= 0.)?;
+            line_height = lh;
         }
     }
 
-    let family = trimmed.get(consumed..)?.trim();
-    if family.is_empty() {
-        return None;
-    }
     Some(FontShorthand {
-        size,
-        line_height,
-        line_height_ratio,
-        family: serialize_font_family(family)?,
-        weight,
-        italic,
+        style: categories[0].into(),
+        caps: categories[1].into(),
+        weight: categories[2].into(),
+        stretch: categories[3].into(),
+        size: size_str.into(),
+        line_height: line_height.into(),
+        family: serialize_font_family(trimmed.get(consumed..)?.trim())?,
     })
 }
+
+const FONT_EXTRAS: [&str; 3] = ["font-style", "font-variant-caps", "font-stretch"];
 
 /// Apply the `font` shorthand, or a `<system-family-name>`.
 ///
@@ -654,6 +630,12 @@ fn apply_font_shorthand_with_size(
         style.font_family = parent.font_family.clone();
         style.font_weight = parent.font_weight;
         style.italic = parent.italic;
+        for key in FONT_EXTRAS {
+            style.extra_properties.remove(key);
+            if let Some(value) = parent.extra_properties.get(key) {
+                style.extra_properties.insert(key.into(), value.clone());
+            }
+        }
         style.line_height_ratio = parent.line_height_ratio;
         style.line_height = parent
             .line_height_ratio
@@ -673,24 +655,31 @@ fn apply_font_shorthand_with_size(
         style.font_family = None;
         style.font_weight = 400.;
         style.italic = false;
+        for key in FONT_EXTRAS {
+            style.extra_properties.remove(key);
+        }
         style.line_height = None;
         style.line_height_ratio = None;
         return;
     }
 
-    if let Some(f) = parse_font_shorthand(
-        trimmed,
-        &lower,
-        parent.font_size,
-        parent.font_weight,
-        used_size,
-    ) {
-        style.font_size = f.size;
+    if let Some(f) = parse_font_shorthand(trimmed) {
+        let Some(size) = parse_font_size(&f.size, parent.font_size) else {
+            return;
+        };
+        style.font_size = size;
         style.font_family = Some(f.family);
-        style.font_weight = f.weight;
-        style.italic = f.italic;
-        style.line_height = f.line_height;
-        style.line_height_ratio = f.line_height_ratio;
+        style.font_weight = parse_font_weight(&f.weight, parent.font_weight).unwrap_or(400.);
+        style.italic = matches!(f.style.as_str(), "italic" | "oblique");
+        for (key, value) in FONT_EXTRAS.into_iter().zip([f.style, f.caps, f.stretch]) {
+            if value == "normal" {
+                style.extra_properties.remove(key);
+            } else {
+                style.extra_properties.insert(key.into(), value);
+            }
+        }
+        style.line_height = parse_line_height(&f.line_height, used_size.unwrap_or(size));
+        style.line_height_ratio = f.line_height.parse().ok();
     }
 }
 
@@ -2113,11 +2102,64 @@ pub(crate) fn apply_declaration(
                 style.font_weight = weight;
             }
         }
-        "font-style" => match val.trim().to_ascii_lowercase().as_str() {
-            "italic" | "oblique" => style.italic = true,
-            "normal" => style.italic = false,
-            _ => {}
-        },
+        "font-style" | "font-variant-caps" | "font-stretch" => {
+            let value = val.trim().to_ascii_lowercase();
+            if matches!(value.as_str(), "inherit" | "unset") {
+                if prop == "font-style" {
+                    style.italic = parent.italic;
+                }
+                style.extra_properties.remove(prop);
+                if let Some(v) = parent.extra_properties.get(prop) {
+                    style.extra_properties.insert(prop.into(), v.clone());
+                }
+                return;
+            }
+            match prop {
+                "font-style" => match value.as_str() {
+                    "italic" | "oblique" => style.italic = true,
+                    "normal" | "initial" => style.italic = false,
+                    _ => return,
+                },
+                "font-variant-caps"
+                    if !matches!(
+                        value.as_str(),
+                        "normal"
+                            | "initial"
+                            | "small-caps"
+                            | "all-small-caps"
+                            | "petite-caps"
+                            | "all-petite-caps"
+                            | "unicase"
+                            | "titling-caps"
+                    ) =>
+                {
+                    return
+                }
+                "font-stretch"
+                    if !matches!(
+                        value.as_str(),
+                        "normal"
+                            | "initial"
+                            | "ultra-condensed"
+                            | "extra-condensed"
+                            | "condensed"
+                            | "semi-condensed"
+                            | "semi-expanded"
+                            | "expanded"
+                            | "extra-expanded"
+                            | "ultra-expanded"
+                    ) =>
+                {
+                    return
+                }
+                _ => {}
+            }
+            if matches!(value.as_str(), "normal" | "initial") {
+                style.extra_properties.remove(prop);
+            } else {
+                style.extra_properties.insert(prop.into(), value);
+            }
+        }
         "vertical-align" => match val.trim().to_ascii_lowercase().as_str() {
             "top" => style.vertical_align = VerticalAlign::Top,
             "middle" => style.vertical_align = VerticalAlign::Middle,

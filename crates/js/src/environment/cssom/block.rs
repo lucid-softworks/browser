@@ -151,7 +151,7 @@ impl Block {
             return;
         }
         if name == "font" && !wide(v) {
-            for &k in FONT_VARIANT_LONGHANDS {
+            for &k in longhands(name) {
                 self.entries.shift_remove(k);
             }
         }

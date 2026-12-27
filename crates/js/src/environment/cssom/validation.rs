@@ -99,7 +99,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     }
     if name == "font" {
         return one("caption icon menu message-box small-caption status-bar", v)
-            || style::font_shorthand_family(value).is_some();
+            || style::parse_font_shorthand(value).is_some();
     }
     let svg = svg_values(name);
     if !svg.is_empty() {

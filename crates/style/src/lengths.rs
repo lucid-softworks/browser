@@ -50,11 +50,27 @@ pub fn eval_with_container_height(
     font_size_px: f32,
     container_height: Option<f32>,
 ) -> Option<f32> {
-    eval_math(value, Some(font_size_px), container_height)
+    eval_math(
+        value,
+        Some(font_size_px),
+        container_height,
+        assumed_viewport_width(),
+    )
+}
+
+/// For font-size and line-height, percentages in math expressions resolve
+/// against the same font size as em units.
+pub(crate) fn font_length(value: &str, size: f32) -> Option<f32> {
+    eval_math(value, Some(size), None, size).map(|n| n.max(0.))
 }
 
 /// A missing font size selects number-only math and rejects dimension tokens.
-fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>) -> Option<f32> {
+fn eval_math(
+    value: &str,
+    font_size: Option<f32>,
+    container_height: Option<f32>,
+    percent_basis: f32,
+) -> Option<f32> {
     let lower = value.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
@@ -63,6 +79,7 @@ fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>)
         pos: 0,
         font_size,
         container_height,
+        percent_basis,
     };
     evaluate(&mut p)
 }
@@ -102,6 +119,7 @@ pub(crate) struct MathParser<'a> {
     pos: usize,
     font_size: Option<f32>,
     container_height: Option<f32>,
+    percent_basis: f32,
 }
 
 impl<'a> MathParser<'a> {
@@ -291,9 +309,7 @@ impl<'a> MathParser<'a> {
             "em" => Some(num * self.font_size?),
             "pt" => Some(num * 4.0 / 3.0),
             "cqh" => Some(num * self.container_height? / 100.0),
-            // Percentages in a length: no real basis at cascade time; approximate against the
-            // assumed viewport width.
-            "%" => Some(num / 100.0 * assumed_viewport_width()),
+            "%" => Some(num / 100.0 * self.percent_basis),
             _ => viewport_length(num, &unit),
         }
     }
@@ -695,7 +711,7 @@ pub(crate) fn parse_font_weight(val: &str, parent: f32) -> Option<f32> {
         "lighter" if parent < 550. => parent.min(100.),
         "lighter" if parent < 750. => 400.,
         "lighter" => 700.,
-        v if has_math_func(v) => eval_math(v, None, None)?.clamp(1., 1000.),
+        v if has_math_func(v) => eval_math(v, None, None, 0.)?.clamp(1., 1000.),
         v => v
             .parse::<f32>()
             .ok()
@@ -735,7 +751,7 @@ pub(crate) fn parse_font_size(val: &str, parent_px: f32) -> Option<f32> {
     }
     if has_math_func(&v) {
         // `em` in a font-size resolves against the parent font size.
-        return eval_length(&v, parent_px).filter(|n| *n > 0.0);
+        return font_length(&v, parent_px);
     }
     let num = |suffix: &str| {
         v.strip_suffix(suffix)
