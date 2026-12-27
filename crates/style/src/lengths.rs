@@ -362,6 +362,77 @@ pub(crate) fn has_math_func(value: &str) -> bool {
         || lower.contains("clamp(")
 }
 
+/// Only predefined counter styles fold case. Author-supplied identifiers
+/// and string markers retain their spelling.
+pub fn counter_style_name(value: &str) -> String {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    match lower.as_str() {
+        "japanese-informal" => "japanese".into(),
+        "korean-hangul-formal" => "korean-hangul".into(),
+        "korean-hanja-informal" => "korean-hanja".into(),
+        "simp-chinese-informal" => "simp-chinese".into(),
+        "trad-chinese-informal" | "cjk-ideographic" => "trad-chinese".into(),
+        "none"
+        | "decimal"
+        | "decimal-leading-zero"
+        | "arabic-indic"
+        | "armenian"
+        | "upper-armenian"
+        | "lower-armenian"
+        | "bengali"
+        | "cambodian"
+        | "khmer"
+        | "cjk-decimal"
+        | "devanagari"
+        | "georgian"
+        | "gujarati"
+        | "gurmukhi"
+        | "hebrew"
+        | "kannada"
+        | "lao"
+        | "malayalam"
+        | "mongolian"
+        | "myanmar"
+        | "oriya"
+        | "persian"
+        | "lower-roman"
+        | "upper-roman"
+        | "tamil"
+        | "telugu"
+        | "thai"
+        | "tibetan"
+        | "lower-alpha"
+        | "lower-latin"
+        | "upper-alpha"
+        | "upper-latin"
+        | "lower-greek"
+        | "hiragana"
+        | "hiragana-iroha"
+        | "katakana"
+        | "katakana-iroha"
+        | "disc"
+        | "circle"
+        | "square"
+        | "disclosure-open"
+        | "disclosure-closed"
+        | "cjk-earthly-branch"
+        | "cjk-heavenly-stem"
+        | "japanese"
+        | "japanese-formal"
+        | "korean-hangul"
+        | "korean-hanja"
+        | "korean-hanja-formal"
+        | "simp-chinese"
+        | "simp-chinese-formal"
+        | "trad-chinese"
+        | "trad-chinese-formal"
+        | "ethiopic-numeric"
+        | "nko-ordinal" => lower,
+        _ => value.into(),
+    }
+}
+
 /// Parse a single `list-style-type` keyword into a [`ListStyleType`] (None for unknown tokens).
 pub(crate) fn parse_list_style_type(val: &str) -> Option<ListStyleType> {
     match val.trim().to_ascii_lowercase().as_str() {

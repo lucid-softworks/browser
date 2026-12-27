@@ -4,6 +4,7 @@ mod block;
 pub(crate) use style::math as calc;
 mod declaration;
 mod features;
+mod image_set;
 mod list;
 mod media;
 mod normalize;

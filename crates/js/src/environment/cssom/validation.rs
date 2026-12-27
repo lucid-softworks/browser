@@ -111,6 +111,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if matches!(name, "filter" | "backdrop-filter") {
         return style::serialize_filter(value).is_some();
     }
+    if super::image_set::handles(name, v) {
+        return super::image_set::serialize(name, value).is_some();
+    }
     if name == "font-family" {
         return style::serialize_font_family(value).is_some();
     }
@@ -132,6 +135,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     let svg = svg_values(name);
     if !svg.is_empty() {
         return svg.contains(&v);
+    }
+    if name == "content" && v.contains("counter") {
+        return super::normalize::counter_content(value).is_some();
     }
     if COLOR_LONGHANDS.contains(&name) {
         return color(v);

@@ -481,6 +481,38 @@ pub fn transform_value(input: &str) -> Option<TransformValue> {
     }
 }
 
+/// Serialize a specified <resolution [0,infinity]> without applying used-value
+/// clamping to calculations. Relative math needs the element's context.
+pub fn image_resolution(s: &str) -> Option<String> {
+    if let Some((n, unit)) = numeric(s) {
+        return (n.is_finite() && n >= 0. && matches!(unit, "x" | "dpi" | "dppx" | "dpcm"))
+            .then(|| format!("{}{unit}", fmt(n)));
+    }
+    if !s.starts_with("calc(") || !s.ends_with(')') {
+        return None;
+    }
+    let contextual = s.contains("sibling-index()") || s.contains("sibling-count()");
+    // Both functions supply a number. Substitute a placeholder only to check
+    // dimensional compatibility, retaining the original expression below.
+    let typed = s
+        .replace("sibling-index()", "1")
+        .replace("sibling-count()", "1");
+    let metrics = Metrics {
+        fs: f64::NAN,
+        rfs: f64::NAN,
+        vw: f64::NAN,
+        vh: f64::NAN,
+        ch: None,
+    };
+    let Quantity::Resolution(n) = parse(&typed, metrics)? else {
+        return None;
+    };
+    if contextual || !n.is_finite() {
+        return Some(s.into());
+    }
+    Some(format!("calc({}dppx)", fmt(n)))
+}
+
 pub fn valid(s: &str) -> bool {
     matches!(
         parse(s, Metrics::default()),

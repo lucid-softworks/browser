@@ -3182,20 +3182,37 @@ pub(crate) fn apply_declaration(
             "collapse" => style.visibility = Visibility::Collapse,
             _ => {}
         },
-        // `list-style-type` (and the `list-style` shorthand, from which we pull the type token).
-        "list-style-type" => {
-            if let Some(t) = parse_list_style_type(val) {
+        "list-style-type" | "list-style" => {
+            let value = if prop == "list-style" {
+                tokenize_paren_aware(val)
+                    .into_iter()
+                    .find(|v| {
+                        let word = v.to_ascii_lowercase();
+                        !matches!(word.as_str(), "inside" | "outside") && !word.starts_with("url(")
+                    })
+                    .unwrap_or_else(|| "disc".into())
+            } else {
+                val.trim().into()
+            };
+            let kind = match value.to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => parent.get_property("list-style-type"),
+                "initial" | "revert" | "revert-layer" => "disc".into(),
+                _ => counter_style_name(&value),
+            };
+            // Keep the CSS value separate from the marker shapes the painter
+            // can draw. Unknown named styles use the decimal fallback.
+            if let Some(t) = parse_list_style_type(&kind) {
                 style.list_style_type = t;
-            }
-        }
-        "list-style" => {
-            // Shorthand: list-style: <type> || <position> || <image>. We only model the type;
-            // pull the first token that names a known type (or `none`).
-            for tok in val.split_whitespace() {
-                if let Some(t) = parse_list_style_type(tok) {
-                    style.list_style_type = t;
-                    break;
-                }
+                style.extra_properties.remove("list-style-type");
+            } else {
+                style.list_style_type = if kind.starts_with(['\'', '"']) {
+                    ListStyleType::None
+                } else {
+                    ListStyleType::Decimal
+                };
+                style
+                    .extra_properties
+                    .insert("list-style-type".into(), kind);
             }
         }
 

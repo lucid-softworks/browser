@@ -8,6 +8,43 @@ fn by_tag(ctx: &mut Ctx, doc: &Value, tag: &str) -> Js<Vec<Value>> {
     let list = invoke(ctx, doc, "getElementsByTagName", &[Value::str(tag)])?;
     items(ctx, &list)
 }
+// Window exposes its child browsing contexts at numeric indices. Resolve
+// through the live document order, so moving a frame never retargets the
+// WindowProxy previously obtained from its old index.
+fn index_frames(ctx: &mut Ctx) -> Js<()> {
+    let g = ctx.global_this();
+    let doc = global(ctx, "document")?;
+    let list = invoke(ctx, &doc, "getElementsByTagName", &[Value::str("iframe")])?;
+    let count = number(ctx, &list, "length")? as usize;
+    let previous = ctx
+        .realm_value_for_host(&g, "window.frameCount")
+        .and_then(|v| v.as_num_opt())
+        .unwrap_or_default() as usize;
+    for i in previous..count {
+        let key = i.to_string();
+        let get = ctx.new_native_fn(
+            &key,
+            0,
+            Rc::new(move |ctx, _, _| {
+                let doc = global(ctx, "document")?;
+                let list = invoke(ctx, &doc, "getElementsByTagName", &[Value::str("iframe")])?;
+                let el = ctx.member_get(&list, &i.to_string())?;
+                if el.as_obj().is_some() {
+                    ctx.member_get(&el, "contentWindow")
+                } else {
+                    Ok(Undefined)
+                }
+            }),
+        );
+        ctx.define_accessor_value(&g, &key, Some(get), None, true);
+    }
+    for i in count..previous {
+        forget(ctx, "window", &Value::str(i.to_string()))?;
+    }
+    ctx.set_realm_value_for_host(&g, "window.frameCount", Num(count as f64));
+    Ok(())
+}
+
 fn frame_get(ctx: &mut Ctx, el: &Value, key: &str) -> Js {
     let id = ctx.member_get(el, "__node")?;
     call(ctx, "__frameGet", &[id, Value::str(key)])
@@ -43,12 +80,14 @@ fn operation(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
                     matches!(&node.data,dom::NodeData::Element(e) if matches!(e.tag.as_str(), "iframe" | "frame"))
                 };
                 if is_frame {
+                    index_frames(ctx)?;
                     let el = creation::document::wrap(ctx, n)?;
                     navigation::load(ctx, &el, "navigate", false)?;
                 }
             }
         }
         "__loadStaticFrames" => {
+            index_frames(ctx)?;
             let doc = global(ctx, "document")?;
             for tag in ["iframe", "frame", "object"] {
                 for el in by_tag(ctx, &doc, tag)? {

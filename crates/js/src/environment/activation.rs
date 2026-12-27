@@ -107,6 +107,7 @@ fn set_checked(ctx: &mut Ctx, el: &Value, checked: bool) -> Js<()> {
         return Ok(());
     };
     let state = host_state(ctx);
+    state.doc.borrow_mut().get_mut(id).checkedness = Some(checked);
     if checked {
         style_query::set_dom_attribute(&state, id, "checked".into(), String::new());
     } else {
@@ -114,13 +115,11 @@ fn set_checked(ctx: &mut Ctx, el: &Value, checked: bool) -> Js<()> {
     }
     Ok(())
 }
-fn radio_group(ctx: &mut Ctx, el: &Value) -> Js<Vec<Value>> {
+pub(super) fn radio_group(ctx: &mut Ctx, el: &Value) -> Js<Vec<Value>> {
     let form = forms::owner(ctx, el)?;
-    let scope = if form.boolean_value(ctx) {
-        form.clone()
-    } else {
-        global(ctx, "document")?
-    };
+    // Group membership depends on both root and form owner. Controls with
+    // a form attribute need not be descendants of their form.
+    let scope = invoke(ctx, el, "getRootNode", &[])?;
     let name = attr(ctx, el, "name")?;
     let list = invoke(
         ctx,
@@ -441,12 +440,12 @@ fn control(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         }
         match control_type(ctx, &el, "").as_str() {
             "checkbox" => {
-                let on = has(ctx, &el, "checked");
+                let on = flag(ctx, &el, "checked")?;
                 set_checked(ctx, &el, !on)?;
             }
             "radio" => {
                 for item in radio_group(ctx, &el)? {
-                    let _ = invoke(ctx, &item, "removeAttribute", &[Value::str("checked")]);
+                    set_checked(ctx, &item, false)?;
                 }
                 set_checked(ctx, &el, true)?;
             }

@@ -320,6 +320,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let input = prototype(ctx, "HTMLInputElement")?;
     let show = ctx.new_native_fn("showPicker", 0, Rc::new(controls::show_picker));
     hidden(ctx, &input, "showPicker", show)?;
+    controls::install_checkedness(ctx, &input);
     let media = prototype(ctx, "HTMLMediaElement")?;
     for (name, value) in [
         ("currentTime", Num(0.)),
@@ -341,6 +342,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         controls::dialog,
     )?;
     references::install(ctx)?;
+    internals::install(ctx)?;
     validation::install(ctx)?;
     let input = prototype(ctx, "HTMLInputElement")?;
     input::numeric::install(ctx, &input);

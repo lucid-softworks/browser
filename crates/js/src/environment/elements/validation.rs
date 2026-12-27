@@ -97,6 +97,45 @@ fn email(value: &str) -> bool {
         })
 }
 
+fn radio_missing(ctx: &mut Ctx, el: &Value) -> Js<bool> {
+    if !attr(ctx, el, "name")?.boolean_value(ctx) {
+        return Ok(false);
+    }
+    let mut required = false;
+    for radio in activation::radio_group(ctx, el)? {
+        if flag(ctx, &radio, "checked")? {
+            return Ok(false);
+        }
+        required |= has(ctx, &radio, "required");
+    }
+    Ok(required)
+}
+
+fn select_missing(ctx: &mut Ctx, el: &Value) -> Js<bool> {
+    let id = controls::node(ctx, el)?;
+    let placeholder = {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        let selected = doc.selected_options(id);
+        let Some(&first) = selected.first() else {
+            return Ok(true);
+        };
+        let dom::NodeData::Element(data) = &doc.get(id).data else {
+            return Ok(false);
+        };
+        // Only the first direct option in a one-row, single-selection list
+        // can be the placeholder. Other empty-valued options are choices.
+        !data.attrs.contains_key("multiple")
+            && !data
+                .attrs
+                .get("size")
+                .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 1))
+            && doc.get(first).parent == Some(id)
+            && doc.select_options(id).first() == Some(&first)
+    };
+    Ok(placeholder && field(ctx, el, "value")?.is_empty())
+}
+
 fn flags(ctx: &mut Ctx, el: &Value) -> Js<Flags> {
     let mut result = Flags {
         custom_error: flag(ctx, el, "__customValidity")?,
@@ -105,8 +144,13 @@ fn flags(ctx: &mut Ctx, el: &Value) -> Js<Flags> {
     let required = has(ctx, el, "required");
     let tag = tag(ctx, el);
     match tag.as_str() {
-        "select" | "textarea" => {
-            result.value_missing = required && field(ctx, el, "value")?.is_empty();
+        "select" => {
+            result.value_missing = required && select_missing(ctx, el)?;
+            return Ok(result);
+        }
+        "textarea" => {
+            result.value_missing =
+                required && candidate(ctx, el)? && field(ctx, el, "value")?.is_empty();
             return Ok(result);
         }
         "input" => {}
@@ -116,14 +160,15 @@ fn flags(ctx: &mut Ctx, el: &Value) -> Js<Flags> {
     let value = field(ctx, el, "value")?;
     result.value_missing = match kind.as_str() {
         "hidden" | "button" | "submit" | "reset" | "image" | "color" | "range" => false,
-        "checkbox" | "radio" => required && !flag(ctx, el, "checked")?,
+        "checkbox" => required && !flag(ctx, el, "checked")?,
+        "radio" => radio_missing(ctx, el)?,
         "file" => {
             required && {
                 let files = ctx.member_get(el, "files")?;
                 !flag(ctx, &files, "length")?
             }
         }
-        _ => required && value.is_empty(),
+        _ => required && value.is_empty() && candidate(ctx, el)?,
     };
     if value.is_empty() {
         return Ok(result);
