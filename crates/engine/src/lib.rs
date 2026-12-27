@@ -1054,6 +1054,36 @@ mod tests {
     }
 
     #[test]
+    fn registered_property_multipliers_validate_before_reserving_a_name() {
+        let doc = html::parse(
+            r#"<script>
+          function register(name,syntax,initialValue) {
+            try{CSS.registerProperty({name,syntax,initialValue,inherits:false});console.log("ok")}
+            catch(e){console.log(e.name)}
+          }
+          register("--paint","<color>#","yellow blue");
+          register("--paint","<color>#","yellow, rgb(1,2,3)");
+          register("--paint","<color>#","red");
+          register("--sizes","<length>+","1px, 2px");
+          register("--sizes","<length>+","1px calc(2px + 3px)");
+          register("--mix","<integer>+ | <length>+","1 2px");
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "SyntaxError",
+                "ok",
+                "InvalidModificationError",
+                "SyntaxError",
+                "ok",
+                "SyntaxError"
+            ]
+        );
+    }
+
+    #[test]
     fn gradient_interpolation_round_trips_through_cssom() {
         let doc = html::parse(
             r#"<div></div><script>
