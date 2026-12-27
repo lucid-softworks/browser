@@ -1722,6 +1722,38 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_document_queries_and_traversal_use_the_parsed_tree() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const inert = document.createElement("template").content.ownerDocument;
+                const parsed = new DOMParser().parseFromString(
+                    "<body><main class='box'>Loading</main></body>", "text/html"
+                );
+                const body = inert.getElementsByTagName.call(parsed, "body")[0];
+                const list = inert.getElementsByClassName.call(parsed, "box");
+                const main = inert.querySelector.call(parsed, "main");
+                const it = inert.createNodeIterator.call(parsed, body, NodeFilter.SHOW_ELEMENT);
+                const walker = parsed.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+                const first = it.nextNode(), next = it.nextNode();
+                const copy = main.cloneNode(true);
+                body.appendChild(copy);
+                [body === parsed.body, first === body, next === main, list.length,
+                    walker.nextNode().data, document.querySelector("main") === null,
+                    inert.querySelectorAll("main").length].join("|")
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|2|Loading|true|0")
+        );
+    }
+
+    #[test]
     fn dom_parser_text_html_returns_independent_document() {
         // Regression: the text/html path used to return the LIVE document and ignore the input
         // string. It must parse into a fresh document (content distributed to head/body) that does
