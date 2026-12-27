@@ -3046,6 +3046,39 @@ mod tests {
     }
 
     #[test]
+    fn input_picker_requires_and_consumes_one_user_activation() {
+        let mut e = load_rendered(
+            r#"<button id="trigger">activate</button><input id="date" type="date">
+            <script>
+            const input=document.querySelector('input');
+            function show() {
+                try {input.showPicker();return 'ok';}
+                catch(e){return e instanceof DOMException ? e.name : 'unexpected';}
+            }
+            document.querySelector('button').onclick=()=>{
+                input.readOnly=true;
+                const disabled=show();
+                input.readOnly=false;
+                window.outcome=[disabled,show(),show(),navigator.userActivation.isActive,
+                    navigator.userActivation.hasBeenActive].join('|');
+            };
+            </script>"#,
+            "picker-activation.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("show()"), "NotAllowedError");
+        let _ = e.render();
+        let button = e.node_by_attr_id("trigger").unwrap();
+        let (x, y) = e.node_center_device(button).unwrap();
+        e.dispatch_click(x, y);
+        assert_eq!(
+            e.console_eval("outcome"),
+            "InvalidStateError|ok|NotAllowedError|false|true"
+        );
+    }
+
+    #[test]
     fn clicking_checkbox_toggles_checked_and_fires_change() {
         let html = "<html><body>\
             <input id=c type=checkbox>\
