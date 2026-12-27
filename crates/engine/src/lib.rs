@@ -318,6 +318,21 @@ mod tests {
     }
 
     #[test]
+    fn dom_point_coordinates_use_homogeneous_defaults_and_preserve_zero() {
+        let mut e = load_rendered("<p></p>", "point.html", 100, 100);
+        assert_eq!(e.console_eval(r#"
+            const p = new DOMPoint(2);
+            const q = DOMPointReadOnly.fromPoint({x:2,w:0});
+            q.x = 3;
+            const t = new DOMMatrix().translate(4,5,6);
+            const a = p.matrixTransform(t);
+            const b = t.transformPoint(q);
+            p.y = undefined;
+            [a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w,Number.isNaN(p.y),p instanceof DOMPointReadOnly].join('|')
+        "#),"6|5|6|1|2|0|0|0|true|true");
+    }
+
+    #[test]
     fn host_fallback_enables_layout_without_system_fonts() {
         let mut engine = Engine::with_font(None);
         assert!(!engine.ensure_default_font(b"invalid"));
@@ -511,6 +526,27 @@ mod tests {
     }
 
     #[test]
+    fn font_face_variation_ranges_are_absolute_and_atomic() {
+        let mut e = load_rendered(
+            "<style>@font-face {font-family: Demo; font-weight:lighter;}</style>",
+            "face.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const f=document.styleSheets[0].cssRules[0].style;
+            const out=[f.fontWeight];
+            f.fontWeight='calc(100 + 100) 900';
+            for(const bad of ['bolder', '100 1001', '500 200 300']) f.fontWeight=bad;
+            f.fontStretch='50% 50%';
+            f.fontStyle='oblique 20deg 10deg';
+            f.fontStyle='oblique 91deg';
+            document.body.style.fontWeight='lighter';
+            return [...out,f.fontWeight,f.fontStretch,f.fontStyle,document.body.style.fontWeight].join('|')
+        })()"#),"|calc(200) 900|50%|oblique 20deg 10deg|lighter");
+    }
+
+    #[test]
     fn unicode_range_descriptor_rejects_invalid_lists_atomically() {
         let doc = html::parse(
             r#"<style>@font-face {font-family: Demo; src: url(a.ttf); unicode-range: U+0041}</style>
@@ -666,6 +702,29 @@ mod tests {
     }
 
     #[test]
+    fn progress_folds_constants_and_defers_relative_lengths() {
+        let mut e = load_rendered("<div></div>", "css-progress.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const el=document.querySelector('div'),s=el.style,c=getComputedStyle(el),out=[];
+            for(const value of ['0px','5px','10px','15px']){
+                s.opacity='progress('+value+', 0px, 10px)';
+                out.push(s.opacity,c.opacity);
+            }
+            s.fontSize='10px';
+            s.opacity='progress(1em, 0px, 20px)';
+            out.push(s.opacity,c.opacity);
+            s.fontSize='20px';out.push(c.opacity);
+            s.opacity='progress(1deg, 0px, 2px)';out.push(c.opacity);
+            return out.join('|');
+        })()"#
+            ),
+            "calc(0)|0|calc(0.5)|0.5|calc(1)|1|calc(1)|1|progress(1em, 0px, 20px)|0.5|1|1"
+        );
+    }
+
+    #[test]
     fn exponential_math_resolves_typed_declarations() {
         let doc = html::parse(
             r#"<div><b></b><i></i><b></b><p></p></div><script>
@@ -686,6 +745,29 @@ mod tests {
     }
 
     #[test]
+    fn exponential_math_checks_dimensions_and_logarithm_bases() {
+        let mut e = load_rendered(
+            "<main><i></i>text<div></div></main>",
+            "exp-log.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const el=document.querySelector('div');
+            return ['log(1)','log(8,2)','log(e)','exp(0)','exp(1px)','log(3,1)',
+                    'calc(log(exp(sibling-index())))','calc(1 / log(1,0.5))'].map(value=>{
+                el.style.scale=value;
+                return getComputedStyle(el).scale;
+            }).map(v=>+v>1e30?'large':v).join('|');
+        })()"#
+            ),
+            "0|3|1|1|1|0|2|large"
+        );
+    }
+
+    #[test]
     fn stepped_math_resolves_dimensions_and_negative_operands() {
         let mut e=load_rendered("<main style='width:75px'><div style='margin-left:round(23px,10px);scale:mod(-18,5);z-index:round(-1.5)'></div></main>", "stepped.html", 320,200);
         assert_eq!(
@@ -703,6 +785,24 @@ mod tests {
             ),
             "20px|2|-1|30px|-3|10px"
         );
+    }
+
+    #[test]
+    fn calc_size_scopes_size_and_checks_the_intrinsic_basis() {
+        let mut e = load_rendered("<div></div>", "calc-size.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const s=document.querySelector('div').style;
+            s.width='calc-size(auto, size)';
+            const initial=s.width;
+            s.width='calc-size(any, size)';
+            s.maxHeight='calc-size(auto, size)';
+            s.flexBasis='calc-size(content, size / 2)';
+            s.minWidth='calc-size(calc-size(1in, size), 20px + size * 2)';
+            return [initial,s.width,s.maxHeight,s.flexBasis,s.minWidth,
+                    CSS.supports('width','calc-size(any, 0)'),
+                    CSS.supports('width','calc-size(10px, sign(size) * size)'),
+                    CSS.supports('width','calc-size(min-content, size, 5px)')].join('|');
+        })()"#),"calc-size(auto, size)|calc-size(auto, size)||calc-size(content, 0.5 * size)|calc-size(calc-size(96px, size), 20px + (2 * size))|false|true|false");
     }
 
     #[test]
@@ -798,6 +898,38 @@ mod tests {
         assert_eq!(
             e.console_eval("eventsSeen.join()"),
             "timer,first,same,timer,next"
+        );
+    }
+
+    #[test]
+    fn mask_shorthand_resets_border_longhands_and_keeps_layer_images() {
+        let doc = html::parse(
+            r#"<script>
+          const s=document.createElement("div").style;
+          s.maskBorderMode="luminance";
+          s.maskBorderSource="url(old.svg)";
+          s.maskBorderWidth="4px";
+          s.mask='url("Icon.svg") repeat-x top left';
+          console.log(s.maskImage,s.maskPosition,s.maskRepeat);
+          console.log(s.maskBorderMode,s.maskBorderSource,s.maskBorderWidth,s.maskBorderOutset,s.maskBorderRepeat,s.maskBorderSlice);
+          s.mask="none / auto";
+          console.log(s.maskImage);
+          s.mask='url("a,b") center / contain no-repeat, none alpha';
+          console.log(s.maskImage,s.maskSize,s.maskMode,s.maskBorderMode);
+          s.mask="";
+          console.log(s.length);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                r#"url("Icon.svg") left top repeat-x"#,
+                "alpha none auto 0 stretch 0",
+                r#"url("Icon.svg")"#,
+                r#"url("a,b"), none contain, auto match-source, alpha alpha"#,
+                "0"
+            ]
         );
     }
 
@@ -2176,6 +2308,32 @@ mod tests {
     }
 
     #[test]
+    fn positioned_widget_overlays_label_for_delegated_clicks() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+            <div style="position:relative;width:180px;height:44px">
+             <input type="checkbox" id="trigger" style="position:absolute;top:0;left:0;width:100%;height:100%;margin:0;opacity:0;z-index:2">
+             <label for="trigger" style="display:block;width:180px;height:44px"><span>Languages</span></label>
+            </div>
+            <script>
+              document.addEventListener('click', e=>{
+                e.preventDefault();
+                if(e.target.id==='trigger') document.body.dataset.menu='open';
+              });
+            </script>"#,
+            "widget-overlay.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(90,22).id"),
+            "trigger"
+        );
+        e.dispatch_click(90., 22.);
+        assert_eq!(e.console_eval("document.body.dataset.menu"), "open");
+    }
+
+    #[test]
     fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
         let mut e = load_rendered(
             r#"<body style="margin:0">
@@ -3209,6 +3367,36 @@ mod tests {
     }
 
     #[test]
+    fn editing_create_link_preserves_inline_nodes_and_backward_selection() {
+        let mut e = load_rendered(
+            "<div contenteditable>one<b>two</b>three</div>",
+            "edit-create-link.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const host=document.querySelector("div"),sel=getSelection(),bold=host.querySelector("b");
+            function link(url){return document.execCommand("createLink",false,url);}
+            sel.collapse(host.firstChild,1);
+            [link("/page"),host.innerHTML,sel.anchorOffset].join('|')
+        "#),"true|one<b>two</b>three|1");
+        assert_eq!(
+            e.console_eval(
+                r#"
+            sel.setBaseAndExtent(host.lastChild,2,host.firstChild,1);
+            [link(""),link("/page"),host.innerHTML,host.querySelector("b")===bold,sel.toString(),
+                sel.anchorNode.data,sel.anchorOffset,sel.focusNode.data,sel.focusOffset].join('|')
+        "#
+            ),
+            r#"false|true|o<a href="/page">ne<b>two</b>th</a>ree|true|netwoth|th|2|ne|0"#
+        );
+        assert_eq!(e.console_eval(r#"
+            [link("/other"),host.querySelectorAll('a').length,host.querySelector('a').getAttribute('href'),
+                sel.toString()].join('|')
+        "#),"true|1|/other|netwoth");
+    }
+
+    #[test]
     fn editing_insert_image_replaces_text_and_collapses_after_the_image() {
         let mut e = load_rendered(
             "<div contenteditable>foobar</div>",
@@ -3883,6 +4071,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grid_area_copies_only_omitted_named_lines() {
+        let mut e = load_rendered("<div></div>", "grid-placement.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const s=document.querySelector('div').style;
+            s.gridArea='North / 2 / span 1 South';
+            const log=[s.gridRowStart,s.gridColumnStart,s.gridRowEnd,s.gridColumnEnd];
+            s.gridRow='West'; s.gridColumn='+4 i / 2 Last span';
+            s.gridColumn='0 / 7';
+            return log.concat([s.gridRowEnd,s.gridRow,s.gridColumnStart,s.gridColumnEnd]).join('|');
+        })()"#
+            ),
+            "North|2|span South|auto|West|West|4 i|span 2 Last"
+        );
+    }
     #[test]
     fn grid_tracks_update_after_inserting_and_removing_an_overlapping_item() {
         let mut e = load_rendered(
@@ -4668,6 +4873,21 @@ mod tests {
     }
 
     #[test]
+    fn clip_path_rejects_invalid_shapes_without_replacing_the_previous_value() {
+        let mut e = load_rendered("<div></div>", "clip-path-parsing.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.clipPath='fill-box';const first=s.clipPath;
+            s.clipPath='content-box circle(8px at 20% 30%)';
+            for(const v of ['auto','circle(-2px)','inset(0 round -2%)','polygon(1%)','fill-box view-box','path("M0 0 L")']){
+                if(CSS.supports('clip-path',v))return v;
+                s.clipPath=v;
+            }
+            return first+'|'+s.clipPath;
+        })()"#),"fill-box|circle(8px at 20% 30%) content-box");
+    }
+
+    #[test]
     fn shape_insets_compute_offsets_and_elliptical_radii_independently() {
         let doc = html::parse(
             r#"<body><script>
@@ -5152,6 +5372,31 @@ mod tests {
         assert!(
             painted_pixels_in(&e, cr) > painted_pixels_in(&e, ur),
             "checked checkbox should differ (more fill) than unchecked"
+        );
+    }
+
+    #[test]
+    fn minmax_invalid_writes_preserve_prior_typed_values() {
+        let mut e = load_rendered("<div></div>", "minmax-invalid.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const s=document.querySelector('div').style;
+            for (const [key,valid,bad] of [
+                ['transitionDelay','min(1s, 500ms), 2s',['min()', 'max(1s,)', 'min(1s, 0deg)']],
+                ['rotate','max(1deg, 2turn)',['min(,)', 'max(5deg, 0%)']],
+                ['transform','rotate(min(1turn, 30deg))',['rotate(max())','rotate(min(5deg, 0))']],
+                ['marginLeft','max(1%, 2px)',['min(1% + )','max(0s, 1%)']]
+            ]){
+                s[key]=valid;
+                const previous=s[key];
+                if (!previous)return key+' rejected';
+                for(const value of bad){s[key]=value;if(s[key]!==previous)return value;}
+            }
+            return 'ok';
+        })()"#
+            ),
+            "ok"
         );
     }
 
@@ -7012,6 +7257,52 @@ mod tests {
     }
 
     #[test]
+    fn startup_gallery_measurements_leave_footer_navigation_usable() {
+        // Exercise repeated carousel layout reads, then a real footer click.
+        // The session uses its ordinary script budget, including queued work.
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                main {height:800px; overflow:hidden}
+                img {display:inline-block; width:48px; height:32px}
+                footer a {display:block; height:48px; width:140px}
+                </style>
+                <main></main><footer><ul><li><a href="https://example.org/toons">Toons</a></li></ul></footer>
+                <script>
+                    const gallery=document.querySelector('main');
+                    for(let i=0;i<52;i++) gallery.appendChild(document.createElement('img'));
+                    let measured=0;
+                    for(const slide of gallery.querySelectorAll('img')){
+                        slide.classList.add('initialized');
+                        if (slide.getBoundingClientRect().width>0) measured++;
+                    }
+                    const footerLink=document.querySelector('footer a');
+                    footerLink.addEventListener('click',()=>window.followed=true);
+                </script>"#,
+            "browser-startup-gallery.html",
+            1280,
+            800,
+        );
+        assert!(!e.script_execution_stopped());
+        assert_eq!(e.console_eval("String(measured)"), "52");
+        e.scroll_at(500., 400., 200.);
+        e.render();
+        let center = e.console_eval(
+                "(()=>{const r=document.querySelector('footer a').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2].join()})()",
+            );
+        let (x, y) = center.split_once(',').unwrap();
+        let (x, y) = (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap());
+        assert!((0.0..1280.).contains(&x) && (0.0..800.).contains(&y));
+        e.dispatch_click(x, y);
+        assert_eq!(e.console_eval("window.followed"), "true");
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/toons"
+        );
+        assert!(!e.script_execution_stopped());
+    }
+
+    #[test]
     fn split_bundles_run_late_startup_scripts_in_both_load_paths() {
         let path = std::env::temp_dir().join(format!("split_{}.js", rand_suffix()));
         std::fs::write(&path, "parts.push(parts.length);").unwrap();
@@ -7602,6 +7893,38 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with('⚠') && l.contains("boom")),
             "got {console:?}"
+        );
+    }
+
+    #[test]
+    fn sanitizer_config_is_canonical_private_and_reusable() {
+        let doc = html::parse(
+            r#"<p>old</p><script>
+          const el=document.querySelector("p"), s=new Sanitizer({elements:["b"],attributes:["title"]});
+          const copy=s.get();
+          console.log(s instanceof Sanitizer,copy.elements[0].namespace,copy.attributes[0].namespace,copy.dataAttributes);
+          copy.elements.length=0;
+          el.setHTML("<b title='ok'>yes</b><i>no</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          console.log(s.allowElement("i"),s.allowElement("i"),s.removeElement("b"));
+          el.setHTML("<b>no</b><i>yes</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          for(const cfg of [{elements:[],removeElements:[]},{attributes:["id",{name:"id",namespace:""}]}]){
+            try {new Sanitizer(cfg)}catch(e){console.log(e.name)}
+          }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true http://www.w3.org/1999/xhtml null true",
+                r#"<b title="ok">yes</b>"#,
+                "true false true",
+                "<i>yes</i>",
+                "TypeError",
+                "TypeError"
+            ]
         );
     }
 

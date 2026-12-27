@@ -52,13 +52,14 @@ impl Metrics {
             "em" | "cap" | "ic" => self.fs,
             "ch" => self.ch.unwrap_or(self.fs * 0.5),
             "ex" => self.fs * 0.5,
+            "rex" => self.rfs * 0.5,
             "rem" => self.rfs,
             "lh" => self.fs * 1.2,
             "rlh" => self.rfs * 1.2,
-            "vw" | "vi" => self.vw / 100.,
-            "vh" | "vb" => self.vh / 100.,
-            "vmax" => self.vw.max(self.vh) / 100.,
-            "vmin" => self.vw.min(self.vh) / 100.,
+            "vw" | "vi" | "svw" | "lvw" | "dvw" | "svi" | "lvi" | "dvi" => self.vw / 100.,
+            "vh" | "vb" | "svh" | "lvh" | "dvh" | "svb" | "lvb" | "dvb" => self.vh / 100.,
+            "vmax" | "svmax" | "lvmax" | "dvmax" => self.vw.max(self.vh) / 100.,
+            "vmin" | "svmin" | "lvmin" | "dvmin" => self.vw.min(self.vh) / 100.,
             _ => return None,
         })
     }
@@ -76,6 +77,28 @@ pub(crate) enum Quantity {
     Length(f64, f64),
 }
 impl Quantity {
+    fn compare(self, other: Self, minimum: bool) -> Option<Self> {
+        use Quantity::*;
+        let choose = |a: f64, b: f64| {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if minimum {
+                a.min(b)
+            } else {
+                a.max(b)
+            }
+        };
+        Some(match (self, other) {
+            (Scalar(a), Scalar(b)) => Scalar(choose(a, b)),
+            (Angle(a), Angle(b)) => Angle(choose(a, b)),
+            (Time(a), Time(b)) => Time(choose(a, b)),
+            (Resolution(a), Resolution(b)) => Resolution(choose(a, b)),
+            (Flex(a), Flex(b)) => Flex(choose(a, b)),
+            (Length(a, 0.), Length(b, 0.)) => Length(choose(a, b), 0.),
+            (Length(0., a), Length(0., b)) => Length(0., choose(a, b)),
+            _ => return None,
+        })
+    }
     fn scale(self, n: f64) -> Self {
         match self {
             Self::Resolution(x) => Self::Resolution(x * n),
@@ -196,6 +219,7 @@ fn stepped(strategy: &str, a: f64, b: f64) -> f64 {
     }
 }
 struct Parser<'a> {
+    allow_size: bool,
     container_width: Option<f64>,
     basis: Option<f64>,
     rest: &'a str,
@@ -218,6 +242,26 @@ impl Parser<'_> {
             };
             if name == "sqrt" {
                 Scalar(x.sqrt())
+            } else if name == "exp" {
+                Scalar(x.exp())
+            } else if name == "log" {
+                if let Some(rest) = self.rest.trim_start().strip_prefix(',') {
+                    self.rest = rest;
+                    let Scalar(base) = self.expr(0, depth)? else {
+                        return None;
+                    };
+                    // A zero or unit base is invalid. The logarithm of one
+                    // is positive zero even when the base is less than one.
+                    Scalar(if base <= 0. || base == 1. || base.is_nan() {
+                        f64::NAN
+                    } else if x == 1. {
+                        0.
+                    } else {
+                        x.log(base)
+                    })
+                } else {
+                    Scalar(x.ln())
+                }
             } else {
                 self.rest = self.rest.trim_start().strip_prefix(',')?;
                 let Scalar(y) = self.expr(0, depth)? else {
@@ -234,6 +278,46 @@ impl Parser<'_> {
         };
         self.rest = self.rest.trim_start().strip_prefix(')')?;
         Some(value)
+    }
+    fn progress(&mut self, depth: usize) -> Option<Quantity> {
+        use Quantity::*;
+        let no_clamp = if let Some(tail) = self
+            .rest
+            .trim_start()
+            .strip_prefix("no-clamp")
+            .filter(|s| s.starts_with(char::is_whitespace))
+        {
+            self.rest = tail;
+            true
+        } else {
+            false
+        };
+        let value = self.expr(0, depth)?;
+        self.rest = self.rest.trim_start().strip_prefix(',')?;
+        let start = self.expr(0, depth)?;
+        self.rest = self.rest.trim_start().strip_prefix(',')?;
+        let end = self.expr(0, depth)?;
+        self.rest = self.rest.trim_start().strip_prefix(')')?;
+        let (offset, range) = match (value.combine(b'-', start)?, end.combine(b'-', start)?) {
+            (Scalar(a), Scalar(b))
+            | (Angle(a), Angle(b))
+            | (Time(a), Time(b))
+            | (Resolution(a), Resolution(b))
+            | (Flex(a), Flex(b))
+            | (Length(a, 0.), Length(b, 0.))
+            | (Length(0., a), Length(0., b)) => (a, b),
+            _ => return None,
+        };
+        let fraction = if range == 0. && (!no_clamp || offset == 0.) {
+            0.
+        } else {
+            offset / range
+        };
+        Some(Scalar(if no_clamp {
+            fraction
+        } else {
+            fraction.clamp(0., 1.)
+        }))
     }
     fn step_function(&mut self, name: &str, depth: usize) -> Option<Quantity> {
         use Quantity::*;
@@ -271,7 +355,11 @@ impl Parser<'_> {
             return None;
         }
         let s = self.rest.trim_start();
-        let mut lhs = if let Some(inner) = s.strip_prefix("calc(").or_else(|| s.strip_prefix('(')) {
+        let mut lhs = if self.allow_size && s.starts_with("size") {
+            self.rest = &s[4..];
+            // Type-check against a length, retaining the keyword for layout.
+            Quantity::Length(1., 0.)
+        } else if let Some(inner) = s.strip_prefix("calc(").or_else(|| s.strip_prefix('(')) {
             self.rest = inner;
             let n = self.expr(0, depth + 1)?;
             // CSS closes open function blocks at the end of a declaration.
@@ -279,6 +367,18 @@ impl Parser<'_> {
                 self.rest = self.rest.trim_start().strip_prefix(')')?;
             }
             n
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(k, _)| matches!(*k, "min" | "max"))
+        {
+            self.rest = inner;
+            let mut result = self.expr(0, depth + 1)?;
+            while let Some(tail) = self.rest.trim_start().strip_prefix(',') {
+                self.rest = tail;
+                result = result.compare(self.expr(0, depth + 1)?, name == "min")?;
+            }
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            result
         } else if let Some(inner) = s.strip_prefix("atan2(") {
             use Quantity::*;
             self.rest = inner;
@@ -298,7 +398,7 @@ impl Parser<'_> {
             })
         } else if let Some((name, inner)) = s
             .split_once('(')
-            .filter(|(name, _)| matches!(*name, "pow" | "sqrt" | "hypot"))
+            .filter(|(name, _)| matches!(*name, "pow" | "sqrt" | "hypot" | "exp" | "log"))
         {
             self.rest = inner;
             self.exponential(name, depth + 1)?
@@ -308,6 +408,9 @@ impl Parser<'_> {
         {
             self.rest = inner;
             self.step_function(name, depth + 1)?
+        } else if let Some(inner) = s.strip_prefix("progress(") {
+            self.rest = inner;
+            self.progress(depth + 1)?
         } else if let Some((name, inner)) = s
             .split_once('(')
             .filter(|(name, _)| matches!(*name, "sin" | "cos" | "tan"))
@@ -428,6 +531,7 @@ pub(crate) fn parse_with_container(
 ) -> Option<Quantity> {
     let s = s.trim().to_ascii_lowercase();
     let mut parser = Parser {
+        allow_size: false,
         container_width,
         rest: &s,
         metrics,
@@ -519,6 +623,19 @@ pub fn valid(s: &str) -> bool {
         Some(Quantity::Scalar(_) | Quantity::Length(_, _))
     )
 }
+/// A calc-size() argument must resolve to a length-percentage, never
+/// a bare number, even for zero. Only the second argument may use size.
+pub fn valid_size_term(s: &str, allow_size: bool) -> bool {
+    let mut parser = Parser {
+        allow_size,
+        container_width: None,
+        basis: Some(1.),
+        rest: s,
+        metrics: Metrics::default(),
+    };
+    matches!(parser.expr(0, 0), Some(Quantity::Length(..))) && parser.rest.trim().is_empty()
+}
+
 pub fn fold(s: &str) -> Option<String> {
     if !s.split_once('(').is_some_and(|(name, _)| {
         matches!(
@@ -578,7 +695,7 @@ pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
     })
 }
 impl Metrics {
-    pub(crate) fn dimension(self, name: &str, s: &str, basis: Option<f32>) -> Option<String> {
+    pub fn dimension(self, name: &str, s: &str, basis: Option<f32>) -> Option<String> {
         match (name, parse_with_basis(s, self, basis.map(f64::from))?) {
             ("image-resolution", Quantity::Resolution(n)) if n >= 0. => {
                 Some(format!("{}dppx", fmt(n)))
@@ -605,18 +722,81 @@ impl MarginExpressions {
         Metrics { ch, ..self.metrics }.length(self.values.get(i)?.as_deref()?, Some(width))
     }
 }
+/// Only fold progress expressions whose units have a context-independent
+/// conversion. The result remains a calculation in specified CSS values.
+pub fn specified_progress(input: &str) -> Option<String> {
+    if !input.contains('(') {
+        return None;
+    }
+    let s = input.trim().to_ascii_lowercase();
+    if !s.contains("progress(") {
+        return None;
+    }
+    if s.split(|c: char| !c.is_ascii_alphabetic()).any(|u| {
+        matches!(
+            u,
+            "em" | "rem"
+                | "ex"
+                | "rex"
+                | "ch"
+                | "lh"
+                | "rlh"
+                | "cap"
+                | "ic"
+                | "vw"
+                | "vh"
+                | "vi"
+                | "vb"
+                | "vmin"
+                | "vmax"
+                | "cqw"
+        )
+    }) {
+        return Some(input.trim().into());
+    }
+    let scale = s.strip_prefix("scale(").and_then(|s| s.strip_suffix(')'));
+    let (n, suffix) = match parse(scale.unwrap_or(&s), Metrics::default())? {
+        Quantity::Scalar(n) => (n, ""),
+        Quantity::Length(n, 0.) => (n, "px"),
+        Quantity::Time(n) => (n, "s"),
+        Quantity::Angle(n) => (n.to_degrees(), "deg"),
+        _ => return None,
+    };
+    let calc = format!("calc({}{suffix})", fmt(n));
+    Some(if scale.is_some() {
+        format!("scale({calc})")
+    } else {
+        calc
+    })
+}
+
+#[test]
+fn progress_is_a_typed_number() {
+    assert_eq!(number("progress(2s, 1s, 3000ms)"), Some(0.5));
+    assert_eq!(number("progress(2, 1, 1)"), Some(0.));
+    assert_eq!(number("progress(no-clamp -1, 0, 2)"), Some(-0.5));
+    assert_eq!(number("progress(1deg, 0s, 2deg)"), None);
+    assert_eq!(number("progress(1, 0, 2, 3)"), None);
+}
 pub fn has_sign(v: &str) -> bool {
     v.contains("abs(") || v.contains("sign(")
 }
 pub fn has_exponential(v: &str) -> bool {
-    v.contains("pow(") || v.contains("sqrt(") || v.contains("hypot(")
+    v.contains("pow(")
+        || v.contains("sqrt(")
+        || v.contains("hypot(")
+        || v.contains("exp(")
+        || v.contains("log(")
 }
 pub fn has_step_or_sign(v: &str) -> bool {
     has_exponential(v)
         || has_sign(v)
         || v.contains("round(")
+        || v.contains("progress(")
         || v.contains("mod(")
         || v.contains("rem(")
+        || v.contains("min(")
+        || v.contains("max(")
 }
 impl Metrics {
     pub fn current(font_size: f32) -> Self {

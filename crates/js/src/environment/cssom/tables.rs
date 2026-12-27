@@ -150,6 +150,7 @@ pub(super) const ALL_LONGHANDS: &[&str] = &[
     "border-inline-end-color",
 ];
 pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
+    "mask",
     "border",
     "border-width",
     "border-style",
@@ -159,6 +160,9 @@ pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
     "border-bottom",
     "border-left",
     "border-image",
+    "grid-area",
+    "grid-row",
+    "grid-column",
     "margin",
     "padding",
     "inset",
@@ -464,6 +468,12 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "marker-start",
     "mask",
     "mask-border",
+    "mask-border-mode",
+    "mask-border-outset",
+    "mask-border-repeat",
+    "mask-border-slice",
+    "mask-border-source",
+    "mask-border-width",
     "mask-clip",
     "mask-composite",
     "mask-image",
@@ -872,6 +882,22 @@ pub(super) const PSEUDO_CLASSES: &[&str] = &[
 ];
 pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
     match name {
+        "mask" => &[
+            "mask-image",
+            "mask-position",
+            "mask-size",
+            "mask-repeat",
+            "mask-origin",
+            "mask-clip",
+            "mask-composite",
+            "mask-mode",
+            "mask-border-source",
+            "mask-border-mode",
+            "mask-border-outset",
+            "mask-border-repeat",
+            "mask-border-slice",
+            "mask-border-width",
+        ],
         "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
         "padding" => &[
             "padding-top",
@@ -879,6 +905,14 @@ pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
             "padding-bottom",
             "padding-left",
         ],
+        "grid-area" => &[
+            "grid-row-start",
+            "grid-column-start",
+            "grid-row-end",
+            "grid-column-end",
+        ],
+        "grid-column" => &["grid-column-start", "grid-column-end"],
+        "grid-row" => &["grid-row-start", "grid-row-end"],
         "inset" => &["top", "right", "bottom", "left"],
         "border" => &[
             "border-top-width",

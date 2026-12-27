@@ -2,6 +2,7 @@
 use super::*;
 use activation::{attr, tag};
 pub(super) mod deletion;
+mod link;
 mod script;
 mod text;
 
@@ -52,6 +53,10 @@ fn command(ctx: &mut Ctx, doc: Value, _: &str, args: &[Value]) -> Js {
             ctx.member_set(&doc, "__styleWithCSS", Bool(enabled))?;
             true
         }
+        "createlink" => {
+            let url = ctx.coerce_string(value)?;
+            !url.is_empty() && link::apply(ctx, &url)?
+        }
         "removeformat" => format::remove(ctx)?,
         "inserthorizontalrule" => html_fragment::insert_element(ctx, "hr", None)?,
         "insertimage" => {
@@ -86,7 +91,7 @@ fn query(ctx: &mut Ctx, doc: Value, op: &str, args: &[Value]) -> Js {
     let supported = global
         || matches!(
             name.as_str(),
-            "removeformat" | "inserthtml" | "inserthorizontalrule" | "insertimage"
+            "removeformat" | "inserthtml" | "inserthorizontalrule" | "insertimage" | "createlink"
         );
     Ok(match op {
         "queryCommandSupported" => Bool(supported),
