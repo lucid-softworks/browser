@@ -17,6 +17,25 @@ fn strings(mut s: &str) -> String {
     out.push_str(s);
     out
 }
+/// Only none and all are keywords. Preserve custom identifiers, including
+/// unknown names and the case of custom properties, in source order.
+pub(super) fn transition_property(value: &str) -> Option<String> {
+    let items = split(value, |c| c == ',');
+    let mut names = Vec::with_capacity(items.len());
+    for item in &items {
+        let ident = style::custom_ident(item)?;
+        if ident.eq_ignore_ascii_case("none") {
+            return (items.len() == 1).then(|| "none".into());
+        }
+        names.push(if ident.eq_ignore_ascii_case("all") {
+            "all".into()
+        } else {
+            escape(&ident)
+        });
+    }
+    Some(names.join(", "))
+}
+
 pub(super) fn normalize(v: &str) -> String {
     let lower = v.to_ascii_lowercase();
     if !lower.contains("url(") && !lower.contains("counter(") {
@@ -174,6 +193,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
     };
     match name {
         "will-change" => split(v, |c| c == ',').join(", "),
+        "transition-property" => transition_property(v).unwrap_or_default(),
         "left" | "right" | "top" | "bottom" | "inset-block-start" | "inset-block-end"
         | "inset-inline-start" | "inset-inline-end"
             if s.contains("anchor(") =>
