@@ -565,6 +565,8 @@ impl ComputedStyle {
             "font-variant-emoji" if crate::forced_colors_active() => {
                 if self.font_variant_emoji_emoji { "emoji" } else { "text" }.to_string()
             }
+            "column-count" => self.column_count.map_or_else(|| "auto".into(), |n| n.to_string()),
+            "transform" => self.transform.map_or_else(String::new, |m| format!("matrix({})", m.map(num).join(", "))),
             "opacity" => num(self.opacity),
             "border-radius" => self
                 .border_radius_pct
