@@ -282,6 +282,8 @@ pub(crate) fn clone_node_arena(
 ) -> dom::NodeId {
     let data = doc.get(id).data.clone();
     let new_id = doc.alloc(data, None);
+    doc.get_mut(new_id).selectedness = doc.get(id).selectedness;
+    doc.get_mut(new_id).option_dirty = doc.get(id).option_dirty;
     if deep {
         let kids = doc.get(id).children.clone();
         for child in kids {
@@ -696,6 +698,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
             }
             d.get_mut(child).parent = Some(parent);
             d.get_mut(parent).children.push(child);
+            environment::elements::controls::inserted(&mut d, child);
             old_parent
         };
         environment::ranges::live::inserted(scope, child);
@@ -751,6 +754,7 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
                 Some(i) => d.get_mut(parent).children.insert(i, child),
                 None => d.get_mut(parent).children.push(child),
             }
+            environment::elements::controls::inserted(&mut d, child);
             old_parent
         };
         environment::ranges::live::inserted(scope, child);
@@ -1336,7 +1340,15 @@ pub(crate) fn prim_set_inner_html(scope: &mut Ctx, args: NativeArgs, _rv: &mut N
         crate::iframe::detach_subtree(scope, n, false);
         state.bump_dom_version(); // invalidate getComputedStyle cache (subtree replaced)
         state.note_document_names(n);
-        set_inner_html(&mut state.doc.borrow_mut(), n, &html);
+        let mut doc = state.doc.borrow_mut();
+        set_inner_html(&mut doc, n, &html);
+        // The last selected option in the entire inserted fragment wins.
+        for child in doc.get(n).children.clone().into_iter().rev() {
+            if environment::elements::controls::inserted(&mut doc, child) {
+                break;
+            }
+        }
+        drop(doc);
         state.note_document_names(n);
     }
 }

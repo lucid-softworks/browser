@@ -282,7 +282,7 @@ pub(crate) fn report(ctx: &mut Ctx, error: Value) -> Js<()> {
 
 pub(super) mod keyboard;
 fn pick(ctx: &mut Ctx, el: &Value, id: &Value, index: &Value) -> Js<Option<bool>> {
-    let list = invoke(ctx, el, "querySelectorAll", &[Value::str("option")])?;
+    let list = ctx.member_get(el, "options")?;
     let options = items(ctx, &list)?;
     let Some(i) = index
         .as_num_opt()
@@ -294,19 +294,8 @@ fn pick(ctx: &mut Ctx, el: &Value, id: &Value, index: &Value) -> Js<Option<bool>
     let Some(selected) = options.get(i) else {
         return Ok(None);
     };
-    let was_selected = has(ctx, selected, "selected");
-    for (j, opt) in options.iter().enumerate() {
-        if i == j {
-            let _ = invoke(
-                ctx,
-                opt,
-                "setAttribute",
-                &[Value::str("selected"), Value::str("")],
-            );
-        } else {
-            let _ = invoke(ctx, opt, "removeAttribute", &[Value::str("selected")]);
-        }
-    }
+    let was_selected = flag(ctx, selected, "selected")?;
+    ctx.member_set(el, "selectedIndex", Num(i as f64))?;
     let mut value = attr(ctx, selected, "value")?;
     if matches!(value, Null | Undefined) {
         value = Value::str(

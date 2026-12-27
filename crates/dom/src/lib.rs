@@ -112,11 +112,15 @@ pub struct Node {
     pub data: NodeData,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// Current option selectedness, independent of its default attribute.
+    pub selectedness: Option<bool>,
+    pub option_dirty: bool,
 }
 
 // Structural sharing keeps a render snapshot proportional to the number of pages,
 // even when a long-lived script has detached many subtrees. Node IDs never move.
 const PAGE_SIZE: usize = 128;
+mod select;
 pub mod stream;
 
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
@@ -214,6 +218,8 @@ impl Document {
             data,
             parent,
             children: Vec::new(),
+            selectedness: None,
+            option_dirty: false,
         });
         self.len += 1;
         id

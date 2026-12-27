@@ -27,23 +27,16 @@ fn form_value(ctx: &mut Ctx, form: &Value, submitter: &Value, key: &str) -> Js {
     attr(ctx, form, key)
 }
 fn add_options(ctx: &mut Ctx, params: &Value, el: &Value, name: &Value) -> Js<()> {
-    let list = invoke(ctx, el, "querySelectorAll", &[Value::str("option")])?;
-    let options = items(ctx, &list)?;
-    let mut selected = false;
-    for option in &options {
-        if flag(ctx, option, "selected")? && !flag(ctx, option, "disabled")? {
-            let v = ctx.member_get(option, "value")?;
-            invoke(ctx, params, "append", &[name.clone(), v])?;
-            selected = true;
-        }
-    }
-    if !selected && !flag(ctx, el, "multiple")? {
-        if let Some(first) = options.first() {
-            if !flag(ctx, first, "disabled")? {
-                let v = ctx.member_get(first, "value")?;
-                invoke(ctx, params, "append", &[name.clone(), v])?;
+    let list = ctx.member_get(el, "selectedOptions")?;
+    for option in items(ctx, &list)? {
+        let raw = ctx.member_get(&option, "__node")?;
+        if let Some(id) = wrappers::node_id(ctx, &raw) {
+            if host_state(ctx).doc.borrow().control_disabled(id) {
+                continue;
             }
         }
+        let value = ctx.member_get(&option, "value")?;
+        invoke(ctx, params, "append", &[name.clone(), value])?;
     }
     Ok(())
 }

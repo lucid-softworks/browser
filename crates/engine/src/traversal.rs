@@ -128,26 +128,9 @@ pub(crate) fn translate_scroll_descendants(
     false
 }
 
-/// Collect the descendant `<option>` ids of a `<select>` depth-first (including those nested in
-/// `<optgroup>`). Mirrors the layout crate's `selected_option_text` walk so the option order /
-/// indices agree between what we render and what the dropdown menu offers.
+/// Use the same ownership boundaries as the DOM collections and layout.
 pub(crate) fn collect_options(doc: &dom::Document, select_id: dom::NodeId) -> Vec<dom::NodeId> {
-    let mut out = Vec::new();
-    fn walk(doc: &dom::Document, id: dom::NodeId, out: &mut Vec<dom::NodeId>) {
-        for &child in &doc.get(id).children {
-            if child.0 >= doc.len() {
-                continue;
-            }
-            if let dom::NodeData::Element(el) = &doc.get(child).data {
-                if el.tag.eq_ignore_ascii_case("option") {
-                    out.push(child);
-                }
-            }
-            walk(doc, child, out);
-        }
-    }
-    walk(doc, select_id, &mut out);
-    out
+    doc.select_options(select_id)
 }
 
 /// Collapsed text content of an `<option>` (its descendant text nodes, whitespace-collapsed) — the
@@ -178,13 +161,16 @@ pub(crate) fn selected_option_index(
     select_id: dom::NodeId,
     options: &[dom::NodeId],
 ) -> usize {
-    // 1. An <option selected>.
-    for (i, &opt) in options.iter().enumerate() {
-        if let dom::NodeData::Element(el) = &doc.get(opt).data {
-            if el.attrs.contains_key("selected") {
-                return i;
-            }
-        }
+    let selected = doc
+        .selected_options(select_id)
+        .first()
+        .and_then(|id| options.iter().position(|o| o == id))
+        .unwrap_or(0);
+    if options
+        .iter()
+        .any(|&id| doc.get(id).selectedness.is_some() || doc.option_default_selected(id))
+    {
+        return selected;
     }
     // 2. The option whose value matches the select's `value`.
     if let dom::NodeData::Element(sel) = &doc.get(select_id).data {
@@ -202,8 +188,7 @@ pub(crate) fn selected_option_index(
             }
         }
     }
-    // 3. The first option.
-    0
+    selected
 }
 
 /// Kind of observer a target belongs to.
