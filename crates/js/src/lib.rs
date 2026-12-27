@@ -1625,6 +1625,33 @@ mod tests {
     }
 
     #[test]
+    fn text_decoder_validates_labels_and_uses_the_resolved_encoding() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const rejects = label => {
+                try { new TextDecoder(label); } catch (e) { return e instanceof RangeError; }
+                return false;
+            };
+            const bad = ['unknown', '', '  ', null, 'replacement', 'iso-2022-cn',
+                         '\vutf8', 'utf8\u00a0', '\x00utf8', 'utf8\u2028', 'utf 8'];
+            const decoder = new TextDecoder('\t\n\r\f LaTiN1 ');
+            const wide = new TextDecoder('UTF-16');
+            [bad.every(rejects), new TextDecoder(undefined).encoding,
+             new TextDecoder({toString: () => ' uTf8 '}).encoding, decoder.encoding,
+             decoder.decode(new Uint8Array([128])), wide.encoding,
+             wide.decode(new Uint8Array([255,254,65]), {stream:true}) +
+             wide.decode(new Uint8Array([0]))].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|utf-8|utf-8|windows-1252|€|utf-16le|A"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn utf8_views_and_split_sequences() {
         let out = env_eval(
             "https://example.test/",

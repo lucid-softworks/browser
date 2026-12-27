@@ -2033,6 +2033,7 @@ dependencies = [
  "css",
  "ctr",
  "dom",
+ "encoding_rs",
  "fontdue",
  "getrandom 0.4.4",
  "hmac",
