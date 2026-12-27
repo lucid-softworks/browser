@@ -2991,6 +2991,36 @@ mod tests {
     }
 
     #[test]
+    fn editing_insert_image_replaces_text_and_collapses_after_the_image() {
+        let mut e = load_rendered(
+            "<div contenteditable>foobar</div>",
+            "edit-image.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const host=document.querySelector("div"),sel=getSelection();
+            function image(src){
+                const ok=document.execCommand("insertImage",false,src);
+                return [ok,host.innerHTML,sel.isCollapsed,sel.anchorNode===host,sel.anchorOffset].join('|');
+            }
+            sel.collapse(host.firstChild,3);
+            image("/img/lion.svg")
+        "#),r#"true|foo<img src="/img/lion.svg">bar|true|true|2"#);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            host.innerHTML="<b>fooBARbaz</b>";
+            const text=host.firstChild.firstChild;
+            sel.setBaseAndExtent(text,3,text,6);
+            [document.execCommand("insertImage",false,""),sel.toString(),image('a"b')].join('|')
+        "#
+            ),
+            r#"false|BAR|true|<b>foo</b><img src="a&quot;b"><b>baz</b>|true|true|2"#
+        );
+    }
+
+    #[test]
     fn editing_insert_text_preserves_the_text_node_and_advances_the_caret() {
         let mut e = load_rendered(
             r#"<div contenteditable>ab</div>"#,
