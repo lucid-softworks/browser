@@ -2,6 +2,7 @@
 //! and commands are traced by the realm, including across save/restore.
 use super::*;
 use geometry::{Lines, Matrix, Path, Point, Rect};
+mod bitmap;
 mod geometry;
 mod offscreen;
 mod paint_ops;
@@ -247,21 +248,23 @@ fn state(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[Value]) ->
         }
         "isPointInPath" | "isPointInStroke" => return Ok(Bool(false)),
         "getContextAttributes" => {
+            let space = ctx.member_get(obj, "__colorSpace")?;
             return object(
                 ctx,
                 &[
                     ("alpha", Bool(true)),
                     ("desynchronized", Bool(false)),
-                    ("colorSpace", Value::str("srgb")),
+                    ("colorSpace", space),
                     ("willReadFrequently", Bool(false)),
                 ],
-            )
+            );
         }
         _ => {}
     }
     Ok(Undefined)
 }
-fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
+fn make(ctx: &mut Ctx, el: &Value, offscreen: bool, opts: &Value) -> Js {
+    let space = bitmap::space(ctx, opts, "srgb")?;
     let node = ctx
         .member_get(
             el,
@@ -291,6 +294,7 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
             ("strokeStyle", Value::str("#000000")),
         ],
     )?;
+    hidden(ctx, &obj, "__colorSpace", Value::str(space))?;
     hidden(ctx, &obj, "__paint", paint)?;
     let drawing = Rc::new(RefCell::new(Drawing {
         offscreen,
@@ -445,7 +449,7 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
             if saved.boolean_value(ctx) {
                 return Ok(saved);
             }
-            make(ctx, &el, false)
+            make(ctx, &el, false, arg(args, 1))
         }
         _ => {
             if flag(ctx, &el, "__ctx2d")? || flag(ctx, &el, "__transferred")? {
@@ -487,5 +491,6 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     }
     let f = ctx.new_native_fn("__canvasLists", 0, Rc::new(lists));
     ctx.member_set(&ctx.global_this(), "__canvasLists", f)?;
-    offscreen::install(ctx)
+    offscreen::install(ctx)?;
+    bitmap::install(ctx)
 }

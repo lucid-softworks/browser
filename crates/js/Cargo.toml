@@ -16,6 +16,11 @@ unicode-segmentation = "1.13.3"
 re_mp4 = "0.6.0"
 quick-xml = "0.41"
 browser-identity = { path = "../identity" }
+# Blob image decoding and ICC transforms stay behind canvas::bitmap.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+moxcms = "0.8"
+# Preserve four ink channels for ICC-tagged CMYK JPEGs.
+zune-jpeg = "0.5"
 # Kept behind this crate's runtime and DOM boundary.
 lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.19", features = ["embed"] }
 lumen-host = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.19" }

@@ -2038,11 +2038,13 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "html",
+ "image",
  "indexmap",
  "layout",
  "lumen",
  "lumen-host",
  "lumen-web",
+ "moxcms",
  "paint",
  "quick-xml",
  "re_mp4",
@@ -2053,6 +2055,7 @@ dependencies = [
  "unicode-segmentation",
  "wurl",
  "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]

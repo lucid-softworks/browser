@@ -42,7 +42,7 @@ pub(super) const METHODS: &[(&str, usize)] = &[
     ("getImageData", 4),
     ("putImageData", 7),
 ];
-fn buffer(ctx: &mut Ctx, w: usize, h: usize) -> Js<Vec<u8>> {
+pub(super) fn buffer(ctx: &mut Ctx, w: usize, h: usize) -> Js<Vec<u8>> {
     // Same maximum pixel count as the software canvas renderer.
     let len = w
         .checked_mul(h)
@@ -56,7 +56,13 @@ fn typed(ctx: &mut Ctx, bytes: &[u8]) -> Js {
     ctx.typed_array_set_bytes(&data, bytes);
     Ok(data)
 }
-fn crop(out: &mut [u8], [w, h]: [usize; 2], src: &[u8], [cw, ch]: [usize; 2], [x, y]: [i32; 2]) {
+pub(super) fn crop(
+    out: &mut [u8],
+    [w, h]: [usize; 2],
+    src: &[u8],
+    [cw, ch]: [usize; 2],
+    [x, y]: [i32; 2],
+) {
     let (dx, sx) = ((-i64::from(x)).max(0) as usize, x.max(0) as usize);
     let (dy, sy) = ((-i64::from(y)).max(0) as usize, y.max(0) as usize);
     let cols = w.saturating_sub(dx).min(cw.saturating_sub(sx));
@@ -261,7 +267,18 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, args: &[Valu
         };
         read_into(ctx, obj, node, &mut out, size, [x, y])?;
     }
+    let source = field(ctx, obj, "__colorSpace")?;
+    let dest = bitmap::space(
+        ctx,
+        arg(args, if op == "getImageData" { 4 } else { 2 }),
+        &source,
+    )?;
+    if dest != source.as_ref() {
+        bitmap::convert(&mut out, &source, dest);
+    }
     let data = typed(ctx, &out)?;
     let result = Value::Obj(ctx.new_object());
-    image(ctx, &result, w, h, data)
+    image(ctx, &result, w, h, data)?;
+    ctx.member_set(&result, "colorSpace", Value::str(dest))?;
+    Ok(result)
 }

@@ -1008,13 +1008,26 @@ fn draw_image(
     alpha: f32,
     sources: &HashMap<usize, (&[u8], u32, u32)>,
 ) {
-    let src_id = cmd.f("src", -1.0);
-    if src_id < 0.0 {
-        return;
-    }
-    let (px, sw_img, sh_img) = match sources.get(&(src_id as usize)) {
-        Some(v) => *v,
-        None => return,
+    // ImageBitmaps have no DOM source node. A command owns a snapshot so
+    // closing the bitmap after drawImage cannot change a later replay.
+    let decoded;
+    let (px, sw_img, sh_img) = if let Some(Json::Str(data)) = cmd.get("b64") {
+        let w = cmd.f("iw", 0.) as u32;
+        let h = cmd.f("ih", 0.) as u32;
+        decoded = base64_decode(data);
+        if u64::from(w) * u64::from(h) > (decoded.len() / 4) as u64 {
+            return;
+        }
+        (decoded.as_slice(), w, h)
+    } else {
+        let src_id = cmd.f("src", -1.);
+        if src_id < 0. {
+            return;
+        }
+        let Some(&source) = sources.get(&(src_id as usize)) else {
+            return;
+        };
+        source
     };
     if sw_img == 0 || sh_img == 0 {
         return;
