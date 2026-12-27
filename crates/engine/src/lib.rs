@@ -4552,6 +4552,35 @@ mod tests {
     }
 
     #[test]
+    fn image_set_round_trips_prefixed_and_typed_candidates() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                const s = document.querySelector("div").style;
+                s.backgroundImage = "-webkit-image-set('a,b' type('image/png') 2x, url(B.png))";
+                console.log(s.backgroundImage);
+                s.backgroundImage = s.backgroundImage;
+                s.backgroundImage = 'image-set(url(foo) 1x 2x)';
+                console.log(s.backgroundImage);
+                s.content = "image-set(url(c) calc(96dpi * 2), linear-gradient(red, blue))";
+                console.log(s.content);
+                s.borderImageSource = "image-set('a' -1x)";
+                console.log(s.borderImageSource === '');
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        let expected = r#"image-set(url("a,b") 2x type("image/png"), url("B.png") 1x)"#;
+        assert_eq!(
+            logs,
+            [
+                expected,
+                expected,
+                r#"image-set(url("c") calc(2dppx), linear-gradient(red, blue) 1x)"#,
+                "true",
+            ]
+        );
+    }
+
+    #[test]
     fn foreground_gradient_blends_over_url_tile_in_css_order() {
         let red = "url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC)";
         let shade = "linear-gradient(rgba(0,0,0,0.5),rgba(0,0,0,0.5))";
