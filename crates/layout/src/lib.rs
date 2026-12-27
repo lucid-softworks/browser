@@ -3258,6 +3258,85 @@ mod tests {
     }
 
     #[test]
+    fn line_clamp_reserves_an_ellipsis_only_for_hidden_content() {
+        // Stub advances 6px per glyph at 10px. The second line has room
+        // for "one two" at 42px, and for "one two…" at 48px.
+        for (width, text, expected) in [
+            (42., "1234567 one two three", "1234567one…"),
+            (48., "1234567 one two three", "1234567one two…"),
+            (42., "1234567 one two", "1234567one two"),
+        ] {
+            let mut doc = dom::Document::new();
+            let block = doc.append_element(doc.root(), "div");
+            doc.append_child(block, dom::NodeData::Text(text.into()));
+            let styles = HashMap::from([(
+                block,
+                style::ComputedStyle {
+                    display: style::Display::Block,
+                    display_block: true,
+                    width: Some(width),
+                    font_size: 10.,
+                    line_height: Some(12.),
+                    line_clamp: Some(2),
+                    ..Default::default()
+                },
+            )]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+            let b = find_box(&root, &|b| b.node == Some(block)).unwrap();
+            assert_eq!(b.dimensions.content.height, 24.);
+            let mut rendered = String::new();
+            for run in &b.children {
+                let r = run.dimensions.content;
+                assert!(r.x + r.width <= width);
+                if let BoxContent::Text(text) = &run.content {
+                    rendered.push_str(text);
+                }
+            }
+            assert_eq!(rendered, expected);
+        }
+    }
+
+    #[test]
+    fn forced_break_ellipsis_uses_block_text_style() {
+        let mut doc = dom::Document::new();
+        let block = doc.append_element(doc.root(), "div");
+        let span = doc.append_element(block, "span");
+        doc.append_child(span, dom::NodeData::Text("word".into()));
+        let br = doc.append_element(block, "br");
+        doc.append_child(block, dom::NodeData::Text("hidden".into()));
+        let styles = HashMap::from([
+            (
+                block,
+                style::ComputedStyle {
+                    display: style::Display::Block,
+                    display_block: true,
+                    line_clamp: Some(1),
+                    color: (0, 128, 128),
+                    background_color: Some((1, 2, 3)),
+                    font_weight: 700.,
+                    ..Default::default()
+                },
+            ),
+            (br, Default::default()),
+            (span, Default::default()),
+        ]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let marker = find_box(
+            &root,
+            &|b| matches!(&b.content,BoxContent::Text(t) if t=="…"),
+        )
+        .unwrap();
+        assert_eq!(marker.style.color, (0, 128, 128));
+        assert_eq!(marker.style.font_weight, 700.);
+        assert_eq!(marker.style.background_color, None);
+        assert!(find_box(
+            &root,
+            &|b| matches!(&b.content,BoxContent::Text(t) if t=="hidden")
+        )
+        .is_none());
+    }
+
+    #[test]
     fn line_clamp_last_baseline_uses_nth_line() {
         // A `-webkit-line-clamp: 3` flex item's LAST baseline is its 3rd line's baseline, not its
         // true final line. Five stacked 20px lines → 3rd line bottom = 60 (not the 5th's 100), so a

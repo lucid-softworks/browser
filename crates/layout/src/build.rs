@@ -1418,7 +1418,7 @@ pub(crate) fn nearest_element_style(
     PaintStyle::default()
 }
 
-fn clear_box_effects(run: &mut PaintStyle) {
+pub(crate) fn clear_box_effects(run: &mut PaintStyle) {
     run.background_color = None;
     run.extras = None;
     run.opacity = 1.;

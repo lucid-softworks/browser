@@ -201,7 +201,16 @@ impl<'a> Fonts<'a> {
     /// names a loaded `@font-face` web font, else the system font.
     pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
         let web = self.family(family).map(|f| f.for_weight(weight));
+        // Some minimal systems supply only a proportional face. Honor the
+        // generic monospace request there too, using the zero advance (1ch).
+        let fixed_pitch = web.is_none()
+            && family.is_some_and(|list| {
+                list.split(',')
+                    .any(|name| name.trim().eq_ignore_ascii_case("monospace"))
+            })
+            && self.system.advance('i', 16.) != self.system.advance('W', 16.);
         RunFont {
+            fixed_pitch,
             fallback: web.map_or(self.system, |face| face as &dyn GlyphRasterizer),
             web,
             coords: Default::default(),
@@ -411,6 +420,7 @@ impl GlyphRasterizer for SystemFont {
 
 /// A run borrows its font family. Weight never mutates shared font state.
 pub(crate) struct RunFont<'a> {
+    fixed_pitch: bool,
     fallback: &'a dyn GlyphRasterizer,
     web: Option<&'a SystemFont>,
     coords: variable::Coordinates,
@@ -433,6 +443,9 @@ impl RunFont<'_> {
 
 impl GlyphRasterizer for RunFont<'_> {
     fn kerning(&self, left: char, right: char, px: f32) -> f32 {
+        if self.fixed_pitch {
+            return 0.;
+        }
         self.fallback.kerning(left, right, px)
     }
 
@@ -452,15 +465,61 @@ impl GlyphRasterizer for RunFont<'_> {
         if let Some((font, id)) = self.variable_glyph(ch) {
             return font.advance(id, px, self.weight, &self.coords);
         }
-        self.fallback.advance(ch, px)
+        let advance = self.fallback.advance(ch, px);
+        if self.fixed_pitch && advance > 0. {
+            self.fallback.advance('0', px)
+        } else {
+            advance
+        }
     }
 
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
         if let Some((font, id)) = self.variable_glyph(ch) {
             return font.rasterize(id, px, self.weight, &self.coords);
         }
-        self.fallback.rasterize(ch, px)
+        let mut glyph = self.fallback.rasterize(ch, px)?;
+        if self.fixed_pitch && glyph.advance > 0. {
+            let cell = self.fallback.advance('0', px);
+            glyph.left += ((cell - glyph.advance) / 2.).round() as i32;
+            glyph.advance = cell;
+        }
+        Some(glyph)
     }
+}
+
+#[test]
+fn monospace_fallback_uses_the_same_cell_for_measurement_and_paint() {
+    struct Proportional;
+    impl GlyphRasterizer for Proportional {
+        fn advance(&self, c: char, _: f32) -> f32 {
+            match c {
+                'i' => 4.,
+                'W' => 14.,
+                _ => 10.,
+            }
+        }
+        fn rasterize(&self, c: char, px: f32) -> Option<GlyphBitmap> {
+            Some(GlyphBitmap {
+                width: 1,
+                height: 1,
+                left: 0,
+                top: 0,
+                advance: self.advance(c, px),
+                coverage: vec![255],
+            })
+        }
+    }
+    let fonts = Fonts {
+        system: &Proportional,
+        faces: &Default::default(),
+    };
+    let mono = fonts.pick(Some("Missing, monospace"), 400.);
+    for c in ['i', 'W', '…', ' '] {
+        assert_eq!(mono.advance(c, 16.), 10.);
+        assert_eq!(mono.rasterize(c, 16.).unwrap().advance, 10.);
+    }
+    assert_eq!(fonts.pick(None, 400.).advance('i', 16.), 4.);
+    assert_eq!(fonts.pick(Some("sans-serif"), 400.).advance('W', 16.), 14.);
 }
 
 #[test]
