@@ -112,6 +112,10 @@ fn spacing(s: &str) -> String {
     s.into()
 }
 pub(super) fn value(name: &str, v: &str) -> String {
+    // A pending substitution keeps its original component values until computed-value time.
+    if name == "color" && substitutions(v) {
+        return v.trim().to_owned();
+    }
     let s = normalize(v);
     if wide(&s) || substitutions(&s) {
         return s;
@@ -140,6 +144,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
                 canonical_factor(&s, true)
             }
         }
+        "color" => style::serialize_relative_rgb(&s).unwrap_or(s),
         "flex-basis" => canonical_factor(&s, false),
         "position-area" => style::position_area(&s, false).unwrap_or_default(),
         "align-self" | "justify-self" | "align-content"

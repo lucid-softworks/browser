@@ -326,6 +326,8 @@ pub(crate) fn parse_named_color(lower: &str) -> Option<(u8, u8, u8)> {
         "yellow" => (255, 255, 0),
         "orange" => (255, 165, 0),
         "purple" => (128, 0, 128),
+        "rebeccapurple" => (102, 51, 153),
+        "indianred" => (205, 92, 92),
         "cyan" | "aqua" => (0, 255, 255),
         "magenta" | "fuchsia" => (255, 0, 255),
         "maroon" => (128, 0, 0),
