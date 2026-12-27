@@ -3812,6 +3812,33 @@ mod tests {
     }
 
     #[test]
+    fn quoted_css_urls_keep_nested_svg_references_local() {
+        let doc = html::parse("<html><body><div></div></body></html>");
+        let data = "data:image/svg+xml;utf8,<svg><rect filter='url(%23n)'/></svg>";
+        let sheet = css::parse_with_base(
+            &format!(
+                r#"div {{ background-image: url("{data}"); mask: url("{data}") center / contain }}"#
+            ),
+            "https://site.example/assets/sheet.css",
+        );
+        let map = cascade(&doc, &[sheet]);
+        let style = &map[&elem(&doc, |e| e.tag == "div")];
+        assert_eq!(style.background_image_url.as_deref(), Some(data));
+        let mask = style.mask_image.as_ref().unwrap();
+        assert_eq!(mask.url, data);
+        assert_eq!(mask.size, MaskSize::Contain);
+        assert_eq!(
+            extract_css_url(r#"url('a\'b).png')"#).as_deref(),
+            Some("a'b).png")
+        );
+        assert_eq!(
+            extract_css_url(r#"url(icon\).svg)"#).as_deref(),
+            Some("icon).svg")
+        );
+        assert!(extract_css_url(r#"url("unterminated)"#).is_none());
+    }
+
+    #[test]
     fn mask_data_url_passes_through_unchanged() {
         // `data:` masks are self-contained and must never be rewritten against a base.
         let doc = html::parse(r#"<html><body><div class="x"></div></body></html>"#);

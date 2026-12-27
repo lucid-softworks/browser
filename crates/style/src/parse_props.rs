@@ -318,32 +318,39 @@ pub(crate) fn parse_angle_deg(tok: &str) -> Option<f32> {
     }
 }
 
+/// Return the first CSS url() and the text after its closing parenthesis.
+/// A quoted argument is a CSS string, so a ')' inside a data URL is ordinary
+/// payload. Escaped quotes and escaped unquoted ')' must not end the token.
+fn css_url_and_tail(value: &str) -> Option<(String, &str)> {
+    let start = value.to_ascii_lowercase().find("url(")?;
+    let arg = value[start + 4..].trim_start();
+    let quote = arg.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let body = if quote.is_some() { &arg[1..] } else { arg };
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next()?;
+        } else if c == quote.unwrap_or(')') {
+            let mut tail = &body[i + 1..];
+            if quote.is_some() {
+                tail = tail.trim_start().strip_prefix(')')?;
+            }
+            let raw = body[..i].trim();
+            return (!raw.is_empty()).then(|| (unescape_content_string(raw), tail));
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_css_url(val: &str) -> Option<String> {
+    css_url_and_tail(val).map(|(url, _)| url)
+}
+
 /// Resolve a relative CSS `url(...)` value against the stylesheet's `base` URL, returning an
 /// absolute URL. `data:` URLs and anything that fails to resolve (e.g. no base, or `base` isn't a
 /// valid absolute URL) are returned unchanged — the engine then falls back to resolving against the
 /// document URL. This is what makes `url('../icons/x.svg')` in an external sheet load from the
 /// sheet's directory, not the document's.
-/// Extract the first `url(...)` source from a CSS value (surrounding quotes stripped). `None` when
-/// there's no `url(...)` or the source is empty.
-pub(crate) fn extract_css_url(val: &str) -> Option<String> {
-    let lower = val.to_ascii_lowercase();
-    let start = lower.find("url(")?;
-    let rest = &val[start + 4..];
-    let close = rest.find(')')?;
-    let mut raw = rest[..close].trim().to_string();
-    if raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')))
-    {
-        raw = raw[1..raw.len() - 1].to_string();
-    }
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw)
-    }
-}
-
 pub(crate) fn resolve_css_url(url: &str, base: Option<&str>) -> String {
     let trimmed = url.trim();
     // `data:` URLs are already self-contained; never rewrite them.
@@ -361,26 +368,8 @@ pub(crate) fn resolve_css_url(url: &str, base: Option<&str>) -> String {
 /// after `/` in the shorthand). Other tokens (`no-repeat`, `center`, position, etc.) are ignored.
 /// Returns `None` when there's no `url(...)` (e.g. a gradient-as-mask, which is out of scope).
 pub(crate) fn parse_mask(val: &str) -> Option<MaskImage> {
-    let lower = val.to_ascii_lowercase();
-    // Find the first `url(` and its matching `)`.
-    let start = lower.find("url(")?;
-    let inner_start = start + 4;
-    let rest = &val[inner_start..];
-    let close = rest.find(')')?;
-    let mut raw = rest[..close].trim().to_string();
-    // Strip optional surrounding quotes.
-    if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
-        || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
-    {
-        raw = raw[1..raw.len() - 1].to_string();
-    }
-    let url = raw.trim().to_string();
-    if url.is_empty() {
-        return None;
-    }
-    // Size keyword: look at the tokens AFTER the `/` (CSS `position / size`), else scan the whole
-    // value for `contain`/`cover`. Default is `Stretch` (no keyword → fit-to-box).
-    let after_url = &lower[inner_start + close + 1..];
+    let (url, tail) = css_url_and_tail(val)?;
+    let after_url = tail.to_ascii_lowercase();
     let size = if after_url.contains("cover") {
         MaskSize::Cover
     } else if after_url.contains("contain") {
