@@ -654,6 +654,24 @@ mod tests {
     }
 
     #[test]
+    fn calc_size_scopes_size_and_checks_the_intrinsic_basis() {
+        let mut e = load_rendered("<div></div>", "calc-size.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const s=document.querySelector('div').style;
+            s.width='calc-size(auto, size)';
+            const initial=s.width;
+            s.width='calc-size(any, size)';
+            s.maxHeight='calc-size(auto, size)';
+            s.flexBasis='calc-size(content, size / 2)';
+            s.minWidth='calc-size(calc-size(1in, size), 20px + size * 2)';
+            return [initial,s.width,s.maxHeight,s.flexBasis,s.minWidth,
+                    CSS.supports('width','calc-size(any, 0)'),
+                    CSS.supports('width','calc-size(10px, sign(size) * size)'),
+                    CSS.supports('width','calc-size(min-content, size, 5px)')].join('|');
+        })()"#),"calc-size(auto, size)|calc-size(auto, size)||calc-size(content, 0.5 * size)|calc-size(calc-size(96px, size), 20px + (2 * size))|false|true|false");
+    }
+
+    #[test]
     fn title_inside_body_is_metadata_by_default() {
         let mut e = load_rendered(
             "<body><header><title>Page name</title></header><h1>Visible</h1></body>",

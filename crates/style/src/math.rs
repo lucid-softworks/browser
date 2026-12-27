@@ -196,6 +196,7 @@ fn stepped(strategy: &str, a: f64, b: f64) -> f64 {
     }
 }
 struct Parser<'a> {
+    allow_size: bool,
     container_width: Option<f64>,
     basis: Option<f64>,
     rest: &'a str,
@@ -271,7 +272,11 @@ impl Parser<'_> {
             return None;
         }
         let s = self.rest.trim_start();
-        let mut lhs = if let Some(inner) = s.strip_prefix("calc(").or_else(|| s.strip_prefix('(')) {
+        let mut lhs = if self.allow_size && s.starts_with("size") {
+            self.rest = &s[4..];
+            // Type-check against a length, retaining the keyword for layout.
+            Quantity::Length(1., 0.)
+        } else if let Some(inner) = s.strip_prefix("calc(").or_else(|| s.strip_prefix('(')) {
             self.rest = inner;
             let n = self.expr(0, depth + 1)?;
             // CSS closes open function blocks at the end of a declaration.
@@ -428,6 +433,7 @@ pub(crate) fn parse_with_container(
 ) -> Option<Quantity> {
     let s = s.trim().to_ascii_lowercase();
     let mut parser = Parser {
+        allow_size: false,
         container_width,
         rest: &s,
         metrics,
@@ -479,6 +485,19 @@ pub fn transform_value(input: &str) -> Option<TransformValue> {
         Quantity::Length(n, 0.) if n.is_finite() => Some(TransformValue::Pixels(n)),
         _ => None,
     }
+}
+
+/// A calc-size() argument must resolve to a length-percentage, never
+/// a bare number, even for zero. Only the second argument may use size.
+pub fn valid_size_term(s: &str, allow_size: bool) -> bool {
+    let mut parser = Parser {
+        allow_size,
+        container_width: None,
+        basis: Some(1.),
+        rest: s,
+        metrics: Metrics::default(),
+    };
+    matches!(parser.expr(0, 0), Some(Quantity::Length(..))) && parser.rest.trim().is_empty()
 }
 
 pub fn valid(s: &str) -> bool {

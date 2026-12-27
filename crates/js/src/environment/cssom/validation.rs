@@ -108,6 +108,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if name.starts_with("--") || wide(v) || substitutions(v) {
         return true;
     }
+    if v.contains("calc-size(") {
+        return super::normalize::size::serialize(name, v).is_some();
+    }
     if matches!(name, "filter" | "backdrop-filter") {
         return style::serialize_filter(value).is_some();
     }
