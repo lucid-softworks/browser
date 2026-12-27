@@ -4,8 +4,8 @@ use crate::{alpha_str, eval_with_channels, parse_rgba_ctx, rgba_str, tokenize_pa
 
 type Rgb = (u8, u8, u8);
 
-struct Relative {
-    origin: String,
+pub(crate) struct Relative {
+    pub(crate) origin: String,
     channels: [String; 3],
     alpha: Option<String>,
 }
@@ -15,6 +15,10 @@ fn parse(value: &str) -> Option<Relative> {
         .strip_prefix("rgb(")
         .or_else(|| value.strip_prefix("rgba("))?
         .strip_suffix(')')?;
+    parse_body(args)
+}
+
+pub(crate) fn parse_body(args: &str) -> Option<Relative> {
     let body = args
         .trim_start()
         .strip_prefix("from")?
@@ -54,7 +58,7 @@ fn parse(value: &str) -> Option<Relative> {
 
 // Avoid an eight-bit round trip for absolute RGB origins. In particular,
 // missing components remain missing when the channel is referenced directly.
-fn rgb_origin(value: &str) -> Option<[Option<f32>; 4]> {
+pub(crate) fn rgb_origin(value: &str) -> Option<[Option<f32>; 4]> {
     let body = value
         .strip_prefix("rgb(")
         .or_else(|| value.strip_prefix("rgba("))?
@@ -163,6 +167,17 @@ fn origin_channels(value: &str, current: Rgb, inherited: Rgb) -> Option<[Option<
 impl Relative {
     fn resolve(&self, current: Rgb, inherited: Rgb) -> Option<[Option<f32>; 4]> {
         let origin = origin_channels(&self.origin, current, inherited)?;
+        self.substitute(origin, ["r", "g", "b", "alpha"], [255., 255., 255., 1.])
+    }
+
+    /// A direct channel reference keeps the missing marker. Only arithmetic
+    /// uses numeric zero in place of an absent source component.
+    pub(crate) fn substitute(
+        &self,
+        origin: [Option<f32>; 4],
+        names: [&'static str; 4],
+        scales: [f32; 4],
+    ) -> Option<[Option<f32>; 4]> {
         let values = origin.map(Option::unwrap_or_default);
         let mut out = [None; 4];
         for (i, slot) in out.iter_mut().enumerate() {
@@ -172,15 +187,19 @@ impl Relative {
                 self.alpha.as_deref().unwrap_or("alpha")
             };
             if token == "none"
-                || ["r", "g", "b", "alpha"]
+                || names
                     .iter()
                     .zip(origin)
                     .any(|(&name, value)| token == name && value.is_none())
             {
                 continue;
             }
-            let scale = if i == 3 { 1. } else { 255. };
-            let v = eval_with_channels(token, &values, scale)?;
+            let v = if names[0] == "h" && i == 0 && !token.ends_with('%') {
+                crate::parse_number(token)
+                    .or_else(|| eval_with_channels(token, &values, names, scales[i]))?
+            } else {
+                eval_with_channels(token, &values, names, scales[i])?
+            };
             *slot = Some(if i == 3 { v.clamp(0., 1.) } else { v });
         }
         Some(out)

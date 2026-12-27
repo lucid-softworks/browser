@@ -13,12 +13,18 @@ struct Hsl {
 
 impl Hsl {
     fn from_rgb(c: Rgba) -> Self {
-        let [r, g, b] = [c.r, c.g, c.b].map(|v| v as f32 / 255.);
+        Self::from_srgb(
+            [c.r, c.g, c.b].map(|v| v as f32 / 255.),
+            Some(c.a as f32 / 255.),
+        )
+    }
+
+    fn from_srgb([r, g, b]: [f32; 3], alpha: Option<f32>) -> Self {
         let max = r.max(g).max(b);
         let min = r.min(g).min(b);
         let d = max - min;
         let l = (max + min) * 0.5;
-        let h = (d != 0.).then(|| {
+        let mut h = (d > 0.000001).then(|| {
             let sector = if r == max {
                 (g - b) / d
             } else if g == max {
@@ -28,16 +34,20 @@ impl Hsl {
             };
             (60. * sector).rem_euclid(360.)
         });
-        let s = if d == 0. {
+        let mut s = if h.is_none() || l == 0. || l == 1. {
             0.
         } else {
             d / (1. - (2. * l - 1.).abs())
         };
+        if s < 0. {
+            s = -s;
+            h = h.map(|h| (h + 180.).rem_euclid(360.));
+        }
         Self {
             h,
             s: Some(s),
             l: Some(l),
-            a: Some(c.a as f32 / 255.),
+            a: alpha,
         }
     }
     fn rgb(self) -> [f32; 3] {
@@ -63,8 +73,17 @@ impl Hsl {
             Some(a) => format!(" / {}", num(a)),
         };
         if self.h.is_none() || self.s.is_none() || self.l.is_none() || self.a.is_none() {
-            let percent =
-                |v: Option<f32>| v.map_or_else(|| "none".into(), |p| format!("{}%", num(p * 100.)));
+            // Express the fraction as percentage points with enough guard
+            // digits to round-trip even very large out-of-gamut saturations.
+            let percent = |v: Option<f32>| {
+                v.map_or_else(
+                    || "none".into(),
+                    |p| {
+                        let points = format!("{:.3}", p * 100.);
+                        format!("{}%", points.trim_end_matches('0').trim_end_matches('.'))
+                    },
+                )
+            };
             let h = self.h.map_or_else(|| "none".into(), num);
             return format!("hsl({h} {} {}{alpha})", percent(self.s), percent(self.l));
         }
@@ -106,7 +125,13 @@ fn parse_hsl(body: &str) -> Option<Hsl> {
     };
     Some(Hsl {
         h: component(h, parse_number)?.map(|h| h.rem_euclid(360.)),
-        s: channel(s)?,
+        s: if body.contains("none") {
+            component(s, |v| {
+                Some(v.strip_suffix('%').unwrap_or(v).parse::<f32>().ok()? / 100.)
+            })?
+        } else {
+            channel(s)?
+        },
         l: channel(l)?,
         a,
     })
@@ -119,29 +144,44 @@ struct Stop {
     calculation: Option<String>,
 }
 
-// Convert CIE Lab/LCH (D50) and Display P3 stops to the renderer's sRGB
-// gamut before using the same RGB-to-HSL conversion as ordinary color stops.
+// Conversion precedes interpolation. Fill absent channels with zero only
+// for the conversion itself, then restore missing analogous channels.
 fn wide_stop(value: &str) -> Option<(Hsl, String)> {
     let (space, body) = value.strip_suffix(')')?.split_once('(')?;
     let parts = body.split_ascii_whitespace().collect::<Vec<_>>();
-    let (rgb, text) = match parts.as_slice() {
+    match parts.as_slice() {
         [l, a, b] if matches!(space, "lab" | "lch" | "oklab" | "oklch") => {
             let ok = space.starts_with("ok");
             let max = if ok { 1. } else { 100. };
-            let light = parse_percent(l)
-                .map(|v| v * max / 100.)
-                .or_else(|| l.parse().ok())?
-                .clamp(0., max);
-            let text = format!("{space}({} {a} {b})", num(light));
-            let x = a.parse::<f32>().ok()?;
-            let y = parse_number(b)?;
-            let (a, b) = if space.ends_with("lch") {
+            let polar = space.ends_with("lch");
+            let missing_l = *l == "none";
+            let missing_a = *a == "none";
+            let missing_b = *b == "none";
+            let light = if missing_l {
+                0.
+            } else {
+                parse_percent(l)
+                    .map(|v| v * max / 100.)
+                    .or_else(|| l.parse().ok())?
+                    .clamp(0., max)
+            };
+            let text = format!(
+                "{space}({} {a} {b})",
+                if missing_l { "none".into() } else { num(light) }
+            );
+            let x = if missing_a {
+                0.
+            } else {
+                a.parse::<f32>().ok()?
+            };
+            let y = if missing_b { 0. } else { parse_number(b)? };
+            let (a, b) = if polar {
                 (x * y.to_radians().cos(), x * y.to_radians().sin())
             } else {
                 (x, y)
             };
             let color = if ok {
-                oklab_to_srgb(light, a, b)
+                oklab_to_linear(light, a, b)
             } else {
                 let inv = |v: f32| {
                     if v > 6. / 29. {
@@ -152,42 +192,60 @@ fn wide_stop(value: &str) -> Option<(Hsl, String)> {
                 };
                 let f = (light + 16.) / 116.;
                 let (x, y, z) = (
-                    0.96422 * inv(f + a / 500.),
+                    (0.3457 / 0.3585) * inv(f + a / 500.),
                     inv(f),
-                    0.82521 * inv(f - b / 200.),
+                    (0.2958 / 0.3585) * inv(f - b / 200.),
                 );
                 // D50 XYZ to linear sRGB, including chromatic adaptation.
-                (
-                    srgb_encode(3.133856 * x - 1.616867 * y - 0.490615 * z),
-                    srgb_encode(-0.978768 * x + 1.916142 * y + 0.033454 * z),
-                    srgb_encode(0.071945 * x - 0.228991 * y + 1.405243 * z),
-                )
+                [
+                    3.134_135_7 * x - 1.617_386 * y - 0.490_662_22 * z,
+                    -0.978_795_47 * x + 1.916_254_4 * y + 0.033_442_88 * z,
+                    0.071_955_39 * x - 0.228_976_76 * y + 1.405_386 * z,
+                ]
             };
-            (color, text)
+            let mut c = Hsl::from_srgb(color.map(srgb_transfer), Some(1.));
+            if missing_l {
+                c.l = None;
+            }
+            if missing_a && (polar || missing_b) {
+                c.s = None;
+            }
+            if (polar && missing_b) || (a == 0. && b == 0.) {
+                c.h = None;
+            }
+            Some((c, text))
         }
-        ["display-p3", r, g, b] if space == "color" => {
-            let decode = |v: &str| {
-                let n = parse_percent_or_unit(v)?;
-                Some(if n <= 0.04045 {
-                    n / 12.92
-                } else {
-                    ((n + 0.055) / 1.055).powf(2.4)
-                })
-            };
-            let (r, g, b) = (decode(r)?, decode(g)?, decode(b)?);
-            (
-                (
-                    srgb_encode(1.22494 * r - 0.22494 * g),
-                    srgb_encode(-0.042057 * r + 1.042057 * g),
-                    srgb_encode(-0.019638 * r - 0.078636 * g + 1.098274 * b),
-                ),
-                value.into(),
-            )
+        [profile @ ("display-p3" | "srgb"), r, g, b] if space == "color" => {
+            let channels = [
+                component(r, parse_percent_or_unit)?,
+                component(g, parse_percent_or_unit)?,
+                component(b, parse_percent_or_unit)?,
+            ];
+            let mut rgb = channels.map(Option::unwrap_or_default);
+            if *profile == "display-p3" {
+                let [r, g, b] = rgb.map(|n| {
+                    if n <= 0.04045 {
+                        n / 12.92
+                    } else {
+                        ((n + 0.055) / 1.055).powf(2.4)
+                    }
+                });
+                rgb = [
+                    1.22494 * r - 0.22494 * g,
+                    -0.042057 * r + 1.042057 * g,
+                    -0.019638 * r - 0.078636 * g + 1.098274 * b,
+                ]
+                .map(srgb_transfer);
+            }
+            let mut c = Hsl::from_srgb(rgb, Some(1.));
+            if channels.iter().all(Option::is_none) {
+                c.s = None;
+                c.l = None;
+            }
+            Some((c, value.into()))
         }
-        _ => return None,
-    };
-    let (r, g, b) = rgb;
-    Some((Hsl::from_rgb(Rgba { r, g, b, a: 255 }), text))
+        _ => None,
+    }
 }
 
 fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
@@ -212,13 +270,31 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
         }
         _ => return None,
     };
-    let (color, text) = if let Some(body) = value
+    let (color, text) = if let Some([r, g, b, a]) = crate::relative_rgb::rgb_origin(value) {
+        let channels = [r, g, b];
+        let mut c = Hsl::from_srgb(channels.map(|v| v.unwrap_or_default() / 255.), a);
+        if channels.iter().all(Option::is_none) {
+            c.s = None;
+            c.l = None;
+        }
+        let paint = c.paint();
+        let text = if channels.iter().any(Option::is_none) || a.is_none() {
+            value.into()
+        } else {
+            rgba_str((paint.r, paint.g, paint.b), paint.a)
+        };
+        (c, text)
+    } else if let Some(body) = value
         .strip_prefix("hsl(")
         .or_else(|| value.strip_prefix("hsla("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        let c = parse_hsl(body)?;
-        (c, c.serialize(false))
+        if body.trim_start().starts_with("from ") {
+            (relative_hsl(body, current, depth + 1)?, value.into())
+        } else {
+            let c = parse_hsl(body)?;
+            (c, c.serialize(false))
+        }
     } else if let Some(body) = value.strip_prefix("hwb(").and_then(|v| v.strip_suffix(')')) {
         // HWB uses the same hue and alpha syntax. In the achromatic
         // region, the sum of whiteness and blackness normalizes to one.
@@ -300,7 +376,7 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Hsl, String)> {
         ["in", "hsl", mode @ ("shorter" | "longer" | "increasing" | "decreasing"), "hue"] => *mode,
         _ => return None,
     };
-    if inputs.len() < 2 {
+    if inputs.is_empty() {
         return None;
     }
     let stops = inputs
@@ -380,13 +456,39 @@ pub fn serialize_color_mix(value: &str) -> Option<String> {
     mix(&value.trim().to_ascii_lowercase(), (0, 0, 0), 0).map(|(_, s)| s)
 }
 
+fn relative_hsl(body: &str, current: Rgb, depth: usize) -> Option<Hsl> {
+    if depth >= 16 {
+        return None;
+    }
+    let parsed = crate::relative_rgb::parse_body(body)?;
+    let origin = stop(&parsed.origin, current, depth)?.color;
+    let channels = [
+        origin.h,
+        origin.s.map(|n| n * 100.),
+        origin.l.map(|n| n * 100.),
+        origin.a,
+    ];
+    let [h, s, l, a] =
+        parsed.substitute(channels, ["h", "s", "l", "alpha"], [360., 100., 100., 1.])?;
+    Some(Hsl {
+        h: h.map(|n| n.rem_euclid(360.)),
+        s: s.map(|n| n / 100.),
+        l: l.map(|n| n / 100.),
+        a,
+    })
+}
+
 pub(crate) fn compute(value: &str, current: Rgb) -> Option<(Rgba, String)> {
     if let Some(body) = value
         .strip_prefix("hsl(")
         .and_then(|s| s.strip_suffix(')'))
-        .filter(|s| s.contains("none"))
+        .filter(|s| s.trim_start().starts_with("from ") || s.contains("none"))
     {
-        let c = parse_hsl(body)?;
+        let c = if body.trim_start().starts_with("from ") {
+            relative_hsl(body, current, 0)?
+        } else {
+            parse_hsl(body)?
+        };
         return Some((c.paint(), c.serialize(true)));
     }
     let (c, _) = mix(value, current, 0)?;

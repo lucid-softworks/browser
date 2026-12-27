@@ -2327,6 +2327,35 @@ mod tests {
     }
 
     #[test]
+    fn relative_hsl_distinguishes_missing_channels_from_zero_and_arithmetic() {
+        let doc = html::parse(
+            r#"<body><script>
+        for(const v of [
+            "hsl(from hsl(none 50% 50%) h s l)",
+            "hsl(from hsl(0 50% 50%) h s l)",
+            "hsl(from hsl(none 50% 50%) calc(h + 120) s l)",
+            "hsl(from hsl(120 none 40% / none) h s l)",
+            "hsl(from hsl(120 30% none) h l s / 50%)"
+        ]) {
+            document.body.style.color=v;
+            console.log(getComputedStyle(document.body).color);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "hsl(none 50% 50%)",
+                "color(srgb 0.75 0.25 0.25)",
+                "color(srgb 0.25 0.75 0.25)",
+                "hsl(120 none 40% / none)",
+                "hsl(120 none 30% / 0.5)"
+            ]
+        );
+    }
+
+    #[test]
     fn color_scheme_dynamic_toggle_updates_canvas() {
         // `light dark` page: toggling the OS appearance re-resolves the used scheme on next render.
         let html = "<html style=\"color-scheme: light dark\"><body>hi</body></html>";

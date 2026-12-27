@@ -87,11 +87,16 @@ fn eval_math(
 
 /// Color math uses channel values in the origin's numeric scale and resolves
 /// percentages against 255 for RGB or 1 for alpha, never against the viewport.
-pub(crate) fn eval_with_channels(value: &str, channels: &[f32; 4], basis: f32) -> Option<f32> {
+pub(crate) fn eval_with_channels(
+    value: &str,
+    channels: &[f32; 4],
+    names: [&'static str; 4],
+    basis: f32,
+) -> Option<f32> {
     let chars: Vec<char> = value.chars().collect();
     evaluate(&mut MathParser {
         chars: &chars,
-        channels: Some(channels),
+        channels: Some((channels, names)),
         percentage_basis: Some(basis),
         ..Default::default()
     })
@@ -130,7 +135,7 @@ fn evaluate(p: &mut MathParser<'_>) -> Option<f32> {
 /// resolved to px (or a unitless number for bare numbers / multipliers).
 #[derive(Default)]
 pub(crate) struct MathParser<'a> {
-    channels: Option<&'a [f32; 4]>,
+    channels: Option<(&'a [f32; 4], [&'static str; 4])>,
     percentage_basis: Option<f32>,
     chars: &'a [char],
     pos: usize,
@@ -236,14 +241,8 @@ impl<'a> MathParser<'a> {
         let name: String = self.chars[name_start..self.pos].iter().collect();
         self.skip_ws();
         if self.peek() != Some('(') {
-            let channels = self.channels?;
-            let channel = match name.as_str() {
-                "r" => 0,
-                "g" => 1,
-                "b" => 2,
-                "alpha" => 3,
-                _ => return None,
-            };
+            let (channels, names) = self.channels?;
+            let channel = names.iter().position(|&keyword| keyword == name)?;
             return Some(channels[channel]);
         }
         self.pos += 1; // consume '('
