@@ -2254,6 +2254,42 @@ mod tests {
     }
 
     #[test]
+    fn hsl_color_mix_preserves_precision_weights_and_hue_direction() {
+        let doc = html::parse(
+            r#"<body><script>
+            const el = document.body;
+            function mix(value) {
+                console.log(CSS.supports('color',value));
+                el.style.color = value;
+                console.log(getComputedStyle(el).color);
+            }
+            mix("color-mix(in hsl, hsl(120deg 10% 20%), hsl(30deg 30% 40%))");
+            mix("color-mix(in hsl, 25% red, blue)");
+            console.log(el.style.color);
+            mix("color-mix(in hsl, hsl(350 100% 50%), hsl(10 100% 50%))");
+            mix("color-mix(in hsl longer hue, hsl(350 100% 50%), hsl(10 100% 50%))");
+            console.log(CSS.supports("color","color-mix(in hsl, red 105%, blue)"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true",
+                "color(srgb 0.33 0.36 0.24)",
+                "true",
+                "color(srgb 0.5 0 1)",
+                "color-mix(in hsl, red 25%, blue 75%)",
+                "true",
+                "color(srgb 1 0 0)",
+                "true",
+                "color(srgb 0 1 1)",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn color_scheme_light_dark_follows_os() {
         // `light dark` (both supported) → follow the OS appearance.
         let html = "<html style=\"color-scheme: light dark\"><body>hi</body></html>";

@@ -34,7 +34,8 @@ fn dimension(v: &str) -> bool {
         })
 }
 fn color(v: &str) -> bool {
-    NAMED_COLORS_OK.contains(&v)
+    (v.starts_with("color-mix(") && style::serialize_color_mix(v).is_some())
+        || NAMED_COLORS_OK.contains(&v)
         || matches!(v, "transparent" | "currentcolor" | "inherit")
         || v.strip_prefix('#').is_some_and(|x| {
             matches!(x.len(), 3 | 4 | 6 | 8) && x.bytes().all(|b| b.is_ascii_hexdigit())
