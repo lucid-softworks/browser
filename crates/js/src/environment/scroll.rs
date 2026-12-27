@@ -292,6 +292,16 @@ fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
     ctx.member_set(&r, "toJSON", f)?;
     Ok(if list { ctx.make_array(vec![r]) } else { r })
 }
+/// Origin of an element's padding box in viewport coordinates.
+pub(crate) fn padding_edge(ctx: &mut Ctx, el: &Value, vertical: bool) -> Js<f64> {
+    let bounds = rect(ctx, el.clone(), "getBoundingClientRect", &[])?;
+    let (edge, border) = if vertical {
+        ("top", "clientTop")
+    } else {
+        ("left", "clientLeft")
+    };
+    Ok(metric(ctx, &bounds, edge) + metric(ctx, el, border))
+}
 /// Read the first client rectangle without invoking a page-provided method.
 pub(crate) fn webdriver_first_rect(ctx: &mut Ctx, handle: usize) -> Js<Option<layout::Rect>> {
     let handles = global(ctx, "__wd_elements")?;

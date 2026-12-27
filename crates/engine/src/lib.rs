@@ -1514,6 +1514,32 @@ mod tests {
     }
 
     #[test]
+    fn pointer_coordinates_follow_scroll_and_dispatch_target_padding() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:600px">
+            <div id="box" style="position:absolute;left:20px;top:100px;border:2px solid;width:80px;height:90px"></div></body>"#,
+            "pointer-offsets.html",
+            300,
+            200,
+        );
+        e.scroll_by(60.);
+        e.render();
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const ev = new PointerEvent('pointermove', {clientX:25.125,clientY:50.75});
+            const values = [ev.pageX, ev.pageY, ev.offsetY];
+            box.onpointermove = e => values.push(e.offsetX, e.offsetY);
+            box.dispatchEvent(ev);
+            values.push(ev.offsetX,ev.offsetY);
+            values.join('|')
+        "#
+            ),
+            "25.125|110.75|110.75|3.125|8.75|25.125|110.75"
+        );
+    }
+
+    #[test]
     fn viewport_scroll_updates_script_geometry_on_cached_paints() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0"><div style="height:400px"></div>

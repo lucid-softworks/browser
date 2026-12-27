@@ -259,6 +259,13 @@ pub(super) fn members(ctx: &mut Ctx, obj: &Value, name: &str, init: &Value, bag:
         if matches!(key, "view" | "relatedTarget") && !matches!(v, Null) && v.as_obj().is_none() {
             return Err(ctx.make_error("TypeError", "Event target must be an object or null"));
         }
+        if matches!(key, "screenX" | "screenY" | "clientX" | "clientY") {
+            let coordinate = ctx.coerce_number(&v)?;
+            if !coordinate.is_finite() {
+                return Err(ctx.make_error("TypeError", "Mouse coordinates must be finite"));
+            }
+            v = Num(coordinate);
+        }
         if key == "request" && !v.boolean_value(ctx) {
             return Err(ctx.make_error("TypeError", "FetchEvent requires a request"));
         }
@@ -422,6 +429,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 "returnValue",
                 "cancelBubble",
             ],
+            "MouseEvent" => &["pageX", "pageY", "offsetX", "offsetY", "x", "y"],
             "CookieChangeEvent" | "ExtendableCookieChangeEvent" => &["changed", "deleted"],
             _ => &[],
         };

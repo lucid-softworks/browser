@@ -156,6 +156,31 @@ fn get(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
         "cancelBubble" => Bool(e.stop.get()),
         "isTrusted" => Bool(e.trusted.get()),
         "timeStamp" => Num(e.timestamp),
+        "pageX" | "pageY" | "offsetX" | "offsetY" | "x" | "y" => {
+            let vertical = key.ends_with('Y') || key == "y";
+            let client = ctx.member_get(&obj, if vertical { "clientY" } else { "clientX" })?;
+            let value = ctx.coerce_number(&client)?;
+            if matches!(key, "x" | "y") {
+                return Ok(Num(value));
+            }
+            // During dispatch offset coordinates use the target's padding
+            // edge. Outside dispatch they follow the page coordinates.
+            if key.starts_with("offset") && e.dispatching.get() {
+                let bag = e.storage(ctx)?;
+                let target = ctx.member_get(&bag, "target")?;
+                if field(ctx, &target, "__node")?.as_num_opt().is_some() {
+                    let edge = environment::scroll::padding_edge(ctx, &target, vertical)?;
+                    return Ok(Num(value - edge));
+                }
+            }
+            // The viewport currently scrolls only on the vertical axis.
+            let scroll = if vertical {
+                f64::from(host_state(ctx).viewport_scroll_y.get())
+            } else {
+                0.
+            };
+            Num(value + scroll)
+        }
         "eventPhase" => Num(e.phase.get().into()),
         _ => {
             let bag = e.storage(ctx)?;
