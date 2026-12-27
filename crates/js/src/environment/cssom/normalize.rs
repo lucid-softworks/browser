@@ -101,6 +101,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
         }
         "font-family" => style::serialize_font_family(v).unwrap_or_default(),
         "content" | "quotes" => strings(&s),
+        "shape-outside" => style::shape_outside(&s, None).unwrap_or(s),
         "font" => s.split('/').map(str::trim).collect::<Vec<_>>().join(" / "),
         "flex-grow" | "flex-shrink" => {
             if let Some(n) = number(&s) {

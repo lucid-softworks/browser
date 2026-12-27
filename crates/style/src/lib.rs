@@ -21,6 +21,7 @@ mod queries;
 mod relative_rgb;
 mod selector;
 mod serialize;
+mod shapes;
 mod values;
 mod variables;
 
@@ -34,6 +35,7 @@ pub use lengths::*;
 pub use relative_rgb::serialize_relative_rgb;
 pub use selector::*;
 pub use serialize::*;
+pub use shapes::{set_font_unit_resolver, shape_outside};
 pub use values::*;
 
 pub(crate) use colors::*;

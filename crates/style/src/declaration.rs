@@ -2207,6 +2207,19 @@ pub(crate) fn apply_declaration(
             "inline-end" => style.clear = Clear::Right,
             _ => {}
         },
+        "shape-outside" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "initial" | "unset" | "none" => "none".to_string(),
+                "inherit" => parent.get_property(prop),
+                v => {
+                    let Some(value) = shape_outside(v, Some(style)) else {
+                        return;
+                    };
+                    value
+                }
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
         "object-position" => {
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "initial" | "unset" => "50% 50%".to_owned(),

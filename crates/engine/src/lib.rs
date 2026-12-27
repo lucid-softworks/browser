@@ -426,6 +426,22 @@ mod tests {
         assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
         assert!(e.font_faces.contains_key("testface"));
         e.render();
+        let shape = e.console_eval(
+            "label.style.shapeOutside='circle(at 1ch 1ex)';getComputedStyle(label).shapeOutside",
+        );
+        let face = &e.font_faces["testface"];
+        let fonts = Fonts {
+            system: face,
+            faces: &e.font_faces,
+        };
+        assert_eq!(
+            shape,
+            format!(
+                "circle(at {} {})",
+                style::serialize_px(face.advance('0', 20.)),
+                style::serialize_px(fonts.x_height(Some("TestFace"), 700., face, 20.))
+            )
+        );
         let forced = e.console_eval(
             "label.textContent='Privacy settings and controls';label.getBoundingClientRect().width",
         );
@@ -3412,6 +3428,29 @@ mod tests {
         ].map(t=>+MediaSource.isTypeSupported(t)).join('')"#
             ),
             "111000001100"
+        );
+    }
+
+    #[test]
+    fn shape_positions_supply_only_the_missing_axis() {
+        let doc = html::parse(
+            r#"<body><script>
+        const el=document.body;
+        for(const value of ['circle(at 1in)', 'ellipse(at 2em 30%)', 'ellipse(at bottom)', 'circle(at bottom 20% right 1pc)']) {
+            el.style.shapeOutside=value;
+            console.log(el.style.shapeOutside,getComputedStyle(el).shapeOutside);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "circle(at 1in center) circle(at 96px 50%)",
+                "ellipse(at 2em 30%) ellipse(at 32px 30%)",
+                "ellipse(at center bottom) ellipse(at 50% 100%)",
+                "circle(at right 1pc bottom 20%) circle(at calc(100% - 16px) 80%)",
+            ]
         );
     }
 
