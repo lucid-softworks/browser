@@ -55,12 +55,10 @@ struct Session {
     order: Vec<String>,
     /// Next window-handle ordinal.
     next_window: u64,
+    timeouts: Timeouts,
     /// Live child realm generations, outermost first. An empty path selects the window.
     frames: Vec<u64>,
     closed_window: bool,
-
-    /// Script timeout in ms, from `Set Timeouts` (default 30s, per the WebDriver default).
-    script_timeout_ms: u64,
     bidi: Option<bidi::Endpoint>,
 }
 
@@ -238,6 +236,7 @@ struct Sessions {
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// A WebDriver protocol error: maps to an HTTP status + a JSON error body.
+#[derive(Debug)]
 struct WdError {
     status: u16,
     code: &'static str,
@@ -500,8 +499,8 @@ fn dispatch(method: &str, path: &str, body: &str, sessions: &Mutex<Sessions>) ->
         ("POST", ["session", id, "execute", "sync"]) => execute_sync(id, body, sessions),
         ("POST", ["session", id, "execute", "async"]) => execute_async(id, body, sessions),
 
-        ("POST", ["session", id, "element"]) => find_element(id, body, sessions),
-        ("POST", ["session", id, "elements"]) => find_elements(id, body, sessions),
+        ("POST", ["session", id, "element"]) => find_elements(id, body, sessions, false),
+        ("POST", ["session", id, "elements"]) => find_elements(id, body, sessions, true),
         ("GET", ["session", id, "element", eid, "text"]) => element_text(id, eid, sessions),
         ("GET", ["session", id, "element", eid, "attribute", name]) => {
             element_attribute(id, eid, name, sessions)
@@ -619,14 +618,14 @@ fn with_session<T>(
         .map
         .get_mut(id)
         .ok_or_else(|| WdError::invalid_session(id))?;
-    settle_navigation(session);
-    let result = f(session);
-    settle_navigation(session);
-    result
+    settle_navigation(session)?;
+    let result = f(session)?;
+    settle_navigation(session)?;
+    Ok(result)
 }
 
 /// Complete page-requested navigations after event handlers return, preserving driver history.
-fn settle_navigation(session: &mut Session) {
+fn settle_navigation(session: &mut Session) -> Result<(), WdError> {
     // Bound script redirect chains; each document also has its own execution deadline.
     for _ in 0..5 {
         for (url, replace) in session.engine.take_history_changes() {
@@ -638,9 +637,10 @@ fn settle_navigation(session: &mut Session) {
         let same_document = engine::Engine::is_fragment_navigation(&session.url, &url);
         session.record_navigation(url.clone(), replace);
         if !same_document {
-            load_and_wait(session, &url, Duration::from_secs(8));
+            load_and_wait(session, &url)?;
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -657,9 +657,13 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         .and_then(|c| c.as_array())
         .and_then(|a| a.first());
 
-    // Look for a requested window size under a few common capability shapes.
+    // Read the requested window size and initial timeouts.
     let (mut width, mut height) = (800u32, 600u32);
+    let mut timeouts = Timeouts::default();
     for src in [always, first].into_iter().flatten() {
+        if let Some(value) = src.get("timeouts") {
+            timeouts = timeouts.updated(value)?;
+        }
         if let Some(w) = window_size_from_caps(src) {
             width = w.0;
             height = w.1;
@@ -695,10 +699,9 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         parked: HashMap::new(),
         order: vec![handle],
         next_window: 1,
+        timeouts,
         frames: Vec::new(),
         closed_window: false,
-
-        script_timeout_ms: 30_000,
         bidi,
     };
     let mut returned_caps = vec![
@@ -708,6 +711,7 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
             Json::Str(browser_identity::VERSION.to_string()),
         ),
         ("platformName", Json::Str(std::env::consts::OS.to_string())),
+        ("timeouts", timeouts.json()),
         (
             "acceptInsecureCerts",
             Json::Bool(
@@ -897,19 +901,24 @@ fn navigate(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
     with_session(id, sessions, |s| {
         s.record_navigation(url.clone(), false);
-        load_and_wait(s, &url, Duration::from_secs(8));
+        load_and_wait(s, &url)?;
         Ok(Json::Null)
     })
 }
 
 /// Load a top-level document and wait for its initial event-loop work to settle.
-fn load_and_wait(session: &mut Session, url: &str, timeout: Duration) {
+fn load_and_wait(session: &mut Session, url: &str) -> Result<(), WdError> {
     session.frames.clear();
+    let start = Instant::now();
+    let timeout = session.timeouts.page_load.unwrap_or(Duration::MAX);
+    let deadline = session
+        .timeouts
+        .page_load
+        .and_then(|t| start.checked_add(t));
     session
         .engine
         .track_history(session.history_index, session.history.len());
-    session.engine.load_url(url);
-    let start = Instant::now();
+    session.engine.load_url_until(url, deadline);
     while start.elapsed() < timeout && !session.engine.script_execution_stopped() {
         for _ in 0..5 {
             session.engine.tick();
@@ -920,12 +929,17 @@ fn load_and_wait(session: &mut Session, url: &str, timeout: Duration) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    settle_initial_content(&mut session.engine, start, timeout);
+
     // HTTP redirects belong to the current history entry, rather than adding another entry.
     if let Some(url) = session.engine.current_url() {
         session.url = url.to_owned();
         session.history[session.history_index] = session.url.clone();
     }
+    if start.elapsed() >= timeout {
+        return Err(WdError::new(500, "timeout", "Page load timed out"));
+    }
+    settle_initial_content(&mut session.engine, start, timeout);
+    Ok(())
 }
 
 fn settle_initial_content(engine: &mut engine::Engine, start: Instant, timeout: Duration) {
@@ -953,7 +967,7 @@ fn traverse_history(id: &str, delta: isize, sessions: &Mutex<Sessions>) -> WdRes
         let url = s.history[next].clone();
         s.url = url.clone();
         if !s.engine.traverse_history_entry(&url, delta) {
-            load_and_wait(s, &url, Duration::from_secs(8));
+            load_and_wait(s, &url)?;
         }
         Ok(Json::Null)
     })
@@ -988,7 +1002,7 @@ fn get_source(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
 fn refresh(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
     with_session(id, sessions, |s| {
         let url = s.url.clone();
-        load_and_wait(s, &url, Duration::from_secs(20));
+        load_and_wait(s, &url)?;
         Ok(Json::Null)
     })
 }
@@ -1099,7 +1113,14 @@ fn execute_sync(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         let wrapped = format!(
             "{SERIALIZE_PREAMBLE}\n(function(){{ try {{ var __r = (function(){{ {script} \n}}).apply(null, {args_js}); return window.__wd_serialize(__r); }} catch(e) {{ return '__WD_ERR__' + (e && e.message ? e.message : String(e)); }} }})()"
         );
+        let start = Instant::now();
         let raw = s.eval(&wrapped)?;
+        if s.timeouts
+            .script
+            .is_some_and(|limit| start.elapsed() >= limit)
+        {
+            return Err(WdError::script_timeout());
+        }
         // A synchronous script's return value is captured above, but it may have queued tasks that a
         // live event loop would then run — most importantly `window.postMessage`, which delivers on a
         // task. WPT's testdriver delivers action/test-completion results by having wptrunner
@@ -1139,22 +1160,24 @@ window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_e
 }})();
 "#
         );
+        let start = Instant::now();
         let _ = s.eval(&setup)?;
 
         // Tick the event loop until the callback fires or we hit the session's script timeout.
-        let timeout = Duration::from_millis(s.script_timeout_ms);
-        let start = Instant::now();
         loop {
             // A stopped script context cannot run the callback. Waiting out the
             // WebDriver timeout here also blocks other commands on the session.
             if s.engine.script_execution_stopped() {
                 return Err(WdError::script_timeout());
             }
+            if s.timeouts
+                .script
+                .is_some_and(|limit| start.elapsed() >= limit)
+            {
+                return Err(WdError::script_timeout());
+            }
             if s.eval("window.__wd_async_done || 0")? == "1" {
                 break;
-            }
-            if start.elapsed() > timeout {
-                return Err(WdError::script_timeout());
             }
             for _ in 0..5 {
                 s.engine.tick();
@@ -1207,7 +1230,7 @@ fn js_string(s: &str) -> String {
     Json::Str(s.to_string()).to_string()
 }
 
-fn find_element(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
+fn find_elements(id: &str, body: &str, sessions: &Mutex<Sessions>, all: bool) -> WdResult {
     let parsed = parse(body).unwrap_or(Json::Null);
     let using = parsed
         .get("using")
@@ -1218,36 +1241,28 @@ fn find_element(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         .and_then(|v| v.as_str())
         .ok_or_else(|| WdError::invalid_argument("missing value"))?;
 
-    let find_expr = element_find_expr(using, value, false)?;
+    let find_expr = element_find_expr(using, value, all)?;
     with_session(id, sessions, |s| {
-        let raw = s.eval(&find_expr)?;
-        let v = parse(&raw)
-            .ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))?;
-        if v == Json::Null {
-            return Err(WdError::no_such_element());
+        let start = Instant::now();
+        let timeout = s.timeouts.implicit.unwrap_or(Duration::MAX);
+        loop {
+            let raw = s.eval(&find_expr)?;
+            let result = parse(&raw)
+                .ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))?;
+            if result != Json::Null && !result.as_array().is_some_and(Vec::is_empty) {
+                return s.output(result);
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() || s.engine.script_execution_stopped() {
+                return if all {
+                    Ok(result)
+                } else {
+                    Err(WdError::no_such_element())
+                };
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            s.engine.tick();
         }
-        s.output(v)
-    })
-}
-
-fn find_elements(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let parsed = parse(body).unwrap_or(Json::Null);
-    let using = parsed
-        .get("using")
-        .and_then(|v| v.as_str())
-        .unwrap_or("css selector");
-    let value = parsed
-        .get("value")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| WdError::invalid_argument("missing value"))?;
-
-    let find_expr = element_find_expr(using, value, true)?;
-    with_session(id, sessions, |s| {
-        let raw = s.eval(&find_expr)?;
-        s.output(
-            parse(&raw)
-                .ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))?,
-        )
     })
 }
 
@@ -1757,30 +1772,200 @@ fn close_window(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
 // Timeouts
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct Timeouts {
+    script: Option<Duration>,
+    page_load: Option<Duration>,
+    implicit: Option<Duration>,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            script: Some(Duration::from_secs(30)),
+            page_load: Some(Duration::from_secs(300)),
+            implicit: Some(Duration::ZERO),
+        }
+    }
+}
+
+impl Timeouts {
+    // Validate into a copy so a later invalid field cannot partially update the session.
+    fn updated(mut self, input: &Json) -> Result<Self, WdError> {
+        let fields = input
+            .as_object()
+            .ok_or_else(|| WdError::invalid_argument("expected a timeouts object"))?;
+        for (key, value) in fields {
+            let timeout = match key.as_str() {
+                "script" => &mut self.script,
+                "pageLoad" => &mut self.page_load,
+                "implicit" => &mut self.implicit,
+                _ => continue,
+            };
+            *timeout = match value {
+                Json::Null => None,
+                Json::Num(n) if (0.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0 => {
+                    Some(Duration::from_millis(*n as u64))
+                }
+                _ => return Err(WdError::invalid_argument(format!("invalid {key} timeout"))),
+            };
+        }
+        Ok(self)
+    }
+
+    fn json(self) -> Json {
+        let millis = |timeout: Option<Duration>| {
+            timeout.map_or(Json::Null, |d| Json::Num(d.as_millis() as f64))
+        };
+        obj(vec![
+            ("script", millis(self.script)),
+            ("pageLoad", millis(self.page_load)),
+            ("implicit", millis(self.implicit)),
+        ])
+    }
+}
+
 fn set_timeouts(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
     let parsed = parse(body).unwrap_or(Json::Null);
     with_session(id, sessions, |s| {
-        // `null` script timeout means "no timeout"; represent that as a large value.
-        if let Some(script) = parsed.get("script") {
-            s.script_timeout_ms = script.as_f64().map(|v| v as u64).unwrap_or(u64::MAX);
-        }
+        s.timeouts = s.timeouts.updated(&parsed)?;
         Ok(Json::Null)
     })
 }
 
 fn get_timeouts(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    with_session(id, sessions, |s| {
-        Ok(obj(vec![
-            ("script", Json::Num(s.script_timeout_ms as f64)),
-            ("pageLoad", Json::Num(300_000.0)),
-            ("implicit", Json::Num(0.0)),
-        ]))
-    })
+    with_session(id, sessions, |s| Ok(s.timeouts.json()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn create_session(sessions: &Mutex<Sessions>, body: &str) -> String {
+        new_session(body, sessions)
+            .unwrap()
+            .get("sessionId")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn session_timeouts_validate_atomically_and_round_trip() {
+        let sessions = Mutex::default();
+        let id = create_session(
+            &sessions,
+            r#"{"capabilities":{"alwaysMatch":{"timeouts":{"script":null,"implicit":123}}}}"#,
+        );
+        assert_eq!(
+            get_timeouts(&id, &sessions).unwrap(),
+            parse(r#"{"script":null,"implicit":123,"pageLoad":300000}"#).unwrap()
+        );
+        let changes = r#"{"implicit":null,"script":9007199254740991,"pageLoad":2.0}"#;
+        assert_eq!(set_timeouts(&id, changes, &sessions).unwrap(), Json::Null);
+        for invalid in [
+            "null",
+            "1",
+            "[]",
+            "{} extra",
+            r#"{"implicit":42,"script":false}"#,
+            r#"{"pageLoad":"10"}"#,
+            r#"{"script":9007199254740992}"#,
+            r#"{"implicit":-1}"#,
+            r#"{"pageLoad":2.5}"#,
+        ] {
+            let error = set_timeouts(&id, invalid, &sessions).unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (400, "invalid argument"),
+                "{invalid}"
+            );
+        }
+        set_timeouts(&id, r#"{"unknown":false}"#, &sessions).unwrap();
+        assert_eq!(
+            get_timeouts(&id, &sessions).unwrap(),
+            parse(changes).unwrap()
+        );
+        let other = create_session(&sessions, "{}");
+        assert_eq!(
+            get_timeouts(&other, &sessions).unwrap(),
+            Timeouts::default().json()
+        );
+    }
+
+    #[test]
+    fn implicit_wait_ticks_the_page_for_single_and_plural_lookups() {
+        let sessions = Mutex::default();
+        let id = create_session(&sessions, "{}");
+        let selector = r##"{"using":"css selector","value":"#late"}"##;
+        assert_eq!(
+            find_elements(&id, selector, &sessions, false)
+                .unwrap_err()
+                .code,
+            "no such element"
+        );
+        assert_eq!(
+            find_elements(&id, selector, &sessions, true).unwrap(),
+            Json::Arr(vec![])
+        );
+        set_timeouts(&id, r#"{"implicit":2000}"#, &sessions).unwrap();
+        for all in [false, true] {
+            with_session(&id, &sessions, |s| {
+                s.engine.console_eval("document.body.innerHTML = ''; setTimeout(() => document.body.innerHTML = '<div id=late></div>', 25)");
+                Ok(())
+            }).unwrap();
+            let found = find_elements(&id, selector, &sessions, all).unwrap();
+            let element = if all {
+                &found.as_array().unwrap()[0]
+            } else {
+                &found
+            };
+            assert!(element.get(ELEMENT_KEY).is_some());
+        }
+    }
+
+    #[test]
+    fn page_load_deadline_includes_the_initial_request() {
+        let sessions = Mutex::default();
+        let id = create_session(&sessions, "{}");
+        // Accept TCP connections in the OS backlog, but never send response headers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let body = format!(
+            r#"{{"url":"http://{}/slow"}}"#,
+            listener.local_addr().unwrap()
+        );
+        set_timeouts(&id, r#"{"pageLoad":50}"#, &sessions).unwrap();
+        let start = Instant::now();
+        let error = navigate(&id, &body, &sessions).unwrap_err();
+        assert_eq!((error.status, error.code), (500, "timeout"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        set_timeouts(&id, r#"{"pageLoad":null}"#, &sessions).unwrap();
+        navigate(&id, r#"{"url":"about:blank"}"#, &sessions).unwrap();
+    }
+
+    #[test]
+    fn async_script_timeout_can_be_cleared() {
+        let sessions = Mutex::default();
+        let id = create_session(&sessions, "{}");
+        set_timeouts(&id, r#"{"script":10}"#, &sessions).unwrap();
+        assert_eq!(
+            execute_async(&id, r#"{"script":"void 0"}"#, &sessions)
+                .unwrap_err()
+                .code,
+            "script timeout"
+        );
+        set_timeouts(&id, r#"{"script":null}"#, &sessions).unwrap();
+        assert_eq!(
+            execute_async(
+                &id,
+                r#"{"script":"setTimeout(arguments[0], 25, 42)"}"#,
+                &sessions
+            )
+            .unwrap(),
+            Json::Num(42.)
+        );
+    }
 
     #[test]
     fn async_script_stops_waiting_when_the_page_is_interrupted() {
@@ -1790,7 +1975,7 @@ mod tests {
         {
             let mut sessions = sessions.lock().unwrap();
             let session = sessions.map.get_mut(id).unwrap();
-            session.script_timeout_ms = 10_000;
+            session.timeouts.script = Some(Duration::from_secs(10));
             session.engine.interrupt_handle().interrupt();
             assert!(session.engine.script_execution_stopped());
         }
