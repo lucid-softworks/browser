@@ -6962,6 +6962,52 @@ mod tests {
     }
 
     #[test]
+    fn hydration_keeps_server_boundaries_across_stream_cleanup_and_module_startup() {
+        // Streaming SSR uses comment pairs to delimit suspense boundaries,
+        // plus a whitespace comment to separate adjacent text nodes.
+        let mut e = load_rendered(
+            r#"<!doctype html><body><div class="crt"></div><div class="noise"></div><!--$--><nav></nav><style>main{display:block}</style><main><h1><span>luna<!-- -->.</span></h1></main><!--/$--><script>
+                window.serverMain = document.querySelector('main');
+                localStorage.setItem("hydration-test", '{"repos":42}');
+                document.currentScript.remove();
+            </script><script type="module" async>
+                const channel = new MessageChannel();
+                let restored;
+                channel.port1.onmessage = ({data}) => {
+                    if (data === "restore") {
+                        const cached = localStorage.getItem("hydration-test");
+                        localStorage.removeItem("hydration-test");
+                        // The next message sees the intervening microtask's
+                        // restored data and the original server markup.
+                        channel.port2.postMessage("render");
+                        Promise.resolve(cached).then(value => {restored = JSON.parse(value)});
+                        return;
+                    }
+                    const main = document.querySelector("main");
+                    const span = main.querySelector("span");
+                    const start = document.querySelector("nav").previousSibling;
+                    const end = main.nextSibling;
+                    window.hydrationShape = [
+                        restored.repos, main === window.serverMain,
+                        start.nodeType, start.data, end.nodeType, end.data,
+                        Array.from(span.childNodes, n => n.nodeType + ":" + n.nodeValue).join("|")
+                    ].join(",");
+                };
+                channel.port2.postMessage("restore");
+            </script></body>"#,
+            "browser-streaming-hydration.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("window.hydrationShape"),
+            "42,true,8,$,8,/$,3:luna|8: |3:."
+        );
+        e.tick();
+        assert_eq!(e.console_eval("window.serverMain === document.querySelector('main') && window.serverMain.nextSibling.data === '/$'"),"true");
+    }
+
+    #[test]
     fn parsed_processing_instructions_keep_target_data_and_comment_boundaries() {
         let doc = html::parse(
             r#"<div><?t a="b" x="yy"?><!--plain--><?xml version="1.0"?></div>
