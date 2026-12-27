@@ -100,10 +100,59 @@ fn position(tokens: &[&str], style: Option<&ComputedStyle>) -> Option<String> {
     ))
 }
 
+// A four-side shorthand drops each trailing side implied by those before it.
+// Compare after conversion so equivalent lengths in different units collapse.
+fn shorthand(tokens: &[&str], radius: bool, style: Option<&ComputedStyle>) -> Option<String> {
+    if !(1..=4).contains(&tokens.len()) {
+        return None;
+    }
+    let mut values = Vec::new();
+    for &token in tokens {
+        if radius && token.starts_with('-') {
+            return None;
+        }
+        values.push(length(token, style)?);
+    }
+    if values.len() == 4 && values[3] == values[1] {
+        values.pop();
+    }
+    if values.len() == 3 && values[2] == values[0] {
+        values.pop();
+    }
+    if values.len() == 2 && values[1] == values[0] {
+        values.pop();
+    }
+    Some(values.join(" "))
+}
+
+fn inset(body: &str, style: Option<&ComputedStyle>) -> Option<String> {
+    let body = body.replace('/', " / ");
+    let tokens: Vec<_> = body.split_ascii_whitespace().collect();
+    let mut parts = tokens.splitn(2, |&token| token == "round");
+    let mut result = shorthand(parts.next()?, false, style)?;
+    if let Some(corners) = parts.next() {
+        let mut axes = corners.splitn(2, |&token| token == "/");
+        let horizontal = shorthand(axes.next()?, true, style)?;
+        result.push_str(" round ");
+        result.push_str(&horizontal);
+        if let Some(vertical) = axes.next() {
+            let vertical = shorthand(vertical, true, style)?;
+            if horizontal != vertical {
+                result.push_str(" / ");
+                result.push_str(&vertical);
+            }
+        }
+    }
+    Some(format!("inset({result})"))
+}
+
 /// Pass the element's style to resolve lengths and keywords for computed style.
 pub fn shape_outside(value: &str, style: Option<&ComputedStyle>) -> Option<String> {
     let value = value.trim().to_ascii_lowercase();
     let (name, body) = value.strip_suffix(')')?.split_once('(')?;
+    if name == "inset" {
+        return inset(body, style);
+    }
     let tokens: Vec<_> = body.split_ascii_whitespace().collect();
     let count = match name {
         "circle" => 1,

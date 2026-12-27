@@ -3432,6 +3432,29 @@ mod tests {
     }
 
     #[test]
+    fn shape_insets_compute_offsets_and_elliptical_radii_independently() {
+        let doc = html::parse(
+            r#"<body><script>
+        const el=document.body;
+        for(const value of ['inset(1in)', 'inset(1in 2px 1in 2px round 1pc / 1pc)', 'inset(-2em 20% round 1in 5%/2pc 5%)', 'inset(96px 1in round 1in / 96px)']) {
+            el.style.shapeOutside=value;
+            console.log(el.style.shapeOutside,getComputedStyle(el).shapeOutside);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "inset(1in) inset(96px)",
+                "inset(1in 2px round 1pc) inset(96px 2px round 16px)",
+                "inset(-2em 20% round 1in 5% / 2pc 5%) inset(-32px 20% round 96px 5% / 32px 5%)",
+                "inset(96px 1in round 1in / 96px) inset(96px round 96px)",
+            ]
+        );
+    }
+
+    #[test]
     fn shape_positions_supply_only_the_missing_axis() {
         let doc = html::parse(
             r#"<body><script>
