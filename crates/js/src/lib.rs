@@ -3683,6 +3683,45 @@ mod tests {
         assert_eq!(text_content(&doc, p), "new");
     }
 
+    #[test]
+    fn canvas_clip_preserves_destination_during_copy_and_xor() {
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const CLEAR: [u8; 4] = [0; 4];
+        for (mode, inside) in [("copy", [RED, CLEAR]), ("xor", [CLEAR, GREEN])] {
+            let js = r#"
+                const ctx = document.querySelector('canvas').getContext('2d');
+                ctx.fillStyle = 'lime';
+                ctx.fillRect(0,0,4,1);
+                ctx.save();
+                ctx.globalCompositeOperation = 'MODE';
+                ctx.globalCompositeOperation = 'invalid';
+                ctx.rect(1,0,2,1);
+                ctx.clip();
+                ctx.fillStyle = 'red';
+                ctx.fillRect(0,0,2,1);
+                ctx.restore();
+                const data = ctx.getImageData(0,0,4,1).data;
+                JSON.stringify([ctx.globalCompositeOperation, Array.from(data), __canvasLists()]);
+            "#
+            .replace("MODE", mode);
+            let (_, out) = run_with_dom(
+                html::parse("<canvas width='4' height='1'></canvas>"),
+                vec![js],
+                "https://example.com/",
+            );
+            assert_eq!(out[0].error, None, "{out:?}");
+            let result: serde_json::Value =
+                serde_json::from_str(out[0].value.as_deref().unwrap()).unwrap();
+            assert_eq!(result[0], "source-over");
+            let expected = [GREEN, inside[0], inside[1], GREEN].concat();
+            assert_eq!(result[1], serde_json::json!(expected), "{mode} readback");
+            let lists = paint::canvas::parse_canvas_lists(&result[2].to_string());
+            let image = paint::canvas::rasterize_canvas(&lists[0], None, &HashMap::new());
+            assert_eq!(image.rgba, expected, "{mode} frame");
+        }
+    }
+
     /// A <canvas> drawImage/clip/dashed-stroke/putImageData records the expected display-list
     /// commands (the engine rasterizes these; tested in the engine crate).
     #[test]
