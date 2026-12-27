@@ -26,6 +26,7 @@ mod parse_props;
 mod position_area;
 pub use position_area::position_area;
 mod queries;
+pub mod registration;
 mod relative_rgb;
 mod selector;
 mod serialize;

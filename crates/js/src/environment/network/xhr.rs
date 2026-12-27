@@ -194,6 +194,13 @@ fn send(ctx: &mut Ctx, xhr: &Value, data: &Value) -> Js {
         }
     }
 }
+fn byte_string(ctx: &mut Ctx, value: &Value) -> Js<String> {
+    let value = ctx.coerce_string(value)?;
+    if value.chars().any(|c| c > '\u{ff}') {
+        return Err(ctx.make_error("TypeError", "Header must be a ByteString"));
+    }
+    Ok(value.to_string())
+}
 fn method(ctx: &mut Ctx, xhr: Value, op: &str, args: &[Value]) -> Js {
     let v = arg(args, 0);
     let state = number(ctx, &xhr, "readyState")?;
@@ -243,19 +250,34 @@ fn method(ctx: &mut Ctx, xhr: Value, op: &str, args: &[Value]) -> Js {
             ctx.member_set(&xhr, "readyState", Num(0.))?;
         }
         "send" | "setRequestHeader" => {
-            if state != 1. || flag(ctx, &xhr, "__job")? {
+            // Web IDL converts arguments before state and syntax checks.
+            let header = if op == "setRequestHeader" {
+                if args.len() < 2 {
+                    return Err(ctx.make_error("TypeError", "Expected a header name and value"));
+                }
+                Some((byte_string(ctx, v)?, byte_string(ctx, &args[1])?))
+            } else {
+                None
+            };
+            if number(ctx, &xhr, "readyState")? != 1. || flag(ctx, &xhr, "__job")? {
                 return Err(exception(
                     ctx,
                     "InvalidStateError",
                     "The object's state must be OPENED.",
                 ));
             }
-            if op == "send" {
+            let Some((name, value)) = header else {
                 return send(ctx, &xhr, v);
+            };
+            let value = value.trim_matches([' ', '\t', '\r', '\n']);
+            if !mime::token(&name) || value.contains(['\0', '\r', '\n']) {
+                return Err(exception(
+                    ctx,
+                    "SyntaxError",
+                    "Invalid HTTP header name or value",
+                ));
             }
             let h = ctx.member_get(&xhr, "__requestHeaders")?;
-            let name = ctx.coerce_string(v)?;
-            let value = ctx.coerce_string(arg(args, 1))?;
             if let Some(k) = keys(ctx, &h)?
                 .into_iter()
                 .find(|k| k.eq_ignore_ascii_case(&name))

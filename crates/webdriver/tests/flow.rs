@@ -284,7 +284,7 @@ window.events = []; window.writes = 0; window.submits = 0; window.cancelEnter = 
 window.checkedWrites = 0; window.checkChanges = 0; window.cancelChecked = false;
 ['check', 'radio1', 'radio2'].forEach(function (id) {
   var control = document.getElementById(id);
-  var checkedDescriptor = Object.getOwnPropertyDescriptor(control, 'checked');
+  var checkedDescriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
   Object.defineProperty(control, 'checked', {
     configurable: true,
     get: function () { return checkedDescriptor.get.call(this); },
