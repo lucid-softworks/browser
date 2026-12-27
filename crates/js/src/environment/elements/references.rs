@@ -2,7 +2,7 @@
 //! ancestor tree. IDREF strings resolve only inside the current tree.
 use super::*;
 use dom::{NodeData, NodeId};
-const PROPERTIES: &[(&str, &str)] = &[
+pub(super) const PROPERTIES: &[(&str, &str)] = &[
     ("ariaActiveDescendantElement", "aria-activedescendant"),
     ("ariaControlsElements", "aria-controls"),
     ("ariaDescribedByElements", "aria-describedby"),
@@ -121,13 +121,7 @@ fn get(ctx: &mut Ctx, el: Value, key: &str, multi: bool) -> Js {
     ctx.member_set(&cache, key, frozen.clone())?;
     Ok(frozen)
 }
-fn set(ctx: &mut Ctx, el: Value, key: &str, multi: bool, value: &Value) -> Js {
-    let id = aria::receiver(ctx, &el)?;
-    let id = Num(id.0 as f64);
-    if matches!(value, Null | Undefined) {
-        clear(ctx, &el, key)?;
-        return call(ctx, "__removeAttr", &[id, Value::str(key)]);
-    }
+pub(super) fn elements(ctx: &mut Ctx, value: &Value, multi: bool) -> Js<Vec<Value>> {
     let mut values = vec![];
     if multi {
         let sym = global(ctx, "Symbol")?;
@@ -150,6 +144,16 @@ fn set(ctx: &mut Ctx, el: Value, key: &str, multi: bool, value: &Value) -> Js {
         aria::receiver(ctx, value)?;
         values.push(value.clone())
     }
+    Ok(values)
+}
+fn set(ctx: &mut Ctx, el: Value, key: &str, multi: bool, value: &Value) -> Js {
+    let id = aria::receiver(ctx, &el)?;
+    let id = Num(id.0 as f64);
+    if matches!(value, Null | Undefined) {
+        clear(ctx, &el, key)?;
+        return call(ctx, "__removeAttr", &[id, Value::str(key)]);
+    }
+    let values = elements(ctx, value, multi)?;
     clear(ctx, &el, key)?;
     let refs = state(ctx, &el, "__aomRefs")?;
     let list = ctx.make_array(values);

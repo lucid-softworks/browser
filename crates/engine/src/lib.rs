@@ -5955,6 +5955,43 @@ mod tests {
     }
 
     #[test]
+    fn internals_accessibility_defaults_are_separate_from_host_attributes() {
+        let doc = html::parse(
+            r#"<body><script>
+            customElements.define('x-default',class extends HTMLElement {
+                constructor(){super(); this.i=this.attachInternals();}
+            });
+            const a=document.createElement('x-default'), b=document.createElement('x-default');
+            a.setAttribute('role','link');
+            a.ariaLabel='author';
+            const i=a.i;
+            console.log(i instanceof ElementInternals, i.role, i.ariaLabel, i.ariaControlsElements);
+            i.role='button';
+            i.ariaLabel=42;
+            const list=[b];
+            i.ariaControlsElements=list;
+            list.length=0;
+            console.log(i.role,i.ariaLabel,a.role,a.ariaLabel,b.i.role);
+            console.log(Object.isFrozen(i.ariaControlsElements),i.ariaControlsElements[0]===b,a.hasAttribute('aria-controls'));
+            i.role=null;
+            console.log(i.role,a.role);
+            try{i.setFormValue('x')}catch(e){console.log(e.name)}
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true null null null",
+                "button 42 link author null",
+                "true true false",
+                "null link",
+                "NotSupportedError"
+            ]
+        );
+    }
+
+    #[test]
     fn aria_string_setters_deliver_attribute_reactions() {
         let doc = html::parse(
             r#"<script>

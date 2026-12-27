@@ -2,7 +2,7 @@
 //! Element-reference ARIA properties have separate scope and caching rules.
 use super::*;
 
-const ATTRIBUTES: &[&str] = &[
+pub(crate) const ATTRIBUTES: &[&str] = &[
     "role",
     "ariaAtomic",
     "ariaAutoComplete",
