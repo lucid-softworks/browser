@@ -6588,6 +6588,39 @@ mod tests {
     }
 
     #[test]
+    fn declarative_shadow_root_transfers_children_once_and_supports_hydration() {
+        let doc = html::parse(
+            r#"<article><template shadowrootmode=OPEN shadowrootdelegatesfocus><b>shadow</b></template><i>light</i><template shadowrootmode=closed>second</template></article>
+        <script>
+            const host=document.querySelector("article"),root=host.shadowRoot;
+            console.log(root.host===host,root.mode,root.delegatesFocus,root.innerHTML,
+                        host.children.length,host.firstChild.localName,host.querySelector("b")===null,
+                        host.querySelector("template").content.textContent);
+            try {host.attachShadow({mode:"closed"});} catch(e){console.log(e.name);}
+            console.log(root===host.attachShadow({mode:"open"}),root.childNodes.length);
+            try {host.attachShadow({mode:"open"});} catch(e){console.log(e.name);}
+            const box=document.createElement("div");
+            box.innerHTML="<template shadowrootmode=open>ignored</template>";
+            console.log(box.shadowRoot===null);
+            box.setHTMLUnsafe("<div><template shadowrootmode=closed>inside</template>outside</div>");
+            const closed=box.firstChild;console.log(closed.shadowRoot===null,closed.textContent,closed.innerHTML);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true open true <b>shadow</b> 2 i true second",
+                "NotSupportedError",
+                "true 0",
+                "NotSupportedError",
+                "true",
+                "true outside outside"
+            ]
+        );
+    }
+
+    #[test]
     fn shadow_hosts_require_an_eligible_html_name_and_namespace() {
         let doc = html::parse(
             r#"<body><script>

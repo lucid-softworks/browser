@@ -21,7 +21,11 @@ pub(super) fn method(ctx: &mut Ctx, obj: Value, n: NodeId, op: &str, args: &[Val
             ))
         }
         "getHTML" => return call(ctx, "__innerHTML", &[number(n)]),
-        "setHTMLUnsafe" => return markup(ctx, number(n), a),
+        "setHTMLUnsafe" => {
+            markup(ctx, number(n), a)?;
+            environment::shadow::declarations(ctx, n)?;
+            return Ok(Undefined);
+        }
         "closest" => {
             let mut current = Some(n);
             while let Some(id) = current {

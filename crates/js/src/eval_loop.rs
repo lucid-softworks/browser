@@ -111,6 +111,8 @@ pub(crate) fn bind_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> 
     // after the browser has synchronized location with the navigation.
     storage::install(scope).map_err(|_| "Web Storage")?;
     scripts::install(scope).map_err(|_| "script state")?;
+    let root = host_state(scope).doc.borrow().root();
+    environment::shadow::declarations(scope, root).map_err(|_| "declarative shadow DOM")?;
     collections::queries::window_names(scope).map_err(|_| "named globals")?;
     Ok(())
 }
