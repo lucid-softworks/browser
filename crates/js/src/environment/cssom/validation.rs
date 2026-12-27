@@ -102,6 +102,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         return one("caption icon menu message-box small-caption status-bar", v)
             || style::parse_font_shorthand(value).is_some();
     }
+    if name == "background-image" && v.contains("-gradient(") {
+        return style::serialize_gradient(value).is_some();
+    }
     let svg = svg_values(name);
     if !svg.is_empty() {
         return svg.contains(&v);

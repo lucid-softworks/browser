@@ -1952,6 +1952,7 @@ pub(crate) fn apply_declaration(
                 };
                 style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
                 style.background_gradient = bg.gradient;
+                style.extra_properties.remove("background-image");
                 style.background_repeat = bg.repeat;
                 style.background_size = bg.size;
                 style.background_position = bg.position;
@@ -1999,15 +2000,23 @@ pub(crate) fn apply_declaration(
                 // Resolve against this declaration's base — the stylesheet base for a rule, or the
                 // document base for an inline style (set on the MatchEntry) — so getComputedStyle
                 // reports the absolute (resolved) url per CSSOM.
+                style.extra_properties.remove("background-image");
                 style.background_image_url = Some(resolve_css_url(&u, base));
                 let (front, back) = split_first_comma(val);
                 style.background_gradient = back
                     .filter(|layer| split_first_comma(layer).1.is_none())
                     .and_then(|_| parse_gradient(front, current_color, inherited_color));
-            } else if let Some(g) = parse_gradient(val, current_color, inherited_color) {
-                style.background_gradient = Some(g);
+            } else if let Some((text, paint)) = crate::gradient::computed_gradient(
+                val.trim(),
+                style.font_size,
+                current_color,
+                inherited_color,
+            ) {
+                style.extra_properties.insert(prop.into(), text);
+                style.background_gradient = parse_gradient(&paint, current_color, inherited_color);
                 style.background_image_url = None;
             } else if val.trim().eq_ignore_ascii_case("none") {
+                style.extra_properties.remove("background-image");
                 style.background_gradient = None;
                 style.background_image_url = None;
             }

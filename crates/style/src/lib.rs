@@ -14,6 +14,8 @@ mod color_mix;
 mod colors;
 mod computed_style;
 mod declaration;
+mod gradient;
+pub use gradient::serialize_gradient;
 mod lengths;
 mod parse_props;
 mod position_area;
