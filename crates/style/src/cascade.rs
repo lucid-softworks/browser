@@ -1333,6 +1333,7 @@ pub(crate) fn compute_element_style<'a>(
         "position-area",
         "contain",
         "content-visibility",
+        "content",
         "background-color",
         "contain-intrinsic-size",
         "contain-intrinsic-width",
@@ -1947,6 +1948,7 @@ fn cascade_pseudo(
     ps.display = Display::Inline; // generated content is inline by default
     ps.display_block = false;
     ps.content = None;
+    ps.extra_properties.remove("content");
     ps.first_letter = None;
     ps.before = None;
     ps.after = None;
@@ -1981,6 +1983,7 @@ fn cascade_pseudo(
         ps.content = Some(resolve_content_attr(&content, el));
     } else {
         ps.content = None;
+        ps.extra_properties.remove("content");
     }
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
@@ -2104,6 +2107,7 @@ pub fn compute_pseudo_style(
     ps.display_block = false;
     ps.display_none = false;
     ps.content = None;
+    ps.extra_properties.remove("content");
     ps.first_letter = None;
     ps.before = None;
     ps.after = None;

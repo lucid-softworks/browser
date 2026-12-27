@@ -3366,7 +3366,24 @@ pub(crate) fn apply_declaration(
         // `attr(name)` references can't be resolved here (we lack the originating element), so they
         // are stored verbatim and resolved by the pseudo cascade via `resolve_content_attr`.
         "content" => {
-            style.content = parse_content(val);
+            // Keep CSSOM tokens separate from the generated text used by layout.
+            let value = val.trim();
+            if value.is_empty() {
+                // An invalid substitution resets this non-inherited property.
+                style.content = None;
+                style.extra_properties.remove(prop);
+                return;
+            }
+            style.content = parse_content(value);
+            let serialized = crate::gradient::computed_gradient(
+                value,
+                style.font_size,
+                current_color,
+                inherited_color,
+            )
+            .map(|(text, _)| text)
+            .unwrap_or_else(|| value.to_owned());
+            style.extra_properties.insert(prop.into(), serialized);
         }
 
         _ => {}

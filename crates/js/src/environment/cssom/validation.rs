@@ -105,6 +105,14 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if v.is_empty() {
         return false;
     }
+    if name == "content"
+        && !wide(v)
+        && !v.contains("var(")
+        && !v.contains("env(")
+        && !v.contains("if(")
+    {
+        return super::normalize::content::serialize(value).is_some();
+    }
     if name.starts_with("--") || wide(v) || substitutions(v) {
         return true;
     }
@@ -135,9 +143,6 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     let svg = svg_values(name);
     if !svg.is_empty() {
         return svg.contains(&v);
-    }
-    if name == "content" && v.contains("counter") {
-        return super::normalize::counter_content(value).is_some();
     }
     if COLOR_LONGHANDS.contains(&name) {
         return color(v);
