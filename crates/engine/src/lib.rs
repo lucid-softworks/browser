@@ -2121,6 +2121,40 @@ mod tests {
     }
 
     #[test]
+    fn has_reevaluates_nested_complex_selectors_after_ancestor_changes() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                #subject:has(.leaf:is(.enabled .leaf)) { color: orangered }
+                #subject:has(.leaf:not(.enabled .leaf)) { color: darkred }
+            </style><main><section id="subject"><i class="leaf"></i></section></main>"#,
+            "nested-has.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+                const ancestor = document.querySelector('main');
+                const subject = document.getElementById('subject');
+                function snapshot() {
+                    return [
+                        subject.matches('#subject:has(.leaf:is(.enabled .leaf))'),
+                        subject.matches('#subject:has(.leaf:not(.enabled .leaf))'),
+                        getComputedStyle(subject).color
+                    ].join('|');
+                }
+                const initial = snapshot();
+                ancestor.classList.add('enabled');
+                const enabled = snapshot();
+                ancestor.classList.remove('enabled');
+                [initial, enabled, snapshot()].join(';')
+            "#
+            ),
+            "false|true|rgb(139, 0, 0);true|false|rgb(255, 69, 0);false|true|rgb(139, 0, 0)"
+        );
+    }
+
+    #[test]
     fn viewport_change_invalidates_layout_without_session() {
         let path =
             std::env::temp_dir().join(format!("browser_no_session_resize_{}.html", rand_suffix()));
