@@ -1198,6 +1198,7 @@ pub(crate) fn compute_element_style<'a>(
         height_pct_offset: 0.,
         height: None,
         width_authored: false,
+        width_min_content: false,
         height_authored: false,
         contain_intrinsic_width: None,
         contain_intrinsic_height: None,
@@ -1251,6 +1252,7 @@ pub(crate) fn compute_element_style<'a>(
         break_after_column: false,                       // not inherited
         column_span_all: false,                          // not inherited
         caption_side_bottom: parent.caption_side_bottom, // inherited
+        grid_lanes: false,
         grid_template_columns: Vec::new(),
         grid_template_rows: Vec::new(),
         grid_areas: None,

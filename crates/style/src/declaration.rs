@@ -786,7 +786,12 @@ const MAX_GRID_TRACKS: usize = 10_000;
 /// Parse a space-separated grid track list. Supports `Npx`, `Nfr`, `N%`, `auto`, and
 /// `repeat(n, <track>)` (expanded). Unrecognized tokens are skipped. The total expanded track count
 /// is capped at [`MAX_GRID_TRACKS`] to bound memory against pathological inputs.
+#[cfg(test)]
 pub(crate) fn parse_track_list(val: &str) -> Vec<TrackSize> {
+    parse_track_list_fs(val, 16.)
+}
+
+fn parse_track_list_fs(val: &str, font_size: f32) -> Vec<TrackSize> {
     let mut out = Vec::new();
     let lower = val.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
@@ -823,20 +828,22 @@ pub(crate) fn parse_track_list(val: &str) -> Vec<TrackSize> {
             // repeat(count, tracks...)
             if let Some((count_s, rest)) = inner.split_once(',') {
                 if let Ok(count) = count_s.trim().parse::<usize>() {
-                    let inner_tracks = parse_track_list(rest);
+                    let inner_tracks = parse_track_list_fs(rest, font_size);
                     for _ in 0..count.min(1000) {
                         if out.len() >= MAX_GRID_TRACKS {
                             break;
                         }
                         out.extend(inner_tracks.iter().copied());
                     }
-                } else if let Some(size) = parse_track_size(rest.trim()).and_then(|track| {
-                    if let TrackSize::Px(size) = track {
-                        Some(size)
-                    } else {
-                        None
-                    }
-                }) {
+                } else if let Some(size) =
+                    parse_track_size_fs(rest.trim(), font_size).and_then(|track| {
+                        if let TrackSize::Px(size) = track {
+                            Some(size)
+                        } else {
+                            None
+                        }
+                    })
+                {
                     match count_s.trim() {
                         "auto-fill" => out.push(TrackSize::AutoRepeatFill(size)),
                         "auto-fit" => out.push(TrackSize::AutoRepeatFit(size)),
@@ -844,7 +851,7 @@ pub(crate) fn parse_track_list(val: &str) -> Vec<TrackSize> {
                     }
                 }
             }
-        } else if let Some(t) = parse_track_size(&tok) {
+        } else if let Some(t) = parse_track_size_fs(&tok, font_size) {
             out.push(t);
         }
     }
@@ -927,18 +934,25 @@ fn template_areas(mut input: &str, allow_sizes: bool) -> Option<(GridAreas, Vec<
 
 /// Parse a single grid track size token.
 pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
+    parse_track_size_fs(tok, 16.)
+}
+
+fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     let t = tok.trim();
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = inner.split_once(',')?;
         if min.trim() == "auto" {
-            let limit = parse_length(max.trim())?;
+            let limit = parse_length_fs(max.trim(), font_size)?;
             return (limit.is_finite() && limit >= 0.).then_some(TrackSize::AutoCapped(limit));
         }
-        let min = parse_length(min.trim())?;
+        let min = parse_length_fs(min.trim(), font_size)?;
         if !min.is_finite() || min < 0. {
             return None;
         }
-        if let Some(limit) = parse_length(max.trim()) {
+        if max.trim() == "min-content" {
+            return Some(TrackSize::MinIntrinsic(min));
+        }
+        if let Some(limit) = parse_length_fs(max.trim(), font_size) {
             if !limit.is_finite() || limit < 0. {
                 return None;
             }
@@ -961,7 +975,10 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     if t == "min-content" {
         return Some(TrackSize::MinContent);
     }
-    if matches!(t, "auto" | "max-content") {
+    if t == "max-content" {
+        return Some(TrackSize::MaxContent);
+    }
+    if t == "auto" {
         return Some(TrackSize::Auto);
     }
     if let Some(fr) = t.strip_suffix("fr") {
@@ -970,7 +987,7 @@ pub(crate) fn parse_track_size(tok: &str) -> Option<TrackSize> {
     if let Some(pct) = t.strip_suffix('%') {
         return pct.trim().parse::<f32>().ok().map(TrackSize::Pct);
     }
-    parse_length(t).map(TrackSize::Px)
+    parse_length_fs(t, font_size).map(TrackSize::Px)
 }
 
 /// Parse a `grid-column` / `grid-row` placement: `a`, `a / b`, `a / span N`, or `span N`.
@@ -1990,7 +2007,10 @@ pub(crate) fn apply_declaration(
             _ => {}
         },
         "display" => match val.trim().to_ascii_lowercase().as_str() {
-            "inherit" => style.display = parent.display,
+            "inherit" => {
+                style.display = parent.display;
+                style.grid_lanes = parent.grid_lanes;
+            }
             "none" => style.display = Display::None,
             "contents" => style.display = Display::Contents,
             "block" => style.display = Display::Block,
@@ -1998,7 +2018,10 @@ pub(crate) fn apply_declaration(
             "inline-block" => style.display = Display::InlineBlock,
             "flex" => style.display = Display::Flex,
             "inline-flex" => style.display = Display::InlineFlex,
-            "grid" => style.display = Display::Grid,
+            "grid" | "grid-lanes" => {
+                style.display = Display::Grid;
+                style.grid_lanes = val.trim().eq_ignore_ascii_case("grid-lanes");
+            }
             "inline-grid" => style.display = Display::InlineGrid,
             "table" => style.display = Display::Table,
             "table-row" => style.display = Display::TableRow,
@@ -2395,7 +2418,7 @@ pub(crate) fn apply_declaration(
         // --- Grid ---
         "grid-template" | "grid" => {
             if let Some((rows, cols)) = val.split_once('/') {
-                let c = parse_track_list(cols);
+                let c = parse_track_list_fs(cols, style.font_size);
                 let r = if rows.trim_start().starts_with(['"', '\'']) {
                     let Some((areas, tracks)) = template_areas(rows, true) else {
                         return;
@@ -2407,7 +2430,7 @@ pub(crate) fn apply_declaration(
                     tracks
                 } else {
                     style.grid_areas = None;
-                    parse_track_list(rows)
+                    parse_track_list_fs(rows, style.font_size)
                 };
                 if !r.is_empty() {
                     style.grid_template_rows = r;
@@ -2425,13 +2448,13 @@ pub(crate) fn apply_declaration(
             }
         }
         "grid-template-columns" => {
-            let tracks = parse_track_list(val);
+            let tracks = parse_track_list_fs(val, style.font_size);
             if !tracks.is_empty() {
                 style.grid_template_columns = tracks;
             }
         }
         "grid-template-rows" => {
-            let tracks = parse_track_list(val);
+            let tracks = parse_track_list_fs(val, style.font_size);
             if !tracks.is_empty() {
                 style.grid_template_rows = tracks;
             }
@@ -2594,6 +2617,7 @@ pub(crate) fn apply_declaration(
         // --- Box model: width / height ---
         "width" => {
             style.width_authored = true;
+            style.width_min_content = val.trim().eq_ignore_ascii_case("min-content");
             style.width_ch = ch_count(val).filter(|v| *v >= 0.);
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
                 style.width = None;

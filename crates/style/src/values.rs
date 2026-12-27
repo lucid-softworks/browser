@@ -229,6 +229,9 @@ pub enum AlignSelf {
 /// A grid track size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackSize {
+    /// minmax(<length>, min-content)
+    MinIntrinsic(f32),
+    MaxContent,
     MinContent,
     /// minmax(0, <length>)
     Capped(f32),
@@ -438,6 +441,7 @@ pub struct ComputedStyle {
     /// Whether CSS explicitly supplied each size, including `auto`. Replaced elements use this to
     /// distinguish CSS `height:auto` from a missing declaration that may use the HTML attribute.
     pub width_authored: bool,
+    pub width_min_content: bool,
     pub height_authored: bool,
     /// Physical intrinsic-size substitutes used when size containment suppresses an axis.
     pub contain_intrinsic_width: Option<f32>,
@@ -544,6 +548,8 @@ pub struct ComputedStyle {
     pub caption_side_bottom: bool,
 
     // --- Grid container properties ---
+    /// The grid formatting context packs items along the untracked axis.
+    pub grid_lanes: bool,
     pub grid_template_columns: Vec<TrackSize>,
     pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_template_rows: Vec<TrackSize>,

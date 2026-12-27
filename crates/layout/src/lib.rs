@@ -4103,6 +4103,93 @@ mod tests {
     }
 
     #[test]
+    fn grid_lane_row_percentages_use_the_full_height_before_gaps() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:grid-lanes;height:500px;gap:10px;grid-template-rows:5% repeat(3, 10px 15%) repeat(1, 15px 5px 20px)");
+        let styles = style::cascade(&doc, &[]);
+        assert_eq!(styles[&grid].get_property("display"), "grid-lanes");
+        let tree = layout_document(&doc, &styles, 600., 600., &Stub, &HashMap::new(), None);
+        let lanes = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(
+            lanes.grid_geometry.as_ref().unwrap().tracks[1],
+            [25., 10., 75., 10., 75., 10., 75., 15., 5., 20.]
+        );
+    }
+
+    #[test]
+    fn grid_lane_intrinsic_rows_grow_before_auto_stretch_with_explicit_placement() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc,grid,"style","display:grid-lanes;height:100px;width:100px;grid-template-rows:minmax(15px,min-content) max-content auto;font-size:10px;line-height:10px");
+        for (rule, text) in [
+            ("grid-row:1;width:min-content", "XXX XXX"),
+            ("grid-row:1/3;width:12px", "X XX X"),
+            ("grid-row:1;width:10px", ""),
+            ("grid-row:2;width:10px", ""),
+            ("grid-row:3;width:10px", ""),
+        ] {
+            let child = doc.append_element(grid, "div");
+            set_attr(&mut doc, child, "style", rule);
+            if !text.is_empty() {
+                doc.append_child(child, dom::NodeData::Text(text.into()));
+            }
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+        let lanes = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(
+            lanes.grid_geometry.as_ref().unwrap().tracks[1],
+            [20., 10., 70.]
+        );
+        assert_eq!(
+            lanes
+                .children
+                .iter()
+                .map(|child| child.dimensions.content.x)
+                .collect::<Vec<_>>(),
+            [0., 18., 30., 30., 0.]
+        );
+    }
+
+    #[test]
+    fn grid_lanes_pack_items_into_the_shortest_row_with_gaps() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            grid,
+            "style",
+            "display:grid-lanes;width:100px;grid-template-rows:20px 30px;gap:10px;fit-tolerance:0",
+        );
+        for width in ["50%", "20px", "40px", "10px"] {
+            let child = doc.append_element(grid, "div");
+            set_attr(&mut doc, child, "style", &format!("width:{width}"));
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+        let lanes = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+        assert_eq!(lanes.children[0].dimensions.content.width, 50.);
+        let positions: Vec<_> = lanes
+            .children
+            .iter()
+            .map(|child| {
+                let rect = child.dimensions.content;
+                (rect.x, rect.y, rect.height)
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (0., 0., 20.),
+                (0., 30., 30.),
+                (30., 30., 30.),
+                (60., 0., 20.)
+            ]
+        );
+    }
+
+    #[test]
     fn grid_three_equal_fr_columns_split_width_in_thirds() {
         let mut doc = dom::Document::new();
         let root = doc.root();
