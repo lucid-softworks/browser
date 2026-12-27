@@ -540,21 +540,12 @@ pub(crate) fn style_sources_with_links(
                     return;
                 }
                 "link" => {
-                    let rel = e.attrs.get("rel").map(String::as_str).unwrap_or("");
-                    let is_sheet = rel
-                        .split_whitespace()
-                        .any(|t| t.eq_ignore_ascii_case("stylesheet"));
-                    if is_sheet {
-                        if let Some(href) = e.attrs.get("href") {
-                            if let Some(abs) = resolve_url(base, href) {
-                                if !e.attrs.contains_key("disabled")
-                                    && !abs.starts_with("data:")
-                                    && !href.trim().is_empty()
-                                {
-                                    link(id, href, &abs);
-                                }
-                                out.push(StyleSource::External(abs, e.attrs.get("media").cloned()));
+                    if let Some((href, _)) = e.stylesheet_link() {
+                        if let Some(abs) = resolve_url(base, href) {
+                            if !abs.starts_with("data:") {
+                                link(id, href, &abs);
                             }
+                            out.push(StyleSource::External(abs, e.attrs.get("media").cloned()));
                         }
                     }
                     return;

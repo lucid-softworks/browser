@@ -404,7 +404,8 @@ struct SheetSource {
 pub(crate) struct LinkedCss {
     sources: Vec<SheetSource>,
     parsed: Rc<[css::Stylesheet]>,
-    links: HashMap<dom::NodeId, (String, Rc<str>)>,
+    // Cache completed MIME rejections without letting them select a style set.
+    links: HashMap<dom::NodeId, (String, Option<Rc<str>>)>,
     imports: HashMap<String, Rc<str>>,
 }
 
@@ -467,30 +468,17 @@ pub(crate) fn collect_author_sheets(
                 // An enabled (no `disabled` attribute) stylesheet `<link>` contributes its fetched CSS
                 // to the cascade so `getComputedStyle` reflects `<link>` styles. `data:` URLs are
                 // decoded inline; others go through the host fetcher (warmed by the cascade fetch).
-                let rels: Vec<&str> = e
-                    .attrs
-                    .get("rel")
-                    .map(|s| s.as_str())
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .collect();
-                let is_stylesheet = rels.iter().any(|r| r.eq_ignore_ascii_case("stylesheet"));
-                let is_alternate = rels.iter().any(|r| r.eq_ignore_ascii_case("alternate"));
-                let disabled = e.attrs.contains_key("disabled");
-                if is_stylesheet && !disabled {
-                    if let Some(href) = e.attrs.get("href") {
-                        let resolved = join_url(doc_base, href);
-                        if let Some(css) = load(id, &resolved) {
-                            // The link sheet's rules resolve against the link's own (absolute) URL.
-                            out.push(SheetEntry {
-                                media: e.attrs.get("media").cloned(),
-                                title: e.attrs.get("title").cloned(),
-                                alternate: is_alternate,
-                                css,
-                                seq: id.0,
-                                base: resolved,
-                            });
-                        }
+                if let Some((href, alternate)) = e.stylesheet_link() {
+                    let resolved = join_url(doc_base, href);
+                    if let Some(css) = load(id, &resolved) {
+                        out.push(SheetEntry {
+                            media: e.attrs.get("media").cloned(),
+                            title: e.attrs.get("title").cloned(),
+                            alternate,
+                            css,
+                            seq: id.0,
+                            base: resolved,
+                        });
                     }
                 }
                 return;
@@ -507,10 +495,10 @@ pub(crate) fn collect_author_sheets(
     let mut load = |id: dom::NodeId, url: &str| {
         let css = match previous.links.remove(&id) {
             Some((old_url, css)) if old_url == url => css,
-            _ => Rc::from(fetch_link_css(url, fetcher)?),
+            _ => fetch_link_response(url, fetcher)?.map(Rc::from),
         };
-        linked.links.insert(id, (url.to_owned(), Rc::clone(&css)));
-        Some(css)
+        linked.links.insert(id, (url.to_owned(), css.clone()));
+        css
     };
     walk(doc, doc.root(), &mut entries, &mut load, &doc_base);
 
@@ -622,13 +610,22 @@ pub(crate) fn fetch_link_css(
     href: &str,
     fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
 ) -> Option<String> {
+    fetch_link_response(href, fetcher).flatten()
+}
+
+/// A missing response can be retried. A completed response can still lack
+/// usable CSS if its MIME type disallows it.
+fn fetch_link_response(
+    href: &str,
+    fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
+) -> Option<Option<String>> {
     if let Some(rest) = href.strip_prefix("data:") {
         let comma = rest.find(',')?;
         let (meta, data) = (&rest[..comma], &rest[comma + 1..]);
         if meta.trim_end().ends_with(";base64") {
             return None; // base64 data: stylesheets are rare; not decoded here
         }
-        return Some(percent_decode_str(data));
+        return Some(Some(percent_decode_str(data)));
     }
     let (body, ctype) = fetcher(href)?;
     // A linked stylesheet whose response declares a non-`text/css` type isn't a CSS resource and
@@ -639,11 +636,7 @@ pub(crate) fn fetch_link_css(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if essence.is_empty() || essence == "text/css" {
-        Some(body)
-    } else {
-        None
-    }
+    Some((essence.is_empty() || essence == "text/css").then_some(body))
 }
 
 /// Minimal percent-decoding for `data:` URL bodies (`%XX` → byte; other chars pass through).

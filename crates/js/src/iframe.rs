@@ -685,6 +685,16 @@ fn build_browsing_context(
         {
             return false;
         }
+        // The frame DOM is already parsed. Discover sheets before blocking scripts
+        // run, so a later snapshot reuses the link's result instead of starting a
+        // second request after the parent has observed the frame's load event.
+        let state = host_state(ctx);
+        {
+            let doc = state.doc.borrow();
+            if crate::find_by_tag(&doc, doc.root(), "link").is_some() {
+                state.author_sheets(&doc);
+            }
+        }
         ctx.set_import_base_for_host(&script_base);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
             let (key, body) = if external {

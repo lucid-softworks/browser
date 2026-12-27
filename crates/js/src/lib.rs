@@ -9769,6 +9769,68 @@ mod tests {
     }
 
     #[test]
+    fn frame_stylesheet_discovery_reuses_completed_links_before_load() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resources = requests.clone();
+        let fetch = Box::new(move |url: &str| {
+            resources.lock().unwrap().push(url.to_owned());
+            let (css, mime) = if url.ends_with("wrong.css") {
+                ("body { width: 90px }", "text/plain")
+            } else {
+                ("body { width: 37px }", "text/css")
+            };
+            Some((css.to_owned(), mime.to_owned()))
+        });
+        let frames = requests.clone();
+        let transport: crate::RequestFetcher = Arc::new(move |_, url, _, _| {
+            let body = if url.ends_with("frame.html") {
+                r#"<body>
+                    <script src="blocking.js"></script>
+                    <link rel="alternate stylesheet" href="untitled.css">
+                    <link rel="stylesheet" type="text/plain" href="unsupported.css">
+                    <link rel="stylesheet" disabled href="disabled.css">
+                    <link rel="stylesheet" title="rejected" href="wrong.css">
+                    <link rel="stylesheet" title="preferred" href="active.css">
+                    <script>
+                        getComputedStyle(document.body).width;
+                        document.body.className = 'changed';
+                        window.measured = getComputedStyle(document.body).width;
+                    </script>"#
+            } else {
+                frames.lock().unwrap().push(url.to_owned());
+                ""
+            };
+            Some(serde_json::json!({"url":url,"body":body,"status":200}).to_string())
+        });
+        let (session, _, results) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                const f = document.createElement('iframe');
+                f.onload = () => events.push(f.contentDocument.readyState, f.contentWindow.measured);
+                f.src = 'sub/frame.html';
+                document.body.appendChild(f);
+                addEventListener('load', () => events.push('parent'));
+            "#.into()],
+            Vec::new(), HashMap::new(), "https://example.test/", fetch, transport,
+            no_ws(), noop_cookie_get(), noop_cookie_set(), None,
+        );
+        assert!(results.iter().all(|o| o.error.is_none()), "{results:?}");
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [
+                "https://example.test/sub/wrong.css",
+                "https://example.test/sub/active.css",
+                "https://example.test/sub/blocking.js"
+            ]
+        );
+        assert_eq!(
+            session.repl_eval("events.sort().join('|')").0,
+            "37px|complete|parent"
+        );
+    }
+
+    #[test]
     fn iframe_explicit_origin_policy_reaches_request_and_child_document() {
         let (doc, body) = doc_with_body("");
         let entry = "https://parent.test/app.js".to_string();
