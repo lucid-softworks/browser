@@ -2,6 +2,7 @@ use super::{calc, shorthand::canonical_factor, syntax::*, tables::*};
 use crate::primitives::normalize_css_numbers;
 
 mod anchor;
+pub(super) mod size;
 
 pub(super) mod clip_path;
 
@@ -116,6 +117,9 @@ fn spacing(s: &str) -> String {
     s.into()
 }
 pub(super) fn value(name: &str, v: &str) -> String {
+    if v.to_ascii_lowercase().starts_with("calc-size(") && !substitutions(v) {
+        return size::serialize(name, &v.to_ascii_lowercase()).unwrap_or_default();
+    }
     // Normalizing -0 or folding relative lengths here would change the result
     // of a subsequent sign() calculation before font metrics are available.
     if matches!(
