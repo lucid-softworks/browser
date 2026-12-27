@@ -1,8 +1,10 @@
 use super::{calc, shorthand::canonical_factor, syntax::*, tables::*};
 use crate::primitives::normalize_css_numbers;
 
-mod anchor;
+/// Shared with declaration validation so parsing and serialization agree.
 pub(super) mod content;
+
+mod anchor;
 
 fn strings(mut s: &str) -> String {
     let mut out = String::new();
