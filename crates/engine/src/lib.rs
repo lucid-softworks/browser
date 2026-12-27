@@ -2888,6 +2888,34 @@ mod tests {
     }
 
     #[test]
+    fn insert_html_places_the_caret_after_the_parsed_fragment() {
+        let mut e = load_rendered(
+            "<div contenteditable>foobar</div>",
+            "insert-html.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const editor=document.querySelector('div'),selection=getSelection();
+            selection.collapse(editor.firstChild,3);
+            const results=[document.execCommand('styleWithCSS',false,'true'),
+                document.queryCommandState('styleWithCSS'),
+                document.execCommand('insertHTML',false,'ab<b>c</b>d'),
+                editor.innerHTML,editor.querySelector('b').textContent,
+                selection.isCollapsed,selection.anchorNode===editor,selection.anchorOffset];
+            const tail=editor.lastChild;
+            selection.setBaseAndExtent(tail,0,tail,3);
+            results.push(document.execCommand('insertHTML',false,'<i>end</i>'),editor.innerHTML);
+            results.join('|')
+        "#
+            ),
+            "true|true|true|fooab<b>c</b>dbar|c|true|true|4|true|fooab<b>c</b>d<i>end</i>"
+        );
+    }
+
+    #[test]
     fn editing_paragraph_preserves_markup_and_honors_cancelled_beforeinput() {
         let mut e = load_rendered(
             r#"<div contenteditable><p style="white-space:pre"><b>abcd</b></p></div>

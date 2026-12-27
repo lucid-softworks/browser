@@ -1,0 +1,203 @@
+//! Native insertHTML editing command.
+use super::*;
+
+/// Include inline wrappers at the edges when the selection contains their
+/// entire contents, so newly inserted markup does not inherit deleted styles.
+fn expand_edge(ctx: &mut Ctx, range: &Value, host: &Value, start: bool) -> Js<()> {
+    let mut node = ctx.member_get(
+        range,
+        if start {
+            "startContainer"
+        } else {
+            "endContainer"
+        },
+    )?;
+    let offset = number(ctx, range, if start { "startOffset" } else { "endOffset" })?;
+    let edge = if start {
+        0.
+    } else if number(ctx, &node, "nodeType")? == 3. {
+        number(ctx, &node, "length")?
+    } else {
+        let children = ctx.member_get(&node, "childNodes")?;
+        number(ctx, &children, "length")?
+    };
+    if edge != offset {
+        return Ok(());
+    }
+    loop {
+        if format::candidate(ctx, &node, host) {
+            invoke(
+                ctx,
+                range,
+                if start {
+                    "setStartBefore"
+                } else {
+                    "setEndAfter"
+                },
+                std::slice::from_ref(&node),
+            )?;
+        } else if number(ctx, &node, "nodeType")? != 3. {
+            break;
+        }
+        if flag(
+            ctx,
+            &node,
+            if start {
+                "previousSibling"
+            } else {
+                "nextSibling"
+            },
+        )? {
+            break;
+        }
+        node = ctx.member_get(&node, "parentNode")?;
+    }
+    Ok(())
+}
+
+/// Move an inserted block out of a phrasing-only parent, keeping the
+/// surrounding runs in separate copies of their original container.
+fn fix_parents(ctx: &mut Ctx, mut node: Value, host: &Value) -> Js {
+    if number(ctx, &node, "nodeType")? != 1. {
+        return Ok(node);
+    }
+    let mut child = tag(ctx, &node);
+    loop {
+        let parent = ctx.member_get(&node, "parentNode")?;
+        let outer = tag(ctx, &parent);
+        let can_split = !ctx.values_strict_equal(&parent, host);
+        let list = matches!(outer.as_str(), "ul" | "dir" | "ol");
+        if child == "li" && !list && (outer != "li" || !can_split) {
+            let doc = global(ctx, "document")?;
+            let sep = field(ctx, &doc, "__paragraphSeparator")?;
+            let block = create(ctx, &sep)?;
+            let first = ctx.member_get(&node, "firstChild")?;
+            move_tail(ctx, first, &block, false)?;
+            put(ctx, &parent, &block, &node)?;
+            invoke(ctx, &parent, "removeChild", &[node])?;
+            node = block;
+            child = tag(ctx, &node);
+        }
+        let term = matches!(child.as_str(), "dt" | "dd");
+        if term && !matches!(outer.as_str(), "dt" | "dd" | "dl") {
+            let dl = create(ctx, "dl")?;
+            put(ctx, &parent, &dl, &node)?;
+            put(ctx, &dl, &node, &Null)?;
+            node = dl;
+            child = "dl".into();
+        }
+        let block = matches!(
+            child.as_str(),
+            "p" | "div"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "ol"
+                | "ul"
+                | "dl"
+                | "blockquote"
+                | "hr"
+                | "pre"
+                | "table"
+        );
+        let invalid = child == outer && matches!(child.as_str(), "a" | "nobr" | "li")
+            || term && matches!(outer.as_str(), "dt" | "dd")
+            || block
+                && (list
+                    || format::candidate(ctx, &parent, host)
+                    || matches!(
+                        outer.as_str(),
+                        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                    ));
+        if !can_split || !invalid {
+            return Ok(node);
+        }
+        format::lift(ctx, &node, &parent)?;
+    }
+}
+
+pub(super) fn insert_html(ctx: &mut Ctx, html: &str) -> Js<bool> {
+    let Some((sel, range, host)) = active_range(ctx)? else {
+        return Ok(false);
+    };
+    let fragment = invoke(
+        ctx,
+        &range,
+        "createContextualFragment",
+        &[Value::str(html.replace('\0', ""))],
+    )?;
+    if !flag(ctx, &range, "collapsed")? {
+        expand_edge(ctx, &range, &host, true)?;
+        expand_edge(ctx, &range, &host, false)?;
+        invoke(ctx, &range, "deleteContents", &[])?;
+    }
+    let node = ctx.member_get(&range, "startContainer")?;
+    let offset = number(ctx, &range, "startOffset")?;
+    let last = ctx.member_get(&fragment, "lastChild")?;
+    if !last.boolean_value(ctx) {
+        collapse(ctx, &sel, &node, offset)?;
+        return Ok(true);
+    }
+    let (parent, before) = boundary(ctx, &node, offset)?;
+    let children = ctx.member_get(&fragment, "childNodes")?;
+    let mut inserted = items(ctx, &children)?;
+    let outer = tag(ctx, &parent);
+    // In a preformatted context keep one pre element. Table cells outside
+    // a row contribute their contents, not another nested cell.
+    if inserted.len() == 1
+        && (outer == "pre" && tag(ctx, &last) == "pre"
+            || matches!(tag(ctx, &last).as_str(), "td" | "th") && outer != "tr")
+    {
+        let first = ctx.member_get(&last, "firstChild")?;
+        move_tail(ctx, first, &fragment, false)?;
+        invoke(ctx, &fragment, "removeChild", &[last])?;
+        let children = ctx.member_get(&fragment, "childNodes")?;
+        inserted = items(ctx, &children)?;
+    }
+    if inserted.is_empty() {
+        return Ok(true);
+    }
+    let mut reference = before;
+    let only = ctx.member_get(&parent, "firstChild")?;
+    if tag(ctx, &only) == "br" && !flag(ctx, &only, "nextSibling")? {
+        if outer == "li"
+            && !ctx.values_strict_equal(&parent, &host)
+            && inserted.len() == 1
+            && matches!(tag(ctx, &inserted[0]).as_str(), "ol" | "ul")
+        {
+            let list = ctx.member_get(&parent, "parentNode")?;
+            let items = ctx.member_get(&inserted[0], "childNodes")?;
+            let entries = super::items(ctx, &items)?;
+            if !entries.is_empty() {
+                for item in &entries {
+                    put(ctx, &list, item, &parent)?;
+                }
+                invoke(ctx, &list, "removeChild", &[parent])?;
+                invoke(
+                    ctx,
+                    &range,
+                    "setStartAfter",
+                    &[entries.last().unwrap().clone()],
+                )?;
+                let index = number(ctx, &range, "startOffset")?;
+                collapse(ctx, &sel, &list, index)?;
+                return Ok(true);
+            }
+        }
+        invoke(ctx, &parent, "removeChild", &[only])?;
+        reference = Null;
+    }
+    put(ctx, &parent, &fragment, &reference)?;
+    let mut end = Null;
+    for child in inserted {
+        end = fix_parents(ctx, child, &host)?;
+    }
+    invoke(ctx, &range, "setStartAfter", &[end])?;
+    let container = ctx.member_get(&range, "startContainer")?;
+    let index = number(ctx, &range, "startOffset")?;
+    collapse(ctx, &sel, &container, index)?;
+    Ok(true)
+}
