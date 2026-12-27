@@ -1,4 +1,6 @@
 use super::*;
+mod mime;
+
 fn fire(ctx: &mut Ctx, xhr: &Value, ty: &str) -> Js<()> {
     let e = event(ctx, "Event", ty, &[])?;
     invoke(ctx, xhr, "dispatchEvent", &[e])?;
@@ -124,11 +126,28 @@ pub(super) fn complete(ctx: &mut Ctx, xhr: &Value, result: Js<Envelope>, sync: b
     }
     let text = js_str(ctx, &env.text);
     ctx.member_set(xhr, "responseText", text.clone())?;
-    let response = if &*field(ctx, xhr, "responseType")? == "json" {
-        let json = global(ctx, "JSON")?;
-        invoke(ctx, &json, "parse", &[text]).unwrap_or(Null)
-    } else {
-        text
+    let response = match &*field(ctx, xhr, "responseType")? {
+        "blob" => {
+            let mime = match ctx.member_get(xhr, "__overrideMime")? {
+                Value::Str(value) => Value::Str(value),
+                _ => Value::str(
+                    env.headers
+                        .get("content-type")
+                        .and_then(|raw| mime::serialize(raw))
+                        .unwrap_or_else(|| "text/xml".into()),
+                ),
+            };
+            let data = match env.binary {
+                Some(encoded) => primitives::base64_decode(&encoded).ok_or_else(|| failed(ctx))?,
+                None => env.text.into_bytes(),
+            };
+            blob::make(ctx, &data, mime)?
+        }
+        "json" => {
+            let json = global(ctx, "JSON")?;
+            invoke(ctx, &json, "parse", &[text]).unwrap_or(Null)
+        }
+        _ => text,
     };
     ctx.member_set(xhr, "response", response)?;
     ready(ctx, xhr, 4.)?;
@@ -195,6 +214,21 @@ fn method(ctx: &mut Ctx, xhr: Value, op: &str, args: &[Value]) -> Js {
             let asynchronous = args.len() < 3 || arg(args, 2).boolean_value(ctx);
             hidden(ctx, &xhr, "__async", Bool(asynchronous))?;
             ready(ctx, &xhr, 1.)?;
+        }
+        "overrideMimeType" => {
+            if args.is_empty() {
+                return Err(ctx.make_error("TypeError", "Expected a MIME type"));
+            }
+            let input = ctx.coerce_string(v)?;
+            if state >= 3. {
+                return Err(exception(
+                    ctx,
+                    "InvalidStateError",
+                    "Response is already loading",
+                ));
+            }
+            let ty = mime::serialize(&input).unwrap_or_else(|| "application/octet-stream".into());
+            hidden(ctx, &xhr, "__overrideMime", Value::str(ty))?;
         }
         "abort" => {
             let sent = flag(ctx, &xhr, "__job")?;
@@ -273,12 +307,12 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let p = ctx.member_get(&ctor, "prototype")?;
     let get = ctx.new_native_fn("get responseXML", 0, Rc::new(xml));
     ctx.define_accessor_value(&p, "responseXML", Some(get), None, true);
-    noop(ctx, &p, "overrideMimeType")?;
     methods(
         ctx,
         &p,
         &[
             ("open", 3),
+            ("overrideMimeType", 1),
             ("send", 1),
             ("setRequestHeader", 2),
             ("getResponseHeader", 1),
