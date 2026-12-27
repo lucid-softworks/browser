@@ -2184,6 +2184,22 @@ pub(crate) fn apply_declaration(
             "baseline" | "initial" | "unset" => style.vertical_align = VerticalAlign::Baseline,
             _ => {}
         },
+        "filter" | "backdrop-filter" => {
+            let result = match val.trim() {
+                "initial" | "unset" => Some("none".into()),
+                "inherit" => Some(parent.get_property(prop)),
+                _ => crate::filters::computed_filter(
+                    val,
+                    style.font_size,
+                    parent.width,
+                    current_color,
+                    base,
+                ),
+            };
+            if let Some(result) = result {
+                style.extra_properties.insert(prop.into(), result);
+            }
+        }
         "direction" => match val.trim().to_ascii_lowercase().as_str() {
             "ltr" => style.direction = Direction::Ltr,
             "rtl" => style.direction = Direction::Rtl,

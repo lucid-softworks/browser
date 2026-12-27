@@ -95,6 +95,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if name.starts_with("--") || wide(v) || substitutions(v) {
         return true;
     }
+    if matches!(name, "filter" | "backdrop-filter") {
+        return style::serialize_filter(value).is_some();
+    }
     if name == "font-family" {
         return style::serialize_font_family(value).is_some();
     }

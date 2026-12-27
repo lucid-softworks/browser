@@ -67,7 +67,7 @@ pub fn unit(s: &str) -> bool {
     Metrics::default().scale(s).is_some()
 }
 #[derive(Clone, Copy)]
-enum Quantity {
+pub(crate) enum Quantity {
     Scalar(f64),
     Angle(f64),
     Time(f64),
@@ -173,6 +173,7 @@ fn stepped(strategy: &str, a: f64, b: f64) -> f64 {
     }
 }
 struct Parser<'a> {
+    container_width: Option<f64>,
     basis: Option<f64>,
     rest: &'a str,
     metrics: Metrics,
@@ -296,7 +297,10 @@ impl Parser<'_> {
                 "dppx" | "x" => Quantity::Resolution(n),
                 "dpcm" => Quantity::Resolution(n * 2.54 / 96.),
                 "fr" => Quantity::Flex(n),
-                "cqw" => Quantity::Length(n * self.basis.unwrap_or(self.metrics.vw) / 100., 0.),
+                "cqw" => Quantity::Length(
+                    n * self.container_width.unwrap_or(self.metrics.vw) / 100.,
+                    0.,
+                ),
                 "s" => Quantity::Time(n),
                 "ms" => Quantity::Time(n / 1000.),
                 "deg" => Quantity::Angle(n.to_radians()),
@@ -333,8 +337,19 @@ fn parse(s: &str, metrics: Metrics) -> Option<Quantity> {
     parse_with_basis(s, metrics, None)
 }
 fn parse_with_basis(s: &str, metrics: Metrics, basis: Option<f64>) -> Option<Quantity> {
+    parse_with_container(s, metrics, basis, basis)
+}
+// A container-relative length can occur in a calculation whose percentages
+// are filter factors, independent of the container width.
+pub(crate) fn parse_with_container(
+    s: &str,
+    metrics: Metrics,
+    basis: Option<f64>,
+    container_width: Option<f64>,
+) -> Option<Quantity> {
     let s = s.trim().to_ascii_lowercase();
     let mut parser = Parser {
+        container_width,
         rest: &s,
         metrics,
         basis,
@@ -342,7 +357,7 @@ fn parse_with_basis(s: &str, metrics: Metrics, basis: Option<f64>) -> Option<Qua
     let q = parser.expr(0, 0)?;
     parser.rest.trim().is_empty().then_some(q)
 }
-fn fmt(n: f64) -> String {
+pub(crate) fn fmt(n: f64) -> String {
     if n.is_infinite() {
         return if n.is_sign_positive() {
             "infinity"
