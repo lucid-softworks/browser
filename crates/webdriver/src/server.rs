@@ -22,6 +22,8 @@ mod shadow;
 
 /// The W3C web element identifier key. Every element reference is a single-key object using it.
 const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
+const FRAME_KEY: &str = "frame-075b-4da1-b6ba-e579c2d3230a";
+const WINDOW_KEY: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
 
 /// A parked (non-current) window: its engine and last-loaded URL, set aside while another window is
 /// current. Switching windows swaps one of these into the [`Session`]'s current `engine`/`url`.
@@ -114,21 +116,57 @@ impl Session {
         Ok(local)
     }
 
+    fn script_reference(&self, key: &str, id: &Json) -> Result<u64, WdError> {
+        use engine::WebDriverShadow::*;
+        let id = id
+            .as_str()
+            .ok_or_else(|| WdError::invalid_argument("expected a string reference"))?;
+        let local = || self.local_handle(id).ok().and_then(|v| v.parse().ok());
+        let command = match key {
+            ELEMENT_KEY => ElementArgument(local().ok_or_else(WdError::no_such_element)?),
+            shadow::SHADOW_KEY => {
+                RootArgument(id.strip_prefix("shadow-").and_then(|v| v.parse().ok()))
+            }
+            FRAME_KEY => ContextArgument {
+                handle: local()
+                    .ok_or_else(|| WdError::new(404, "no such frame", "Unknown frame"))?,
+                frame: true,
+            },
+            WINDOW_KEY => ContextArgument {
+                handle: local().ok_or_else(WdError::no_such_window)?,
+                frame: false,
+            },
+            _ => unreachable!(),
+        };
+        shadow::resolve(self, command)
+    }
+
     fn map_elements(&self, value: &mut Json, outgoing: bool) -> Result<(), WdError> {
         match value {
-            Json::Obj(o) if o.len() == 1 && o.contains_key(ELEMENT_KEY) => {
-                if let Some(Json::Str(id)) = o.get_mut(ELEMENT_KEY) {
-                    if outgoing {
-                        *id = match self.frames.last() {
-                            Some(frame) => format!("{}-{frame}-{id}", self.document_id),
-                            None => format!("{}-{id}", self.document_id),
-                        };
-                    } else {
-                        *id = self.local_handle(id)?.to_string();
+            Json::Obj(o) => {
+                if outgoing {
+                    if o.len() == 1 {
+                        for key in [ELEMENT_KEY, FRAME_KEY, WINDOW_KEY] {
+                            if let Some(Json::Str(id)) = o.get_mut(key) {
+                                *id = match self.frames.last() {
+                                    Some(frame) => format!("{}-{frame}-{id}", self.document_id),
+                                    None => format!("{}-{id}", self.document_id),
+                                };
+                                return Ok(());
+                            }
+                        }
+                    }
+                } else {
+                    // A reference takes precedence over other object keys. Resolve it in
+                    // the selected realm before evaluating any of the caller's script.
+                    for key in [ELEMENT_KEY, shadow::SHADOW_KEY, FRAME_KEY, WINDOW_KEY] {
+                        if let Some(id) = o.get(key) {
+                            let handle = self.script_reference(key, id)?;
+                            *value = obj(vec![(ELEMENT_KEY, Json::Str(handle.to_string()))]);
+                            return Ok(());
+                        }
                     }
                 }
-            }
-            Json::Obj(o) => {
                 for v in o.values_mut() {
                     self.map_elements(v, outgoing)?;
                 }
@@ -144,6 +182,10 @@ impl Session {
     }
 
     fn script_args(&self, args: &mut [Json]) -> Result<String, WdError> {
+        if self.engine.script_execution_stopped() {
+            return Err(WdError::script_timeout());
+        }
+        shadow::resolve(self, engine::WebDriverShadow::PrepareScript)?;
         for arg in args.iter_mut() {
             self.map_elements(arg, false)?;
         }
@@ -1069,35 +1111,6 @@ fn arg_to_js(a: &Json) -> String {
     }
 }
 
-/// JS preamble that defines `__wd_serialize`: turns a return value into a JSON string, converting
-/// DOM nodes into WebDriver element references by registering them in `window.__wd_elements`.
-const SERIALIZE_PREAMBLE: &str = r#"
-window.__wd_elements = window.__wd_elements || [];
-window.__wd_register = function(node){
-  var arr = window.__wd_elements;
-  for (var i = 0; i < arr.length; i++) { if (arr[i] === node) return i; }
-  arr.push(node); return arr.length - 1;
-};
-window.__wd_serialize = function(v){
-  function conv(x){
-    if (x === null || x === undefined) return null;
-    if (typeof x === "number" || typeof x === "boolean" || typeof x === "string") return x;
-    if (typeof x === "function") return null;
-    if (typeof Node !== "undefined" && x instanceof Node && x.nodeType === 1) {
-      var ref = {}; ref["element-6066-11e4-a52e-4f735466cecf"] = String(window.__wd_register(x)); return ref;
-    }
-    if (Array.isArray(x) || (typeof x.length === "number" && typeof x !== "string" && x.item)) {
-      var out = []; for (var i = 0; i < x.length; i++) out.push(conv(x[i])); return out;
-    }
-    if (typeof x === "object") {
-      var o = {}; for (var k in x) { try { o[k] = conv(x[k]); } catch(e){} } return o;
-    }
-    return null;
-  }
-  try { return JSON.stringify(conv(v)); } catch(e) { return JSON.stringify(null); }
-};
-"#;
-
 fn execute_sync(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
     let parsed = parse(body).unwrap_or(Json::Null);
     let script = parsed
@@ -1114,7 +1127,7 @@ fn execute_sync(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         let args_js = s.script_args(&mut args)?;
         // Run the user script as a function body, serialize the result to JSON.
         let wrapped = format!(
-            "{SERIALIZE_PREAMBLE}\n(function(){{ try {{ var __r = (function(){{ {script} \n}}).apply(null, {args_js}); return window.__wd_serialize(__r); }} catch(e) {{ return '__WD_ERR__' + (e && e.message ? e.message : String(e)); }} }})()"
+            "(function(){{ try {{ var __r = (function(){{ {script} \n}}).apply(null, {args_js}); return window.__wd_serialize(__r); }} catch(e) {{ return '__WD_ERR__' + (e && e.message ? e.message : String(e)); }} }})()"
         );
         let start = Instant::now();
         let raw = s.eval(&wrapped)?;
@@ -1153,8 +1166,7 @@ fn execute_async(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         let head_args_js = s.script_args(&mut args)?;
         // Install the result holders + the resolver callback, then run the script with it appended.
         let setup = format!(
-            r#"{SERIALIZE_PREAMBLE}
-window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_err = null;
+            r#"window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_err = null;
 (function(){{
   var __cb = function(v){{ try {{ window.__wd_async_result = window.__wd_serialize(v); }} catch(e){{ window.__wd_async_result = JSON.stringify(null); }} window.__wd_async_done = 1; }};
   var __args = {head_args_js}; __args.push(__cb);
@@ -1246,6 +1258,7 @@ fn find_elements(id: &str, body: &str, sessions: &Mutex<Sessions>, all: bool) ->
 
     let find_expr = element_find_expr(using, value, all)?;
     with_session(id, sessions, |s| {
+        shadow::resolve(s, engine::WebDriverShadow::PrepareScript)?;
         wait_for_elements(s, all, |s| {
             let raw = s.eval(&find_expr)?;
             parse(&raw).ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))
@@ -1281,7 +1294,6 @@ fn wait_for_elements(
 /// Build the eval expression that finds element(s) and serializes them to element ref(s).
 /// `all` selects querySelectorAll vs querySelector. Link-text strategies scan by text.
 fn element_find_expr(using: &str, value: &str, all: bool) -> Result<String, WdError> {
-    let serialize = SERIALIZE_PREAMBLE;
     if using == "link text" || using == "partial link text" {
         let partial = using == "partial link text";
         let val = js_string(value);
@@ -1292,11 +1304,11 @@ fn element_find_expr(using: &str, value: &str, all: bool) -> Result<String, WdEr
         };
         if all {
             return Ok(format!(
-                "{serialize}\n(function(){{ var as = document.querySelectorAll('a'); var out = []; for (var i=0;i<as.length;i++){{ var a=as[i]; if ({matcher}) out.push(a); }} return window.__wd_serialize(out); }})()"
+                "(function(){{ var as = document.querySelectorAll('a'); var out = []; for (var i=0;i<as.length;i++){{ var a=as[i]; if ({matcher}) out.push(a); }} return window.__wd_serialize(out); }})()"
             ));
         }
         return Ok(format!(
-            "{serialize}\n(function(){{ var as = document.querySelectorAll('a'); for (var i=0;i<as.length;i++){{ var a=as[i]; if ({matcher}) return window.__wd_serialize(a); }} return JSON.stringify(null); }})()"
+            "(function(){{ var as = document.querySelectorAll('a'); for (var i=0;i<as.length;i++){{ var a=as[i]; if ({matcher}) return window.__wd_serialize(a); }} return JSON.stringify(null); }})()"
         ));
     }
 
@@ -1304,11 +1316,11 @@ fn element_find_expr(using: &str, value: &str, all: bool) -> Result<String, WdEr
     let sel_js = js_string(&sel);
     if all {
         Ok(format!(
-            "{serialize}\n(function(){{ var ns = document.querySelectorAll({sel_js}); var out = []; for (var i=0;i<ns.length;i++) out.push(ns[i]); return window.__wd_serialize(out); }})()"
+            "(function(){{ var ns = document.querySelectorAll({sel_js}); var out = []; for (var i=0;i<ns.length;i++) out.push(ns[i]); return window.__wd_serialize(out); }})()"
         ))
     } else {
         Ok(format!(
-            "{serialize}\n(function(){{ var n = document.querySelector({sel_js}); return window.__wd_serialize(n); }})()"
+            "(function(){{ var n = document.querySelector({sel_js}); return window.__wd_serialize(n); }})()"
         ))
     }
 }
@@ -1981,6 +1993,61 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
         set_timeouts(&id, r#"{"pageLoad":null}"#, &sessions).unwrap();
         navigate(&id, r#"{"url":"about:blank"}"#, &sessions).unwrap();
+    }
+
+    #[test]
+    fn async_arguments_resolve_live_elements_before_the_script_runs() {
+        let sessions = Mutex::new(Sessions::default());
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
+        let element = execute_sync(
+            &id,
+            r#"{"script":"window.runs = 0; return document.body;"}"#,
+            &sessions,
+        )
+        .unwrap();
+        let eid = element.get(ELEMENT_KEY).unwrap().as_str().unwrap();
+        let run = |reference| {
+            let args = Json::Arr(vec![obj(vec![("nested", Json::Arr(vec![reference]))])]);
+            let script = "window.runs++; arguments[1](arguments[0].nested[0] === document.body)";
+            let request = obj(vec![("script", Json::Str(script.into())), ("args", args)]);
+            execute_async(&id, &request.to_string(), &sessions)
+        };
+        let unknown = format!("{}-999", eid.rsplit_once('-').unwrap().0);
+        let error = run(obj(vec![(ELEMENT_KEY, Json::Str(unknown))])).unwrap_err();
+        assert_eq!((error.status, error.code), (404, "no such element"));
+        let error = run(obj(vec![(ELEMENT_KEY, Json::Num(0.))])).unwrap_err();
+        assert_eq!((error.status, error.code), (400, "invalid argument"));
+        assert_eq!(
+            run(obj(vec![
+                ("extra", Json::Null),
+                (ELEMENT_KEY, Json::Str(eid.into()))
+            ]))
+            .unwrap(),
+            Json::Bool(true)
+        );
+        execute_sync(&id, r#"{"script":"document.body.remove();"}"#, &sessions).unwrap();
+        let error = run(element).unwrap_err();
+        assert_eq!((error.status, error.code), (404, "stale element reference"));
+        let count = execute_sync(&id, r#"{"script":"return window.runs;"}"#, &sessions).unwrap();
+        assert_eq!(count, Json::Num(1.));
+    }
+
+    #[test]
+    fn script_references_round_trip_without_walking_window_cycles() {
+        let sessions = Mutex::new(Sessions::default());
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
+        let script = r#"document.body.innerHTML = '<iframe></iframe><div></div>';
+            const root = document.querySelector('div').attachShadow({mode:'open'});
+            arguments[0]([window, window.frames[0], root, document.body]);"#;
+        let request = obj(vec![("script", Json::Str(script.into()))]);
+        let refs = execute_async(&id, &request.to_string(), &sessions).unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 4);
+        let script = "return arguments[0] === window && arguments[1] === window.frames[0] && arguments[2] === document.querySelector('div').shadowRoot && arguments[3] === document.body;";
+        let request = obj(vec![("script", Json::Str(script.into())), ("args", refs)]);
+        assert_eq!(
+            execute_sync(&id, &request.to_string(), &sessions).unwrap(),
+            Json::Bool(true)
+        );
     }
 
     #[test]
