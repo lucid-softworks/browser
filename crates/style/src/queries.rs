@@ -38,6 +38,13 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
     if lower.contains(")and ") {
         lower = lower.replace(")and ", ") and ");
     }
+    if lower
+        .split_whitespace()
+        .any(|word| matches!(word, "only" | "not"))
+        && !css::valid_media_query_structure(&lower)
+    {
+        return false;
+    }
     // The leading modifier negates the entire conjunction, not just
     // the media type. Comma-separated alternatives are handled above.
     if let Some(query) = lower.strip_prefix("not ") {

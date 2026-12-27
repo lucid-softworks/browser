@@ -176,7 +176,7 @@ fn update(ctx: &mut Ctx, mql: Value, query: &str, media: &str) -> Js {
 fn match_media(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let _host = enter_host(ctx);
     let q = arg(args, 0);
-    let media = ctx.coerce_string(q)?;
+    let media: Rc<str> = css::recover_media_query_list(&ctx.coerce_string(q)?).into();
     let query = if matches!(q, Null | Undefined) {
         Rc::from("")
     } else {
