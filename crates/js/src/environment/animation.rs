@@ -373,11 +373,11 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     hidden(ctx, &p, "animate", f)?;
     let f = ctx.new_native_fn("startViewTransition", 1, Rc::new(transition));
     hidden(ctx, &doc, "startViewTransition", f)?;
+    editing::install(ctx, &doc)?;
     methods(
         ctx,
         &doc,
         &[
-            ("execCommand", 0),
             ("queryCommandSupported", 0),
             ("queryCommandEnabled", 0),
             ("queryCommandState", 0),

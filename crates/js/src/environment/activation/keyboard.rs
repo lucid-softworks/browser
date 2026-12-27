@@ -317,7 +317,31 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         if &*key == "Enter" {
             click(ctx, &el, true)?;
         }
-        if !(ctrl || alt || meta) && !edit(ctx, &el, &id, &key, single)? {
+        if !(ctrl || alt || meta)
+            && (single || &*key == "Enter")
+            && has(ctx, &el, "contenteditable")
+        {
+            let (kind, text) = if single {
+                ("insertText", &*key)
+            } else if shift {
+                ("insertLineBreak", "\n")
+            } else {
+                ("insertParagraph", "\n")
+            };
+            let props = object(
+                ctx,
+                &[
+                    ("inputType", Value::str(kind)),
+                    ("data", if single { Value::str(text) } else { Null }),
+                ],
+            )?;
+            if !dispatch(ctx, &id, "beforeinput", &props)? {
+                return Ok(Bool(false));
+            }
+            if editing::insert(ctx, Some(&el), text, shift)? {
+                dispatch(ctx, &id, "input", &props)?;
+            }
+        } else if !(ctrl || alt || meta) && !edit(ctx, &el, &id, &key, single)? {
             return Ok(Bool(false));
         }
     }

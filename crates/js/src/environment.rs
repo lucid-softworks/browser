@@ -17,6 +17,7 @@ pub(crate) mod cssom;
 pub(super) mod custom;
 pub(super) mod dataset;
 pub(super) mod documents;
+mod editing;
 pub(super) mod elements;
 pub(super) mod focus;
 pub(super) mod form;
