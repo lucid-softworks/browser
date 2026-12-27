@@ -70,6 +70,9 @@ fn readonly(ctx: &mut Ctx) -> Js {
     )?)
 }
 pub(crate) fn kebab(key: &str) -> String {
+    if key == "cssFloat" {
+        return "float".into();
+    }
     if key.contains('-') {
         return key.to_ascii_lowercase();
     }
