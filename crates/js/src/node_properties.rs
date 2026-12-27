@@ -224,6 +224,7 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                                 ctx.invoke(hook, Value::Undefined, std::slice::from_ref(&n))?;
                             }
                             if let Some(id) = crate::wrappers::node_id(ctx, &n) {
+                                crate::environment::custom::upgrade_builtins(ctx, id)?;
                                 if connected(ctx, id)?.boolean_value(ctx) {
                                     call(ctx, "__frameOnInsert", &[n])?;
                                 }

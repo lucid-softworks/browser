@@ -2,6 +2,8 @@
 use super::*;
 
 const HTML_INTERFACES: &[&str] = &[
+    "HTMLBaseElement",
+    "HTMLParamElement",
     "HTMLDivElement",
     "HTMLSpanElement",
     "HTMLParagraphElement",
@@ -68,8 +70,33 @@ const HTML_INTERFACES: &[&str] = &[
     "HTMLMarqueeElement",
 ];
 
-fn html_interface(tag: &str) -> &'static str {
+pub(crate) fn html_interface(tag: &str) -> &'static str {
     match tag {
+        "base" => "HTMLBaseElement",
+        "param" => "HTMLParamElement",
+        "blockquote" | "q" => "HTMLQuoteElement",
+        "br" => "HTMLBRElement",
+        "caption" => "HTMLTableCaptionElement",
+        "col" | "colgroup" => "HTMLTableColElement",
+        "data" => "HTMLDataElement",
+        "datalist" => "HTMLDataListElement",
+        "del" | "ins" => "HTMLModElement",
+        "details" => "HTMLDetailsElement",
+        "dl" => "HTMLDListElement",
+        "hr" => "HTMLHRElement",
+        "legend" => "HTMLLegendElement",
+        "map" => "HTMLMapElement",
+        "menu" => "HTMLMenuElement",
+        "meter" => "HTMLMeterElement",
+        "optgroup" => "HTMLOptGroupElement",
+        "picture" => "HTMLPictureElement",
+        "pre" => "HTMLPreElement",
+        "progress" => "HTMLProgressElement",
+        "slot" => "HTMLSlotElement",
+        "source" => "HTMLSourceElement",
+        "tbody" | "thead" | "tfoot" => "HTMLTableSectionElement",
+        "time" => "HTMLTimeElement",
+        "track" => "HTMLTrackElement",
         "dialog" => "HTMLDialogElement",
         "div" => "HTMLDivElement",
         "span" => "HTMLSpanElement",
@@ -607,9 +634,11 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
 
 pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(), Value> {
     for name in HTML_INTERFACES {
+        environment::custom::html_constructor(ctx, name)?;
         interfaces.install(ctx, name, Some("HTMLElement"), false)?;
     }
     for name in ["HTMLAudioElement", "HTMLVideoElement"] {
+        environment::custom::html_constructor(ctx, name)?;
         interfaces.install(ctx, name, Some("HTMLMediaElement"), false)?;
     }
     let element = ctx.member_get(&interfaces.global, "Element")?;

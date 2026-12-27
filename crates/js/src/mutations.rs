@@ -320,7 +320,9 @@ fn clone_node(ctx: &mut Ctx, n: NodeId, deep: bool) -> Js {
         }
     }
     notify(ctx, "__scriptCloneState", &[number(n), raw])?;
-    creation::document::wrap(ctx, new)
+    let clone = creation::document::wrap(ctx, new)?;
+    environment::custom::upgrade_builtins(ctx, new)?;
+    Ok(clone)
 }
 // A blank frame shares the parent arena, but nodes created there retain
 // their creation realm even after adoption into another document.

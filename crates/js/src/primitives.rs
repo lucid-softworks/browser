@@ -282,6 +282,7 @@ pub(crate) fn clone_node_arena(
 ) -> dom::NodeId {
     let data = doc.get(id).data.clone();
     let new_id = doc.alloc(data, None);
+    doc.get_mut(new_id).is_value = doc.get(id).is_value.clone();
     doc.get_mut(new_id).selectedness = doc.get(id).selectedness;
     doc.get_mut(new_id).option_dirty = doc.get(id).option_dirty;
     if deep {
