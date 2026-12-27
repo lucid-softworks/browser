@@ -3491,6 +3491,44 @@ mod tests {
     }
 
     #[test]
+    fn global_handlers_are_accessors_with_independent_callbacks() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const owners = [window, Document.prototype, HTMLElement.prototype, SVGElement.prototype];
+                const accessors = owners.every(owner => {
+                    const d = Object.getOwnPropertyDescriptor(owner, "onabort");
+                    return typeof d.get === "function" && typeof d.set === "function" && d.enumerable;
+                });
+                const targets = [window, document, document.createElement("meta"),
+                    document.createElementNS("http://www.w3.org/2000/svg", "g")];
+                let calls = 0;
+                const handlers = targets.map(target => e => {
+                    if (e.currentTarget === target) calls++;
+                });
+                const defaults = targets.every(target => target.onabort === null);
+                targets.forEach((target, i) => target.onabort = handlers[i]);
+                const assigned = targets.every((target, i) => target.onabort === handlers[i]);
+                for (const target of targets) {
+                    target.dispatchEvent(new Event("abort"));
+                    target.onabort = null;
+                    target.dispatchEvent(new Event("abort"));
+                }
+                [accessors, "onabort" in Element.prototype, "onclick" in Node.prototype,
+                    defaults, assigned, calls].join("|")
+            "#.into()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|false|false|true|true|4"),
+            "{:?}",
+            out[0]
+        );
+    }
+
+    #[test]
     fn webkit_prefixed_event_handlers_use_prefixed_event_types() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(

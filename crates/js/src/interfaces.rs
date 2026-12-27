@@ -116,6 +116,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     })?;
     ctx.member_set(global, "DOMPoint", point)?;
     svg_interfaces::install(ctx)?;
+    events::handlers::install_global_properties(ctx)?;
     reflection::tokens::install(ctx)?;
     traversal::install(ctx)?;
     for &(name, parent) in CSS_INTERFACES {
