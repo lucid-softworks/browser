@@ -11057,6 +11057,37 @@ mod tests {
     }
 
     #[test]
+    fn worker_wasm_imports_share_live_memory_with_existing_views() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    // Store 7 at address zero, call f, then read that address.
+                    const bytes = Uint8Array.of(
+                        0,97,115,109,1,0,0,0,1,8,2,96,0,0,96,0,1,127,
+                        2,9,1,3,101,110,118,1,102,0,0,3,2,1,1,5,3,1,0,1,
+                        7,9,2,1,109,2,0,1,103,0,1,10,18,1,16,0,65,0,65,
+                        7,58,0,0,16,0,65,0,45,0,0,11
+                    );
+                    let seen;
+                    const {m,g} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+                        env: {f() {seen = view[0]; view[0] = 9;}}
+                    }).exports;
+                    const view = new Uint8Array(m.buffer);
+                    const result = g();
+                    postMessage([seen,result,view[0]].join(','));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src], {type:'text/javascript'})));
+                worker.onmessage = e => document.body.setAttribute('data-reply', e.data);
+            "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(attr_of(&doc, body, "data-reply").as_deref(), Some("7,9,9"));
+    }
+
+    #[test]
     fn worker_wasm_import_can_reenter_a_branching_table_function() {
         let (doc, body) = doc_with_body("");
         let (doc, out) = run_with_dom(
