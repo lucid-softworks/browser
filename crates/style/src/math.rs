@@ -31,9 +31,10 @@ pub fn numeric(s: &str) -> Option<(f64, &str)> {
     Some((s[..i].parse().ok()?, &s[i..]))
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
     pub fs: f64,
+    pub ch: Option<f64>,
     pub rfs: f64,
     pub vw: f64,
     pub vh: f64,
@@ -49,7 +50,8 @@ impl Metrics {
             "pt" => 96. / 72.,
             "pc" => 16.,
             "em" | "cap" | "ic" => self.fs,
-            "ch" | "ex" => self.fs * 0.5,
+            "ch" => self.ch.unwrap_or(self.fs * 0.5),
+            "ex" => self.fs * 0.5,
             "rem" => self.rfs,
             "lh" => self.fs * 1.2,
             "rlh" => self.rfs * 1.2,
@@ -68,11 +70,13 @@ pub fn unit(s: &str) -> bool {
 enum Quantity {
     Scalar(f64),
     Angle(f64),
+    Time(f64),
     Length(f64, f64),
 }
 impl Quantity {
     fn scale(self, n: f64) -> Self {
         match self {
+            Self::Time(x) => Self::Time(x * n),
             Self::Angle(x) => Self::Angle(x * n),
             Self::Scalar(x) => Self::Scalar(x * n),
             Self::Length(x, p) => Self::Length(x * n, p * n),
@@ -85,6 +89,8 @@ impl Quantity {
             (a, b'/', Scalar(n)) => Some(a.scale(1. / n)),
             (Scalar(a), b'+', Scalar(b)) => Some(Scalar(a + b)),
             (Scalar(a), b'-', Scalar(b)) => Some(Scalar(a - b)),
+            (Time(a), b'+', Time(b)) => Some(Time(a + b)),
+            (Time(a), b'-', Time(b)) => Some(Time(a - b)),
             (Angle(a), b'+', Angle(b)) => Some(Angle(a + b)),
             (Angle(a), b'-', Angle(b)) => Some(Angle(a - b)),
             (Length(x, p), b'+', Length(y, q)) => Some(Length(x + y, p + q)),
@@ -93,11 +99,95 @@ impl Quantity {
         }
     }
 }
+// CSS Values 4 stepped-value functions. Keep signed zero until the outer
+// calculation is complete, since a reciprocal can observe its sign.
+fn stepped(strategy: &str, a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || b == 0. || a.is_infinite() && b.is_infinite() {
+        return f64::NAN;
+    }
+    if strategy == "rem" {
+        return a % b;
+    }
+    if strategy == "mod" {
+        let r = a % b;
+        if b.is_infinite() && a.is_sign_negative() != b.is_sign_negative() {
+            return f64::NAN;
+        }
+        return if r == 0. {
+            0f64.copysign(b)
+        } else if r.is_sign_negative() != b.is_sign_negative() {
+            r + b
+        } else {
+            r
+        };
+    }
+    let step = b.abs();
+    if a.is_infinite() || a == 0. {
+        return a;
+    }
+    if step.is_infinite() {
+        return match strategy {
+            "up" if a > 0. => f64::INFINITY,
+            "down" if a < 0. => f64::NEG_INFINITY,
+            _ => 0f64.copysign(a),
+        };
+    }
+    // Avoid overflowing the quotient for a very small step. On a tie,
+    // nearest chooses the greater multiple, including for negative inputs.
+    let remainder = a % step;
+    if remainder == 0. {
+        return a;
+    }
+    let toward_zero = (a - remainder).copysign(a);
+    let away = match strategy {
+        "up" => a > 0.,
+        "down" => a < 0.,
+        "to-zero" => false,
+        _ => remainder.abs() > step / 2. || (a > 0. && remainder == step / 2.),
+    };
+    if away {
+        toward_zero + step.copysign(a)
+    } else {
+        toward_zero
+    }
+}
 struct Parser<'a> {
+    basis: Option<f64>,
     rest: &'a str,
     metrics: Metrics,
 }
 impl Parser<'_> {
+    fn step_function(&mut self, name: &str, depth: usize) -> Option<Quantity> {
+        use Quantity::*;
+        let mut strategy = if name == "round" { "nearest" } else { name };
+        if name == "round" {
+            if let Some((keyword, tail)) = self
+                .rest
+                .split_once(',')
+                .filter(|(k, _)| matches!(k.trim(), "nearest" | "up" | "down" | "to-zero"))
+            {
+                strategy = keyword.trim();
+                self.rest = tail;
+            }
+        }
+        let a = self.expr(0, depth)?;
+        let b = if let Some(tail) = self.rest.trim_start().strip_prefix(',') {
+            self.rest = tail;
+            self.expr(0, depth)?
+        } else if name == "round" {
+            Scalar(1.)
+        } else {
+            return None;
+        };
+        self.rest = self.rest.trim_start().strip_prefix(')')?;
+        Some(match (a, b) {
+            (Scalar(x), Scalar(y)) => Scalar(stepped(strategy, x, y)),
+            (Length(x, 0.), Length(y, 0.)) => Length(stepped(strategy, x, y), 0.),
+            (Angle(x), Angle(y)) => Angle(stepped(strategy, x, y)),
+            (Time(x), Time(y)) => Time(stepped(strategy, x, y)),
+            _ => return None,
+        })
+    }
     fn expr(&mut self, min: u8, depth: usize) -> Option<Quantity> {
         if depth > 64 {
             return None;
@@ -108,6 +198,12 @@ impl Parser<'_> {
             let n = self.expr(0, depth + 1)?;
             self.rest = self.rest.trim_start().strip_prefix(')')?;
             n
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(k, _)| matches!(*k, "round" | "mod" | "rem"))
+        {
+            self.rest = inner;
+            self.step_function(name, depth + 1)?
         } else if let Some((name, inner)) = s
             .split_once('(')
             .filter(|(name, _)| matches!(*name, "sin" | "cos" | "tan"))
@@ -145,11 +241,16 @@ impl Parser<'_> {
             self.rest = rest;
             match unit {
                 "" => Quantity::Scalar(n),
+                "s" => Quantity::Time(n),
+                "ms" => Quantity::Time(n / 1000.),
                 "deg" => Quantity::Angle(n.to_radians()),
                 "rad" => Quantity::Angle(n),
                 "turn" => Quantity::Angle(n * std::f64::consts::TAU),
                 "grad" => Quantity::Angle((n * 0.9).to_radians()),
-                "%" => Quantity::Length(0., n),
+                "%" => match self.basis {
+                    Some(b) => Quantity::Length(n * b / 100., 0.),
+                    None => Quantity::Length(0., n),
+                },
                 _ => Quantity::Length(n * self.metrics.scale(unit)?, 0.),
             }
         };
@@ -173,8 +274,15 @@ impl Parser<'_> {
     }
 }
 fn parse(s: &str, metrics: Metrics) -> Option<Quantity> {
+    parse_with_basis(s, metrics, None)
+}
+fn parse_with_basis(s: &str, metrics: Metrics, basis: Option<f64>) -> Option<Quantity> {
     let s = s.trim().to_ascii_lowercase();
-    let mut parser = Parser { rest: &s, metrics };
+    let mut parser = Parser {
+        rest: &s,
+        metrics,
+        basis,
+    };
     let q = parser.expr(0, 0)?;
     parser.rest.trim().is_empty().then_some(q)
 }
@@ -215,10 +323,14 @@ pub fn fold(s: &str) -> Option<String> {
         _ => None,
     }
 }
-pub(crate) fn computed_number(s: &str) -> Option<String> {
+pub fn number(s: &str) -> Option<f64> {
     let Quantity::Scalar(n) = parse(s, Metrics::default())? else {
         return None;
     };
+    Some(n)
+}
+pub(crate) fn computed_number(s: &str) -> Option<String> {
+    let n = number(s)?;
     Some(fmt(if n.is_nan() {
         0.
     } else {
@@ -227,7 +339,7 @@ pub(crate) fn computed_number(s: &str) -> Option<String> {
 }
 pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
     let (x, p) = match parse(s, metrics)? {
-        Quantity::Angle(_) => return None,
+        Quantity::Time(_) | Quantity::Angle(_) => return None,
         Quantity::Scalar(n) => (n, 0.),
         Quantity::Length(x, p) => (x, p),
     };
@@ -247,9 +359,63 @@ pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
         )
     })
 }
+pub(crate) fn dimension(name: &str, s: &str) -> Option<String> {
+    match (name, parse(s, Metrics::default())?) {
+        ("rotate", Quantity::Angle(n)) => Some(format!("{}deg", fmt(n.to_degrees()))),
+        ("transition-delay", Quantity::Time(n)) => Some(format!("{}s", fmt(n))),
+        _ => None,
+    }
+}
+/// Percentage steps are non-linear. Save the cascade's relative-unit metrics
+/// and resolve each expression with the actual containing width during layout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarginExpressions {
+    pub uses_ch: bool,
+    pub(crate) values: [Option<String>; 4],
+    pub(crate) metrics: Metrics,
+}
+impl MarginExpressions {
+    pub fn resolve(&self, i: usize, width: f32, ch: Option<f64>) -> Option<f32> {
+        Metrics { ch, ..self.metrics }.length(self.values.get(i)?.as_deref()?, Some(width))
+    }
+}
+pub fn has_step(v: &str) -> bool {
+    v.contains("round(") || v.contains("mod(") || v.contains("rem(")
+}
+impl Metrics {
+    pub(crate) fn current(font_size: f32) -> Self {
+        Self {
+            ch: None,
+            fs: font_size.into(),
+            rfs: crate::root_em().into(),
+            vw: crate::assumed_viewport_width().into(),
+            vh: crate::assumed_viewport_height().into(),
+        }
+    }
+    pub fn length(self, s: &str, basis: Option<f32>) -> Option<f32> {
+        let Quantity::Length(n, 0.) = parse_with_basis(s, self, basis.map(f64::from))? else {
+            return None;
+        };
+        Some(if n.is_nan() {
+            0.
+        } else {
+            n.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        })
+    }
+}
+#[test]
+fn stepped_values() {
+    assert_eq!(number("round(-1.5)"), Some(-1.));
+    assert_eq!(number("mod(-18,5)"), Some(2.));
+    assert_eq!(number("rem(-18,5)"), Some(-3.));
+    assert!(number("round(1,0)").unwrap().is_nan());
+    assert!(number("round(1px,2)").is_none());
+    assert!(number("mod(1,1s)").is_none());
+}
 #[test]
 fn units_and_precedence() {
     let m = Metrics {
+        ch: None,
         fs: 12.,
         rfs: 16.,
         vw: 1000.,

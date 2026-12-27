@@ -546,28 +546,7 @@ pub(crate) fn collect_used_insets(b: &layout::LayoutBox, out: &mut HashMap<usize
     }
 }
 
-/// Gather used margins and measured grid tracks for CSSOM in one traversal.
-pub(crate) fn collect_used_geometry(
-    b: &layout::LayoutBox,
-    out: &mut HashMap<usize, [f32; 4]>,
-    tracks: &mut HashMap<usize, [Vec<f32>; 2]>,
-    inv: f32,
-) {
-    if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
-        tracks.insert(
-            node.0,
-            grid.tracks
-                .each_ref()
-                .map(|axis| axis.iter().map(|size| size * inv).collect()),
-        );
-    }
-    if let (Some(node), Some(margins)) = (b.node, b.used_margins) {
-        out.entry(node.0).or_insert(margins);
-    }
-    for c in &b.children {
-        collect_used_geometry(c, out, tracks, inv);
-    }
-}
+pub(crate) use layout::collect_used_geometry;
 
 /// Standalone layout pass that produces the per-node rect table (CSS px, document-absolute) for a
 /// `doc` + `styles`, WITHOUT touching `Engine` state. Used to seed the JS session's `layout_rects`

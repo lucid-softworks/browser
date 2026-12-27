@@ -668,7 +668,7 @@ pub(crate) fn collect_inline_items(
         );
         if is_element_box {
             if let Some(cs) = style_of(&child, styles) {
-                crate::block::resolve_margin_percentages(&mut child, cs, cb_width);
+                crate::block::resolve_margin_percentages(&mut child, cs, cb_width, measurer);
             }
         }
         let is_atomic = is_element_box

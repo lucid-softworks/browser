@@ -1199,6 +1199,7 @@ pub(crate) fn compute_element_style<'a>(
         width_ch: None,
         margin_ch: [0.; 4],
         margin_pct: [None; 4],
+        margin_math: None,
         aspect_ratio_set: false,
         aspect_ratio: None,
         aspect_ratio_auto: false,
@@ -1332,6 +1333,8 @@ pub(crate) fn compute_element_style<'a>(
         "background-color",
         "contain-intrinsic-size",
         "contain-intrinsic-width",
+        "rotate",
+        "transition-delay",
         "scale",
         "contain-intrinsic-height",
         "contain-intrinsic-inline-size",
@@ -1883,6 +1886,7 @@ fn cascade_pseudo(
     ps.width_ch = None;
     ps.margin_ch = [0.; 4];
     ps.margin_pct = [None; 4];
+    ps.margin_math = None;
     ps.height = None;
     ps.height_pct = None;
     ps.height_pct_offset = 0.;
@@ -2038,6 +2042,7 @@ pub fn compute_pseudo_style(
     ps.width_ch = None;
     ps.margin_ch = [0.; 4];
     ps.margin_pct = [None; 4];
+    ps.margin_math = None;
     ps.height = None;
     ps.height_pct = None;
     ps.height_pct_offset = 0.;

@@ -865,14 +865,22 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                     }
                 })
             } else if let Some(idx) = margin_idx {
-                // Auto and percentage margins need the used value when a box exists.
+                // Refresh used geometry before borrowing the computed style cache.
+                crate::forced_layout::ensure_layout_fresh(&state);
                 with_computed_style(&state, n, |cs| match cs {
-                    Some(cs) if cs.margin_auto[idx] || cs.margin_pct[idx].is_some() => state
-                        .used_margins
-                        .borrow()
-                        .get(&n.0)
-                        .map(|&(t, r, b, l)| style::serialize_px([t, r, b, l][idx]))
-                        .unwrap_or_else(|| cs.get_property(&name)),
+                    Some(cs)
+                        if cs.margin_auto[idx]
+                            || cs.margin_pct[idx].is_some()
+                            || cs.margin_ch[idx] != 0.
+                            || cs.margin_math.is_some() =>
+                    {
+                        state
+                            .used_margins
+                            .borrow()
+                            .get(&n.0)
+                            .map(|&(t, r, b, l)| style::serialize_px([t, r, b, l][idx]))
+                            .unwrap_or_else(|| cs.get_property(&name))
+                    }
                     Some(cs) => cs.get_property(&name),
                     None => String::new(),
                 })

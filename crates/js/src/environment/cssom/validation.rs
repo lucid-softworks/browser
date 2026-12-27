@@ -115,6 +115,22 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if OPACITY_VALUED.contains(&name) {
         return number(v.strip_suffix('%').unwrap_or(v)).is_some();
     }
+    if calc::has_step(v) {
+        if NONNEG_LENGTH_LONGHANDS.contains(&name)
+            || matches!(
+                name,
+                "margin-left" | "margin-right" | "margin-top" | "margin-bottom" | "flex-basis"
+            )
+        {
+            // Only the dimension matters here. Layout supplies the actual percentage basis.
+            return calc::Metrics::default().length(v, Some(1.)).is_some();
+        }
+        if name == "scale" {
+            return words(v).iter().all(|part| {
+                calc::number(part).is_some() || part.strip_suffix('%').and_then(number).is_some()
+            });
+        }
+    }
     if NONNEG_LENGTH_LONGHANDS.contains(&name) {
         return one("auto min-content max-content fit-content", v)
             || function(v, "fit-content")
@@ -271,7 +287,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         }
         "z-index" | "order" => {
             let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
-            name == "z-index" && v == "auto"
+            name == "z-index" && (v == "auto" || v.contains('(') && calc::number(v).is_some())
                 || !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
         }
         "fill" | "stroke" => {
