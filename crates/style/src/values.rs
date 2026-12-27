@@ -405,6 +405,8 @@ pub struct ComputedStyle {
     pub display_block: bool,
     /// The full display mode. Drives layout dispatch.
     pub display: Display,
+    /// Canonical display spelling when the formatting context alone loses information.
+    pub display_detail: Option<&'static str>,
     /// Nearest box-generating ancestor, for blockification across display:contents.
     pub box_parent_display: Display,
     /// CSS `box-sizing`: whether `width`/`height` include padding+border. Not inherited.

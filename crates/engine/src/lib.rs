@@ -1268,6 +1268,39 @@ mod tests {
     }
 
     #[test]
+    fn display_canonicalization_preserves_list_items_and_blockifies_positioned_boxes() {
+        let doc = html::parse(
+            r#"<div></div><li></li><script>
+          const d=document.querySelector("div");
+          for (const value of ["flow","list-item block flow","list-item inline flow-root","flow-root run-in","inline flex"]) {
+            d.style.display=value;
+            console.log(d.style.display,getComputedStyle(d).display);
+          }
+          d.style.position="absolute";
+          console.log(getComputedStyle(d).display);
+          d.style.display="inline list-item";
+          console.log(getComputedStyle(d).display);
+          d.style.display="list-item grid";
+          console.log(d.style.display,getComputedStyle(document.querySelector("li")).display);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "block block",
+                "list-item list-item",
+                "inline flow-root list-item inline flow-root list-item",
+                "run-in flow-root run-in flow-root",
+                "inline-flex inline-flex",
+                "flex",
+                "list-item",
+                "inline list-item list-item"
+            ]
+        );
+    }
+
+    #[test]
     fn explicit_display_inherit_keeps_nested_flex_items_in_a_row() {
         let mut e = load_rendered(
             r#"<body><div id="row" style="display:flex">

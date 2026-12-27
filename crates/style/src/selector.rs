@@ -2183,7 +2183,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          ul { display: block; margin: 1em 0; padding-left: 40px; list-style-type: disc }
          ol { display: block; margin: 1em 0; padding-left: 40px; list-style-type: decimal }
          ul ul, ul ol, ol ul, ol ol, menu ul, menu ol { margin-block: 0 }
-         li { display: block }
+         li { display: list-item }
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
          center { display: block; text-align: -webkit-center }

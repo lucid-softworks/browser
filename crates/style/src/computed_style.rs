@@ -35,6 +35,7 @@ impl Default for ComputedStyle {
             display_none: false,
             display_block: false,
             display: Display::Inline,
+            display_detail: None,
             box_parent_display: Display::Inline,
             box_sizing: BoxSizing::ContentBox,
             position: Position::Static,
@@ -467,6 +468,9 @@ impl ComputedStyle {
         }
         match name.as_str() {
             // --- display / box model mode ---
+            "display" if self.display != Display::None && self.display_detail.is_some() => {
+                self.display_detail.unwrap_or_default().into()
+            }
             "display" => match self.display {
                 Display::None => "none",
                 Display::Contents => "contents",
@@ -477,6 +481,7 @@ impl ComputedStyle {
                 Display::InlineFlex => "inline-flex",
                 Display::Grid if self.grid_lanes => "grid-lanes",
                 Display::Grid => "grid",
+                Display::InlineGrid if self.grid_lanes => "inline-grid-lanes",
                 Display::InlineGrid => "inline-grid",
                 Display::Table => "table",
                 Display::TableRow => "table-row",

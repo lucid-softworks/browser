@@ -2252,34 +2252,7 @@ pub(crate) fn apply_declaration(
             "vertical-lr" | "sideways-lr" => style.writing_mode = WritingMode::VerticalLr,
             _ => {}
         },
-        "display" => match val.trim().to_ascii_lowercase().as_str() {
-            "inherit" => {
-                style.display = parent.display;
-                style.grid_lanes = parent.grid_lanes;
-            }
-            "none" => style.display = Display::None,
-            "contents" => style.display = Display::Contents,
-            "block" => style.display = Display::Block,
-            "inline" | "initial" | "unset" => style.display = Display::Inline,
-            "inline-block" => style.display = Display::InlineBlock,
-            "flex" => style.display = Display::Flex,
-            "inline-flex" => style.display = Display::InlineFlex,
-            "grid" | "grid-lanes" => {
-                style.display = Display::Grid;
-                style.grid_lanes = val.trim().eq_ignore_ascii_case("grid-lanes");
-            }
-            "inline-grid" => style.display = Display::InlineGrid,
-            "table" => style.display = Display::Table,
-            "table-row" => style.display = Display::TableRow,
-            "table-cell" => style.display = Display::TableCell,
-            "table-row-group" => style.display = Display::TableRowGroup,
-            "table-header-group" => style.display = Display::TableHeaderGroup,
-            "table-footer-group" => style.display = Display::TableFooterGroup,
-            "table-caption" => style.display = Display::TableCaption,
-            "table-column" => style.display = Display::TableColumn,
-            "table-column-group" => style.display = Display::TableColumnGroup,
-            _ => {}
-        },
+        "display" => style.set_display(val.trim(), parent),
         "position-area" => {
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "inherit" => Some(parent.get_property(prop)),
