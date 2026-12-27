@@ -792,6 +792,45 @@ mod tests {
     }
 
     #[test]
+    fn location_protocol_rejects_invalid_schemes_before_navigation() {
+        let mut e = load_rendered(
+            "<body><script>window.ready = true</script></body>",
+            "browser_location_protocol.html",
+            320,
+            200,
+        );
+        let href = e.console_eval("location.href");
+        assert_eq!(
+            e.console_eval(
+                r#"['x\0','\0x','1x','x!',' x','x ','\t'].every(s => {
+            try { location.protocol = s; return false; }
+            catch (e) { return e instanceof DOMException && e.name === 'SyntaxError'; }
+        })"#
+            ),
+            "true"
+        );
+        assert_eq!(e.console_eval("location.href"), href);
+        assert_eq!(e.take_navigation_request(), None);
+        let doc = html::parse(
+            r#"<script>
+            const url = new URL(location.href);
+            url.protocol = 'x!';
+            console.log(url.href);
+            location.protocol = 'hTt\np:';
+            console.log(location.href);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/path?a#b");
+        assert_eq!(
+            logs,
+            [
+                "https://example.org/path?a#b",
+                "http://example.org/path?a#b"
+            ]
+        );
+    }
+
+    #[test]
     fn location_reload_requests_current_url_without_appending_history() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",

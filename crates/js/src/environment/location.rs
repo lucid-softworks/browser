@@ -165,6 +165,20 @@ impl Location {
             "toString" => return Ok(self.get(ctx, "href")),
             "reload" if self.detached.is_some() => return Ok(Undefined),
             "reload" => self.current.borrow().clone(),
+            "protocol" => {
+                let value = primitives::decode_lumen_string(&ctx.coerce_string(a)?);
+                let current = self.current.borrow();
+                let Some(old) = current.as_ref() else {
+                    return Ok(Undefined);
+                };
+                let next = old
+                    .with_protocol(&value)
+                    .ok_or_else(|| exception(ctx, "SyntaxError", "Invalid URL scheme"))?;
+                if !matches!(next.scheme(), "http" | "https") || old.scheme() == next.scheme() {
+                    return Ok(Undefined);
+                }
+                Some(next)
+            }
             "hash" | "search" => {
                 let value = primitives::decode_lumen_string(&ctx.coerce_string(a)?);
                 let mut u = self.current.borrow().clone();
@@ -197,7 +211,7 @@ impl Location {
         ] {
             let loc = self.clone();
             let get = ctx.new_native_fn(name, 0, Rc::new(move |ctx, _, _| Ok(loc.get(ctx, name))));
-            let set = (matches!(name, "href" | "hash")
+            let set = (matches!(name, "href" | "hash" | "protocol")
                 || name == "search" && self.detached.is_none())
             .then(|| {
                 let loc = self.clone();
