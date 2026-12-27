@@ -2194,12 +2194,13 @@ pub(crate) fn apply_declaration(
                 style.justify_content_css = computed;
             }
         }
-        "place-items" => {
+        "place-items" | "place-self" => {
+            let is_self = prop == "place-self";
             // Recognize a single shared position or two independent positions.
             let v = val.trim();
             let valid = |a: &str, j: &str| {
-                parse_items_value(a, false, false, false).is_some()
-                    && parse_items_value(j, true, false, true).is_some()
+                parse_items_value(a, false, is_self, false).is_some()
+                    && parse_items_value(j, true, is_self, !is_self).is_some()
             };
             let pair = if valid(v, v) {
                 Some((v, v))
@@ -2211,7 +2212,7 @@ pub(crate) fn apply_declaration(
             if let Some((align, justify)) = pair {
                 apply_declaration(
                     style,
-                    "align-items",
+                    if is_self { "align-self" } else { "align-items" },
                     align,
                     parent,
                     current_color,
@@ -2220,7 +2221,11 @@ pub(crate) fn apply_declaration(
                 );
                 apply_declaration(
                     style,
-                    "justify-items",
+                    if is_self {
+                        "justify-self"
+                    } else {
+                        "justify-items"
+                    },
                     justify,
                     parent,
                     current_color,

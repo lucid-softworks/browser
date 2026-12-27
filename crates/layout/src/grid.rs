@@ -5,12 +5,25 @@ use std::collections::HashMap;
 // Grid layout (basic explicit-track, row-major placement)
 // ---------------------------------------------------------------------------------------------
 
-/// Resolve a specified width or auto-margin shrink-to-fit width into a content
+fn inline_alignment<'a>(
+    item: &'a style::ComputedStyle,
+    parent: &'a style::ComputedStyle,
+) -> &'a str {
+    let value = if item.justify_self == "auto" {
+        &parent.justify_items
+    } else {
+        &item.justify_self
+    };
+    value.split_whitespace().last().unwrap_or("normal")
+}
+
+/// Resolve a specified width or a non-stretching fit-content width into a content
 /// width. Use the same conversion for row measurement and final placement.
 fn grid_item_width(
     child: &mut LayoutBox,
     cs: &style::ComputedStyle,
     w: f32,
+    parent: &style::ComputedStyle,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> Option<f32> {
@@ -27,14 +40,20 @@ fn grid_item_width(
         intrinsic_width(child, styles, measurer) - edges
     } else if cs.width_min_content {
         crate::table::cell_min_content_width(child, styles, measurer) - edges
-    } else if auto_margin {
+    } else if auto_margin
+        || !matches!(
+            inline_alignment(cs, parent),
+            "stretch" | "normal" | "legacy"
+        )
+    {
         let left = if cs.margin_auto[3] { 0. } else { d.margin.left };
         let right = if cs.margin_auto[1] {
             0.
         } else {
             d.margin.right
         };
-        intrinsic_width(child, styles, measurer).min(w - left - right) - edges
+        let min = crate::table::cell_min_content_width(child, styles, measurer);
+        intrinsic_width(child, styles, measurer).min((w - left - right).max(min)) - edges
     } else {
         return None;
     };
@@ -185,7 +204,7 @@ pub(crate) fn layout_grid(
             let d = &child.dimensions;
             let margins = d.margin.left + d.margin.right;
             let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
-            let width = grid_item_width(child, &ccs, content.width, styles, measurer)
+            let width = grid_item_width(child, &ccs, content.width, &cs, styles, measurer)
                 .unwrap_or_else(|| (intrinsic_width(child, styles, measurer) - edges).max(0.));
             lane_ends[row..row + row_span].fill(x + width + edges + margins + cs.column_gap);
             // Definite placements occupy lanes but leave the auto cursor alone.
@@ -382,8 +401,8 @@ pub(crate) fn layout_grid(
         let cw = p
             .lane
             .map(|(_, width)| width)
-            .or_else(|| grid_item_width(child, &ccs, w, styles, measurer))
-            .unwrap_or((w - edges_h).max(0.0));
+            .or_else(|| grid_item_width(child, &ccs, w, &cs, styles, measurer))
+            .unwrap_or_else(|| clamp_width(child, (w - edges_h).max(0.), w, styles));
         child.dimensions.content.width = cw;
         let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
             child.dimensions.content.height
@@ -493,53 +512,75 @@ pub(crate) fn layout_grid(
         let item_width = p
             .lane
             .map(|(_, width)| width)
-            .or_else(|| grid_item_width(child, &ccs, w, styles, measurer));
+            .or_else(|| grid_item_width(child, &ccs, w, &cs, styles, measurer));
         let m = child.dimensions.margin;
         let b = child.dimensions.border;
         let pad = child.dimensions.padding;
         let edges_h = m.left + m.right + b.left + b.right + pad.left + pad.right;
         let edges_v = m.top + m.bottom + b.top + b.bottom + pad.top + pad.bottom;
         let available = (w - edges_h).max(0.);
-        let center = p.lane.is_none()
-            && !ccs.margin_auto[1]
-            && !ccs.margin_auto[3]
-            && cs.justify_items == "center";
-        let cw = item_width.unwrap_or_else(|| {
-            if center {
-                intrinsic_width(child, styles, measurer).min(available)
-            } else {
-                available
+        let cw = item_width.unwrap_or_else(|| clamp_width(child, available, w, styles));
+        let inline_off = if p.lane.is_some() || ccs.margin_auto[1] || ccs.margin_auto[3] {
+            0.
+        } else {
+            match inline_alignment(&ccs, &cs) {
+                "center" => (available - cw) * 0.5,
+                "end" | "self-end" | "flex-end" | "right" => available - cw,
+                _ => 0.,
             }
-        });
-        let inline_off = if center { (available - cw) * 0.5 } else { 0. };
+        };
         let r = p.row.min(used_rows);
         // Cross-axis size + offset (margin-box top within the cell) per `align-items`/`align-self`.
         // Stretch fills the row; everything else uses the content height and is positioned.
-        let item_height = |height: f32| clamp_height(child, height, h, styles);
-        let (ch, cross_off) = match resolved_align[p.idx] {
-            style::AlignSelf::Stretch => (
-                item_height(ccs.height.unwrap_or((h - edges_v).max(0.0))),
-                0.0,
-            ),
-            align => {
-                let item_ch = item_height(ccs.height.unwrap_or(measured_h[p.idx]));
-                let item_mbh = item_ch + edges_v;
-                let off = match align {
-                    style::AlignSelf::FlexEnd => (h - item_mbh).max(0.0),
-                    style::AlignSelf::Center => ((h - item_mbh) / 2.0).max(0.0),
-                    style::AlignSelf::Baseline => first_bl[p.idx]
-                        .filter(|_| row_ascent[r] > f32::MIN)
-                        .map_or(0.0, |o| row_ascent[r] - o),
-                    style::AlignSelf::LastBaseline => last_bl[p.idx]
-                        .filter(|_| row_descent[r] > f32::MIN)
-                        .map_or(0.0, |o| (h - row_descent[r]) - o),
-                    _ => 0.0, // FlexStart / Auto
-                };
-                (item_ch, off)
+        let auto_top = ccs.margin_auto[0];
+        let auto_bottom = ccs.margin_auto[2];
+        let align = resolved_align[p.idx];
+        let definite = ccs
+            .height
+            .or_else(|| ccs.height_pct.map(|p| p * h + ccs.height_pct_offset));
+        let height = if let Some(px) = definite {
+            if ccs.box_sizing == style::BoxSizing::BorderBox {
+                px - b.top - b.bottom - pad.top - pad.bottom
+            } else {
+                px
+            }
+        } else if align == style::AlignSelf::Stretch && !auto_top && !auto_bottom {
+            h - edges_v
+        } else {
+            measured_h[p.idx]
+        };
+        let ch = clamp_height(child, height.max(0.), h, styles);
+        let free = (h - ch - edges_v).max(0.);
+        let cross_off = if auto_top || auto_bottom {
+            let share = if auto_top && auto_bottom {
+                free / 2.
+            } else {
+                free
+            };
+            let margin = &mut child.dimensions.margin;
+            if auto_top {
+                margin.top = share;
+            }
+            if auto_bottom {
+                margin.bottom = share;
+            }
+            child.used_margins = Some([margin.top, margin.right, margin.bottom, margin.left]);
+            0.
+        } else {
+            match align {
+                style::AlignSelf::FlexEnd => free,
+                style::AlignSelf::Center => free / 2.,
+                style::AlignSelf::Baseline => first_bl[p.idx]
+                    .filter(|_| row_ascent[r] > f32::MIN)
+                    .map_or(0.0, |o| row_ascent[r] - o),
+                style::AlignSelf::LastBaseline => last_bl[p.idx]
+                    .filter(|_| row_descent[r] > f32::MIN)
+                    .map_or(0.0, |o| (h - row_descent[r]) - o),
+                _ => 0.,
             }
         };
         let cx = cell_x + inline_off + m.left + b.left + pad.left;
-        let cy = cell_y + cross_off + m.top + b.top + pad.top;
+        let cy = cell_y + cross_off + child.dimensions.margin.top + b.top + pad.top;
         child.dimensions.content = Rect {
             x: cx,
             y: cy,
