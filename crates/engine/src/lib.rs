@@ -7091,6 +7091,38 @@ mod tests {
     }
 
     #[test]
+    fn validity_state_is_live_and_uses_full_value_patterns() {
+        let doc = html::parse(
+            r#"<input value=abc><script>
+        const el=document.querySelector('input'), validity=el.validity;
+        console.log(validity===el.validity, validity instanceof ValidityState,validity.valid);
+        el.pattern='[A-Z]+';
+        console.log(validity.patternMismatch,validity.valid);
+        el.value='';
+        console.log(validity.patternMismatch);
+        el.value='ABC';
+        console.log(validity.patternMismatch);
+        el.value='ABCD1';
+        console.log(validity.patternMismatch);
+        el.pattern='a)(b';
+        console.log(validity.patternMismatch);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true true",
+                "true false",
+                "false",
+                "false",
+                "true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn will_validate_tracks_type_and_disabled_ancestors() {
         let doc = html::parse(
             r#"<body><fieldset disabled><legend></legend><legend></legend></fieldset>
