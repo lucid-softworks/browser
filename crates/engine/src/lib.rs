@@ -6554,6 +6554,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the live MariaDB homepage and the default script budget"]
+    fn mariadb_startup_leaves_search_and_navigation_interactive() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://mariadb.org/"), 0);
+        e.render();
+        let title = e.console_eval("document.title");
+        assert!(!e.script_execution_stopped(), "{title}");
+        assert!(title.contains("MariaDB"), "{title}");
+        let ready = e.console_eval(
+            r#"
+            (() => {
+                function hittable(el) {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 &&
+                        el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+                }
+                return Array.from(document.querySelectorAll('input[type="search"]')).some(hittable)
+                    && Array.from(document.querySelectorAll('nav a[href]')).some(a =>
+                        a.textContent.trim() === 'Documentation' && hittable(a));
+            })()
+        "#,
+        );
+        assert!(!e.script_execution_stopped(), "{ready}");
+        assert_eq!(ready, "true");
+    }
+
+    #[test]
     fn link_at_returns_resolved_url_for_anchor_text() {
         // A page with a single anchor. The engine needs a font to lay text out; if none is
         // available in this environment, skip (layout produces no text boxes).
