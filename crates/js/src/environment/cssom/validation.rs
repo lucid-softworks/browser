@@ -86,6 +86,19 @@ fn fit(v: &str) -> bool {
                 .is_some_and(|v| v >= 0.)
     })) && it.next().is_none()
 }
+fn will_change(value: &str) -> bool {
+    let parts = split(value, |c| c == ',');
+    parts.iter().all(|feature| {
+        style::custom_ident(feature).is_some_and(|ident| {
+            match ident.to_ascii_lowercase().as_str() {
+                "auto" => parts.len() == 1,
+                "will-change" | "none" | "all" => false,
+                _ => true,
+            }
+        })
+    })
+}
+
 pub(super) fn valid(name: &str, value: &str) -> bool {
     let lower = css::strip_comments(value).trim().to_ascii_lowercase();
     let v = lower.as_str();
@@ -100,6 +113,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     }
     if name == "font-family" {
         return style::serialize_font_family(value).is_some();
+    }
+    if name == "will-change" {
+        return will_change(v);
     }
     if name == "font" {
         return one("caption icon menu message-box small-caption status-bar", v)
