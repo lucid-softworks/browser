@@ -180,6 +180,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
         {
             anchor::serialize(&s, 0).unwrap_or(s)
         }
+        "text-decoration-line" => style::text_decoration_line(&s).unwrap_or_default(),
         "font-family" => style::serialize_font_family(v).unwrap_or_default(),
         "background-image" if s.contains("-gradient(") => {
             style::serialize_gradient(&s).unwrap_or(s)

@@ -3330,6 +3330,15 @@ pub(crate) fn apply_declaration(
         }
         // --- text-decoration (underline / line-through) ---
         "text-decoration" | "text-decoration-line" => {
+            // Computed style also exposes blink and error decorations, which
+            // have no corresponding paint flag.
+            if let Some(line) = text_decoration_line(val) {
+                style
+                    .extra_properties
+                    .insert("text-decoration-line".into(), line);
+            } else {
+                style.extra_properties.remove("text-decoration-line");
+            }
             apply_text_decoration(style, val);
         }
 
