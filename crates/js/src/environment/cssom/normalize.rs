@@ -77,6 +77,30 @@ fn spacing(s: &str) -> String {
     s.into()
 }
 pub(super) fn value(name: &str, v: &str) -> String {
+    // Normalizing -0 or folding relative lengths here would change the result
+    // of a subsequent sign() calculation before font metrics are available.
+    if matches!(
+        name,
+        "scale"
+            | "z-index"
+            | "rotate"
+            | "transition-delay"
+            | "image-resolution"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "margin"
+            | "margin-left"
+            | "margin-right"
+            | "margin-top"
+            | "margin-bottom"
+    ) && calc::has_sign(&v.to_ascii_lowercase())
+    {
+        let unclosed = v
+            .matches('(')
+            .count()
+            .saturating_sub(v.matches(')').count());
+        return format!("{v}{}", ")".repeat(unclosed));
+    }
     // A pending substitution keeps its original component values until computed-value time.
     if name == "color" && substitutions(v) {
         return v.trim().to_owned();

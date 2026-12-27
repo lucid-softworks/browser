@@ -71,16 +71,33 @@ enum Quantity {
     Scalar(f64),
     Angle(f64),
     Time(f64),
+    Resolution(f64),
+    Flex(f64),
     Length(f64, f64),
 }
 impl Quantity {
     fn scale(self, n: f64) -> Self {
         match self {
+            Self::Resolution(x) => Self::Resolution(x * n),
+            Self::Flex(x) => Self::Flex(x * n),
             Self::Time(x) => Self::Time(x * n),
             Self::Angle(x) => Self::Angle(x * n),
             Self::Scalar(x) => Self::Scalar(x * n),
             Self::Length(x, p) => Self::Length(x * n, p * n),
         }
+    }
+    fn sign_function(self, abs: bool) -> Option<Self> {
+        use Quantity::*;
+        let n = match self {
+            Scalar(n) | Time(n) | Angle(n) | Resolution(n) | Flex(n) | Length(n, 0.) => n,
+            Length(0., p) => p,
+            Length(_, _) => return None,
+        };
+        if abs {
+            return Some(self.scale(if n.is_sign_negative() { -1. } else { 1. }));
+        }
+        // Preserve both signed zero and NaN through nested expressions.
+        Some(Scalar(if n == 0. || n.is_nan() { n } else { n.signum() }))
     }
     fn combine(self, op: u8, rhs: Self) -> Option<Self> {
         use Quantity::*;
@@ -89,6 +106,10 @@ impl Quantity {
             (a, b'/', Scalar(n)) => Some(a.scale(1. / n)),
             (Scalar(a), b'+', Scalar(b)) => Some(Scalar(a + b)),
             (Scalar(a), b'-', Scalar(b)) => Some(Scalar(a - b)),
+            (Resolution(a), b'+', Resolution(b)) => Some(Resolution(a + b)),
+            (Resolution(a), b'-', Resolution(b)) => Some(Resolution(a - b)),
+            (Flex(a), b'+', Flex(b)) => Some(Flex(a + b)),
+            (Flex(a), b'-', Flex(b)) => Some(Flex(a - b)),
             (Time(a), b'+', Time(b)) => Some(Time(a + b)),
             (Time(a), b'-', Time(b)) => Some(Time(a - b)),
             (Angle(a), b'+', Angle(b)) => Some(Angle(a + b)),
@@ -196,7 +217,10 @@ impl Parser<'_> {
         let mut lhs = if let Some(inner) = s.strip_prefix("calc(").or_else(|| s.strip_prefix('(')) {
             self.rest = inner;
             let n = self.expr(0, depth + 1)?;
-            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            // CSS closes open function blocks at the end of a declaration.
+            if !self.rest.trim().is_empty() {
+                self.rest = self.rest.trim_start().strip_prefix(')')?;
+            }
             n
         } else if let Some((name, inner)) = s
             .split_once('(')
@@ -218,6 +242,33 @@ impl Parser<'_> {
                 "sin" => radians.sin(),
                 "cos" => radians.cos(),
                 _ => radians.tan(),
+            })
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(name, _)| matches!(*name, "abs" | "sign"))
+        {
+            self.rest = inner;
+            let arg = self.expr(0, depth + 1)?;
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            arg.sign_function(name == "abs")?
+        } else if let Some(inner) = s.strip_prefix("clamp(") {
+            self.rest = inner;
+            let Quantity::Scalar(minimum) = self.expr(0, depth + 1)? else {
+                return None;
+            };
+            self.rest = self.rest.trim_start().strip_prefix(',')?;
+            let Quantity::Scalar(value) = self.expr(0, depth + 1)? else {
+                return None;
+            };
+            self.rest = self.rest.trim_start().strip_prefix(',')?;
+            let Quantity::Scalar(maximum) = self.expr(0, depth + 1)? else {
+                return None;
+            };
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            Quantity::Scalar(if minimum.is_nan() || value.is_nan() || maximum.is_nan() {
+                f64::NAN
+            } else {
+                minimum.max(value.min(maximum))
             })
         } else if let Some((v, rest)) = [
             ("infinity", f64::INFINITY),
@@ -241,6 +292,11 @@ impl Parser<'_> {
             self.rest = rest;
             match unit {
                 "" => Quantity::Scalar(n),
+                "dpi" => Quantity::Resolution(n / 96.),
+                "dppx" | "x" => Quantity::Resolution(n),
+                "dpcm" => Quantity::Resolution(n * 2.54 / 96.),
+                "fr" => Quantity::Flex(n),
+                "cqw" => Quantity::Length(n * self.basis.unwrap_or(self.metrics.vw) / 100., 0.),
                 "s" => Quantity::Time(n),
                 "ms" => Quantity::Time(n / 1000.),
                 "deg" => Quantity::Angle(n.to_radians()),
@@ -324,22 +380,29 @@ pub fn fold(s: &str) -> Option<String> {
     }
 }
 pub fn number(s: &str) -> Option<f64> {
-    let Quantity::Scalar(n) = parse(s, Metrics::default())? else {
-        return None;
-    };
-    Some(n)
+    Metrics::default().number(s, None)
 }
-pub(crate) fn computed_number(s: &str) -> Option<String> {
-    let n = number(s)?;
-    Some(fmt(if n.is_nan() {
-        0.
-    } else {
-        n.clamp(f32::MIN as f64, f32::MAX as f64)
-    }))
+impl Metrics {
+    pub(crate) fn number(self, s: &str, basis: Option<f32>) -> Option<f64> {
+        let Quantity::Scalar(n) = parse_with_basis(s, self, basis.map(f64::from))? else {
+            return None;
+        };
+        Some(n)
+    }
+    pub(crate) fn computed_number(self, s: &str, basis: Option<f32>) -> Option<String> {
+        let n = self.number(s, basis)?;
+        Some(fmt(if n.is_nan() {
+            0.
+        } else {
+            n.clamp(f32::MIN as f64, f32::MAX as f64)
+        }))
+    }
 }
 pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
     let (x, p) = match parse(s, metrics)? {
-        Quantity::Time(_) | Quantity::Angle(_) => return None,
+        Quantity::Time(_) | Quantity::Angle(_) | Quantity::Flex(_) | Quantity::Resolution(_) => {
+            return None
+        }
         Quantity::Scalar(n) => (n, 0.),
         Quantity::Length(x, p) => (x, p),
     };
@@ -359,11 +422,19 @@ pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
         )
     })
 }
-pub(crate) fn dimension(name: &str, s: &str) -> Option<String> {
-    match (name, parse(s, Metrics::default())?) {
-        ("rotate", Quantity::Angle(n)) => Some(format!("{}deg", fmt(n.to_degrees()))),
-        ("transition-delay", Quantity::Time(n)) => Some(format!("{}s", fmt(n))),
-        _ => None,
+impl Metrics {
+    pub(crate) fn dimension(self, name: &str, s: &str, basis: Option<f32>) -> Option<String> {
+        match (name, parse_with_basis(s, self, basis.map(f64::from))?) {
+            ("image-resolution", Quantity::Resolution(n)) if n >= 0. => {
+                Some(format!("{}dppx", fmt(n)))
+            }
+            ("grid-template-rows" | "grid-template-columns", Quantity::Flex(n)) if n >= 0. => {
+                Some(format!("{}fr", fmt(n)))
+            }
+            ("rotate", Quantity::Angle(n)) => Some(format!("{}deg", fmt(n.to_degrees()))),
+            ("transition-delay", Quantity::Time(n)) => Some(format!("{}s", fmt(n))),
+            _ => None,
+        }
     }
 }
 /// Percentage steps are non-linear. Save the cascade's relative-unit metrics
@@ -379,8 +450,11 @@ impl MarginExpressions {
         Metrics { ch, ..self.metrics }.length(self.values.get(i)?.as_deref()?, Some(width))
     }
 }
-pub fn has_step(v: &str) -> bool {
-    v.contains("round(") || v.contains("mod(") || v.contains("rem(")
+pub fn has_sign(v: &str) -> bool {
+    v.contains("abs(") || v.contains("sign(")
+}
+pub fn has_step_or_sign(v: &str) -> bool {
+    has_sign(v) || v.contains("round(") || v.contains("mod(") || v.contains("rem(")
 }
 impl Metrics {
     pub(crate) fn current(font_size: f32) -> Self {
@@ -402,6 +476,15 @@ impl Metrics {
             n.clamp(f32::MIN as f64, f32::MAX as f64) as f32
         })
     }
+}
+#[test]
+fn sign_and_absolute_value_keep_calculation_types() {
+    assert_eq!(number("abs(-3)"), Some(3.));
+    assert_eq!(number("sign(-2s)"), Some(-1.));
+    assert_eq!(number("abs(-3px)"), None);
+    assert_eq!(number("sign(1px + 2deg)"), None);
+    assert_eq!(number("calc(1 / sign(-0deg))"), Some(f64::NEG_INFINITY));
+    assert_eq!(number("calc(1 / abs(-0))"), Some(f64::INFINITY));
 }
 #[test]
 fn stepped_values() {

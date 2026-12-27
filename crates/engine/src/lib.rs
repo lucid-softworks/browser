@@ -4202,6 +4202,26 @@ mod tests {
     }
 
     #[test]
+    fn sign_and_abs_resolve_with_font_and_container_metrics() {
+        let doc = html::parse(
+            r#"<main style="width:100px;font-size:20px"><div></div></main>
+            <script>
+                const el = document.querySelector('div'), s = el.style;
+                for (const v of ['abs(-4)', 'sign(-2ms)', 'sign(2em - 40px)', 'sign(1cqw)', 'abs(2px)']) {
+                    s.zIndex = v;
+                    console.log(getComputedStyle(el).zIndex);
+                }
+                s.scale = 'calc(2.5 - sign(41px - 2em) / 2)';
+                console.log(getComputedStyle(el).scale);
+                el.parentElement.style.fontSize = '21px';
+                console.log(getComputedStyle(el).scale);
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console, ["4", "-1", "0", "1", "1", "2", "3"]);
+    }
+
+    #[test]
     fn view_transition_selectors_share_argument_validation() {
         let doc = html::parse(
             r#"<style>::view-transition.a{} ::view-transition-new(*.card){}</style>

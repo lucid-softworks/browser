@@ -2352,13 +2352,17 @@ pub(crate) fn apply_declaration(
             style.left = parse_length_fs(val, style.font_size);
             style.left_spec = parse_inset_value(val, style.font_size);
         }
-        "rotate" | "transition-delay" => {
-            if let Some(value) = crate::math::dimension(prop, val) {
+        "rotate" | "transition-delay" | "image-resolution" => {
+            if let Some(value) =
+                math::Metrics::current(style.font_size).dimension(prop, val, parent.width)
+            {
                 style.extra_properties.insert(prop.into(), value);
             }
         }
         "scale" => {
-            if let Some(value) = crate::math::computed_number(val) {
+            if let Some(value) =
+                math::Metrics::current(style.font_size).computed_number(val, parent.width)
+            {
                 style.extra_properties.insert("scale".into(), value);
             } else if val == "none" {
                 style.extra_properties.remove("scale");
@@ -2369,7 +2373,7 @@ pub(crate) fn apply_declaration(
             if v == "auto" {
                 style.z_index = None;
             } else if v.contains('(') {
-                if let Some(n) = crate::math::number(&v) {
+                if let Some(n) = math::Metrics::current(style.font_size).number(&v, parent.width) {
                     style.z_index = Some(if n.fract() == -0.5 {
                         n.ceil()
                     } else {
@@ -2702,16 +2706,15 @@ pub(crate) fn apply_declaration(
                 style.grid_areas = Some(areas.into());
             }
         }
-        "grid-template-columns" => {
-            let tracks = parse_track_list_fs(val, style.font_size);
+        "grid-template-columns" | "grid-template-rows" => {
+            let value = math::Metrics::current(style.font_size).dimension(prop, val, parent.width);
+            let tracks = parse_track_list_fs(value.as_deref().unwrap_or(val), style.font_size);
             if !tracks.is_empty() {
-                style.grid_template_columns = tracks;
-            }
-        }
-        "grid-template-rows" => {
-            let tracks = parse_track_list_fs(val, style.font_size);
-            if !tracks.is_empty() {
-                style.grid_template_rows = tracks;
+                if prop == "grid-template-columns" {
+                    style.grid_template_columns = tracks;
+                } else {
+                    style.grid_template_rows = tracks;
+                }
             }
         }
         "grid-column" => {
@@ -2740,7 +2743,7 @@ pub(crate) fn apply_declaration(
 
         // --- Box model: margin ---
         "margin" => {
-            if math::has_step(&val.to_ascii_lowercase()) {
+            if math::has_step_or_sign(&val.to_ascii_lowercase()) {
                 let parts = tokenize_paren_aware(val);
                 if let Some(t) = parts.first() {
                     let r = parts.get(1).unwrap_or(t);

@@ -417,6 +417,7 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "hyphens",
     "image-orientation",
     "image-rendering",
+    "image-resolution",
     "inline-size",
     "inset",
     "inset-block",
