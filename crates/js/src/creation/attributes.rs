@@ -92,7 +92,7 @@ pub(super) fn qualified(ctx: &mut Ctx, id: NodeId, name: &str) -> Option<String>
         .find(|k| map.get(*k).map_or(k.as_str(), |m| &m.qualified) == name)
         .cloned()
 }
-fn by_ns(ctx: &mut Ctx, id: NodeId, ns: Option<&str>, local: &str) -> Option<String> {
+pub(crate) fn by_ns(ctx: &mut Ctx, id: NodeId, ns: Option<&str>, local: &str) -> Option<String> {
     keys(ctx, id).into_iter().find(|k| {
         let m = meta(ctx, id, k);
         m.ns.as_deref() == ns && m.local == local

@@ -5571,6 +5571,37 @@ mod tests {
     }
 
     #[test]
+    fn svg_anchor_keeps_animated_href_live_when_namespace_priority_changes() {
+        let doc = html::parse(
+            r#"<script>
+            const a=document.createElementNS("http://www.w3.org/2000/svg","a");
+            const ns="http://www.w3.org/1999/xlink", href=a.href;
+            href.baseVal="https://example.org/a";
+            a.hash="x";
+            console.log(href===a.href,href.animVal,a.getAttribute("href"));
+            a.setAttributeNS(ns,"other:href","https://example.org/b");
+            a.pathname="/c";
+            console.log(href.baseVal,a.getAttributeNS(ns,"href"));
+            a.removeAttribute("href");
+            a.search="k=v";
+            console.log(a.pathname,href.baseVal,a.getAttributeNS(ns,"href"),a.hasAttribute("href"));
+            href.baseVal="https://example.org/d";
+            console.log(a.pathname,a.getAttributeNS(ns,"href"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true https://example.org/a#x https://example.org/a#x",
+                "https://example.org/c#x https://example.org/b",
+                "/b https://example.org/b?k=v https://example.org/b?k=v false",
+                "/d https://example.org/d"
+            ]
+        );
+    }
+
+    #[test]
     fn animated_svg_numbers_use_live_attribute_defaults() {
         let doc = html::parse(
             r#"<script>
