@@ -1439,9 +1439,15 @@ pub fn strip_comments(css: &str) -> std::borrow::Cow<'_, str> {
                             break;
                         }
                     }
-                    // Inside an attribute selector a comment separates tokens
-                    // such as an unquoted value and a following case modifier.
-                    if brackets > 0 {
+                    // Comments separate adjacent identifiers, e.g. trans/**/parent.
+                    // Preserve that boundary without adding a descendant combinator
+                    // between a selector and an adjacent class or pseudo-class.
+                    let ident = |ch: char| {
+                        ch.is_alphanumeric() || matches!(ch, '-' | '_' | '\\') || !ch.is_ascii()
+                    };
+                    if brackets > 0
+                        || (out.ends_with(ident) && chars.peek().copied().is_some_and(ident))
+                    {
                         out.push(' ');
                     }
                     continue;

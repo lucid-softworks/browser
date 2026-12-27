@@ -35,7 +35,7 @@ fn dimension(v: &str) -> bool {
 }
 fn color(v: &str) -> bool {
     (v.starts_with("color-mix(") && style::serialize_color_mix(v).is_some())
-        || NAMED_COLORS_OK.contains(&v)
+        || style::named_color(v).is_some()
         || matches!(v, "transparent" | "currentcolor" | "inherit")
         || v.strip_prefix('#').is_some_and(|x| {
             matches!(x.len(), 3 | 4 | 6 | 8) && x.bytes().all(|b| b.is_ascii_hexdigit())
@@ -87,7 +87,7 @@ fn fit(v: &str) -> bool {
     })) && it.next().is_none()
 }
 pub(super) fn valid(name: &str, value: &str) -> bool {
-    let lower = value.trim().to_ascii_lowercase();
+    let lower = css::strip_comments(value).trim().to_ascii_lowercase();
     let v = lower.as_str();
     if v.is_empty() {
         return false;

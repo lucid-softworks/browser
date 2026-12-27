@@ -31,6 +31,7 @@ mod variables;
 pub use cascade::*;
 pub use color_mix::serialize_color_mix;
 pub use colors::is_system_color_keyword;
+pub use colors::named_color;
 pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
 pub use computed_style::*;
