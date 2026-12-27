@@ -276,6 +276,10 @@ pub(crate) fn command(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
     let event = construct(ctx, "CommandEvent", "command", init)?;
     dispatch_with_trust(ctx, target, &event, true)
 }
+pub(crate) fn toggle(ctx: &mut Ctx, target: &Value, kind: &str, init: &Value) -> Js {
+    let event = construct(ctx, "ToggleEvent", kind, init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}
 pub(super) fn dispatch(ctx: &mut Ctx, target: &Value, event: &Value) -> Js {
     dispatch_with_trust(ctx, target, event, false)
 }

@@ -7116,6 +7116,36 @@ mod tests {
     }
 
     #[test]
+    fn popover_toggle_events_preserve_states_and_invokers() {
+        let doc = html::parse(
+            r#"<button popovertarget=panel>Open</button><div popover id=panel></div>
+        <script>
+            const button=document.querySelector('button'), panel=document.querySelector('div');
+            for (const type of ['beforetoggle','toggle']) panel.addEventListener(type,e=>{
+                console.log(e instanceof ToggleEvent,e.type,e.oldState,e.newState,e.source===button,e.cancelable);
+            });
+            button.click();
+            panel.togglePopover({force:false,source:button});
+            panel.addEventListener('beforetoggle',e=>e.preventDefault(),{once:true});
+            panel.showPopover();
+            console.log(panel.matches(':popover-open'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true beforetoggle closed open true true",
+                "true toggle closed open true false",
+                "true beforetoggle open closed true false",
+                "true toggle open closed true false",
+                "true beforetoggle closed open false true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn popover_target_tracks_tree_and_id_changes() {
         let mut engine = load_rendered(
             "<button type=button popovertarget=panel></button>",

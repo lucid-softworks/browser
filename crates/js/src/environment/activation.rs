@@ -222,7 +222,7 @@ fn invoke_command(ctx: &mut Ctx, button: &Value) -> Js<()> {
     }
     if popover {
         if has(ctx, &target, "popover") {
-            elements::popover(ctx, &target, op, &Undefined)?;
+            elements::popover(ctx, &target, op, &Undefined, button)?;
         }
         return Ok(());
     }
@@ -269,7 +269,7 @@ impl Activation {
                             "hide" => "hidePopover",
                             _ => "togglePopover",
                         };
-                        elements::popover(ctx, &target, op, &Undefined)?;
+                        elements::popover(ctx, &target, op, &Undefined, &el)?;
                     }
                 } else if self.kind == Submit {
                     forms::submit(ctx, &form, &el, true)?;
