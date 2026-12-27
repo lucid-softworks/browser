@@ -555,6 +555,26 @@ mod tests {
     }
 
     #[test]
+    fn exponential_math_resolves_typed_declarations() {
+        let doc = html::parse(
+            r#"<div><b></b><i></i><b></b><p></p></div><script>
+            const p=document.querySelector('p'), c=getComputedStyle(p);
+            p.style.zIndex="pow(1,1)";
+            p.style.marginLeft="hypot(3px,4px)";
+            console.log(c.zIndex,c.marginLeft);
+            p.style.zIndex="sqrt(pow(sibling-index(),2))";
+            p.style.marginLeft="calc(2px * sqrt(9))";
+            console.log(c.zIndex,c.marginLeft);
+            p.style.zIndex="pow(2px,2)";
+            p.style.marginLeft="hypot(2px, 4s)";
+            console.log(c.zIndex,c.marginLeft);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["1 5px", "4 6px", "4 6px"]);
+    }
+
+    #[test]
     fn stepped_math_resolves_dimensions_and_negative_operands() {
         let mut e=load_rendered("<main style='width:75px'><div style='margin-left:round(23px,10px);scale:mod(-18,5);z-index:round(-1.5)'></div></main>", "stepped.html", 320,200);
         assert_eq!(

@@ -93,7 +93,8 @@ pub(super) fn value(name: &str, v: &str) -> String {
             | "margin-right"
             | "margin-top"
             | "margin-bottom"
-    ) && calc::has_sign(&v.to_ascii_lowercase())
+    ) && (calc::has_sign(&v.to_ascii_lowercase())
+        || calc::has_exponential(&v.to_ascii_lowercase()))
     {
         let unclosed = v
             .matches('(')

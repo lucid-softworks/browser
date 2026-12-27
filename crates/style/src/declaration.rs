@@ -2614,6 +2614,19 @@ pub(crate) fn apply_declaration(
                 if let Some(pct) = style.flex_basis_pct {
                     style.flex_basis_css = format!("{}%", num(pct * 100.0));
                 }
+            } else if math::has_exponential(&v) {
+                let metrics = math::Metrics::current(style.font_size);
+                if let Some(length) = metrics.length(&v, None) {
+                    let length = length.max(0.);
+                    style.flex_basis = Some(length);
+                    style.flex_basis_pct = None;
+                    style.flex_basis_css = px(length);
+                } else if v.contains('%') && metrics.length(&v, Some(1.)).is_some() {
+                    // Nonlinear percentages need the flex container's main size.
+                    style.flex_basis = None;
+                    style.flex_basis_pct = None;
+                    style.flex_basis_css = v;
+                }
             } else if v.starts_with("calc(") {
                 let resolved = resolve_sign_cqw(&v, parent.width, style.font_size);
                 match parse_inset_value(&resolved, style.font_size) {

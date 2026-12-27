@@ -139,6 +139,15 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if OPACITY_VALUED.contains(&name) {
         return number(v.strip_suffix('%').unwrap_or(v)).is_some();
     }
+    // At parse time sibling-index() has a known integer type. Its actual
+    // value is resolved against the element during cascade.
+    let typed;
+    let v = if calc::has_exponential(v) && v.contains("sibling-index()") {
+        typed = v.replace("sibling-index()", "1");
+        typed.as_str()
+    } else {
+        v
+    };
     if calc::has_step_or_sign(v) {
         if NONNEG_LENGTH_LONGHANDS.contains(&name)
             || matches!(
@@ -147,7 +156,13 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
             )
         {
             // Only the dimension matters here. Layout supplies the actual percentage basis.
-            return calc::Metrics::default().length(v, Some(1.)).is_some();
+            return calc::Metrics {
+                fs: 16.,
+                rfs: 16.,
+                ..Default::default()
+            }
+            .length(v, Some(1.))
+            .is_some();
         }
         if name == "scale" {
             return words(v).iter().all(|part| {

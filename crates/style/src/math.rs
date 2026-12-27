@@ -99,6 +99,29 @@ impl Quantity {
         // Preserve both signed zero and NaN through nested expressions.
         Some(Scalar(if n == 0. || n.is_nan() { n } else { n.signum() }))
     }
+    // hypot is a norm, not arithmetic addition. Keep the dimension and use
+    // f64::hypot to avoid overflowing intermediate squares. CSS propagates
+    // NaN even when another argument is infinite.
+    fn hypot(self, other: Self) -> Option<Self> {
+        use Quantity::*;
+        let norm = |a: f64, b: f64| {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else {
+                a.hypot(b)
+            }
+        };
+        Some(match (self, other) {
+            (Scalar(x), Scalar(y)) => Scalar(norm(x, y)),
+            (Angle(x), Angle(y)) => Angle(norm(x, y)),
+            (Time(x), Time(y)) => Time(norm(x, y)),
+            (Resolution(x), Resolution(y)) => Resolution(norm(x, y)),
+            (Flex(x), Flex(y)) => Flex(norm(x, y)),
+            (Length(x, 0.), Length(y, 0.)) => Length(norm(x, y), 0.),
+            (Length(0., x), Length(0., y)) => Length(0., norm(x, y)),
+            _ => return None,
+        })
+    }
     fn combine(self, op: u8, rhs: Self) -> Option<Self> {
         use Quantity::*;
         match (self, op, rhs) {
@@ -179,6 +202,39 @@ struct Parser<'a> {
     metrics: Metrics,
 }
 impl Parser<'_> {
+    fn exponential(&mut self, name: &str, depth: usize) -> Option<Quantity> {
+        use Quantity::Scalar;
+        let first = self.expr(0, depth)?;
+        let value = if name == "hypot" {
+            let mut result = first.sign_function(true)?;
+            while let Some(rest) = self.rest.trim_start().strip_prefix(',') {
+                self.rest = rest;
+                result = result.hypot(self.expr(0, depth)?)?;
+            }
+            result
+        } else {
+            let Scalar(x) = first else {
+                return None;
+            };
+            if name == "sqrt" {
+                Scalar(x.sqrt())
+            } else {
+                self.rest = self.rest.trim_start().strip_prefix(',')?;
+                let Scalar(y) = self.expr(0, depth)? else {
+                    return None;
+                };
+                Scalar(
+                    if x.is_nan() || y.is_nan() || (x.abs() == 1. && y.is_infinite()) {
+                        f64::NAN
+                    } else {
+                        x.powf(y)
+                    },
+                )
+            }
+        };
+        self.rest = self.rest.trim_start().strip_prefix(')')?;
+        Some(value)
+    }
     fn step_function(&mut self, name: &str, depth: usize) -> Option<Quantity> {
         use Quantity::*;
         let mut strategy = if name == "round" { "nearest" } else { name };
@@ -223,6 +279,29 @@ impl Parser<'_> {
                 self.rest = self.rest.trim_start().strip_prefix(')')?;
             }
             n
+        } else if let Some(inner) = s.strip_prefix("atan2(") {
+            use Quantity::*;
+            self.rest = inner;
+            let a = self.expr(0, depth + 1)?;
+            self.rest = self.rest.trim_start().strip_prefix(',')?;
+            let b = self.expr(0, depth + 1)?;
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            Angle(match (a, b) {
+                (Scalar(y), Scalar(x))
+                | (Angle(y), Angle(x))
+                | (Time(y), Time(x))
+                | (Resolution(y), Resolution(x))
+                | (Flex(y), Flex(x))
+                | (Length(y, 0.), Length(x, 0.))
+                | (Length(0., y), Length(0., x)) => y.atan2(x),
+                _ => return None,
+            })
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(name, _)| matches!(*name, "pow" | "sqrt" | "hypot"))
+        {
+            self.rest = inner;
+            self.exponential(name, depth + 1)?
         } else if let Some((name, inner)) = s
             .split_once('(')
             .filter(|(k, _)| matches!(*k, "round" | "mod" | "rem"))
@@ -497,11 +576,18 @@ impl MarginExpressions {
 pub fn has_sign(v: &str) -> bool {
     v.contains("abs(") || v.contains("sign(")
 }
+pub fn has_exponential(v: &str) -> bool {
+    v.contains("pow(") || v.contains("sqrt(") || v.contains("hypot(")
+}
 pub fn has_step_or_sign(v: &str) -> bool {
-    has_sign(v) || v.contains("round(") || v.contains("mod(") || v.contains("rem(")
+    has_exponential(v)
+        || has_sign(v)
+        || v.contains("round(")
+        || v.contains("mod(")
+        || v.contains("rem(")
 }
 impl Metrics {
-    pub(crate) fn current(font_size: f32) -> Self {
+    pub fn current(font_size: f32) -> Self {
         Self {
             ch: None,
             fs: font_size.into(),
@@ -556,4 +642,23 @@ fn units_and_precedence() {
     assert!(!valid("calc(5px + 1)"));
     assert!(!valid("calc(2em * 1px)"));
     assert!(compute("calc(3px / 0)", m).is_none());
+}
+
+#[test]
+fn exponentials_check_dimensions_and_propagate_special_values() {
+    assert_eq!(number("sqrt(pow(3,2))"), Some(3.));
+    assert_eq!(number("hypot(-2, 3, 6)"), Some(7.));
+    assert!(number("pow(NaN,0)").unwrap().is_nan());
+    assert!(number("hypot(infinity,NaN)").unwrap().is_nan());
+    assert_eq!(number("calc(1 / pow(-0,3))"), Some(f64::NEG_INFINITY));
+    for invalid in [
+        "pow(2px, 3)",
+        "pow(2, 3px)",
+        "sqrt(4px)",
+        "hypot(1s, 2px)",
+        "hypot()",
+        "sqrt(2, 3)",
+    ] {
+        assert!(parse(invalid, Metrics::default()).is_none(), "{invalid}");
+    }
 }
