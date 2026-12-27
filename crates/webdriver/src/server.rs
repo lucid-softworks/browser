@@ -9,7 +9,6 @@ mod keyboard;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,6 +55,7 @@ struct Session {
     /// Next window-handle ordinal.
     next_window: u64,
     timeouts: Timeouts,
+    page_load_strategy: &'static str,
     /// Live child realm generations, outermost first. An empty path selects the window.
     frames: Vec<u64>,
     closed_window: bool,
@@ -233,7 +233,7 @@ struct Sessions {
     map: HashMap<String, Session>,
 }
 
-static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+mod capabilities;
 
 /// A WebDriver protocol error: maps to an HTTP status + a JSON error body.
 #[derive(Debug)]
@@ -648,43 +648,15 @@ fn settle_navigation(session: &mut Session) -> Result<(), WdError> {
 // ---------------------------------------------------------------------------------------------
 
 fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let parsed = parse(body).unwrap_or(Json::Null);
-    // Read the common capabilities and the first offered alternative.
-    let caps = parsed.get("capabilities");
-    let always = caps.and_then(|c| c.get("alwaysMatch"));
-    let first = caps
-        .and_then(|c| c.get("firstMatch"))
-        .and_then(|c| c.as_array())
-        .and_then(|a| a.first());
-
-    // Read the requested window size and initial timeouts.
-    let (mut width, mut height) = (800u32, 600u32);
-    let mut timeouts = Timeouts::default();
-    for src in [always, first].into_iter().flatten() {
-        if let Some(value) = src.get("timeouts") {
-            timeouts = timeouts.updated(value)?;
-        }
-        if let Some(w) = window_size_from_caps(src) {
-            width = w.0;
-            height = w.1;
-        }
-    }
-
-    let bidi = match always
-        .and_then(|c| c.get("webSocketUrl"))
-        .or_else(|| first.and_then(|c| c.get("webSocketUrl")))
-    {
-        Some(Json::Bool(true)) => Some(bidi::Endpoint::default()),
-        None | Some(Json::Null | Json::Bool(false)) => None,
-        _ => return Err(WdError::invalid_argument("webSocketUrl must be a boolean")),
-    };
+    let parsed = parse(body).ok_or_else(|| WdError::invalid_argument("invalid session request"))?;
+    let caps = capabilities::negotiate(&parsed)?;
+    let (width, height) = caps.window;
+    let timeouts = caps.timeouts;
+    let bidi = caps.bidi.then(bidi::Endpoint::default);
     let scale = 1.0f32;
     let engine = window_engine(width, height, scale)?;
 
-    let id = format!(
-        "browser-wd-{:08}",
-        SESSION_COUNTER.fetch_add(1, Ordering::SeqCst)
-    );
+    let id = uuid::Uuid::new_v4().to_string();
     let handle = "window-0".to_string();
     let session = Session {
         engine,
@@ -700,6 +672,7 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         order: vec![handle],
         next_window: 1,
         timeouts,
+        page_load_strategy: caps.strategy,
         frames: Vec::new(),
         closed_window: false,
         bidi,
@@ -712,13 +685,14 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         ),
         ("platformName", Json::Str(std::env::consts::OS.to_string())),
         ("timeouts", timeouts.json()),
+        ("acceptInsecureCerts", Json::Bool(caps.insecure)),
         (
-            "acceptInsecureCerts",
-            Json::Bool(
-                std::env::var("WPT_INSECURE_TLS")
-                    .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
-            ),
+            "userAgent",
+            Json::Str(browser_identity::user_agent().into()),
         ),
+        ("pageLoadStrategy", Json::Str(caps.strategy.into())),
+        ("strictFileInteractability", Json::Bool(caps.strict_files)),
+        ("unhandledPromptBehavior", caps.prompts),
         ("setWindowRect", Json::Bool(true)),
         ("proxy", obj(vec![])),
     ];
@@ -914,17 +888,24 @@ fn load_and_wait(session: &mut Session, url: &str) -> Result<(), WdError> {
     let deadline = session
         .timeouts
         .page_load
+        .filter(|_| session.page_load_strategy != "none")
         .and_then(|t| start.checked_add(t));
     session
         .engine
         .track_history(session.history_index, session.history.len());
     session.engine.load_url_until(url, deadline);
-    while start.elapsed() < timeout && !session.engine.script_execution_stopped() {
+    while session.page_load_strategy != "none"
+        && start.elapsed() < timeout
+        && !session.engine.script_execution_stopped()
+    {
         for _ in 0..5 {
             session.engine.tick();
         }
         let ready = session.engine.console_eval("document.readyState");
-        if ready == "complete" || ready == "(no live page)" {
+        if ready == "complete"
+            || ready == "(no live page)"
+            || (session.page_load_strategy == "eager" && ready == "interactive")
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -935,10 +916,12 @@ fn load_and_wait(session: &mut Session, url: &str) -> Result<(), WdError> {
         session.url = url.to_owned();
         session.history[session.history_index] = session.url.clone();
     }
-    if start.elapsed() >= timeout {
+    if session.page_load_strategy != "none" && start.elapsed() >= timeout {
         return Err(WdError::new(500, "timeout", "Page load timed out"));
     }
-    settle_initial_content(&mut session.engine, start, timeout);
+    if session.page_load_strategy == "normal" {
+        settle_initial_content(&mut session.engine, start, timeout);
+    }
     Ok(())
 }
 
@@ -1887,7 +1870,7 @@ mod tests {
             get_timeouts(&id, &sessions).unwrap(),
             parse(changes).unwrap()
         );
-        let other = create_session(&sessions, "{}");
+        let other = create_session(&sessions, r#"{"capabilities":{}}"#);
         assert_eq!(
             get_timeouts(&other, &sessions).unwrap(),
             Timeouts::default().json()
@@ -1897,7 +1880,7 @@ mod tests {
     #[test]
     fn implicit_wait_ticks_the_page_for_single_and_plural_lookups() {
         let sessions = Mutex::default();
-        let id = create_session(&sessions, "{}");
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
         let selector = r##"{"using":"css selector","value":"#late"}"##;
         assert_eq!(
             find_elements(&id, selector, &sessions, false)
@@ -1928,7 +1911,7 @@ mod tests {
     #[test]
     fn page_load_deadline_includes_the_initial_request() {
         let sessions = Mutex::default();
-        let id = create_session(&sessions, "{}");
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
         // Accept TCP connections in the OS backlog, but never send response headers.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let body = format!(
@@ -1947,7 +1930,7 @@ mod tests {
     #[test]
     fn async_script_timeout_can_be_cleared() {
         let sessions = Mutex::default();
-        let id = create_session(&sessions, "{}");
+        let id = create_session(&sessions, r#"{"capabilities":{}}"#);
         set_timeouts(&id, r#"{"script":10}"#, &sessions).unwrap();
         assert_eq!(
             execute_async(&id, r#"{"script":"void 0"}"#, &sessions)
@@ -1970,7 +1953,9 @@ mod tests {
     #[test]
     fn async_script_stops_waiting_when_the_page_is_interrupted() {
         let sessions = Mutex::new(Sessions::default());
-        let response = new_session("{}", &sessions).ok().unwrap();
+        let response = new_session(r#"{"capabilities":{}}"#, &sessions)
+            .ok()
+            .unwrap();
         let id = response.get("sessionId").unwrap().as_str().unwrap();
         {
             let mut sessions = sessions.lock().unwrap();

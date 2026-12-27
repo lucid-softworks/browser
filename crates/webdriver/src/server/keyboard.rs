@@ -180,7 +180,9 @@ mod tests {
     #[test]
     fn keyboard_ticks_repeat_and_release_across_commands() {
         let sessions = Mutex::new(Sessions::default());
-        let result = new_session("{}", &sessions).ok().unwrap();
+        let result = new_session(r#"{"capabilities":{}}"#, &sessions)
+            .ok()
+            .unwrap();
         let id = result.get("sessionId").unwrap().as_str().unwrap();
         let path = format!("/session/{id}/actions");
         let eval = |script| {

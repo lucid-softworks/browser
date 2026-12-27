@@ -265,7 +265,7 @@ fn send_keys_uses_native_input_and_respects_keydown_cancellation() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
-    let (_, body) = request(port, "POST", "/session", Some("{}"));
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
     let sid = value(&body)
         .get("sessionId")
         .unwrap()
@@ -467,7 +467,7 @@ fn frame_commands_select_nested_documents_and_scope_element_handles() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
-    let (_, body) = request(port, "POST", "/session", Some("{}"));
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
     let session = value(&body);
     let sid = session.get("sessionId").unwrap().as_str().unwrap();
     let post = |path: &str, body: &str, expected: u16| {
@@ -551,7 +551,7 @@ fn click_navigation_and_get_form_submission_preserve_history() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
-    let (_, body) = request(port, "POST", "/session", Some("{}"));
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
     let sid = value(&body)
         .get("sessionId")
         .unwrap()

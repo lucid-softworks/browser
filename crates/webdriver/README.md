@@ -20,10 +20,10 @@ commands. Point any WebDriver client (Selenium, `wptrunner`, raw curl) at that b
 # New session
 curl -s -X POST localhost:4444/session \
   -H 'Content-Type: application/json' -d '{"capabilities":{"alwaysMatch":{}}}'
-# -> {"value":{"capabilities":{...},"sessionId":"browser-wd-00000001"}}
+# -> {"value":{"capabilities":{...},"sessionId":"419b79ea-e834-45ef-9b23-c0b61304177a"}}
 
-# Execute script (returns 1+1)
-curl -s -X POST localhost:4444/session/browser-wd-00000001/execute/sync \
+# Replace the example UUID with the sessionId returned above.
+curl -s -X POST localhost:4444/session/419b79ea-e834-45ef-9b23-c0b61304177a/execute/sync \
   -H 'Content-Type: application/json' -d '{"script":"return 1+1;","args":[]}'
 # -> {"value":2}
 ```
