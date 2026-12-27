@@ -5733,6 +5733,39 @@ mod tests {
     }
 
     #[test]
+    fn xhr_rejects_invalid_headers_before_mutating_the_request() {
+        let mut e = load_rendered(
+            r#"<script>
+            const errors = [];
+            const request = window.__request;
+            let sent;
+            window.__request = function(method,url,body,headers) {
+                sent = JSON.parse(headers);
+                return request(method,url,body,headers);
+            };
+            const x = new XMLHttpRequest();
+            x.open("GET", "data:text/plain,ok", false);
+            x.setRequestHeader("X-Test","first");
+            for (const [key,value] of [["X-Test:bad","bad"], ["X-Test","a\nb"], ["","bad"],
+                ["X-\u00ff","bad"], ["X-\u0100","bad"], ["X-Test","\u0100"]]) {
+                try { x.setRequestHeader(key,value); } catch(e) {errors.push(e.name);}
+            }
+            x.setRequestHeader("x-test","  second\t");
+            x.setRequestHeader("X-Token!","valid");
+            x.send();
+        </script>"#,
+            "xhr-header-name.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("errors.join(',')"),
+            "SyntaxError,SyntaxError,SyntaxError,SyntaxError,TypeError,TypeError"
+        );
+        assert_eq!(e.console_eval("Object.keys(sent).filter(k => !k.startsWith('X-Lucid-')).sort().map(k => k + ':' + sent[k]).join('|')"),"X-Test:first, second|X-Token!:valid");
+    }
+
+    #[test]
     fn fetch_data_urls_decode_json_without_network_requests() {
         let mut e = load_rendered(
             r#"<html><body><script>
