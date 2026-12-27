@@ -424,6 +424,34 @@ mod tests {
     }
 
     #[test]
+    fn an_plus_b_requires_complete_tokens_in_selectors_and_css_rules() {
+        let doc = html::parse(
+            r#"<style></style><script>
+          const style=document.querySelector("style");
+          for(const pseudo of ["nth-child","nth-last-child","nth-of-type","nth-last-of-type"]){
+            const bad=[ "n- 1 2", "+ 1n", "12 n", "+ n + 7", "n-+1", "n1" ];
+            let errors=0;
+            for(const arg of bad){
+              try {document.querySelector(":"+pseudo+"("+arg+")")} catch(e){if(e.name==="SyntaxError")errors++}
+            }
+            style.textContent=bad.map(arg=>":"+pseudo+"("+arg+"){}").join("")+":"+pseudo+"( +n + 7 ){}";
+            console.log(errors,style.sheet.cssRules.length,style.sheet.cssRules[0].selectorText);
+          }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "6 1 :nth-child(n+7)",
+                "6 1 :nth-last-child(n+7)",
+                "6 1 :nth-of-type(n+7)",
+                "6 1 :nth-last-of-type(n+7)"
+            ]
+        );
+    }
+
+    #[test]
     fn heading_levels_follow_live_offsets_and_resets() {
         let doc = html::parse(
             r#"<section><div><h1 aria-level=7></h1><p role=heading></p></div></section><script>
