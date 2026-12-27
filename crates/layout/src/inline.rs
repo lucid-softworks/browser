@@ -85,7 +85,31 @@ pub(crate) fn layout_inline_children(
     let mut max_fs = 0.0f32;
     let mut line_h = 0.0f32;
 
+    // Let the last line use its full width until we know content is hidden.
+    // Remember the last legal break that also leaves room for the ellipsis.
+    let limit = style_of(boxx, styles)
+        .and_then(|cs| cs.line_clamp)
+        .filter(|&n| n > 0)
+        .map_or(usize::MAX, |n| n as usize);
+    let ellipsis_width = if limit == usize::MAX {
+        0.
+    } else {
+        let s = &boxx.style;
+        run_width(
+            measurer,
+            "…",
+            s.font_size,
+            s.font_weight,
+            s.letter_spacing,
+            s.font_family.as_deref(),
+        )
+    };
+    let mut last_break = (0, 0., 0., 0.);
     for item in items {
+        // A single line beyond the limit proves the clamp is necessary.
+        if lines.len() > limit {
+            break;
+        }
         // A forced break (`<br>` / preserved `\n`) ends the current line unconditionally and starts
         // a fresh one — even when the line is empty (so consecutive breaks produce blank lines).
         if let InlineItem::Break {
@@ -192,6 +216,9 @@ pub(crate) fn layout_inline_children(
             ),
             _ => true,
         };
+        if lines.len() + 1 == limit && can_wrap && cursor_x + ellipsis_width <= line_avail {
+            last_break = (cur.len(), cursor_x, line_h, max_fs);
+        }
         if can_wrap && !cur.is_empty() && cursor_x + space_w + w > line_avail {
             lines.push(PlacedLine {
                 top: line_top,
@@ -233,6 +260,37 @@ pub(crate) fn layout_inline_children(
             height: line_h,
             max_font_size: max_fs,
         });
+    }
+
+    if lines.len() > limit {
+        lines.truncate(limit);
+        let line = &mut lines[limit - 1];
+        let indent = if limit == 1 { text_indent } else { 0. };
+        if line.width + ellipsis_width > band(line.top).1 - indent {
+            let (count, width, height, max_font_size) = last_break;
+            line.items.truncate(count);
+            line.width = width;
+            line.height = height;
+            line.max_font_size = max_font_size;
+        }
+        // The ellipsis belongs to the root inline, even if the final visible
+        // word belongs to a differently styled span.
+        let mut style = boxx.style.clone();
+        clear_box_effects(&mut style);
+        let ellipsis = InlineItem::Word {
+            text: "…".into(),
+            style,
+            node: None,
+            leads_space: false,
+            ends_space: false,
+            leading: 0.,
+            trailing: 0.,
+        };
+        let (_, fs, h, _) = ellipsis.metrics(measurer);
+        line.items.push((ellipsis, line.width));
+        line.width += ellipsis_width;
+        line.height = line.height.max(h);
+        line.max_font_size = line.max_font_size.max(fs);
     }
 
     // --- Vertical writing-mode emission (geometry) ------------------------------------------
