@@ -389,7 +389,12 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     for key in ["isPointInFill", "isPointInStroke"] {
         operation(ctx, &p, key, 0, Rc::new(|_, _, _| Ok(Bool(false))))?;
     }
-    reflected(ctx, "SVGGeometryElement", "pathLength", Property::Number)?;
+    reflected(
+        ctx,
+        "SVGGeometryElement",
+        "pathLength",
+        Property::Number(0.),
+    )?;
     let p = proto(ctx, "SVGSVGElement")?;
     for op in ["checkIntersection", "checkEnclosure"] {
         operation(
