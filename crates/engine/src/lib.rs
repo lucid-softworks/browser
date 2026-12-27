@@ -2943,6 +2943,38 @@ mod tests {
     }
 
     #[test]
+    fn editable_script_commands_toggle_exclusive_typing_and_selection_styles() {
+        let doc = html::parse(
+            r#"<body><div contenteditable>abcd</div><script>
+        const host=document.querySelector('div'), sel=getSelection();
+        const exec=name=>document.execCommand(name);
+        sel.collapse(host.firstChild,2);
+        console.log(exec('superscript'),document.queryCommandState('superscript'),host.innerHTML);
+        console.log(exec('subscript'),document.queryCommandState('superscript'),document.queryCommandState('subscript'));
+        document.execCommand('insertText',false,'x');
+        console.log(host.innerHTML,sel.isCollapsed);
+        sel.setBaseAndExtent(host.children[0].firstChild,1,host.children[0].firstChild,0);
+        console.log(exec('superscript'),host.innerHTML,sel.anchorOffset,sel.focusOffset);
+        console.log(exec('superscript'),host.innerHTML,sel.toString());
+        sel.collapse(document.body,0);
+        console.log(exec('subscript'),document.queryCommandEnabled('superscript'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true abcd",
+                "true false true",
+                "ab<sub>x</sub>cd true",
+                "true ab<sup>x</sup>cd 1 0",
+                "true abxcd x",
+                "false false"
+            ]
+        );
+    }
+
+    #[test]
     fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><script>

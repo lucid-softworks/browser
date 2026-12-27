@@ -1,6 +1,7 @@
 //! Editing commands and keyboard input share the document's live selection.
 use super::*;
 use activation::{attr, tag};
+mod script;
 mod text;
 
 pub(super) fn install(ctx: &mut Ctx, doc: &Value) -> Js<()> {
@@ -34,6 +35,7 @@ fn command(ctx: &mut Ctx, doc: Value, _: &str, args: &[Value]) -> Js {
             true
         }
         "delete" | "forwarddelete" => edit(ctx, None, Edit::Delete(name == "forwarddelete"))?,
+        "superscript" | "subscript" => script::toggle(ctx, &name)?,
         "italic" => {
             let sel = call(ctx, "getSelection", &[])?;
             if !flag(ctx, &sel, "rangeCount")? || !flag(ctx, &sel, "isCollapsed")? {
@@ -71,6 +73,9 @@ use html_fragment::insert_html;
 
 fn query(ctx: &mut Ctx, doc: Value, op: &str, args: &[Value]) -> Js {
     let name = ctx.coerce_string(arg(args, 0))?.to_ascii_lowercase();
+    if matches!(name.as_str(), "subscript" | "superscript") {
+        return script::query(ctx, &name, op);
+    }
     let global = matches!(name.as_str(), "stylewithcss" | "defaultparagraphseparator");
     let supported = global || matches!(name.as_str(), "removeformat" | "inserthtml");
     Ok(match op {
@@ -345,6 +350,9 @@ fn edit(ctx: &mut Ctx, target: Option<&Value>, action: Edit<'_>) -> Js<bool> {
     let range = invoke(ctx, &sel, "getRangeAt", &[Num(0.)])?;
     let italic = flag(ctx, &range, "__typingItalic")?;
     if text.is_empty() {
+        return Ok(true);
+    }
+    if text != "\n" && script::insert(ctx, &sel, &range, &host, text)? {
         return Ok(true);
     }
     if text != "\n" && number(ctx, &node, "nodeType")? == 3. {
