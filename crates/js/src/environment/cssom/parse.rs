@@ -94,7 +94,14 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
             {
                 continue;
             }
-            if ["::part", "::slotted", "::highlight"].iter().any(|n| {
+            if lower.contains("::slotted")
+                && super::selector::Namespaces::default()
+                    .normalize(prelude)
+                    .is_none()
+            {
+                continue;
+            }
+            if ["::part", "::highlight"].iter().any(|n| {
                 lower.match_indices(n).any(|(i, _)| {
                     let rest = &lower[i + n.len()..];
                     !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')

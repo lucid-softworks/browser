@@ -4967,6 +4967,24 @@ mod tests {
     }
 
     #[test]
+    fn slotted_requires_one_compound_and_checks_tree_abiding_suffixes() {
+        let mut e = load_rendered("<style></style><div></div>", "slotted.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const sheet=document.styleSheets[0],out=[];
+            for (const sel of ['::slotted','::slotted()', '::slotted(a b)','::slotted(div > span)','::slotted(.a, .b)','::slotted(*)::selection']){
+                for(const f of [()=>document.querySelector(sel),()=>sheet.insertRule(sel+'{}')]){
+                    try {f();return 'accepted '+sel;} catch(e){if(e.name!=='SyntaxError')return e.name;}
+                }
+            }
+            for(const sel of ['slot::slotted([name]:hover)::before','::slotted(*):where(:hover)']){
+                sheet.insertRule(sel+'{}',0);
+                out.push(sheet.cssRules[0].selectorText, CSS.supports('selector('+sel+')'));
+            }
+            return out.join('|')
+        })()"#),"slot::slotted([name]:hover)::before|true|::slotted(*):where(:hover)|false");
+    }
+
+    #[test]
     fn view_transition_selectors_share_argument_validation() {
         let doc = html::parse(
             r#"<style>::view-transition.a{} ::view-transition-new(*.card){}</style>
