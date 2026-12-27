@@ -44,6 +44,7 @@ const CSS_INTERFACES: &[(&str, Option<&str>)] = &[
     ("CSSRule", None),
     ("CSSStyleRule", Some("CSSRule")),
     ("CSSGroupingRule", Some("CSSRule")),
+    ("CSSScopeRule", Some("CSSGroupingRule")),
     ("CSSConditionRule", Some("CSSGroupingRule")),
     ("CSSMediaRule", Some("CSSConditionRule")),
     ("CSSSupportsRule", Some("CSSConditionRule")),

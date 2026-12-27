@@ -27,6 +27,7 @@ pub(super) fn class(kind: &str) -> (&'static str, u8) {
         "@supports" => ("CSSSupportsRule", 12),
         "@font-feature-values" => ("CSSFontFeatureValuesRule", 14),
         "@container" => ("CSSContainerRule", 0),
+        "@scope" => ("CSSScopeRule", 0),
         _ => ("CSSRule", 0),
     }
 }
@@ -76,6 +77,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             &[],
         ),
         ("CSSGroupingRule", &["cssRules"], &[]),
+        ("CSSScopeRule", &["start", "end"], &[]),
         (
             "CSSImportRule",
             &["media", "href", "supportsText", "layerName", "styleSheet"],
@@ -116,6 +118,10 @@ pub(super) fn make(
     let kind = if frame { "keyframe" } else { &parsed.kind };
     let (name, ty) = class(kind);
     let r = instance(ctx, name)?;
+    if let Some(scope) = parsed.scope {
+        hidden(ctx, &r, "__start", scope.start.map_or(Null, Value::str))?;
+        hidden(ctx, &r, "__end", scope.end.map_or(Null, Value::str))?;
+    }
     for (key, v) in [
         ("__sheet", sheet.clone()),
         ("__parent", parent.clone()),
@@ -141,7 +147,7 @@ pub(super) fn make(
             }
             hidden(ctx, &r, "__style", style)?;
         }
-        "@media" | "@container" | "@supports" | "@keyframes" | "@-webkit-keyframes" => {
+        "@scope" | "@media" | "@container" | "@supports" | "@keyframes" | "@-webkit-keyframes" => {
             if ty == 4 {
                 let m = media::make(ctx, &Null, sheet, parsed.prelude)?;
                 hidden(ctx, &r, "__media", m)?;
@@ -169,6 +175,8 @@ fn property(ctx: &mut Ctx, r: Value, key: &'static str, value: Option<&Value>) -
     let sheet = ctx.member_get(&r, "__sheet")?;
     match key {
         "type" => return ctx.member_get(&r, "__type"),
+        "start" => return ctx.member_get(&r, "__start"),
+        "end" => return ctx.member_get(&r, "__end"),
         "parentRule" => return ctx.member_get(&r, "__parent"),
         "parentStyleSheet" => return Ok(sheet),
         "cssRules" => return ctx.member_get(&r, "__rules"),
@@ -257,6 +265,16 @@ fn serialize(ctx: &mut Ctx, r: &Value, kind: &str, s: &str) -> Js<String> {
     let mut head = kind.to_string();
     let mut suffix = s.to_string();
     match kind {
+        "@scope" => {
+            if let Value::Str(start) = ctx.member_get(r, "__start")? {
+                head.push_str(&format!(" ({start})"));
+            }
+            if let Value::Str(end) = ctx.member_get(r, "__end")? {
+                head.push_str(&format!(" to ({end})"));
+            }
+            let inner = list::serialize(ctx, r, true)?;
+            return Ok(format!("{head} {{\n{inner}}}"));
+        }
         "@font-feature-values" => return features::serialize(ctx, r, s),
         "@namespace" => {
             let (prefix, uri) = selector::namespace(s);
