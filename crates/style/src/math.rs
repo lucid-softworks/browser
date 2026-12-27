@@ -487,6 +487,12 @@ pub fn transform_value(input: &str) -> Option<TransformValue> {
     }
 }
 
+pub fn valid(s: &str) -> bool {
+    matches!(
+        parse(s, Metrics::default()),
+        Some(Quantity::Scalar(_) | Quantity::Length(_, _))
+    )
+}
 /// A calc-size() argument must resolve to a length-percentage, never
 /// a bare number, even for zero. Only the second argument may use size.
 pub fn valid_size_term(s: &str, allow_size: bool) -> bool {
@@ -500,12 +506,6 @@ pub fn valid_size_term(s: &str, allow_size: bool) -> bool {
     matches!(parser.expr(0, 0), Some(Quantity::Length(..))) && parser.rest.trim().is_empty()
 }
 
-pub fn valid(s: &str) -> bool {
-    matches!(
-        parse(s, Metrics::default()),
-        Some(Quantity::Scalar(_) | Quantity::Length(_, _))
-    )
-}
 pub fn fold(s: &str) -> Option<String> {
     if !s.split_once('(').is_some_and(|(name, _)| {
         matches!(
