@@ -21,6 +21,9 @@ pub(super) fn namespace(s: &str) -> (&str, &str) {
         .trim();
     (prefix, quoted(uri).unwrap_or(uri))
 }
+pub(super) fn dashed_ident(s: &str) -> bool {
+    s.starts_with("--") && s.len() > 2 && ident(s) == Some(s)
+}
 fn ident(s: &str) -> Option<&str> {
     let mut end = 0;
     let mut it = s.char_indices().peekable();

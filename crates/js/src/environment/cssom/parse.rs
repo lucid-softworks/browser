@@ -73,6 +73,9 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
                 continue;
             }
             prelude = prelude[end..].trim();
+            if name == "@position-try" && (!block || !super::selector::dashed_ident(prelude)) {
+                continue;
+            }
             name
         } else {
             if prelude.contains('[') && !super::selector::valid_attributes(prelude) {

@@ -4,6 +4,7 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         ComputedStyle {
             extra_properties: Default::default(),
+            position_tries: None,
             // Initial text color: black on a light canvas, or a light grey when the root opted into
             // a dark `color-scheme` (resolved before the cascade — see `root_used_scheme_dark`). The
             // root inherits this, so every box gets themed default text unless author CSS overrides.
@@ -487,7 +488,8 @@ impl ComputedStyle {
                 Display::TableColumnGroup => "table-column-group",
             }
             .to_string(),
-            "position-area" => "none".into(),
+            "position-area" | "position-try-fallbacks" | "anchor-name" => "none".into(),
+            "position-anchor" => "auto".into(),
             "position" => match self.position {
                 Position::Static => "static",
                 Position::Relative => "relative",
@@ -901,7 +903,10 @@ impl ComputedStyle {
         const NAMES: &[&str] = &[
             "display",
             "position",
+            "anchor-name",
+            "position-anchor",
             "position-area",
+            "position-try-fallbacks",
             "overlay",
             "contain-intrinsic-size",
             "contain-intrinsic-width",

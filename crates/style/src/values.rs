@@ -331,6 +331,8 @@ pub struct UnderlineStyle {
 pub struct ComputedStyle {
     /// Canonical computed values for CSSOM-facing properties that do not yet affect layout.
     pub extra_properties: HashMap<String, String>,
+    /// Candidate styles for named position fallbacks, evaluated only on overflow.
+    pub position_tries: Option<Arc<[ComputedStyle]>>,
     /// `direction` / `writing-mode` (both inherited); used for the CSSOM resolved value of insets.
     pub direction: Direction,
     pub writing_mode: WritingMode,

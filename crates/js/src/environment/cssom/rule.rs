@@ -18,6 +18,7 @@ fn class(kind: &str) -> (&'static str, u8) {
         "@import" => ("CSSImportRule", 3),
         "@media" => ("CSSMediaRule", 4),
         "@font-face" => ("CSSFontFaceRule", 5),
+        "@position-try" => ("CSSPositionTryRule", 0),
         "@page" => ("CSSPageRule", 6),
         "@keyframes" | "@-webkit-keyframes" => ("CSSKeyframesRule", 7),
         "keyframe" => ("CSSKeyframeRule", 8),
@@ -82,6 +83,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ),
         ("CSSNamespaceRule", &["namespaceURI", "prefix"], &[]),
         ("CSSFontFaceRule", &["style"], &[]),
+        ("CSSPositionTryRule", &["style", "name"], &["style"]),
         ("CSSCounterStyleRule", &["name"], &["name"]),
         ("CSSFontFeatureValuesRule", &["fontFamily"], &["fontFamily"]),
     ] {
@@ -125,10 +127,11 @@ pub(super) fn make(
         hidden(ctx, &r, key, v)?;
     }
     match kind {
-        "style" | "@font-face" | "@counter-style" | "@page" | "keyframe" => {
+        "style" | "@font-face" | "@position-try" | "@counter-style" | "@page" | "keyframe" => {
             let mode = match kind {
                 "@font-face" | "@counter-style" => Kind::Descriptor,
                 "@page" => Kind::Page,
+                "@position-try" => Kind::PositionTry,
                 "keyframe" => Kind::Keyframe,
                 _ => Kind::Style,
             };
@@ -296,7 +299,7 @@ fn serialize(ctx: &mut Ctx, r: &Value, kind: &str, s: &str) -> Js<String> {
             }
         }
         "@font-face" => {}
-        "@counter-style" => head = format!("{head} {s}"),
+        "@counter-style" | "@position-try" => head = format!("{head} {s}"),
         _ => {
             let body = field(ctx, r, "__body")?;
             return Ok(if body.is_empty() {

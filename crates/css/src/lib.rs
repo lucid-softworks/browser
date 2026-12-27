@@ -6,6 +6,52 @@
 //! gracefully (including any balanced `{ … }` block) without emitting bogus rules, and
 //! malformed input never panics.
 
+/// Only these properties are descriptors in a named `@position-try` block.
+pub fn position_try_descriptor(name: &str) -> bool {
+    matches!(
+        name,
+        "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-block"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "margin-inline"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "inset"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset-block"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "inset-inline"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "block-size"
+            | "min-block-size"
+            | "max-block-size"
+            | "inline-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "place-self"
+            | "align-self"
+            | "justify-self"
+            | "position-anchor"
+            | "position-area"
+    )
+}
+
 /// A parsed CSS stylesheet: an ordered list of rules, plus the structured at-rules the cascade
 /// needs (registered custom properties from `@property`, and namespace prefix bindings from
 /// `@namespace`).
@@ -16,6 +62,8 @@ pub struct Stylesheet {
     pub rules: Vec<Rule>,
     /// `@property --name { … }` registrations, in source order.
     pub property_rules: Vec<PropertyRule>,
+    /// Named descriptors for position-try-fallbacks, in source order.
+    pub position_try_rules: Vec<PositionTryRule>,
     /// `@namespace [prefix] url(...)` bindings, in source order. An empty `prefix` is the default
     /// namespace.
     pub namespace_rules: Vec<NamespaceRule>,
@@ -41,6 +89,12 @@ pub struct FontFaceRule {
     /// The absolute URL of the stylesheet this rule came from, to resolve relative `src` URLs
     /// (per CSS, against the stylesheet, not the document). `None` for sheets parsed via [`parse`].
     pub base_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PositionTryRule {
+    pub name: String,
+    pub declarations: Vec<(String, String)>,
 }
 
 /// A registered custom property from an `@property` rule.
@@ -109,29 +163,20 @@ fn parse_inner(css: &str, base_url: Option<&str>) -> Stylesheet {
             rule.base_url = Some(base.to_string());
         }
     }
-    let (property_rules, namespace_rules, mut font_face_rules) = extract_top_level_at_rules(&bytes);
-    for ff in &mut font_face_rules {
+    let mut sheet = Stylesheet {
+        rules,
+        ..Default::default()
+    };
+    extract_top_level_at_rules(&bytes, &mut sheet);
+    for ff in &mut sheet.font_face_rules {
         ff.base_url = base_url.map(|b| b.to_string());
     }
-    Stylesheet {
-        owner_media: None,
-        rules,
-        property_rules,
-        namespace_rules,
-        font_face_rules,
-    }
+    sheet
 }
 
-/// Scan the (comment-stripped) source for the `@property` and `@namespace` at-rules the cascade
-/// needs. These are top-level (not nested in `@media`/etc.) in practice; a flat scan is sufficient
-/// for the CSSOM tests. Returns `(property_rules, namespace_rules)` in source order.
-fn extract_top_level_at_rules(
-    bytes: &[char],
-) -> (Vec<PropertyRule>, Vec<NamespaceRule>, Vec<FontFaceRule>) {
+/// Scan the comment-stripped source for structured top-level at-rules.
+fn extract_top_level_at_rules(bytes: &[char], sheet: &mut Stylesheet) {
     let end = bytes.len();
-    let mut props = Vec::new();
-    let mut namespaces = Vec::new();
-    let mut font_faces = Vec::new();
     let mut pos = 0usize;
     while pos < end {
         match bytes[pos] {
@@ -152,7 +197,7 @@ fn extract_top_level_at_rules(
                 if name == "namespace" && bytes[prelude_end] == ';' {
                     let prelude: String = bytes[i..prelude_end].iter().collect();
                     if let Some(ns) = parse_namespace_prelude(prelude.trim()) {
-                        namespaces.push(ns);
+                        sheet.namespace_rules.push(ns);
                     }
                     pos = prelude_end + 1;
                     continue;
@@ -169,12 +214,28 @@ fn extract_top_level_at_rules(
                     let pname = prelude.trim().to_string();
                     if pname.starts_with("--") {
                         let body: String = bytes[body_start..body_end].iter().collect();
-                        props.push(parse_property_body(&pname, &body));
+                        sheet
+                            .property_rules
+                            .push(parse_property_body(&pname, &body));
+                    }
+                } else if name == "position-try" {
+                    let prelude: String = bytes[i..prelude_end].iter().collect();
+                    let name = prelude.trim();
+                    if name.starts_with("--") && name.len() > 2 {
+                        let body: String = bytes[body_start..body_end].iter().collect();
+                        let declarations = parse_declarations(&body)
+                            .into_iter()
+                            .filter(|(prop, _)| position_try_descriptor(prop))
+                            .collect();
+                        sheet.position_try_rules.push(PositionTryRule {
+                            name: name.to_string(),
+                            declarations,
+                        });
                     }
                 } else if name == "font-face" {
                     let body: String = bytes[body_start..body_end].iter().collect();
                     if let Some(ff) = parse_font_face_body(&body) {
-                        font_faces.push(ff);
+                        sheet.font_face_rules.push(ff);
                     }
                 }
                 pos = if body_end < end {
@@ -190,7 +251,6 @@ fn extract_top_level_at_rules(
             _ => pos += 1,
         }
     }
-    (props, namespaces, font_faces)
 }
 
 fn unicode_range(value: &str) -> Option<(u32, u32)> {

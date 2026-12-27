@@ -600,6 +600,7 @@ pub(crate) struct Entry<'a> {
 /// never match (combinators etc.) are dropped entirely.
 pub(crate) struct SelectorIndex<'a> {
     has_cache: HasCache,
+    position_tries: HashMap<&'a str, &'a css::PositionTryRule>,
     pub(crate) by_id: HashMap<String, Vec<Entry<'a>>>,
     pub(crate) by_class: HashMap<String, Vec<Entry<'a>>>,
     pub(crate) by_type: HashMap<String, Vec<Entry<'a>>>,
@@ -751,6 +752,7 @@ impl<'a> SelectorIndex<'a> {
         INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
         let mut idx = SelectorIndex {
             has_cache: HasCache::default(),
+            position_tries: HashMap::new(),
             by_id: HashMap::new(),
             by_class: HashMap::new(),
             by_type: HashMap::new(),
@@ -771,6 +773,9 @@ impl<'a> SelectorIndex<'a> {
             if !media_applies(sheet.owner_media.as_deref()) {
                 order += sheet.rules.len();
                 continue;
+            }
+            for rule in &sheet.position_try_rules {
+                idx.position_tries.insert(&rule.name, rule);
             }
             for rule in &sheet.rules {
                 idx.add_rule(rule, 1, order, &mut cache);
@@ -1135,6 +1140,7 @@ pub(crate) fn compute_element_style<'a>(
     // Start from inherited values; non-inherited properties get reset below.
     let mut style = ComputedStyle {
         extra_properties: parent.extra_properties.clone(),
+        position_tries: None,
         custom_props: empty_vars(),
         direction: parent.direction,       // inherited
         writing_mode: parent.writing_mode, // inherited
@@ -1327,6 +1333,7 @@ pub(crate) fn compute_element_style<'a>(
         "contain-intrinsic-block-size",
         "anchor-name",
         "position-anchor",
+        "position-try-fallbacks",
         "left",
         "right",
         "top",
@@ -1674,6 +1681,35 @@ pub(crate) fn compute_element_style<'a>(
                 inherited_color,
                 m.base,
             );
+        }
+    }
+
+    if let Some(names) = style.extra_properties.get("position-try-fallbacks") {
+        let mut candidates = Vec::new();
+        for rule in names
+            .split(',')
+            .filter_map(|name| index.position_tries.get(name.trim()))
+        {
+            let mut candidate = style.clone();
+            for (name, value) in &rule.declarations {
+                let (value, important) = split_importance(value);
+                if !important {
+                    let resolved = resolve_declaration_value(name, value, &vars);
+                    apply_declaration(
+                        &mut candidate,
+                        name,
+                        &resolved,
+                        parent,
+                        style.color,
+                        inherited_color,
+                        None,
+                    );
+                }
+            }
+            candidates.push(candidate);
+        }
+        if !candidates.is_empty() {
+            style.position_tries = Some(candidates.into());
         }
     }
 
