@@ -8086,6 +8086,47 @@ mod tests {
     }
 
     #[test]
+    fn static_node_list_keeps_snapshot_when_length_is_replaced() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+                const host = document.createElement("div");
+                const nodes = ["a", "b", "c"].map(id => {
+                    const span = document.createElement("span");
+                    span.id = id;
+                    host.appendChild(span);
+                    return span;
+                });
+                const length = Object.getOwnPropertyDescriptor(NodeList.prototype, "length").get;
+                const list = host.querySelectorAll("span");
+                host.appendChild(nodes[0]);
+                const find = () => Array.prototype.indexOf.call(list, nodes[2]);
+                const original = find();
+                Object.defineProperty(list, "length", {get() {return 1}});
+                const short = find();
+                const inherited = host.querySelectorAll("span");
+                Object.setPrototypeOf(inherited, {get length() {return 1}});
+                const inheritedIndex = Array.prototype.indexOf.call(inherited, nodes[2]);
+
+                const marker = {};
+                Object.defineProperty(NodeList.prototype, "length", {get() {throw marker}});
+                const next = host.querySelectorAll("span");
+                let caught = false;
+                try { Array.prototype.indexOf.call(next, nodes[2]); }
+                catch (e) { caught = e === marker; }
+                [original, short, inheritedIndex, caught, length.call(next), list[2] === nodes[2],
+                 next[0] === nodes[1], next.item(1) === nodes[2],
+                 next[2] === nodes[0], next.item(3) === null].join("|")
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("2|-1|-1|true|3|true|true|true|true|true")
+        );
+    }
+
+    #[test]
     fn node_list_and_html_collection_have_correct_brand_and_liveness() {
         let out = env_eval(
             "https://example.com/",
