@@ -395,6 +395,10 @@ pub trait TextMeasurer {
     /// computed `font-family` list (e.g. `"Ahem"`, `"Arial, sans-serif"`); the measurer selects the
     /// first matching loaded face, falling back to the system font when `None` / unmatched.
     fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32;
+    /// Distance from baseline to the top of x, or CSS's half-em fallback.
+    fn x_height(&self, px: f32, _weight: f32, _family: Option<&str>) -> f32 {
+        px * 0.5
+    }
     /// The line height (px) for text rendered at `px` size in `family` (see [`Self::text_width`]).
     fn line_height(&self, px: f32, family: Option<&str>) -> f32;
 }

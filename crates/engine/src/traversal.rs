@@ -82,6 +82,14 @@ impl layout::TextMeasurer for PageMeasurer {
         }
         .line_height(px, family)
     }
+
+    fn x_height(&self, px: f32, weight: f32, family: Option<&str>) -> f32 {
+        Fonts {
+            system: &self.font,
+            faces: &self.faces,
+        }
+        .x_height(family, weight, &self.font, px)
+    }
 }
 
 /// Hit-test a layout subtree at layout coordinates `(x, y)`, returning the DOM node of the

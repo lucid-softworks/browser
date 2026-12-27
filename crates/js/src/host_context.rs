@@ -324,6 +324,15 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
     let (metrics, dark, interaction, revision) =
         with_data(|d| (d.metrics, d.dark, d.interaction, d.revision));
     style::set_viewport_metrics(metrics.0 as f32, metrics.1 as f32, metrics.2);
+    style::set_font_unit_resolver(|cs, unit| {
+        let metrics = page_measurer()?;
+        let family = cs.font_family.as_deref();
+        Some(match unit {
+            "ch" => metrics.text_width("0", cs.font_size, cs.font_weight, family),
+            "ex" => metrics.x_height(cs.font_size, cs.font_weight, family),
+            _ => return None,
+        })
+    });
     style::set_color_scheme_dark(dark);
     style::set_interaction_state(interaction.0, interaction.1);
     style::set_document_base_url(Some(&state.page_url.borrow()));

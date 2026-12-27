@@ -198,6 +198,25 @@ impl<'a> Fonts<'a> {
         })
     }
 
+    pub(crate) fn x_height(
+        &self,
+        family: Option<&str>,
+        weight: f32,
+        fallback: &SystemFont,
+        px: f32,
+    ) -> f32 {
+        let font = self
+            .family(family)
+            .map_or(fallback, |face| face.for_weight(weight));
+        let bounds = font.font_for('x').base.metrics('x', px).bounds;
+        let height = bounds.ymin + bounds.height;
+        if height > 0. {
+            height
+        } else {
+            px * 0.5
+        }
+    }
+
     /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
     /// names a loaded `@font-face` web font, else the system font.
     pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {

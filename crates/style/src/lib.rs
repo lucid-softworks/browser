@@ -20,6 +20,7 @@ pub use position_area::position_area;
 mod queries;
 mod selector;
 mod serialize;
+mod shapes;
 mod values;
 mod variables;
 
@@ -32,6 +33,7 @@ pub use declaration::canvas_font;
 pub use lengths::*;
 pub use selector::*;
 pub use serialize::*;
+pub use shapes::{set_font_unit_resolver, shape_outside};
 pub use values::*;
 
 pub(crate) use colors::*;
