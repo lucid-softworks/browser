@@ -279,7 +279,7 @@ fn unicode_range(value: &str) -> Option<(u32, u32)> {
 fn unicode_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
     // Comments may separate the tokens of a range. Literal whitespace
     // within a range is invalid and must survive comment removal.
-    strip_comments(value)
+    strip_comments_inner(value, true)
         .split(',')
         .map(unicode_range)
         .collect()
@@ -1439,6 +1439,10 @@ fn parse_selector_list(s: &str) -> Vec<String> {
 
 /// Strip `/* ... */` comments. Unterminated comments swallow the rest of the input.
 pub fn strip_comments(css: &str) -> std::borrow::Cow<'_, str> {
+    strip_comments_inner(css, false)
+}
+
+fn strip_comments_inner(css: &str, unicode_range: bool) -> std::borrow::Cow<'_, str> {
     if !css.contains("/*") {
         return std::borrow::Cow::Borrowed(css);
     }
@@ -1474,7 +1478,9 @@ pub fn strip_comments(css: &str) -> std::borrow::Cow<'_, str> {
                         ch.is_alphanumeric() || matches!(ch, '-' | '_' | '\\') || !ch.is_ascii()
                     };
                     if brackets > 0
-                        || (out.ends_with(ident) && chars.peek().copied().is_some_and(ident))
+                        || (out.ends_with(ident)
+                            && chars.peek().copied().is_some_and(ident)
+                            && !(unicode_range && chars.peek() == Some(&'-')))
                     {
                         out.push(' ');
                     }

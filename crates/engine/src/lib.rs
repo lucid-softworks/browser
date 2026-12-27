@@ -392,7 +392,7 @@ mod tests {
         const face=document.styleSheets[0].cssRules[0].style;
         const read=()=>face.getPropertyValue("unicode-range");
         console.log(read());
-        face.setProperty("unicode-range","u/**/+/**/a/**/?, u+1e-20");
+        face.setProperty("unicode-range","u/**/+/**/a/**/?, u+1e/**/-20");
         console.log(read());
         for (const invalid of ["u+0,U+110000","U+ 10","U+4-3","U+?A","U+10,"]) {
             face.setProperty("unicode-range",invalid);
