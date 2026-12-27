@@ -118,6 +118,7 @@ pub(crate) fn collapse_block_edges(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) {
     if cs.display != style::Display::Block
+        || cs.writing_mode != style::WritingMode::HorizontalTb
         || cs.overflow_scrollport
         || cs.column_count.is_some()
         || cs.contain_height
@@ -525,7 +526,65 @@ fn collapsed_bottom(child: &LayoutBox) -> f32 {
         .map_or(0., |m| (m[2] - child.dimensions.margin.bottom).max(0.))
 }
 
-/// Lay out a block's block-level children top-to-bottom. Returns the total content height.
+/// Lay out ordinary block siblings along a vertical writing mode's block axis.
+/// Margins adjoining on that axis collapse before the physical origin is chosen.
+fn vertical_block_children(
+    parent: &mut LayoutBox,
+    content: Rect,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> Option<f32> {
+    let cs = style_of(parent, styles)?;
+    if cs.writing_mode == style::WritingMode::HorizontalTb
+        || parent.children.iter().any(|child| {
+            !is_out_of_flow(child, styles)
+                && (!matches!(child.content, BoxContent::Block)
+                    || float_of(child, styles) != style::Float::None
+                    || child_is_inline_level(child, styles))
+        })
+    {
+        return None;
+    }
+    let rl = cs.writing_mode == style::WritingMode::VerticalRl;
+    let rtl = cs.direction == style::Direction::Rtl;
+    let mut pending = CollapsingMargin::default();
+    let mut cursor = 0.;
+    let mut height = 0f32;
+    for child in &mut parent.children {
+        if is_out_of_flow(child, styles) {
+            continue;
+        }
+        grow_stack(|| layout_block(child, content, ctx, styles, measurer));
+        let margin = child.dimensions.margin;
+        let border = child.dimensions.border_box();
+        let (start, end) = if rl {
+            (margin.right, margin.left)
+        } else {
+            (margin.left, margin.right)
+        };
+        pending.add(start);
+        cursor += pending.value();
+        let x = if rl {
+            content.width - cursor - border.width
+        } else {
+            cursor
+        };
+        let y = if rtl && content.height > 0. {
+            content.height - margin.bottom - border.height
+        } else {
+            margin.top
+        };
+        // Preserve any relative positioning already applied inside layout_block.
+        shift_subtree(child, x - margin.left, y - margin.top);
+        height = height.max(child.dimensions.margin_box().height);
+        cursor += border.width;
+        pending.replace(end);
+    }
+    Some(height)
+}
+
+/// Lay out block-level children and return the total content height.
 /// Adjacent vertical margins collapse, including both margins of an empty block. Out-of-flow
 /// children are skipped here (they take no space) and resolved later.
 pub(crate) fn layout_block_children(
@@ -539,6 +598,9 @@ pub(crate) fn layout_block_children(
     // Give its children a viewport basis without forcing an auto root to fill it.
     if boxx.node.is_none() && matches!(boxx.content, BoxContent::Block) {
         content.height = ctx.viewport.height;
+    }
+    if let Some(height) = vertical_block_children(boxx, content, ctx, styles, measurer) {
+        return height;
     }
     let definite_cb_height = content.height > 0. || explicit_height(boxx, styles).is_some();
     let parent_align = text_align_of(boxx.node, styles);
@@ -1231,6 +1293,7 @@ pub(crate) fn resolve_out_of_flow(
     // gets the static x/y immediately after that content (e.g. `12345<span style=position:absolute>`
     // sits after "12345", not at the container origin). Reset by a real block, which starts a line.
     let mut inline_cursor: Option<(f32, f32)> = None;
+    let mut anchors = None;
     let mut block_cursor = None;
     let block_flow = flex_parent.is_none()
         && !is_grid_parent
@@ -1271,6 +1334,7 @@ pub(crate) fn resolve_out_of_flow(
                     .flatten();
                 let cb = grid_cb.unwrap_or(ctx.positioned);
                 let static_rect = grid_cb.unwrap_or(parent_content);
+                let anchors = anchors.get_or_insert_with(|| anchors::Anchors::new(boxx, styles));
                 let child = &mut boxx.children[i];
                 layout_out_of_flow(
                     child,
@@ -1278,13 +1342,16 @@ pub(crate) fn resolve_out_of_flow(
                     static_rect,
                     inline_cursor.or(block_cursor),
                     fa,
+                    anchors,
                     ctx,
                     styles,
                     measurer,
                 );
+                anchors.add(child, styles);
             }
             style::Position::Fixed => {
                 let fa = flex_align_for(&boxx.children[i]);
+                let anchors = anchors.get_or_insert_with(|| anchors::Anchors::new(boxx, styles));
                 let child = &mut boxx.children[i];
                 layout_out_of_flow(
                     child,
@@ -1292,10 +1359,12 @@ pub(crate) fn resolve_out_of_flow(
                     parent_content,
                     inline_cursor,
                     fa,
+                    anchors,
                     ctx,
                     styles,
                     measurer,
                 );
+                anchors.add(child, styles);
             }
             // In-flow sibling (static / relative / sticky): advance the inline cursor past its
             // inline content; a real block box resets it (the next abspos would start a new line).
@@ -1354,6 +1423,7 @@ pub(crate) fn layout_out_of_flow(
     // per those properties (CSS Flexbox §4.1 abspos static position), instead of pinned to the top
     // -left. `None` for a non-flex containing block.
     flex_align: Option<(bool, bool, style::JustifyContent, style::AlignSelf)>,
+    anchors: &anchors::Anchors,
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
@@ -1390,6 +1460,12 @@ pub(crate) fn layout_out_of_flow(
     // shorthand, which stores absolute lengths directly without a spec).
     let deferred = |name: &str| {
         let expression = cs.extra_properties.get(name)?;
+        if let Some(args) = expression
+            .strip_prefix("anchor(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return anchors.inset(&cs, cb, name, args);
+        }
         style::eval_with_container_height(expression, cs.font_size, Some(ctx.query_height))
     };
     let inset_left = deferred("left")

@@ -1197,6 +1197,15 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             with_cascade_map(&state, |doc, map| {
                 let container = map.get(&owner);
                 let (leftward, upward) = container.map(reversed_scroll_axes).unwrap_or_default();
+                // Vertical block layout already positions block children from the
+                // appropriate physical edges. Projecting again counts margins twice.
+                let vertical_blocks = container.is_some_and(|s| {
+                    s.writing_mode != style::WritingMode::HorizontalTb
+                        && matches!(
+                            s.display,
+                            style::Display::Block | style::Display::InlineBlock
+                        )
+                });
                 let padding = container.map(|s| s.padding).unwrap_or_default();
                 let mut pending = vec![(owner, true, true, left + client_w, top + client_h)];
                 while let Some((parent, x, y, origin_x, origin_y)) = pending.pop() {
@@ -1213,10 +1222,11 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             // Positioned boxes already have physical offsets.
                             if parent == owner && (leftward || upward) {
                                 if let Some(child_style) = map.get(&child).filter(|s| {
-                                    !matches!(
-                                        s.position,
-                                        style::Position::Absolute | style::Position::Fixed
-                                    )
+                                    !(vertical_blocks && s.display == style::Display::Block)
+                                        && !matches!(
+                                            s.position,
+                                            style::Position::Absolute | style::Position::Fixed
+                                        )
                                 }) {
                                     let m = child_style.margin;
                                     if leftward {

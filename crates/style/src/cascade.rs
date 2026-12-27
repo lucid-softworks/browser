@@ -1324,6 +1324,12 @@ pub(crate) fn compute_element_style<'a>(
         "contain-intrinsic-height",
         "contain-intrinsic-inline-size",
         "contain-intrinsic-block-size",
+        "anchor-name",
+        "position-anchor",
+        "left",
+        "right",
+        "top",
+        "bottom",
     ] {
         style.extra_properties.remove(property);
     }

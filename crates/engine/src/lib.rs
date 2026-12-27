@@ -1453,6 +1453,7 @@ mod tests {
               }
               measure("display:flow-root");
               measure("display:flow-root;direction:rtl;overflow:hidden");
+              measure("display:flow-root;direction:rtl;writing-mode:vertical-rl");
               measure("display:grid;direction:rtl;writing-mode:vertical-rl");
               measure("display:flex;flex-direction:row-reverse;flex-wrap:wrap-reverse");
               measure("display:flex;writing-mode:vertical-lr;direction:rtl");
@@ -1461,7 +1462,7 @@ mod tests {
         let (_, console) = run_scripts(doc, "https://example.org/");
         assert_eq!(
             console,
-            ["216 201", "204 201", "204 208", "184 208", "216 188"]
+            ["216 201", "204 201", "204 208", "204 208", "184 208", "216 188"]
         );
     }
 
@@ -1697,6 +1698,72 @@ mod tests {
         e.render();
         assert!(e.dispatch_click(10., 10.));
         assert_eq!(e.body_attr("data-hit").as_deref(), Some("child"));
+    }
+
+    #[test]
+    fn anchor_insets_use_border_boxes_and_the_containing_block_origin() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                #host { position:relative; margin-left:50px; width:400px; height:300px }
+                #a { anchor-name:--a; margin-left:20px; width:100px; height:80px }
+                #b { anchor-name:--b; margin-left:300px; margin-top:100px; width:40px; height:20px }
+                #target { position:absolute; position-anchor:--a; left:anchor(right);
+                    top:anchor(--a bottom); right:anchor(--b left); bottom:anchor(top --b) }
+            </style><div id="host"><div id="a"></div><div id="b"></div><div id="target"></div></div>"#,
+            "browser_anchor_insets.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            function bounds() {
+                const r = target.getBoundingClientRect();
+                return [r.left, r.top, r.right, r.bottom].join();
+            }
+            bounds()
+        "#
+            ),
+            "170,80,350,180"
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            target.style.direction = 'rtl';
+            target.style.left = 'anchor(--a self-end)';
+            target.style.top = 'anchor(--missing bottom, 12px)';
+            bounds()
+        "#
+            ),
+            "70,12,350,180"
+        );
+    }
+
+    #[test]
+    fn anchor_geometry_follows_vertical_block_flow() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                #host { position:relative; width:600px; height:400px; writing-mode:vertical-rl }
+                #a { anchor-name:--a; margin:100px 400px 0 100px; width:100px; height:100px }
+                #b { anchor-name:--b; margin:300px -600px 0 500px; width:100px; height:100px }
+                #target { position:absolute; writing-mode:horizontal-tb; left:anchor(--a start);
+                    top:anchor(--a bottom); right:anchor(--b left); bottom:anchor(--b top) }
+            </style><div id="host"><div id="a"></div><div id="b"></div><div id="target"></div></div>"#,
+            "browser_anchor_vertical.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const r = target.getBoundingClientRect();
+            [r.left, r.top, r.right, r.bottom].join()
+        "#
+            ),
+            "200,200,500,300"
+        );
     }
 
     #[test]

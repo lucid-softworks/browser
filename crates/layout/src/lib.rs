@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+mod anchors;
 mod block;
 mod build;
 mod flex;
