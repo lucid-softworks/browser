@@ -58,33 +58,114 @@ fn focused(ctx: &mut Ctx, obj: &Value) -> Js<bool> {
     let raw = ctx.member_get(obj, "__node")?;
     Ok(wrappers::node_id(ctx, &raw).is_some_and(|n| Some(n.0) == focused_node()))
 }
-pub(super) fn focus(ctx: &mut Ctx, obj: &Value, opts: &Value) -> Js<()> {
+/// Return the focused element as seen from the document or one shadow root.
+pub(super) fn active(ctx: &mut Ctx, scope: Option<dom::NodeId>) -> Js {
     let _host = enter_host(ctx);
-    if !flag(ctx, obj, "isConnected")? || focused(ctx, obj)? {
+    let state = host_state(ctx);
+    let visible = {
+        let doc = state.doc.borrow();
+        let mut current = focused_node().filter(|&n| n < doc.len()).map(dom::NodeId);
+        let mut target = current;
+        while let Some(id) = current {
+            if Some(id) == scope {
+                break;
+            }
+            let node = doc.get(id);
+            if node.is_shadow_root {
+                target = node.parent;
+            }
+            current = node.parent;
+        }
+        if current == scope {
+            target
+        } else {
+            None
+        }
+    };
+    if let Some(id) = visible {
+        return creation::document::wrap(ctx, id);
+    }
+    if scope.is_some() {
+        return Ok(Null);
+    }
+    let doc = global(ctx, "document")?;
+    ctx.member_get(&doc, "body")
+}
+
+/// Autofocus takes priority within its own tree. A delegating host is a
+/// candidate at its position in that tree, with its own autofocus search.
+fn delegate(ctx: &mut Ctx, root: &Value) -> Js<Option<Value>> {
+    let list = invoke(ctx, root, "querySelectorAll", &[Value::str("*")])?;
+    let candidates = items(ctx, &list)?;
+    let mut priority = Vec::new();
+    let mut ordinary = Vec::new();
+    for child in candidates {
+        if test(ctx, &child, "hasAttribute", "autofocus")? {
+            priority.push(child)
+        } else {
+            ordinary.push(child)
+        }
+    }
+    for child in priority.into_iter().chain(ordinary) {
+        let shadow = ctx.member_get(&child, "__shadow")?;
+        if shadow.as_obj().is_some() && flag(ctx, &shadow, "delegatesFocus")? {
+            if let Some(inner) = delegate(ctx, &shadow)? {
+                return Ok(Some(inner));
+            }
+        }
+        if focusable(ctx, &child)? {
+            return Ok(Some(child));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn dialog(ctx: &mut Ctx, el: &Value) -> Js<()> {
+    let _host = enter_host(ctx);
+    if !flag(ctx, el, "isConnected")? {
         return Ok(());
     }
+    if !test(ctx, el, "hasAttribute", "autofocus")? {
+        if let Some(target) = delegate(ctx, el)? {
+            return focus(ctx, &target, &Undefined);
+        }
+    }
+    focus(ctx, el, &Undefined)
+}
+
+fn focusable(ctx: &mut Ctx, obj: &Value) -> Js<bool> {
     let tag = field(ctx, obj, "localName")?;
     let control = matches!(&*tag, "button" | "input" | "select" | "textarea");
     if control && flag(ctx, obj, "disabled")?
         || &*tag == "input" && &*field(ctx, obj, "type")? == "hidden"
     {
-        return Ok(());
+        return Ok(false);
     }
     let has = |ctx: &mut Ctx, k: &str| test(ctx, obj, "hasAttribute", k);
     if !has(ctx, "tabindex")?
         && !control
-        && !matches!(&*tag, "summary" | "iframe")
+        && !matches!(&*tag, "summary" | "iframe" | "dialog")
         && !(&*tag == "a" && has(ctx, "href")?)
         && (!has(ctx, "contenteditable")?
             || matches!(invoke(ctx,obj,"getAttribute",&[Value::str("contenteditable")])?,Value::Str(s) if &*s=="false"))
     {
-        return Ok(());
+        return Ok(false);
     }
     if test(ctx, obj, "closest", "[inert]")? || !has_box(ctx, obj)? {
-        return Ok(());
+        return Ok(false);
     }
     let computed = style(ctx, obj)?;
     if &*field(ctx, &computed, "visibility")? == "hidden" {
+        return Ok(false);
+    }
+    Ok(true)
+}
+pub(super) fn focus(ctx: &mut Ctx, obj: &Value, opts: &Value) -> Js<()> {
+    let _host = enter_host(ctx);
+    if !flag(ctx, obj, "isConnected")? || focused(ctx, obj)? {
+        return Ok(());
+    }
+    if !focusable(ctx, obj)? {
         return Ok(());
     }
     change(ctx, obj)?;
