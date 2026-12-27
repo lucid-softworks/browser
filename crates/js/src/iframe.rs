@@ -132,7 +132,7 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
                         Value::Num(parent_ratio),
                     ],
                 );
-                scope.drain_microtasks_for_host();
+                crate::microtask_checkpoint(scope);
             }
             let state = host_state(scope);
             if let Some(y) = crate::take_pending_scroll() {
@@ -549,9 +549,18 @@ fn build_browsing_context(
 
     // Resolve the frame's document HTML + its base URL (+ the response's charset, if any).
     let (doc, frame_url, frame_charset) = match &srcdoc {
-        Some(s) => (parse_frame_text(s), url.to_string(), None),
+        Some(s) => (parse_frame_text(s), "about:srcdoc".to_owned(), None),
         None => {
-            if let Some((html, charset)) = decode_data_url(url) {
+            if url.starts_with("blob:") {
+                let data = crate::worker::object_url_data(scope, url);
+                let Some(crate::worker::ObjectUrlData::Html { bytes, mime }) = data.as_deref()
+                else {
+                    return false;
+                };
+                let doc = html::parse_bytes(bytes, mime);
+                let charset = doc.source_encoding.map(str::to_owned);
+                (doc, url.to_string(), charset)
+            } else if let Some((html, charset)) = decode_data_url(url) {
                 (parse_frame_text(&html), url.to_string(), charset)
             } else if url.is_empty() || url == "about:blank" {
                 (dom::Document::new(), "about:blank".to_string(), None)
@@ -684,6 +693,16 @@ fn build_browsing_context(
         .is_err()
         {
             return false;
+        }
+        // The frame DOM is already parsed. Discover sheets before blocking scripts
+        // run, so a later snapshot reuses the link's result instead of starting a
+        // second request after the parent has observed the frame's load event.
+        let state = host_state(ctx);
+        {
+            let doc = state.doc.borrow();
+            if crate::find_by_tag(&doc, doc.root(), "link").is_some() {
+                state.author_sheets(&doc);
+            }
         }
         ctx.set_import_base_for_host(&script_base);
         for (index, (external, module, source)) in scripts.into_iter().enumerate() {
@@ -886,12 +905,12 @@ pub(crate) fn notify_frame_images(scope: &mut Ctx) -> bool {
                     ran = true;
                 }
             }
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             ran |= matches!(
                 crate::environment::call(ctx, "__frameIntersections", &[]),
                 Ok(Value::Bool(true))
             );
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             ran
         })
         .unwrap_or(false);
@@ -922,7 +941,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_fetch_completion(ctx, completion);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -932,7 +951,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_ws_event(ctx, id, kind, &payload);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -943,7 +962,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         if let Ok((ran, pending)) = with_realm(scope, &realm, |ctx| {
             let ran = run_due_timers(ctx);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             (ran, host_state(ctx).in_flight.get())
         }) {
             did_work |= ran;

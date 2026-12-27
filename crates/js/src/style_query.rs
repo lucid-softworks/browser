@@ -244,12 +244,10 @@ pub(crate) fn collect_facade_sheets(
                 out.push('\n');
                 return;
             }
-            if e.tag.eq_ignore_ascii_case("link") {
-                if let Some(href) = e.attrs.get("href") {
-                    if let Some(css) = fetch_link_css(href, fetcher) {
-                        out.push_str(&css);
-                        out.push('\n');
-                    }
+            if let Some((href, _)) = e.stylesheet_link() {
+                if let Some(css) = fetch_link_css(href, fetcher) {
+                    out.push_str(&css);
+                    out.push('\n');
                 }
             }
         }

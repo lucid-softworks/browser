@@ -14,7 +14,11 @@ impl Db<'_> {
         let state = self.slot(obj)?;
         let tx = self.get(&state, "tx")?;
         let ts = self.slot(&tx)?;
-        if self.flag(&ts, "finished")? || self.flag(&ts, "aborted")? {
+        if self.flag(&ts, "finished")?
+            || self.flag(&ts, "aborted")?
+            || (!self.flag(&ts, "dispatching")?
+                && self.get(&ts, "created")?.as_num_opt() != Some(checkpoint(self.0)))
+        {
             return Err(self.err("TransactionInactiveError"));
         }
         if matches!(op, "put" | "add" | "clear" | "delete" | "update")
@@ -95,9 +99,15 @@ impl Db<'_> {
                 ("second", b),
             ],
         )?;
-        let queue = self.get(&ts, "queue")?;
-        let i = self.len(&queue)?;
-        self.set(&queue, &i.to_string(), task)?;
+        // A traced FIFO only retains outstanding requests, even if the
+        // transaction never empties between successive listener callbacks.
+        let tail = self.get(&ts, "tail")?;
+        if absent(&tail) {
+            self.set(&ts, "head", task.clone())?;
+        } else {
+            self.set(&tail, "next", task.clone())?;
+        }
+        self.set(&ts, "tail", task)?;
         if continuation {
             Ok(Undefined)
         } else {

@@ -1848,6 +1848,103 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_deactivates_after_listener_microtasks_and_yields_to_timers() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("checkpoints");
+            open.onupgradeneeded = () => open.result.createObjectStore("items");
+            open.onsuccess = () => {
+                const db = open.result;
+                const store = db.transaction("items").objectStore("items");
+                function probe(label, s) {
+                    try { s.get(1); console.log(label, "active"); }
+                    catch (e) { console.log(label, e.name); }
+                }
+                probe("creation", store);
+                Promise.resolve().then(() => queueMicrotask(() => probe("nested", store)));
+                let other, count = 0;
+                const request = store.get(1);
+                request.addEventListener("success", () => {
+                    other = db.transaction("items").objectStore("items");
+                    Promise.resolve().then(() => probe("promise", other));
+                });
+                request.addEventListener("success", () => {
+                    probe("own", store);
+                    probe("other", other);
+                    function spin() {
+                        if (++count < 4) store.get(1).onsuccess = spin;
+                    }
+                    spin();
+                    setTimeout(() => {
+                        console.log("timer", count);
+                        probe("timer", store);
+                    }, 0);
+                });
+            };
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            [
+                "creation active",
+                "nested active",
+                "promise active",
+                "own active",
+                "other TransactionInactiveError",
+                "timer 1",
+                "timer TransactionInactiveError"
+            ]
+        );
+    }
+
+    #[test]
+    fn indexeddb_aborted_upgrade_does_not_report_open_success() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("abort-upgrade");
+            open.onupgradeneeded = () => {
+                const tx = open.transaction;
+                tx.onabort = () => console.log("aborted");
+                tx.abort();
+            };
+            open.onsuccess = () => console.log("unexpected success");
+            open.onerror = () => console.log(open.error.name, open.transaction === null);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.console, ["aborted", "AbortError true"]);
+    }
+
+    #[test]
+    fn indexeddb_upgrade_waits_for_requests_but_deactivates_before_the_next_task() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("upgrade-checkpoint");
+            open.onupgradeneeded = () => {
+                const store = open.result.createObjectStore("items");
+                Promise.resolve().then(() => {
+                    store.put("value", 1).onsuccess = () => console.log("written");
+                });
+                setTimeout(() => {
+                    try { store.get(1); }
+                    catch (error) { console.log(error.name); }
+                }, 0);
+            };
+            open.onsuccess = () => console.log("opened", open.transaction === null);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            ["TransactionInactiveError", "written", "opened true"]
+        );
+    }
+
+    #[test]
     fn indexeddb_ranges_and_key_ordering() {
         let out = env_eval(
             "https://example.com/",
@@ -5736,6 +5833,63 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("TypeError|true|2|true|1|true|true")
+        );
+    }
+
+    #[test]
+    fn character_data_edits_update_shared_live_ranges_before_observer_delivery() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const text = document.createTextNode("abcdefghij");
+            const other = document.createTextNode("other");
+            function range(node, start, end) {
+                const r = document.createRange();
+                r.setStart(node, start);
+                r.setEnd(node, end);
+                return r;
+            }
+            const outer = range(text, 2, 8);
+            const inner = range(text, 4, 5);
+            const untouched = range(other, 1, 3);
+            function report() {
+                const offsets = (r, node) => {
+                    if (r.startContainer !== node || r.endContainer !== node)
+                        throw new Error("range changed containers");
+                    return r.startOffset + "-" + r.endOffset;
+                };
+                console.log(offsets(outer, text), offsets(inner, text), offsets(untouched, other));
+            }
+            let deliveries = 0;
+            const observer = new MutationObserver(() => {
+                report();
+                if (++deliveries === 1) {
+                    text.textContent = "reset";
+                    queueMicrotask(() => console.log("after reset"));
+                }
+            });
+            observer.observe(text, {characterData: true});
+            text.insertData(0, "🙂");
+            report();
+            text.replaceData(5, 3, "X");
+            report();
+            text.deleteData(0, 2);
+            report();
+            text.appendData("!");
+            text.deleteData(7, 1);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            [
+                "4-10 6-7 1-3",
+                "4-8 5-5 1-3",
+                "2-6 3-3 1-3",
+                "2-6 3-3 1-3",
+                "0-0 0-0 1-3",
+                "after reset"
+            ]
         );
     }
 
@@ -9769,6 +9923,68 @@ mod tests {
     }
 
     #[test]
+    fn frame_stylesheet_discovery_reuses_completed_links_before_load() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resources = requests.clone();
+        let fetch = Box::new(move |url: &str| {
+            resources.lock().unwrap().push(url.to_owned());
+            let (css, mime) = if url.ends_with("wrong.css") {
+                ("body { width: 90px }", "text/plain")
+            } else {
+                ("body { width: 37px }", "text/css")
+            };
+            Some((css.to_owned(), mime.to_owned()))
+        });
+        let frames = requests.clone();
+        let transport: crate::RequestFetcher = Arc::new(move |_, url, _, _| {
+            let body = if url.ends_with("frame.html") {
+                r#"<body>
+                    <script src="blocking.js"></script>
+                    <link rel="alternate stylesheet" href="untitled.css">
+                    <link rel="stylesheet" type="text/plain" href="unsupported.css">
+                    <link rel="stylesheet" disabled href="disabled.css">
+                    <link rel="stylesheet" title="rejected" href="wrong.css">
+                    <link rel="stylesheet" title="preferred" href="active.css">
+                    <script>
+                        getComputedStyle(document.body).width;
+                        document.body.className = 'changed';
+                        window.measured = getComputedStyle(document.body).width;
+                    </script>"#
+            } else {
+                frames.lock().unwrap().push(url.to_owned());
+                ""
+            };
+            Some(serde_json::json!({"url":url,"body":body,"status":200}).to_string())
+        });
+        let (session, _, results) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                const f = document.createElement('iframe');
+                f.onload = () => events.push(f.contentDocument.readyState, f.contentWindow.measured);
+                f.src = 'sub/frame.html';
+                document.body.appendChild(f);
+                addEventListener('load', () => events.push('parent'));
+            "#.into()],
+            Vec::new(), HashMap::new(), "https://example.test/", fetch, transport,
+            no_ws(), noop_cookie_get(), noop_cookie_set(), None,
+        );
+        assert!(results.iter().all(|o| o.error.is_none()), "{results:?}");
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            [
+                "https://example.test/sub/wrong.css",
+                "https://example.test/sub/active.css",
+                "https://example.test/sub/blocking.js"
+            ]
+        );
+        assert_eq!(
+            session.repl_eval("events.sort().join('|')").0,
+            "37px|complete|parent"
+        );
+    }
+
+    #[test]
     fn iframe_explicit_origin_policy_reaches_request_and_child_document() {
         let (doc, body) = doc_with_body("");
         let entry = "https://parent.test/app.js".to_string();
@@ -10084,6 +10300,70 @@ mod tests {
             attr("data-denied").as_deref(),
             Some("true"),
             "data URL frame has an opaque origin"
+        );
+    }
+
+    #[test]
+    fn srcdoc_overrides_and_restores_a_live_blob_frame() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const frame = document.createElement("iframe");
+            frame.src = URL.createObjectURL(new Blob(["src"], {type:"text/html"}));
+            let loads = 0;
+            frame.onload = () => {
+                const doc = frame.contentDocument;
+                console.log(doc.location.protocol, doc.body.textContent);
+                switch (++loads) {
+                    case 1: frame.setAttribute("srcdoc", "first"); break;
+                    case 2: frame.srcdoc = "second"; break;
+                    case 3: frame.removeAttribute("srcdoc"); break;
+                }
+            };
+            document.body.appendChild(frame);
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            ["blob: src", "about: first", "about: second", "blob: src"]
+        );
+    }
+
+    #[test]
+    fn html_blob_navigation_replaces_the_frame_document() {
+        let script = r##"
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            const url = text => URL.createObjectURL(new Blob([text], {type: "text/html;charset=utf-8"}));
+            const first = url("Test");
+            const second = url("<p>One<p>Two");
+            let count = 0;
+            frame.onload = () => {
+                const doc = frame.contentDocument;
+                doc.normalize();
+                if (++count === 1) {
+                    console.log(new URL(first).origin, doc.body.textContent);
+                    URL.revokeObjectURL(first);
+                    frame.src = second + "#part";
+                } else {
+                    const paragraphs = doc.querySelectorAll("p");
+                    console.log(paragraphs.length, paragraphs[0].textContent, paragraphs[1].textContent);
+                    URL.revokeObjectURL(second);
+                    frame.src = first;
+                }
+            };
+            frame.onerror = () => console.log("revoked");
+            frame.src = first;
+        "##;
+        let (_, results) = run_with_dom(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            "https://example.test/",
+        );
+        assert_eq!(results[0].error, None, "{results:?}");
+        assert_eq!(
+            results[0].console,
+            ["https://example.test Test", "2 One Two", "revoked"]
         );
     }
 

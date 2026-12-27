@@ -79,11 +79,8 @@ fn content(ctx: &mut Ctx, obj: Value, set: bool, args: &[Value]) -> Js {
     if kind == 2 {
         ctx.member_set(&obj, "value", text)?;
     } else if matches!(kind, 3 | 4 | 7 | 8) {
-        let old = call(ctx, "__textContent", std::slice::from_ref(&id))?;
-        let old_len = ctx.member_get(&old, "length")?;
-        let new_len = ctx.member_get(&text, "length")?;
-        call(ctx, "__setTextContent", &[id.clone(), text])?;
-        call(ctx, "__rangesReplaceData", &[id, Num(0.), old_len, new_len])?;
+        let node = wrappers::node_id(ctx, &id).ok_or_else(|| illegal(ctx))?;
+        mutations::character::replace(ctx, node, 0, usize::MAX, text)?;
     } else {
         call(ctx, "__setTextContent", &[id, text])?;
     }

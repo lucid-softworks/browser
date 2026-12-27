@@ -139,7 +139,7 @@ struct WorkerReg {
     /// Fallback for the iframe bridge. Worker replies use their own parent.
     page_context: Option<Realm>,
     realms: Vec<WorkerRealm>,
-    scripts: std::collections::HashMap<String, String>,
+    object_urls: std::collections::HashMap<String, Rc<ObjectUrlData>>,
 }
 
 #[derive(Clone, Default)]
@@ -156,22 +156,36 @@ fn with_workers<T>(
     callback(&registry, scope)
 }
 
-/// Keep script bytes outside the URL. A nested worker may consume a URL created
+pub(crate) enum ObjectUrlData {
+    Script(String),
+    Html { bytes: Vec<u8>, mime: String },
+}
+
+/// Keep Blob bytes outside the URL. A nested realm may consume a URL created
 /// by its parent, so the registry lives alongside the session's worker realms.
-pub(crate) fn script_url(ctx: &mut Ctx, bytes: &[u8]) -> Result<Value, Value> {
+pub(crate) fn object_url(ctx: &mut Ctx, data: ObjectUrlData) -> Result<Value, Value> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|_| ctx.make_error("Error", "Cannot allocate object URL"))?;
     let origin = crate::environment::location::origin(ctx);
     let url = format!("blob:{origin}/{:032x}", u128::from_be_bytes(id));
     with_workers(ctx, |r, _| {
         r.borrow_mut()
-            .scripts
-            .insert(url.clone(), String::from_utf8_lossy(bytes).into_owned());
+            .object_urls
+            .insert(url.clone(), Rc::new(data));
     });
     Ok(Value::from_string(url))
 }
 
-pub(crate) fn revoke_script(ctx: &mut Ctx, url: &str) {
+pub(crate) fn object_url_data(ctx: &mut Ctx, url: &str) -> Option<Rc<ObjectUrlData>> {
+    let key = url.split('#').next()?;
+    let origin = crate::environment::location::origin(ctx);
+    if !key.starts_with(&format!("blob:{origin}/")) {
+        return None;
+    }
+    with_workers(ctx, |r, _| r.borrow().object_urls.get(key).cloned())
+}
+
+pub(crate) fn revoke_object_url(ctx: &mut Ctx, url: &str) {
     if !url.starts_with("blob:")
         || !url.starts_with(&format!(
             "blob:{}/",
@@ -181,7 +195,7 @@ pub(crate) fn revoke_script(ctx: &mut Ctx, url: &str) {
         return;
     }
     with_workers(ctx, |r, _| {
-        r.borrow_mut().scripts.remove(url);
+        r.borrow_mut().object_urls.remove(url);
     });
 }
 
@@ -196,7 +210,7 @@ pub fn clear_workers(scope: &mut Ctx) {
     with_workers(scope, |r, _scope| {
         let mut reg = r.borrow_mut();
         reg.realms.clear();
-        reg.scripts.clear();
+        reg.object_urls.clear();
         reg.page_context = None;
     });
 }
@@ -244,14 +258,12 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
     let script_url = arg_str(scope, &args, 1);
     // Optional inline source (e.g. a decoded data:/blob: worker) to run instead of fetching.
     let inline_src: Option<String> = if script_url.starts_with("blob:") {
-        let key = script_url.split('#').next().unwrap_or_default();
-        let origin = crate::environment::location::origin(scope);
-        let source = with_workers(scope, |r, _| r.borrow().scripts.get(key).cloned());
-        if source.is_none() || !key.starts_with(&format!("blob:{origin}/")) {
+        let data = object_url_data(scope, &script_url);
+        let Some(ObjectUrlData::Script(source)) = data.as_deref() else {
             rv.set_bool(false);
             return;
-        }
-        source
+        };
+        Some(source.clone())
     } else {
         let a = args.get(2);
         if a.is_string() {
@@ -494,7 +506,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_fetch_completion(ctx, completion);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -504,7 +516,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_ws_event(ctx, id, kind, &payload);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -515,7 +527,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         if let Ok((ran, pending)) = with_realm(scope, &realm, |ctx| {
             let ran = run_due_timers(ctx);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             (ran, host_state(ctx).in_flight.get())
         }) {
             did_work |= ran;
