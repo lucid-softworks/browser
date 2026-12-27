@@ -7119,6 +7119,75 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_channels_share_an_origin_with_unsandboxed_srcdoc_only() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const incoming = new BroadcastChannel("events");
+                const messages = [];
+                incoming.onmessage = e => {
+                    messages.push(e.origin + ':' + e.data);
+                    document.body.setAttribute("data-messages", messages.join());
+                };
+                for (const name of ["same", "opaque"]) {
+                    const iframe = document.createElement("iframe");
+                    if (name === "opaque") iframe.setAttribute("sandbox", "allow-scripts");
+                    iframe.srcdoc = "<script>new BroadcastChannel('events').postMessage('" + name + "')<" + "/script>";
+                    document.body.appendChild(iframe);
+                }
+            "#.into()],
+            "https://example.test/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "data-messages").as_deref(),
+            Some("https://example.test:same")
+        );
+    }
+
+    #[test]
+    fn broadcast_channel_queues_independent_messages_and_honors_close() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const sender = new BroadcastChannel("demo");
+                const first = new BroadcastChannel("demo");
+                const last = new BroadcastChannel("demo");
+                const closed = new BroadcastChannel("demo");
+                const unrelated = new BroadcastChannel("another");
+                const log = [];
+                const b = document.body;
+                const unexpected = () => b.setAttribute("data-wrong", "yes");
+                sender.onmessage = unrelated.onmessage = closed.onmessage = unexpected;
+                first.onmessage = e => { log.push(e.origin, e.data.n); e.data.n = 9; };
+                last.addEventListener("message", e => {
+                    log.push(e.data.n, e.target === last, last instanceof EventTarget);
+                    b.setAttribute("data-log", log.join());
+                });
+                const payload = {n: 1};
+                sender.postMessage(payload);
+                payload.n = 2;
+                closed.close();
+                closed.close();
+                try { closed.postMessage(null); } catch(e) { log.push(e.name); }
+                try { sender.postMessage(() => 1); } catch(e) { log.push(e.name); }
+                log.push(sender.name);
+                sender.close();
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(attr_of(&doc, body, "data-wrong"), None);
+        assert_eq!(
+            attr_of(&doc, body, "data-log").as_deref(),
+            Some("InvalidStateError,DataCloneError,demo,https://example.com,1,1,true,true")
+        );
+    }
+
+    #[test]
     fn message_channel_entangled_ports_deliver_both_ways() {
         // A MessageChannel's two ports are entangled: postMessage on one delivers a `message` event
         // on the other (after the event-loop turn), in both directions. Assigning onmessage starts
