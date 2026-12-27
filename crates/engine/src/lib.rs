@@ -6454,6 +6454,48 @@ mod tests {
     }
 
     #[test]
+    fn body_and_frameset_handlers_follow_their_owning_window() {
+        let doc = html::parse(
+            r#"<body><script>
+        const body=document.body;
+        for(const tag of ["body","frameset"]) {
+            const other=document.createElement(tag), f=()=>{};
+            other.onblur=f;
+            console.log(body.onblur===f,window.onblur===f);
+            window.onblur=null;
+            console.log(other.onblur===null,body.onblur===null);
+            window.onpageswap=f;
+            console.log(other.onpageswap===f);
+            other.onpageswap=null;
+            console.log(window.onpageswap===null);
+            other.onclick=f;
+            console.log(body.onclick===null,window.onclick===null);
+            window.count=0;
+            other.setAttribute("onresize","window.count++");
+            other.dispatchEvent(new Event("resize"));
+            window.dispatchEvent(new Event("resize"));
+            other.removeAttribute("onresize");
+            window.dispatchEvent(new Event("resize"));
+            console.log(window.count,window.onresize===null);
+        }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true true",
+                "true true",
+                "true",
+                "true",
+                "true true",
+                "1 true"
+            ]
+            .repeat(2)
+        );
+    }
+
+    #[test]
     fn no_scripts_yields_empty_console() {
         let doc = html::parse("<html><body><p>hi</p></body></html>");
         let (_doc, console) = run_scripts(doc, "https://example.com/");

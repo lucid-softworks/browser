@@ -119,6 +119,9 @@ fn remove(ctx: &mut Ctx, el: &Value, id: NodeId, key: &str) -> Js<()> {
     node::detach(ctx, el, id, key)?;
     let state = host_state(ctx);
     style_query::remove_dom_attribute(&state, id, key.into());
+    if key.starts_with("on") {
+        events::handlers::attribute(ctx, el, key, None)?;
+    }
     if key == "type" {
         environment::input::selection(ctx, el)?;
     }
