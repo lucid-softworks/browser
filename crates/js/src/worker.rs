@@ -251,8 +251,7 @@ pub(crate) fn register_worker_natives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__runWorkerScript", prim_run_worker_script);
 }
 
-/// `__workerCreate(id, scriptURL) -> bool`. Build a new worker context (full browser env + worker
-/// overlay), store it as a realm, and queue its top-level script before incoming messages.
+/// Create the worker realm and arrange for its script to run before incoming messages.
 fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let script_url = arg_str(scope, &args, 1);
