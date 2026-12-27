@@ -3497,6 +3497,36 @@ mod tests {
     }
 
     #[test]
+    fn option_text_tracks_descendant_mutations_and_preserves_nonbreaking_spaces() {
+        let doc = html::parse(
+            r#"<body><script>
+            const o=document.createElement('option');
+            const span=document.createElement('span');
+            span.textContent='B\u00a0\u00a0C ';
+            o.append(' \t A\r\n',span);
+            console.log(JSON.stringify(o.text));
+            span.firstChild.data=' D ';
+            console.log(o.text,o.value,o.label);
+            o.value='explicit';
+            o.text='  next\f value  ';
+            console.log(o.text,o.value,o.childNodes.length,span.parentNode);
+            o.text='';
+            console.log(o.firstChild);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "\"A B\u{a0}\u{a0}C\"",
+                "A D A D A D",
+                "next value explicit 1 null",
+                "null"
+            ]
+        );
+    }
+
+    #[test]
     fn input_picker_requires_and_consumes_one_user_activation() {
         let mut e = load_rendered(
             r#"<button id="trigger">activate</button><input id="date" type="date">
