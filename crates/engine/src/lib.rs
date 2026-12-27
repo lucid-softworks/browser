@@ -2557,6 +2557,25 @@ mod tests {
     }
 
     #[test]
+    fn dialog_focus_delegates_within_each_shadow_tree() {
+        let mut e = load_rendered(
+            r#"<body><dialog><button>First</button><div autofocus></div></dialog>"#,
+            "dialog-shadow-focus.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const d=document.querySelector('dialog'),host=d.querySelector('div');
+            const r=host.attachShadow({mode:'open',delegatesFocus:true});
+            r.innerHTML='<button disabled>Disabled</button><button>Other</button><button autofocus>Target</button>';
+            d.showModal();
+            const ok=document.activeElement===host && r.activeElement===r.lastChild;
+            d.close();host.removeAttribute('autofocus');d.show();
+            return ok && document.activeElement===d.firstChild && r.activeElement===null;
+        })()"#),"true");
+    }
+
+    #[test]
     fn document_autofocus_uses_first_available_control_once() {
         let mut e = load_rendered(
             r#"<body><input type="hidden" autofocus><input disabled autofocus>

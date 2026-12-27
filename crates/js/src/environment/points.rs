@@ -286,13 +286,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             Rc::new(move |ctx, _, _| {
                 let doc = global(ctx, "document")?;
                 match key {
-                    "activeElement" => {
-                        let _host = enter_host(ctx);
-                        match focused_node().filter(|&i| i < host_state(ctx).doc.borrow().len()) {
-                            Some(i) => wrap(ctx, NodeId(i)),
-                            None => ctx.member_get(&doc, "body"),
-                        }
-                    }
+                    "activeElement" => focus::active(ctx, None),
                     "scrollingElement" => ctx.member_get(&doc, "documentElement"),
                     "compatMode" => Ok(Value::str(if host_state(ctx).doc.borrow().quirks_mode {
                         "BackCompat"

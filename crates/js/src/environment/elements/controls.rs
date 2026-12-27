@@ -325,7 +325,9 @@ pub(crate) fn dialog(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value])
             std::sync::Arc::make_mut(&mut host_state(ctx).doc.borrow_mut().modal_dialogs)
                 .insert(id);
         }
-        return call(ctx, "__setAttr", &[raw, Value::str("open"), Value::str("")]);
+        call(ctx, "__setAttr", &[raw, Value::str("open"), Value::str("")])?;
+        focus::dialog(ctx, &el)?;
+        return Ok(Undefined);
     }
     let result = args
         .first()
