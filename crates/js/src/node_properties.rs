@@ -64,6 +64,7 @@ pub(crate) fn children(
                     .children
                     .iter()
                     .copied()
+                    .filter(|n| !doc.get(*n).is_shadow_root)
                     .filter(|n| !elements || matches!(doc.get(*n).data, dom::NodeData::Element(_)))
                     .collect::<Vec<_>>()
             };

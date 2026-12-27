@@ -17,7 +17,9 @@ pub(crate) fn text_content(doc: &dom::Document, id: dom::NodeId) -> String {
             dom::NodeData::Cdata(t) => out.push_str(t),
             _ => {
                 for &child in &doc.get(id).children {
-                    walk(doc, child, out);
+                    if !doc.get(child).is_shadow_root {
+                        walk(doc, child, out);
+                    }
                 }
             }
         }
@@ -96,6 +98,9 @@ fn html_markup(doc: &dom::Document, id: dom::NodeId, include_root: bool) -> Stri
         s.replace('&', "&amp;").replace('"', "&quot;")
     }
     fn serialize_node(doc: &dom::Document, id: dom::NodeId, out: &mut String) {
+        if doc.get(id).is_shadow_root {
+            return;
+        }
         match &doc.get(id).data {
             dom::NodeData::Text(t) => {
                 let raw_text = doc.get(id).parent.is_some_and(|parent| {
@@ -170,6 +175,16 @@ fn html_markup(doc: &dom::Document, id: dom::NodeId, include_root: bool) -> Stri
     out
 }
 
+fn clear_light_dom(doc: &mut dom::Document, id: dom::NodeId) {
+    for child in std::mem::take(&mut doc.get_mut(id).children) {
+        if doc.get(child).is_shadow_root {
+            doc.get_mut(id).children.push(child);
+        } else {
+            doc.get_mut(child).parent = None;
+        }
+    }
+}
+
 /// Replace all children of `id` with a single `Text` node holding `text`.
 pub(crate) fn set_text_content(doc: &mut dom::Document, id: dom::NodeId, text: &str) {
     // For a Text/Comment node, mutating `.textContent`/`.data`/`.nodeValue` updates the node's own
@@ -193,10 +208,7 @@ pub(crate) fn set_text_content(doc: &mut dom::Document, id: dom::NodeId, text: &
         }
         _ => {}
     }
-    let old: Vec<dom::NodeId> = std::mem::take(&mut doc.get_mut(id).children);
-    for child in old {
-        doc.get_mut(child).parent = None;
-    }
+    clear_light_dom(doc, id);
     // Per spec: only insert a Text node when the new value is non-empty (empty string => no child).
     if !text.is_empty() {
         doc.append_child(id, dom::NodeData::Text(text.to_string()));
@@ -205,10 +217,7 @@ pub(crate) fn set_text_content(doc: &mut dom::Document, id: dom::NodeId, text: &
 
 /// Parse `html` and replace `target`'s children with the resulting real nodes in the live `doc`.
 pub(crate) fn set_inner_html(doc: &mut dom::Document, target: dom::NodeId, html: &str) {
-    let old: Vec<dom::NodeId> = std::mem::take(&mut doc.get_mut(target).children);
-    for child in old {
-        doc.get_mut(child).parent = None;
-    }
+    clear_light_dom(doc, target);
     let target_is_html = matches!(
         &doc.get(target).data,
         dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("html")

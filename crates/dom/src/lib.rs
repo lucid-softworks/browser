@@ -161,6 +161,8 @@ pub struct Node {
     pub data: NodeData,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// Rendered under its host, but excluded from the host's light DOM.
+    pub is_shadow_root: bool,
     /// Current option selectedness, independent of its default attribute.
     pub selectedness: Option<bool>,
     pub option_dirty: bool,
@@ -269,6 +271,7 @@ impl Document {
             data,
             parent,
             children: Vec::new(),
+            is_shadow_root: false,
             selectedness: None,
             option_dirty: false,
         });

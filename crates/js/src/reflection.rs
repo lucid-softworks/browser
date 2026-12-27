@@ -466,6 +466,21 @@ pub(super) fn globals(ctx: &mut Ctx, element: &Value, html: &Value) -> Js<()> {
         let method = ctx.member_get(element, name)?;
         ctx.set_realm_value_for_host(&global, key, method);
     }
+    let template = ctx.member_get(&global, "HTMLTemplateElement")?;
+    let template = ctx.member_get(&template, "prototype")?;
+    for spec in [
+        Attr(
+            "shadowRootMode",
+            "shadowrootmode",
+            Keywords(&["open", "closed"], Some(""), Some("")),
+        ),
+        Attr("shadowRootDelegatesFocus", "shadowrootdelegatesfocus", Flag),
+        Attr("shadowRootClonable", "shadowrootclonable", Flag),
+        Attr("shadowRootSerializable", "shadowrootserializable", Flag),
+    ] {
+        let (get, set) = accessors(ctx, spec);
+        ctx.define_accessor_value(&template, spec.0, Some(get), Some(set), true);
+    }
     for &spec in table::GLOBALS {
         let target = match spec.0 {
             "nonce" | "autofocus" | "tabIndex" => element,
