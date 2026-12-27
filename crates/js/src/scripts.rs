@@ -1,7 +1,7 @@
 //! Parser script visibility, currentScript, and dynamically inserted scripts.
 use super::*;
 use dom::NodeId;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 struct Pending {
     id: NodeId,
@@ -20,6 +20,9 @@ struct Scripts {
     current: Cell<Position>,
     pending: RefCell<VecDeque<Pending>>,
     started: RefCell<HashSet<NodeId>>,
+    // Queued scripts are prepared by this realm's active document. Track subsequent
+    // adoptions until execution, including moves of an ancestor subtree.
+    queued_documents: RefCell<HashMap<NodeId, NodeId>>,
     written: RefCell<HashSet<NodeId>>,
 }
 
@@ -125,6 +128,12 @@ fn run_dynamic(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
     let Some(id) = wrappers::node_id(ctx, id) else {
         return Ok(Value::Undefined);
     };
+    let owner = scripts(ctx).queued_documents.borrow_mut().remove(&id);
+    if owner.is_some_and(|doc| doc != host_state(ctx).doc.borrow().root()) {
+        // A script adopted away from its preparation document neither runs nor
+        // dispatches load/error. Returning before this task runs is allowed.
+        return Ok(Value::Undefined);
+    }
     let external = matches!(url, Value::Str(_));
     let global = ctx.global_this();
     let source = if external {
@@ -230,6 +239,10 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
             Value::Bool(module),
         ];
         if asynchronous {
+            scripts
+                .queued_documents
+                .borrow_mut()
+                .insert(id, state.doc.borrow().root());
             // The scheduled argument list roots the wrapper even if removed before load.
             let callback = ctx.new_native_fn("loadScript", 0, Rc::new(run_dynamic));
             let timeout = ctx.member_get(&global, "setTimeout")?;
@@ -306,6 +319,15 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
                         let mut root = id;
                         while let Some(parent) = doc.get(root).parent {
                             root = parent;
+                        }
+                        // Removal alone does not change the node document.
+                        if matches!(doc.get(root).data, dom::NodeData::Document) {
+                            let mut queued = scripts.queued_documents.borrow_mut();
+                            for script in &ids {
+                                if let Some(owner) = queued.get_mut(script) {
+                                    *owner = root;
+                                }
+                            }
                         }
                         if root != doc.root() {
                             return Ok(Value::Undefined);
