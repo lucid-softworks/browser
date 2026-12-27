@@ -5020,6 +5020,33 @@ mod tests {
     }
 
     #[test]
+    fn animated_svg_numbers_use_live_attribute_defaults() {
+        let doc = html::parse(
+            r#"<script>
+        const svg=tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
+        const f=svg('feFuncA'), slope=f.slope;
+        console.log(slope instanceof SVGAnimatedNumber,slope.baseVal,slope.animVal);
+        for(const value of ['5','5px',null]){
+            if(value===null)f.removeAttribute('slope');else f.setAttribute('slope',value);
+            console.log(slope.baseVal,slope.animVal,f.getAttribute('slope'));
+        }
+        const d=svg('feDropShadow');
+        d.setAttribute('stdDeviation','3, 4');
+        console.log(d.stdDeviationX.baseVal,d.stdDeviationY.animVal);
+        d.stdDeviationY.baseVal=6;
+        console.log(d.stdDeviationX.animVal,d.stdDeviationY.baseVal);
+        d.setAttribute('stdDeviation','3 bad');
+        console.log(d.stdDeviationX.baseVal,d.stdDeviationY.animVal);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["true 1 1", "5 5 5", "1 1 5px", "1 1 null", "3 4", "3 6", "2 2"]
+        );
+    }
+
+    #[test]
     fn synchronous_svg_geometry_tracks_live_dimensions() {
         let mut e = load_rendered(
             r#"<html><body>

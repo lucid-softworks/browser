@@ -60,6 +60,45 @@ pub(super) fn rect(ctx: &mut Ctx, obj: &Value, i: usize) -> Js {
     Ok(Num(v.get(i).copied().unwrap_or_default()))
 }
 
+/// CSS numbers require a digit after the decimal point, including before
+/// an exponent. Rust's floating-point parser alone also accepts NaN and inf.
+fn number_token(text: &str) -> Option<f64> {
+    if let Some((_, fraction)) = text.split_once('.') {
+        if !fraction.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+fn number_pair(text: &str) -> Option<[f64; 2]> {
+    let (x, y) = if let Some((x, y)) = text.split_once(',') {
+        (x.trim_ascii_end(), y.trim_ascii_start())
+    } else {
+        let mut parts = text.split_ascii_whitespace();
+        let x = parts.next()?;
+        let y = parts.next().unwrap_or(x);
+        if parts.next().is_some() {
+            return None;
+        }
+        (x, y)
+    };
+    Some([number_token(x)?, number_token(y)?])
+}
+fn numbers(text: &str, kind: Property, pair: bool) -> Vec<f64> {
+    let text = text.trim_ascii();
+    let default = if let Property::Number(n) = kind {
+        n
+    } else {
+        0.
+    };
+    if pair {
+        return number_pair(text).unwrap_or([default; 2]).to_vec();
+    }
+    if let (Property::Fraction, Some(n)) = (kind, text.strip_suffix('%')) {
+        return vec![number_token(n).unwrap_or_default() / 100.];
+    }
+    vec![number_token(text).unwrap_or(default)]
+}
 pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
     let (outer, inner) = match kind {
         Property::Length(_) => ("SVGAnimatedLength", "SVGLength"),
@@ -82,8 +121,21 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> J
             bind(ctx, &obj, el, if points { "points" } else { name }, false)?;
             return Ok(obj);
         }
-        Property::Number | Property::OrientType => {
+        Property::Number(_) | Property::Fraction | Property::OrientType => {
             let orient = matches!(kind, Property::OrientType);
+            let pair = name.strip_suffix(['X', 'Y']).filter(|key| {
+                matches!(
+                    *key,
+                    "stdDeviation" | "radius" | "kernelUnitLength" | "baseFrequency"
+                )
+            });
+            let index = usize::from(pair.is_some() && name.ends_with('Y'));
+            let attribute = if orient {
+                "orient"
+            } else {
+                pair.unwrap_or(name)
+            };
+            let paired = pair.is_some();
             let obj = object(
                 ctx,
                 if orient {
@@ -92,7 +144,7 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> J
                     "SVGAnimatedNumber"
                 },
             )?;
-            bind(ctx, &obj, el, if orient { "orient" } else { name }, false)?;
+            bind(ctx, &obj, el, attribute, false)?;
             for (key, animated) in [("__bget", false), ("__aget", true)] {
                 let get = ctx.new_native_fn(
                     key,
@@ -102,14 +154,14 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> J
                         if orient {
                             return Ok(Num(if auto(&s.raw) { 1. } else { 2. }));
                         }
-                        let base = geometry::length(&s.raw).1;
+                        let base = numbers(&s.raw, kind, paired);
                         if !animated {
-                            return Ok(Num(base));
+                            return Ok(Num(base[index]));
                         }
-                        let v = animation::evaluate(ctx, &s.el, &s.name, vec![base], |_, raw| {
-                            Ok(animation::vector(raw))
+                        let v = animation::evaluate(ctx, &s.el, &s.name, base, |_, raw| {
+                            Ok(numbers(raw, kind, paired))
                         })?;
-                        Ok(Num(v.first().copied().unwrap_or_default()))
+                        Ok(Num(v.get(index).copied().unwrap_or_default()))
                     }),
                 );
                 wrappers::hidden(ctx, &obj, key, get)?;
@@ -120,6 +172,19 @@ pub(super) fn create(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> J
                 Rc::new(move |ctx, this, args| {
                     let s = Source::read(ctx, &this)?;
                     let n = ctx.coerce_number(args.first().unwrap_or(&Undefined))?;
+                    if !n.is_finite() {
+                        return Err(ctx.make_error("TypeError", "Expected a finite SVG number"));
+                    }
+                    if paired {
+                        let mut v = numbers(&s.raw, kind, true);
+                        v[index] = n;
+                        return write(
+                            ctx,
+                            &s.el,
+                            &s.name,
+                            Value::str(format!("{} {}", v[0], v[1])),
+                        );
+                    }
                     let v = if !orient {
                         Num(n)
                     } else if n == 1. {
