@@ -3869,6 +3869,73 @@ mod tests {
     }
 
     #[test]
+    fn nested_menu_label_click_reaches_the_button_after_module_startup() {
+        let mut e = load_rendered(
+            r#"
+            <nav><button aria-expanded="false" style="position:absolute;left:320px;top:78px;width:100px;height:40px"><span>Product</span></button></nav>
+            <script type=module>
+            await new Promise(resolve => setTimeout(resolve,0));
+            const button=document.querySelector('nav button');
+            button.addEventListener('click', () => {
+                button.setAttribute('aria-expanded','true');
+                const menu=document.createElement('div');
+                menu.textContent='Features Agents Sandboxes Templates';
+                button.parentElement.appendChild(menu);
+            });
+            </script>
+        "#,
+            "deferred-product-menu.html",
+            1280,
+            800,
+        );
+        assert_product_menu_opens(&mut e);
+    }
+
+    #[test]
+    #[ignore = "requires fresh BROWSER_STORAGE_DIR and live signed-out Railway"]
+    fn railway_product_menu_opens_after_startup() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://railway.com/"), 0);
+        e.render();
+        for _ in 0..4 {
+            e.tick();
+        }
+        let text = e.visible_text();
+        assert!(text.contains("Sign in") && text.contains("Book a demo"));
+        assert_product_menu_opens(&mut e);
+    }
+
+    fn assert_product_menu_opens(e: &mut Engine) {
+        const EXPANDED: &str = "document.querySelector('nav button').getAttribute('aria-expanded')";
+        assert_eq!(e.console_eval(EXPANDED), "false");
+        // WebDriver clicks the center of the live button. The announcement
+        // and font metrics can move the header between visits.
+        let point = e.console_eval(
+            r#"(() => {
+            const r=document.querySelector('nav button').getBoundingClientRect();
+            return [r.left+r.width/2,r.top+r.height/2].join(",");
+        })()"#,
+        );
+        let (x, y) = point.split_once(',').expect("product button");
+        let (x, y) = (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap());
+        e.render();
+        e.dispatch_mouse("mousemove", x, y);
+        e.dispatch_click(x, y);
+        for _ in 0..4 {
+            e.tick();
+        }
+        e.render();
+        assert!(!e.script_execution_stopped());
+        assert_eq!(e.console_eval(EXPANDED), "true");
+        let menu =
+            e.console_eval("document.querySelector('nav button').closest('nav').textContent");
+        for item in ["Features", "Agents", "Sandboxes", "Templates"] {
+            assert!(menu.contains(item), "{menu}");
+        }
+    }
+
+    #[test]
     fn clicking_checkbox_toggles_checked_and_fires_change() {
         let html = "<html><body>\
             <input id=c type=checkbox>\
