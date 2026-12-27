@@ -25,12 +25,13 @@ fn string(ctx: &mut Ctx, v: &Value) -> Js<Rc<str>> {
         ctx.coerce_string(v)
     }
 }
+pub(crate) fn supports_declaration(name: &str, value: &str) -> bool {
+    let name = syntax::property(name);
+    validation::known(&name) && validation::valid(&name, value)
+}
 fn supports(ctx: &mut Ctx, args: &[Value]) -> Js<bool> {
     let input = ctx.coerce_string(arg(args, 0))?;
-    let check = |name: &str, v: &str| {
-        let name = syntax::property(name);
-        validation::known(&name) && validation::valid(&name, v)
-    };
+    let check = supports_declaration;
     if !matches!(arg(args, 1), Undefined) {
         return Ok(check(&input, &ctx.coerce_string(arg(args, 1))?));
     }

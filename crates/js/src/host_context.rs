@@ -335,6 +335,7 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
     });
     style::set_color_scheme_dark(dark);
     style::set_interaction_state(interaction.0, interaction.1);
+    style::set_supports_declaration(crate::environment::cssom::supports_declaration);
     style::set_document_base_url(Some(&state.page_url.borrow()));
     if state.style_context_revision.replace(revision) != revision {
         *state.computed_cache.borrow_mut() = None;
