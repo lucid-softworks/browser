@@ -589,6 +589,7 @@ impl ComputedStyle {
                 WhiteSpace::Nowrap => "nowrap",
                 WhiteSpace::Pre => "pre",
                 WhiteSpace::PreWrap => "pre-wrap",
+                WhiteSpace::BreakSpaces => "break-spaces",
                 WhiteSpace::PreLine => "pre-line",
             }
             .to_string(),

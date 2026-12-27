@@ -673,6 +673,18 @@ pub(crate) fn collect_inline_items(
                         });
                         rest = &rest[end..];
                     }
+                } else if child.style.white_space == style::WhiteSpace::BreakSpaces {
+                    for segment in crate::linebreak::break_spaces(text, child.style.word_break) {
+                        out.push(InlineItem::Word {
+                            text: segment.to_owned(),
+                            style: child.style.clone(),
+                            node,
+                            leads_space: false,
+                            ends_space: false,
+                            leading: 0.,
+                            trailing: 0.,
+                        });
+                    }
                 } else if child.style.white_space.preserves_spaces() {
                     // `white-space: pre`: the run is atomic — spaces are PRESERVED (no
                     // split) and no inter-word space precedes it (its spaces are inside `text`).
@@ -849,6 +861,16 @@ pub(crate) fn collect_inline_words(
     for child in children {
         match &child.content {
             BoxContent::Text(text) => {
+                if child.style.white_space == style::WhiteSpace::BreakSpaces {
+                    for segment in crate::linebreak::break_spaces(text, child.style.word_break) {
+                        out.push(InlineWord {
+                            text: segment.to_owned(),
+                            style: child.style.clone(),
+                            node: child.node,
+                        });
+                    }
+                    continue;
+                }
                 // Segment as the line-filling path does, so min-content width agrees with what
                 // can actually be put on a line: for ideographic text that is one character, not
                 // the whole run. Sizing that consults min-content (grid, flex, tables) depends on

@@ -199,7 +199,8 @@ pub(crate) fn intrinsic_width(
                 w.style.letter_spacing,
                 fam,
             );
-            let sp = if i == 0 {
+            // Break-spaces segments already include their separating whitespace.
+            let sp = if i == 0 || w.style.white_space == style::WhiteSpace::BreakSpaces {
                 0.0
             } else {
                 run_width(
@@ -225,7 +226,10 @@ pub(crate) fn intrinsic_width(
                 if text.trim().is_empty() {
                     continue;
                 }
-                if after_atomic && text.starts_with([' ', '\n', '\r', '\t', '\x0c']) {
+                if after_atomic
+                    && child.style.white_space != style::WhiteSpace::BreakSpaces
+                    && text.starts_with([' ', '\n', '\r', '\t', '\x0c'])
+                {
                     let s = &child.style;
                     line_w += run_width(
                         measurer,

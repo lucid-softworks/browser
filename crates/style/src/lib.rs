@@ -736,6 +736,21 @@ mod tests {
     }
 
     #[test]
+    fn break_spaces_inherits_and_preserves_source_newlines() {
+        let doc = html::parse("<div><span>x</span></div>");
+        for decl in [
+            "white-space: break-spaces",
+            "white-space-collapse: break-spaces",
+        ] {
+            let map = cascade(&doc, &[css::parse(&format!("div {{ {decl} }}"))]);
+            let mode = map[&elem(&doc, |el| el.tag == "span")].white_space;
+            assert_eq!(mode, WhiteSpace::BreakSpaces);
+            assert!(mode.preserves_spaces());
+            assert!(mode.preserves_newlines());
+        }
+    }
+
+    #[test]
     fn white_space_pre_parses() {
         let doc =
             html::parse(r#"<html><body><span style="white-space: pre">x</span></body></html>"#);

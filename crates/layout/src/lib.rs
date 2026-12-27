@@ -479,6 +479,57 @@ mod tests {
     }
 
     #[test]
+    fn break_spaces_preserves_spaces_on_both_sides_of_the_line_break() {
+        // The stub measures each glyph at 6px, leaving four per line.
+        for (mode, text, expected) in [
+            ("break-spaces", " XX  XX", [" XX ", " XX"]),
+            ("break-spaces", "XX     ", ["XX  ", "   "]),
+            ("break-spaces", "XXXX XX", ["XXXX ", "XX"]),
+            ("pre-wrap", " XX  XX", [" XX  ", "XX"]),
+        ] {
+            let mut doc = dom::Document::new();
+            let div = doc.append_element(doc.root(), "div");
+            doc.append_child(div, dom::NodeData::Text(text.into()));
+            set_attr(
+                &mut doc,
+                div,
+                "style",
+                &format!("white-space:{mode};font-size:10px;line-height:12px;width:24px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            let runs = collect_text_box_list(&tree);
+            assert_eq!(runs.len(), 2, "{mode}: {text:?}");
+            for (run, want) in runs.iter().zip(expected) {
+                assert_eq!(tb_text(run), want);
+                assert!((run.dimensions.content.width - want.len() as f32 * 6.).abs() < 0.001);
+            }
+            assert_eq!(
+                runs[1].dimensions.content.y - runs[0].dimensions.content.y,
+                12.
+            );
+        }
+    }
+
+    #[test]
+    fn break_spaces_intrinsic_width_includes_each_preserved_space_once() {
+        let mut parent = LayoutBox::new(BoxContent::Block, PaintStyle::default(), None);
+        let style = PaintStyle {
+            font_size: 10.,
+            white_space: style::WhiteSpace::BreakSpaces,
+            ..Default::default()
+        };
+        parent.children.push(LayoutBox::new(
+            BoxContent::Text("XX   X ".into()),
+            style,
+            None,
+        ));
+        let styles = HashMap::new();
+        assert_eq!(intrinsic_width(&parent, &styles, &Stub), 42.);
+        assert_eq!(table::cell_min_content_width(&parent, &styles, &Stub), 18.);
+    }
+
+    #[test]
     fn pre_wrap_breaks_after_preserved_spaces_across_spans() {
         let mut doc = dom::Document::new();
         let pre = doc.append_element(doc.root(), "pre");

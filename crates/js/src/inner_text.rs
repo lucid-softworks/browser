@@ -222,7 +222,7 @@ fn push_text(doc: &dom::Document, map: &Styles, id: dom::NodeId, raw: &str, out:
                 }
             }
         }
-        WhiteSpace::Pre | WhiteSpace::PreWrap => {
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => {
             // Spaces and tabs are preserved; CR / CRLF normalize to a single LF.
             let mut chars = transformed.chars().peekable();
             while let Some(c) = chars.next() {
