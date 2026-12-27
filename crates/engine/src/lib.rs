@@ -6503,6 +6503,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the live SourceForge homepage and the default script budget"]
+    fn sourceforge_directory_navigation_survives_page_startup() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://sourceforge.net/"), 0);
+        e.render();
+        let title = e.console_eval("document.title");
+        assert!(!e.script_execution_stopped(), "{title}");
+        assert!(title.contains("SourceForge"), "{title}");
+        // The consent dialog can legitimately intercept pointer input. Inspect
+        // the hit stack without answering the prompt or changing the page.
+        for _ in 0..5 {
+            e.tick();
+            e.render();
+            let ready = e.console_eval(
+                r#"
+                Array.from(document.querySelectorAll('a[href="/directory/"]')).some(link => {
+                    const r = link.getBoundingClientRect();
+                    if (!r.width || !r.height) return false;
+                    const top = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+                    return link.href === 'https://sourceforge.net/directory/' &&
+                        getComputedStyle(link).pointerEvents !== 'none' &&
+                        (link.contains(top) || top?.closest('.cmpboxBG'));
+                })
+            "#,
+            );
+            assert!(!e.script_execution_stopped());
+            if ready == "true" {
+                return;
+            }
+        }
+        panic!("No hit for the directory link in the viewport");
+    }
+
+    #[test]
     fn email_anchor_keeps_the_page_location_and_is_not_fetchable() {
         let mut e = load_rendered(
             "<a href='mailto:hello@example.test?subject=Hi'>Email</a>",
