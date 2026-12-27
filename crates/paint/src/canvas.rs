@@ -438,12 +438,8 @@ enum Paint {
         stops: Vec<(f32, Color)>,
     },
     Radial {
-        x0: f32,
-        y0: f32,
-        r0: f32,
-        x1: f32,
-        y1: f32,
-        r1: f32,
+        origin: [f64; 3],
+        delta: [f64; 3],
         stops: Vec<(f32, Color)>,
     },
 }
@@ -465,15 +461,15 @@ impl Paint {
                 })
                 .collect();
             return match g.as_str() {
-                "radial" => Paint::Radial {
-                    x0: cmd.f("x0", 0.0) as f32,
-                    y0: cmd.f("y0", 0.0) as f32,
-                    r0: cmd.f("r0", 0.0) as f32,
-                    x1: cmd.f("x1", 0.0) as f32,
-                    y1: cmd.f("y1", 0.0) as f32,
-                    r1: cmd.f("r1", 0.0) as f32,
-                    stops,
-                },
+                "radial" => {
+                    let origin = [cmd.f("x0", 0.), cmd.f("y0", 0.), cmd.f("r0", 0.)];
+                    let end = [cmd.f("x1", 0.), cmd.f("y1", 0.), cmd.f("r1", 0.)];
+                    Paint::Radial {
+                        origin,
+                        delta: std::array::from_fn(|i| end[i] - origin[i]),
+                        stops,
+                    }
+                }
                 _ => Paint::Linear {
                     x0: cmd.f("x0", 0.0) as f32,
                     y0: cmd.f("y0", 0.0) as f32,
@@ -515,31 +511,53 @@ impl Paint {
                 sample_stops(stops, t)
             }
             Paint::Radial {
-                x0,
-                y0,
-                r0,
-                x1,
-                y1,
-                r1,
+                origin,
+                delta,
                 stops,
-            } => {
-                // Approximate: parameterize by distance from the END circle's center between r0..r1.
-                let d = ((px - x1).powi(2) + (py - y1).powi(2)).sqrt();
-                let denom = r1 - r0;
-                let t = if denom.abs() <= 1e-6 {
-                    if d <= *r1 {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                } else {
-                    (d - r0) / denom
-                };
-                let _ = (x0, y0);
-                sample_stops(stops, t)
-            }
+            } => match radial_parameter(*origin, *delta, [px as f64, py as f64]) {
+                Some(t) => sample_stops(stops, t as f32),
+                None => Color {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                },
+            },
         }
     }
+}
+
+/// The circle at t has center C0 + t*dC and radius r0 + t*dr.
+/// Solve |P - C(t)|² = r(t)², retaining the largest t with a nonnegative
+/// radius. Only color lookup clamps t; the circles extend beyond both stops.
+fn radial_parameter(
+    [x, y, r]: [f64; 3],
+    [dx, dy, dr]: [f64; 3],
+    [px, py]: [f64; 2],
+) -> Option<f64> {
+    let (u, v) = (px - x, py - y);
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = u * dx + v * dy + r * dr;
+    let c = u * u + v * v - r * r;
+    let valid = |t: f64| t.is_finite() && r + t * dr >= 0.;
+    if a == 0. {
+        // Internally tangent circles give a linear equation. Coincident
+        // circles and points outside the swept half-plane paint nothing.
+        let t = c / (2. * b);
+        return valid(t).then_some(t);
+    }
+    let disc = b * b - a * c;
+    if disc < 0. {
+        return None;
+    }
+    // Recover the smaller-magnitude root by division to avoid cancellation.
+    let q = b + disc.sqrt().copysign(b);
+    let t = q / a;
+    let other = if q == 0. { t } else { c / q };
+    [t, other]
+        .into_iter()
+        .filter(|&value| valid(value))
+        .max_by(f64::total_cmp)
 }
 
 fn sample_stops(stops: &[(f32, Color)], t: f32) -> Color {
@@ -878,6 +896,15 @@ pub fn rasterize_canvas_from(
         let alpha = cmd.f("alpha", 1.0) as f32;
         // Each command may carry a clip rect (bounding box of the clip path); set it for this op.
         cnv.clip = read_clip(cmd);
+        // Coincident circles do not issue a drawing operation, even for
+        // copy, which would otherwise clear the destination before painting.
+        if cmd.get("gradient").is_some_and(|g| g.as_str() == "radial")
+            && cmd.f("x0", 0.) == cmd.f("x1", 0.)
+            && cmd.f("y0", 0.) == cmd.f("y1", 0.)
+            && cmd.f("r0", 0.) == cmd.f("r1", 0.)
+        {
+            continue;
+        }
         // Composite once per drawing command, including when multiple
         // segments of a stroke overlap. Copy also replaces uncovered pixels
         // within the clip with transparent black.
@@ -1567,6 +1594,51 @@ mod tests {
     fn rasterize(json: &str, sources: &HashMap<usize, (&[u8], u32, u32)>) -> RasterImage {
         let lists = parse_canvas_lists(json);
         rasterize_canvas(&lists[0], None, sources)
+    }
+
+    #[test]
+    fn coincident_radial_circles_preserve_the_destination_even_with_copy() {
+        let json = r##"[{"id":1,"width":4,"height":2,"commands":[
+            {"op":"fillRect","quad":[0,0,4,0,4,2,0,2],"color":"#0f0"},
+            {"op":"fillRect","quad":[0,0,4,0,4,2,0,2],"gradient":"radial",
+             "x0":2,"y0":1,"r0":1,"x1":2,"y1":1,"r1":1,"composite":"copy",
+             "stops":[{"offset":0,"color":"#f00"},{"offset":1,"color":"#f00"}]}
+        ]}]"##;
+        let image = rasterize(json, &HashMap::new());
+        assert_eq!(image.rgba, [0, 255, 0, 255].repeat(8));
+    }
+
+    #[test]
+    fn tangent_radial_circles_only_cover_one_side_of_the_contact_point() {
+        // The circles share their leftmost point at (2, 0.5).
+        let json = r##"[{"id":1,"width":8,"height":1,"commands":[
+            {"op":"fillRect","quad":[0,0,8,0,8,1,0,1],"color":"#0f0"},
+            {"op":"fillRect","quad":[0,0,8,0,8,1,0,1],"gradient":"radial",
+             "x0":3,"y0":0.5,"r0":1,"x1":4,"y1":0.5,"r1":2,
+             "stops":[{"offset":0,"color":"#f00"},{"offset":1,"color":"#00f"}]}
+        ]}]"##;
+        let image = rasterize(json, &HashMap::new());
+        assert_eq!(px(&image, 1, 0), (0, 255, 0, 255));
+        assert_eq!(px(&image, 2, 0), (255, 0, 0, 255));
+        assert_eq!(px(&image, 7, 0), (0, 0, 255, 255));
+        assert_eq!(
+            radial_parameter([3., 0.5, 1.], [1., 0., 1.], [5., 0.5]),
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn radial_parameter_prefers_the_last_circle_with_a_valid_radius() {
+        // Equal radii sweep a cylinder, with two intersections in its interior.
+        let sample = |point| radial_parameter([0., 0., 2.], [8., 0., 0.], point);
+        assert_eq!(sample([4., 0.]), Some(0.75));
+        assert_eq!(sample([4., 2.]), Some(0.5));
+        assert_eq!(sample([4., 3.]), None);
+        // Shrinking concentric circles must reject the negative-radius solution.
+        assert_eq!(
+            radial_parameter([0., 0., 10.], [0., 0., -5.], [8., 0.]),
+            Some(0.4)
+        );
     }
 
     #[test]
