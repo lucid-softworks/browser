@@ -209,6 +209,32 @@ mod tests {
     }
 
     #[test]
+    fn first_letter_keeps_distinct_paint_runs_after_line_layout() {
+        let mut doc = dom::Document::new();
+        let div = doc.append_element(doc.root(), "div");
+        let node = doc.append_child(div, dom::NodeData::Text(")T)est".into()));
+        let mut normal = block_style(true);
+        normal.color = (0, 0, 255);
+        normal.font_size = 16.;
+        normal.first_letter = Some(Box::new(style::ComputedStyle {
+            color: (0, 128, 0),
+            font_size: 36.,
+            ..Default::default()
+        }));
+        let styles = HashMap::from([(div, normal)]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let runs = collect_text_box_list(&tree);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].content, BoxContent::Text(")T)".into()));
+        assert_eq!(runs[0].style.color, (0, 128, 0));
+        assert_eq!(runs[0].style.font_size, 36.);
+        assert_eq!(runs[1].content, BoxContent::Text("est".into()));
+        assert_eq!(runs[1].style.color, (0, 0, 255));
+        assert_eq!(runs[1].style.font_size, 16.);
+        assert!(runs.iter().all(|b| b.node == Some(node)));
+    }
+
+    #[test]
     fn row_locked_placement_reserves_spans_before_auto_in_both_orders() {
         for reverse in [false, true] {
             for (row, span, explicit_col, fixed_row_offset, expected_x, expected_auto_y) in [

@@ -1,5 +1,6 @@
 use crate::*;
 use std::collections::HashMap;
+mod first_letter;
 
 // ---------------------------------------------------------------------------------------------
 // Box-tree construction
@@ -442,6 +443,10 @@ pub(crate) fn build_children(
         if let Some(b) = build_pseudo_box(parent_id, after, GeneratedPseudo::After(parent_id)) {
             flat.push(b);
         }
+    }
+
+    if let Some(letter) = parent_style.and_then(|s| s.first_letter.as_deref()) {
+        first_letter::apply(&mut flat, letter);
     }
 
     // The surrounding formatting context groups these runs with their siblings.
