@@ -32,7 +32,6 @@ const DOM_INTERFACES: &[&str] = &[
     "StylePropertyMap",
     "Selection",
     "TextMetrics",
-    "ValidityState",
     "HTMLFormControlsCollection",
     "RadioNodeList",
     "NodeIterator",
@@ -80,6 +79,7 @@ const RULE_TYPES: &[(&str, u8)] = &[
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let classes = Interfaces::new(ctx)?;
     classes.install(ctx, "HTMLElement", Some("Element"), false)?;
+    classes.install(ctx, "ValidityState", None, false)?;
     wrappers::install_html(ctx, &classes)?;
     collections::files::install(ctx)?;
     classes.install(ctx, "MathMLElement", Some("Element"), false)?;

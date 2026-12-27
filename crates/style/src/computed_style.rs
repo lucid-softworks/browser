@@ -420,6 +420,8 @@ impl ComputedStyle {
             | "hyphens"
             | "text-fit"
             | "text-group-align"
+            | "filter"
+            | "backdrop-filter"
             | "word-space-transform" => Some("none"),
             "hyphenate-character"
             | "hyphenate-limit-chars"
@@ -577,7 +579,6 @@ impl ComputedStyle {
             "font-variant-caps" | "font-stretch" => "normal".into(),
             "font-weight" => self.font_weight.to_string(),
             "font-style" => if self.italic { "italic" } else { "normal" }.to_string(),
-            // `unicode-bidi` is not modeled beyond its initial value; report the initial keyword.
             "unicode-bidi" => "normal".to_string(),
             "direction" => match self.direction {
                 Direction::Ltr => "ltr".to_string(),

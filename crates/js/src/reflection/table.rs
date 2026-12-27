@@ -46,6 +46,8 @@ pub(super) const GLOBALS: &[Attr] = &[
     ),
     Attr("autofocus", "autofocus", Flag),
     Attr("tabIndex", "tabindex", TabIndex),
+    Attr("headingOffset", "headingoffset", Unsigned(0)),
+    Attr("headingReset", "headingreset", Flag),
 ];
 pub(super) fn attributes(tag: &str) -> &'static [Attr] {
     match tag {

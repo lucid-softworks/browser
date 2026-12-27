@@ -1320,11 +1320,14 @@ pub(crate) fn compute_element_style<'a>(
     // These CSSOM-only entries are non-inherited; `extra_properties` otherwise begins as the
     // inherited text-property set.
     for property in [
+        "filter",
+        "backdrop-filter",
         "background-image",
         "object-fit",
         "shape-outside",
         "object-position",
         "text-overflow",
+        "unicode-bidi",
         "overflow-x",
         "overflow-y",
         "position-area",

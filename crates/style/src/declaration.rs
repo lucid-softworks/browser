@@ -2294,11 +2294,37 @@ pub(crate) fn apply_declaration(
                     .insert(prop.into(), depth.to_string());
             }
         }
+        "filter" | "backdrop-filter" => {
+            let result = match val.trim() {
+                "initial" | "unset" => Some("none".into()),
+                "inherit" => Some(parent.get_property(prop)),
+                _ => crate::filters::computed_filter(
+                    val,
+                    style.font_size,
+                    parent.width,
+                    current_color,
+                    base,
+                ),
+            };
+            if let Some(result) = result {
+                style.extra_properties.insert(prop.into(), result);
+            }
+        }
         "direction" => match val.trim().to_ascii_lowercase().as_str() {
             "ltr" => style.direction = Direction::Ltr,
             "rtl" => style.direction = Direction::Rtl,
             _ => {}
         },
+        "unicode-bidi" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" => "normal".to_string(),
+                keyword @ ("normal" | "embed" | "isolate" | "bidi-override"
+                | "isolate-override" | "plaintext") => keyword.to_string(),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.to_string(), value);
+        }
         "writing-mode" => match val.trim().to_ascii_lowercase().as_str() {
             "horizontal-tb" | "lr" | "lr-tb" | "rl" => {
                 style.writing_mode = WritingMode::HorizontalTb

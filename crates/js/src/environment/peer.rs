@@ -1,6 +1,7 @@
 //! Local RTCPeerConnection lifecycle. There is no transport backend yet,
 //! so negotiation fails explicitly before any network activity.
 use super::*;
+mod candidate;
 
 const STATES: &str = "peer.closed";
 
@@ -37,6 +38,7 @@ fn operation(ctx: &mut Ctx, obj: Value, op: &str, _: &[Value]) -> Js {
 }
 
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    candidate::install(ctx)?;
     let g = ctx.global_this();
     let weak = global(ctx, "WeakMap")?;
     let states = ctx.construct_value(weak, &[])?;

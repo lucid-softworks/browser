@@ -2,7 +2,7 @@ use crate::*;
 
 /// True if a quoted `<family-name>` body must stay quoted (it would otherwise be reinterpreted as a
 /// generic-family / CSS-wide keyword / `default`).
-pub(crate) fn is_reserved_font_family_word(body: &str) -> bool {
+pub fn is_reserved_font_family_word(body: &str) -> bool {
     matches!(
         body.to_ascii_lowercase().as_str(),
         "serif"

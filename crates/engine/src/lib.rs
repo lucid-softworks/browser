@@ -361,6 +361,41 @@ mod tests {
     }
 
     #[test]
+    fn heading_levels_follow_live_offsets_and_resets() {
+        let doc = html::parse(
+            r#"<section><div><h1 aria-level=7></h1><p role=heading></p></div></section><script>
+            const h=document.querySelector("h1"), box=h.parentNode;
+            console.log(h.matches(":heading"),h.matches(":heading(2)"),document.querySelectorAll(":heading").length);
+            box.parentNode.headingOffset=2;
+            box.setAttribute("headingoffset","1");
+            console.log(box.headingOffset,h.matches(":heading(1,4)"),document.querySelector(":heading(4)")===h);
+            box.headingReset=true;
+            console.log(h.matches(":heading(2)"),box.hasAttribute("headingreset"));
+            h.headingOffset=20;
+            console.log(h.matches(":heading(9)"),h.matches(":heading(8)"));
+            h.removeAttribute("headingoffset");
+            box.removeAttribute("headingreset");
+            console.log(h.matches(":heading(4)"));
+            const shadow=box.attachShadow({mode:"open"});
+            shadow.innerHTML="<h1></h1><h1 headingreset></h1><slot headingoffset=4></slot>";
+            console.log(shadow.firstChild.matches(":heading(4)"),shadow.children[1].matches(":heading(1)"),h.matches(":heading(4)"));
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true false 1",
+                "1 true true",
+                "true true",
+                "true false",
+                "true",
+                "true true true"
+            ]
+        );
+    }
+
+    #[test]
     fn forced_layout_uses_the_engine_face_without_web_fonts() {
         use layout::TextMeasurer;
         let face = SystemFont::from_bytes(
@@ -401,6 +436,32 @@ mod tests {
             &html::parse("<p>Test</p>"),
         );
         assert!(engine.font_faces.contains_key("embedded"));
+    }
+
+    #[test]
+    fn font_feature_values_rules_parse_and_round_trip() {
+        let doc = html::parse(
+            r#"<script>
+        const sheet=new CSSStyleSheet();
+        sheet.insertRule('@font-feature-values Demo, "Extra Face" { @styleset { ok: 1 2; bad: 1.5; } @swash { two: 1 2; good: 4; } }');
+        const rule=sheet.cssRules[0];
+        console.log(rule.type,rule.fontFamily,rule.styleset.get("ok").join(","),rule.styleset.has("bad"));
+        console.log(rule.swash.size,rule.swash.get("good")[0]);
+        sheet.insertRule(rule.cssText,1);
+        console.log(sheet.cssRules[1].cssText===rule.cssText);
+        try {sheet.insertRule('@font-feature-values Demo, serif {}')} catch(e) {console.log(e.name,sheet.cssRules.length);}
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "14 Demo, Extra Face 1,2 false",
+                "1 4",
+                "true",
+                "SyntaxError 2"
+            ]
+        );
     }
 
     #[test]
@@ -858,6 +919,34 @@ mod tests {
             "linear-gradient(color(srgb 1 0 0), blue)",
             "none"
         ]);
+    }
+
+    #[test]
+    fn filter_lists_validate_and_compute_without_inheritance() {
+        let doc = html::parse(
+            r#"<div style="color:lime"><span></span></div><script>
+            const d=document.querySelector("div"),s=d.style,c=getComputedStyle(d);
+            console.log(c.filter,c.getPropertyValue("backdrop-filter"));
+            s.filter="blur(2px) contrast(150%)";
+            s.filter="auto";
+            s.backdropFilter="auto";
+            console.log(s.filter,c.filter,c.getPropertyValue("backdrop-filter"));
+            s.filter="drop-shadow(1px 2px)";
+            console.log(c.filter,getComputedStyle(d.firstElementChild).filter);
+            s.backdropFilter="invert(200%) blur()";
+            console.log(c.getPropertyValue("backdrop-filter"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "none none",
+                "blur(2px) contrast(150%) blur(2px) contrast(1.5) none",
+                "drop-shadow(rgb(0, 255, 0) 1px 2px 0px) none",
+                "invert(1) blur(0px)"
+            ]
+        );
     }
 
     #[test]
@@ -3146,6 +3235,45 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_rule_splits_the_host_and_replaces_a_range() {
+        let doc = html::parse(
+            r#"<body><div contenteditable>foobar</div><script>
+        const host=document.querySelector('div'),sel=getSelection();
+        const cmd='insertHorizontalRule';
+        function insert(){
+            console.log(document.execCommand(cmd),host.innerHTML,sel.anchorNode===host,sel.anchorOffset,sel.isCollapsed);
+        }
+        sel.collapse(host.firstChild,3);
+        console.log(document.queryCommandSupported(cmd),document.queryCommandEnabled(cmd));
+        insert();
+        host.textContent='abcdef';
+        sel.setBaseAndExtent(host.firstChild,2,host.firstChild,4);
+        insert();
+        host.innerHTML='<b>abcd</b>';
+        sel.collapse(host.firstChild.firstChild,2);
+        insert();
+        host.innerHTML='foox<span contenteditable="false">keep</span>ybar';
+        sel.setBaseAndExtent(host.firstChild,3,host.lastChild,1);
+        insert();
+        sel.collapse(document.body,0);
+        console.log(document.execCommand(cmd));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true",
+                "true foo<hr>bar true 2 true",
+                "true ab<hr>ef true 2 true",
+                "true <b>ab</b><hr><b>cd</b> true 2 true",
+                r#"true foo<hr><span contenteditable="false">keep</span>bar true 2 true"#,
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn text_edits_follow_the_caret_and_replace_selected_ranges() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><textarea id="area"></textarea>
@@ -4456,6 +4584,36 @@ mod tests {
     }
 
     #[test]
+    fn unicode_bidi_defaults_track_direction_and_author_overrides() {
+        let mut e = load_rendered(
+            r#"<div><a id="link"><span id="child"></span></a></div>
+          <bdo dir="rtl"></bdo><input type="tel" dir="auto"><pre dir="AUTO"></pre>"#,
+            "unicode-bidi.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const style = el => getComputedStyle(el).unicodeBidi;
+            const linkEl = document.getElementById("link");
+            const values = [style(linkEl), style(linkEl.parentNode)];
+            linkEl.dir = "LtR";
+            values.push(style(linkEl), style(linkEl.firstChild));
+            linkEl.removeAttribute("dir");
+            values.push(style(linkEl));
+            linkEl.setAttribute("dir", "rtl");
+            linkEl.style.unicodeBidi = "embed";
+            values.push(style(linkEl),style(document.querySelector("bdo")),
+                style(document.querySelector("input")),style(document.querySelector("pre")));
+            values.join('|')
+        "#
+            ),
+            "normal|isolate|isolate|normal|normal|embed|isolate-override|plaintext|plaintext"
+        );
+    }
+
+    #[test]
     fn attribute_selectors_keep_comments_and_case_flags_at_token_boundaries() {
         let doc = html::parse(
             r#"<!doctype html><style></style><div foo="BAR" data-comment="/*ok*/"></div>
@@ -4888,6 +5046,33 @@ mod tests {
     }
 
     #[test]
+    fn animated_svg_numbers_use_live_attribute_defaults() {
+        let doc = html::parse(
+            r#"<script>
+        const svg=tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
+        const f=svg('feFuncA'), slope=f.slope;
+        console.log(slope instanceof SVGAnimatedNumber,slope.baseVal,slope.animVal);
+        for(const value of ['5','5px',null]){
+            if(value===null)f.removeAttribute('slope');else f.setAttribute('slope',value);
+            console.log(slope.baseVal,slope.animVal,f.getAttribute('slope'));
+        }
+        const d=svg('feDropShadow');
+        d.setAttribute('stdDeviation','3, 4');
+        console.log(d.stdDeviationX.baseVal,d.stdDeviationY.animVal);
+        d.stdDeviationY.baseVal=6;
+        console.log(d.stdDeviationX.animVal,d.stdDeviationY.baseVal);
+        d.setAttribute('stdDeviation','3 bad');
+        console.log(d.stdDeviationX.baseVal,d.stdDeviationY.animVal);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["true 1 1", "5 5 5", "1 1 5px", "1 1 null", "3 4", "3 6", "2 2"]
+        );
+    }
+
+    #[test]
     fn synchronous_svg_geometry_tracks_live_dimensions() {
         let mut e = load_rendered(
             r#"<html><body>
@@ -5251,6 +5436,35 @@ mod tests {
     fn base64_decode_known_strings() {
         assert_eq!(base64_decode("SGVsbG8h").unwrap(), b"Hello!");
         assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn xhr_blob_uses_effective_mime_type_without_changing_headers() {
+        let mut e = load_rendered(
+            r#"<script>
+            const results = [];
+            for (const override of [null, 'Text/Plain; CHARSET=GBK', 'invalid']) {
+                const x = new XMLHttpRequest();
+                x.open('GET', 'data:image/png;base64,AP+AQQ==', false);
+                x.responseType='blob';
+                if (override) x.overrideMimeType(override);
+                x.send();
+                results.push([x.response instanceof Blob,x.response.size,x.response.type,x.getResponseHeader('Content-Type')].join(':'));
+                try { x.overrideMimeType('text/html'); } catch(e) {results.push(e.name);}
+            }
+            </script>"#,
+            "xhr-blob.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            concat!(
+                "true:4:image/png:image/png|InvalidStateError|",
+                "true:4:text/plain;charset=GBK:image/png|InvalidStateError|",
+                "true:4:application/octet-stream:image/png|InvalidStateError"
+            )
+        );
     }
 
     #[test]
@@ -7488,6 +7702,38 @@ mod tests {
     }
 
     #[test]
+    fn validity_state_is_live_and_uses_full_value_patterns() {
+        let doc = html::parse(
+            r#"<input value=abc><script>
+        const el=document.querySelector('input'), validity=el.validity;
+        console.log(validity===el.validity, validity instanceof ValidityState,validity.valid);
+        el.pattern='[A-Z]+';
+        console.log(validity.patternMismatch,validity.valid);
+        el.value='';
+        console.log(validity.patternMismatch);
+        el.value='ABC';
+        console.log(validity.patternMismatch);
+        el.value='ABCD1';
+        console.log(validity.patternMismatch);
+        el.pattern='a)(b';
+        console.log(validity.patternMismatch);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true true",
+                "true false",
+                "false",
+                "false",
+                "true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn will_validate_tracks_type_and_disabled_ancestors() {
         let doc = html::parse(
             r#"<body><fieldset disabled><legend></legend><legend></legend></fieldset>
@@ -8565,6 +8811,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ice_candidate_validates_metadata_and_keeps_signaling_fields() {
+        let mut e = load_rendered("<body></body>", "ice-candidate.html", 320, 200);
+        assert_eq!(e.console_eval(r#"
+            const results = [];
+            for (const args of [[], [{}], [{candidate:'only'}]]) {
+                try { new RTCIceCandidate(...args); } catch(e) {results.push(e.name);}
+            }
+            const text='candidate:f 1 UDP 25 192.0.2.1 5000 typ host';
+            const candidate=new RTCIceCandidate({candidate:text,sdpMLineIndex:0,
+                usernameFragment:'u',relayProtocol:'udp',url:'stun:example.org'});
+            const signaled = new RTCIceCandidate(JSON.parse(JSON.stringify(candidate)));
+            const invalid = new RTCIceCandidate({candidate:'invalid',sdpMid:'audio'});
+            results.push(signaled.candidate===text, signaled.sdpMLineIndex,signaled.usernameFragment,
+                signaled.component,signaled.port, signaled.url===null,invalid.candidate,invalid.foundation===null);
+            results.join('|')
+        "#), "TypeError|TypeError|TypeError|true|0|u|rtp|5000|true|invalid|true");
     }
 
     #[test]

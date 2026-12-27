@@ -198,7 +198,62 @@ fn check(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
     Ok(Bool(failures.is_empty()))
 }
 
+// Keep a single object per control. The accessors read current values, including
+// mutations made through attributes, without triggering validation events.
+fn validity(ctx: &mut Ctx, el: Value, _: &[Value]) -> Js {
+    let cached = ctx.member_get(&el, "__controlValidity")?;
+    if !matches!(cached, Undefined) {
+        return Ok(cached);
+    }
+    let state = object(ctx, &[])?;
+    hidden(ctx, &state, "__control", el.clone())?;
+    let proto = prototype(ctx, "ValidityState")?;
+    collections::reflect(ctx, "setPrototypeOf", &[state.clone(), proto])?;
+    hidden(ctx, &el, "__controlValidity", state.clone())?;
+    Ok(state)
+}
+
+fn install_state(ctx: &mut Ctx) -> Js<()> {
+    let proto = prototype(ctx, "ValidityState")?;
+    for key in [
+        "valid",
+        "valueMissing",
+        "patternMismatch",
+        "typeMismatch",
+        "rangeUnderflow",
+        "rangeOverflow",
+        "stepMismatch",
+        "customError",
+        "badInput",
+        "tooShort",
+        "tooLong",
+    ] {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, obj, _| {
+                let el = ctx.member_get(&obj, "__control")?;
+                let state = flags(ctx, &el)?;
+                Ok(Bool(match key {
+                    "valid" => state.valid(),
+                    "valueMissing" => state.value_missing,
+                    "patternMismatch" => state.pattern_mismatch,
+                    "typeMismatch" => state.type_mismatch,
+                    "rangeUnderflow" => state.range_underflow,
+                    "rangeOverflow" => state.range_overflow,
+                    "stepMismatch" => state.step_mismatch,
+                    "customError" => state.custom_error,
+                    _ => false,
+                }))
+            }),
+        );
+        ctx.define_accessor_value(&proto, key, Some(get), None, true);
+    }
+    Ok(())
+}
+
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
+    install_state(ctx)?;
     for kind in [
         "HTMLFormElement",
         "HTMLInputElement",
@@ -217,6 +272,8 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             check,
         )?;
         if kind != "HTMLFormElement" {
+            let getter = ctx.new_native_fn("get validity", 0, Rc::new(validity));
+            ctx.define_accessor_value(&proto, "validity", Some(getter), None, true);
             methods(ctx, &proto, &[("setCustomValidity", 1)], check)?;
             let will_validate = ctx.new_native_fn(
                 "get willValidate",
