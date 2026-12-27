@@ -201,6 +201,28 @@ fn value(ctx: &mut Ctx, el: Value, kind: &str, key: &str, v: Option<&Value>) -> 
         ctx.member_set(&el, "textContent", text)?;
         return Ok(Undefined);
     }
+    let text = if kind == "input" {
+        let id = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
+        let state = host_state(ctx);
+        let sanitized = {
+            let doc = state.doc.borrow();
+            let dom::NodeData::Element(e) = &doc.get(id).data else {
+                return Err(Undefined);
+            };
+            let value = primitives::decode_lumen_string(&ctx.coerce_string(&text)?);
+            if input::kind(e) == "file" && !value.is_empty() {
+                return Err(exception(
+                    ctx,
+                    "InvalidStateError",
+                    "File inputs only accept the empty string",
+                ));
+            }
+            input::sanitize(e, &value)
+        };
+        js_str(ctx, &sanitized)
+    } else {
+        text
+    };
     let old = ctx.member_get(&el, "value")?;
     if kind == "textarea"
         || matches!(
@@ -274,6 +296,8 @@ pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
     if kind == "textarea" || kind == "input" && text_input(ctx, el) {
         let initial = ctx.member_get(el, "value")?;
         caret(ctx, el, &initial)?;
+    } else if kind == "input" {
+        input::selection(ctx, el)?;
     }
     Ok(())
 }

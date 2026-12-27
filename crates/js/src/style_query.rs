@@ -1025,7 +1025,10 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
         if name == "type" && !value.eq_ignore_ascii_case("file") {
             state.file_lists.borrow_mut().remove(&n);
         }
-        e.attrs.insert(name.clone(), value);
+        let previous = e.attrs.insert(name.clone(), value);
+        if name == "type" && e.tag == "input" {
+            environment::input::type_changed(e, previous.as_deref());
+        }
     }
     if name == "selected" {
         environment::elements::controls::default_selected_changed(
@@ -1073,7 +1076,10 @@ pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: Stri
         }
         // shift_remove preserves the insertion order of the remaining attributes (swap_remove,
         // the `remove` alias on IndexMap, would not — the DOM exposes attributes in order).
-        e.attrs.shift_remove(&name);
+        let previous = e.attrs.shift_remove(&name);
+        if name == "type" && e.tag == "input" {
+            environment::input::type_changed(e, previous.as_deref());
+        }
     }
     if name == "selected" {
         environment::elements::controls::default_selected_changed(
