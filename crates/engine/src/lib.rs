@@ -3530,6 +3530,41 @@ mod tests {
     }
 
     #[test]
+    fn input_clone_preserves_dirty_flags_and_independent_live_state() {
+        let doc = html::parse(
+            r#"<div><input type=checkbox checked><input></div><script>
+            const parent = document.querySelector("div");
+            const [box, text] = parent.children;
+            console.log(box.checked, box.indeterminate);
+            box.checked = false;
+            box.indeterminate = true;
+            text.value = 'live';
+            const [copy, field] = parent.cloneNode(true).children;
+            copy.setAttribute('checked', '');
+            field.setAttribute('value', 'default');
+            console.log(copy.checked, copy.defaultChecked, copy.indeterminate, field.value);
+            copy.checked = true;
+            copy.indeterminate = false;
+            field.value = 'copy';
+            console.log(box.checked, box.indeterminate, text.value, copy.matches(':checked'));
+            const pristine = document.createElement('input').cloneNode();
+            pristine.defaultChecked = true;
+            console.log(pristine.checked, pristine.indeterminate);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true false",
+                "false true true live",
+                "false true live true",
+                "true false"
+            ]
+        );
+    }
+
+    #[test]
     fn clicking_checkbox_toggles_checked_and_fires_change() {
         let html = "<html><body>\
             <input id=c type=checkbox>\

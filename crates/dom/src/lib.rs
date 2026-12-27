@@ -166,6 +166,10 @@ pub struct Node {
     pub children: Vec<NodeId>,
     /// Rendered under its host, but excluded from the host's light DOM.
     pub is_shadow_root: bool,
+    /// None follows the checked attribute. Some records dirty checkedness,
+    /// including an explicit false on an initially unchecked control.
+    pub checkedness: Option<bool>,
+    pub indeterminate: bool,
     /// Current option selectedness, independent of its default attribute.
     pub selectedness: Option<bool>,
     pub option_dirty: bool,
@@ -262,6 +266,13 @@ impl Document {
         }
     }
 
+    pub fn input_checked(&self, id: NodeId) -> bool {
+        let node = self.get(id);
+        node.checkedness.unwrap_or_else(
+            || matches!(&node.data, NodeData::Element(e) if e.attrs.contains_key("checked")),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -283,6 +294,8 @@ impl Document {
             parent,
             children: Vec::new(),
             is_shadow_root: false,
+            checkedness: None,
+            indeterminate: false,
             selectedness: None,
             option_dirty: false,
         });
