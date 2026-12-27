@@ -3389,6 +3389,32 @@ mod tests {
     }
 
     #[test]
+    fn mouse_derived_events_preserve_fractional_coordinates() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const init = { clientX: -0.333333333333, clientY: 0.444444444444,
+                    screenX: 1.125, screenY: -2.25, pageX: 3, offsetY: 12 };
+                const events = [new PointerEvent("pointerdown", init),
+                    new PointerEvent("click", init), new MouseEvent("mousemove", init),
+                    new DragEvent("drag", init), new WheelEvent("wheel", init)];
+                const legacy = document.createEvent("MouseEvents");
+                legacy.initMouseEvent("mousemove", true, true, null, 0, init.screenX, init.screenY,
+                    init.clientX, init.clientY);
+                events.push(legacy);
+                events.every(e => e.clientX === init.clientX && e.clientY === init.clientY &&
+                    e.x === e.clientX && e.y === e.clientY && e.screenX === init.screenX &&
+                    e.screenY === init.screenY && e.pageX === e.x && e.pageY === e.y &&
+                    e.offsetX === e.x && e.offsetY === e.y)
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].value.as_deref(), Some("true"), "{:?}", out[0]);
+    }
+
+    #[test]
     fn mouse_event_init_and_instanceof_chain() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(
