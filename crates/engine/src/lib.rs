@@ -482,6 +482,18 @@ mod tests {
     }
 
     #[test]
+    fn constant_trig_serializes_before_computed_value_resolution() {
+        let mut e = load_rendered("<div style='scale:cos(0)'></div>", "trig.html", 320, 200);
+        assert_eq!(e.console_eval(r#"const el=document.querySelector('div');
+            const values=[el.style.scale,getComputedStyle(el).scale];
+            for(const s of ['sin(30deg)','tan(0.125turn)','calc(cos(0) + sin(90deg))','sin(var(--a))']){
+                el.style.scale=s;
+                values.push(el.style.scale);
+            }
+            values.join('|')"#),"calc(1)|1|calc(0.5)|calc(1)|calc(2)|sin(var(--a))");
+    }
+
+    #[test]
     fn title_inside_body_is_metadata_by_default() {
         let mut e = load_rendered(
             "<body><header><title>Page name</title></header><h1>Visible</h1></body>",

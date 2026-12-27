@@ -2338,6 +2338,13 @@ pub(crate) fn apply_declaration(
             style.left = parse_length_fs(val, style.font_size);
             style.left_spec = parse_inset_value(val, style.font_size);
         }
+        "scale" => {
+            if let Some(value) = crate::math::computed_number(val) {
+                style.extra_properties.insert("scale".into(), value);
+            } else if val == "none" {
+                style.extra_properties.remove("scale");
+            }
+        }
         "z-index" => {
             let v = val.trim().to_ascii_lowercase();
             if v == "auto" {

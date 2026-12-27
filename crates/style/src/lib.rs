@@ -14,6 +14,7 @@ mod colors;
 mod computed_style;
 mod declaration;
 mod lengths;
+pub mod math;
 mod parse_props;
 mod position_area;
 pub use position_area::position_area;

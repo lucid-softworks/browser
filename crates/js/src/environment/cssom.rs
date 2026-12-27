@@ -1,7 +1,7 @@
 //! CSSOM declarations, namespace utilities and stylesheet interfaces.
 use super::*;
 mod block;
-pub(crate) mod calc;
+pub(crate) use style::math as calc;
 mod declaration;
 mod features;
 mod list;
