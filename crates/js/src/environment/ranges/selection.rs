@@ -120,7 +120,12 @@ fn run(ctx: &mut Ctx, s: Value, op: &str, args: &[Value]) -> Js {
                 if matches!(v, Null | Undefined) {
                     return update(ctx, &s, Null, false);
                 }
-                Point::valid(ctx, v, arg(args, 1), op)?
+                // Invalid offsets and doctypes still throw for detached targets.
+                let point = Point::valid(ctx, v, arg(args, 1), op)?;
+                if !attached(ctx, &point) {
+                    return Ok(Undefined);
+                }
+                point
             } else {
                 if empty {
                     return Err(exception(
