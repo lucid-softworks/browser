@@ -4684,6 +4684,21 @@ mod tests {
     }
 
     #[test]
+    fn auto_columns_grow_to_max_content_before_flexible_columns_expand() {
+        for (width, auto_width) in [(200, 42.), (46, 36.), (30, 24.)] {
+            for flex in ["1fr", "minmax(0,1fr)"] {
+                let rects = grid_item_rects(
+                    &format!("display:grid;width:{width}px;grid-template-columns:{flex} auto;gap:10px;font-size:10px"),
+                    &[("", ""), ("", "XX XXXX")],
+                );
+                let flexible = (width as f32 - 10. - auto_width).max(0.);
+                assert_eq!(rects[0].width, flexible);
+                assert_eq!((rects[1].x, rects[1].width), (flexible + 10., auto_width));
+            }
+        }
+    }
+
+    #[test]
     fn row_lane_placement_counts_margins_and_clears_the_whole_span() {
         let rects = grid_item_rects(
             "display:grid-lanes;grid-template-rows:auto auto auto;width:300px;fit-tolerance:0",
