@@ -357,6 +357,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         }
         "display" => style::display_value(v).is_some(),
         "shape-margin" => dimension(v),
+        "mask" => shorthand::mask::expand(v).is_some(),
         "shape-inside" | "shape-subtract" => {
             v == "auto"
                 || words(v).iter().all(|s| {

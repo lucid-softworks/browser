@@ -825,6 +825,38 @@ mod tests {
     }
 
     #[test]
+    fn mask_shorthand_resets_border_longhands_and_keeps_layer_images() {
+        let doc = html::parse(
+            r#"<script>
+          const s=document.createElement("div").style;
+          s.maskBorderMode="luminance";
+          s.maskBorderSource="url(old.svg)";
+          s.maskBorderWidth="4px";
+          s.mask='url("Icon.svg") repeat-x top left';
+          console.log(s.maskImage,s.maskPosition,s.maskRepeat);
+          console.log(s.maskBorderMode,s.maskBorderSource,s.maskBorderWidth,s.maskBorderOutset,s.maskBorderRepeat,s.maskBorderSlice);
+          s.mask="none / auto";
+          console.log(s.maskImage);
+          s.mask='url("a,b") center / contain no-repeat, none alpha';
+          console.log(s.maskImage,s.maskSize,s.maskMode,s.maskBorderMode);
+          s.mask="";
+          console.log(s.length);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                r#"url("Icon.svg") left top repeat-x"#,
+                "alpha none auto 0 stretch 0",
+                r#"url("Icon.svg")"#,
+                r#"url("a,b"), none contain, auto match-source, alpha alpha"#,
+                "0"
+            ]
+        );
+    }
+
+    #[test]
     fn immediate_meta_refresh_replaces_history_once() {
         let mut e = load_rendered(
             r#"<base href="https://example.org/sub/"><meta http-equiv="Refresh" content="0; URL = '../wiki?q=1'">"#,
