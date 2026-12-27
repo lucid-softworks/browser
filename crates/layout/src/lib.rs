@@ -3410,6 +3410,128 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_flex_rows_resume_at_each_column_boundary() {
+        let mut doc = dom::Document::new();
+        let columns = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            columns,
+            "style",
+            "width:112px;height:100px;column-count:5;column-gap:3px;column-fill:auto",
+        );
+        let flex = doc.append_element(columns, "div");
+        set_attr(
+            &mut doc,
+            flex,
+            "style",
+            "display:flex;flex-wrap:wrap;height:500px",
+        );
+        let items = std::array::from_fn::<_, 4, _>(|_| {
+            let item = doc.append_element(flex, "div");
+            set_attr(&mut doc, item, "style", "width:10px;height:250px");
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let mc = find_box(&root, &|b| b.node == Some(columns)).unwrap();
+        assert_eq!(mc.children.len(), 5);
+        for (column, fragment) in mc.children.iter().enumerate() {
+            let x = column as f32 * 23.;
+            let r = fragment.dimensions.content;
+            assert_eq!((r.x, r.y, r.width, r.height), (x, 0., 20., 100.));
+            let expected = match column {
+                0 | 1 => &items[0..2],
+                2 => &items[..],
+                _ => &items[2..4],
+            };
+            assert_eq!(fragment.children.len(), expected.len());
+            for (i, (child, id)) in fragment.children.iter().zip(expected).enumerate() {
+                assert_eq!(child.node, Some(*id));
+                let r = child.dimensions.content;
+                assert_eq!(r.x, x + (i % 2) as f32 * 10.);
+                assert_eq!(r.y, if i >= 2 { 50. } else { 0. });
+                assert_eq!(r.height, if column == 2 { 50. } else { 100. });
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_flex_overflow_precedes_the_next_row_in_its_column() {
+        let mut doc = dom::Document::new();
+        let columns = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            columns,
+            "style",
+            "width:100px;height:100px;column-count:2;column-gap:0;column-fill:auto",
+        );
+        let flex = doc.append_element(columns, "div");
+        set_attr(
+            &mut doc,
+            flex,
+            "style",
+            "display:flex;flex-wrap:wrap;height:200px",
+        );
+        let first = doc.append_element(flex, "div");
+        let second = doc.append_element(flex, "div");
+        for item in [first, second] {
+            set_attr(&mut doc, item, "style", "width:50px;height:100px");
+        }
+        let top = doc.append_element(first, "div");
+        let spill = doc.append_element(first, "div");
+        let front = doc.append_element(second, "div");
+        for item in [top, spill, front] {
+            set_attr(&mut doc, item, "style", "height:100px");
+        }
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, spill), rect_of(&root, front));
+        assert_eq!(rect_of(&root, front).x, 50.);
+        assert_eq!(rect_of(&root, front).y, 0.);
+        assert_eq!(
+            HitRegions::from_layout(&root, 1.).node_at(75., 50.),
+            Some(front)
+        );
+        for id in [top, spill, front] {
+            assert_eq!(count_boxes(&root, &|b| b.node == Some(id)), 1);
+        }
+    }
+
+    #[test]
+    fn wrapped_flex_respects_partial_columns_and_row_gaps() {
+        let mut doc = dom::Document::new();
+        let columns = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            columns,
+            "style",
+            "width:100px;height:100px;column-count:2;column-gap:0;column-fill:auto",
+        );
+        let before = doc.append_element(columns, "div");
+        set_attr(&mut doc, before, "style", "height:30px");
+        let flex = doc.append_element(columns, "div");
+        set_attr(
+            &mut doc,
+            flex,
+            "style",
+            "display:flex;flex-wrap:wrap;row-gap:10px",
+        );
+        let first = doc.append_element(flex, "div");
+        let second = doc.append_element(flex, "div");
+        for item in [first, second] {
+            set_attr(&mut doc, item, "style", "width:50px;height:65px");
+        }
+        let after = doc.append_element(columns, "div");
+        set_attr(&mut doc, after, "style", "height:10px");
+        let styles = style::cascade(&doc, &[]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&root, first).y, 30.);
+        assert_eq!(rect_of(&root, second).x, 50.);
+        assert_eq!(rect_of(&root, second).y, 5.);
+        assert_eq!(rect_of(&root, after).y, 70.);
+    }
+
+    #[test]
     fn multicol_places_children_in_side_by_side_columns() {
         // A `column-count: 2` box with two children separated by a column break lays them out side by
         // side (distinct x, same top), and its height is the tallest column (50), not the stacked sum.

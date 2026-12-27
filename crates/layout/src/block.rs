@@ -722,12 +722,53 @@ pub(crate) fn layout_block_children(
     height
 }
 
-/// Lay out a multi-column container (`column-count` set): distribute its in-flow block children
-/// into N side-by-side columns and stack each column's children vertically. A child with
-/// `break-before: column` (or a preceding `break-after: column`) starts the next column. The
-/// container's height is the tallest column. (Mid-content fragmentation and column balancing aren't
-/// modeled — content is placed column-by-column following explicit breaks, which covers the common
-/// "one block per column" case.)
+/// Split a laid-out row flex subtree at a column boundary. Descendant
+/// coordinates are still in the original flow here, so an item that spans
+/// several columns keeps its alignment, line gap and already-consumed height.
+/// Move whole boxes where possible. Only crossing boxes need a continuation.
+fn split_at_column(b: &mut LayoutBox, end: f32) -> Option<LayoutBox> {
+    if !matches!(b.content, BoxContent::Block | BoxContent::Anonymous) {
+        return None;
+    }
+    let mut later = Vec::new();
+    for mut child in std::mem::take(&mut b.children) {
+        if child.dimensions.border_box().y >= end {
+            later.push(child);
+        } else {
+            if let Some(rest) = grow_stack(|| split_at_column(&mut child, end)) {
+                later.push(rest);
+            }
+            b.children.push(child);
+        }
+    }
+    let border = b.dimensions.border_box();
+    if border.y + border.height <= end && (later.is_empty() || b.style.clips_overflow) {
+        return None;
+    }
+
+    // A child may overflow a fixed-height flex item into the next column.
+    // Keep it in paint order under a zero-height continuation in that case.
+    let earlier = std::mem::take(&mut b.children);
+    let mut next = b.clone();
+    b.children = earlier;
+    next.children = later;
+    let before = &mut b.dimensions;
+    let after = &mut next.dimensions;
+    let bottom = before.content.y + before.content.height;
+    before.content.height = (end - before.content.y).clamp(0., before.content.height);
+    after.content.y = after.content.y.max(end);
+    after.content.height = (bottom - after.content.y).max(0.);
+    before.margin.bottom = 0.;
+    before.padding.bottom = 0.;
+    before.border.bottom = 0.;
+    after.margin.top = 0.;
+    after.padding.top = 0.;
+    after.border.top = 0.;
+    Some(next)
+}
+
+/// Place in-flow blocks in columns. Definite-height columns fragment
+/// wrapped row flex containers, in addition to honoring explicit breaks.
 pub(crate) fn layout_multicol(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -743,11 +784,12 @@ pub(crate) fn layout_multicol(
     let mut col_top = content.y; // top of the current column row (resets after a column-spanning box)
     let mut col = 0usize;
     let mut prev_break_after = false;
-    for child in &mut boxx.children {
-        if is_out_of_flow(child, styles) {
+    for mut child in std::mem::take(&mut boxx.children) {
+        if is_out_of_flow(&child, styles) {
+            boxx.children.push(child);
             continue;
         }
-        let ccs = style_of(child, styles).cloned().unwrap_or_default();
+        let ccs = style_of(&child, styles).cloned().unwrap_or_default();
         if ccs.column_span_all {
             // Full-width box below the current column row; content after it begins a fresh row.
             let row_bottom = col_y.iter().cloned().fold(col_top, f32::max);
@@ -757,16 +799,29 @@ pub(crate) fn layout_multicol(
                 width: content.width,
                 height: 0.0,
             };
-            grow_stack(|| layout_block(child, containing, ctx, styles, measurer));
+            grow_stack(|| layout_block(&mut child, containing, ctx, styles, measurer));
             let span_bottom = row_bottom + child.dimensions.margin_box().height;
             col_y = vec![span_bottom; n];
             col_top = span_bottom;
             col = 0;
+            boxx.children.push(child);
             prev_break_after = false;
             continue;
         }
-        if prev_break_after || (ccs.break_before_column && col_y[col] > col_top) {
-            col = (col + 1).min(n - 1);
+        let end = content.y + content.height;
+        let fragment_rows = content.height > 0.
+            && end > col_top
+            && ccs.display == style::Display::Flex
+            && ccs.flex_wrap != style::FlexWrap::NoWrap
+            && matches!(
+                ccs.flex_direction,
+                style::FlexDirection::Row | style::FlexDirection::RowReverse
+            );
+        if prev_break_after
+            || (ccs.break_before_column && col_y[col] > col_top)
+            || (fragment_rows && col_y[col] >= end)
+        {
+            col = (col + 1).min(col_y.len() - 1);
         }
         let cx = content.x + col as f32 * (col_width + gap);
         let containing = Rect {
@@ -775,8 +830,25 @@ pub(crate) fn layout_multicol(
             width: col_width,
             height: 0.0,
         };
-        grow_stack(|| layout_block(child, containing, ctx, styles, measurer));
+        grow_stack(|| layout_block(&mut child, containing, ctx, styles, measurer));
+        if fragment_rows {
+            // Bound materialized overflow columns for extreme CSS lengths.
+            while col < 1023 && child.dimensions.border_box().y < end {
+                let Some(mut next) = split_at_column(&mut child, end) else {
+                    break;
+                };
+                boxx.children.push(child);
+                col_y[col] = end;
+                col += 1;
+                if col == col_y.len() {
+                    col_y.push(col_top);
+                }
+                shift_subtree(&mut next, col_width + gap, col_top - end);
+                child = next;
+            }
+        }
         col_y[col] += child.dimensions.margin_box().height;
+        boxx.children.push(child);
         prev_break_after = ccs.break_after_column;
     }
     resolve_out_of_flow(boxx, ctx, styles, measurer);
