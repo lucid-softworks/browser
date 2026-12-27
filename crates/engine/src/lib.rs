@@ -810,6 +810,45 @@ mod tests {
     }
 
     #[test]
+    fn location_protocol_rejects_invalid_schemes_before_navigation() {
+        let mut e = load_rendered(
+            "<body><script>window.ready = true</script></body>",
+            "browser_location_protocol.html",
+            320,
+            200,
+        );
+        let href = e.console_eval("location.href");
+        assert_eq!(
+            e.console_eval(
+                r#"['x\0','\0x','1x','x!',' x','x ','\t'].every(s => {
+            try { location.protocol = s; return false; }
+            catch (e) { return e instanceof DOMException && e.name === 'SyntaxError'; }
+        })"#
+            ),
+            "true"
+        );
+        assert_eq!(e.console_eval("location.href"), href);
+        assert_eq!(e.take_navigation_request(), None);
+        let doc = html::parse(
+            r#"<script>
+            const url = new URL(location.href);
+            url.protocol = 'x!';
+            console.log(url.href);
+            location.protocol = 'hTt\np:';
+            console.log(location.href);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/path?a#b");
+        assert_eq!(
+            logs,
+            [
+                "https://example.org/path?a#b",
+                "http://example.org/path?a#b"
+            ]
+        );
+    }
+
+    #[test]
     fn location_reload_requests_current_url_without_appending_history() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",
@@ -3009,6 +3048,36 @@ mod tests {
     }
 
     #[test]
+    fn editing_insert_image_replaces_text_and_collapses_after_the_image() {
+        let mut e = load_rendered(
+            "<div contenteditable>foobar</div>",
+            "edit-image.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const host=document.querySelector("div"),sel=getSelection();
+            function image(src){
+                const ok=document.execCommand("insertImage",false,src);
+                return [ok,host.innerHTML,sel.isCollapsed,sel.anchorNode===host,sel.anchorOffset].join('|');
+            }
+            sel.collapse(host.firstChild,3);
+            image("/img/lion.svg")
+        "#),r#"true|foo<img src="/img/lion.svg">bar|true|true|2"#);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            host.innerHTML="<b>fooBARbaz</b>";
+            const text=host.firstChild.firstChild;
+            sel.setBaseAndExtent(text,3,text,6);
+            [document.execCommand("insertImage",false,""),sel.toString(),image('a"b')].join('|')
+        "#
+            ),
+            r#"false|BAR|true|<b>foo</b><img src="a&quot;b"><b>baz</b>|true|true|2"#
+        );
+    }
+
+    #[test]
     fn editing_insert_text_preserves_the_text_node_and_advances_the_caret() {
         let mut e = load_rendered(
             r#"<div contenteditable>ab</div>"#,
@@ -3446,6 +3515,36 @@ mod tests {
     }
 
     #[test]
+    fn option_text_tracks_descendant_mutations_and_preserves_nonbreaking_spaces() {
+        let doc = html::parse(
+            r#"<body><script>
+            const o=document.createElement('option');
+            const span=document.createElement('span');
+            span.textContent='B\u00a0\u00a0C ';
+            o.append(' \t A\r\n',span);
+            console.log(JSON.stringify(o.text));
+            span.firstChild.data=' D ';
+            console.log(o.text,o.value,o.label);
+            o.value='explicit';
+            o.text='  next\f value  ';
+            console.log(o.text,o.value,o.childNodes.length,span.parentNode);
+            o.text='';
+            console.log(o.firstChild);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "\"A B\u{a0}\u{a0}C\"",
+                "A D A D A D",
+                "next value explicit 1 null",
+                "null"
+            ]
+        );
+    }
+
+    #[test]
     fn input_picker_requires_and_consumes_one_user_activation() {
         let mut e = load_rendered(
             r#"<button id="trigger">activate</button><input id="date" type="date">
@@ -3475,6 +3574,41 @@ mod tests {
         assert_eq!(
             e.console_eval("outcome"),
             "InvalidStateError|ok|NotAllowedError|false|true"
+        );
+    }
+
+    #[test]
+    fn input_clone_preserves_dirty_flags_and_independent_live_state() {
+        let doc = html::parse(
+            r#"<div><input type=checkbox checked><input></div><script>
+            const parent = document.querySelector("div");
+            const [box, text] = parent.children;
+            console.log(box.checked, box.indeterminate);
+            box.checked = false;
+            box.indeterminate = true;
+            text.value = 'live';
+            const [copy, field] = parent.cloneNode(true).children;
+            copy.setAttribute('checked', '');
+            field.setAttribute('value', 'default');
+            console.log(copy.checked, copy.defaultChecked, copy.indeterminate, field.value);
+            copy.checked = true;
+            copy.indeterminate = false;
+            field.value = 'copy';
+            console.log(box.checked, box.indeterminate, text.value, copy.matches(':checked'));
+            const pristine = document.createElement('input').cloneNode();
+            pristine.defaultChecked = true;
+            console.log(pristine.checked, pristine.indeterminate);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true false",
+                "false true true live",
+                "false true live true",
+                "true false"
+            ]
         );
     }
 
@@ -4567,6 +4701,35 @@ mod tests {
         assert_eq!(px_at(&e, 31, 31), (255, 0, 0));
         assert_eq!(px_at(&e, 32, 31), (255, 255, 255));
         assert_eq!(px_at(&e, 31, 32), (255, 255, 255));
+    }
+
+    #[test]
+    fn image_set_round_trips_prefixed_and_typed_candidates() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                const s = document.querySelector("div").style;
+                s.backgroundImage = "-webkit-image-set('a,b' type('image/png') 2x, url(B.png))";
+                console.log(s.backgroundImage);
+                s.backgroundImage = s.backgroundImage;
+                s.backgroundImage = 'image-set(url(foo) 1x 2x)';
+                console.log(s.backgroundImage);
+                s.content = "image-set(url(c) calc(96dpi * 2), linear-gradient(red, blue))";
+                console.log(s.content);
+                s.borderImageSource = "image-set('a' -1x)";
+                console.log(s.borderImageSource === '');
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        let expected = r#"image-set(url("a,b") 2x type("image/png"), url("B.png") 1x)"#;
+        assert_eq!(
+            logs,
+            [
+                expected,
+                expected,
+                r#"image-set(url("c") calc(2dppx), linear-gradient(red, blue) 1x)"#,
+                "true",
+            ]
+        );
     }
 
     #[test]
@@ -5748,6 +5911,39 @@ mod tests {
             "{response}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn xhr_rejects_invalid_headers_before_mutating_the_request() {
+        let mut e = load_rendered(
+            r#"<script>
+            const errors = [];
+            const request = window.__request;
+            let sent;
+            window.__request = function(method,url,body,headers) {
+                sent = JSON.parse(headers);
+                return request(method,url,body,headers);
+            };
+            const x = new XMLHttpRequest();
+            x.open("GET", "data:text/plain,ok", false);
+            x.setRequestHeader("X-Test","first");
+            for (const [key,value] of [["X-Test:bad","bad"], ["X-Test","a\nb"], ["","bad"],
+                ["X-\u00ff","bad"], ["X-\u0100","bad"], ["X-Test","\u0100"]]) {
+                try { x.setRequestHeader(key,value); } catch(e) {errors.push(e.name);}
+            }
+            x.setRequestHeader("x-test","  second\t");
+            x.setRequestHeader("X-Token!","valid");
+            x.send();
+        </script>"#,
+            "xhr-header-name.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("errors.join(',')"),
+            "SyntaxError,SyntaxError,SyntaxError,SyntaxError,TypeError,TypeError"
+        );
+        assert_eq!(e.console_eval("Object.keys(sent).filter(k => !k.startsWith('X-Lucid-')).sort().map(k => k + ':' + sent[k]).join('|')"),"X-Test:first, second|X-Token!:valid");
     }
 
     #[test]
@@ -7070,6 +7266,37 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with('⚠') && l.contains("boom")),
             "got {console:?}"
+        );
+    }
+
+    #[test]
+    fn sanitizer_set_html_filters_before_replacing_the_light_dom() {
+        let doc = html::parse(
+            r#"<article>old</article><script>
+          const host=document.querySelector("article"), root=host.attachShadow({mode:"open"});
+          host.setHTML("<b onclick=run()>yes</b><a href='java&#9;script:run()'>link</a><iframe>no</iframe>");
+          console.log(host.innerHTML,root===host.shadowRoot);
+          try {host.setHTML("new",{sanitizer:{elements:[],removeElements:[]}})} catch(e){console.log(e.name,host.textContent)}
+          host.setHTML("<p title='ok' id='no'><i>text</i></p>",{sanitizer:{elements:["p"],attributes:["title"],replaceWithChildrenElements:["i"]}});
+          console.log(host.innerHTML);
+          const script=document.createElement("script");
+          script.setHTML("ignored",{sanitizer:{}});
+          console.log(script.childNodes.length);
+          const tr=document.createElement("tr");
+          tr.setHTML("<td>x</td>");
+          console.log(tr.innerHTML);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "<b>yes</b><a>link</a> true",
+                "TypeError yeslink",
+                r#"<p title="ok">text</p>"#,
+                "0",
+                "<td>x</td>"
+            ]
         );
     }
 

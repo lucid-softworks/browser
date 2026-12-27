@@ -141,18 +141,27 @@ pub(super) fn insert_html(ctx: &mut Ctx, html: &str) -> Js<bool> {
         "createContextualFragment",
         &[Value::str(html.replace('\0', ""))],
     )?;
-    insert_fragment(ctx, sel, range, host, fragment)
+    insert_fragment(ctx, sel, range, host, fragment, false)
 }
 
-pub(super) fn horizontal_rule(ctx: &mut Ctx) -> Js<bool> {
+pub(super) fn insert_element(ctx: &mut Ctx, name: &str, src: Option<&str>) -> Js<bool> {
     let Some((sel, range, host)) = active_range(ctx)? else {
         return Ok(false);
     };
     let document = global(ctx, "document")?;
     let fragment = invoke(ctx, &document, "createDocumentFragment", &[])?;
-    let rule = create(ctx, "hr")?;
-    put(ctx, &fragment, &rule, &Null)?;
-    insert_fragment(ctx, sel, range, host, fragment)
+    let element = create(ctx, name)?;
+    if let Some(src) = src {
+        // Keep the supplied URL as attribute data, including any quotes.
+        invoke(
+            ctx,
+            &element,
+            "setAttribute",
+            &[Value::str("src"), Value::str(src)],
+        )?;
+    }
+    put(ctx, &fragment, &element, &Null)?;
+    insert_fragment(ctx, sel, range, host, fragment, name == "img")
 }
 
 // A DOM range deletes every node it covers. Editing commands must instead
@@ -202,6 +211,7 @@ fn insert_fragment(
     range: Value,
     host: Value,
     fragment: Value,
+    image: bool,
 ) -> Js<bool> {
     if !flag(ctx, &range, "collapsed")? {
         expand_edge(ctx, &range, &host, true)?;
@@ -278,6 +288,17 @@ fn insert_fragment(
     let mut end = Null;
     for child in inserted {
         end = fix_parents(ctx, child, &host)?;
+        // insertImage splits surrounding inline formatting, while an image
+        // parsed by insertHTML retains the fragment's formatting context.
+        if image {
+            loop {
+                let wrapper = ctx.member_get(&end, "parentNode")?;
+                if !format::candidate(ctx, &wrapper, &host) {
+                    break;
+                }
+                format::lift(ctx, &end, &wrapper)?;
+            }
+        }
     }
     invoke(ctx, &range, "setStartAfter", &[end])?;
     let container = ctx.member_get(&range, "startContainer")?;

@@ -53,7 +53,11 @@ fn command(ctx: &mut Ctx, doc: Value, _: &str, args: &[Value]) -> Js {
             true
         }
         "removeformat" => format::remove(ctx)?,
-        "inserthorizontalrule" => html_fragment::horizontal_rule(ctx)?,
+        "inserthorizontalrule" => html_fragment::insert_element(ctx, "hr", None)?,
+        "insertimage" => {
+            let url = ctx.coerce_string(value)?;
+            !url.is_empty() && html_fragment::insert_element(ctx, "img", Some(&url))?
+        }
         "inserthtml" => {
             let html = ctx.coerce_string(value)?;
             insert_html(ctx, &html)?
@@ -82,7 +86,7 @@ fn query(ctx: &mut Ctx, doc: Value, op: &str, args: &[Value]) -> Js {
     let supported = global
         || matches!(
             name.as_str(),
-            "removeformat" | "inserthtml" | "inserthorizontalrule"
+            "removeformat" | "inserthtml" | "inserthorizontalrule" | "insertimage"
         );
     Ok(match op {
         "queryCommandSupported" => Bool(supported),
