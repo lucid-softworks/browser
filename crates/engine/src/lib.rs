@@ -7583,6 +7583,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_values_follow_mutability_and_radio_group_selection() {
+        let doc = html::parse(
+            r#"<form id=f><input type=radio required name=x></form>
+        <input form=f type=radio name=x><input type=text>
+        <select required><option value="">choose</option><option value="">none</option></select>
+        <script>
+        const [a,b,t]=document.querySelectorAll("input"), s=document.querySelector("select");
+        const missing=()=>console.log(a.validity.valueMissing,b.validity.valueMissing,t.validity.valueMissing,s.validity.valueMissing);
+        missing();
+        b.checked=true;t.required=true;s.selectedIndex=1;missing();
+        a.required=false;b.checked=false;t.value='text';missing();
+        t.value='';console.log(t.validity.valueMissing);
+        t.readOnly=true;console.log(t.validity.valueMissing);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true false true",
+                "false false true false",
+                "false false false false",
+                "true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn validity_state_is_live_and_uses_full_value_patterns() {
         let doc = html::parse(
             r#"<input value=abc><script>

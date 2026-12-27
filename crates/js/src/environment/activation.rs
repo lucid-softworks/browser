@@ -114,13 +114,11 @@ fn set_checked(ctx: &mut Ctx, el: &Value, checked: bool) -> Js<()> {
     }
     Ok(())
 }
-fn radio_group(ctx: &mut Ctx, el: &Value) -> Js<Vec<Value>> {
+pub(super) fn radio_group(ctx: &mut Ctx, el: &Value) -> Js<Vec<Value>> {
     let form = forms::owner(ctx, el)?;
-    let scope = if form.boolean_value(ctx) {
-        form.clone()
-    } else {
-        global(ctx, "document")?
-    };
+    // Group membership depends on both root and form owner. Controls with
+    // a form attribute need not be descendants of their form.
+    let scope = invoke(ctx, el, "getRootNode", &[])?;
     let name = attr(ctx, el, "name")?;
     let list = invoke(
         ctx,
