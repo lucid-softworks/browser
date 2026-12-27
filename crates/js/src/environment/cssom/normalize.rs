@@ -118,8 +118,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
     // of a subsequent sign() calculation before font metrics are available.
     if matches!(
         name,
-        "scale"
-            | "z-index"
+        "z-index"
             | "rotate"
             | "transition-delay"
             | "image-resolution"
@@ -154,7 +153,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
         return super::image_set::serialize(name, v).unwrap_or_default();
     }
     if name == "scale" {
-        return calc::fold(&s).unwrap_or(s);
+        return calc::scale(v, None).unwrap_or(s);
     }
     if name.starts_with("corner-") && name.ends_with("-shape") {
         return super::shorthand::corner_shape(&s).unwrap_or_default();

@@ -148,33 +148,30 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     // At parse time sibling-index() has a known integer type. Its actual
     // value is resolved against the element during cascade.
     let typed;
-    let v = if calc::has_exponential(v) && v.contains("sibling-index()") {
+    let v = if (name == "scale" || calc::has_exponential(v)) && v.contains("sibling-index()") {
         typed = v.replace("sibling-index()", "1");
         typed.as_str()
     } else {
         v
     };
-    if calc::has_step_or_sign(v) {
-        if NONNEG_LENGTH_LONGHANDS.contains(&name)
+    if name == "scale" {
+        return calc::scale(v, None).is_some();
+    }
+    if calc::has_step_or_sign(v)
+        && (NONNEG_LENGTH_LONGHANDS.contains(&name)
             || matches!(
                 name,
                 "margin-left" | "margin-right" | "margin-top" | "margin-bottom" | "flex-basis"
-            )
-        {
-            // Only the dimension matters here. Layout supplies the actual percentage basis.
-            return calc::Metrics {
-                fs: 16.,
-                rfs: 16.,
-                ..Default::default()
-            }
-            .length(v, Some(1.))
-            .is_some();
+            ))
+    {
+        // Only the dimension matters here. Layout supplies the actual percentage basis.
+        return calc::Metrics {
+            fs: 16.,
+            rfs: 16.,
+            ..Default::default()
         }
-        if name == "scale" {
-            return words(v).iter().all(|part| {
-                calc::number(part).is_some() || part.strip_suffix('%').and_then(number).is_some()
-            });
-        }
+        .length(v, Some(1.))
+        .is_some();
     }
     if NONNEG_LENGTH_LONGHANDS.contains(&name) {
         return one("auto min-content max-content fit-content", v)
