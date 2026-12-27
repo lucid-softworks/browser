@@ -2261,6 +2261,94 @@ mod tests {
     }
 
     #[test]
+    fn editing_commands_and_enter_leave_a_caret_in_the_new_line() {
+        let mut e = load_rendered(
+            r#"<body><div contenteditable style="white-space:pre">abc</div>
+                <span contenteditable style="display:block;white-space:pre">abcd</span>
+                <script>
+                    function selectEnd(host) {
+                        host.focus();
+                        getSelection().collapse(host.firstChild, host.firstChild.length);
+                    }
+                    const block = document.querySelector('div');
+                    const inlineHost = document.querySelector('span');
+                </script></body>"#,
+            "browser_paragraph_caret.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"selectEnd(block);
+            document.execCommand('defaultParagraphSeparator', false, 'p');
+            document.execCommand('insertText', false, '\n');
+            [block.innerHTML,getSelection().anchorNode === block.lastChild,
+                getSelection().anchorOffset,getSelection().isCollapsed].join('|')"#
+            ),
+            "<p>abc</p><p><br></p>|true|0|true"
+        );
+        e.console_eval("selectEnd(inlineHost)");
+        assert!(e.dispatch_key("Enter", "Enter"));
+        assert_eq!(
+            e.console_eval(
+                r#"[inlineHost.innerHTML,getSelection().anchorNode === inlineHost,
+            getSelection().anchorOffset,getSelection().isCollapsed].join('|')"#
+            ),
+            "abcd\n<br>|true|2|true"
+        );
+        assert!(e.dispatch_key("x", "KeyX"));
+        assert_eq!(e.console_eval("inlineHost.innerHTML"), "abcd\nx");
+    }
+
+    #[test]
+    fn editing_paragraph_limits_wrapping_to_the_current_inline_run() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><p>first</p>abc<p>last</p></div>"#,
+            "browser_paragraph_siblings.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const host = document.querySelector('div');
+            getSelection().collapse(host.childNodes[1], 1);
+            document.execCommand("insertParagraph");
+            host.innerHTML
+        "#
+            ),
+            "<p>first</p><div>a</div><div>bc</div><p>last</p>"
+        );
+    }
+
+    #[test]
+    fn editing_paragraph_preserves_markup_and_honors_cancelled_beforeinput() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><p style="white-space:pre"><b>abcd</b></p></div>
+               <script>
+                const host=document.querySelector('div');
+                host.addEventListener('beforeinput', e=>e.preventDefault(),{once:true});
+               </script>"#,
+            "browser_paragraph_split.html",
+            320,
+            200,
+        );
+        e.console_eval(
+            "host.focus();getSelection().collapse(host.querySelector('b').firstChild,2)",
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(
+            e.console_eval("host.innerHTML"),
+            r#"<p style="white-space:pre"><b>abcd</b></p>"#
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(
+            e.console_eval("host.innerHTML"),
+            r#"<p style="white-space:pre"><b>ab</b></p><p style="white-space:pre"><b>cd</b></p>"#
+        );
+    }
+
+    #[test]
     fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><script>

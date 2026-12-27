@@ -1088,7 +1088,11 @@ pub(crate) fn is_editable_text_field(doc: &dom::Document, id: dom::NodeId) -> bo
         return true;
     }
     if !el.tag.eq_ignore_ascii_case("input") {
-        return false;
+        return el.attrs.get("contenteditable").is_some_and(|value| {
+            value.is_empty()
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+        });
     }
     let ty = el
         .attrs
