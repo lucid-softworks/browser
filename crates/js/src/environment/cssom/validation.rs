@@ -115,7 +115,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if OPACITY_VALUED.contains(&name) {
         return number(v.strip_suffix('%').unwrap_or(v)).is_some();
     }
-    if calc::has_step(v) {
+    if calc::has_step_or_sign(v) {
         if NONNEG_LENGTH_LONGHANDS.contains(&name)
             || matches!(
                 name,
