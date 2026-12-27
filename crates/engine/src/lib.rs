@@ -9743,6 +9743,46 @@ mod tests {
     }
 
     #[test]
+    fn editor_module_hides_the_loading_overlay_when_the_workbench_is_ready() {
+        let mut engine = load_rendered(
+            r#"<style>
+                body { margin: 0 }
+                #splash.loading { position:fixed; inset:0; background:red; z-index:10 }
+                main { height:100vh; background:#202020; color:white }
+            </style><body>
+            <script>
+                const splash = document.createElement('div');
+                splash.id = 'splash';
+                document.body.appendChild(splash);
+                setTimeout(() => splash.classList.add('loading'), 0);
+            </script>
+            <script type="module">
+                const pane = document.createElement('main');
+                pane.innerHTML = '<button>Open Folder</button>';
+                document.body.appendChild(pane);
+                requestAnimationFrame(() => {
+                    document.getElementById('splash').style.display = 'none';
+                    document.title = 'Workspace';
+                });
+            </script></body>"#,
+            "browser_editor_startup.html",
+            1280,
+            800,
+        );
+        for _ in 0..4 {
+            engine.tick();
+        }
+        assert_eq!(engine.console_eval("document.title"), "Workspace");
+        assert_eq!(
+            engine.console_eval("document.querySelector('#splash.loading').offsetHeight"),
+            "0"
+        );
+        assert!(engine.visible_text().contains("Open Folder"));
+        engine.render();
+        assert_eq!(px_at(&engine, 640, 400), (32, 32, 32));
+    }
+
+    #[test]
     fn extract_specifiers_handles_all_forms() {
         let src = r#"
             import { a, b } from "./util.js";
