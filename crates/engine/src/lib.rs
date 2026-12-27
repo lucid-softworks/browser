@@ -932,35 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn image_set_round_trips_prefixed_and_typed_candidates() {
-        let doc = html::parse(
-            r#"<div></div><script>
-                const s = document.querySelector("div").style;
-                s.backgroundImage = "-webkit-image-set('a,b' type('image/png') 2x, url(B.png))";
-                console.log(s.backgroundImage);
-                s.backgroundImage = s.backgroundImage;
-                s.backgroundImage = 'image-set(url(foo) 1x 2x)';
-                console.log(s.backgroundImage);
-                s.content = "image-set(url(c) calc(96dpi * 2), linear-gradient(red, blue))";
-                console.log(s.content);
-                s.borderImageSource = "image-set('a' -1x)";
-                console.log(s.borderImageSource === '');
-            </script>"#,
-        );
-        let (_, logs) = run_scripts(doc, "https://example.org/");
-        let expected = r#"image-set(url("a,b") 2x type("image/png"), url("B.png") 1x)"#;
-        assert_eq!(
-            logs,
-            [
-                expected,
-                expected,
-                r#"image-set(url("c") calc(2dppx), linear-gradient(red, blue) 1x)"#,
-                "true",
-            ]
-        );
-    }
-
-    #[test]
     fn gradient_interpolation_round_trips_through_cssom() {
         let doc = html::parse(
             r#"<div></div><script>
@@ -4467,6 +4438,35 @@ mod tests {
         assert_eq!(px_at(&e, 31, 31), (255, 0, 0));
         assert_eq!(px_at(&e, 32, 31), (255, 255, 255));
         assert_eq!(px_at(&e, 31, 32), (255, 255, 255));
+    }
+
+    #[test]
+    fn image_set_round_trips_prefixed_and_typed_candidates() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                const s = document.querySelector("div").style;
+                s.backgroundImage = "-webkit-image-set('a,b' type('image/png') 2x, url(B.png))";
+                console.log(s.backgroundImage);
+                s.backgroundImage = s.backgroundImage;
+                s.backgroundImage = 'image-set(url(foo) 1x 2x)';
+                console.log(s.backgroundImage);
+                s.content = "image-set(url(c) calc(96dpi * 2), linear-gradient(red, blue))";
+                console.log(s.content);
+                s.borderImageSource = "image-set('a' -1x)";
+                console.log(s.borderImageSource === '');
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        let expected = r#"image-set(url("a,b") 2x type("image/png"), url("B.png") 1x)"#;
+        assert_eq!(
+            logs,
+            [
+                expected,
+                expected,
+                r#"image-set(url("c") calc(2dppx), linear-gradient(red, blue) 1x)"#,
+                "true",
+            ]
+        );
     }
 
     #[test]
