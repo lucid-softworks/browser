@@ -38,7 +38,18 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, Sc
                         .or_else(|| e.attrs.get("href"))
                         .or_else(|| e.attrs.get("xlink:href"));
                     if let Some(src) = ext {
-                        if let Some(abs) = resolve_url(base, src) {
+                        let src = src.trim_ascii();
+                        let url = if src
+                            .get(..5)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+                        {
+                            // An embedded script is still an external script:
+                            // preserve currentScript, ordering and byte limits.
+                            Some(format!("data:{}", &src[5..]))
+                        } else {
+                            resolve_url(base, src)
+                        };
+                        if let Some(abs) = url {
                             out.push((id, ScriptSource::External(abs)));
                         }
                     } else {
@@ -608,12 +619,7 @@ pub fn run_modules(doc: dom::Document, page_url: &str) -> (dom::Document, Vec<St
     let observer = net::NetworkObserver::current();
     let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(move |u: &str| {
         let _scope = observer.enter();
-        net::fetch(u).ok().map(|r| {
-            (
-                String::from_utf8_lossy(&r.body).into_owned(),
-                r.content_type,
-            )
-        })
+        fetch_script_source(u)
     });
     let request_fetcher = build_request_fetcher();
     let cookie_getter = build_cookie_getter();
@@ -638,6 +644,29 @@ pub fn run_modules(doc: dom::Document, page_url: &str) -> (dom::Document, Vec<St
     (doc, out)
 }
 
+/// A script data URL uses the same fragment removal and percent-before-base64
+/// decoding as Fetch, without a network request.
+fn data_script(url: &str) -> Option<(Vec<u8>, String)> {
+    let (meta, bytes) = data_payload(url)?;
+    let mime = meta.split(';').next()?.trim_ascii().to_ascii_lowercase();
+    (bytes.len() <= MAX_SCRIPT_BYTES
+        && dom::ScriptType::from_label(&mime) == dom::ScriptType::Classic)
+        .then_some((bytes, mime))
+}
+
+fn fetch_script_source(u: &str) -> Option<(String, String)> {
+    if u.starts_with("data:") {
+        let (bytes, mime) = data_script(u)?;
+        return Some((String::from_utf8_lossy(&bytes).into_owned(), mime));
+    }
+    net::fetch(u).ok().map(|r| {
+        (
+            String::from_utf8_lossy(&r.body).into_owned(),
+            r.content_type,
+        )
+    })
+}
+
 #[derive(Default)]
 struct ExternalScripts {
     requests: usize,
@@ -654,11 +683,18 @@ impl ExternalScripts {
         if self.bytes >= MAX_EXTERNAL_SCRIPT_BYTES {
             return Err(format!("[skipped script (byte limit reached): {url}]"));
         }
-        before_fetch();
         self.requests += 1;
-        let response =
-            net::fetch(url).map_err(|e| format!("[failed to load script: {url} — {e}]"))?;
-        let size = response.body.len();
+        let bytes = if url.starts_with("data:") {
+            data_script(url)
+                .ok_or_else(|| "[invalid script data URL]".to_owned())?
+                .0
+        } else {
+            before_fetch();
+            net::fetch(url)
+                .map_err(|e| format!("[failed to load script: {url} — {e}]"))?
+                .body
+        };
+        let size = bytes.len();
         if size > MAX_SCRIPT_BYTES {
             return Err(format!("[skipped large script: {url} ({size} bytes)]"));
         }
@@ -666,7 +702,7 @@ impl ExternalScripts {
             return Err(format!("[skipped script (byte limit exceeded): {url}]"));
         }
         self.bytes += size;
-        Ok(String::from_utf8_lossy(&response.body).into_owned())
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -822,12 +858,7 @@ pub(crate) fn start_session(
     let observer = net::NetworkObserver::current();
     let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> = Box::new(move |u: &str| {
         let _scope = observer.enter();
-        net::fetch(u).ok().map(|r| {
-            (
-                String::from_utf8_lossy(&r.body).into_owned(),
-                r.content_type,
-            )
-        })
+        fetch_script_source(u)
     });
     let request_fetcher = build_request_fetcher();
     let ws_connector = build_ws_connector();

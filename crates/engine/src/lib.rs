@@ -7116,6 +7116,30 @@ mod tests {
     }
 
     #[test]
+    fn data_script_bootstraps_run_in_order_with_their_own_current_script() {
+        let mut e = load_rendered(
+            r#"<body><script>window.handlers=[]</script>
+            <script id="first" src="data:application/x-javascript; charset=utf-8;base64,d2luZG93LmhhbmRsZXJzLnB1c2goZG9jdW1lbnQuY3VycmVudFNjcmlwdC5pZCk7"></script>
+            <script type="application/json" src="data:text/javascript,handlers.push(0)"></script>
+            <script src="data:text/javascript;base64,!!"></script>
+            <script src="data:application/json,handlers.push(0)"></script>
+            <script src="DATA:text/javascript,handlers.push(%27inline%27)#fragment"></script>
+            <script id="last" src="data:application/x-javascript; charset=utf-8;base64,d2luZG93LmhhbmRsZXJzLnB1c2goZG9jdW1lbnQuY3VycmVudFNjcmlwdC5pZCk7"></script>
+            <script>const next=document.createElement('script');
+            next.src="data:text/javascript,handlers.push(%27dynamic%27)";
+            document.body.appendChild(next);</script>"#,
+            "browser-data-scripts.html",
+            320,
+            200,
+        );
+        e.tick();
+        assert_eq!(
+            e.console_eval("handlers.join()"),
+            "first,inline,last,dynamic"
+        );
+    }
+
+    #[test]
     fn external_script_fetch_failure_is_noted_in_order() {
         // The src resolves but points at a nonexistent local file, so the fetch fails and we
         // emit a `[failed to load script: …]` note rather than aborting the load.
