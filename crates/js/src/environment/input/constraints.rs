@@ -63,26 +63,40 @@ pub(crate) fn evaluate(el: &ElementData, kind: &str, value: &str) -> Constraints
         underflow &= overflow;
         overflow = underflow;
     }
-    let step = el.attrs.get("step");
-    let step_mismatch = if step.is_some_and(|s| s.eq_ignore_ascii_case("any")) {
-        false
-    } else {
-        let default = if matches!(kind, "time" | "datetime-local") {
-            60.
-        } else {
-            1.
-        };
-        let step = step
-            .and_then(|s| number(s))
-            .filter(|n| *n > 0.)
-            .unwrap_or(default);
+    let step_mismatch = allowed_step(el, kind).is_some_and(|step| {
         let base = min.or_else(|| bound("value")).unwrap_or_default();
         let count = (n - base) / step;
-        (count - count.round()).abs() > f64::EPSILON * count.abs().max(1.) * 4.
-    };
+        snap(count).fract() != 0.
+    });
     Constraints {
         underflow,
         overflow,
         step_mismatch,
+    }
+}
+
+pub(super) fn allowed_step(el: &ElementData, kind: &str) -> Option<f64> {
+    let default = match kind {
+        "time" | "datetime-local" => 60.,
+        "number" | "range" | "date" | "week" | "month" => 1.,
+        _ => return None,
+    };
+    let step = el.attrs.get("step");
+    if step.is_some_and(|s| s.eq_ignore_ascii_case("any")) {
+        return None;
+    }
+    Some(
+        step.and_then(|s| number(s))
+            .filter(|n| *n > 0.)
+            .unwrap_or(default),
+    )
+}
+
+// Align values within a few ULPs of a step boundary, e.g. 0.3 / 0.1.
+pub(super) fn snap(count: f64) -> f64 {
+    if (count - count.round()).abs() <= f64::EPSILON * count.abs().max(1.) * 4. {
+        count.round()
+    } else {
+        count
     }
 }

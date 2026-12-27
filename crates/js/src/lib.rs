@@ -2500,10 +2500,11 @@ mod tests {
                     var b = document.createElement("span"); b.textContent = "B";
                     p.append(a); p.prepend(b);
                     r.push("pre:" + p.firstChild.textContent + ":" + p.lastChild.textContent);
-                    var inp = document.createElement("input"); inp.setAttribute("step", "2"); inp.value = "5";
+                    var inp = document.createElement("input"); inp.type = "number";
+                    inp.setAttribute("value", "5"); inp.setAttribute("step", "2"); inp.value = "5";
                     inp.stepUp(); r.push("up:" + inp.value);
                     inp.stepDown(3); r.push("down:" + inp.value);
-                    inp.value = "hello"; inp.select(); r.push("sel:" + inp.selectionStart + ":" + inp.selectionEnd);
+                    inp.type = "text"; inp.value = "hello"; inp.select(); r.push("sel:" + inp.selectionStart + ":" + inp.selectionEnd);
                     inp.setSelectionRange(1, 3); r.push("ssr:" + inp.selectionStart + ":" + inp.selectionEnd);
                     var v = document.createElement("video");
                     r.push("play:" + (typeof v.play().then) + ":" + v.addTextTrack("subtitles").kind);

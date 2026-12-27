@@ -8154,6 +8154,38 @@ mod tests {
     }
 
     #[test]
+    fn input_step_uses_type_specific_units_and_aligned_limits() {
+        let mut e = load_rendered(
+            "<input type=number step=3 min=1 max=8>",
+            "step.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const i = document.querySelector('input');
+            const values = [];
+            i.value = '2';
+            i.stepUp(); values.push(i.value);
+            i.stepUp(5); values.push(i.value);
+            i.stepDown(5); values.push(i.value);
+            i.removeAttribute('min'); i.removeAttribute('max');
+            i.step = '0.3'; i.value = '1.2'; i.stepDown(); values.push(i.value);
+            i.type = 'date'; i.step = '0'; i.value = '2024-02-28';
+            i.stepUp(); values.push(i.value);
+            i.step = 'any';
+            try { i.stepDown(); } catch(e) { values.push(e.name); }
+            i.type = 'text'; i.step = '2';
+            try { i.stepUp(); } catch(e) { values.push(e.name); }
+            values.join('|')
+        "#
+            ),
+            "4|7|1|0.9|2024-02-29|InvalidStateError|InvalidStateError"
+        );
+    }
+
+    #[test]
     fn input_value_as_number_uses_utc_and_the_live_sanitized_value() {
         let mut e = load_rendered("<input type=date>", "value-as-number.html", 320, 200);
         assert_eq!(

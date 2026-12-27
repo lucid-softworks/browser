@@ -8,6 +8,10 @@ fn numeric(kind: &str, s: &str) -> f64 {
     let Some(value) = scalar(kind, s) else {
         return f64::NAN;
     };
+    to_number(kind, value)
+}
+
+fn to_number(kind: &str, value: f64) -> f64 {
     match kind {
         "date" => value * DAY as f64,
         "week" => (value * 7. - 3.) * DAY as f64,
@@ -158,4 +162,76 @@ fn calendar_boundaries() {
             assert_eq!(serialize(kind, numeric(kind, value)), value);
         }
     }
+}
+
+pub(in crate::environment) fn step(ctx: &mut Ctx, el: &Value, up: bool, arg: &Value) -> Js {
+    let count = if matches!(arg, Undefined) {
+        1.
+    } else {
+        ctx.coerce_number(arg)?.trunc().rem_euclid(4294967296.) as u32 as i32 as f64
+    };
+    let raw = ctx.member_get(el, "__node")?;
+    let id = wrappers::node_id(ctx, &raw)
+        .ok_or_else(|| ctx.make_error("TypeError", "Expected an input"))?;
+    let result = {
+        let st = host_state(ctx);
+        let doc = st.doc.borrow();
+        let dom::NodeData::Element(e) = &doc.get(id).data else {
+            return Err(ctx.make_error("TypeError", "Expected an input"));
+        };
+        stepped(e, if up { count } else { -count })
+    };
+    let next = result
+        .map_err(|_| exception(ctx, "InvalidStateError", "Input has no allowed value step"))?;
+    if let Some(text) = next {
+        ctx.member_set(el, "value", Value::str(text))?;
+    }
+    Ok(Undefined)
+}
+
+fn stepped(el: &ElementData, count: f64) -> Result<Option<String>, ()> {
+    let ty = kind(el);
+    let kind = ty.as_str();
+    let step = constraints::allowed_step(el, kind).ok_or(())?;
+    let bound = |key: &str| el.attrs.get(key).and_then(|s| scalar(kind, s));
+    let min = bound("min");
+    let base = min.or_else(|| bound("value")).unwrap_or_default();
+    let slot = |v: f64| constraints::snap((v - base) / step);
+    let low = slot(min.unwrap_or(if kind == "range" {
+        0.
+    } else {
+        f64::NEG_INFINITY
+    }))
+    .ceil();
+    let high =
+        slot(bound("max").unwrap_or(if kind == "range" { 100. } else { f64::INFINITY })).floor();
+    if high < low {
+        return Ok(None);
+    }
+    let previous = scalar(kind, &value(el));
+    let current = slot(previous.unwrap_or_default());
+    // An off-grid starting value first aligns in the requested direction.
+    let tick = if current.fract() == 0. {
+        current + count
+    } else if count < 0. {
+        current.floor()
+    } else {
+        current.ceil()
+    };
+    let next = base + tick.clamp(low, high) * step;
+    if !next.is_finite() {
+        return Ok(None);
+    }
+    // Preserve the decimal precision of the step and its origin.
+    let places = |v: f64| {
+        v.to_string()
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len())
+    };
+    let precision = places(base).max(places(step));
+    let next = format!("{next:.precision$}").parse().unwrap_or(next);
+    if previous.is_some_and(|v| if count < 0. { next > v } else { next < v }) {
+        return Ok(None);
+    }
+    Ok(Some(serialize(kind, to_number(kind, next))))
 }
