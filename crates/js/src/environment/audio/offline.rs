@@ -69,6 +69,10 @@ fn context(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
     )?;
     let map = collections::root(ctx, CONTEXTS);
     invoke(ctx, &map, "set", &[obj.clone(), data.clone()])?;
+    destination(ctx, obj, &data)
+}
+
+pub(super) fn destination(ctx: &mut Ctx, obj: &Value, data: &Value) -> Js {
     let dest = instance(ctx, "AudioDestinationNode")?;
     node(
         ctx,
@@ -76,8 +80,72 @@ fn context(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
         "AudioDestinationNode",
         std::slice::from_ref(obj),
     )?;
-    ctx.member_set(&data, "destination", dest)?;
+    ctx.member_set(data, "destination", dest)?;
     Ok(Undefined)
+}
+
+fn parameter(ctx: &mut Ctx, context: &Value, value: Value) -> Js {
+    let obj = instance(ctx, "AudioParam")?;
+    let initial = ctx.coerce_number(&value)?;
+    readonly(ctx, &obj, "defaultValue", Num(initial))?;
+    let timeline = Rc::new(RefCell::new(vec![(0., initial)]));
+    let clock = lumen::embed::WeakObject::new(context).unwrap();
+    let events = timeline.clone();
+    let get = ctx.new_native_fn(
+        "get value",
+        0,
+        Rc::new(move |ctx, _, _| {
+            let t = match clock.upgrade() {
+                Some(context) => number(ctx, &context, "currentTime")?,
+                None => 0.,
+            };
+            let events = events.borrow();
+            Ok(Num(events
+                .iter()
+                .rev()
+                .find(|e| e.0 <= t)
+                .unwrap_or(&events[0])
+                .1))
+        }),
+    );
+    let events = timeline.clone();
+    let set = ctx.new_native_fn(
+        "set value",
+        1,
+        Rc::new(move |ctx, _, args| {
+            let v = ctx.coerce_number(arg(args, 0))?;
+            if !v.is_finite() {
+                return Err(ctx.make_error("TypeError", "Expected a finite value"));
+            }
+            events.borrow_mut()[0].1 = v;
+            Ok(Undefined)
+        }),
+    );
+    ctx.define_accessor_value(&obj, "value", Some(get), Some(set), true);
+    let schedule = ctx.new_native_fn(
+        "setValueAtTime",
+        2,
+        Rc::new(move |ctx, obj, args| {
+            let value = ctx.coerce_number(arg(args, 0))?;
+            let time = ctx.coerce_number(arg(args, 1))?;
+            if !value.is_finite() || !time.is_finite() {
+                return Err(ctx.make_error("TypeError", "Expected finite value and time"));
+            }
+            if time < 0. {
+                return Err(ctx.make_error("RangeError", "Negative event time"));
+            }
+            let mut events = timeline.borrow_mut();
+            let i = events.partition_point(|e| e.0 < time);
+            if events.get(i).is_some_and(|e| e.0 == time) {
+                events[i].1 = value;
+            } else {
+                events.insert(i, (time, value));
+            }
+            Ok(obj)
+        }),
+    );
+    hidden(ctx, &obj, "setValueAtTime", schedule)?;
+    Ok(obj)
 }
 
 fn node(ctx: &mut Ctx, obj: &Value, kind: &str, args: &[Value]) -> Js {
@@ -94,6 +162,32 @@ fn node(ctx: &mut Ctx, obj: &Value, kind: &str, args: &[Value]) -> Js {
     )?;
     let options = arg(args, 1);
     readonly(ctx, obj, "context", context.clone())?;
+    let mut inputs = if SOURCES.contains(&kind) { 0. } else { 1. };
+    let mut outputs = if kind == "AudioDestinationNode" {
+        0.
+    } else {
+        1.
+    };
+    if matches!(kind, "ChannelMergerNode" | "ChannelSplitterNode") {
+        let merger = kind == "ChannelMergerNode";
+        let key = if merger {
+            "numberOfInputs"
+        } else {
+            "numberOfOutputs"
+        };
+        let count = option(ctx, options, key, Num(6.))?;
+        let count = ctx.coerce_number(&count)?.trunc();
+        if !(1. ..=32.).contains(&count) {
+            return Err(exception(ctx, "IndexSizeError", "Invalid channel count"));
+        }
+        if merger {
+            inputs = count;
+        } else {
+            outputs = count;
+        }
+    }
+    readonly(ctx, obj, "numberOfInputs", Num(inputs))?;
+    readonly(ctx, obj, "numberOfOutputs", Num(outputs))?;
     let param = match kind {
         "OscillatorNode" => Some(("frequency", 440.)),
         "ConstantSourceNode" => Some(("offset", 1.)),
@@ -105,9 +199,18 @@ fn node(ctx: &mut Ctx, obj: &Value, kind: &str, args: &[Value]) -> Js {
     };
     if let Some((name, default)) = param {
         let value = option(ctx, options, name, Num(default))?;
-        let param = object(ctx, &[("value", value)])?;
+        let param = parameter(ctx, context, value)?;
         readonly(ctx, obj, name, param.clone())?;
         ctx.member_set(&data, "param", param)?;
+    }
+    if kind == "BiquadFilterNode" {
+        let ty = option(ctx, options, "type", Value::str("lowpass"))?;
+        ctx.member_set(obj, "type", ty)?;
+        for (key, default) in [("Q", 1.), ("gain", 0.), ("detune", 0.)] {
+            let value = option(ctx, options, key, Num(default))?;
+            let param = parameter(ctx, context, value)?;
+            readonly(ctx, obj, key, param)?;
+        }
     }
     if matches!(kind, "AudioBufferSourceNode" | "ConvolverNode") {
         let buf = option(ctx, options, "buffer", Null)?;
@@ -226,6 +329,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         &[("startRendering", 0), ("createBuffer", 3)],
         run,
     )?;
+    api.install(ctx, "AudioParam", None, true)?;
     api.install(ctx, "AudioNode", Some("EventTarget"), true)?;
     let proto = prototype(ctx, "AudioNode")?;
     methods(ctx, &proto, &[("connect", 1)], connect)?;
@@ -255,6 +359,40 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         if SOURCES.contains(&name) {
             let proto = prototype(ctx, name)?;
             methods(ctx, &proto, &[("start", 0)], start)?;
+        }
+    }
+    // Both types of context build the same graph, with distinct destinations.
+    for context in ["AudioContext", "OfflineAudioContext"] {
+        let prototype = prototype(ctx, context)?;
+        for (method, kind) in [
+            ("createBiquadFilter", "BiquadFilterNode"),
+            ("createGain", "GainNode"),
+            ("createBufferSource", "AudioBufferSourceNode"),
+            ("createOscillator", "OscillatorNode"),
+            ("createConstantSource", "ConstantSourceNode"),
+            ("createAnalyser", "AnalyserNode"),
+            ("createChannelMerger", "ChannelMergerNode"),
+            ("createChannelSplitter", "ChannelSplitterNode"),
+        ] {
+            let factory = ctx.new_native_fn(
+                method,
+                0,
+                Rc::new(move |ctx, obj, args| {
+                    let result = instance(ctx, kind)?;
+                    let options = match kind {
+                        "ChannelMergerNode" => {
+                            object(ctx, &[("numberOfInputs", arg(args, 0).clone())])?
+                        }
+                        "ChannelSplitterNode" => {
+                            object(ctx, &[("numberOfOutputs", arg(args, 0).clone())])?
+                        }
+                        _ => Undefined,
+                    };
+                    node(ctx, &result, kind, &[obj, options])?;
+                    Ok(result)
+                }),
+            );
+            hidden(ctx, &prototype, method, factory)?;
         }
     }
     Ok(())
