@@ -6773,6 +6773,52 @@ mod tests {
     }
 
     #[test]
+    fn startup_gallery_measurements_leave_footer_navigation_usable() {
+        // Exercise repeated carousel layout reads, then a real footer click.
+        // The session uses its ordinary script budget, including queued work.
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                main {height:800px; overflow:hidden}
+                img {display:inline-block; width:48px; height:32px}
+                footer a {display:block; height:48px; width:140px}
+                </style>
+                <main></main><footer><ul><li><a href="https://example.org/toons">Toons</a></li></ul></footer>
+                <script>
+                    const gallery=document.querySelector('main');
+                    for(let i=0;i<52;i++) gallery.appendChild(document.createElement('img'));
+                    let measured=0;
+                    for(const slide of gallery.querySelectorAll('img')){
+                        slide.classList.add('initialized');
+                        if (slide.getBoundingClientRect().width>0) measured++;
+                    }
+                    const footerLink=document.querySelector('footer a');
+                    footerLink.addEventListener('click',()=>window.followed=true);
+                </script>"#,
+            "browser-startup-gallery.html",
+            1280,
+            800,
+        );
+        assert!(!e.script_execution_stopped());
+        assert_eq!(e.console_eval("String(measured)"), "52");
+        e.scroll_at(500., 400., 200.);
+        e.render();
+        let center = e.console_eval(
+                "(()=>{const r=document.querySelector('footer a').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2].join()})()",
+            );
+        let (x, y) = center.split_once(',').unwrap();
+        let (x, y) = (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap());
+        assert!((0.0..1280.).contains(&x) && (0.0..800.).contains(&y));
+        e.dispatch_click(x, y);
+        assert_eq!(e.console_eval("window.followed"), "true");
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/toons"
+        );
+        assert!(!e.script_execution_stopped());
+    }
+
+    #[test]
     fn split_bundles_run_late_startup_scripts_in_both_load_paths() {
         let path = std::env::temp_dir().join(format!("split_{}.js", rand_suffix()));
         std::fs::write(&path, "parts.push(parts.length);").unwrap();
