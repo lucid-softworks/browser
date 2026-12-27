@@ -18,6 +18,8 @@ use crate::json::{obj, parse, Json};
 
 mod bidi;
 
+mod shadow;
+
 /// The W3C web element identifier key. Every element reference is a single-key object using it.
 const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 
@@ -499,6 +501,9 @@ fn dispatch(method: &str, path: &str, body: &str, sessions: &Mutex<Sessions>) ->
         ("POST", ["session", id, "execute", "sync"]) => execute_sync(id, body, sessions),
         ("POST", ["session", id, "execute", "async"]) => execute_async(id, body, sessions),
 
+        ("POST", ["session", id, "shadow", root, "element"]) => {
+            with_session(id, sessions, |s| shadow::find(s, root, body))
+        }
         ("POST", ["session", id, "element"]) => find_elements(id, body, sessions, false),
         ("POST", ["session", id, "elements"]) => find_elements(id, body, sessions, true),
         ("GET", ["session", id, "element", eid, "text"]) => element_text(id, eid, sessions),
@@ -1226,27 +1231,36 @@ fn find_elements(id: &str, body: &str, sessions: &Mutex<Sessions>, all: bool) ->
 
     let find_expr = element_find_expr(using, value, all)?;
     with_session(id, sessions, |s| {
-        let start = Instant::now();
-        let timeout = s.timeouts.implicit.unwrap_or(Duration::MAX);
-        loop {
+        wait_for_elements(s, all, |s| {
             let raw = s.eval(&find_expr)?;
-            let result = parse(&raw)
-                .ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))?;
-            if result != Json::Null && !result.as_array().is_some_and(Vec::is_empty) {
-                return s.output(result);
-            }
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() || s.engine.script_execution_stopped() {
-                return if all {
-                    Ok(result)
-                } else {
-                    Err(WdError::no_such_element())
-                };
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(5)));
-            s.engine.tick();
-        }
+            parse(&raw).ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))
+        })
     })
+}
+
+fn wait_for_elements(
+    s: &mut Session,
+    all: bool,
+    mut lookup: impl FnMut(&mut Session) -> WdResult,
+) -> WdResult {
+    let start = Instant::now();
+    let timeout = s.timeouts.implicit.unwrap_or(Duration::MAX);
+    loop {
+        let result = lookup(s)?;
+        if result != Json::Null && !result.as_array().is_some_and(Vec::is_empty) {
+            return s.output(result);
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() || s.engine.script_execution_stopped() {
+            return if all {
+                Ok(result)
+            } else {
+                Err(WdError::no_such_element())
+            };
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        s.engine.tick();
+    }
 }
 
 /// Build the eval expression that finds element(s) and serializes them to element ref(s).

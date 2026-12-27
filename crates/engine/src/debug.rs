@@ -23,6 +23,17 @@ impl Engine {
         }
     }
 
+    pub fn webdriver_shadow(
+        &self,
+        frame: Option<u64>,
+        command: WebDriverShadow,
+    ) -> Result<u64, WebDriverShadowError> {
+        self.session
+            .as_ref()
+            .ok_or(WebDriverShadowError::NoSuchWindow)?
+            .webdriver_shadow(frame, command)
+    }
+
     pub fn webdriver_frame(
         &self,
         parent: Option<u64>,

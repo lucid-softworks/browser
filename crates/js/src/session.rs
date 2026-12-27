@@ -2,6 +2,9 @@ use crate::*;
 use environment::{call, global, invoke, object};
 use Value::Num;
 
+mod shadow;
+pub use shadow::{WebDriverShadow, WebDriverShadowError};
+
 // Only owned inputs cross the thread boundary. Lumen values are created and
 // consumed on the runtime thread.
 type Operation = Box<dyn FnOnce(&mut Ctx) -> Result<Value, Value> + Send>;
@@ -147,6 +150,11 @@ pub(crate) enum SessionCmd {
     },
     FrameSnapshots {
         reply: std::sync::mpsc::Sender<Vec<crate::FrameSnapshot>>,
+    },
+    WebDriverShadow {
+        frame: Option<u64>,
+        command: WebDriverShadow,
+        reply: std::sync::mpsc::Sender<Result<u64, WebDriverShadowError>>,
     },
     WebDriverFrame {
         parent: Option<u64>,
@@ -1342,6 +1350,16 @@ pub(crate) fn session_thread_main(
             }
             SessionCmd::FrameSnapshots { reply } => {
                 let _ = reply.send(crate::iframe::snapshot_frames(engine.ctx()));
+            }
+            SessionCmd::WebDriverShadow {
+                frame,
+                command,
+                reply,
+            } => {
+                let result = iframe::in_frame(engine.ctx(), frame, move |ctx| {
+                    shadow::resolve(ctx, command)
+                });
+                let _ = reply.send(result.unwrap_or(Err(WebDriverShadowError::NoSuchWindow)));
             }
             SessionCmd::WebDriverFrame {
                 parent,
