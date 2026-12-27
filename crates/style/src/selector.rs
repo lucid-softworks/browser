@@ -1429,39 +1429,65 @@ pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
 
 /// Parse an `An+B` micro-syntax (`odd`, `even`, `3`, `2n`, `2n+1`, `-n+3`, `n`).
 pub fn parse_nth(arg: &str) -> Option<NthArg> {
-    let s: String = arg
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    if s == "odd" {
+    fn integer(digits: &str, negative: bool) -> Option<i32> {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // Clamp while accumulating so the negative limit is representable.
+        Some(digits.bytes().fold(0i32, |n, b| {
+            let digit = i32::from(b - b'0');
+            n.saturating_mul(10)
+                .saturating_add(if negative { -digit } else { digit })
+        }))
+    }
+    fn signed(s: &str) -> Option<i32> {
+        integer(s.strip_prefix(['+', '-']).unwrap_or(s), s.starts_with('-'))
+    }
+    let whitespace = [' ', '\n', '\r', '\t', '\x0c'];
+    let s = arg.trim_matches(whitespace);
+    if s.eq_ignore_ascii_case("odd") {
         return Some(NthArg { a: 2, b: 1 });
     }
-    if s == "even" {
+    if s.eq_ignore_ascii_case("even") {
         return Some(NthArg { a: 2, b: 0 });
     }
-    if let Some(npos) = s.find('n') {
-        let a_str = &s[..npos];
-        let a = match a_str {
-            "" | "+" => 1,
-            "-" => -1,
-            _ => a_str.parse::<i32>().ok()?,
-        };
-        let rest = &s[npos + 1..];
-        let b = if rest.is_empty() {
-            0
-        } else {
-            // rest is like "+1" / "-3".
-            rest.parse::<i32>().ok()?
-        };
-        Some(NthArg { a, b })
-    } else {
-        // Plain integer B.
-        Some(NthArg {
+    let Some((coefficient, tail)) = s.split_once(['n', 'N']) else {
+        return Some(NthArg {
             a: 0,
-            b: s.parse::<i32>().ok()?,
-        })
+            b: signed(s)?,
+        });
+    };
+    // The leading sign, coefficient and n must be contiguous. Whitespace
+    // can surround the offset sign, but must never join separate numbers.
+    let a = match coefficient {
+        "" | "+" => 1,
+        "-" => -1,
+        _ => signed(coefficient)?,
+    };
+    let tail = tail.trim_start_matches(whitespace);
+    let b = if tail.is_empty() {
+        0
+    } else {
+        let digits = tail
+            .strip_prefix(['+', '-'])?
+            .trim_start_matches(whitespace);
+        integer(digits, tail.starts_with('-'))?
+    };
+    Some(NthArg { a, b })
+}
+
+impl std::fmt::Display for NthArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.a {
+            0 => return write!(f, "{}", self.b),
+            1 => f.write_str("n")?,
+            -1 => f.write_str("-n")?,
+            a => write!(f, "{a}n")?,
+        }
+        if self.b != 0 {
+            write!(f, "{:+}", self.b)?
+        }
+        Ok(())
     }
 }
 

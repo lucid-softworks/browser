@@ -87,6 +87,9 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
                 continue;
             }
             let lower = prelude.to_ascii_lowercase();
+            if lower.contains(":nth-") && !super::selector::valid_nth(prelude) {
+                continue;
+            }
             if lower.contains("::view-transition")
                 && super::selector::Namespaces::default()
                     .normalize(prelude)
