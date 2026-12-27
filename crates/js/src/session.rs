@@ -1591,6 +1591,41 @@ mod session_tests {
     }
 
     #[test]
+    fn message_channel_can_finish_a_dialog_update_before_a_future_frame() {
+        let session = session();
+        let (out, _, _) = session.eval_full(
+            r#"
+            let now = Date.now();
+            Date.now = () => now;
+            const dialog = document.createElement("dialog");
+            document.body.appendChild(dialog);
+            const input = document.createElement("input");
+            dialog.appendChild(input);
+            const channel = new MessageChannel();
+            const order = [];
+            channel.port1.onmessage = e => {
+              order.push(e.data);
+              if (e.data < 3) {
+                Promise.resolve().then(() => channel.port2.postMessage(e.data + 1));
+              } else {
+                dialog.showModal();
+                input.focus();
+                console.log(order.join(), dialog.open, document.activeElement === input);
+              }
+            };
+            requestAnimationFrame(() => console.log("frame"));
+            window.setTimeout = () => { throw Error("MessagePort must queue its own task"); };
+            channel.port2.postMessage(0);
+            "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        let (_, log) = session.tick().unwrap();
+        assert_eq!(log, ["0,1,2,3 true true"]);
+        assert_eq!(session.repl_eval("now += 20; dialog.open").0, "true");
+    }
+
+    #[test]
     fn tick_checkpoints_between_tasks_and_yields_on_mutation() {
         let session = session();
         let (output, _, _) = session.eval_full(

@@ -301,7 +301,7 @@ pub(crate) fn drain_event_loop(
             did_work |= ran || wran;
             microtask_checkpoint(scope);
             // Let cooperative schedulers resume work within this frame.
-            // Yield at a DOM change or a pending animation frame, and keep
+            // Yield at a DOM change or a due animation frame, and keep
             // the microtask checkpoint above between individual tasks.
             if tick
                 && ran
@@ -309,7 +309,7 @@ pub(crate) fn drain_event_loop(
                 && iterations < EVENT_LOOP_CAP
                 && start.elapsed() < std::time::Duration::from_millis(12)
                 && initial_version == Some(host_state(scope).dom_version.get())
-                && !timers::has_frame(scope)
+                && !timers::frame_due(scope)
             {
                 continue;
             }

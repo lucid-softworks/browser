@@ -159,7 +159,10 @@ fn operation(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             let data = clone::message(ctx, arg(args, 0).clone())?;
             let ports = ports(ctx, arg(args, 1))?;
             let task = ctx.new_native_fn("", 2, Rc::new(receive));
-            schedule(ctx, task, &[other, data, ports])?;
+            // Posted messages are browser tasks, independent of a page's
+            // setTimeout override or clearTimeout calls.
+            let callback = bind(ctx, task, &[other, data, ports])?;
+            timers::queue_message(ctx, callback)?;
             Ok(Undefined)
         }
     }

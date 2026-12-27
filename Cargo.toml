@@ -49,6 +49,10 @@ debug = "line-tables-only"
 [profile.dev.package.lumen]
 opt-level = 2
 
+# DOM and event callbacks also run inside the script deadline.
+[profile.dev.package.js]
+opt-level = 2
+
 # Keep per-pixel loops and font parsing off the debug navigation critical path.
 [profile.dev.package.paint]
 opt-level = 2
