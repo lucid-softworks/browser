@@ -61,6 +61,17 @@ pub fn parse_len(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok()
 }
 
+/// A pair of definite lengths takes precedence. If either is missing or
+/// relative, only the viewBox can supply the natural aspect ratio.
+pub fn intrinsic_ratio(el: &dom::ElementData) -> Option<f32> {
+    let length = |name| attr(el, name).and_then(parse_len);
+    if let (Some(w), Some(h)) = (length("width"), length("height")) {
+        return (w > 0. && h > 0.).then_some(w / h);
+    }
+    let vb = parse_numbers(attr(el, "viewbox")?);
+    (vb.len() == 4 && vb[2] > 0. && vb[3] > 0.).then(|| vb[2] / vb[3])
+}
+
 /// Compute an inline `<svg>`'s intrinsic pixel size from `width`/`height` attrs, else the `viewBox`
 /// w/h, else the spec default 300×150. Returns `(w, h)` (both ≥ 1).
 pub fn intrinsic_size(el: &dom::ElementData) -> (f32, f32) {

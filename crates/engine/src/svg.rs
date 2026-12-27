@@ -31,8 +31,8 @@
 
 use dom::{Document, NodeData, NodeId};
 use layout::svg::geometry::{flatten_ellipse, flatten_path, flatten_rect, parse_transform, Affine};
-pub(crate) use layout::svg::intrinsic_size;
 use layout::svg::{attr, parse_len, parse_numbers};
+pub(crate) use layout::svg::{intrinsic_ratio, intrinsic_size};
 use paint::{Color, GlyphRasterizer};
 
 use crate::canvas::parse_css_color_pub as parse_css_color;
@@ -529,17 +529,6 @@ pub fn rasterize_svg(
 
 fn empty_viewbox(vb: &[f32]) -> bool {
     vb.len() == 4 && (vb[2] == 0. || vb[3] == 0.)
-}
-
-/// A pair of definite lengths takes precedence. If either is missing or
-/// relative, only the viewBox can supply the natural aspect ratio.
-pub(crate) fn intrinsic_ratio(el: &dom::ElementData) -> Option<f32> {
-    let length = |name| attr(el, name).and_then(parse_len);
-    if let (Some(w), Some(h)) = (length("width"), length("height")) {
-        return (w > 0. && h > 0.).then_some(w / h);
-    }
-    let vb = parse_numbers(attr(el, "viewbox")?);
-    (vb.len() == 4 && vb[2] > 0. && vb[3] > 0.).then(|| vb[2] / vb[3])
 }
 
 /// The viewBox → viewport affine. Default to xMidYMid meet.

@@ -315,6 +315,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         image_fit: None,
         is_iframe: false,
         is_svg: false,
+        svg_ratio_only: false,
         auto_image_ratio: None,
         underline: cs.underline,
         underline_style: cs.underline_style,
@@ -646,7 +647,31 @@ pub(crate) fn build_replaced_or_control(
                 height
             }
         });
-        let (cw, ch) = if is_frame && cs.aspect_ratio.is_none() {
+        let is_svg = el.tag.eq_ignore_ascii_case("svg");
+        let svg_length = |name| crate::svg::attr(el, name).and_then(crate::svg::parse_len);
+        let svg_ratio = if is_svg {
+            let natural = crate::svg::intrinsic_ratio(el);
+            if cs.aspect_ratio_auto {
+                natural.or(cs.aspect_ratio)
+            } else {
+                cs.aspect_ratio.or(natural)
+            }
+        } else {
+            None
+        };
+        let (cw, ch) = if is_svg && cs.aspect_ratio.is_none() {
+            let (iw, ih) = intrinsic.unwrap_or((300., 150.));
+            match (content_w, content_h, svg_ratio) {
+                (Some(w), None, Some(r)) => (w, w / r),
+                (None, Some(h), Some(r)) => (h * r, h),
+                (None, None, Some(r)) => match (svg_length("width"), svg_length("height")) {
+                    (Some(w), _) => (w, w / r),
+                    (_, Some(h)) => (h * r, h),
+                    _ => (iw, ih),
+                },
+                _ => (content_w.unwrap_or(iw), content_h.unwrap_or(ih)),
+            }
+        } else if is_frame && cs.aspect_ratio.is_none() {
             (content_w.unwrap_or(300.0), content_h.unwrap_or(150.0))
         } else {
             match (css_w, css_h, cs.aspect_ratio, cs.aspect_ratio_auto) {
@@ -739,7 +764,13 @@ pub(crate) fn build_replaced_or_control(
                 cs.aspect_ratio.unwrap_or(cw / ch)
             });
         }
-        bx.style.is_svg = el.tag.eq_ignore_ascii_case("svg");
+        bx.style.is_svg = is_svg;
+        if is_svg {
+            bx.style.auto_image_ratio = svg_ratio;
+            bx.style.svg_ratio_only = svg_ratio.is_some()
+                && svg_length("width").is_none()
+                && svg_length("height").is_none();
+        }
         bx.style.is_video_poster = el.tag.eq_ignore_ascii_case("video");
         bx.dimensions.margin = edges_of(cs.margin);
         bx.dimensions.padding = edges_of(cs.padding);
