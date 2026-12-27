@@ -3075,6 +3075,63 @@ mod tests {
     }
 
     #[test]
+    fn stopped_scripts_leave_hit_tested_links_usable() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0} nav a {display:block;width:100px;height:40px}</style>
+            <nav><a href="https://example.org/command-line-tools/"><span>Tools</span></a>
+            <a href="javascript:void(0)">Script</a></nav>
+            <script>document.addEventListener('click', e => e.preventDefault())</script>"#,
+            "browser_stopped_scripts_links.html",
+            1280,
+            800,
+        );
+        let tools = "https://example.org/command-line-tools/";
+        assert_eq!(e.link_at(8., 10.).as_deref(), Some(tools));
+        e.dispatch_click(8., 10.);
+        assert!(e.take_navigation_request().is_none());
+        e.render();
+        e.interrupt_handle().interrupt();
+        assert!(e.script_execution_stopped());
+        assert!(e.dispatch_click(8., 10.));
+        assert_eq!(e.take_navigation_request(), Some((tools.into(), false)));
+        assert!(!e.dispatch_click(8., 55.));
+        assert!(!e.dispatch_click(200., 100.));
+        e.interrupt_handle().shutdown();
+        assert!(!e.dispatch_click(8., 10.));
+        assert!(e.take_navigation_request().is_none());
+    }
+
+    #[test]
+    fn stopped_scripts_respect_link_targets_and_interactive_descendants() {
+        let mut e = load_rendered(
+            r##"<base href="https://example.org/docs/"><base target="_blank">
+        <style>body{margin:0} a,button{display:block;width:160px;height:40px}</style>
+        <a target="_self" href="tools">Tools</a>
+        <a href="other">New tab</a>
+        <a target="_self" href="file" download>Save</a>
+        <a target="_self" href="outer"><button>Submit</button></a>
+        <div inert><a target="_self" href="inactive">Inactive</a></div>
+        <a target="_self" href="#fragment">Jump</a>
+        <a target="_self" href="data:text/plain,A">Data</a>
+        <script>document.title="Loaded"</script>"##,
+            "browser_stopped_scripts_targets.html",
+            480,
+            360,
+        );
+        e.interrupt_handle().interrupt();
+        assert!(e.dispatch_click(10., 10.));
+        assert!(!e.dispatch_click(10., 10.));
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/docs/tools".into(), false))
+        );
+        for y in [50., 90., 130., 170., 210., 250.] {
+            assert!(!e.dispatch_click(10., y), "unexpected activation at {y}");
+            assert!(e.take_navigation_request().is_none());
+        }
+    }
+
+    #[test]
     fn tab_from_body_focuses_link_and_enter_uses_click_activation() {
         let mut e = load_rendered(
             r#"<body><a>placeholder</a><button disabled>skip</button>
@@ -6600,63 +6657,6 @@ mod tests {
         assert!(e.dispatch_click(12., 14.));
         assert_eq!(e.take_navigation_request(), Some((mail.into(), false)));
         assert_eq!(e.console_eval("location.href"), page);
-    }
-
-    #[test]
-    fn stopped_scripts_leave_hit_tested_links_usable() {
-        let mut e = load_rendered(
-            r#"<style>body{margin:0} nav a {display:block;width:100px;height:40px}</style>
-            <nav><a href="https://example.org/command-line-tools/"><span>Tools</span></a>
-            <a href="javascript:void(0)">Script</a></nav>
-            <script>document.addEventListener('click', e => e.preventDefault())</script>"#,
-            "browser_stopped_scripts_links.html",
-            1280,
-            800,
-        );
-        let tools = "https://example.org/command-line-tools/";
-        assert_eq!(e.link_at(8., 10.).as_deref(), Some(tools));
-        e.dispatch_click(8., 10.);
-        assert!(e.take_navigation_request().is_none());
-        e.render();
-        e.interrupt_handle().interrupt();
-        assert!(e.script_execution_stopped());
-        assert!(e.dispatch_click(8., 10.));
-        assert_eq!(e.take_navigation_request(), Some((tools.into(), false)));
-        assert!(!e.dispatch_click(8., 55.));
-        assert!(!e.dispatch_click(200., 100.));
-        e.interrupt_handle().shutdown();
-        assert!(!e.dispatch_click(8., 10.));
-        assert!(e.take_navigation_request().is_none());
-    }
-
-    #[test]
-    fn stopped_scripts_respect_link_targets_and_interactive_descendants() {
-        let mut e = load_rendered(
-            r##"<base href="https://example.org/docs/"><base target="_blank">
-        <style>body{margin:0} a,button{display:block;width:160px;height:40px}</style>
-        <a target="_self" href="tools">Tools</a>
-        <a href="other">New tab</a>
-        <a target="_self" href="file" download>Save</a>
-        <a target="_self" href="outer"><button>Submit</button></a>
-        <div inert><a target="_self" href="inactive">Inactive</a></div>
-        <a target="_self" href="#fragment">Jump</a>
-        <a target="_self" href="data:text/plain,A">Data</a>
-        <script>document.title="Loaded"</script>"##,
-            "browser_stopped_scripts_targets.html",
-            480,
-            360,
-        );
-        e.interrupt_handle().interrupt();
-        assert!(e.dispatch_click(10., 10.));
-        assert!(!e.dispatch_click(10., 10.));
-        assert_eq!(
-            e.take_navigation_request(),
-            Some(("https://example.org/docs/tools".into(), false))
-        );
-        for y in [50., 90., 130., 170., 210., 250.] {
-            assert!(!e.dispatch_click(10., y), "unexpected activation at {y}");
-            assert!(e.take_navigation_request().is_none());
-        }
     }
 
     #[test]
