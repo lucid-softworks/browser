@@ -729,6 +729,44 @@ mod tests {
     }
 
     #[test]
+    fn async_category_route_replaces_loading_title_and_paints_thread_links() {
+        let mut e = load_rendered(
+            r#"<html lang="yue"><head><meta charset="utf-8"><title>載入中...</title>
+            <style>body{margin:0}nav{height:48px}main{width:384px}a{display:block;height:72px}</style>
+            </head><body><nav></nav><main></main><script>
+              history.replaceState(null, '', '/category/1');
+              fetch('data:application/json,%5B17,23%5D').then(r => r.json()).then(ids => {
+                requestAnimationFrame(() => {
+                  document.title = '吹水台 | Forum';
+                  document.querySelector('nav').textContent = '吹水台';
+                  const list = document.createDocumentFragment();
+                  for (const id of ids) {
+                    const link = document.createElement('a');
+                    link.href = '/thread/' + id + '/page/1';
+                    link.textContent = '討論 ' + id;
+                    list.appendChild(link);
+                  }
+                  document.querySelector('main').replaceChildren(list);
+                });
+              });
+            </script></body></html>"#,
+            "browser_category_route.html",
+            1280,
+            800,
+        );
+        for _ in 0..4 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("document.title"), "吹水台 | Forum");
+        assert_eq!(e.console_eval("location.pathname"), "/category/1");
+        assert_eq!(e.console_eval("document.links.length"), "2");
+        e.render();
+        for (y, path) in [(70., "/thread/17/page/1"), (142., "/thread/23/page/1")] {
+            assert!(e.link_at(40., y).is_some_and(|href| href.ends_with(path)));
+        }
+    }
+
+    #[test]
     fn title_inside_body_is_metadata_by_default() {
         let mut e = load_rendered(
             "<body><header><title>Page name</title></header><h1>Visible</h1></body>",
@@ -864,44 +902,6 @@ mod tests {
             immediate_refresh(&doc, base, base).as_deref(),
             Some("https://example.org/first")
         );
-    }
-
-    #[test]
-    fn async_category_route_replaces_loading_title_and_paints_thread_links() {
-        let mut e = load_rendered(
-            r#"<html lang="yue"><head><meta charset="utf-8"><title>載入中...</title>
-            <style>body{margin:0}nav{height:48px}main{width:384px}a{display:block;height:72px}</style>
-            </head><body><nav></nav><main></main><script>
-              history.replaceState(null, '', '/category/1');
-              fetch('data:application/json,%5B17,23%5D').then(r => r.json()).then(ids => {
-                requestAnimationFrame(() => {
-                  document.title = '吹水台 | Forum';
-                  document.querySelector('nav').textContent = '吹水台';
-                  const list = document.createDocumentFragment();
-                  for (const id of ids) {
-                    const link = document.createElement('a');
-                    link.href = '/thread/' + id + '/page/1';
-                    link.textContent = '討論 ' + id;
-                    list.appendChild(link);
-                  }
-                  document.querySelector('main').replaceChildren(list);
-                });
-              });
-            </script></body></html>"#,
-            "browser_category_route.html",
-            1280,
-            800,
-        );
-        for _ in 0..4 {
-            e.tick();
-        }
-        assert_eq!(e.console_eval("document.title"), "吹水台 | Forum");
-        assert_eq!(e.console_eval("location.pathname"), "/category/1");
-        assert_eq!(e.console_eval("document.links.length"), "2");
-        e.render();
-        for (y, path) in [(70., "/thread/17/page/1"), (142., "/thread/23/page/1")] {
-            assert!(e.link_at(40., y).is_some_and(|href| href.ends_with(path)));
-        }
     }
 
     #[test]
