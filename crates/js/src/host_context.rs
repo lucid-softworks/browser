@@ -213,6 +213,9 @@ pub(crate) fn add_active_highlight(node: usize, name: String) {
 pub fn active_highlights() -> Vec<(usize, String)> {
     with_data(|d| d.highlights.clone())
 }
+pub(crate) fn pending_scroll() -> Option<f32> {
+    with_data(|d| d.scroll)
+}
 pub fn take_pending_scroll() -> Option<f32> {
     with_data(|d| d.scroll.take())
 }
