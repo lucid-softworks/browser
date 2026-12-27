@@ -7089,6 +7089,38 @@ mod tests {
     }
 
     #[test]
+    fn sanitizer_config_is_canonical_private_and_reusable() {
+        let doc = html::parse(
+            r#"<p>old</p><script>
+          const el=document.querySelector("p"), s=new Sanitizer({elements:["b"],attributes:["title"]});
+          const copy=s.get();
+          console.log(s instanceof Sanitizer,copy.elements[0].namespace,copy.attributes[0].namespace,copy.dataAttributes);
+          copy.elements.length=0;
+          el.setHTML("<b title='ok'>yes</b><i>no</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          console.log(s.allowElement("i"),s.allowElement("i"),s.removeElement("b"));
+          el.setHTML("<b>no</b><i>yes</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          for(const cfg of [{elements:[],removeElements:[]},{attributes:["id",{name:"id",namespace:""}]}]){
+            try {new Sanitizer(cfg)}catch(e){console.log(e.name)}
+          }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true http://www.w3.org/1999/xhtml null true",
+                r#"<b title="ok">yes</b>"#,
+                "true false true",
+                "<i>yes</i>",
+                "TypeError",
+                "TypeError"
+            ]
+        );
+    }
+
+    #[test]
     fn sanitizer_set_html_filters_before_replacing_the_light_dom() {
         let doc = html::parse(
             r#"<article>old</article><script>
