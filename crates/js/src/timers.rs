@@ -23,6 +23,7 @@ fn loop_time(ctx: &mut Ctx, queue: &RefCell<Clock>) -> f64 {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    HostTask,
     Timeout,
     Interval,
     Frame,
@@ -130,6 +131,11 @@ fn roots(ctx: &Ctx) -> Value {
     ctx.realm_value_for_host(&ctx.global_this(), "browser.timerSlots")
         .expect("realm timer slots")
 }
+/// Queue a host task alongside timers, without exposing a cancellable timer.
+pub(super) fn queue_task(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
+    schedule(ctx, Kind::HostTask, &[callback]).map(|_| ())
+}
+
 fn schedule(ctx: &mut Ctx, kind: Kind, args: &[Value]) -> Result<Value, Value> {
     let mut callback = args.first().cloned().unwrap_or(Value::Undefined);
     let global = ctx.global_this();
@@ -185,7 +191,11 @@ fn clear(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(id) = args.first().and_then(Value::as_num_opt) {
         let queue = clock(ctx);
         let mut q = queue.borrow_mut();
-        if let Some(i) = q.tasks.iter().position(|task| task.id as f64 == id) {
+        if let Some(i) = q
+            .tasks
+            .iter()
+            .position(|task| task.kind != Kind::HostTask && task.id as f64 == id)
+        {
             let task = q.tasks.swap_remove(i);
             q.free.push(task.slot);
             drop(q);

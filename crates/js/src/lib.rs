@@ -1795,6 +1795,103 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_deactivates_after_listener_microtasks_and_yields_to_timers() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("checkpoints");
+            open.onupgradeneeded = () => open.result.createObjectStore("items");
+            open.onsuccess = () => {
+                const db = open.result;
+                const store = db.transaction("items").objectStore("items");
+                function probe(label, s) {
+                    try { s.get(1); console.log(label, "active"); }
+                    catch (e) { console.log(label, e.name); }
+                }
+                probe("creation", store);
+                Promise.resolve().then(() => queueMicrotask(() => probe("nested", store)));
+                let other, count = 0;
+                const request = store.get(1);
+                request.addEventListener("success", () => {
+                    other = db.transaction("items").objectStore("items");
+                    Promise.resolve().then(() => probe("promise", other));
+                });
+                request.addEventListener("success", () => {
+                    probe("own", store);
+                    probe("other", other);
+                    function spin() {
+                        if (++count < 4) store.get(1).onsuccess = spin;
+                    }
+                    spin();
+                    setTimeout(() => {
+                        console.log("timer", count);
+                        probe("timer", store);
+                    }, 0);
+                });
+            };
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            [
+                "creation active",
+                "nested active",
+                "promise active",
+                "own active",
+                "other TransactionInactiveError",
+                "timer 1",
+                "timer TransactionInactiveError"
+            ]
+        );
+    }
+
+    #[test]
+    fn indexeddb_aborted_upgrade_does_not_report_open_success() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("abort-upgrade");
+            open.onupgradeneeded = () => {
+                const tx = open.transaction;
+                tx.onabort = () => console.log("aborted");
+                tx.abort();
+            };
+            open.onsuccess = () => console.log("unexpected success");
+            open.onerror = () => console.log(open.error.name, open.transaction === null);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.console, ["aborted", "AbortError true"]);
+    }
+
+    #[test]
+    fn indexeddb_upgrade_waits_for_requests_but_deactivates_before_the_next_task() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const open = indexedDB.open("upgrade-checkpoint");
+            open.onupgradeneeded = () => {
+                const store = open.result.createObjectStore("items");
+                Promise.resolve().then(() => {
+                    store.put("value", 1).onsuccess = () => console.log("written");
+                });
+                setTimeout(() => {
+                    try { store.get(1); }
+                    catch (error) { console.log(error.name); }
+                }, 0);
+            };
+            open.onsuccess = () => console.log("opened", open.transaction === null);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            ["TransactionInactiveError", "written", "opened true"]
+        );
+    }
+
+    #[test]
     fn indexeddb_ranges_and_key_ordering() {
         let out = env_eval(
             "https://example.com/",

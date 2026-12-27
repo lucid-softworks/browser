@@ -483,7 +483,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_fetch_completion(ctx, completion);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -493,7 +493,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_ws_event(ctx, id, kind, &payload);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -504,7 +504,7 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
         }
         if let Ok((ran, pending)) = with_realm(scope, &realm, |ctx| {
             let ran = run_due_timers(ctx);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             (ran, host_state(ctx).in_flight.get())
         }) {
             did_work |= ran;
