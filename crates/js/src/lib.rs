@@ -11221,6 +11221,40 @@ mod tests {
     }
 
     #[test]
+    fn starting_a_worker_preserves_pending_page_microtasks() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const page = document.body;
+                let phase = 'creating';
+                (async () => {
+                    await 0;
+                    page.setAttribute('data-page', phase + ':' + typeof document);
+                })();
+                const src = "onmessage = e => postMessage(e.data + ':' + typeof document)";
+                const url = URL.createObjectURL(new Blob([src]));
+                const worker = new Worker(url);
+                URL.revokeObjectURL(url);
+                worker.onmessage = e => page.setAttribute('data-worker', e.data);
+                worker.postMessage('started');
+                phase = 'ready';
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-page").as_deref(),
+            Some("ready:object")
+        );
+        assert_eq!(
+            attr_of(&doc, body, "data-worker").as_deref(),
+            Some("started:undefined")
+        );
+    }
+
+    #[test]
     fn worker_object_urls_preserve_origin_until_revoked() {
         let (doc, body) = doc_with_body("");
         let (doc, out) = run_with_dom(
