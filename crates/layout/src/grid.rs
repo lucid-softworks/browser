@@ -433,16 +433,27 @@ pub(crate) fn layout_grid(
         &measured_h,
     );
 
+    // For an indefinite block size, percentages contribute as auto tracks to
+    // the intrinsic grid height. Resolve them once against that content box
+    // without feeding the result (including overflow) back into its height.
+    let total_h = container_h.unwrap_or_else(|| {
+        row_heights.iter().sum::<f32>() + cs.row_gap * used_rows.saturating_sub(1) as f32
+    });
+    if container_h.is_none() {
+        for (height, track) in row_heights.iter_mut().zip(&row_tmpl) {
+            if let style::TrackSize::Pct(percent) = track {
+                *height = total_h * percent / 100.;
+            }
+        }
+    }
     // Under normal alignment, auto tracks share any remaining block space.
-    if let Some(height) =
-        container_h.filter(|_| matches!(cs.align_content_css.as_str(), "normal" | "stretch"))
-    {
+    if matches!(cs.align_content_css.as_str(), "normal" | "stretch") {
         let auto = row_tmpl
             .iter()
             .filter(|t| matches!(t, style::TrackSize::Auto))
             .count();
         if auto > 0 {
-            let spare = (height
+            let spare = (total_h
                 - row_heights.iter().sum::<f32>()
                 - cs.row_gap * used_rows.saturating_sub(1) as f32)
                 .max(0.);
@@ -590,8 +601,6 @@ pub(crate) fn layout_grid(
         layout_flex_item_contents(child, ctx, styles, measurer);
     }
 
-    let total_h: f32 =
-        row_heights.iter().sum::<f32>() + cs.row_gap * (used_rows.saturating_sub(1) as f32);
     boxx.grid_geometry = Some(GridGeometry {
         tracks: [col_widths, row_heights],
         column_lines: match cs.direction {
@@ -605,7 +614,7 @@ pub(crate) fn layout_grid(
         direction: cs.direction,
     });
 
-    container_h.unwrap_or(total_h)
+    total_h
 }
 
 fn expand_auto_repeat_tracks(
