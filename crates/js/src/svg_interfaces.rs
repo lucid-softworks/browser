@@ -357,7 +357,6 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
     for (name, parent) in [
         ("DOMRect", "DOMRectReadOnly"),
         ("DOMPoint", "DOMPointReadOnly"),
-        ("DOMMatrix", "DOMMatrixReadOnly"),
         ("SVGRect", "DOMRect"),
         ("SVGPoint", "DOMPoint"),
         ("SVGMatrix", "DOMMatrix"),

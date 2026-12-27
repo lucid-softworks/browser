@@ -7595,6 +7595,29 @@ mod tests {
     }
 
     #[test]
+    fn dom_matrix_aliases_share_components_and_preserve_dimension() {
+        let mut e = load_rendered("<body></body>", "dom-matrix.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const m = new DOMMatrix();
+            const checks = [m.is2D, m.isIdentity, m.m11, m.m41, m.m42, m.m43, m.m44];
+            m.a = 2; m.m12 = -3; m.c = 4; m.m22 = 5; m.e = 6; m.m42 = 7;
+            checks.push(m.m11, m.b, m.m21, m.d, m.m41, m.f, m.isIdentity);
+            const r = new DOMMatrixReadOnly(m);
+            m.m43 = 5;
+            m.m43 = 0;
+            checks.push(m.is2D, r.is2D, Reflect.set(r,"a",1), r.a);
+            const css = new DOMMatrix("scale(2) translate(3px, 5px)");
+            checks.push(css.e,css.f,new CSSMatrixComponent(css).is2D);
+            checks.join('|')
+        "#
+            ),
+            "true|true|1|0|0|0|1|2|-3|4|5|6|7|false|false|true|false|2|6|10|true"
+        );
+    }
+
+    #[test]
     fn transform_translate_shifts_painted_pixels_right() {
         // The same box with and without translate(40px,0): the translated render has its colored
         // pixels shifted right by ~40px.

@@ -17,8 +17,6 @@ const DOM_INTERFACES: &[&str] = &[
     "DOMRectReadOnly",
     "DOMPoint",
     "DOMPointReadOnly",
-    "DOMMatrix",
-    "DOMMatrixReadOnly",
     "DOMQuad",
     "DOMException",
     "DOMParser",
@@ -97,6 +95,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     for &name in DOM_INTERFACES {
         classes.install(ctx, name, None, false)?;
     }
+    environment::matrix::install(ctx)?;
     // Canvas roundRect accepts DOMPoint instances as elliptical radii.
     let point = environment::constructor(ctx, "DOMPoint", 0, |ctx, obj, args| {
         for (i, key) in ["x", "y", "z", "w"].iter().enumerate() {

@@ -27,6 +27,7 @@ pub(super) mod input;
 pub(crate) mod lifecycle;
 pub(super) mod location;
 pub(super) mod locks;
+pub(super) mod matrix;
 pub(super) mod media;
 pub(super) mod mse;
 pub(crate) use media::time_ranges;
