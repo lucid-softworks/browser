@@ -287,19 +287,18 @@ pub(super) const PATH_METHODS: &[(&str, usize)] = &[
     ("bezierCurveTo", 6),
 ];
 pub(super) fn apply(ctx: &mut Ctx, data: &Shared, op: &str, args: &[Value]) -> Js {
-    let names = ["a", "b", "c", "d", "e", "f"];
     if op == "getTransform" {
         let m = data.borrow().state.m;
-        let fields = names.into_iter().zip(m.0.map(Num)).collect::<Vec<_>>();
-        return object(ctx, &fields);
+        return matrix::dictionary::canvas_matrix(ctx, m.0);
     }
     // Coerce arguments before borrowing state. valueOf can call this same context.
     let mut v = [0.; 7];
-    if op == "setTransform" && arg(args, 0).as_obj().is_some() {
-        for (i, key) in names.iter().enumerate() {
-            v[i] = number(ctx, &args[0], key)?;
-        }
+    if op == "setTransform" && args.len() <= 1 {
+        v[..6].copy_from_slice(&matrix::dictionary::affine(ctx, arg(args, 0))?);
     } else {
+        if op == "setTransform" && args.len() < 6 {
+            return Err(ctx.make_error("TypeError", "Expected a dictionary or six numbers"));
+        }
         let n = match op {
             "ellipse" => 7,
             "arc" => 5,
@@ -357,7 +356,11 @@ pub(super) fn apply(ctx: &mut Ctx, data: &Shared, op: &str, args: &[Value]) -> J
             state.m.append([c, s, -s, c, 0., 0.]);
         }
         "transform" => state.m.append([a, b, c, d, e, f]),
-        "setTransform" => state.m = Matrix([a, b, c, d, e, f]),
+        "setTransform" => {
+            if v.iter().all(|n| n.is_finite()) {
+                state.m = Matrix([a, b, c, d, e, f])
+            }
+        }
         "resetTransform" => state.m = Matrix::default(),
         "beginPath" => {
             path.lines.clear();
