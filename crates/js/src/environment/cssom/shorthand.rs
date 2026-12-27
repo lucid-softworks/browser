@@ -253,7 +253,11 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
                     _ => kind = Some(t),
                 }
             }
-            vec![pos, image, kind.unwrap_or("disc")]
+            return Some(vec![
+                pos.into(),
+                image.into(),
+                style::counter_style_name(kind.unwrap_or("disc")),
+            ]);
         }
         "white-space" => {
             let (mut collapse, mut wrap) = ("collapse", "wrap");
