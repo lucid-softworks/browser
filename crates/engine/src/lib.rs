@@ -5053,6 +5053,8 @@ mod tests {
             const circle=svg("circle"), cx=circle.cx;
             circle.setAttribute("cx","8px");
             console.log(cx.baseVal.value,cx.animVal.valueAsString);
+            circle.setAttribute("cx","8%\u00a0");
+            console.log(cx.baseVal.value);
             circle.setAttribute("cx","foobar");
             console.log(cx.baseVal.value,cx.animVal.valueAsString,circle.getAttribute("cx"));
             const blur=svg("feGaussianBlur"),width=blur.width;
@@ -5065,7 +5067,10 @@ mod tests {
         </script>"#,
         );
         let (_, logs) = run_scripts(doc, "https://example.org/");
-        assert_eq!(logs, ["8 8px", "0 0 foobar", "42", "100% 2 100", "100% 0%"]);
+        assert_eq!(
+            logs,
+            ["8 8px", "0", "0 0 foobar", "42", "100% 2 100", "100% 0%"]
+        );
     }
 
     #[test]

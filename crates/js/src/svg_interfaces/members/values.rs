@@ -282,7 +282,7 @@ fn read(ctx: &mut Ctx, obj: &Value, field: &str, is_angle: bool) -> Js {
         // exposes the property's initial length, including its unit, instead.
         let raw = s.raw.trim_ascii();
         let (v, n, u, suffix) = geometry::length(raw);
-        if u != 0 && number_token(&raw[..raw.len() - suffix.len()]).is_some() {
+        if u != 0 && raw.strip_suffix(suffix).and_then(number_token).is_some() {
             (v, n, u as usize, raw.to_owned())
         } else {
             let fallback = match ctx.member_get(obj, "__default")? {
