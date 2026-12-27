@@ -4,9 +4,19 @@ use super::*;
 
 pub(crate) fn owner(ctx: &mut Ctx, el: &Value) -> Js {
     let name = attr(ctx, el, "form")?;
-    if name.boolean_value(ctx) {
-        let doc = global(ctx, "document")?;
-        return invoke(ctx, &doc, "getElementById", &[name]);
+    // Connected controls resolve the first matching ID in their own tree.
+    // An explicit but empty, missing or shadowed ID suppresses ancestor fallback.
+    if matches!(name, Value::Str(_)) && flag(ctx, el, "isConnected")? {
+        if !name.boolean_value(ctx) {
+            return Ok(Null);
+        }
+        let root = invoke(ctx, el, "getRootNode", &[])?;
+        let found = invoke(ctx, &root, "getElementById", &[name])?;
+        return Ok(if tag(ctx, &found) == "form" {
+            found
+        } else {
+            Null
+        });
     }
     let mut current = ctx.member_get(el, "parentNode")?;
     while current.boolean_value(ctx) {
@@ -127,6 +137,20 @@ pub(crate) fn submit(ctx: &mut Ctx, form: &Value, submitter: &Value, fire: bool)
     ctx.member_set(&loc, "href", href)
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    // Share the live association with submission and constraint validation.
+    for kind in [
+        "HTMLButtonElement",
+        "HTMLFieldSetElement",
+        "HTMLInputElement",
+        "HTMLObjectElement",
+        "HTMLOutputElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+    ] {
+        let proto = prototype(ctx, kind)?;
+        let get = ctx.new_native_fn("get form", 0, Rc::new(|ctx, el, _| owner(ctx, &el)));
+        ctx.define_accessor_value(&proto, "form", Some(get), None, true);
+    }
     let form = global(ctx, "HTMLFormElement")?;
     let proto = ctx.member_get(&form, "prototype")?;
     for op in ["submit", "requestSubmit"] {

@@ -2625,6 +2625,37 @@ mod tests {
     }
 
     #[test]
+    fn form_owner_tracks_explicit_ids_and_parser_inserted_controls() {
+        let mut e = load_rendered(
+            r#"<body><form id=one></form><form id=two>
+            <input id=inside><input id=external form=one></form>"#,
+            "form-owner.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const first=document.getElementById('one'),second=document.getElementById('two'),
+                  local=document.getElementById('inside'),other=document.getElementById('external');
+            const checks=[local.form===second,other.form===first];
+            first.appendChild(local);checks.push(local.form===first);
+            const shadow=document.createElement('span');shadow.id='one';
+            first.parentNode.insertBefore(shadow,first);checks.push(other.form===null);
+            shadow.remove();checks.push(other.form===first);
+            first.id='changed';checks.push(other.form===null);
+            other.setAttribute('form','');checks.push(other.form===null);
+            other.removeAttribute('form');checks.push(other.form===second);
+            second.remove();other.setAttribute('form','changed');checks.push(other.form===second);
+            document.body.appendChild(second);checks.push(other.form===first);
+            checks.join()
+        "#
+            ),
+            "true,true,true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
     fn form_prototype_methods_support_borrowed_calls_and_cancellation() {
         let mut e = load_rendered(
             r#"<body><form id="f" action="https://example.org/find"><input id="q" name="q" value="saturn"><button id="go">Find</button></form>
