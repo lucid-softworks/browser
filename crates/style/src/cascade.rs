@@ -1332,6 +1332,7 @@ pub(crate) fn compute_element_style<'a>(
         "background-color",
         "contain-intrinsic-size",
         "contain-intrinsic-width",
+        "scale",
         "contain-intrinsic-height",
         "contain-intrinsic-inline-size",
         "contain-intrinsic-block-size",

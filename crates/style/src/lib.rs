@@ -17,6 +17,7 @@ mod declaration;
 mod gradient;
 pub use gradient::serialize_gradient;
 mod lengths;
+pub mod math;
 mod parse_props;
 mod position_area;
 pub use position_area::position_area;

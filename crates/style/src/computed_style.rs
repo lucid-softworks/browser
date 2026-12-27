@@ -688,6 +688,7 @@ impl ComputedStyle {
                 self.bottom.map(px).unwrap_or_else(|| "auto".to_string()),
                 self.left.map(px).unwrap_or_else(|| "auto".to_string()),
             ),
+            "scale" => "none".into(),
             "z-index" => self.z_index.map(|z| z.to_string()).unwrap_or_else(|| "auto".to_string()),
 
             // --- margin ---

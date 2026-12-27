@@ -1,8 +1,38 @@
 //! Dimension checking and evaluation of CSS arithmetic. Percentages remain
 //! separate until layout supplies the percentage basis.
-use super::syntax::numeric;
+pub fn numeric(s: &str) -> Option<(f64, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = usize::from(s.starts_with(['+', '-']));
+    let start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if i == start {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    Some((s[..i].parse().ok()?, &s[i..]))
+}
+
 #[derive(Default, Clone, Copy)]
-pub(crate) struct Metrics {
+pub struct Metrics {
     pub fs: f64,
     pub rfs: f64,
     pub vw: f64,
@@ -31,17 +61,19 @@ impl Metrics {
         })
     }
 }
-pub(super) fn unit(s: &str) -> bool {
+pub fn unit(s: &str) -> bool {
     Metrics::default().scale(s).is_some()
 }
 #[derive(Clone, Copy)]
 enum Quantity {
     Scalar(f64),
+    Angle(f64),
     Length(f64, f64),
 }
 impl Quantity {
     fn scale(self, n: f64) -> Self {
         match self {
+            Self::Angle(x) => Self::Angle(x * n),
             Self::Scalar(x) => Self::Scalar(x * n),
             Self::Length(x, p) => Self::Length(x * n, p * n),
         }
@@ -53,6 +85,8 @@ impl Quantity {
             (a, b'/', Scalar(n)) => Some(a.scale(1. / n)),
             (Scalar(a), b'+', Scalar(b)) => Some(Scalar(a + b)),
             (Scalar(a), b'-', Scalar(b)) => Some(Scalar(a - b)),
+            (Angle(a), b'+', Angle(b)) => Some(Angle(a + b)),
+            (Angle(a), b'-', Angle(b)) => Some(Angle(a - b)),
             (Length(x, p), b'+', Length(y, q)) => Some(Length(x + y, p + q)),
             (Length(x, p), b'-', Length(y, q)) => Some(Length(x - y, p - q)),
             _ => None,
@@ -74,6 +108,33 @@ impl Parser<'_> {
             let n = self.expr(0, depth + 1)?;
             self.rest = self.rest.trim_start().strip_prefix(')')?;
             n
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(name, _)| matches!(*name, "sin" | "cos" | "tan"))
+        {
+            self.rest = inner;
+            let (Quantity::Scalar(radians) | Quantity::Angle(radians)) = self.expr(0, depth + 1)?
+            else {
+                return None;
+            };
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            Quantity::Scalar(match name {
+                "sin" => radians.sin(),
+                "cos" => radians.cos(),
+                _ => radians.tan(),
+            })
+        } else if let Some((v, rest)) = [
+            ("infinity", f64::INFINITY),
+            ("-infinity", f64::NEG_INFINITY),
+            ("nan", f64::NAN),
+            ("pi", std::f64::consts::PI),
+            ("e", std::f64::consts::E),
+        ]
+        .into_iter()
+        .find_map(|(k, v)| s.strip_prefix(k).map(|rest| (v, rest)))
+        {
+            self.rest = rest;
+            Quantity::Scalar(v)
         } else {
             let (n, tail) = numeric(s)?;
             let unit_len = tail
@@ -84,6 +145,10 @@ impl Parser<'_> {
             self.rest = rest;
             match unit {
                 "" => Quantity::Scalar(n),
+                "deg" => Quantity::Angle(n.to_radians()),
+                "rad" => Quantity::Angle(n),
+                "turn" => Quantity::Angle(n * std::f64::consts::TAU),
+                "grad" => Quantity::Angle((n * 0.9).to_radians()),
                 "%" => Quantity::Length(0., n),
                 _ => Quantity::Length(n * self.metrics.scale(unit)?, 0.),
             }
@@ -114,6 +179,14 @@ fn parse(s: &str, metrics: Metrics) -> Option<Quantity> {
     parser.rest.trim().is_empty().then_some(q)
 }
 fn fmt(n: f64) -> String {
+    if n.is_infinite() {
+        return if n.is_sign_positive() {
+            "infinity"
+        } else {
+            "-infinity"
+        }
+        .into();
+    }
     let v = (n * 1e6).round() / 1e6;
     if v == 0. {
         "0".into()
@@ -121,11 +194,20 @@ fn fmt(n: f64) -> String {
         v.to_string()
     }
 }
-pub(super) fn valid(s: &str) -> bool {
-    parse(s, Metrics::default()).is_some()
+pub fn valid(s: &str) -> bool {
+    matches!(
+        parse(s, Metrics::default()),
+        Some(Quantity::Scalar(_) | Quantity::Length(_, _))
+    )
 }
-pub(super) fn fold(s: &str) -> Option<String> {
-    if !super::syntax::function(s, "calc") {
+pub fn fold(s: &str) -> Option<String> {
+    if !s.split_once('(').is_some_and(|(name, _)| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "calc" | "sin" | "cos" | "tan"
+        )
+    }) || !s.ends_with(')')
+    {
         return None;
     }
     match parse(s, Metrics::default())? {
@@ -133,8 +215,19 @@ pub(super) fn fold(s: &str) -> Option<String> {
         _ => None,
     }
 }
-pub(crate) fn compute(s: &str, metrics: Metrics) -> Option<String> {
+pub(crate) fn computed_number(s: &str) -> Option<String> {
+    let Quantity::Scalar(n) = parse(s, Metrics::default())? else {
+        return None;
+    };
+    Some(fmt(if n.is_nan() {
+        0.
+    } else {
+        n.clamp(f32::MIN as f64, f32::MAX as f64)
+    }))
+}
+pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
     let (x, p) = match parse(s, metrics)? {
+        Quantity::Angle(_) => return None,
         Quantity::Scalar(n) => (n, 0.),
         Quantity::Length(x, p) => (x, p),
     };
