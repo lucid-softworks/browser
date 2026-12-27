@@ -2998,6 +2998,19 @@ mod tests {
     }
 
     #[test]
+    fn first_letter_cascades_without_generated_content() {
+        let doc = html::parse("<div id=lead>“Test”</div>");
+        let sheet = css::parse("div { color: blue; --accent: green } #lead:first-letter { color: var(--accent) } div::first-letter { color: red; font-size: 36px }");
+        let map = cascade(&doc, &[sheet]);
+        let div = &map[&elem(&doc, |e| e.tag == "div")];
+        let letter = div.first_letter.as_ref().unwrap();
+        assert_eq!(letter.color, (0, 128, 0));
+        assert_eq!(letter.font_size, 36.);
+        assert_eq!(div.color, (0, 0, 255));
+        assert!(letter.content.is_none());
+    }
+
+    #[test]
     fn pseudo_element_before_generates_content() {
         let sheet = css::parse(r#".x::before { content: "→" } p { color: blue }"#);
         let doc = html::parse(r#"<html><body><div class="x">hi</div></body></html>"#);

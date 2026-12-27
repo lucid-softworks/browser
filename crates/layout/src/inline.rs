@@ -340,12 +340,9 @@ pub(crate) fn layout_inline_children(
             TextAlignLocal::Right => start + indent + (line_avail - line.width).max(0.0),
         };
 
-        // Words on this line: emit a `Text` box per contiguous run of words sharing the same
-        // DOM node, so painted text can be traced back to its element (e.g. an `<a>`). Each run's
-        // box is positioned at the run's starting x offset within the line (the offset of its
-        // first word, which already accounts for inter-word/inter-run spacing). Visual output is
-        // unchanged: the same words at the same positions, only split where the source node
-        // changes. Atomic boxes are repositioned at their offset as before.
+        // Keep the source node for hit testing and split runs when a pseudo-element
+        // changes the paint style within one text node. The first word's offset
+        // already includes any preceding space.
         //
         // A "run" accumulates the words' joined text, the run's start x offset (line-relative),
         // its node, the paint style of its first word, and the font size to measure at.
@@ -401,8 +398,9 @@ pub(crate) fn layout_inline_children(
                     ..
                 } => {
                     match &mut run {
-                        // Continue the current run only if the node matches.
-                        Some(r) if r.node == *node => r.words.push((text.clone(), *leads_space)),
+                        Some(r) if r.node == *node && r.style == *style => {
+                            r.words.push((text.clone(), *leads_space))
+                        }
                         _ => {
                             flush(&mut run, &mut new_children);
                             run = Some(Run {

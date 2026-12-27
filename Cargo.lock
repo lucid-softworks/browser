@@ -2248,6 +2248,7 @@ name = "layout"
 version = "0.1.9"
 dependencies = [
  "dom",
+ "icu_properties",
  "stacker",
  "style",
  "unicode-segmentation",

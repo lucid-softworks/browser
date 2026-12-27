@@ -141,6 +141,7 @@ impl Default for ComputedStyle {
             mask_gradient: None,
             content: None,
             placeholder_color: None,
+            first_letter: None,
             before: None,
             after: None,
             color_scheme: ColorScheme::Normal,

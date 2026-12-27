@@ -627,6 +627,8 @@ pub struct ComputedStyle {
     pub content: Option<String>,
     /// Foreground of the placeholder, independent of the field value.
     pub placeholder_color: Option<Rgba>,
+    /// Style for the first typographic letter, applied when building inline runs.
+    pub first_letter: Option<Box<ComputedStyle>>,
     /// Computed style of the `::before` pseudo-element, set only when a matching `::before` rule
     /// supplied a `content`. Boxed to keep `ComputedStyle` small. Inherits from this element.
     pub before: Option<Box<ComputedStyle>>,

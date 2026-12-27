@@ -348,6 +348,9 @@ pub(crate) fn apply_forced_colors(
             }
             s.visited_link = this_visited;
             // ::before / ::after generated boxes are forced too (a pseudo with `content` is text).
+            if let Some(letter) = s.first_letter.as_mut() {
+                force_style_colors(letter, (0, 0, 0), true, true);
+            }
             if let Some(b) = s.before.as_mut() {
                 let txt = b.content.is_some();
                 force_style_colors(b, (0, 0, 0), txt, true);
@@ -1295,6 +1298,7 @@ pub(crate) fn compute_element_style<'a>(
         // `content` only applies to generated pseudo-elements; ordinary elements never carry one.
         content: None,
         placeholder_color: None,
+        first_letter: None,
         before: None,
         after: None,
         // `color-scheme` inherits (initial `Normal`).
@@ -1370,47 +1374,34 @@ pub(crate) fn compute_element_style<'a>(
     // specificity.
     let mut best_by_order: HashMap<usize, (u8, u32, &[(String, String)], Option<&'a str>)> =
         HashMap::new();
-    // Matching `::before`/`::after` rules, kept separately so they cascade onto the pseudo style
-    // rather than the element itself. Each is (origin, specificity, order, decls, base).
+    // Pseudo-element declarations cascade independently of their originating element.
     let mut before_matches: Vec<(u8, u32, usize, &'a [(String, String)], Option<&'a str>)> =
         Vec::new();
     let mut after_matches: Vec<(u8, u32, usize, &'a [(String, String)], Option<&'a str>)> =
         Vec::new();
     let mut placeholder_matches = Vec::new();
+    let mut first_letter_matches = Vec::new();
     ancestors.include(el);
     let mut consider = |entry: &Entry<'a>| {
-        // The compound must match the originating element either way; the pseudo just routes the
-        // declarations to the element's ::before/::after style.
+        // The compound must match the originating element for every pseudo-element.
         if !ancestors.allows(&entry.required) || !index.matches(doc, node_id, entry) {
             return;
         }
+        let rule = (
+            entry.origin,
+            entry.compiled.specificity,
+            entry.order,
+            entry.decls,
+            entry.base,
+        );
         match &entry.compiled.pseudo_element {
-            Some(PseudoElement::Before) => {
-                before_matches.push((
-                    entry.origin,
-                    entry.compiled.specificity,
-                    entry.order,
-                    entry.decls,
-                    entry.base,
-                ));
-            }
-            Some(PseudoElement::After) => {
-                after_matches.push((
-                    entry.origin,
-                    entry.compiled.specificity,
-                    entry.order,
-                    entry.decls,
-                    entry.base,
-                ));
-            }
+            Some(PseudoElement::Before) => before_matches.push(rule),
+            Some(PseudoElement::After) => after_matches.push(rule),
             Some(PseudoElement::Other(key)) if key == "placeholder" => {
-                placeholder_matches.push((
-                    entry.origin,
-                    entry.compiled.specificity,
-                    entry.order,
-                    entry.decls,
-                    entry.base,
-                ));
+                placeholder_matches.push(rule)
+            }
+            Some(PseudoElement::Other(key)) if key == "first-letter" => {
+                first_letter_matches.push(rule)
             }
             // Other pseudo-elements (`::marker`, `::highlight(x)`, …) don't generate layout boxes
             // here and don't apply to the originating element; they're resolved on demand by
@@ -1774,9 +1765,7 @@ pub(crate) fn compute_element_style<'a>(
         Display::Block | Display::Flex | Display::Grid | Display::None
     );
 
-    // Cascade ::before / ::after styles. Each inherits from this element's computed style, then
-    // applies its own matching rules. A pseudo-element only generates a box when its `content`
-    // resolves to Some, so we keep the result only in that case.
+    // Resolve pseudo styles after computing their inherited values.
     if matches!(el.tag.as_str(), "input" | "textarea") && el.attrs.contains_key("placeholder") {
         // Resolve only the placeholder foreground. Normal text colors
         // discard alpha, but translucent hints must blend with the field.
@@ -1792,8 +1781,14 @@ pub(crate) fn compute_element_style<'a>(
             }
         }
     }
-    style.before = cascade_pseudo(&style, el, &before_matches, &vars);
-    style.after = cascade_pseudo(&style, el, &after_matches, &vars);
+    style.before = cascade_pseudo(&style, Some(el), &before_matches, &vars);
+    style.after = cascade_pseudo(&style, Some(el), &after_matches, &vars);
+    if matches!(
+        style.display,
+        Display::Block | Display::InlineBlock | Display::TableCell
+    ) {
+        style.first_letter = cascade_pseudo(&style, None, &first_letter_matches, &vars);
+    }
 
     // Expose the resolved custom-property environment for CSSOM reads. Custom props inherit, so
     // this includes ancestor-declared vars (the *computed* value, per spec).
@@ -1802,14 +1797,11 @@ pub(crate) fn compute_element_style<'a>(
     (style, vars)
 }
 
-/// Cascade a `::before`/`::after` pseudo-element's style from its originating element's computed
-/// style (the inheritance source) plus the `matches` (origin, specificity, order, decls) rules
-/// whose compound matched. Returns the boxed pseudo style only when `content` resolved to Some
-/// (a pseudo with no `content` generates no box, per spec). `vars` is the element's custom-property
-/// environment (pseudo-elements inherit it).
-pub(crate) fn cascade_pseudo(
+/// Cascade a pseudo-element against its originating style. Only generated boxes
+/// (`::before` and `::after`) require a content value and an element for attr().
+fn cascade_pseudo(
     element_style: &ComputedStyle,
-    el: &dom::ElementData,
+    generated: Option<&dom::ElementData>,
     matches: &[(u8, u32, usize, &[(String, String)], Option<&str>)],
     vars: &HashMap<String, String>,
 ) -> Option<Box<ComputedStyle>> {
@@ -1859,6 +1851,7 @@ pub(crate) fn cascade_pseudo(
     ps.display = Display::Inline; // generated content is inline by default
     ps.display_block = false;
     ps.content = None;
+    ps.first_letter = None;
     ps.before = None;
     ps.after = None;
 
@@ -1887,10 +1880,12 @@ pub(crate) fn cascade_pseudo(
         }
     }
 
-    // No `content` (or `content: none`) → no generated box.
-    let content = ps.content.take()?;
-    // Resolve `attr(name)` now that we have the element.
-    ps.content = Some(resolve_content_attr(&content, el));
+    if let Some(el) = generated {
+        let content = ps.content.take()?;
+        ps.content = Some(resolve_content_attr(&content, el));
+    } else {
+        ps.content = None;
+    }
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
     ps.display_block = matches!(
@@ -2011,6 +2006,7 @@ pub fn compute_pseudo_style(
     ps.display_block = false;
     ps.display_none = false;
     ps.content = None;
+    ps.first_letter = None;
     ps.before = None;
     ps.after = None;
 
