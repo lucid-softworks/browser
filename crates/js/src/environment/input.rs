@@ -73,6 +73,11 @@ pub(crate) fn selection(ctx: &mut Ctx, el: &Value) -> Js<()> {
             hidden(ctx, el, key, Null)?;
         }
     }
+    // A type change can remove focusability. Leave focus and selection
+    // events alone when switching between focusable input states.
+    if &*ty == "hidden" {
+        focus::blur(ctx, el)?;
+    }
     Ok(())
 }
 

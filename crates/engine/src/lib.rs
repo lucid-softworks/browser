@@ -335,6 +335,30 @@ mod tests {
     }
 
     #[test]
+    fn matrix_stringifier_uses_internal_components_and_rejects_nonfinite_values() {
+        let doc = html::parse(
+            r#"<script>
+          console.log(String(new DOMMatrix()));
+          const m=new DOMMatrixReadOnly([1,-0,0,1,2,3]);
+          Object.defineProperty(m,"m41",{get(){throw Error("unexpected getter")}});
+          console.log(String(m));
+          console.log(String(WebKitCSSMatrix.fromMatrix({m13:4,m43:7})));
+          try {String(new DOMMatrix([1,0,0,1,Infinity,0]))} catch(e){console.log(e.name)}
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "matrix(1, 0, 0, 1, 0, 0)",
+                "matrix(1, 0, 0, 1, 2, 3)",
+                "matrix3d(1, 0, 4, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 7, 1)",
+                "InvalidStateError"
+            ]
+        );
+    }
+
+    #[test]
     fn matrix_dictionary_validation_precedes_canvas_mutation() {
         let doc = html::parse(
             r#"<canvas width=10 height=10></canvas><script>
@@ -1038,6 +1062,36 @@ mod tests {
             r.deleteRule(0);out.push(r.cssText,rules[1].start===null,rules[1].end===null);
             return out.join('|');
         })()"#),"2|true|.a|> .b|true|@scope (.a) to (> .b) {\n  p { color: red; }\n}|@scope (.a) to (> .b) {\n}|true|true");
+    }
+
+    #[test]
+    fn registered_property_multipliers_validate_before_reserving_a_name() {
+        let doc = html::parse(
+            r#"<script>
+          function register(name,syntax,initialValue) {
+            try{CSS.registerProperty({name,syntax,initialValue,inherits:false});console.log("ok")}
+            catch(e){console.log(e.name)}
+          }
+          register("--paint","<color>#","yellow blue");
+          register("--paint","<color>#","yellow, rgb(1,2,3)");
+          register("--paint","<color>#","red");
+          register("--sizes","<length>+","1px, 2px");
+          register("--sizes","<length>+","1px calc(2px + 3px)");
+          register("--mix","<integer>+ | <length>+","1 2px");
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "SyntaxError",
+                "ok",
+                "InvalidModificationError",
+                "SyntaxError",
+                "ok",
+                "SyntaxError"
+            ]
+        );
     }
 
     #[test]
@@ -2876,6 +2930,38 @@ mod tests {
     }
 
     #[test]
+    fn input_type_change_only_blurs_when_focusability_is_lost() {
+        let mut e = load_rendered(
+            r#"<body><input type=button id=field>"#,
+            "input-type-focus.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const field=document.querySelector('input'), events=[];
+            field.onfocus=()=>events.push('focus');
+            field.onblur=()=>events.push('blur');
+            field.focus();
+            if(document.activeElement!==field) return 'button';
+            field.type='text';
+            if(document.activeElement!==field || !field.matches(':focus-visible'))return 'text';
+            field.type='HIDDEN';
+            if(document.activeElement!==document.body || field.matches(':focus'))return 'hidden';
+            field.focus();
+            field.type='button';
+            if(document.activeElement===field)return 'refocus';
+            field.focus();
+            field.setAttribute('type','hidden');
+            return events.join(',');
+        })()"#
+            ),
+            "focus,blur,focus,blur"
+        );
+    }
+
+    #[test]
     fn script_focus_reveals_controls_and_routes_keyboard_input() {
         let mut e = load_rendered(
             r#"<body>
@@ -4256,6 +4342,39 @@ mod tests {
         let fb = e.framebuffer().unwrap();
         let i = (y as u32 * fb.stride) as usize + (x as usize) * 4;
         (fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2])
+    }
+
+    #[test]
+    fn media_muted_follows_the_default_until_assigned() {
+        let doc = html::parse(
+            r#"<audio></audio><video muted></video><script>
+        for (const el of document.querySelectorAll('audio,video')) {
+            console.log(el.muted, el.defaultMuted);
+            el.defaultMuted = !el.defaultMuted;
+            console.log(el.muted, el.hasAttribute('muted'));
+            el.muted = el.muted;
+            el.defaultMuted = !el.defaultMuted;
+            el.load();
+            console.log(el.muted, el.defaultMuted);
+            el.muted = !el.muted;
+            console.log(el.muted, el.defaultMuted);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "false false",
+                "true true",
+                "true false",
+                "false false",
+                "true true",
+                "false false",
+                "false true",
+                "true true"
+            ]
+        );
     }
 
     #[test]
@@ -6608,6 +6727,29 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_item_resolves_typed_data_in_secure_contexts() {
+        let doc = html::parse(
+            r#"<script>
+            const item = new ClipboardItem({'text/plain': Promise.resolve('hello'), 'web image/png': new Blob(['png'])});
+            console.log(item.types.join(','), Object.isFrozen(item.types), ClipboardItem.supports('web image/png'));
+            Promise.all([item.getType('text/plain').then(b=>b.text()), item.getType('text/html').catch(e=>e.name),
+                item.getType('invalid').catch(e=>e.name)]).then(values=>console.log(values.join(',')));
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(
+            console,
+            [
+                "text/plain,web image/png true true",
+                "hello,NotFoundError,TypeError"
+            ]
+        );
+        let doc = html::parse("<script>console.log(typeof ClipboardItem)</script>");
+        let (_, console) = run_scripts(doc, "http://example.com/");
+        assert_eq!(console, ["undefined"]);
+    }
+
+    #[test]
     fn body_onload_attribute_fires_on_window_load() {
         // `<body onload="...">` is a Window-reflecting body event handler: it sets window.onload and
         // must run when the `load` event fires — even if no script ever touches `document.body`. This
@@ -7536,6 +7678,36 @@ mod tests {
                 "true true",
                 "false",
                 "close ok"
+            ]
+        );
+    }
+
+    #[test]
+    fn popover_toggle_events_preserve_states_and_invokers() {
+        let doc = html::parse(
+            r#"<button popovertarget=panel>Open</button><div popover id=panel></div>
+        <script>
+            const button=document.querySelector('button'), panel=document.querySelector('div');
+            for (const type of ['beforetoggle','toggle']) panel.addEventListener(type,e=>{
+                console.log(e instanceof ToggleEvent,e.type,e.oldState,e.newState,e.source===button,e.cancelable);
+            });
+            button.click();
+            panel.togglePopover({force:false,source:button});
+            panel.addEventListener('beforetoggle',e=>e.preventDefault(),{once:true});
+            panel.showPopover();
+            console.log(panel.matches(':popover-open'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true beforetoggle closed open true true",
+                "true toggle closed open true false",
+                "true beforetoggle open closed true false",
+                "true toggle open closed true false",
+                "true beforetoggle closed open false true",
+                "false"
             ]
         );
     }

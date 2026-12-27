@@ -20,6 +20,11 @@ const CLASSES: &[Class] = &[
     ("Event", "", &[]),
     ("CustomEvent", "Event", &[("detail", Nil)]),
     (
+        "ToggleEvent",
+        "Event",
+        &[("newState", Empty), ("oldState", Empty), ("source", Nil)],
+    ),
+    (
         "CommandEvent",
         "Event",
         &[("command", Empty), ("source", Nil)],
@@ -256,6 +261,17 @@ pub(super) fn members(ctx: &mut Ctx, obj: &Value, name: &str, init: &Value, bag:
                 Array => ctx.make_array(vec![]),
             };
         }
+        if name == "ToggleEvent" {
+            if key == "source" {
+                if !matches!(v, Null) {
+                    aria::receiver(ctx, &v)?;
+                }
+            } else {
+                v = Value::str(ctx.coerce_string(&v)?);
+            }
+            ctx.member_set(bag, key, v)?;
+            continue;
+        }
         if matches!(key, "view" | "relatedTarget") && !matches!(v, Null) && v.as_obj().is_none() {
             return Err(ctx.make_error("TypeError", "Event target must be an object or null"));
         }
@@ -429,6 +445,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 "returnValue",
                 "cancelBubble",
             ],
+            "ToggleEvent" => &["oldState", "newState", "source"],
             "MouseEvent" => &["pageX", "pageY", "offsetX", "offsetY", "x", "y"],
             "CookieChangeEvent" | "ExtendableCookieChangeEvent" => &["changed", "deleted"],
             _ => &[],
