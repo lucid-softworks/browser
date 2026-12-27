@@ -82,6 +82,7 @@ fn html_interface(tag: &str) -> &'static str {
         "option" => "HTMLOptionElement",
         "textarea" => "HTMLTextAreaElement",
         "form" => "HTMLFormElement",
+        "fieldset" => "HTMLFieldSetElement",
         "label" => "HTMLLabelElement",
         "output" => "HTMLOutputElement",
         "ul" => "HTMLUListElement",

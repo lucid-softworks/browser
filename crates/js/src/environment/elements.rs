@@ -5,6 +5,7 @@ pub(crate) mod controls;
 mod internals;
 mod partial;
 mod references;
+mod validation;
 fn computed(ctx: &mut Ctx, obj: &Value, k: &str) -> Js {
     let id = ctx.member_get(obj, "__node")?;
     call(
@@ -348,5 +349,6 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         hidden(ctx, &media, name, value)?;
     }
     references::install(ctx)?;
+    validation::install(ctx)?;
     partial::install(ctx)
 }

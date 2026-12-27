@@ -42,13 +42,17 @@ fn get(ctx: &mut Ctx, obj: Value, _: &[Value]) -> Js {
     {
         return Ok(list);
     }
-    let bag = ctx.new_object_with_proto(&Null);
     let empty = ctx.make_array(vec![]);
-    ctx.member_set(&bag, "files", Bool(true))?;
-    ctx.member_set(&bag, "items", empty)?;
-    let list = proxy(ctx, "FileList", bag)?;
+    let list = file_list(ctx, empty)?;
     store(ctx, id, &list);
     Ok(list)
+}
+
+pub(crate) fn file_list(ctx: &mut Ctx, files: Value) -> Js {
+    let bag = ctx.new_object_with_proto(&Null);
+    ctx.member_set(&bag, "files", Bool(true))?;
+    ctx.member_set(&bag, "items", files)?;
+    proxy(ctx, "FileList", bag)
 }
 
 fn set(ctx: &mut Ctx, obj: Value, args: &[Value]) -> Js {
