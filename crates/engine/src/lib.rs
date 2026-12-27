@@ -6206,6 +6206,36 @@ mod tests {
     }
 
     #[test]
+    fn xml_outer_html_preserves_namespaces_and_html_void_syntax() {
+        let doc = html::parse(
+            r#"<script>
+            const doc=document.implementation.createDocument(null,"");
+            const html="http://www.w3.org/1999/xhtml";
+            const anchor=doc.createElementNS(html,"a");
+            console.log(anchor.outerHTML);
+            anchor.appendChild(doc.createElementNS(html,"br"));
+            const child=doc.createElementNS("urn:example","x:child");
+            child.appendChild(doc.createElementNS(null,"item"));
+            anchor.appendChild(child);
+            console.log(anchor.outerHTML);
+            const root=new DOMParser().parseFromString(anchor.outerHTML,"application/xml").documentElement;
+            console.log(root.namespaceURI,root.lastChild.namespaceURI,root.lastChild.prefix,root.lastChild.firstChild.namespaceURI);
+            console.log(document.createElement('br').outerHTML);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                r#"<a xmlns="http://www.w3.org/1999/xhtml"></a>"#,
+                r#"<a xmlns="http://www.w3.org/1999/xhtml"><br /><x:child xmlns:x="urn:example"><item xmlns=""/></x:child></a>"#,
+                "http://www.w3.org/1999/xhtml urn:example x null",
+                "<br>"
+            ]
+        );
+    }
+
+    #[test]
     fn xml_mixed_text_and_cdata_preserve_style_and_script_order() {
         let doc = html::xml::parse_xml(
             r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>

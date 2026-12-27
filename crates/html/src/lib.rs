@@ -199,7 +199,8 @@ const METADATA_ELEMENTS: &[&str] = &[
     "title",
 ];
 
-fn is_void(tag: &str) -> bool {
+/// Whether an HTML local name is a void element in HTML and XML serialization.
+pub fn is_void(tag: &str) -> bool {
     VOID_ELEMENTS.contains(&tag)
 }
 

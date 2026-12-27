@@ -2,6 +2,7 @@
 use super::*;
 mod parse;
 mod serialize;
+pub(crate) use serialize::serialize;
 
 fn xml_document(ctx: &mut Ctx, mime: &str) -> Js {
     let doc = documents::bare(ctx, mime)?;
