@@ -61,6 +61,7 @@ impl Default for ComputedStyle {
             height: None,
             width_authored: false,
             width_min_content: false,
+            width_max_content: false,
             height_authored: false,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,

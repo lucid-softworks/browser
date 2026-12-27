@@ -997,7 +997,7 @@ pub(crate) fn tokenize_paren_aware(s: &str) -> Vec<String> {
 /// (applied as shear); unknown functions are skipped. Keep percentage translations symbolic
 /// until layout supplies the reference box. Each axis can contribute to both output axes.
 /// Returns `None` if no function parsed (so the caller leaves transform unset).
-pub(crate) fn parse_transform(val: &str) -> Option<([f32; 6], [f32; 4])> {
+pub(crate) fn parse_transform(val: &str, font_size: f32) -> Option<([f32; 6], [f32; 4])> {
     let v = val.trim();
     if v.is_empty() || v.eq_ignore_ascii_case("none") {
         return None;
@@ -1026,7 +1026,10 @@ pub(crate) fn parse_transform(val: &str) -> Option<([f32; 6], [f32; 4])> {
             percent[2] += m[2] * y;
             percent[3] += m[3] * y;
         }
-        let nums: Vec<f32> = parts.iter().filter_map(|a| transform_arg(a)).collect();
+        let nums: Vec<f32> = parts
+            .iter()
+            .filter_map(|a| transform_arg(a, font_size))
+            .collect();
         let t = match name.as_str() {
             "translate" => {
                 let x = nums.first().copied().unwrap_or(0.0);
@@ -1121,12 +1124,12 @@ pub(crate) fn mat_mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
 
 /// Parse a `transform` argument to px/number (`deg`/etc. handled by callers; `%` → left as 0,
 /// since its contribution is stored separately until layout).
-pub(crate) fn transform_arg(a: &str) -> Option<f32> {
+pub(crate) fn transform_arg(a: &str, font_size: f32) -> Option<f32> {
     let t = a.trim();
     if t.ends_with('%') {
         return Some(0.0);
     }
-    parse_length(t).or_else(|| t.parse::<f32>().ok())
+    parse_length_fs(t, font_size).or_else(|| t.parse::<f32>().ok())
 }
 
 /// Split a transform value into `(function_name_lowercased, args_string)` pairs.

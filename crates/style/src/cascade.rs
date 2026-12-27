@@ -1199,6 +1199,7 @@ pub(crate) fn compute_element_style<'a>(
         height: None,
         width_authored: false,
         width_min_content: false,
+        width_max_content: false,
         height_authored: false,
         contain_intrinsic_width: None,
         contain_intrinsic_height: None,
