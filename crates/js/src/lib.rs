@@ -45,10 +45,11 @@ type WsEvent = (u64, u8, String);
 type WsOut = (u8, String);
 
 /// Host WebSocket connector (built by the engine, mirroring `request_fetcher`): given
-/// `(url, id, ws_evt_tx)` it spawns the socket thread and returns the per-socket outgoing sender,
+/// `(url, protocols, id, ws_evt_tx)` it spawns the socket thread and returns the per-socket outgoing sender,
 /// or `Err` if the thread couldn't start. Crosses the crate boundary with PRIMITIVE tuples only.
-type WsConnector =
-    Arc<dyn Fn(String, u64, Sender<WsEvent>) -> Result<Sender<WsOut>, String> + Send + Sync>;
+type WsConnector = Arc<
+    dyn Fn(String, String, u64, Sender<WsEvent>) -> Result<Sender<WsOut>, String> + Send + Sync,
+>;
 
 /// A JS execution result: the value rendered as a string (if any) plus any console output
 /// captured during execution.
@@ -243,7 +244,7 @@ impl HostState {
             Rc::new(|_| None),
             Arc::new(|_, _, _, _| None),
             tx,
-            Arc::new(|_, _, _| Err("no WebSocket connector".to_string())),
+            Arc::new(|_, _, _, _| Err("no WebSocket connector".to_string())),
             ws_tx,
             Arc::new(move |_| fb_get.lock().map(|g| g.clone()).unwrap_or_default()),
             Arc::new(move |_, v| {
@@ -8621,7 +8622,7 @@ mod tests {
 
     /// A WebSocket connector that always errs (default for tests not exercising `WebSocket`).
     fn no_ws() -> WsConnector {
-        Arc::new(|_url, _id, _evt| Err("no WebSocket connector".to_string()))
+        Arc::new(|_url, _protocols, _id, _evt| Err("no WebSocket connector".to_string()))
     }
 
     fn noop_cookie_get() -> Arc<dyn Fn(&str) -> String + Send + Sync> {

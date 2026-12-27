@@ -1446,6 +1446,83 @@ pub(crate) fn session_thread_main(
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn websocket_stream_validates_before_connecting_and_settles_both_promises() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let connector: WsConnector = Arc::new(move |url, protocols, id, events| {
+            tx.send((url, protocols.clone())).unwrap();
+            if protocols.is_empty() {
+                return Err("handshake failed".into());
+            }
+            events.send((id, 0, "chat".into())).unwrap();
+            events.send((id, 1, "hello".into())).unwrap();
+            events.send((id, 3, "1000:done".into())).unwrap();
+            Ok(std::sync::mpsc::channel().0)
+        });
+        let s = Session::new(
+            html::parse(""),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            "https://example.org/base",
+            Box::new(|_| None),
+            Arc::new(|_, _, _, _| None),
+            connector,
+            Arc::new(|_| String::new()),
+            Arc::new(|_, _| false),
+            None,
+        )
+        .0;
+        let (out, _, _) = s.eval_full(
+            r#"
+            const bad = [[], ['/ws', true], ['/ws', {protocols: 'chat'}], ['/ws', {protocols: {}}],
+                         ['file:///tmp/a'], ['ws://x/#'], ['/ws', {protocols: ['']}],
+                         ['/ws', {protocols: ['a b']}], ['/ws', {protocols: ['a','a']}]];
+            bad.map(args => {
+                try { new WebSocketStream(...args); return 'connected' }
+                catch (e) { return e.name }
+            }).join(',')
+        "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("TypeError,TypeError,TypeError,TypeError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError"));
+        assert!(rx.try_recv().is_err());
+        let (out, _, _) = s.eval_full(
+            r#"
+            const ws = new WebSocketStream('/ws', {protocols: ['chat','other']});
+            const failed = new WebSocketStream('/404');
+            let result;
+            Promise.all([
+                ws.opened.then(async ({readable, writable, protocol}) => [
+                    readable instanceof ReadableStream, writable instanceof WritableStream,
+                    protocol, (await readable.getReader().read()).value
+                ].join(',')),
+                ws.closed.then(c => c.closeCode + ':' + c.reason),
+                failed.opened.catch(e => e instanceof WebSocketError),
+                failed.closed.catch(e => e instanceof WebSocketError),
+            ]).then(values => result = values.join('|'));
+        "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("wss://example.org/ws".into(), "chat, other".into())
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("wss://example.org/404".into(), String::new())
+        );
+        let (out, _, _) = s.eval_full("result".into());
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true,true,chat,hello|1000:done|true|true"),
+            "{out:?}"
+        );
+    }
+
     fn session() -> Session {
         Session::new(
             html::parse("<p>keep this document</p>"),
@@ -1455,7 +1532,7 @@ mod session_tests {
             "about:blank",
             Box::new(|_| None),
             Arc::new(|_, _, _, _| None),
-            Arc::new(|_, _, _| Err("no sockets".into())),
+            Arc::new(|_, _, _, _| Err("no sockets".into())),
             Arc::new(|_| String::new()),
             Arc::new(|_, _| false),
             None,

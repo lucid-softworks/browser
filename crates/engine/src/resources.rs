@@ -156,6 +156,7 @@ pub(crate) fn build_cookie_setter() -> std::sync::Arc<dyn Fn(&str, &str) -> bool
 pub(crate) type WsConnector = std::sync::Arc<
     dyn Fn(
             String,
+            String,
             u64,
             std::sync::mpsc::Sender<(u64, u8, String)>,
         ) -> Result<std::sync::mpsc::Sender<(u8, String)>, String>
@@ -166,6 +167,7 @@ pub(crate) type WsConnector = std::sync::Arc<
 pub(crate) fn build_ws_connector() -> WsConnector {
     std::sync::Arc::new(
         |url: String,
+         protocols: String,
          id: u64,
          evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>|
          -> Result<std::sync::mpsc::Sender<(u8, String)>, String> {
@@ -174,7 +176,7 @@ pub(crate) fn build_ws_connector() -> WsConnector {
             std::thread::Builder::new()
                 .name("ws".to_string())
                 .spawn(move || {
-                    net::ws_run(url, id, evt_tx, out_rx);
+                    net::ws_run_with_protocols(url, protocols, id, evt_tx, out_rx);
                 })
                 .map_err(|e| format!("could not start WebSocket thread: {e}"))?;
             Ok(out_tx)

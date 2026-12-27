@@ -1818,7 +1818,7 @@ fn fetch_file(path: &str, original: &str) -> Result<Response, String> {
 // over two `std::sync::mpsc` channels carrying PRIMITIVE tuples only (so the `js` crate never has to
 // depend on `net`):
 //   * `evt_tx`  — events FROM the socket: `(id, kind, payload)`.
-//       kind 0 = open       (payload "")
+//       kind 0 = open       (payload = negotiated subprotocol)
 //       kind 1 = text msg   (payload = the UTF-8 text)
 //       kind 2 = binary msg (payload = base64 of the bytes — a binary message is bridged as base64)
 //       kind 3 = close      (payload = "code:reason")
@@ -1852,6 +1852,17 @@ pub fn ws_run(
     evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>,
     out_rx: std::sync::mpsc::Receiver<(u8, String)>,
 ) {
+    ws_run_with_protocols(url, String::new(), id, evt_tx, out_rx)
+}
+
+/// Like [`ws_run`], offering a comma-separated list of WebSocket subprotocols.
+pub fn ws_run_with_protocols(
+    url: String,
+    protocols: String,
+    id: u64,
+    evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>,
+    out_rx: std::sync::mpsc::Receiver<(u8, String)>,
+) {
     use tungstenite::Message;
 
     // Helper: emit error + close, then we're done.
@@ -1863,7 +1874,7 @@ pub fn ws_run(
     // --- Connect (bounded). We resolve + connect the TCP socket ourselves with a timeout so a dead
     // host can't hang this thread forever, then let tungstenite do the (TLS +) WS handshake. The
     // read timeout bounds the handshake; we switch to non-blocking once it succeeds.
-    let mut socket = match ws_connect(&url) {
+    let (mut socket, protocol) = match ws_connect(&url, &protocols) {
         Ok(s) => s,
         Err(e) => {
             fail(&evt_tx, e);
@@ -1879,7 +1890,7 @@ pub fn ws_run(
     }
 
     // Handshake done: the socket is open.
-    let _ = evt_tx.send((id, 0, String::new()));
+    let _ = evt_tx.send((id, 0, protocol));
 
     loop {
         // (a) Flush any queued outgoing commands.
@@ -1969,8 +1980,14 @@ pub fn ws_run(
 /// the live socket (TLS already negotiated for `wss://`) or an error string.
 fn ws_connect(
     url: &str,
-) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>, String>
-{
+    protocols: &str,
+) -> Result<
+    (
+        tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+        String,
+    ),
+    String,
+> {
     use std::net::{TcpStream, ToSocketAddrs};
 
     let parsed = wurl::Url::parse(url).map_err(|()| "invalid WebSocket URL".to_string())?;
@@ -2004,15 +2021,32 @@ fn ws_connect(
     let _ = stream.set_read_timeout(Some(WS_CONNECT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WS_CONNECT_TIMEOUT));
 
-    // tungstenite upgrades to TLS itself for `wss://` (rustls + webpki roots).
     use tungstenite::client::IntoClientRequest;
+    use tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert(
         tungstenite::http::header::USER_AGENT,
         tungstenite::http::HeaderValue::from_static(browser_identity::user_agent()),
     );
-    match tungstenite::client_tls(request, stream) {
-        Ok((socket, _resp)) => Ok(socket),
+    if !protocols.is_empty() {
+        request.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            tungstenite::http::HeaderValue::from_str(protocols).map_err(|e| e.to_string())?,
+        );
+    }
+    // Use the same test CA configuration as HTTP, with tungstenite defaults otherwise.
+    let connector =
+        wpt_tls_config().map(|c| tungstenite::Connector::Rustls(std::sync::Arc::new(c)));
+    match tungstenite::client_tls_with_config(request, stream, None, connector) {
+        Ok((socket, resp)) => {
+            let protocol = resp
+                .headers()
+                .get(SEC_WEBSOCKET_PROTOCOL)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            Ok((socket, protocol))
+        }
         Err(e) => Err(format!("WebSocket handshake failed: {e}")),
     }
 }

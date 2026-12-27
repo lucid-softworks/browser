@@ -1,6 +1,8 @@
 //! WebSocket objects and dispatch from the engine's numbered socket stream.
 use super::*;
 use collections::root;
+mod stream;
+pub(super) use stream::install_service_worker;
 fn socket(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
     let url = Value::str(ctx.coerce_string(arg(args, 0))?);
     events::handlers::target(ctx, obj)?;
@@ -30,7 +32,7 @@ fn operation(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     if op == "close" {
         if state < 2. {
             ctx.member_set(&obj, "readyState", Num(2.))?;
-            call(ctx, "__wsClose", &[id])?;
+            ctx.invoke(root(ctx, "socket.close"), Undefined, &[id])?;
         }
     } else {
         if state != 1. {
@@ -58,12 +60,12 @@ fn operation(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
 fn deliver(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let registry = root(ctx, "socket.instances");
     let key = arg(args, 0).to_rust_string_lossy(ctx);
-    let ws = ctx.member_get(&registry, &key)?;
-    if matches!(ws, Undefined) {
-        return Ok(Undefined);
-    }
     let payload = arg(args, 2);
     let kind = ctx.coerce_number(arg(args, 1))? as i32;
+    let ws = ctx.member_get(&registry, &key)?;
+    if matches!(ws, Undefined) {
+        return stream::deliver(ctx, &key, kind, payload);
+    }
     let ty = match kind {
         0 => "open",
         1 | 2 => "message",
@@ -109,6 +111,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let registry = ctx.new_object_with_proto(&Null);
     ctx.set_realm_value_for_host(&g, "socket.instances", registry);
+    stream::install(ctx)?;
     let ctor = constructor(ctx, "WebSocket", 2, socket)?;
     hidden(ctx, &g, "WebSocket", ctor.clone())?;
     let p = ctx.member_get(&ctor, "prototype")?;
