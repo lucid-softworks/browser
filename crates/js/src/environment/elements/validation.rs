@@ -218,6 +218,12 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         )?;
         if kind != "HTMLFormElement" {
             methods(ctx, &proto, &[("setCustomValidity", 1)], check)?;
+            let will_validate = ctx.new_native_fn(
+                "get willValidate",
+                0,
+                Rc::new(|ctx, el, _| candidate(ctx, &el).map(Bool)),
+            );
+            ctx.define_accessor_value(&proto, "willValidate", Some(will_validate), None, true);
         }
     }
     Ok(())

@@ -7025,6 +7025,35 @@ mod tests {
     }
 
     #[test]
+    fn will_validate_tracks_type_and_disabled_ancestors() {
+        let doc = html::parse(
+            r#"<body><fieldset disabled><legend></legend><legend></legend></fieldset>
+        <input type=hidden><script>
+        const el=document.querySelector('input'), fs=document.querySelector('fieldset');
+        console.log(el.willValidate);
+        el.type='text';
+        console.log(el.willValidate);
+        el.disabled=true;
+        console.log(el.willValidate);
+        el.disabled=false;
+        fs.append(el);
+        console.log(el.willValidate);
+        fs.firstElementChild.append(el);
+        console.log(el.willValidate);
+        fs.children[1].append(el);
+        console.log(el.willValidate);
+        fs.disabled=false;
+        console.log(el.willValidate);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["false", "true", "false", "false", "true", "false", "true"]
+        );
+    }
+
+    #[test]
     fn validation_dispatches_cancelable_non_bubbling_events_and_keeps_the_result() {
         let doc = html::parse(
             r#"<form id=f><input id=a></form><textarea form=f required></textarea><script>
