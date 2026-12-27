@@ -6716,6 +6716,29 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_item_resolves_typed_data_in_secure_contexts() {
+        let doc = html::parse(
+            r#"<script>
+            const item = new ClipboardItem({'text/plain': Promise.resolve('hello'), 'web image/png': new Blob(['png'])});
+            console.log(item.types.join(','), Object.isFrozen(item.types), ClipboardItem.supports('web image/png'));
+            Promise.all([item.getType('text/plain').then(b=>b.text()), item.getType('text/html').catch(e=>e.name),
+                item.getType('invalid').catch(e=>e.name)]).then(values=>console.log(values.join(',')));
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(
+            console,
+            [
+                "text/plain,web image/png true true",
+                "hello,NotFoundError,TypeError"
+            ]
+        );
+        let doc = html::parse("<script>console.log(typeof ClipboardItem)</script>");
+        let (_, console) = run_scripts(doc, "http://example.com/");
+        assert_eq!(console, ["undefined"]);
+    }
+
+    #[test]
     fn body_onload_attribute_fires_on_window_load() {
         // `<body onload="...">` is a Window-reflecting body event handler: it sets window.onload and
         // must run when the `load` event fires — even if no script ever touches `document.body`. This
