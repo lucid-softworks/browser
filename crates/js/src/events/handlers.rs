@@ -1,41 +1,93 @@
 //! Shared event handler accessors and bound methods for non-node targets.
 use super::*;
-const HANDLERS: &[&str] = &[
-    "oninput",
-    "onchange",
+pub(crate) const HANDLERS: &[&str] = &[
+    "onabort",
+    "onanimationend",
+    "onanimationiteration",
+    "onanimationstart",
+    "onauxclick",
     "onbeforeinput",
+    "onbeforematch",
+    "onbeforetoggle",
+    "onblur",
+    "oncancel",
+    "oncanplay",
+    "oncanplaythrough",
+    "onchange",
+    "onclick",
+    "onclose",
+    "oncommand",
+    "oncontextlost",
+    "oncontextmenu",
+    "oncontextrestored",
+    "oncopy",
+    "oncuechange",
+    "oncut",
+    "ondblclick",
+    "ondrag",
+    "ondragend",
+    "ondragenter",
+    "ondragleave",
+    "ondragover",
+    "ondragstart",
+    "ondrop",
+    "ondurationchange",
+    "onemptied",
+    "onended",
+    "onerror",
+    "onfocus",
+    "onfocusin",
+    "onfocusout",
+    "onformdata",
+    "oninput",
+    "oninvalid",
     "onkeydown",
     "onkeypress",
     "onkeyup",
-    "onclick",
-    "ondblclick",
+    "onload",
+    "onloadeddata",
+    "onloadedmetadata",
+    "onloadstart",
     "onmousedown",
-    "onmouseup",
-    "onmousemove",
-    "onmouseover",
-    "onmouseout",
     "onmouseenter",
     "onmouseleave",
-    "oncontextmenu",
+    "onmousemove",
+    "onmouseout",
+    "onmouseover",
+    "onmouseup",
+    "onpaste",
+    "onpause",
+    "onplay",
+    "onplaying",
     "onpointerdown",
-    "onpointerup",
     "onpointermove",
-    "onpointerover",
     "onpointerout",
-    "onwheel",
-    "onfocus",
-    "onblur",
-    "onfocusin",
-    "onfocusout",
+    "onpointerover",
+    "onpointerup",
+    "onprogress",
+    "onratechange",
+    "onreset",
+    "onresize",
+    "onscroll",
+    "onscrollend",
+    "onsecuritypolicyviolation",
+    "onseeked",
+    "onseeking",
+    "onselect",
+    "onslotchange",
+    "onstalled",
     "onsubmit",
-    "onanimationstart",
-    "onanimationend",
-    "onanimationiteration",
+    "onsuspend",
+    "ontimeupdate",
+    "ontoggle",
     "ontransitionend",
-    "onwebkitanimationstart",
+    "onvolumechange",
+    "onwaiting",
     "onwebkitanimationend",
     "onwebkitanimationiteration",
+    "onwebkitanimationstart",
     "onwebkittransitionend",
+    "onwheel",
 ];
 pub(crate) const WINDOW: &[&str] = &[
     "onafterprint",
@@ -48,7 +100,9 @@ pub(crate) const WINDOW: &[&str] = &[
     "onoffline",
     "ononline",
     "onpagehide",
+    "onpagereveal",
     "onpageshow",
+    "onpageswap",
     "onpopstate",
     "onrejectionhandled",
     "onstorage",
@@ -61,6 +115,75 @@ pub(crate) const WINDOW: &[&str] = &[
     "onresize",
     "onscroll",
 ];
+
+/// These attributes are aliases of the owning Window's handlers, even on
+/// another body element in the same document. Resolve the view on each access
+/// so adoption does not keep sending handlers to the previous document.
+pub(crate) fn install_body(ctx: &mut Ctx) -> Js<()> {
+    for kind in ["HTMLBodyElement", "HTMLFrameSetElement"] {
+        let ctor = ctx.member_get(&ctx.global_this(), kind)?;
+        let proto = ctx.member_get(&ctor, "prototype")?;
+        for &key in WINDOW {
+            let get = ctx.new_native_fn(
+                &format!("get {key}"),
+                0,
+                Rc::new(move |ctx, el, _| {
+                    let doc = ctx.member_get(&el, "ownerDocument")?;
+                    let view = ctx.member_get(&doc, "defaultView")?;
+                    if view.as_obj().is_none() {
+                        return Ok(Null);
+                    }
+                    ctx.member_get(&view, key)
+                }),
+            );
+            let set = ctx.new_native_fn(
+                &format!("set {key}"),
+                1,
+                Rc::new(move |ctx, el, args| {
+                    let doc = ctx.member_get(&el, "ownerDocument")?;
+                    let view = ctx.member_get(&doc, "defaultView")?;
+                    if view.as_obj().is_some() {
+                        let f = arg(args, 0);
+                        ctx.member_set(&view, key, if f.is_callable() { f.clone() } else { Null })?;
+                    }
+                    Ok(Undefined)
+                }),
+            );
+            ctx.define_accessor_value(&proto, key, Some(get), Some(set), true);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn reflected(ctx: &mut Ctx, target: &Value, name: &str) -> Js<bool> {
+    if !WINDOW.contains(&name) {
+        return Ok(false);
+    }
+    let raw = ctx.member_get(target, "__node")?;
+    let Some(id) = wrappers::node_id(ctx, &raw) else {
+        return Ok(false);
+    };
+    Ok(
+        matches!(&host_state(ctx).doc.borrow().get(id).data,dom::NodeData::Element(e) if matches!(e.tag.as_str(),"body"|"frameset")),
+    )
+}
+
+/// Attribute mutations replace the corresponding handler slot. Only compile
+/// source supplied by the page, through the target's native IDL setter.
+pub(crate) fn attribute(ctx: &mut Ctx, el: &Value, name: &str, code: Option<&str>) -> Js<()> {
+    if !HANDLERS.contains(&name) && !reflected(ctx, el, name)? {
+        return Ok(());
+    }
+    let handler = if let Some(source) = code {
+        let ctor = ctx.member_get(&ctx.global_this(), "Function")?;
+        ctx.construct_value(ctor, &[Value::str("event"), Value::str(source)])
+            .unwrap_or(Null)
+    } else {
+        Null
+    };
+    ctx.member_set(el, name, handler)?;
+    Ok(())
+}
 
 const METHODS: &[&str] = &["addEventListener", "removeEventListener", "dispatchEvent"];
 

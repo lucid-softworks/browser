@@ -198,6 +198,11 @@ impl Dispatch<'_> {
                 | "webkitTransitionEnd" => format!("on{}", self.kind.to_ascii_lowercase()),
                 _ => format!("on{}", self.kind),
             };
+            // Body aliases belong to Window. Do not invoke them again on
+            // the element as the event bubbles through it.
+            if handlers::reflected(ctx, target, &name)? {
+                return Ok(());
+            }
             let on = ctx.member_get(target, &name)?;
             if on.is_callable() {
                 if let Err(err) = ctx.invoke(on, target.clone(), std::slice::from_ref(self.event)) {
