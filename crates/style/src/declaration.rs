@@ -2113,6 +2113,16 @@ pub(crate) fn apply_declaration(
             "table-column-group" => style.display = Display::TableColumnGroup,
             _ => {}
         },
+        "position-area" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" => Some(parent.get_property(prop)),
+                "initial" | "unset" | "revert" | "revert-layer" => Some("none".into()),
+                _ => position_area(val, true),
+            };
+            if let Some(value) = value {
+                style.extra_properties.insert(prop.into(), value);
+            }
+        }
         "position" => match val.trim().to_ascii_lowercase().as_str() {
             "static" => style.position = Position::Static,
             "relative" => style.position = Position::Relative,

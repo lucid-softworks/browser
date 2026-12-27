@@ -487,6 +487,7 @@ impl ComputedStyle {
                 Display::TableColumnGroup => "table-column-group",
             }
             .to_string(),
+            "position-area" => "none".into(),
             "position" => match self.position {
                 Position::Static => "static",
                 Position::Relative => "relative",
@@ -900,6 +901,7 @@ impl ComputedStyle {
         const NAMES: &[&str] = &[
             "display",
             "position",
+            "position-area",
             "overlay",
             "contain-intrinsic-size",
             "contain-intrinsic-width",

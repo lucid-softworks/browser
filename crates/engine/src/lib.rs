@@ -1058,6 +1058,38 @@ mod tests {
     }
 
     #[test]
+    fn position_area_canonicalizes_specified_and_computed_values() {
+        let doc = html::parse(
+            r#"<body style="position-area: right"><div></div><script>
+            const el = document.querySelector("div");
+            console.log(getComputedStyle(el).positionArea);
+            el.style.positionArea = "TOP left";
+            console.log(el.style.positionArea, getComputedStyle(el).positionArea);
+            el.style.positionArea = "inline-start block-start";
+            console.log(el.style.positionArea, getComputedStyle(el).positionArea);
+            el.style.positionArea = "left right";
+            console.log(el.style.positionArea, CSS.supports("position-area", "left right"));
+            el.style.positionArea = "span-all self-start";
+            console.log(el.style.positionArea, getComputedStyle(el).positionArea);
+            el.style.positionArea = "inherit";
+            console.log(getComputedStyle(el).positionArea);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "none",
+                "left top left top",
+                "block-start inline-start start",
+                "block-start inline-start false",
+                "span-all self-start self-inline-start",
+                "right"
+            ]
+        );
+    }
+
+    #[test]
     fn positioned_auto_width_redistributes_space_after_max_width() {
         let mut e = load_rendered(
             r#"<style>div {position:fixed;left:0;right:0;margin:auto;max-width:300px;height:20px}

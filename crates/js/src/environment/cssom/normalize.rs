@@ -141,6 +141,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
             }
         }
         "flex-basis" => canonical_factor(&s, false),
+        "position-area" => style::position_area(&s, false).unwrap_or_default(),
         "align-self" | "justify-self" | "align-content"
             if s.eq_ignore_ascii_case("first baseline") =>
         {
