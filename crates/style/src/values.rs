@@ -434,6 +434,8 @@ pub struct ComputedStyle {
     /// Font-relative counts resolved using the selected face at layout time.
     pub width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
+    /// Percentage points, in top, right, bottom, left order.
+    pub margin_pct: [Option<f32>; 4],
     /// `height` as a fraction; resolved against the containing block's (definite) content height.
     pub height_pct: Option<f32>,
     /// Pixel term of a percentage-based calc() height.

@@ -609,25 +609,7 @@ pub(crate) fn build_replaced_or_control(
                     .then(|| crate::svg::intrinsic_size(el))
             })
         };
-        // Presentational width/height HTML attributes on <img> set the used size (plain numbers →
-        // CSS px). CSS still wins when present: only fill in a dimension the cascade left unset.
-        let (mut css_w, mut css_h) = (cs.width, cs.height);
-        if is_img {
-            let aw = el
-                .attrs
-                .get("width")
-                .and_then(|v| v.trim().parse::<f32>().ok());
-            let ah = el
-                .attrs
-                .get("height")
-                .and_then(|v| v.trim().parse::<f32>().ok());
-            if css_w.is_none() && !cs.width_authored {
-                css_w = aw;
-            }
-            if css_h.is_none() && !cs.height_authored {
-                css_h = ah;
-            }
-        }
+        let (css_w, css_h) = (cs.width, cs.height);
         let horizontal_edges =
             cs.padding.left + cs.padding.right + cs.border.left + cs.border.right;
         let vertical_edges = cs.padding.top + cs.padding.bottom + cs.border.top + cs.border.bottom;

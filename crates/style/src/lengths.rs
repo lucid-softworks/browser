@@ -465,7 +465,8 @@ pub(crate) fn ch_count(value: &str) -> Option<f32> {
 pub(crate) fn set_margin_side(style: &mut ComputedStyle, side: EdgeSide, idx: usize, val: &str) {
     let ch = ch_count(val);
     style.margin_ch[idx] = ch.unwrap_or(0.);
-    if ch.is_some() {
+    style.margin_pct[idx] = parse_percent(val);
+    if ch.is_some() || style.margin_pct[idx].is_some() {
         style.margin_auto[idx] = false;
         set_edge(&mut style.margin, side, "0", style.font_size);
     } else if val.trim().eq_ignore_ascii_case("auto") {

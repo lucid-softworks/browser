@@ -53,6 +53,7 @@ impl Default for ComputedStyle {
             width_pct_offset: 0.,
             width_ch: None,
             margin_ch: [0.; 4],
+            margin_pct: [None; 4],
             aspect_ratio_set: false,
             aspect_ratio: None,
             aspect_ratio_auto: false,
@@ -176,6 +177,20 @@ pub(crate) fn num(v: f32) -> String {
 /// Format a length in CSS px (`<n>px`).
 pub(crate) fn px(v: f32) -> String {
     format!("{}px", num(v))
+}
+
+fn size_value(length: Option<f32>, fraction: Option<f32>, offset: f32) -> String {
+    if let Some(length) = length {
+        px(length)
+    } else if let Some(p) = fraction.filter(|_| offset == 0.) {
+        format!("{}%", num(p * 100.))
+    } else {
+        "auto".into()
+    }
+}
+
+fn margin_value(length: f32, percent: Option<f32>) -> String {
+    percent.map_or_else(|| px(length), |p| format!("{}%", num(p)))
 }
 
 /// Format a CSS-px length the same way the CSSOM resolved-value serializer does (`<n>px`, trimming
@@ -652,8 +667,8 @@ impl ComputedStyle {
             .to_string(),
 
             // --- sizing ---
-            "width" => self.width.map(px).unwrap_or_else(|| "auto".to_string()),
-            "height" => self.height.map(px).unwrap_or_else(|| "auto".to_string()),
+            "width" => size_value(self.width, self.width_pct, self.width_pct_offset),
+            "height" => size_value(self.height, self.height_pct, self.height_pct_offset),
             "min-width" => self.min_width.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
             "min-height" => self.min_height.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
             "max-width" => self.max_width.map(size_constraint_str).unwrap_or_else(|| "none".to_string()),
@@ -674,10 +689,10 @@ impl ComputedStyle {
             "z-index" => self.z_index.map(|z| z.to_string()).unwrap_or_else(|| "auto".to_string()),
 
             // --- margin ---
-            "margin-top" => px(self.margin.top),
-            "margin-right" => px(self.margin.right),
-            "margin-bottom" => px(self.margin.bottom),
-            "margin-left" => px(self.margin.left),
+            "margin-top" => margin_value(self.margin.top, self.margin_pct[0]),
+            "margin-right" => margin_value(self.margin.right, self.margin_pct[1]),
+            "margin-bottom" => margin_value(self.margin.bottom, self.margin_pct[2]),
+            "margin-left" => margin_value(self.margin.left, self.margin_pct[3]),
             "margin" => edges_str(self.margin),
 
             // --- padding ---
