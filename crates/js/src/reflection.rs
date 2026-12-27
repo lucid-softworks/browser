@@ -130,7 +130,7 @@ fn receiver(ctx: &mut Ctx, obj: &Value) -> Js<dom::NodeId> {
         .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))
 }
 
-fn root(ctx: &Ctx, key: &str) -> Value {
+pub(super) fn root(ctx: &Ctx, key: &str) -> Value {
     ctx.realm_value_for_host(&ctx.global_this(), key)
         .expect("HTML reflection intrinsic")
 }
