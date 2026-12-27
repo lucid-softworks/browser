@@ -285,6 +285,10 @@ pub(crate) fn clone_node_arena(
     doc.get_mut(new_id).is_value = doc.get(id).is_value.clone();
     doc.get_mut(new_id).selectedness = doc.get(id).selectedness;
     doc.get_mut(new_id).option_dirty = doc.get(id).option_dirty;
+    // The live value and dirty value flag were cloned with ElementData.
+    // Checkedness and indeterminateness are independent of attributes too.
+    doc.get_mut(new_id).checkedness = doc.get(id).checkedness;
+    doc.get_mut(new_id).indeterminate = doc.get(id).indeterminate;
     if deep {
         let kids = doc.get(id).children.clone();
         for child in kids {

@@ -1916,7 +1916,7 @@ fn pseudo_matches(
             .unwrap_or(false),
         Pseudo::Empty => is_empty_element(doc, id),
         Pseudo::Checked => {
-            (el.tag.eq_ignore_ascii_case("input") && has_attr(el, "checked"))
+            (el.tag.eq_ignore_ascii_case("input") && doc.input_checked(id))
                 || (el.tag.eq_ignore_ascii_case("option") && doc.option_selected(id))
         }
         Pseudo::Disabled => is_form_control(&el.tag) && doc.control_disabled(id),

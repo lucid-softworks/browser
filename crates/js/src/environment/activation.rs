@@ -107,6 +107,7 @@ fn set_checked(ctx: &mut Ctx, el: &Value, checked: bool) -> Js<()> {
         return Ok(());
     };
     let state = host_state(ctx);
+    state.doc.borrow_mut().get_mut(id).checkedness = Some(checked);
     if checked {
         style_query::set_dom_attribute(&state, id, "checked".into(), String::new());
     } else {
@@ -441,12 +442,12 @@ fn control(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         }
         match control_type(ctx, &el, "").as_str() {
             "checkbox" => {
-                let on = has(ctx, &el, "checked");
+                let on = flag(ctx, &el, "checked")?;
                 set_checked(ctx, &el, !on)?;
             }
             "radio" => {
                 for item in radio_group(ctx, &el)? {
-                    let _ = invoke(ctx, &item, "removeAttribute", &[Value::str("checked")]);
+                    set_checked(ctx, &item, false)?;
                 }
                 set_checked(ctx, &el, true)?;
             }
