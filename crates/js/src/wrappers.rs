@@ -636,9 +636,7 @@ pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(),
     let html = ctx.member_get(&interfaces.global, "HTMLElement")?;
     let html_proto = ctx.member_get(&html, "prototype")?;
     reflection::globals(ctx, &proto, &html_proto)?;
-    let node = ctx.member_get(&interfaces.global, "Node")?;
-    let proto = ctx.member_get(&node, "prototype")?;
-    events::handlers::install_node(ctx, &proto)
+    events::handlers::install_event_target(ctx)
 }
 
 // CSSOM View uses the viewport for the document element in standards

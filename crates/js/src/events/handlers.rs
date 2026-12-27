@@ -201,8 +201,20 @@ fn properties(ctx: &mut Ctx, target: &Value) -> Js<()> {
     Ok(())
 }
 
-pub(crate) fn install_node(ctx: &mut Ctx, node: &Value) -> Js<()> {
-    properties(ctx, node)?;
+// GlobalEventHandlers is mixed into these interfaces, never Node or
+// Element. Wait for the SVG and MathML prototypes to be available.
+pub(crate) fn install_global_properties(ctx: &mut Ctx) -> Js<()> {
+    let global = ctx.global_this();
+    properties(ctx, &global)?;
+    for name in ["Document", "HTMLElement", "SVGElement", "MathMLElement"] {
+        let ctor = ctx.member_get(&global, name)?;
+        let proto = ctx.member_get(&ctor, "prototype")?;
+        properties(ctx, &proto)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn install_event_target(ctx: &mut Ctx) -> Js<()> {
     let ctor = ctx.member_get(&ctx.global_this(), "EventTarget")?;
     let proto = ctx.member_get(&ctor, "prototype")?;
     // EventTarget becomes available after the initial Window setup.
@@ -234,7 +246,6 @@ pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     {
         return Ok(());
     }
-    properties(ctx, obj)?;
     for &op in METHODS {
         let f = ctx.member_get(&root(ctx, "events.methods"), op)?;
         let bound = ctx.invoke(root(ctx, "events.bind"), f, std::slice::from_ref(obj))?;
