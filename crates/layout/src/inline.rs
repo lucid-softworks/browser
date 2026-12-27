@@ -978,24 +978,22 @@ pub(crate) fn collect_inline_words(
     for child in children {
         match &child.content {
             BoxContent::Text(text) => {
-                if child.style.white_space == style::WhiteSpace::BreakSpaces {
-                    for segment in crate::linebreak::break_spaces(text, child.style.word_break) {
+                // A preformatted line has no soft breaks, even if it contains only spaces.
+                let preserved = match child.style.white_space {
+                    style::WhiteSpace::Pre if !text.contains('\n') => Some(vec![&text[..]]),
+                    style::WhiteSpace::BreakSpaces => {
+                        Some(crate::linebreak::break_spaces(text, child.style.word_break))
+                    }
+                    _ => None,
+                };
+                if let Some(segments) = preserved {
+                    for segment in segments {
                         out.push(InlineWord {
                             text: segment.to_owned(),
                             style: child.style.clone(),
                             node: child.node,
                         });
                     }
-                    continue;
-                }
-                // A preformatted line includes every space and admits no
-                // soft breaks, including when it consists entirely of spaces.
-                if child.style.white_space == style::WhiteSpace::Pre && !text.contains('\n') {
-                    out.push(InlineWord {
-                        text: text.to_string(),
-                        style: child.style.clone(),
-                        node: child.node,
-                    });
                     continue;
                 }
                 // Segment as the line-filling path does, so min-content width agrees with what
