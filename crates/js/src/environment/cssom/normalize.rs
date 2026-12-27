@@ -3,6 +3,8 @@ use crate::primitives::normalize_css_numbers;
 
 mod anchor;
 
+pub(super) mod clip_path;
+
 fn strings(mut s: &str) -> String {
     let mut out = String::new();
     while let Some(i) = s.find(['\'', '"']) {
@@ -185,6 +187,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
             style::serialize_gradient(&s).unwrap_or(s)
         }
         "content" | "quotes" => strings(&s),
+        "clip-path" => clip_path::serialize(&s).unwrap_or_default(),
         "shape-outside" => style::shape_outside(&s, None).unwrap_or(s),
         "font" => s.split('/').map(str::trim).collect::<Vec<_>>().join(" / "),
         "flex-grow" | "flex-shrink" => {
