@@ -3,7 +3,7 @@ use super::*;
 mod animation;
 mod elements;
 mod geometry;
-mod graphics;
+pub(crate) mod graphics;
 mod matrix;
 mod path;
 pub(crate) mod presentation;
