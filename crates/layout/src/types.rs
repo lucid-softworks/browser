@@ -95,7 +95,7 @@ pub struct PaintStyle {
     pub is_single_line_input: bool,
     /// Video element displaying its poster before playback.
     pub is_video_poster: bool,
-    /// Centered aspect-preserving image fit. None stretches to the content box.
+    /// Aspect-preserving image fit. None stretches to the content box.
     pub image_fit: Option<ImageFit>,
     /// Iframes have an independent viewport, without an intrinsic aspect ratio.
     pub is_iframe: bool,
@@ -152,6 +152,8 @@ pub struct PaintStyle {
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintExtras {
+    /// Position of fitted image content within the content box. Defaults to center.
+    pub object_position: Option<(style::BgLen, style::BgLen)>,
     /// Explicit tile geometry for a non-repeating gradient.
     pub gradient_tile: Option<([style::BgLen; 2], (style::BgLen, style::BgLen))>,
     /// A `background-image` gradient (linear/radial), if any. Painted as the box's background.

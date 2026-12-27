@@ -438,6 +438,26 @@ mod tests {
     }
 
     #[test]
+    fn object_and_background_positions_resolve_edge_offsets() {
+        use BgLen::{Calc, Pct, Px};
+        for (text, position) in [
+            ("top right", (Pct(1.), Pct(0.))),
+            ("bottom 1px right 2px", (Calc(1., -2.), Calc(1., -1.))),
+            ("top 3px center", (Pct(0.5), Px(3.))),
+            ("center right 25%", (Pct(0.75), Pct(0.5))),
+            ("left 10% bottom 20%", (Pct(0.1), Pct(0.8))),
+        ] {
+            let doc = html::parse("<div><img><span></span></div>");
+            let sheet = css::parse(&format!("div {{ object-position:{text}; background-position:{text} }} img {{object-position:inherit}}"));
+            let styles = cascade(&doc, &[sheet]);
+            let get = |tag: &str| &styles[&elem(&doc, |e| e.tag == tag)];
+            assert_eq!(get("div").background_position, position);
+            assert_eq!(get("img").object_position(), Some(position));
+            assert_eq!(get("span").object_position(), None);
+        }
+    }
+
+    #[test]
     fn background_longhand_image_props() {
         let doc = html::parse(
             r#"<html><body><div style="background-image: url('a.svg'); background-repeat: repeat-x; background-position: right top">x</div></body></html>"#,

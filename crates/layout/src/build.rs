@@ -356,8 +356,10 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.mask_image.is_some()
             || cs.mask_gradient.is_some()
             || cs.background_image_url.is_some()
+            || cs.extra_properties.contains_key("object-position")
         {
             Some(Box::new(PaintExtras {
+                object_position: cs.object_position(),
                 gradient_tile: match (cs.background_repeat, cs.background_size) {
                     (style::BgRepeat::NoRepeat, style::BgSize::Exact(w, h))
                         if cs.background_gradient.is_some() =>
