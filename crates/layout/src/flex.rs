@@ -1431,7 +1431,7 @@ pub(crate) fn intrinsic_cross_height(
     };
 
     let fs = boxx.style.font_size;
-    let line_h = if lines > 0 || has_any_text(boxx) {
+    let line_h = if lines > 0 || has_inline_text(boxx) {
         // A specified `line-height` *is* the line box's height, so it has to win over the font's
         // natural metric here as it does everywhere else the two are combined. Grid takes the greater
         // of this estimate and the item's laid-out height, so a too-tall estimate is not a harmless
@@ -1506,11 +1506,15 @@ fn vertical_inline_extent(
     lines.into_iter().fold(0.0, f32::max)
 }
 
-pub(crate) fn has_any_text(boxx: &LayoutBox) -> bool {
+// Block descendants establish their own lines. Applying the wrapper's
+// font metrics to their text creates a spurious minimum cross size.
+fn has_inline_text(boxx: &LayoutBox) -> bool {
     if matches!(&boxx.content, BoxContent::Text(_)) {
         return true;
     }
-    boxx.children.iter().any(has_any_text)
+    boxx.children.iter().any(|child| {
+        matches!(child.content, BoxContent::Text(_) | BoxContent::Inline) && has_inline_text(child)
+    })
 }
 
 /// Lay out a flex item's own contents now that its content rect is fixed. The item itself acts
