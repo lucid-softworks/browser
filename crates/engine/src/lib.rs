@@ -420,6 +420,26 @@ mod tests {
     }
 
     #[test]
+    fn unicode_range_descriptor_rejects_invalid_lists_atomically() {
+        let doc = html::parse(
+            r#"<style>@font-face {font-family: Demo; src: url(a.ttf); unicode-range: U+0041}</style>
+        <script>
+        const face=document.styleSheets[0].cssRules[0].style;
+        const read=()=>face.getPropertyValue("unicode-range");
+        console.log(read());
+        face.setProperty("unicode-range","u/**/+/**/a/**/?, u+1e/**/-20");
+        console.log(read());
+        for (const invalid of ["u+0,U+110000","U+ 10","U+4-3","U+?A","U+10,"]) {
+            face.setProperty("unicode-range",invalid);
+        }
+        console.log(read(),face.getPropertyValue("font-family"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["U+41", "U+A0-AF, U+1E-20", "U+A0-AF, U+1E-20 Demo"]);
+    }
+
+    #[test]
     fn embedded_web_font_skips_invalid_candidates() {
         let mut data = String::from("data:application/x-font-ttf;charset=utf-8;base64,");
         append_base64(
