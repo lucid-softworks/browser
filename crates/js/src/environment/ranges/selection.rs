@@ -141,8 +141,18 @@ fn run(ctx: &mut Ctx, s: Value, op: &str, args: &[Value]) -> Js {
             update(ctx, &s, r, false)
         }
         "selectAllChildren" => {
+            let mut point = Point::valid(ctx, v, &Num(0.), op)?;
+            if !attached(ctx, &point) {
+                return Ok(Undefined);
+            }
             let r = create(ctx)?;
-            boundary(ctx, r.clone(), "selectNodeContents", args)?;
+            point.write(ctx, &r, true)?;
+            // Unlike Range.selectNodeContents, this always counts child nodes,
+            // including for CharacterData, which has no children.
+            if let Some(n) = point.id {
+                point.offset = host_state(ctx).doc.borrow().get(n).children.len();
+            }
+            point.write(ctx, &r, false)?;
             update(ctx, &s, r, false)
         }
         "containsNode" => Ok(if empty {

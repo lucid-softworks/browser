@@ -4696,6 +4696,40 @@ mod tests {
     }
 
     #[test]
+    fn selection_select_all_children_counts_nodes_instead_of_characters() {
+        let mut engine = load_rendered(
+            "<p>abcdef<span>gh</span><!--ijk--></p>",
+            "selection-all-children.html",
+            320,
+            200,
+        );
+        let result = engine.console_eval(
+            r#"(() => {
+            const p = document.querySelector('p');
+            const text = p.firstChild;
+            const sel = getSelection();
+            const contents = document.createRange();
+            contents.selectNodeContents(text);
+            sel.addRange(contents);
+            sel.selectAllChildren(text);
+            if (sel.anchorNode !== text || sel.focusNode !== text ||
+                sel.anchorOffset !== 0 || sel.focusOffset !== 0 || !sel.isCollapsed)
+                return 'text';
+            if (sel.getRangeAt(0) === contents || contents.endOffset !== 6)
+                return 'changed original range';
+            sel.selectAllChildren(p);
+            if (sel.anchorNode !== p || sel.focusNode !== p ||
+                sel.anchorOffset !== 0 || sel.focusOffset !== 3)
+                return 'element';
+            const range = sel.getRangeAt(0);
+            sel.selectAllChildren(document.createElement('div'));
+            return sel.getRangeAt(0) === range;
+        })()"#,
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn email_anchor_keeps_the_page_location_and_is_not_fetchable() {
         let mut e = load_rendered(
             "<a href='mailto:hello@example.test?subject=Hi'>Email</a>",
