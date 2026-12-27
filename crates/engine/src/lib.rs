@@ -2694,6 +2694,47 @@ mod tests {
     }
 
     #[test]
+    fn editing_insert_text_preserves_the_text_node_and_advances_the_caret() {
+        let mut e = load_rendered(
+            r#"<div contenteditable>ab</div>"#,
+            "edit-insert.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const host=document.querySelector("div"), sel=getSelection();
+            const node=host.firstChild;
+            function typeAt(offset, text) {
+                sel.collapse(node,offset);
+                return [document.execCommand("insertText",false,text),host.innerHTML,
+                    sel.anchorNode===node,sel.anchorOffset,sel.isCollapsed].join('|');
+            }
+            typeAt(1," ")
+        "#
+            ),
+            "true|a b|true|2|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"typeAt(2," ")"#),
+            "true|a&nbsp; b|true|3|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"typeAt(4," ")"#),
+            "true|a&nbsp; b&nbsp;|true|5|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"host.style.whiteSpace="pre";node.data="ab";typeAt(1,"  ")"#),
+            "true|a  b|true|3|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"node.data="ab";typeAt(1,"🍎")"#),
+            "true|a🍎b|true|3|true"
+        );
+    }
+
+    #[test]
     fn editing_delete_rebalances_whitespace_and_keeps_the_caret() {
         let mut e = load_rendered(
             r#"<div contenteditable>a&nbsp;</div>"#,
