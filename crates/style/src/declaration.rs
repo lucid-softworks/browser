@@ -1743,14 +1743,17 @@ pub(crate) fn apply_declaration(
             // even if a lower-priority declaration already set a value.
             if matches!(trimmed.as_str(), "inherit" | "unset" | "currentcolor") {
                 style.color = inherited_color;
+                style.color_alpha = parent.color_alpha;
                 style.color_is_system = parent.color_is_system;
                 style.color_explicit = false;
             } else if trimmed == "initial" {
                 style.color = ComputedStyle::default().color;
+                style.color_alpha = 255;
                 style.color_is_system = false;
                 style.color_explicit = false;
-            } else if let Some(c) = parse_color_ctx(val, current_color, inherited_color) {
-                style.color = c;
+            } else if let Some(c) = parse_rgba_ctx(val, current_color, inherited_color) {
+                style.color = (c.r, c.g, c.b);
+                style.color_alpha = c.a;
                 style.color_is_system = has_system_color(&trimmed);
                 style.color_explicit = true;
             }

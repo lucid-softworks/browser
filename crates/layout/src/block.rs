@@ -955,7 +955,26 @@ pub(crate) fn layout_image_box(boxx: &mut LayoutBox, containing: Rect) {
 /// `b` holds no inline content. Used as the static-position origin for an absolutely-positioned box
 /// that follows inline text among its siblings (CSS 2.2 §10.3.7): such a box's hypothetical in-flow
 /// position is immediately after the preceding inline content, not at the container's top-left.
-fn inline_end_position(b: &LayoutBox) -> Option<(f32, f32)> {
+fn inline_end_position(
+    b: &LayoutBox,
+    flow: (style::WritingMode, style::Direction),
+) -> Option<(f32, f32)> {
+    if matches!(b.content, BoxContent::Anonymous) && flow.0 != style::WritingMode::HorizontalTb {
+        // Vertical strips are emitted in logical order. Use the last column's
+        // block-start edge and its inline end, even when it is shorter.
+        let last = b.children.last()?.dimensions.border_box();
+        let x = if flow.0 == style::WritingMode::VerticalRl {
+            last.x + last.width
+        } else {
+            last.x
+        };
+        let y = if flow.1 == style::Direction::Rtl {
+            last.y
+        } else {
+            last.y + last.height
+        };
+        return Some((x, y));
+    }
     fn visit(b: &LayoutBox, best: &mut Option<(f32, f32)>) {
         let is_inline_leaf = matches!(
             b.content,
@@ -1084,7 +1103,7 @@ pub(crate) fn resolve_out_of_flow(
             _ => match &boxx.children[i].content {
                 BoxContent::Block => inline_cursor = None,
                 _ => {
-                    if let Some(end) = inline_end_position(&boxx.children[i]) {
+                    if let Some(end) = inline_end_position(&boxx.children[i], ctx.parent_flow) {
                         inline_cursor = Some(end);
                     }
                 }
@@ -1304,6 +1323,8 @@ pub(crate) fn layout_out_of_flow(
     // The insets address the box's *margin* box edge; we then add the box's own left/top edges.
     // Margin-box width, used to align the box's static position inside a flex containing block.
     let margin_box_w = content_width + horizontal;
+    let (writing_mode, direction) = ctx.parent_flow;
+    let vertical_static = writing_mode != style::WritingMode::HorizontalTb && flex_align.is_none();
     let margin_left_x = if let Some(l) = inset_left {
         cb.x + l
     } else if let Some(r) = inset_right {
@@ -1317,6 +1338,13 @@ pub(crate) fn layout_out_of_flow(
             flex_align_offset(align, free)
         };
         cb.x + off
+    } else if writing_mode == style::WritingMode::VerticalRl {
+        inline_static
+            .map(|(x, _)| x)
+            .unwrap_or(parent_content.x + parent_content.width)
+            - margin_box_w
+    } else if vertical_static {
+        inline_static.map(|(x, _)| x).unwrap_or(parent_content.x)
     } else {
         // Both horizontal insets auto → static position: after preceding inline content if any.
         inline_static.map(|(x, _)| x).unwrap_or(cb.x)
@@ -1325,6 +1353,14 @@ pub(crate) fn layout_out_of_flow(
         cb.y + t
     } else if let Some(b) = inset_bottom {
         cb.y + cb.height - b // adjusted after height is known below
+    } else if vertical_static {
+        inline_static
+            .map(|(_, y)| y)
+            .unwrap_or(if direction == style::Direction::Rtl {
+                parent_content.y + parent_content.height
+            } else {
+                parent_content.y
+            })
     } else {
         inline_static.map(|(_, y)| y).unwrap_or(cb.y)
     };
@@ -1409,6 +1445,9 @@ pub(crate) fn layout_out_of_flow(
     // Flex static position on the vertical axis (cross for a row container, main for a column), now
     // that the height is known. Only when both vertical insets are `auto`.
     if inset_top.is_none() && inset_bottom.is_none() {
+        if vertical_static && direction == style::Direction::Rtl {
+            shift_subtree(boxx, 0., -boxx.dimensions.margin_box().height);
+        }
         if let Some((is_row, reverse, justify, align)) = flex_align {
             let margin_box_h = final_height
                 + margin.top
@@ -1440,12 +1479,12 @@ pub(crate) fn layout_out_of_flow(
     );
     // Vertical: margin-box top relative to cb top (or static origin when both auto — preceding
     // inline content if any, else the parent content-box edge).
-    let mb_top = if vert_auto {
+    let mb_top = if vert_auto && !vertical_static {
         inline_static.map(|(_, y)| y).unwrap_or(parent_content.y)
     } else {
         mb.y
     };
-    let mb_left = if horiz_auto {
+    let mb_left = if horiz_auto && !vertical_static {
         inline_static.map(|(x, _)| x).unwrap_or(parent_content.x)
     } else {
         mb.x

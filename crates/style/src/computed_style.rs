@@ -22,6 +22,7 @@ impl Default for ComputedStyle {
             svg_fill_current: false,
             svg_stroke_current: false,
             color_explicit: false,
+            color_alpha: 255,
             color_is_system: false,
             bg_is_system: false,
             border_is_system: false,
@@ -480,7 +481,7 @@ impl ComputedStyle {
             },
 
             // --- color / paint ---
-            "color" => rgb_str(self.color),
+            "color" => rgba_str(self.color, self.color_alpha),
             "background-color" => match self.background_color {
                 Some(c) => rgba_str(c, self.background_alpha),
                 None => "rgba(0, 0, 0, 0)".to_string(), // CSS transparent

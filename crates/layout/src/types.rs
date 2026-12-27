@@ -70,6 +70,7 @@ pub enum ImageFit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintStyle {
     pub color: (u8, u8, u8),
+    pub color_alpha: u8,
     pub font_size: f32,
     pub font_weight: f32,
     pub italic: bool,
@@ -181,6 +182,7 @@ impl Default for PaintStyle {
     fn default() -> Self {
         PaintStyle {
             color: (0, 0, 0),
+            color_alpha: 255,
             font_size: 0.0,
             font_weight: 400.,
             italic: false,

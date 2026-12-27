@@ -1646,6 +1646,17 @@ mod tests {
     }
 
     #[test]
+    fn foreground_alpha_inherits_until_color_is_overridden() {
+        let doc = html::parse("<div><span>hidden</span><b>visible</b><i>faded</i></div>");
+        let sheet = css::parse("div {color:transparent} b {color:green} i {color:#1234}");
+        let map = cascade(&doc, &[sheet]);
+        for (tag, alpha) in [("span", 0), ("b", 255), ("i", 68)] {
+            let id = elem(&doc, |e| e.tag == tag);
+            assert_eq!(map[&id].color_alpha, alpha);
+        }
+    }
+
+    #[test]
     fn transparent_yields_no_color() {
         assert_eq!(parse_color("transparent"), None);
     }

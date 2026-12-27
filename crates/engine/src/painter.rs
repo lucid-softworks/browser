@@ -701,15 +701,15 @@ pub(crate) fn paint_box_opacity(
                 let sel_range = sel_ranges.get(*run_idx).copied().flatten();
                 let fully_selected =
                     matches!(sel_range, Some((0, ce)) if ce > 0 && ce >= s.chars().count());
-                let glyph = match (fully_selected, sel_style) {
-                    (true, Some((_, Some(fg), _))) => fg,
-                    _ => tc,
+                let (glyph, alpha) = match (fully_selected, sel_style) {
+                    (true, Some((_, Some(fg), _))) => (fg, 255),
+                    _ => (tc, b.style.color_alpha),
                 };
                 let color = Color {
                     r: glyph.0,
                     g: glyph.1,
                     b: glyph.2,
-                    a: ta,
+                    a: scale_alpha(alpha, opacity),
                 };
                 let x = dx;
                 // Split the extra space above and below the em box. The line may

@@ -304,6 +304,7 @@ pub(crate) fn is_caret_field(el: &dom::ElementData) -> bool {
 pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
     PaintStyle {
         color: cs.color,
+        color_alpha: cs.color_alpha,
         font_size: cs.font_size,
         font_weight: cs.font_weight,
         italic: cs.italic,
