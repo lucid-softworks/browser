@@ -4886,6 +4886,31 @@ mod tests {
     }
 
     #[test]
+    fn mathml_presentation_hints_follow_live_attribute_changes() {
+        let doc = html::parse(
+            r#"<math dir="rtl" mathcolor="green" mathsize="30Px">
+            <mrow><mi style="direction:ltr">x</mi></mrow></math>
+            <script>
+            const math=document.querySelector('math'),row=math.firstElementChild;
+            const style=getComputedStyle(row);
+            console.log(row.tagName,style.direction,style.color,style.fontSize,getComputedStyle(row.firstElementChild).direction);
+            math.setAttribute("dir","ltr");
+            console.log(style.direction);
+            math.setAttribute("dir","RtL");
+            row.setAttribute("dir","auto");
+            console.log(style.direction);
+            math.removeAttribute("dir");
+            console.log(style.direction);
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["mrow rtl rgb(0, 128, 0) 30px ltr", "ltr", "rtl", "ltr"]
+        );
+    }
+
+    #[test]
     fn svg_local_paint_overrides_inherited_css_but_yields_to_author_rules() {
         let e = load_rendered(
             r##"<style>body{margin:0;fill:currentColor;stroke:blue;color:black}

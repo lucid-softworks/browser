@@ -1283,6 +1283,26 @@ pub(crate) fn presentational_hints(
     {
         out.push(("display".into(), "none".into()));
     }
+    if el.namespace.as_deref() == Some("http://www.w3.org/1998/Math/MathML") {
+        if let Some(dir) = el.attrs.get("dir") {
+            if dir.eq_ignore_ascii_case("rtl") || dir.eq_ignore_ascii_case("ltr") {
+                out.push(("direction".into(), dir.clone()));
+            }
+        }
+        if tag == "merror" {
+            out.push(("background-color".into(), "#ffffe0".into()));
+        }
+        for (name, property) in [
+            ("mathcolor", "color"),
+            ("mathbackground", "background-color"),
+            ("mathsize", "font-size"),
+        ] {
+            if let Some(value) = el.attrs.get(name) {
+                out.push((property.into(), value.to_ascii_lowercase()));
+            }
+        }
+        return out;
+    }
     if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
         if let Some(value) = el.attrs.get("pointer-events") {
             out.push(("pointer-events".into(), value.clone()));
