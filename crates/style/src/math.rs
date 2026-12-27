@@ -319,6 +319,15 @@ impl Parser<'_> {
             fraction.clamp(0., 1.)
         }))
     }
+    fn clamp_bound(&mut self, depth: usize) -> Option<Option<Quantity>> {
+        if let Some(tail) = self.rest.trim_start().strip_prefix("none") {
+            self.rest = tail;
+            Some(None)
+        } else {
+            self.expr(0, depth).map(Some)
+        }
+    }
+
     fn step_function(&mut self, name: &str, depth: usize) -> Option<Quantity> {
         use Quantity::*;
         let mut strategy = if name == "round" { "nearest" } else { name };
@@ -436,23 +445,20 @@ impl Parser<'_> {
             arg.sign_function(name == "abs")?
         } else if let Some(inner) = s.strip_prefix("clamp(") {
             self.rest = inner;
-            let Quantity::Scalar(minimum) = self.expr(0, depth + 1)? else {
-                return None;
-            };
+            let minimum = self.clamp_bound(depth + 1)?;
             self.rest = self.rest.trim_start().strip_prefix(',')?;
-            let Quantity::Scalar(value) = self.expr(0, depth + 1)? else {
-                return None;
-            };
+            let mut value = self.expr(0, depth + 1)?;
             self.rest = self.rest.trim_start().strip_prefix(',')?;
-            let Quantity::Scalar(maximum) = self.expr(0, depth + 1)? else {
-                return None;
-            };
+            let maximum = self.clamp_bound(depth + 1)?;
             self.rest = self.rest.trim_start().strip_prefix(')')?;
-            Quantity::Scalar(if minimum.is_nan() || value.is_nan() || maximum.is_nan() {
-                f64::NAN
-            } else {
-                minimum.max(value.min(maximum))
-            })
+            // clamp(MIN, VAL, MAX) is max(MIN, min(VAL, MAX)).
+            if let Some(bound) = maximum {
+                value = value.compare(bound, true)?;
+            }
+            if let Some(bound) = minimum {
+                value = value.compare(bound, false)?;
+            }
+            value
         } else if let Some((v, rest)) = [
             ("infinity", f64::INFINITY),
             ("-infinity", f64::NEG_INFINITY),
@@ -583,6 +589,29 @@ pub fn transform_value(input: &str) -> Option<TransformValue> {
         Quantity::Length(n, 0.) if n.is_finite() => Some(TransformValue::Pixels(n)),
         _ => None,
     }
+}
+
+/// Simplify constant lengths without substituting metrics for the element or viewport.
+pub fn specified_clamp(input: &str) -> Option<String> {
+    let clean = css::strip_comments(input);
+    let value = clean.trim();
+    if let Some(TransformValue::Pixels(n)) = transform_value(value) {
+        return Some(format!("calc({}px)", fmt(n)));
+    }
+    // A calc() wrapping only an unresolved math function is redundant.
+    let inner = value.strip_prefix("calc(")?.strip_suffix(')')?.trim();
+    let mut parser = Parser {
+        allow_size: false,
+        container_width: None,
+        basis: Some(1.),
+        rest: inner,
+        metrics: Metrics::default(),
+    };
+    // Parse one function, leaving any infix operator outside it untouched.
+    if !matches!(parser.expr(u8::MAX, 0)?, Quantity::Length(..)) || !parser.rest.trim().is_empty() {
+        return None;
+    }
+    Some(inner.to_string())
 }
 
 /// Serialize a specified <resolution [0,infinity]> without applying used-value

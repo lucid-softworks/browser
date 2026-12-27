@@ -145,6 +145,11 @@ pub(super) fn value(name: &str, v: &str) -> String {
             .saturating_sub(v.matches(')').count());
         return format!("{v}{}", ")".repeat(unclosed));
     }
+    if v.contains("clamp(") {
+        if let Some(value) = calc::specified_clamp(v) {
+            return value;
+        }
+    }
     if let Some(value) = calc::specified_progress(v) {
         return value;
     }

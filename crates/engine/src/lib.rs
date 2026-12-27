@@ -687,6 +687,25 @@ mod tests {
     }
 
     #[test]
+    fn clamp_length_folds_absolute_bounds_and_preserves_context() {
+        let mut e = load_rendered("<div></div>", "clamp.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const s=document.querySelector('div').style;
+            return ['clamp(1px, 2px, 3px)', 'clamp(30px, 40px, 20px)',
+                'calc(0px - clamp(1px, 1in, none))', 'clamp(none, 3px, 2px)',
+                'calc(clamp(1px, 1em, 1vh))', 'calc(clamp(1px, 1em, 1vh) + 2px)'].map(value=>{
+                    s.marginTop=value;
+                    return s.marginTop;
+                }).join('|');
+        })()"#
+            ),
+            "calc(2px)|calc(30px)|calc(-96px)|calc(2px)|clamp(1px, 1em, 1vh)|calc(clamp(1px, 1em, 1vh) + 2px)"
+        );
+    }
+
+    #[test]
     fn progress_folds_constants_and_defers_relative_lengths() {
         let mut e = load_rendered("<div></div>", "css-progress.html", 320, 200);
         assert_eq!(
