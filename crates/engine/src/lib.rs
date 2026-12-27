@@ -4858,6 +4858,43 @@ mod tests {
     }
 
     #[test]
+    fn script_type_defaults_before_trimming_and_overrides_language() {
+        let markup = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+            <script>console.log('missing')</script>
+            <script type="" language="unknown">console.log('empty')</script>
+            <script type="  " language="javascript">console.log('whitespace')</script>
+            <script type=" Text/JavaScript ">console.log('mime')</script>
+            <script language="JavaScript1.5">console.log('legacy')</script>
+            <script language=" JavaScript ">console.log('invalid')</script>
+            <script type="application/x-ecmascript">console.log('alias')</script>
+            <script type="text/javascript; charset=utf-8">console.log('parameter')</script>
+        </body></html>"#;
+        for doc in [html::parse(markup), html::xml::parse_xml(markup)] {
+            let (_, log) = run_scripts(doc, "https://example.com/");
+            assert_eq!(log, ["missing", "empty", "mime", "legacy", "alias"]);
+        }
+    }
+
+    #[test]
+    fn dynamically_inserted_scripts_use_the_same_type_rules() {
+        let mut engine = load_rendered("<body></body>", "script-types.html", 320, 200);
+        let result = engine.console_eval(r#"(() => {
+            window.runs = [];
+            for (const type of [null, '', ' ', '\t', ' Text/JavaScript ', 'text/javascript1.5', 'text/javascript1.6']) {
+                const script = document.createElement('script');
+                if (type !== null) script.setAttribute('type', type);
+                script.textContent = 'window.runs.push(document.currentScript.getAttribute("type"));';
+                document.body.appendChild(script);
+            }
+            return JSON.stringify(window.runs);
+        })()"#);
+        assert_eq!(
+            result,
+            r#"[null,""," Text/JavaScript ","text/javascript1.5"]"#
+        );
+    }
+
+    #[test]
     fn collects_script_sources_in_order_skipping_non_js() {
         let doc = html::parse(
             r#"<html><body>

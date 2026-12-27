@@ -22,19 +22,6 @@ pub fn collect_script_sources(doc: &dom::Document, base: &str) -> Vec<ScriptSour
 }
 
 fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, ScriptSource)> {
-    fn is_js_type(ty: Option<&str>) -> bool {
-        match ty {
-            None => true,
-            Some(t) => {
-                let t = t.trim().to_ascii_lowercase();
-                t.is_empty()
-                    || t == "text/javascript"
-                    || t == "application/javascript"
-                    || t == "text/ecmascript"
-                    || t == "application/ecmascript"
-            }
-        }
-    }
     fn walk(
         doc: &dom::Document,
         id: dom::NodeId,
@@ -43,7 +30,7 @@ fn collect_script_slots(doc: &dom::Document, base: &str) -> Vec<(dom::NodeId, Sc
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             if e.tag == "script" {
-                if is_js_type(e.attrs.get("type").map(String::as_str)) {
+                if e.script_type() == dom::ScriptType::Classic {
                     // External: HTML `src`, or SVG `href` / `xlink:href` (SVG script elements).
                     let ext = e
                         .attrs
@@ -159,13 +146,11 @@ fn collect_module_scripts(doc: &dom::Document, base: &str) -> (Vec<ModuleEntry>,
                 continue;
             }
         };
-        let Some(ty) = e.attrs.get("type").map(|t| t.trim()) else {
-            continue;
+        let module = match e.script_type() {
+            dom::ScriptType::Module => true,
+            dom::ScriptType::ImportMap => false,
+            _ => continue,
         };
-        let module = ty.eq_ignore_ascii_case("module");
-        if !module && !ty.eq_ignore_ascii_case("importmap") {
-            continue;
-        }
         if let Some(src) = e.attrs.get("src") {
             if module {
                 if let Some(url) = resolve_url(base, src) {
