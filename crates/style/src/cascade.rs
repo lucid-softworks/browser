@@ -247,6 +247,7 @@ fn force_style_colors(
     // stays visible.
     if drop_img {
         s.background_gradient = None;
+        s.extra_properties.remove("background-image");
         if paint_bg {
             s.background_image_url = None;
         }
@@ -1318,6 +1319,7 @@ pub(crate) fn compute_element_style<'a>(
     // These CSSOM-only entries are non-inherited; `extra_properties` otherwise begins as the
     // inherited text-property set.
     for property in [
+        "background-image",
         "object-fit",
         "object-position",
         "text-overflow",

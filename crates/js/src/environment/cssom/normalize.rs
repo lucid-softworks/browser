@@ -100,6 +100,9 @@ pub(super) fn value(name: &str, v: &str) -> String {
             anchor::serialize(&s, 0).unwrap_or(s)
         }
         "font-family" => style::serialize_font_family(v).unwrap_or_default(),
+        "background-image" if s.contains("-gradient(") => {
+            style::serialize_gradient(&s).unwrap_or(s)
+        }
         "content" | "quotes" => strings(&s),
         "font" => s.split('/').map(str::trim).collect::<Vec<_>>().join(" / "),
         "flex-grow" | "flex-shrink" => {

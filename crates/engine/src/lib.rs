@@ -784,6 +784,35 @@ mod tests {
     }
 
     #[test]
+    fn gradient_interpolation_round_trips_through_cssom() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                 const el = document.querySelector('div'), s = el.style;
+                 s.backgroundImage = 'linear-gradient(30deg, red, blue)';
+                 console.log(getComputedStyle(el).backgroundImage);
+                 s.backgroundImage = 'radial-gradient(in hsl longer hue ellipse 50% 2em, red, blue)';
+                 console.log(s.backgroundImage, getComputedStyle(el).backgroundImage);
+                 s.backgroundImage = 'conic-gradient(in xyz from 20deg, red, blue)';
+                 for (const bad of ['in srgb longer hue', 'in hsl shorter', 'in hsl hue', 'in lab in xyz'])
+                   s.backgroundImage = 'conic-gradient(' + bad + ', red, blue)';
+                 console.log(s.backgroundImage);
+                 s.backgroundImage = 'linear-gradient(in oklab, color(srgb 1 0 0), blue)';
+                 console.log(s.backgroundImage);
+                 s.backgroundImage = 'none';
+                 console.log(getComputedStyle(el).backgroundImage);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console, [
+            "linear-gradient(30deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+            "radial-gradient(50% 2em in hsl longer hue, red, blue) radial-gradient(50% 32px in hsl longer hue, rgb(255, 0, 0), rgb(0, 0, 255))",
+            "conic-gradient(from 20deg in xyz-d65, red, blue)",
+            "linear-gradient(color(srgb 1 0 0), blue)",
+            "none"
+        ]);
+    }
+
+    #[test]
     fn gradient_masks_composite_nested_descendants() {
         let path = std::env::temp_dir().join("browser_gradient_masks.html");
         std::fs::write(&path,"<body style='margin:0;background:white'><div style='width:100px;mask-image:linear-gradient(90deg,#0000 20%,#000 80%)'><div style='height:100px;background:red;-webkit-mask-image:linear-gradient(#0000 20%,#000 80%)'></div></div></body>").unwrap();
