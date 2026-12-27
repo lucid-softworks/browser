@@ -1131,8 +1131,10 @@ pub(crate) fn build_box(
                 && cs.float == style::Float::None
                 && !children.is_empty()
                 && children.iter().all(|child| {
-                    matches!(child.content, BoxContent::Block)
-                        && float_of(child, styles) != style::Float::None
+                    matches!(
+                        child.content,
+                        BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
+                    ) && float_of(child, styles) != style::Float::None
                 })
                 && cs.padding == style::Edges::default()
                 && cs.margin == style::Edges::default()

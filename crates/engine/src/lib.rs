@@ -4017,6 +4017,33 @@ mod tests {
     }
 
     #[test]
+    fn linked_float_and_tagline_share_clearance_with_the_menu_pseudo_element() {
+        let e = load_rendered(
+            r#"<style>
+              body {margin:0}
+              img {float:left;width:200px;height:101px;margin:1px}
+              aside {float:right;width:300px;height:40px;margin:58px 12px 12px}
+              nav::before {content:""; display:block;clear:both}
+              ul {margin:0;padding:0;overflow:hidden;list-style:none}
+              li {float:left}
+              li a {display:block;padding:5px 12px;height:20px}
+            </style><a href="/"><img id="logo" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E"></a>
+            <div></div><aside id="tagline"></aside>
+            <nav id="menu"><ul><li><a id="home">Home</a><li><a id="docs">Docs</a></ul></nav>"#,
+            "browser_float_menu_clear.html",
+            1280,
+            800,
+        );
+        let rect = |id| e.node_device_rect(e.node_by_attr_id(id).unwrap()).unwrap();
+        assert_eq!(rect("logo").y, 1.);
+        assert_eq!(rect("tagline").y, 58.);
+        assert_eq!(rect("menu").y, 0.);
+        assert_eq!(rect("home").y, 110.);
+        assert_eq!(rect("menu").height, 140.);
+        assert!(rect("docs").x >= rect("home").x + rect("home").width - 0.01);
+    }
+
+    #[test]
     fn generated_overlays_leave_flex_and_inline_siblings_in_flow() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

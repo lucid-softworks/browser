@@ -412,7 +412,7 @@ fn layout_block_beside_floats(
                             && image_is_block(c, styles))
                 });
                 if any_block {
-                    layout_block_children(boxx, child_ctx, styles, measurer)
+                    layout_block_children_with_floats(boxx, child_ctx, styles, measurer, floats)
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
                     let indent = text_indent_of(boxx.node, styles);
@@ -609,6 +609,16 @@ pub(crate) fn layout_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
+    layout_block_children_with_floats(boxx, ctx, styles, measurer, None)
+}
+
+fn layout_block_children_with_floats(
+    boxx: &mut LayoutBox,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    outer: Option<&FloatCtx>,
+) -> f32 {
     let mut content = boxx.dimensions.content;
     // The synthetic document box establishes the initial containing block.
     // Give its children a viewport basis without forcing an auto root to fill it.
@@ -654,6 +664,9 @@ pub(crate) fn layout_block_children(
     // Floats placed by this container (its own block formatting context). Empty for the common
     // float-free page, in which case every helper below is a cheap no-op and the flow is unchanged.
     let mut floats = FloatCtx::new(content.x, content.x + content.width);
+    if let Some(outer) = outer {
+        floats.inherit_clearance(outer);
+    }
     for child in &mut boxx.children {
         if is_out_of_flow(child, styles) {
             continue; // resolved separately; takes no space in flow
@@ -743,8 +756,13 @@ pub(crate) fn layout_block_children(
             BoxContent::Block => {
                 let adjacent = (!floats.is_empty()
                     && !child.style.clips_overflow
-                    && display_of(child, styles) == style::Display::Block)
-                    .then_some(&floats);
+                    && display_of(child, styles) == style::Display::Block
+                    && !style_of(child, styles).is_some_and(|s| {
+                        matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
+                            || s.contain_width
+                            || s.contain_height
+                    }))
+                .then_some(&floats);
                 grow_stack(|| {
                     layout_block_beside_floats(
                         child,
