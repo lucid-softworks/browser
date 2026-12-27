@@ -917,6 +917,8 @@ pub enum WhiteSpace {
     Pre,
     /// Preserve spaces and newlines; DO wrap long lines too.
     PreWrap,
+    /// Preserve spaces, count them at line ends, and allow wrapping after each.
+    BreakSpaces,
     /// Collapse runs of spaces/tabs (like `normal`) but preserve newlines as forced breaks.
     PreLine,
 }
@@ -924,13 +926,16 @@ pub enum WhiteSpace {
 impl WhiteSpace {
     /// Whether runs of spaces are preserved (not collapsed) under this mode.
     pub fn preserves_spaces(self) -> bool {
-        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap)
+        matches!(
+            self,
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces
+        )
     }
     /// Whether `\n` in the source is a forced line break under this mode.
     pub fn preserves_newlines(self) -> bool {
         matches!(
             self,
-            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces | WhiteSpace::PreLine
         )
     }
 }

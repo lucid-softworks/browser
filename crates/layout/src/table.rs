@@ -308,16 +308,22 @@ pub(crate) fn cell_min_content_width(
     });
     let mut max_word = 0.0f32;
     for w in &words {
-        for token in w.text.split_whitespace() {
-            let ww = run_width(
+        let measure = |token: &str| {
+            run_width(
                 measurer,
                 token,
                 w.style.font_size,
                 w.style.font_weight,
                 w.style.letter_spacing,
                 w.style.font_family.as_deref(),
-            );
-            max_word = max_word.max(ww);
+            )
+        };
+        if w.style.white_space == style::WhiteSpace::BreakSpaces {
+            max_word = max_word.max(measure(&w.text));
+        } else {
+            for token in w.text.split_whitespace() {
+                max_word = max_word.max(measure(token));
+            }
         }
     }
     // A nowrap inline formatting context has no soft breaks between words.

@@ -1529,11 +1529,14 @@ pub(crate) fn apply_declaration(
             _ => lower,
         };
         let computed = canonicalize_text_value(prop, computed, style, parent);
+        if matches!(prop, "white-space" | "white-space-collapse") && computed == "break-spaces" {
+            style.white_space = WhiteSpace::BreakSpaces;
+        }
         if prop == "text-wrap-mode" {
             style.white_space = match (style.white_space, computed.as_str()) {
                 (WhiteSpace::Normal, "nowrap") => WhiteSpace::Nowrap,
                 (WhiteSpace::Nowrap, "wrap") => WhiteSpace::Normal,
-                (WhiteSpace::PreWrap, "nowrap") => WhiteSpace::Pre,
+                (WhiteSpace::PreWrap | WhiteSpace::BreakSpaces, "nowrap") => WhiteSpace::Pre,
                 (WhiteSpace::Pre, "wrap") => WhiteSpace::PreWrap,
                 (current, _) => current,
             };
