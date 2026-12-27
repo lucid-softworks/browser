@@ -9358,6 +9358,35 @@ mod tests {
     }
 
     #[test]
+    fn blank_frame_document_close_completes_each_write_once() {
+        let page = html::parse("<body></body>");
+        let script = r#"
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            const doc = frame.contentDocument;
+            let loads = 0;
+            frame.onload = () => {
+                console.log(++loads, frame.contentDocument.body.textContent);
+                if (loads === 1) {
+                    doc.open();
+                    doc.write("<p>next</p>");
+                    doc.close();
+                }
+            };
+            doc.open();
+            doc.write("superseded");
+            doc.close();
+            doc.open();
+            doc.write("<ruby>a<rt>b</ruby>");
+            doc.close();
+            doc.close();
+            console.log("closed");
+        "#;
+        let (_, results) = run_with_dom(page, vec![script.to_owned()], "https://example.test/");
+        assert_eq!(results[0].error, None, "{results:?}");
+        assert_eq!(results[0].console, ["closed", "1 ab", "2 next"]);
+    }
+
+    #[test]
     fn blank_frame_adoption_moves_the_original_wrapper() {
         let page = html::parse(r#"<body><iframe src="about:blank"></iframe></body>"#);
         let script = r#"
