@@ -73,7 +73,8 @@ fn option_value(ctx: &mut Ctx, el: &Value) -> Js {
     if !matches!(v, Null | Undefined) {
         return Ok(v);
     }
-    Ok(Value::str(field(ctx, el, "textContent")?.trim()))
+    let id = node(ctx, el)?;
+    reflection::option_text(ctx, id)
 }
 use dom::{Document, NodeData, NodeId};
 pub(super) fn node(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
@@ -233,6 +234,43 @@ fn select(ctx: &mut Ctx, el: Value, key: &str, value: Option<&Value>) -> Js {
         Ok(Value::str(""))
     }
 }
+pub(super) fn install_checkedness(ctx: &mut Ctx, prototype: &Value) {
+    for key in ["checked", "indeterminate"] {
+        let get = ctx.new_native_fn(
+            &format!("get {key}"),
+            0,
+            Rc::new(move |ctx, el, _| {
+                let id = node(ctx, &el)?;
+                let state = host_state(ctx);
+                let doc = state.doc.borrow();
+                Ok(Bool(if key == "checked" {
+                    doc.input_checked(id)
+                } else {
+                    doc.get(id).indeterminate
+                }))
+            }),
+        );
+        let set = ctx.new_native_fn(
+            &format!("set {key}"),
+            1,
+            Rc::new(move |ctx, el, args| {
+                let id = node(ctx, &el)?;
+                let value = arg(args, 0).boolean_value(ctx);
+                let state = host_state(ctx);
+                state.bump_dom_version();
+                let mut doc = state.doc.borrow_mut();
+                if key == "checked" {
+                    doc.get_mut(id).checkedness = Some(value);
+                } else {
+                    doc.get_mut(id).indeterminate = value;
+                }
+                Ok(Undefined)
+            }),
+        );
+        ctx.define_accessor_value(prototype, key, Some(get), Some(set), true);
+    }
+}
+
 fn value(ctx: &mut Ctx, el: Value, kind: &str, key: &str, v: Option<&Value>) -> Js {
     if matches!(kind, "select" | "option") {
         return select(ctx, el, key, v);
@@ -292,6 +330,12 @@ fn value(ctx: &mut Ctx, el: Value, kind: &str, key: &str, v: Option<&Value>) -> 
     } else {
         call(ctx, "__setInputValue", &[raw, text.clone()])?;
     }
+    let id = node(ctx, &el)?;
+    host_state(ctx)
+        .doc
+        .borrow_mut()
+        .get_mut(id)
+        .value_user_edited = false;
     if !ctx.values_strict_equal(&old, &text) && (kind == "textarea" || text_input(ctx, &el)) {
         caret(ctx, &el, &text)?;
     }
@@ -325,7 +369,9 @@ pub(crate) fn dialog(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value])
             std::sync::Arc::make_mut(&mut host_state(ctx).doc.borrow_mut().modal_dialogs)
                 .insert(id);
         }
-        return call(ctx, "__setAttr", &[raw, Value::str("open"), Value::str("")]);
+        call(ctx, "__setAttr", &[raw, Value::str("open"), Value::str("")])?;
+        focus::dialog(ctx, &el)?;
+        return Ok(Undefined);
     }
     let result = args
         .first()

@@ -86,6 +86,19 @@ fn fit(v: &str) -> bool {
                 .is_some_and(|v| v >= 0.)
     })) && it.next().is_none()
 }
+fn will_change(value: &str) -> bool {
+    let parts = split(value, |c| c == ',');
+    parts.iter().all(|feature| {
+        style::custom_ident(feature).is_some_and(|ident| {
+            match ident.to_ascii_lowercase().as_str() {
+                "auto" => parts.len() == 1,
+                "will-change" | "none" | "all" => false,
+                _ => true,
+            }
+        })
+    })
+}
+
 pub(super) fn valid(name: &str, value: &str) -> bool {
     let lower = css::strip_comments(value).trim().to_ascii_lowercase();
     let v = lower.as_str();
@@ -98,8 +111,14 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if matches!(name, "filter" | "backdrop-filter") {
         return style::serialize_filter(value).is_some();
     }
+    if super::image_set::handles(name, v) {
+        return super::image_set::serialize(name, value).is_some();
+    }
     if name == "font-family" {
         return style::serialize_font_family(value).is_some();
+    }
+    if name == "will-change" {
+        return will_change(v);
     }
     if name == "font" {
         return one("caption icon menu message-box small-caption status-bar", v)
@@ -117,12 +136,24 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if !svg.is_empty() {
         return svg.contains(&v);
     }
+    if name == "content" && v.contains("counter") {
+        return super::normalize::counter_content(value).is_some();
+    }
     if COLOR_LONGHANDS.contains(&name) {
         return color(v);
     }
     if OPACITY_VALUED.contains(&name) {
         return number(v.strip_suffix('%').unwrap_or(v)).is_some();
     }
+    // At parse time sibling-index() has a known integer type. Its actual
+    // value is resolved against the element during cascade.
+    let typed;
+    let v = if calc::has_exponential(v) && v.contains("sibling-index()") {
+        typed = v.replace("sibling-index()", "1");
+        typed.as_str()
+    } else {
+        v
+    };
     if calc::has_step_or_sign(v) {
         if NONNEG_LENGTH_LONGHANDS.contains(&name)
             || matches!(
@@ -131,7 +162,13 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
             )
         {
             // Only the dimension matters here. Layout supplies the actual percentage basis.
-            return calc::Metrics::default().length(v, Some(1.)).is_some();
+            return calc::Metrics {
+                fs: 16.,
+                rfs: 16.,
+                ..Default::default()
+            }
+            .length(v, Some(1.))
+            .is_some();
         }
         if name == "scale" {
             return words(v).iter().all(|part| {

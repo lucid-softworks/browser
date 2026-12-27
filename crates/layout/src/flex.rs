@@ -301,7 +301,16 @@ pub(crate) fn layout_flex_with_height(
         };
         // Base main size (content-box): flex-basis (px, then percentage of the container main size),
         // else explicit main size, else intrinsic.
-        let base_content = if let Some(fb) = ccs.flex_basis {
+        let basis = ccs.flex_basis.or_else(|| {
+            if main_avail.is_finite() && style::math::has_exponential(&ccs.flex_basis_css) {
+                style::math::Metrics::current(ccs.font_size)
+                    .length(&ccs.flex_basis_css, Some(main_avail))
+                    .map(|v| v.max(0.))
+            } else {
+                None
+            }
+        });
+        let base_content = if let Some(fb) = basis {
             fb
         } else if let Some(pct) = ccs.flex_basis_pct.filter(|_| main_avail.is_finite()) {
             (main_avail * pct - main_edges).max(0.0)
@@ -316,18 +325,17 @@ pub(crate) fn layout_flex_with_height(
                 })
                 .unwrap_or_else(|| intrinsic_cross_height(child, styles, measurer))
         };
-        let base_main =
-            if !main_horizontal && ccs.flex_basis.is_none() && ccs.flex_basis_pct.is_none() {
-                flex_outer_height(
-                    child,
-                    styles,
-                    base_content + main_edges,
-                    definite_height,
-                    true,
-                )
-            } else {
-                base_content + main_edges
-            };
+        let base_main = if !main_horizontal && basis.is_none() && ccs.flex_basis_pct.is_none() {
+            flex_outer_height(
+                child,
+                styles,
+                base_content + main_edges,
+                definite_height,
+                true,
+            )
+        } else {
+            base_content + main_edges
+        };
         // Cross base size (content-box) for the item.
         let cross_content = if let Some((_, h)) = image_size {
             h
@@ -355,7 +363,7 @@ pub(crate) fn layout_flex_with_height(
         let auto_min = if main_horizontal
             && ccs.min_width.is_none()
             && (ccs.display == style::Display::Block
-                || ccs.flex_basis.is_some()
+                || basis.is_some()
                 || ccs.flex_basis_pct.is_some()
                 || (matches!(
                     ccs.display,

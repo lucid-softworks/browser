@@ -1,6 +1,7 @@
 //! DOM name validation and arena allocation for Document element factories.
 use super::*;
 mod attributes;
+pub(super) use attributes::by_ns;
 pub(super) mod document;
 mod transfer;
 

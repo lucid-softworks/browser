@@ -240,6 +240,31 @@ pub fn parse(html: &str) -> Document {
     Parser::new(html).run()
 }
 
+/// Parse into a disposable arena with the receiving element as the context.
+/// Keep the synthetic document skeleton separate from the fragment contents.
+/// If table wrappers will be replaced by their children, there is no table
+/// insertion anchor for fostered content. Append it in token order instead.
+pub fn parse_fragment(html: &str, context: &str, unwrap_tables: bool) -> Document {
+    let mut parser = Parser::new(html);
+    parser.ensure_body();
+    parser.doc.quirks_mode = false;
+    parser.context = Some(context);
+    parser.unwrap_tables = unwrap_tables;
+    if is_rawtext(context) || context == "plaintext" {
+        parser.text_buf.push_str(html);
+        parser.pos = html.len();
+    } else if is_rcdata(context) {
+        while parser.pos < html.len() {
+            parser.consume_text_until_lt();
+            if parser.pos < html.len() {
+                parser.text_buf.push('<');
+                parser.pos += 1;
+            }
+        }
+    }
+    parser.run()
+}
+
 mod decoding;
 mod entities;
 pub use decoding::parse_bytes;
@@ -293,6 +318,8 @@ struct Parser<'a> {
     head: Option<NodeId>,
     /// The `<body>` element once created.
     body: Option<NodeId>,
+    context: Option<&'a str>,
+    unwrap_tables: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -309,6 +336,8 @@ impl<'a> Parser<'a> {
             html: None,
             head: None,
             body: None,
+            context: None,
+            unwrap_tables: false,
         }
     }
 
@@ -641,6 +670,80 @@ impl<'a> Parser<'a> {
             .to_string()
     }
 
+    /// In a fragment, foster non-table content just before the nearest table.
+    /// Leave the open-element stack intact so children follow their foster parent.
+    fn fragment_insert(&mut self, data: NodeData, foster: bool) -> NodeId {
+        let parent = self.current_parent();
+        if self.context.is_some()
+            && foster
+            && matches!(
+                self.tag_of(parent),
+                "table" | "tr" | "thead" | "tbody" | "tfoot"
+            )
+        {
+            for &id in self.open.iter().rev() {
+                match self.tag_of(id) {
+                    "template" => break,
+                    "table" => {
+                        if self.unwrap_tables {
+                            return self.doc.append_child(id, data);
+                        }
+                        if let Some(dst) = self.doc.get(id).parent {
+                            let node = self.doc.alloc(data, Some(dst));
+                            let children = &mut self.doc.get_mut(dst).children;
+                            let at = children
+                                .iter()
+                                .rposition(|&n| n == id)
+                                .unwrap_or(children.len());
+                            children.insert(at, node);
+                            return node;
+                        }
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+        }
+        self.doc.append_child(parent, data)
+    }
+
+    fn fragment_table_start(&mut self, tag: &str) {
+        if !matches!(tag, "td" | "th" | "tr" | "col") {
+            return;
+        }
+        let Some(context) = self.context else { return };
+        let mut name = context;
+        for (index, &id) in self.open.iter().enumerate().rev() {
+            match self.tag_of(id) {
+                "template" | "td" | "th" => return,
+                "tr" | "thead" | "tbody" | "tfoot" | "table" | "colgroup" => {
+                    name = match self.tag_of(id) {
+                        "table" => "table",
+                        "tr" => "tr",
+                        "colgroup" => "colgroup",
+                        _ => "tbody",
+                    };
+                    self.open.truncate(index + 1);
+                    break;
+                }
+                _ => (),
+            }
+        }
+        let row =
+            matches!(name, "table" | "tbody" | "thead" | "tfoot") && matches!(tag, "td" | "th");
+        if name == "table" {
+            let group = self.doc.append_element(
+                self.current_parent(),
+                if tag == "col" { "colgroup" } else { "tbody" },
+            );
+            self.open.push(group);
+        }
+        if row {
+            let tr = self.doc.append_element(self.current_parent(), "tr");
+            self.open.push(tr);
+        }
+    }
+
     fn flush_text(&mut self) {
         if self.text_buf.is_empty() {
             return;
@@ -663,8 +766,8 @@ impl<'a> Parser<'a> {
             }
         }
         let text = std::mem::take(&mut self.text_buf);
-        let parent = self.current_parent();
-        self.doc.append_child(parent, NodeData::Text(text));
+        let foster = !text.trim().is_empty();
+        self.fragment_insert(NodeData::Text(text), foster);
     }
 
     // ---- comments / doctype ----
@@ -786,7 +889,13 @@ impl<'a> Parser<'a> {
     fn parse_start_tag(&mut self) {
         // cursor on '<'
         self.pos += 1;
-        let tag = self.read_tag_name();
+        let mut tag = self.read_tag_name();
+        if self.context.is_some()
+            && tag == "image"
+            && matches!(&self.doc.get(self.current_parent()).data,NodeData::Element(e) if e.namespace.is_none())
+        {
+            tag = "img".into()
+        }
         if tag.is_empty() {
             // Shouldn't happen given the caller's check, but be defensive.
             return;
@@ -797,6 +906,7 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_whitespace();
             match self.peek_at(0) {
+                None if self.context.is_some() => return,
                 None => break,
                 Some(b'>') => {
                     self.pos += 1;
@@ -959,6 +1069,7 @@ impl<'a> Parser<'a> {
             _ => {}
         }
 
+        self.fragment_table_start(&tag);
         let parent = self.current_parent();
         let namespace = match &self.doc.get(parent).data {
             NodeData::Element(el) if el.namespace.is_some() && !integration_point(el, &tag) => {
@@ -989,14 +1100,32 @@ impl<'a> Parser<'a> {
         };
 
         let is_foreign = namespace.is_some();
-        let node = self.doc.append_child(
-            parent,
+        let foster = !matches!(
+            tag.as_str(),
+            "caption"
+                | "col"
+                | "colgroup"
+                | "tbody"
+                | "thead"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+                | "script"
+                | "style"
+                | "template"
+        ) && !(tag == "input"
+            && attrs
+                .get("type")
+                .is_some_and(|v| v.eq_ignore_ascii_case("hidden")));
+        let node = self.fragment_insert(
             NodeData::Element(ElementData {
                 value: None,
                 tag: tag.clone(),
                 attrs,
                 namespace,
             }),
+            foster,
         );
 
         if is_void(&tag) || (self_closing && is_foreign) {
@@ -1110,11 +1239,32 @@ impl<'a> Parser<'a> {
     /// element and wrap its existing contents in a clone. Subsequent text stays
     /// inside the paragraph, outside the formatting that just ended.
     fn adopt_paragraph(&mut self, idx: usize) -> bool {
-        if self.open.len() != idx + 2 {
+        let Some(&paragraph) = self.open.last() else {
+            return false;
+        };
+        if self.open.len() < idx + 2 {
             return false;
         }
         let formatting = self.open[idx];
-        let paragraph = self.open[idx + 1];
+        let direct = self.open.len() == idx + 2 && self.tag_of(paragraph) == "p";
+        // In fragments a special block can be separated from the formatting
+        // element by inline wrappers. Keep those wrappers in their old parent.
+        if !direct
+            && (self.context.is_none()
+                || !matches!(
+                    self.tag_of(paragraph),
+                    "p" | "article" | "aside" | "div" | "section" | "nav" | "main" | "blockquote"
+                )
+                || self.open[idx + 1..self.open.len() - 1].iter().any(|&id| {
+                    matches!(
+                        self.tag_of(id),
+                        "table" | "td" | "th" | "template" | "div" | "p"
+                    )
+                }))
+        {
+            return false;
+        }
+        let block_parent = self.open[self.open.len() - 2];
         let NodeData::Element(el) = &self.doc.get(formatting).data else {
             return false;
         };
@@ -1135,8 +1285,7 @@ impl<'a> Parser<'a> {
                     | "tt"
                     | "u"
             )
-            || self.tag_of(paragraph) != "p"
-            || self.doc.get(formatting).children.last() != Some(&paragraph)
+            || self.doc.get(block_parent).children.last() != Some(&paragraph)
         {
             return false;
         }
@@ -1145,7 +1294,7 @@ impl<'a> Parser<'a> {
         };
         // The open paragraph is the last child, since insertion is append-only.
         let copy = el.clone();
-        self.doc.get_mut(formatting).children.pop();
+        self.doc.get_mut(block_parent).children.pop();
         self.doc.get_mut(parent).children.push(paragraph);
         self.doc.get_mut(paragraph).parent = Some(parent);
 
@@ -1155,7 +1304,8 @@ impl<'a> Parser<'a> {
             self.doc.get_mut(child).parent = Some(wrapper);
         }
         self.doc.get_mut(wrapper).children = contents;
-        self.open.remove(idx);
+        self.open.truncate(idx);
+        self.open.push(paragraph);
         true
     }
 

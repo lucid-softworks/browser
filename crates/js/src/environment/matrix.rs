@@ -1,6 +1,8 @@
 //! DOMMatrix and DOMMatrixReadOnly share their column-major component store.
 //! Whether a matrix is 2D depends on how it was created and modified.
 use super::*;
+pub(super) mod dictionary;
+mod stringifier;
 mod transform;
 
 const STATES: &str = "geometry.matrices";
@@ -161,5 +163,6 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             }
         }
     }
-    Ok(())
+    dictionary::install(ctx)?;
+    stringifier::install(ctx)
 }

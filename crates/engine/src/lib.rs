@@ -335,6 +335,69 @@ mod tests {
     }
 
     #[test]
+    fn matrix_stringifier_uses_internal_components_and_rejects_nonfinite_values() {
+        let doc = html::parse(
+            r#"<script>
+          console.log(String(new DOMMatrix()));
+          const m=new DOMMatrixReadOnly([1,-0,0,1,2,3]);
+          Object.defineProperty(m,"m41",{get(){throw Error("unexpected getter")}});
+          console.log(String(m));
+          console.log(String(WebKitCSSMatrix.fromMatrix({m13:4,m43:7})));
+          try {String(new DOMMatrix([1,0,0,1,Infinity,0]))} catch(e){console.log(e.name)}
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "matrix(1, 0, 0, 1, 0, 0)",
+                "matrix(1, 0, 0, 1, 2, 3)",
+                "matrix3d(1, 0, 4, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 7, 1)",
+                "InvalidStateError"
+            ]
+        );
+    }
+
+    #[test]
+    fn matrix_dictionary_validation_precedes_canvas_mutation() {
+        let doc = html::parse(
+            r#"<canvas width=10 height=10></canvas><script>
+          let m=DOMMatrix.fromMatrix({a:2,m42:4});
+          console.log(m.a,m.m11,m.f,m.m42,m.d,m.is2D);
+          console.log(m.multiply({e:3}).e,m.e,m.preMultiplySelf({e:3}).e);
+          console.log(DOMMatrixReadOnly.fromMatrix({m43:2}).is2D);
+          const ctx=document.querySelector("canvas").getContext("2d");
+          ctx.setTransform({m41:3,f:1});
+          for(const op of [()=>ctx.setTransform({a:1,m11:2}),()=>m.multiplySelf({is2D:true,m13:1})]){
+            try{op()}catch(e){console.log(e.name)}
+          }
+          ctx.setTransform({d:Infinity});
+          const saved=ctx.getTransform();
+          console.log(saved instanceof DOMMatrix,saved.e,saved.m42,m.e);
+          ctx.resetTransform();
+          const path=new Path2D(), next=new Path2D();
+          path.rect(0,0,2,2);
+          next.addPath(path,{m41:4,m42:5});
+          ctx.fill(next);
+          console.log(ctx.getImageData(0,0,1,1).data[3],ctx.getImageData(4,5,1,1).data[3]);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "2 2 4 4 1 true",
+                "6 0 3",
+                "false",
+                "TypeError",
+                "TypeError",
+                "true 3 1 3",
+                "0 255"
+            ]
+        );
+    }
+
+    #[test]
     fn canvas_ink_bounds_exclude_trailing_spaces_and_follow_alignment() {
         let face = SystemFont::from_bytes(
             include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
@@ -358,6 +421,34 @@ mod tests {
             ].join(',');
         })()"#);
         assert_eq!(result, "true,true,true,true,true,true");
+    }
+
+    #[test]
+    fn an_plus_b_requires_complete_tokens_in_selectors_and_css_rules() {
+        let doc = html::parse(
+            r#"<style></style><script>
+          const style=document.querySelector("style");
+          for(const pseudo of ["nth-child","nth-last-child","nth-of-type","nth-last-of-type"]){
+            const bad=[ "n- 1 2", "+ 1n", "12 n", "+ n + 7", "n-+1", "n1" ];
+            let errors=0;
+            for(const arg of bad){
+              try {document.querySelector(":"+pseudo+"("+arg+")")} catch(e){if(e.name==="SyntaxError")errors++}
+            }
+            style.textContent=bad.map(arg=>":"+pseudo+"("+arg+"){}").join("")+":"+pseudo+"( +n + 7 ){}";
+            console.log(errors,style.sheet.cssRules.length,style.sheet.cssRules[0].selectorText);
+          }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "6 1 :nth-child(n+7)",
+                "6 1 :nth-last-child(n+7)",
+                "6 1 :nth-of-type(n+7)",
+                "6 1 :nth-last-of-type(n+7)"
+            ]
+        );
     }
 
     #[test]
@@ -417,6 +508,26 @@ mod tests {
             (width.parse::<f32>().unwrap() - expected).abs() < 0.1,
             "{width} vs {expected}"
         );
+    }
+
+    #[test]
+    fn unicode_range_descriptor_rejects_invalid_lists_atomically() {
+        let doc = html::parse(
+            r#"<style>@font-face {font-family: Demo; src: url(a.ttf); unicode-range: U+0041}</style>
+        <script>
+        const face=document.styleSheets[0].cssRules[0].style;
+        const read=()=>face.getPropertyValue("unicode-range");
+        console.log(read());
+        face.setProperty("unicode-range","u/**/+/**/a/**/?, u+1e/**/-20");
+        console.log(read());
+        for (const invalid of ["u+0,U+110000","U+ 10","U+4-3","U+?A","U+10,"]) {
+            face.setProperty("unicode-range",invalid);
+        }
+        console.log(read(),face.getPropertyValue("font-family"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["U+41", "U+A0-AF, U+1E-20", "U+A0-AF, U+1E-20 Demo"]);
     }
 
     #[test]
@@ -552,6 +663,26 @@ mod tests {
                 values.push(el.style.scale);
             }
             values.join('|')"#),"calc(1)|1|calc(0.5)|calc(1)|calc(2)|sin(var(--a))");
+    }
+
+    #[test]
+    fn exponential_math_resolves_typed_declarations() {
+        let doc = html::parse(
+            r#"<div><b></b><i></i><b></b><p></p></div><script>
+            const p=document.querySelector('p'), c=getComputedStyle(p);
+            p.style.zIndex="pow(1,1)";
+            p.style.marginLeft="hypot(3px,4px)";
+            console.log(c.zIndex,c.marginLeft);
+            p.style.zIndex="sqrt(pow(sibling-index(),2))";
+            p.style.marginLeft="calc(2px * sqrt(9))";
+            console.log(c.zIndex,c.marginLeft);
+            p.style.zIndex="pow(2px,2)";
+            p.style.marginLeft="hypot(2px, 4s)";
+            console.log(c.zIndex,c.marginLeft);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["1 5px", "4 6px", "4 6px"]);
     }
 
     #[test]
@@ -709,6 +840,45 @@ mod tests {
         assert_eq!(
             immediate_refresh(&doc, base, base).as_deref(),
             Some("https://example.org/first")
+        );
+    }
+
+    #[test]
+    fn location_protocol_rejects_invalid_schemes_before_navigation() {
+        let mut e = load_rendered(
+            "<body><script>window.ready = true</script></body>",
+            "browser_location_protocol.html",
+            320,
+            200,
+        );
+        let href = e.console_eval("location.href");
+        assert_eq!(
+            e.console_eval(
+                r#"['x\0','\0x','1x','x!',' x','x ','\t'].every(s => {
+            try { location.protocol = s; return false; }
+            catch (e) { return e instanceof DOMException && e.name === 'SyntaxError'; }
+        })"#
+            ),
+            "true"
+        );
+        assert_eq!(e.console_eval("location.href"), href);
+        assert_eq!(e.take_navigation_request(), None);
+        let doc = html::parse(
+            r#"<script>
+            const url = new URL(location.href);
+            url.protocol = 'x!';
+            console.log(url.href);
+            location.protocol = 'hTt\np:';
+            console.log(location.href);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/path?a#b");
+        assert_eq!(
+            logs,
+            [
+                "https://example.org/path?a#b",
+                "http://example.org/path?a#b"
+            ]
         );
     }
 
@@ -890,6 +1060,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn will_change_rejects_invalid_lists_without_overwriting_the_declaration() {
+        let doc = html::parse(
+            r#"<script>
+          const s=document.createElement("div").style;
+          s.willChange="transform, --custom,contents";
+          for(const v of ["auto transform","auto, opacity","color, INHERIT","all","opacity,","-2bad","will-change","none","opacity, default"]){
+            s.setProperty("will-change",v);
+            if(CSS.supports("will-change",v))console.log("unexpected",v);
+          }
+          console.log(s.willChange);
+          s.willChange="auto";
+          console.log(s.willChange,CSS.supports("will-change","scroll-position, transform"));
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(log, ["transform, --custom, contents", "auto true"]);
+    }
+
+    #[test]
+    fn registered_property_multipliers_validate_before_reserving_a_name() {
+        let doc = html::parse(
+            r#"<script>
+          function register(name,syntax,initialValue) {
+            try{CSS.registerProperty({name,syntax,initialValue,inherits:false});console.log("ok")}
+            catch(e){console.log(e.name)}
+          }
+          register("--paint","<color>#","yellow blue");
+          register("--paint","<color>#","yellow, rgb(1,2,3)");
+          register("--paint","<color>#","red");
+          register("--sizes","<length>+","1px, 2px");
+          register("--sizes","<length>+","1px calc(2px + 3px)");
+          register("--mix","<integer>+ | <length>+","1 2px");
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "SyntaxError",
+                "ok",
+                "InvalidModificationError",
+                "SyntaxError",
+                "ok",
+                "SyntaxError"
+            ]
+        );
     }
 
     #[test]
@@ -1892,6 +2111,38 @@ mod tests {
     }
 
     #[test]
+    fn passive_listener_defaults_distinguish_root_targets_and_explicit_false() {
+        let doc = html::parse(
+            r#"<body><div></div><script>
+        function cancel(target, type, options) {
+            const evt=new Event(type,{cancelable:true});
+            function prevent(e) {e.preventDefault();}
+            target.addEventListener(type,prevent,options);
+            const result=target.dispatchEvent(evt);
+            target.removeEventListener(type,prevent,options);
+            return result + "/" + evt.defaultPrevented;
+        }
+        for(const target of [window,document,document.documentElement,document.body,document.querySelector("div")]){
+            console.log(cancel(target,"touchstart"),cancel(target,"wheel",{passive:undefined}),
+                        cancel(target,"mousewheel",{passive:false}),cancel(target,"touchend",{passive:true}));
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        let root = "true/false true/false false/true true/false";
+        assert_eq!(
+            logs,
+            [
+                root,
+                root,
+                root,
+                root,
+                "false/true false/true false/true true/false"
+            ]
+        );
+    }
+
+    #[test]
     fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
         let mut e = load_rendered(
             r#"<body style="margin:0">
@@ -2646,6 +2897,25 @@ mod tests {
     }
 
     #[test]
+    fn dialog_focus_delegates_within_each_shadow_tree() {
+        let mut e = load_rendered(
+            r#"<body><dialog><button>First</button><div autofocus></div></dialog>"#,
+            "dialog-shadow-focus.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const d=document.querySelector('dialog'),host=d.querySelector('div');
+            const r=host.attachShadow({mode:'open',delegatesFocus:true});
+            r.innerHTML='<button disabled>Disabled</button><button>Other</button><button autofocus>Target</button>';
+            d.showModal();
+            const ok=document.activeElement===host && r.activeElement===r.lastChild;
+            d.close();host.removeAttribute('autofocus');d.show();
+            return ok && document.activeElement===d.firstChild && r.activeElement===null;
+        })()"#),"true");
+    }
+
+    #[test]
     fn document_autofocus_uses_first_available_control_once() {
         let mut e = load_rendered(
             r#"<body><input type="hidden" autofocus><input disabled autofocus>
@@ -2674,6 +2944,38 @@ mod tests {
             300,
         );
         assert_eq!(e.console_eval("document.activeElement.id"), "chosen");
+    }
+
+    #[test]
+    fn input_type_change_only_blurs_when_focusability_is_lost() {
+        let mut e = load_rendered(
+            r#"<body><input type=button id=field>"#,
+            "input-type-focus.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const field=document.querySelector('input'), events=[];
+            field.onfocus=()=>events.push('focus');
+            field.onblur=()=>events.push('blur');
+            field.focus();
+            if(document.activeElement!==field) return 'button';
+            field.type='text';
+            if(document.activeElement!==field || !field.matches(':focus-visible'))return 'text';
+            field.type='HIDDEN';
+            if(document.activeElement!==document.body || field.matches(':focus'))return 'hidden';
+            field.focus();
+            field.type='button';
+            if(document.activeElement===field)return 'refocus';
+            field.focus();
+            field.setAttribute('type','hidden');
+            return events.join(',');
+        })()"#
+            ),
+            "focus,blur,focus,blur"
+        );
     }
 
     #[test]
@@ -2870,6 +3172,36 @@ mod tests {
         assert_eq!(
             e.take_navigation_request().unwrap().0,
             "https://example.org/?q="
+        );
+    }
+
+    #[test]
+    fn editing_insert_image_replaces_text_and_collapses_after_the_image() {
+        let mut e = load_rendered(
+            "<div contenteditable>foobar</div>",
+            "edit-image.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const host=document.querySelector("div"),sel=getSelection();
+            function image(src){
+                const ok=document.execCommand("insertImage",false,src);
+                return [ok,host.innerHTML,sel.isCollapsed,sel.anchorNode===host,sel.anchorOffset].join('|');
+            }
+            sel.collapse(host.firstChild,3);
+            image("/img/lion.svg")
+        "#),r#"true|foo<img src="/img/lion.svg">bar|true|true|2"#);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            host.innerHTML="<b>fooBARbaz</b>";
+            const text=host.firstChild.firstChild;
+            sel.setBaseAndExtent(text,3,text,6);
+            [document.execCommand("insertImage",false,""),sel.toString(),image('a"b')].join('|')
+        "#
+            ),
+            r#"false|BAR|true|<b>foo</b><img src="a&quot;b"><b>baz</b>|true|true|2"#
         );
     }
 
@@ -3169,6 +3501,48 @@ mod tests {
     }
 
     #[test]
+    fn user_edits_enable_length_constraints_until_script_assigns_the_value() {
+        let mut e = load_rendered(
+            "<input minlength=2 maxlength=2><textarea minlength=3 maxlength=3></textarea>",
+            "validity-length.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            let control=document.querySelector("input"), state=control.validity;
+            function flags(){return [state.tooShort,state.tooLong,state.valid].join('|');}
+            control.focus();control.value='abc';flags()
+        "#
+            ),
+            "false|false|true"
+        );
+        e.console_eval(
+            "control.value='';control.addEventListener('input',()=>control.title=flags())",
+        );
+        e.dispatch_key("a", "KeyA");
+        assert_eq!(e.console_eval("control.title"), "true|false|false");
+        e.dispatch_key("b", "KeyB");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
+        assert_eq!(
+            e.console_eval("control.maxLength=1;flags()"),
+            "false|true|false"
+        );
+        assert_eq!(
+            e.console_eval("control.value=control.value;flags()"),
+            "false|false|true"
+        );
+        e.console_eval("control=document.querySelector('textarea');control.focus();state=control.validity;control.value='🍎'");
+        e.dispatch_key("x", "KeyX");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("flags()"), "true|false|false");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
+    }
+
+    #[test]
     fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><script>
@@ -3311,6 +3685,36 @@ mod tests {
     }
 
     #[test]
+    fn option_text_tracks_descendant_mutations_and_preserves_nonbreaking_spaces() {
+        let doc = html::parse(
+            r#"<body><script>
+            const o=document.createElement('option');
+            const span=document.createElement('span');
+            span.textContent='B\u00a0\u00a0C ';
+            o.append(' \t A\r\n',span);
+            console.log(JSON.stringify(o.text));
+            span.firstChild.data=' D ';
+            console.log(o.text,o.value,o.label);
+            o.value='explicit';
+            o.text='  next\f value  ';
+            console.log(o.text,o.value,o.childNodes.length,span.parentNode);
+            o.text='';
+            console.log(o.firstChild);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "\"A B\u{a0}\u{a0}C\"",
+                "A D A D A D",
+                "next value explicit 1 null",
+                "null"
+            ]
+        );
+    }
+
+    #[test]
     fn input_picker_requires_and_consumes_one_user_activation() {
         let mut e = load_rendered(
             r#"<button id="trigger">activate</button><input id="date" type="date">
@@ -3340,6 +3744,41 @@ mod tests {
         assert_eq!(
             e.console_eval("outcome"),
             "InvalidStateError|ok|NotAllowedError|false|true"
+        );
+    }
+
+    #[test]
+    fn input_clone_preserves_dirty_flags_and_independent_live_state() {
+        let doc = html::parse(
+            r#"<div><input type=checkbox checked><input></div><script>
+            const parent = document.querySelector("div");
+            const [box, text] = parent.children;
+            console.log(box.checked, box.indeterminate);
+            box.checked = false;
+            box.indeterminate = true;
+            text.value = 'live';
+            const [copy, field] = parent.cloneNode(true).children;
+            copy.setAttribute('checked', '');
+            field.setAttribute('value', 'default');
+            console.log(copy.checked, copy.defaultChecked, copy.indeterminate, field.value);
+            copy.checked = true;
+            copy.indeterminate = false;
+            field.value = 'copy';
+            console.log(box.checked, box.indeterminate, text.value, copy.matches(':checked'));
+            const pristine = document.createElement('input').cloneNode();
+            pristine.defaultChecked = true;
+            console.log(pristine.checked, pristine.indeterminate);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true false",
+                "false true true live",
+                "false true live true",
+                "true false"
+            ]
         );
     }
 
@@ -3412,6 +3851,32 @@ mod tests {
     }
 
     #[test]
+    fn grid_tracks_update_after_inserting_and_removing_an_overlapping_item() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main{display:grid;width:20px;grid-template-columns:minmax(max-content,60px);
+                 grid-template-rows:minmax(min-content,40px);justify-content:start}
+            div{grid-column:1;grid-row:1}span{width:45px;height:35px}
+            </style><main style="height:10px"><div></div></main><main><div></div></main>"#,
+            "browser_grid_dynamic_bounds.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval(r#"Array.from(document.querySelectorAll('main'), grid => {
+            const measure = () => { const r=grid.firstChild.getBoundingClientRect(); return r.width+'x'+r.height };
+            const extra=document.createElement('span');
+            extra.style.gridColumn='1';
+            extra.style.gridRow='1';
+            const sizes=[measure()];
+            grid.appendChild(extra);
+            sizes.push(measure());
+            extra.remove();
+            sizes.push(measure());
+            return sizes.join();
+        }).join('|')"#), "20x10,45x35,20x10|20x40,45x40,20x40");
+    }
+
+    #[test]
     fn automatic_minimum_keeps_the_center_grid_track() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
@@ -3431,6 +3896,22 @@ mod tests {
         e.set_viewport(800, 600, 1.0);
         e.render();
         assert_eq!(e.console_eval("middle.getBoundingClientRect().left"), "180");
+    }
+
+    #[test]
+    fn percentage_grid_rows_resolve_after_intrinsic_height_without_resizing_the_grid() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main{display:grid;grid-template-rows:60%;font:25px/1 sans-serif}
+            section{display:grid;grid-template-rows:100px 140%;padding:5px;border:10px solid;font:25px/1 sans-serif}
+            section div{grid-row:2}
+            </style><main><div>X</div></main><section><div>X</div></section>
+            <main style="grid-template-rows:auto 60%"><div>X</div><div>X<br>X</div></main>"#,
+            "browser_grid_percentage_intrinsic.html",
+            400,
+            500,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main,section'), grid => [grid.offsetHeight,grid.firstChild.offsetHeight,getComputedStyle(grid).gridTemplateRows].join()).join('|')"), "25,15,15px|155,175,100px 175px|75,30,30px 45px");
     }
 
     #[test]
@@ -3637,6 +4118,39 @@ mod tests {
         assert_eq!(
             e.console_eval("headline.getBoundingClientRect().left"),
             "100"
+        );
+    }
+
+    #[test]
+    fn list_marker_names_preserve_custom_identifiers_and_strings() {
+        let doc = html::parse(
+            r#"<ul style="list-style-type:DECIMAL-LEADING-ZERO"><li></li></ul>
+        <script>
+        const li=document.querySelector('li'),s=li.style,c=getComputedStyle(li);
+        console.log(c.listStyleType);
+        s.listStyleType="CJK-Ideographic";
+        console.log(s.listStyleType,c.listStyleType);
+        s.listStyleType="MyMarker";
+        console.log(c.listStyleType);
+        s.listStyleType='"UPPER-ROMAN"';
+        console.log(s.listStyleType,c.listStyleType);
+        s.content='counters(MyCount, ".", Japanese-Informal)';
+        console.log(s.content);
+        s.listStyleType='disc';
+        console.log(c.listStyleType);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "decimal-leading-zero",
+                "trad-chinese trad-chinese",
+                "MyMarker",
+                r#""UPPER-ROMAN" "UPPER-ROMAN""#,
+                r#"counters(MyCount, ".", japanese)"#,
+                "disc"
+            ]
         );
     }
 
@@ -3890,6 +4404,39 @@ mod tests {
     }
 
     #[test]
+    fn media_muted_follows_the_default_until_assigned() {
+        let doc = html::parse(
+            r#"<audio></audio><video muted></video><script>
+        for (const el of document.querySelectorAll('audio,video')) {
+            console.log(el.muted, el.defaultMuted);
+            el.defaultMuted = !el.defaultMuted;
+            console.log(el.muted, el.hasAttribute('muted'));
+            el.muted = el.muted;
+            el.defaultMuted = !el.defaultMuted;
+            el.load();
+            console.log(el.muted, el.defaultMuted);
+            el.muted = !el.muted;
+            console.log(el.muted, el.defaultMuted);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "false false",
+                "true true",
+                "true false",
+                "false false",
+                "true true",
+                "false false",
+                "false true",
+                "true true"
+            ]
+        );
+    }
+
+    #[test]
     fn video_picture_in_picture_lifecycle() {
         let mut src = "data:video/mp4;base64,".to_owned();
         append_base64(include_bytes!("../tests/fixtures/red-blue.mp4"), &mut src);
@@ -4049,6 +4596,25 @@ mod tests {
             e.console_eval("m.removeSourceBuffer(a);v.buffered.end(0)"),
             "2"
         );
+    }
+
+    #[test]
+    fn offline_audio_renders_samples_across_partial_quanta() {
+        let doc = html::parse(
+            r#"<script>
+            const ctx = new OfflineAudioContext({length: 8, sampleRate: 48000, renderSizeHint: 3});
+            const source = new OscillatorNode(ctx, {frequency:12000});
+            source.connect(new GainNode(ctx,{gain:0.5})).connect(ctx.destination);
+            source.start();
+            ctx.startRendering().then(b=>{
+                const samples=b.getChannelData(0);
+                console.log(ctx.renderQuantumSize,ctx.state,b.length,b.sampleRate,samples[1],samples[3],samples[7]);
+            });
+            ctx.startRendering().catch(e=>console.log(e.name));
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.com/");
+        assert_eq!(log, ["3 closed 8 48000 0.5 -0.5 -0.5", "InvalidStateError"]);
     }
 
     #[test]
@@ -4357,6 +4923,35 @@ mod tests {
         assert_eq!(px_at(&e, 31, 31), (255, 0, 0));
         assert_eq!(px_at(&e, 32, 31), (255, 255, 255));
         assert_eq!(px_at(&e, 31, 32), (255, 255, 255));
+    }
+
+    #[test]
+    fn image_set_round_trips_prefixed_and_typed_candidates() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                const s = document.querySelector("div").style;
+                s.backgroundImage = "-webkit-image-set('a,b' type('image/png') 2x, url(B.png))";
+                console.log(s.backgroundImage);
+                s.backgroundImage = s.backgroundImage;
+                s.backgroundImage = 'image-set(url(foo) 1x 2x)';
+                console.log(s.backgroundImage);
+                s.content = "image-set(url(c) calc(96dpi * 2), linear-gradient(red, blue))";
+                console.log(s.content);
+                s.borderImageSource = "image-set('a' -1x)";
+                console.log(s.borderImageSource === '');
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        let expected = r#"image-set(url("a,b") 2x type("image/png"), url("B.png") 1x)"#;
+        assert_eq!(
+            logs,
+            [
+                expected,
+                expected,
+                r#"image-set(url("c") calc(2dppx), linear-gradient(red, blue) 1x)"#,
+                "true",
+            ]
+        );
     }
 
     #[test]
@@ -5046,30 +5641,33 @@ mod tests {
     }
 
     #[test]
-    fn animated_svg_lengths_restore_initial_units_without_rewriting_attributes() {
+    fn svg_anchor_keeps_animated_href_live_when_namespace_priority_changes() {
         let doc = html::parse(
             r#"<script>
-            const svg=tag=>document.createElementNS("http://www.w3.org/2000/svg",tag);
-            const circle=svg("circle"), cx=circle.cx;
-            circle.setAttribute("cx","8px");
-            console.log(cx.baseVal.value,cx.animVal.valueAsString);
-            circle.setAttribute("cx","8%\u00a0");
-            console.log(cx.baseVal.value);
-            circle.setAttribute("cx","foobar");
-            console.log(cx.baseVal.value,cx.animVal.valueAsString,circle.getAttribute("cx"));
-            const blur=svg("feGaussianBlur"),width=blur.width;
-            blur.setAttribute("width","42");
-            console.log(width.baseVal.valueAsString);
-            blur.setAttribute("width","4oops");
-            console.log(width.baseVal.valueAsString,width.animVal.unitType,width.baseVal.valueInSpecifiedUnits);
-            blur.removeAttribute("width");
-            console.log(width.animVal.valueAsString,blur.x.baseVal.valueAsString);
+            const a=document.createElementNS("http://www.w3.org/2000/svg","a");
+            const ns="http://www.w3.org/1999/xlink", href=a.href;
+            href.baseVal="https://example.org/a";
+            a.hash="x";
+            console.log(href===a.href,href.animVal,a.getAttribute("href"));
+            a.setAttributeNS(ns,"other:href","https://example.org/b");
+            a.pathname="/c";
+            console.log(href.baseVal,a.getAttributeNS(ns,"href"));
+            a.removeAttribute("href");
+            a.search="k=v";
+            console.log(a.pathname,href.baseVal,a.getAttributeNS(ns,"href"),a.hasAttribute("href"));
+            href.baseVal="https://example.org/d";
+            console.log(a.pathname,a.getAttributeNS(ns,"href"));
         </script>"#,
         );
         let (_, logs) = run_scripts(doc, "https://example.org/");
         assert_eq!(
             logs,
-            ["8 8px", "0", "0 0 foobar", "42", "100% 2 100", "100% 0%"]
+            [
+                "true https://example.org/a#x https://example.org/a#x",
+                "https://example.org/c#x https://example.org/b",
+                "/b https://example.org/b?k=v https://example.org/b?k=v false",
+                "/d https://example.org/d"
+            ]
         );
     }
 
@@ -5173,6 +5771,33 @@ mod tests {
     }
 
     #[test]
+    fn mathml_scriptlevel_computes_from_parent_depth() {
+        let doc = html::parse(
+            r#"<math><mrow><mi>x</mi></mrow></math>
+            <script>
+            const math=document.querySelector('math'), row=math.firstElementChild;
+            const style=getComputedStyle(row.firstElementChild);
+            const depth=()=>style.getPropertyValue('math-depth');
+            console.log(depth(),style.getPropertyValue('math-style'));
+            math.setAttribute('scriptlevel','2');
+            row.setAttribute('scriptlevel','+3');
+            console.log(depth());
+            row.setAttribute('scriptlevel','-4');
+            console.log(depth());
+            row.setAttribute('scriptlevel','1');
+            console.log(depth());
+            row.setAttribute('scriptlevel','2.0');
+            console.log(depth());
+            math.removeAttribute('scriptlevel');
+            math.setAttribute('displaystyle','true');
+            console.log(depth(),style.getPropertyValue('math-style'));
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["0 compact", "5", "-2", "1", "2", "0 normal"]);
+    }
+
+    #[test]
     fn mathml_presentation_hints_follow_live_attribute_changes() {
         let doc = html::parse(
             r#"<math dir="rtl" mathcolor="green" mathsize="30Px">
@@ -5194,6 +5819,34 @@ mod tests {
         assert_eq!(
             logs,
             ["mrow rtl rgb(0, 128, 0) 30px ltr", "ltr", "rtl", "ltr"]
+        );
+    }
+
+    #[test]
+    fn animated_svg_lengths_restore_initial_units_without_rewriting_attributes() {
+        let doc = html::parse(
+            r#"<script>
+            const svg=tag=>document.createElementNS("http://www.w3.org/2000/svg",tag);
+            const circle=svg("circle"), cx=circle.cx;
+            circle.setAttribute("cx","8px");
+            console.log(cx.baseVal.value,cx.animVal.valueAsString);
+            circle.setAttribute("cx","8%\u00a0");
+            console.log(cx.baseVal.value);
+            circle.setAttribute("cx","foobar");
+            console.log(cx.baseVal.value,cx.animVal.valueAsString,circle.getAttribute("cx"));
+            const blur=svg("feGaussianBlur"),width=blur.width;
+            blur.setAttribute("width","42");
+            console.log(width.baseVal.valueAsString);
+            blur.setAttribute("width","4oops");
+            console.log(width.baseVal.valueAsString,width.animVal.unitType,width.baseVal.valueInSpecifiedUnits);
+            blur.removeAttribute("width");
+            console.log(width.animVal.valueAsString,blur.x.baseVal.valueAsString);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["8 8px", "0", "0 0 foobar", "42", "100% 2 100", "100% 0%"]
         );
     }
 
@@ -5566,6 +6219,39 @@ mod tests {
             "{response}"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn xhr_rejects_invalid_headers_before_mutating_the_request() {
+        let mut e = load_rendered(
+            r#"<script>
+            const errors = [];
+            const request = window.__request;
+            let sent;
+            window.__request = function(method,url,body,headers) {
+                sent = JSON.parse(headers);
+                return request(method,url,body,headers);
+            };
+            const x = new XMLHttpRequest();
+            x.open("GET", "data:text/plain,ok", false);
+            x.setRequestHeader("X-Test","first");
+            for (const [key,value] of [["X-Test:bad","bad"], ["X-Test","a\nb"], ["","bad"],
+                ["X-\u00ff","bad"], ["X-\u0100","bad"], ["X-Test","\u0100"]]) {
+                try { x.setRequestHeader(key,value); } catch(e) {errors.push(e.name);}
+            }
+            x.setRequestHeader("x-test","  second\t");
+            x.setRequestHeader("X-Token!","valid");
+            x.send();
+        </script>"#,
+            "xhr-header-name.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("errors.join(',')"),
+            "SyntaxError,SyntaxError,SyntaxError,SyntaxError,TypeError,TypeError"
+        );
+        assert_eq!(e.console_eval("Object.keys(sent).filter(k => !k.startsWith('X-Lucid-')).sort().map(k => k + ':' + sent[k]).join('|')"),"X-Test:first, second|X-Token!:valid");
     }
 
     #[test]
@@ -6178,6 +6864,29 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_item_resolves_typed_data_in_secure_contexts() {
+        let doc = html::parse(
+            r#"<script>
+            const item = new ClipboardItem({'text/plain': Promise.resolve('hello'), 'web image/png': new Blob(['png'])});
+            console.log(item.types.join(','), Object.isFrozen(item.types), ClipboardItem.supports('web image/png'));
+            Promise.all([item.getType('text/plain').then(b=>b.text()), item.getType('text/html').catch(e=>e.name),
+                item.getType('invalid').catch(e=>e.name)]).then(values=>console.log(values.join(',')));
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(
+            console,
+            [
+                "text/plain,web image/png true true",
+                "hello,NotFoundError,TypeError"
+            ]
+        );
+        let doc = html::parse("<script>console.log(typeof ClipboardItem)</script>");
+        let (_, console) = run_scripts(doc, "http://example.com/");
+        assert_eq!(console, ["undefined"]);
+    }
+
+    #[test]
     fn body_onload_attribute_fires_on_window_load() {
         // `<body onload="...">` is a Window-reflecting body event handler: it sets window.onload and
         // must run when the `load` event fires — even if no script ever touches `document.body`. This
@@ -6217,6 +6926,43 @@ mod tests {
                 r#"8 plain 8 ?xml version="1.0"?"#,
                 "Foo-2 &",
                 r#"<?Foo-2 a="&amp;" x="&lt;"?>"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn internals_accessibility_defaults_are_separate_from_host_attributes() {
+        let doc = html::parse(
+            r#"<body><script>
+            customElements.define('x-default',class extends HTMLElement {
+                constructor(){super(); this.i=this.attachInternals();}
+            });
+            const a=document.createElement('x-default'), b=document.createElement('x-default');
+            a.setAttribute('role','link');
+            a.ariaLabel='author';
+            const i=a.i;
+            console.log(i instanceof ElementInternals, i.role, i.ariaLabel, i.ariaControlsElements);
+            i.role='button';
+            i.ariaLabel=42;
+            const list=[b];
+            i.ariaControlsElements=list;
+            list.length=0;
+            console.log(i.role,i.ariaLabel,a.role,a.ariaLabel,b.i.role);
+            console.log(Object.isFrozen(i.ariaControlsElements),i.ariaControlsElements[0]===b,a.hasAttribute('aria-controls'));
+            i.role=null;
+            console.log(i.role,a.role);
+            try{i.setFormValue('x')}catch(e){console.log(e.name)}
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true null null null",
+                "button 42 link author null",
+                "true true false",
+                "null link",
+                "NotSupportedError"
             ]
         );
     }
@@ -6855,6 +7601,37 @@ mod tests {
     }
 
     #[test]
+    fn sanitizer_set_html_filters_before_replacing_the_light_dom() {
+        let doc = html::parse(
+            r#"<article>old</article><script>
+          const host=document.querySelector("article"), root=host.attachShadow({mode:"open"});
+          host.setHTML("<b onclick=run()>yes</b><a href='java&#9;script:run()'>link</a><iframe>no</iframe>");
+          console.log(host.innerHTML,root===host.shadowRoot);
+          try {host.setHTML("new",{sanitizer:{elements:[],removeElements:[]}})} catch(e){console.log(e.name,host.textContent)}
+          host.setHTML("<p title='ok' id='no'><i>text</i></p>",{sanitizer:{elements:["p"],attributes:["title"],replaceWithChildrenElements:["i"]}});
+          console.log(host.innerHTML);
+          const script=document.createElement("script");
+          script.setHTML("ignored",{sanitizer:{}});
+          console.log(script.childNodes.length);
+          const tr=document.createElement("tr");
+          tr.setHTML("<td>x</td>");
+          console.log(tr.innerHTML);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "<b>yes</b><a>link</a> true",
+                "TypeError yeslink",
+                r#"<p title="ok">text</p>"#,
+                "0",
+                "<td>x</td>"
+            ]
+        );
+    }
+
+    #[test]
     fn declarative_shadow_root_transfers_children_once_and_supports_hydration() {
         let doc = html::parse(
             r#"<article><template shadowrootmode=OPEN shadowrootdelegatesfocus><b>shadow</b></template><i>light</i><template shadowrootmode=closed>second</template></article>
@@ -7038,6 +7815,36 @@ mod tests {
                 "true true",
                 "false",
                 "close ok"
+            ]
+        );
+    }
+
+    #[test]
+    fn popover_toggle_events_preserve_states_and_invokers() {
+        let doc = html::parse(
+            r#"<button popovertarget=panel>Open</button><div popover id=panel></div>
+        <script>
+            const button=document.querySelector('button'), panel=document.querySelector('div');
+            for (const type of ['beforetoggle','toggle']) panel.addEventListener(type,e=>{
+                console.log(e instanceof ToggleEvent,e.type,e.oldState,e.newState,e.source===button,e.cancelable);
+            });
+            button.click();
+            panel.togglePopover({force:false,source:button});
+            panel.addEventListener('beforetoggle',e=>e.preventDefault(),{once:true});
+            panel.showPopover();
+            console.log(panel.matches(':popover-open'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true beforetoggle closed open true true",
+                "true toggle closed open true false",
+                "true beforetoggle open closed true false",
+                "true toggle open closed true false",
+                "true beforetoggle closed open false true",
+                "false"
             ]
         );
     }
@@ -7703,6 +8510,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_values_follow_mutability_and_radio_group_selection() {
+        let doc = html::parse(
+            r#"<form id=f><input type=radio required name=x></form>
+        <input form=f type=radio name=x><input type=text>
+        <select required><option value="">choose</option><option value="">none</option></select>
+        <script>
+        const [a,b,t]=document.querySelectorAll("input"), s=document.querySelector("select");
+        const missing=()=>console.log(a.validity.valueMissing,b.validity.valueMissing,t.validity.valueMissing,s.validity.valueMissing);
+        missing();
+        b.checked=true;t.required=true;s.selectedIndex=1;missing();
+        a.required=false;b.checked=false;t.value='text';missing();
+        t.value='';console.log(t.validity.valueMissing);
+        t.readOnly=true;console.log(t.validity.valueMissing);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true false true",
+                "false false true false",
+                "false false false false",
+                "true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn validity_state_is_live_and_uses_full_value_patterns() {
         let doc = html::parse(
             r#"<input value=abc><script>
@@ -8077,6 +8913,38 @@ mod tests {
                 "2024-02-29T09:15",
                 "InvalidStateError true"
             ]
+        );
+    }
+
+    #[test]
+    fn input_step_uses_type_specific_units_and_aligned_limits() {
+        let mut e = load_rendered(
+            "<input type=number step=3 min=1 max=8>",
+            "step.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const i = document.querySelector('input');
+            const values = [];
+            i.value = '2';
+            i.stepUp(); values.push(i.value);
+            i.stepUp(5); values.push(i.value);
+            i.stepDown(5); values.push(i.value);
+            i.removeAttribute('min'); i.removeAttribute('max');
+            i.step = '0.3'; i.value = '1.2'; i.stepDown(); values.push(i.value);
+            i.type = 'date'; i.step = '0'; i.value = '2024-02-28';
+            i.stepUp(); values.push(i.value);
+            i.step = 'any';
+            try { i.stepDown(); } catch(e) { values.push(e.name); }
+            i.type = 'text'; i.step = '2';
+            try { i.stepUp(); } catch(e) { values.push(e.name); }
+            values.join('|')
+        "#
+            ),
+            "4|7|1|0.9|2024-02-29|InvalidStateError|InvalidStateError"
         );
     }
 

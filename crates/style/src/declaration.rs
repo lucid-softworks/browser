@@ -957,13 +957,20 @@ fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     let t = tok.trim();
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = inner.split_once(',')?;
-        if min.trim() == "auto" {
+        if matches!(min.trim(), "auto" | "min-content" | "max-content") {
             let limit = parse_length_fs(max.trim(), font_size)?;
-            return (limit.is_finite() && limit >= 0.).then_some(TrackSize::AutoCapped(limit));
+            return (limit.is_finite() && limit >= 0.).then_some(match min.trim() {
+                "min-content" => TrackSize::MinContentCapped(limit),
+                "max-content" => TrackSize::MaxContentCapped(limit),
+                _ => TrackSize::AutoCapped(limit),
+            });
         }
         let min = parse_length_fs(min.trim(), font_size)?;
         if !min.is_finite() || min < 0. {
             return None;
+        }
+        if max.trim() == "max-content" {
+            return Some(TrackSize::MaxIntrinsic(min));
         }
         if max.trim() == "min-content" {
             return Some(TrackSize::MinIntrinsic(min));
@@ -1300,6 +1307,49 @@ pub(crate) fn presentational_hints(
             if let Some(value) = el.attrs.get(name) {
                 out.push((property.into(), value.to_ascii_lowercase()));
             }
+        }
+        if tag == "math" {
+            let block = el
+                .attrs
+                .get("display")
+                .is_some_and(|v| v.eq_ignore_ascii_case("block"));
+            out.push((
+                "math-style".into(),
+                if block { "normal" } else { "compact" }.into(),
+            ));
+        }
+        // Non-base children of script containers get an implicit increment.
+        // An explicit scriptlevel replaces it, relative to the parent depth.
+        if let Some(parent) = doc.get(node_id).parent.map(|id| doc.get(id)) {
+            if matches!(&parent.data, dom::NodeData::Element(e) if matches!(e.tag.as_str(), "msub"|"msup"|"msubsup"|"mmultiscripts"))
+                && parent
+                    .children
+                    .iter()
+                    .find(|&&id| matches!(doc.get(id).data, dom::NodeData::Element(_)))
+                    != Some(&node_id)
+            {
+                out.push(("math-depth".into(), "add(1)".into()));
+                out.push(("math-style".into(), "compact".into()));
+            }
+        }
+        if let Some(value) = el.attrs.get("displaystyle") {
+            match value.to_ascii_lowercase().as_str() {
+                "true" => out.push(("math-style".into(), "normal".into())),
+                "false" => out.push(("math-style".into(), "compact".into())),
+                _ => {}
+            }
+        }
+        if let Some((raw, n)) = el
+            .attrs
+            .get("scriptlevel")
+            .and_then(|s| s.parse::<i32>().ok().map(|n| (s, n)))
+        {
+            let depth = if raw.starts_with(['+', '-']) {
+                format!("add({n})")
+            } else {
+                n.to_string()
+            };
+            out.push(("math-depth".into(), depth));
         }
         return out;
     }
@@ -2204,6 +2254,53 @@ pub(crate) fn apply_declaration(
             "baseline" | "initial" | "unset" => style.vertical_align = VerticalAlign::Baseline,
             _ => {}
         },
+        "math-style" => {
+            let value = val.trim().to_ascii_lowercase();
+            match value.as_str() {
+                "normal" | "compact" => {
+                    style.extra_properties.insert(prop.into(), value);
+                }
+                "initial" => {
+                    style.extra_properties.remove(prop);
+                }
+                "inherit" | "unset" => {
+                    style
+                        .extra_properties
+                        .insert(prop.into(), parent.get_property(prop));
+                }
+                _ => {}
+            }
+        }
+        "math-depth" => {
+            let value = val.trim().to_ascii_lowercase();
+            let inherited = || parent.get_property(prop).parse::<i32>().unwrap_or_default();
+            let depth = match value.as_str() {
+                "initial" => Some(0),
+                "inherit" | "unset" => Some(inherited()),
+                "auto-add" => Some(
+                    inherited()
+                        .saturating_add(i32::from(parent.get_property("math-style") == "compact")),
+                ),
+                _ => {
+                    if let Some(delta) =
+                        value.strip_prefix("add(").and_then(|s| s.strip_suffix(')'))
+                    {
+                        delta
+                            .trim()
+                            .parse::<i32>()
+                            .ok()
+                            .map(|d| inherited().saturating_add(d))
+                    } else {
+                        value.parse::<i32>().ok()
+                    }
+                }
+            };
+            if let Some(depth) = depth {
+                style
+                    .extra_properties
+                    .insert(prop.into(), depth.to_string());
+            }
+        }
         "filter" | "backdrop-filter" => {
             let result = match val.trim() {
                 "initial" | "unset" => Some("none".into()),
@@ -2606,6 +2703,19 @@ pub(crate) fn apply_declaration(
                 style.flex_basis_pct = p.trim().parse::<f32>().ok().map(|x| x / 100.0);
                 if let Some(pct) = style.flex_basis_pct {
                     style.flex_basis_css = format!("{}%", num(pct * 100.0));
+                }
+            } else if math::has_exponential(&v) {
+                let metrics = math::Metrics::current(style.font_size);
+                if let Some(length) = metrics.length(&v, None) {
+                    let length = length.max(0.);
+                    style.flex_basis = Some(length);
+                    style.flex_basis_pct = None;
+                    style.flex_basis_css = px(length);
+                } else if v.contains('%') && metrics.length(&v, Some(1.)).is_some() {
+                    // Nonlinear percentages need the flex container's main size.
+                    style.flex_basis = None;
+                    style.flex_basis_pct = None;
+                    style.flex_basis_css = v;
                 }
             } else if v.starts_with("calc(") {
                 let resolved = resolve_sign_cqw(&v, parent.width, style.font_size);
@@ -3162,20 +3272,37 @@ pub(crate) fn apply_declaration(
             "collapse" => style.visibility = Visibility::Collapse,
             _ => {}
         },
-        // `list-style-type` (and the `list-style` shorthand, from which we pull the type token).
-        "list-style-type" => {
-            if let Some(t) = parse_list_style_type(val) {
+        "list-style-type" | "list-style" => {
+            let value = if prop == "list-style" {
+                tokenize_paren_aware(val)
+                    .into_iter()
+                    .find(|v| {
+                        let word = v.to_ascii_lowercase();
+                        !matches!(word.as_str(), "inside" | "outside") && !word.starts_with("url(")
+                    })
+                    .unwrap_or_else(|| "disc".into())
+            } else {
+                val.trim().into()
+            };
+            let kind = match value.to_ascii_lowercase().as_str() {
+                "inherit" | "unset" => parent.get_property("list-style-type"),
+                "initial" | "revert" | "revert-layer" => "disc".into(),
+                _ => counter_style_name(&value),
+            };
+            // Keep the CSS value separate from the marker shapes the painter
+            // can draw. Unknown named styles use the decimal fallback.
+            if let Some(t) = parse_list_style_type(&kind) {
                 style.list_style_type = t;
-            }
-        }
-        "list-style" => {
-            // Shorthand: list-style: <type> || <position> || <image>. We only model the type;
-            // pull the first token that names a known type (or `none`).
-            for tok in val.split_whitespace() {
-                if let Some(t) = parse_list_style_type(tok) {
-                    style.list_style_type = t;
-                    break;
-                }
+                style.extra_properties.remove("list-style-type");
+            } else {
+                style.list_style_type = if kind.starts_with(['\'', '"']) {
+                    ListStyleType::None
+                } else {
+                    ListStyleType::Decimal
+                };
+                style
+                    .extra_properties
+                    .insert("list-style-type".into(), kind);
             }
         }
 

@@ -250,6 +250,17 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     // Keep its native child queries and innerHTML on the ShadowRoot interface.
     let shadow = prototype(ctx, "ShadowRoot")?;
     node_properties::install(ctx, &shadow, true);
+    let active = ctx.new_native_fn(
+        "get activeElement",
+        0,
+        Rc::new(|ctx, obj, _| {
+            let raw = ctx.member_get(&obj, "__node")?;
+            let root = wrappers::node_id(ctx, &raw)
+                .ok_or_else(|| ctx.make_error("TypeError", "Expected a shadow root"))?;
+            focus::active(ctx, Some(root))
+        }),
+    );
+    ctx.define_accessor_value(&shadow, "activeElement", Some(active), None, true);
     collections::queries::install_methods(ctx, &shadow, 1)?;
     let proto = prototype(ctx, "Element")?;
     let f = ctx.new_native_fn("attachShadow", 1, Rc::new(attach));
