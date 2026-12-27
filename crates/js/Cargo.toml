@@ -10,6 +10,7 @@ default = ["backend-lumen"]
 backend-lumen = []
 
 [dependencies]
+unicode-segmentation = "1.13.3"
 re_mp4 = "0.6.0"
 quick-xml = "0.41"
 browser-identity = { path = "../identity" }

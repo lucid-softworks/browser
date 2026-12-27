@@ -273,6 +273,7 @@ impl Default for Engine {
 
 mod debug;
 mod input;
+pub use js::{KeyAction, KeyInput};
 mod lifecycle;
 mod painter;
 mod resources;

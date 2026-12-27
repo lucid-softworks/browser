@@ -2049,6 +2049,7 @@ dependencies = [
  "sha1",
  "sha2",
  "style",
+ "unicode-segmentation",
  "wurl",
  "zeroize",
 ]

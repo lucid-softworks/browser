@@ -4,6 +4,8 @@
 //! work behind one mutex-guarded [`Sessions`] map and process one HTTP request per connection. This
 //! is plenty for a single WebDriver client (`wptrunner` drives one session at a time).
 
+mod keyboard;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -39,6 +41,7 @@ struct Session {
     history: Vec<String>,
     /// Index of the active entry in `history`.
     history_index: usize,
+    keyboard: keyboard::Keyboard,
     width: u32,
     height: u32,
     scale: f32,
@@ -423,11 +426,11 @@ fn dispatch(method: &str, path: &str, body: &str, sessions: &Mutex<Sessions>) ->
         ("POST", ["session", id, "timeouts"]) => set_timeouts(id, body, sessions),
         ("GET", ["session", id, "timeouts"]) => get_timeouts(id, sessions),
 
-        // Actions: `release` (DELETE) runs before every test even when it uses no testdriver input,
-        // so it must succeed (and resets the input state — a no-op for us). `perform` (POST) replays
-        // pointer input as synthetic mouse events so testdriver click/hover tests run for real.
         ("POST", ["session", id, "actions"]) => perform_actions(id, body, sessions),
-        ("DELETE", ["session", id, "actions"]) => with_session(id, sessions, |_| Ok(Json::Null)),
+        ("DELETE", ["session", id, "actions"]) => with_session(id, sessions, |s| {
+            s.keyboard.release(&mut s.engine);
+            Ok(Json::Null)
+        }),
 
         // Frame switching is not modeled yet; accept and stay on the top-level context so tests that
         // only touch the top document keep working (frame-targeted ones will misbehave, not 404).
@@ -518,6 +521,7 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         url: "about:blank".to_string(),
         history: vec!["about:blank".to_string()],
         history_index: 0,
+        keyboard: keyboard::Keyboard::default(),
         width,
         height,
         scale,
@@ -1178,34 +1182,68 @@ fn element_rect(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
     )
 }
 
-/// Perform an Actions sequence (`POST /session/:id/actions`). We model the common case WPT's
-/// testdriver uses: one or more `pointer` input sources whose actions are `pointerMove` /
-/// `pointerDown` / `pointerUp` (plus `pause`, which we treat as instantaneous). Each tick across all
-/// sources is replayed in source order as synthetic mouse events against the live page — move →
-/// `mousemove`/hover, down → `mousedown`, up → `mouseup` + a full `click` (with the engine's focus /
-/// checkbox / submit side effects). Key/wheel sources and non-default coordinate origins beyond
-/// `viewport`/`pointer` are ignored (best-effort); the command still succeeds so the test proceeds.
+/// Validate key values before any source can change the page. Within each
+/// tick actions run in source order, with shorter sequences implicitly paused.
 fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
     let parsed = parse(body).unwrap_or(Json::Null);
-    let sources = match parsed.get("actions").and_then(|a| a.as_array()) {
-        Some(s) => s,
-        None => return Ok(Json::Null),
-    };
+    let sources = parsed
+        .get("actions")
+        .and_then(Json::as_array)
+        .ok_or_else(|| WdError::invalid_argument("missing actions"))?;
     with_session(id, sessions, |s| {
+        enum Action<'a> {
+            Key(&'a str, &'a str, engine::KeyAction),
+            Pointer(&'a Json),
+        }
+        let mut ticks: Vec<Vec<Action>> = Vec::new();
+        for source in sources {
+            let kind = source.get("type").and_then(Json::as_str);
+            let items = source
+                .get("actions")
+                .and_then(Json::as_array)
+                .ok_or_else(|| WdError::invalid_argument("missing source actions"))?;
+            ticks.resize_with(ticks.len().max(items.len()), Vec::new);
+            for (tick, item) in ticks.iter_mut().zip(items) {
+                match kind {
+                    Some("pointer") => tick.push(Action::Pointer(item)),
+                    Some("key") => {
+                        let id = source
+                            .get("id")
+                            .and_then(Json::as_str)
+                            .ok_or_else(|| WdError::invalid_argument("missing key source id"))?;
+                        let action = match item.get("type").and_then(Json::as_str) {
+                            Some("pause") => continue,
+                            Some("keyDown") => engine::KeyAction::Down,
+                            Some("keyUp") => engine::KeyAction::Up,
+                            _ => return Err(WdError::invalid_argument("invalid key action")),
+                        };
+                        let value = item
+                            .get("value")
+                            .and_then(Json::as_str)
+                            .filter(|v| engine::KeyInput::is_character(v))
+                            .ok_or_else(|| {
+                                WdError::invalid_argument("expected one key grapheme")
+                            })?;
+                        tick.push(Action::Key(id, value, action));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Build layout so hit-testing in dispatch_* works (mirrors element_click).
         let _ = s.engine.render();
         // Current pointer position in CSS px (viewport-relative); shared across pointer sources.
         let mut px = 0f64;
         let mut py = 0f64;
-        for source in sources {
-            if source.get("type").and_then(|t| t.as_str()) != Some("pointer") {
-                continue; // key / wheel / none input sources: not modeled
-            }
-            let items = match source.get("actions").and_then(|a| a.as_array()) {
-                Some(items) => items,
-                None => continue,
-            };
-            for item in items {
+        for tick in ticks {
+            for action in tick {
+                let item = match action {
+                    Action::Key(id, value, action) => {
+                        s.keyboard.dispatch(&mut s.engine, id, value, action);
+                        continue;
+                    }
+                    Action::Pointer(item) => item,
+                };
                 match item.get("type").and_then(|t| t.as_str()) {
                     Some("pointerMove") => {
                         let x = item.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
