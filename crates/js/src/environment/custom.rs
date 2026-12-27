@@ -5,7 +5,49 @@ use collections::{reflect, root};
 use dom::NodeId;
 use std::collections::HashSet;
 #[derive(Default)]
-struct Definitions(RefCell<HashMap<String, HashSet<String>>>);
+struct Definitions(RefCell<HashMap<String, Definition>>);
+struct Definition {
+    local: String,
+    observed: HashSet<String>,
+}
+fn identity(node: &dom::Node) -> Option<(&str, &str)> {
+    let dom::NodeData::Element(e) = &node.data else {
+        return None;
+    };
+    if e.namespace.is_some() {
+        return None;
+    }
+    let name = if e.tag.contains('-') {
+        &e.tag
+    } else {
+        node.is_value.as_deref()?
+    };
+    Some((name, &e.tag))
+}
+fn element_name(ctx: &mut Ctx, el: &Value) -> Js<Option<String>> {
+    let raw = ctx.member_get(el, "__node")?;
+    let Some(id) = wrappers::node_id(ctx, &raw) else {
+        return Ok(None);
+    };
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let Some((name, tag)) = identity(doc.get(id)) else {
+        return Ok(None);
+    };
+    Ok(defs(ctx)
+        .0
+        .borrow()
+        .get(name)
+        .filter(|d| d.local == tag)
+        .map(|_| name.to_owned()))
+}
+fn set_is(ctx: &mut Ctx, el: &Value, name: String) -> Js<()> {
+    let raw = ctx.member_get(el, "__node")?;
+    if let Some(id) = wrappers::node_id(ctx, &raw) {
+        host_state(ctx).doc.borrow_mut().get_mut(id).is_value = Some(name.into());
+    }
+    Ok(())
+}
 fn defs(ctx: &Ctx) -> Rc<Definitions> {
     ctx.realm_resource_for_host::<Definitions>(&ctx.global_this())
         .unwrap()
@@ -20,8 +62,15 @@ fn name_for(ctx: &mut Ctx, ctor: &Value) -> Js {
     }
     Ok(Null)
 }
-fn construct(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+fn construct(ctx: &mut Ctx, interface: &str, args: &[Value]) -> Js {
     let ctor = arg(args, 2);
+    let Value::Str(name) = name_for(ctx, ctor)? else {
+        return Err(ctx.make_error("TypeError", "Illegal constructor"));
+    };
+    let local = defs(ctx).0.borrow()[name.as_ref()].local.clone();
+    if wrappers::html_interface(&local) != interface {
+        return Err(ctx.make_error("TypeError", "Wrong HTML element constructor"));
+    }
     let stack = root(ctx, "custom.stack");
     let n = number(ctx, &stack, "length")? as usize;
     if n > 0 {
@@ -35,31 +84,38 @@ fn construct(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
             return ctx.member_get(&entry, "element");
         }
     }
-    let name = name_for(ctx, ctor)?;
-    if matches!(name, Null) {
-        return Err(ctx.make_error("TypeError", "Illegal constructor"));
+    let el = creation::create(ctx, &[Value::str(&local)], false)?;
+    if name.as_ref() != local {
+        set_is(ctx, &el, name.to_string())?;
     }
-    let el = creation::create(ctx, &[name], false)?;
     let proto = ctx.member_get(ctor, "prototype")?;
     reflect(ctx, "setPrototypeOf", &[el.clone(), proto])?;
     hidden(ctx, &el, "__ceUpgraded", Bool(true))?;
     Ok(el)
 }
-pub(crate) fn constructor(ctx: &mut Ctx) -> Js<()> {
+pub(crate) fn html_constructor(ctx: &mut Ctx, interface: &'static str) -> Js<()> {
     let g = ctx.global_this();
     let f = ctx.new_native_fn(
-        "HTMLElement",
+        interface,
         0,
         Rc::new(|ctx, _, _| Err(ctx.make_error("TypeError", "Illegal constructor"))),
     );
     let proto = Value::Obj(ctx.new_object());
     ctx.set_constructor_prototype(&f, &proto);
-    let trap = ctx.new_native_fn("construct", 3, Rc::new(construct));
+    let trap = ctx.new_native_fn(
+        "construct",
+        3,
+        Rc::new(move |ctx, _, args| construct(ctx, interface, args)),
+    );
     let handler = ctx.new_object_with_proto(&Null);
     ctx.member_set(&handler, "construct", trap)?;
     let ctor = ctx.construct_value(root(ctx, "collections.proxy"), &[f, handler])?;
     ctx.member_set(&proto, "constructor", ctor.clone())?;
-    hidden(ctx, &g, "HTMLElement", ctor)?;
+    hidden(ctx, &g, interface, ctor)
+}
+pub(crate) fn constructor(ctx: &mut Ctx) -> Js<()> {
+    html_constructor(ctx, "HTMLElement")?;
+    let g = ctx.global_this();
     ctx.set_realm_resource_for_host(&g, Rc::new(Definitions::default()));
     let stack = ctx.make_array(vec![]);
     ctx.set_realm_value_for_host(&g, "custom.stack", stack);
@@ -79,13 +135,15 @@ fn react(ctx: &mut Ctx, el: &Value, method: &str, args: &[Value]) {
     }
 }
 fn attribute(ctx: &mut Ctx, el: &Value, key: &Value, old: Value, new: Value) -> Js<()> {
-    let name = activation::tag(ctx, el);
+    let Some(name) = element_name(ctx, el)? else {
+        return Ok(());
+    };
     let key = ctx.coerce_string(key)?;
     if defs(ctx)
         .0
         .borrow()
         .get(&name)
-        .is_some_and(|set| set.contains(key.as_ref()))
+        .is_some_and(|d| d.observed.contains(key.as_ref()))
     {
         react(
             ctx,
@@ -100,7 +158,9 @@ fn upgrade(ctx: &mut Ctx, el: &Value) -> Js<()> {
     if flag(ctx, el, "__ceUpgraded")? {
         return Ok(());
     }
-    let name = activation::tag(ctx, el);
+    let Some(name) = element_name(ctx, el)? else {
+        return Ok(());
+    };
     let ctor = ctx.member_get(&root(ctx, "custom.ctors"), &name)?;
     if !ctor.is_callable() {
         return Ok(());
@@ -143,7 +203,7 @@ fn upgrade(ctx: &mut Ctx, el: &Value) -> Js<()> {
         .0
         .borrow()
         .get(&name)
-        .is_some_and(|s| !s.is_empty())
+        .is_some_and(|d| !d.observed.is_empty())
     {
         let names = invoke(ctx, el, "getAttributeNames", &[])?;
         for key in items(ctx, &names)? {
@@ -199,17 +259,30 @@ fn candidates(ctx: &mut Ctx, id: NodeId, insert: bool) -> Vec<NodeId> {
         let node = doc.get(id);
         if let dom::NodeData::Element(e) = &node.data {
             if e.namespace.is_none() {
+                if identity(node)
+                    .is_some_and(|(name, tag)| defs.get(name).is_some_and(|d| d.local == tag))
+                {
+                    out.push(id)
+                }
                 if e.tag == "template" {
                     continue;
-                }
-                if defs.contains_key(&e.tag) {
-                    out.push(id)
                 }
             }
         }
         pending.extend(node.children.iter().rev().copied());
     }
     out
+}
+/// Upgrade customized descendants even if the fragment is still detached.
+pub(crate) fn upgrade_builtins(ctx: &mut Ctx, id: NodeId) -> Js<()> {
+    let state = host_state(ctx);
+    for n in candidates(ctx, id, false) {
+        if state.doc.borrow().get(n).is_value.is_some() {
+            let el = creation::document::wrap(ctx, n)?;
+            connect(ctx, &el)?;
+        }
+    }
+    Ok(())
 }
 pub(crate) fn disconnect(ctx: &mut Ctx, id: NodeId) {
     for n in candidates(ctx, id, false) {
@@ -282,6 +355,25 @@ fn registry(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
             "Custom element already defined",
         ));
     }
+    let options = arg(args, 2);
+    let local = if options.as_obj().is_some() {
+        match ctx.member_get(options, "extends")? {
+            Undefined => name.to_string(),
+            v => {
+                let tag = ctx.coerce_string(&v)?.to_string();
+                if tag.contains('-') || tag.is_empty() {
+                    return Err(exception(
+                        ctx,
+                        "NotSupportedError",
+                        "Invalid built-in element",
+                    ));
+                }
+                tag
+            }
+        }
+    } else {
+        name.to_string()
+    };
     let mut observed = HashSet::new();
     if let Ok(list) = ctx.member_get(ctor, "observedAttributes") {
         if list.boolean_value(ctx) {
@@ -291,14 +383,16 @@ fn registry(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
         }
     }
     ctx.member_set(&table, &name, ctor.clone())?;
-    defs(ctx).0.borrow_mut().insert(name.to_string(), observed);
+    defs(ctx)
+        .0
+        .borrow_mut()
+        .insert(name.to_string(), Definition { local, observed });
     // Upgrade shadow-including descendants too. Public document queries
     // intentionally hide elements inside both open and closed roots.
     let state = host_state(ctx);
     let root = state.doc.borrow().root();
     for id in candidates(ctx, root, true) {
-        if matches!(&state.doc.borrow().get(id).data, dom::NodeData::Element(el) if el.tag == name.as_ref())
-        {
+        if identity(state.doc.borrow().get(id)).is_some_and(|(n, _)| n == name.as_ref()) {
             let el = creation::document::wrap(ctx, id)?;
             connect(ctx, &el)?;
         }
@@ -332,6 +426,14 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             if ns { 2 } else { 1 },
             Rc::new(move |ctx, _, args| {
                 let el = creation::create(ctx, args, ns)?;
+                let options = arg(args, if ns { 2 } else { 1 });
+                if options.as_obj().is_some() {
+                    let is = ctx.member_get(options, "is")?;
+                    if !matches!(is, Undefined) {
+                        let name = ctx.coerce_string(&is)?;
+                        set_is(ctx, &el, name.to_string())?;
+                    }
+                }
                 if !defs(ctx).0.borrow().is_empty()
                     && field(ctx, &el, "namespaceURI")?.as_ref() == "http://www.w3.org/1999/xhtml"
                 {

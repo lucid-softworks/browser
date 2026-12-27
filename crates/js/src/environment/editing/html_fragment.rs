@@ -107,7 +107,19 @@ fn fix_parents(ctx: &mut Ctx, mut node: Value, host: &Value) -> Js {
             || term && matches!(outer.as_str(), "dt" | "dd")
             || block
                 && (list
-                    || format::candidate(ctx, &parent, host)
+                    || format::candidate(ctx, &parent, host) && (child != "hr" || outer != "ins")
+                    || child == "hr"
+                        && matches!(
+                            outer.as_str(),
+                            "a" | "hgroup"
+                                | "pre"
+                                | "listing"
+                                | "xmp"
+                                | "marquee"
+                                | "ruby"
+                                | "rp"
+                                | "rt"
+                        )
                     || matches!(
                         outer.as_str(),
                         "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
@@ -129,10 +141,72 @@ pub(super) fn insert_html(ctx: &mut Ctx, html: &str) -> Js<bool> {
         "createContextualFragment",
         &[Value::str(html.replace('\0', ""))],
     )?;
+    insert_fragment(ctx, sel, range, host, fragment)
+}
+
+pub(super) fn horizontal_rule(ctx: &mut Ctx) -> Js<bool> {
+    let Some((sel, range, host)) = active_range(ctx)? else {
+        return Ok(false);
+    };
+    let document = global(ctx, "document")?;
+    let fragment = invoke(ctx, &document, "createDocumentFragment", &[])?;
+    let rule = create(ctx, "hr")?;
+    put(ctx, &fragment, &rule, &Null)?;
+    insert_fragment(ctx, sel, range, host, fragment)
+}
+
+// A DOM range deletes every node it covers. Editing commands must instead
+// leave non-editable descendants intact and keep the insertion in its cell.
+fn delete_selection(ctx: &mut Ctx, range: &Value, host: &Value) -> Js<()> {
+    let start = ctx.member_get(range, "startContainer")?;
+    let offset = ctx.member_get(range, "startOffset")?;
+    let mut parent = start.clone();
+    let mut in_cell = false;
+    while parent.boolean_value(ctx) && !ctx.values_strict_equal(&parent, host) {
+        if matches!(tag(ctx, &parent).as_str(), "td" | "th") {
+            in_cell = true;
+            break;
+        }
+        parent = ctx.member_get(&parent, "parentNode")?;
+    }
+    let mut stack = vec![ctx.member_get(range, "commonAncestorContainer")?];
+    while let Some(node) = stack.pop() {
+        if number(ctx, &node, "nodeType")? != 1.
+            || !invoke(ctx, range, "intersectsNode", std::slice::from_ref(&node))?
+                .boolean_value(ctx)
+        {
+            continue;
+        }
+        if !ctx.values_strict_equal(&node, host) && activation::has(ctx, &node, "contenteditable") {
+            // Work from right to left so each remaining boundary stays live.
+            let tail = invoke(ctx, range, "cloneRange", &[])?;
+            invoke(ctx, &tail, "setStartAfter", std::slice::from_ref(&node))?;
+            invoke(ctx, &tail, "deleteContents", &[])?;
+            invoke(ctx, range, "setEndBefore", &[node])?;
+        } else {
+            let children = ctx.member_get(&node, "children")?;
+            stack.extend(items(ctx, &children)?);
+        }
+    }
+    invoke(ctx, range, "deleteContents", &[])?;
+    if in_cell {
+        invoke(ctx, range, "setStart", &[start, offset])?;
+        invoke(ctx, range, "collapse", &[Bool(true)])?;
+    }
+    Ok(())
+}
+
+fn insert_fragment(
+    ctx: &mut Ctx,
+    sel: Value,
+    range: Value,
+    host: Value,
+    fragment: Value,
+) -> Js<bool> {
     if !flag(ctx, &range, "collapsed")? {
         expand_edge(ctx, &range, &host, true)?;
         expand_edge(ctx, &range, &host, false)?;
-        invoke(ctx, &range, "deleteContents", &[])?;
+        delete_selection(ctx, &range, &host)?;
     }
     let node = ctx.member_get(&range, "startContainer")?;
     let offset = number(ctx, &range, "startOffset")?;
@@ -161,6 +235,16 @@ pub(super) fn insert_html(ctx: &mut Ctx, html: &str) -> Js<bool> {
         return Ok(true);
     }
     let mut reference = before;
+    if inserted.len() == 1
+        && tag(ctx, &inserted[0]) == "hr"
+        && reference.boolean_value(ctx)
+        && number(ctx, &reference, "nodeType")? == 3.
+        && !flag(ctx, &reference, "length")?
+    {
+        let next = ctx.member_get(&reference, "nextSibling")?;
+        invoke(ctx, &parent, "removeChild", &[reference])?;
+        reference = next;
+    }
     let only = ctx.member_get(&parent, "firstChild")?;
     if tag(ctx, &only) == "br" && !flag(ctx, &only, "nextSibling")? {
         if outer == "li"

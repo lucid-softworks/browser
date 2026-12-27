@@ -64,6 +64,7 @@ pub(crate) fn children(
                     .children
                     .iter()
                     .copied()
+                    .filter(|n| !doc.get(*n).is_shadow_root)
                     .filter(|n| !elements || matches!(doc.get(*n).data, dom::NodeData::Element(_)))
                     .collect::<Vec<_>>()
             };
@@ -224,6 +225,7 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                                 ctx.invoke(hook, Value::Undefined, std::slice::from_ref(&n))?;
                             }
                             if let Some(id) = crate::wrappers::node_id(ctx, &n) {
+                                crate::environment::custom::upgrade_builtins(ctx, id)?;
                                 if connected(ctx, id)?.boolean_value(ctx) {
                                     call(ctx, "__frameOnInsert", &[n])?;
                                 }

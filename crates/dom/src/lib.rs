@@ -159,8 +159,13 @@ impl ElementData {
 #[derive(Debug, Clone)]
 pub struct Node {
     pub data: NodeData,
+    /// HTML custom element identity is fixed on creation. Mutating the
+    /// content attribute afterwards must not change upgrade or clone behavior.
+    pub is_value: Option<Box<str>>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// Rendered under its host, but excluded from the host's light DOM.
+    pub is_shadow_root: bool,
     /// Current option selectedness, independent of its default attribute.
     pub selectedness: Option<bool>,
     pub option_dirty: bool,
@@ -268,9 +273,16 @@ impl Document {
             self.pages.push(Arc::new(Vec::new()));
         }
         Arc::make_mut(self.pages.last_mut().unwrap()).push(Node {
+            is_value: match &data {
+                NodeData::Element(e) if e.namespace.is_none() => {
+                    e.attrs.get("is").map(|v| v.as_str().into())
+                }
+                _ => None,
+            },
             data,
             parent,
             children: Vec::new(),
+            is_shadow_root: false,
             selectedness: None,
             option_dirty: false,
         });

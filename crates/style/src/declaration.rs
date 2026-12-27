@@ -1283,6 +1283,26 @@ pub(crate) fn presentational_hints(
     {
         out.push(("display".into(), "none".into()));
     }
+    if el.namespace.as_deref() == Some("http://www.w3.org/1998/Math/MathML") {
+        if let Some(dir) = el.attrs.get("dir") {
+            if dir.eq_ignore_ascii_case("rtl") || dir.eq_ignore_ascii_case("ltr") {
+                out.push(("direction".into(), dir.clone()));
+            }
+        }
+        if tag == "merror" {
+            out.push(("background-color".into(), "#ffffe0".into()));
+        }
+        for (name, property) in [
+            ("mathcolor", "color"),
+            ("mathbackground", "background-color"),
+            ("mathsize", "font-size"),
+        ] {
+            if let Some(value) = el.attrs.get(name) {
+                out.push((property.into(), value.to_ascii_lowercase()));
+            }
+        }
+        return out;
+    }
     if el.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
         if let Some(value) = el.attrs.get("pointer-events") {
             out.push(("pointer-events".into(), value.clone()));
@@ -2184,11 +2204,37 @@ pub(crate) fn apply_declaration(
             "baseline" | "initial" | "unset" => style.vertical_align = VerticalAlign::Baseline,
             _ => {}
         },
+        "filter" | "backdrop-filter" => {
+            let result = match val.trim() {
+                "initial" | "unset" => Some("none".into()),
+                "inherit" => Some(parent.get_property(prop)),
+                _ => crate::filters::computed_filter(
+                    val,
+                    style.font_size,
+                    parent.width,
+                    current_color,
+                    base,
+                ),
+            };
+            if let Some(result) = result {
+                style.extra_properties.insert(prop.into(), result);
+            }
+        }
         "direction" => match val.trim().to_ascii_lowercase().as_str() {
             "ltr" => style.direction = Direction::Ltr,
             "rtl" => style.direction = Direction::Rtl,
             _ => {}
         },
+        "unicode-bidi" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" => "normal".to_string(),
+                keyword @ ("normal" | "embed" | "isolate" | "bidi-override"
+                | "isolate-override" | "plaintext") => keyword.to_string(),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.to_string(), value);
+        }
         "writing-mode" => match val.trim().to_ascii_lowercase().as_str() {
             "horizontal-tb" | "lr" | "lr-tb" | "rl" => {
                 style.writing_mode = WritingMode::HorizontalTb

@@ -17,8 +17,6 @@ const DOM_INTERFACES: &[&str] = &[
     "DOMRectReadOnly",
     "DOMPoint",
     "DOMPointReadOnly",
-    "DOMMatrix",
-    "DOMMatrixReadOnly",
     "DOMQuad",
     "DOMException",
     "DOMParser",
@@ -34,7 +32,6 @@ const DOM_INTERFACES: &[&str] = &[
     "StylePropertyMap",
     "Selection",
     "TextMetrics",
-    "ValidityState",
     "HTMLFormControlsCollection",
     "RadioNodeList",
     "NodeIterator",
@@ -82,6 +79,7 @@ const RULE_TYPES: &[(&str, u8)] = &[
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     let classes = Interfaces::new(ctx)?;
     classes.install(ctx, "HTMLElement", Some("Element"), false)?;
+    classes.install(ctx, "ValidityState", None, false)?;
     wrappers::install_html(ctx, &classes)?;
     collections::files::install(ctx)?;
     classes.install(ctx, "MathMLElement", Some("Element"), false)?;
@@ -97,6 +95,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     for &name in DOM_INTERFACES {
         classes.install(ctx, name, None, false)?;
     }
+    environment::matrix::install(ctx)?;
     // Canvas roundRect accepts DOMPoint instances as elliptical radii.
     let point = environment::constructor(ctx, "DOMPoint", 0, |ctx, obj, args| {
         for (i, key) in ["x", "y", "z", "w"].iter().enumerate() {

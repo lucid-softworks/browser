@@ -77,10 +77,42 @@ fn attach(ctx: &mut Ctx, host: Value, args: &[Value]) -> Js {
             "This element cannot host a shadow root",
         ));
     }
+    let init = dictionary(ctx, arg(args, 0))?;
+    let mode = field(ctx, &init, "mode")?;
+    if !matches!(mode.as_ref(), "open" | "closed") {
+        return Err(ctx.make_error("TypeError", "Invalid shadow root mode"));
+    }
     let existing = ctx.member_get(&host, "__shadow")?;
     if existing.as_obj().is_some() {
+        if !flag(ctx, &existing, "__declarative")? || field(ctx, &existing, "mode")? != mode {
+            return Err(exception(
+                ctx,
+                "NotSupportedError",
+                "This host already has a shadow root",
+            ));
+        }
+        // Hydration reuses a matching declarative root exactly once.
+        ctx.member_set(&existing, "innerHTML", Value::str(""))?;
+        ctx.member_set(&existing, "__declarative", Bool(false))?;
         return Ok(existing);
     }
+    let options = Options {
+        delegates: flag(ctx, &init, "delegatesFocus")?,
+        clonable: flag(ctx, &init, "clonable")?,
+        serializable: flag(ctx, &init, "serializable")?,
+        manual: matches!(ctx.member_get(&init,"slotAssignment")?,Value::Str(s) if s.as_ref()=="manual"),
+    };
+    create_root(ctx, host, &mode, options, false)
+}
+
+struct Options {
+    delegates: bool,
+    clonable: bool,
+    serializable: bool,
+    manual: bool,
+}
+
+fn create_root(ctx: &mut Ctx, host: Value, mode: &str, options: Options, declarative: bool) -> Js {
     let doc = global(ctx, "document")?;
     let root = invoke(ctx, &doc, "createElement", &[Value::str("div")])?;
     let proto = prototype(ctx, "ShadowRoot")?;
@@ -99,15 +131,18 @@ fn attach(ctx: &mut Ctx, host: Value, args: &[Value]) -> Js {
     let parent = ctx.member_get(&host, "__node")?;
     call(ctx, "__appendChild", &[parent, raw])?;
     hidden(ctx, &root, "host", host.clone())?;
-    let init = dictionary(ctx, arg(args, 0))?;
-    let mode = ctx.member_get(&init, "mode")?;
-    let has_mode = mode.boolean_value(ctx);
-    hidden(
+    host_state(ctx).doc.borrow_mut().get_mut(id).is_shadow_root = true;
+    wrappers::getter(ctx, &root, "mode", Value::str(mode));
+    wrappers::getter(ctx, &root, "delegatesFocus", Bool(options.delegates));
+    wrappers::getter(ctx, &root, "clonable", Bool(options.clonable));
+    wrappers::getter(ctx, &root, "serializable", Bool(options.serializable));
+    wrappers::getter(
         ctx,
         &root,
-        "mode",
-        if has_mode { mode } else { Value::str("open") },
-    )?;
+        "slotAssignment",
+        Value::str(if options.manual { "manual" } else { "named" }),
+    );
+    hidden(ctx, &root, "__declarative", Bool(declarative))?;
     let seq = global(ctx, "__shadowHostSeq")?
         .as_num_opt()
         .unwrap_or_default()
@@ -134,6 +169,76 @@ fn attach(ctx: &mut Ctx, host: Value, args: &[Value]) -> Js {
     hidden(ctx, &host, "__shadow", root.clone())?;
     Ok(root)
 }
+/// Consume declarations only for document parsing and setHTMLUnsafe. Walk
+/// in tree order, skipping inert templates and already attached shadow trees.
+pub(crate) fn declarations(ctx: &mut Ctx, root: dom::NodeId) -> Js<()> {
+    let state = host_state(ctx);
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let (parent, mode, options) = {
+            let doc = state.doc.borrow();
+            let node = doc.get(id);
+            if id != root && node.is_shadow_root {
+                continue;
+            }
+            let template = match &node.data {
+                dom::NodeData::Element(e) if e.tag == "template" => e,
+                _ => {
+                    stack.extend(node.children.iter().rev().copied());
+                    continue;
+                }
+            };
+            let Some(parent) = node.parent else {
+                continue;
+            };
+            // In a fragment, only a host created by this parse can receive a root.
+            // The context element is not part of the parsed markup.
+            if id == root || parent == root {
+                continue;
+            }
+            let Some(mode) = template.attrs.get("shadowrootmode") else {
+                continue;
+            };
+            let mode = mode.to_ascii_lowercase();
+            if !matches!(mode.as_str(), "open" | "closed")
+                || !matches!(doc.get(parent).data, dom::NodeData::Element(_))
+            {
+                continue;
+            }
+            (
+                parent,
+                mode,
+                Options {
+                    delegates: template.attrs.contains_key("shadowrootdelegatesfocus"),
+                    clonable: template.attrs.contains_key("shadowrootclonable"),
+                    serializable: template.attrs.contains_key("shadowrootserializable"),
+                    manual: template
+                        .attrs
+                        .get("shadowrootslotassignment")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("manual")),
+                },
+            )
+        };
+        let host = creation::document::wrap(ctx, parent)?;
+        if !eligible(ctx, &host)? || ctx.member_get(&host, "__shadow")?.as_obj().is_some() {
+            continue;
+        }
+        let shadow = create_root(ctx, host, &mode, options, true)?;
+        let raw = ctx.member_get(&shadow, "__node")?;
+        let target = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
+        let mut doc = state.doc.borrow_mut();
+        doc.get_mut(parent).children.retain(|&child| child != id);
+        doc.get_mut(id).parent = None;
+        let children = std::mem::take(&mut doc.get_mut(id).children);
+        for &child in &children {
+            doc.get_mut(child).parent = Some(target);
+        }
+        stack.extend(children.iter().rev().copied());
+        doc.get_mut(target).children = children;
+    }
+    Ok(())
+}
+
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let doc = global(ctx, "document")?;
     adopted::install(ctx, &doc)?;
