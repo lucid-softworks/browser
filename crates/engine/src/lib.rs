@@ -1422,6 +1422,34 @@ mod tests {
     }
 
     #[test]
+    fn negative_margin_scroll_extents_follow_writing_and_flex_axes() {
+        let doc = html::parse(
+            r#"<!doctype html><style>
+                #box { width:80px;height:80px;padding:1px 4px 8px 16px;
+                       border:solid;border-width:1px 50px 40px 4px }
+                #box div { width:300px;height:300px;margin:-100px }
+            </style><div id="box"><div></div></div>
+            <script>
+              const box = document.querySelector('#box');
+              function measure(css) {
+                box.style.cssText = css;
+                console.log(box.scrollWidth, box.scrollHeight);
+              }
+              measure("display:flow-root");
+              measure("display:flow-root;direction:rtl;overflow:hidden");
+              measure("display:grid;direction:rtl;writing-mode:vertical-rl");
+              measure("display:flex;flex-direction:row-reverse;flex-wrap:wrap-reverse");
+              measure("display:flex;writing-mode:vertical-lr;direction:rtl");
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            ["216 201", "204 201", "204 208", "184 208", "216 188"]
+        );
+    }
+
+    #[test]
     fn element_scroll_ranges_survive_repeated_writes_and_paint() {
         let mut e = load_rendered(
             r#"<body style="margin:0">

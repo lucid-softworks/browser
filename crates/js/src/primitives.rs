@@ -1050,6 +1050,30 @@ pub(crate) fn prim_detach_array_buffer(scope: &mut Ctx, args: NativeArgs, rv: &m
     rv.set(Value::Bool(detached));
 }
 
+/// CSSOM View measures scrollable overflow from the start of each flow
+/// axis. Flex reversals flip the main and cross axes independently.
+fn reversed_scroll_axes(style: &style::ComputedStyle) -> (bool, bool) {
+    use style::{Display, EdgeSide, FlexDirection, FlexWrap, WritingMode};
+    let (block, inline) = style.writing_mode.start_edges(style.direction);
+    let mut leftward = matches!(block, EdgeSide::Right) || matches!(inline, EdgeSide::Right);
+    let mut upward = matches!(block, EdgeSide::Bottom) || matches!(inline, EdgeSide::Bottom);
+    if matches!(style.display, Display::Flex | Display::InlineFlex) {
+        let row = matches!(
+            style.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
+        let horizontal = row == (style.writing_mode == WritingMode::HorizontalTb);
+        let main = matches!(
+            style.flex_direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        let cross = style.flex_wrap == FlexWrap::WrapReverse;
+        leftward ^= if horizontal { main } else { cross };
+        upward ^= if horizontal { cross } else { main };
+    }
+    (leftward, upward)
+}
+
 /// `__elemMetrics(id) -> { ow, oh, ot, ol, op, sw, sh } | null`
 ///
 /// Box metrics for `offsetWidth/Height/Top/Left`, `clientWidth/Height`, `scrollWidth/Height`:
@@ -1136,8 +1160,8 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         // The scrolling area starts at the padding edge, inside the owner's borders.
         let left = ax + client_left;
         let top = ay + client_top;
-        let mut right = left + client_w;
-        let mut bottom = top + client_h;
+        let mut width = client_w;
+        let mut height = client_h;
         if let Some(owner) = node {
             // Undo only this owner's visual translation. Pending JS writes have
             // not moved the rects yet, and outer offsets cancel against ax/ay.
@@ -1148,16 +1172,50 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                 .copied()
                 .unwrap_or_default();
             with_cascade_map(&state, |doc, map| {
-                let mut pending = vec![(owner, true, true)];
-                while let Some((parent, x, y)) = pending.pop() {
+                let container = map.get(&owner);
+                let (leftward, upward) = container.map(reversed_scroll_axes).unwrap_or_default();
+                let padding = container.map(|s| s.padding).unwrap_or_default();
+                let mut pending = vec![(owner, true, true, left + client_w, top + client_h)];
+                while let Some((parent, x, y, origin_x, origin_y)) = pending.pop() {
                     for &child in &doc.get(parent).children {
                         let mut axes = (x, y);
+                        let (mut start_x, mut start_y) = (origin_x, origin_y);
                         if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
+                            let (rx, ry) = (rx + dx, ry + dy);
+                            // Flow layout places margin boxes from the physical
+                            // left/top. For reversed axes, project that same
+                            // flow offset from the opposite padding and margin
+                            // edges. Keep the resulting origin for the subtree,
+                            // so descendants contribute their actual near edge.
+                            // Positioned boxes already have physical offsets.
+                            if parent == owner && (leftward || upward) {
+                                if let Some(child_style) = map.get(&child).filter(|s| {
+                                    !matches!(
+                                        s.position,
+                                        style::Position::Absolute | style::Position::Fixed
+                                    )
+                                }) {
+                                    let m = child_style.margin;
+                                    if leftward {
+                                        let offset = rx - left - padding.left - m.left;
+                                        start_x = rx + rw + offset + padding.right + m.right;
+                                    }
+                                    if upward {
+                                        let offset = ry - top - padding.top - m.top;
+                                        start_y = ry + rh + offset + padding.bottom + m.bottom;
+                                    }
+                                }
+                            }
                             if x {
-                                right = right.max(rx + rw + dx);
+                                width = width.max(if leftward {
+                                    start_x - rx
+                                } else {
+                                    rx + rw - left
+                                });
                             }
                             if y {
-                                bottom = bottom.max(ry + rh + dy);
+                                height =
+                                    height.max(if upward { start_y - ry } else { ry + rh - top });
                             }
                             if let Some(style) = map.get(&child) {
                                 let clips = |axis: &str| {
@@ -1170,13 +1228,13 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                             }
                         }
                         if (axes.0 || axes.1) && !doc.get(child).children.is_empty() {
-                            pending.push((child, axes.0, axes.1));
+                            pending.push((child, axes.0, axes.1, start_x, start_y));
                         }
                     }
                 }
             });
         }
-        (right - left, bottom - top)
+        (width, height)
     };
     // `offsetTop`/`offsetLeft` are relative to the offsetParent — the nearest positioned ancestor
     // (per CSSOM-View): subtract its border-box origin and its top/left border widths
