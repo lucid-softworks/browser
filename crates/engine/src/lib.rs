@@ -4408,6 +4408,45 @@ mod tests {
     }
 
     #[test]
+    fn contained_png_preserves_ratio_and_clips_to_the_content_box() {
+        let image = image::RgbaImage::from_pixel(16, 8, image::Rgba([0, 128, 0, 255]));
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut url = String::from("data:image/png;base64,");
+        append_base64(&bytes, &mut url);
+        // The 2:1 PNG uses all of the width and half that much height.
+        // Position percentages apply to the remaining space, not the box.
+        for (tag, width, height, position, top, right) in [
+            ("img", 48, 32, "top right", 0, 48),
+            ("embed", 32, 48, "top 25% left 25%", 8, 32),
+            ("img", 8, 8, "center", 2, 8),
+            ("embed", 48, 32, "bottom 1px right 2px", 7, 46),
+        ] {
+            let html = format!(
+                r#"<body style="margin:0;background:white"><{tag} src="{url}" style="display:block;padding:2px;width:{width}px;height:{height}px;object-fit:contain;object-position:{position}">"#
+            );
+            let e = load_rendered(&html, "contained-image-position.html", 64, 64);
+            assert_eq!(e.first_decoded_image_size(), Some((16, 8)));
+            for y in -2..height + 2 {
+                for x in -2..width + 2 {
+                    let inside = (0..right).contains(&x) && (top..top + width / 2).contains(&y);
+                    let expected = if inside { (0, 128, 0) } else { (255, 255, 255) };
+                    assert_eq!(
+                        px_at(&e, x + 2, y + 2),
+                        expected,
+                        "{tag} {position} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn positioned_image_cover_crops_to_percentage_box() {
         let img = image::RgbaImage::from_fn(2, 4, |_, y| {
             if y == 0 || y == 3 {

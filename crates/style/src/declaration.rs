@@ -2034,6 +2034,15 @@ pub(crate) fn apply_declaration(
             "inline-end" => style.clear = Clear::Right,
             _ => {}
         },
+        "object-position" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "initial" | "unset" => "50% 50%".to_owned(),
+                "inherit" => parent.get_property(prop),
+                value if parse_position(value).is_some() => value.to_owned(),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.into(), value);
+        }
         "object-fit" => {
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "cover" => "cover".to_owned(),

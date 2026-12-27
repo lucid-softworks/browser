@@ -632,53 +632,74 @@ pub(crate) fn parse_bg_repeat(val: &str) -> BgRepeat {
     }
 }
 
-/// Parse `background-position` into (x, y) components. Supports keywords (left/center/right,
-/// top/center/bottom), percentages, and px/em lengths (incl. negative — used by CSS sprites). A
-/// single value sets that axis and centers the other.
-pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
-    let v = val.trim().to_ascii_lowercase();
+/// Offsets from the far edge measure back from the end of the free space.
+fn edge_position(edge: &str, offset: BgLen) -> BgLen {
+    if matches!(edge, "right" | "bottom") {
+        match offset {
+            BgLen::Pct(p) => BgLen::Pct(1. - p),
+            BgLen::Px(px) => BgLen::Calc(1., -px),
+            BgLen::Calc(p, px) => BgLen::Calc(1. - p, -px),
+            BgLen::Auto => BgLen::Auto,
+        }
+    } else {
+        offset
+    }
+}
+
+/// Shared CSS position grammar for background tiles and replaced content.
+pub(crate) fn parse_position(val: &str) -> Option<(BgLen, BgLen)> {
+    let parts = tokenize_paren_aware(&val.trim().to_ascii_lowercase());
+    let tokens: Vec<&str> = parts.iter().map(String::as_str).collect();
     let center = BgLen::Pct(0.5);
-    let zero = BgLen::Pct(0.0);
-    if v.is_empty() {
-        return (zero, zero);
-    }
-    let comp_x = |t: &str| -> Option<BgLen> {
-        match t {
-            "left" => Some(BgLen::Pct(0.0)),
-            "center" => Some(BgLen::Pct(0.5)),
-            "right" => Some(BgLen::Pct(1.0)),
-            _ => parse_bg_len(t),
-        }
+    let length = |s: &str| parse_bg_len(s).filter(|v| *v != BgLen::Auto);
+    let horizontal = |s: &str| match s {
+        "left" => Some(BgLen::Pct(0.)),
+        "right" => Some(BgLen::Pct(1.)),
+        "center" => Some(center),
+        _ => length(s),
     };
-    let comp_y = |t: &str| -> Option<BgLen> {
-        match t {
-            "top" => Some(BgLen::Pct(0.0)),
-            "center" => Some(BgLen::Pct(0.5)),
-            "bottom" => Some(BgLen::Pct(1.0)),
-            _ => parse_bg_len(t),
-        }
+    let vertical = |s: &str| match s {
+        "top" => Some(BgLen::Pct(0.)),
+        "bottom" => Some(BgLen::Pct(1.)),
+        "center" => Some(center),
+        _ => length(s),
     };
-    let parts = tokenize_paren_aware(&v);
-    let toks: Vec<&str> = parts.iter().map(String::as_str).collect();
-    match toks.as_slice() {
-        [a] => {
-            // A vertical keyword alone centers x; anything else sets x and centers y.
-            if *a == "top" || *a == "bottom" {
-                (center, comp_y(a).unwrap_or(zero))
-            } else {
-                (comp_x(a).unwrap_or(zero), center)
-            }
-        }
-        [a, b, ..] => {
-            // Allow keyword order swap (`top left`); otherwise treat as x then y.
+    match tokens.as_slice() {
+        [y @ ("top" | "bottom")] => Some((center, vertical(y)?)),
+        [x] => Some((horizontal(x)?, center)),
+        [a, b] => {
             if matches!(*a, "top" | "bottom") || matches!(*b, "left" | "right") {
-                (comp_x(b).unwrap_or(center), comp_y(a).unwrap_or(center))
+                Some((horizontal(b)?, vertical(a)?))
             } else {
-                (comp_x(a).unwrap_or(zero), comp_y(b).unwrap_or(zero))
+                Some((horizontal(a)?, vertical(b)?))
             }
         }
-        _ => (zero, zero),
+        [_, _, _] | [_, _, _, _] => {
+            let mut x = None;
+            let mut y = None;
+            let mut tokens = tokens.into_iter().peekable();
+            for _ in 0..2 {
+                let edge = tokens.next()?;
+                let offset = tokens.next_if(|s| length(s).is_some()).and_then(length);
+                let value = edge_position(edge, offset.unwrap_or(BgLen::Pct(0.)));
+                match edge {
+                    "left" | "right" if x.is_none() => x = Some(value),
+                    "top" | "bottom" if y.is_none() => y = Some(value),
+                    "center" if offset.is_none() => {}
+                    _ => return None,
+                }
+            }
+            tokens
+                .next()
+                .is_none()
+                .then_some((x.unwrap_or(center), y.unwrap_or(center)))
+        }
+        _ => None,
     }
+}
+
+pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
+    parse_position(val).unwrap_or((BgLen::Pct(0.), BgLen::Pct(0.)))
 }
 
 fn percentage_ellipse(prelude: &str) -> Option<([f32; 2], [f32; 2])> {

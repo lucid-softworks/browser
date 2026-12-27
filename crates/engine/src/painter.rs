@@ -971,8 +971,15 @@ pub(crate) fn paint_box_opacity(
                             let (w, h) = bg_tile_size(img, dst.w as u32, dst.h as u32, fit);
                             target.w = w.round() as i32;
                             target.h = h.round() as i32;
-                            target.x += (dst.w - target.w) / 2;
-                            target.y += (dst.h - target.h) / 2;
+                            let center = style::BgLen::Pct(0.5);
+                            let (x, y) = b
+                                .style
+                                .extras
+                                .as_ref()
+                                .and_then(|extras| extras.object_position)
+                                .unwrap_or((center, center));
+                            target.x += bg_offset(x, dst.w as f32, w).round() as i32;
+                            target.y += bg_offset(y, dst.h as f32, h).round() as i32;
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
                         if opacity >= 0.999 {

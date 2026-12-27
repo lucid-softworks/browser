@@ -331,6 +331,10 @@ impl ComputedStyle {
         self.get_property(name)
     }
 
+    pub fn object_position(&self) -> Option<(BgLen, BgLen)> {
+        parse_position(self.extra_properties.get("object-position")?)
+    }
+
     pub fn get_property(&self, name: &str) -> String {
         // Custom properties are case-sensitive and read straight from the resolved environment.
         let trimmed = name.trim();
@@ -414,6 +418,7 @@ impl ComputedStyle {
             "tab-size" => Some("8"),
             "text-align-all" => Some("start"),
             "object-fit" => Some("fill"),
+            "object-position" => Some("50% 50%"),
             "text-overflow" => Some("clip"),
             "text-indent" | "word-spacing" => Some("0px"),
             "text-wrap" | "text-wrap-mode" => Some("wrap"),
@@ -901,6 +906,7 @@ impl ComputedStyle {
             "word-spacing",
             "text-indent",
             "object-fit",
+            "object-position",
             "text-overflow",
             "tab-size",
             "hyphens",

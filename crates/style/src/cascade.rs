@@ -1309,6 +1309,7 @@ pub(crate) fn compute_element_style<'a>(
     // inherited text-property set.
     for property in [
         "object-fit",
+        "object-position",
         "text-overflow",
         "overflow-x",
         "overflow-y",
