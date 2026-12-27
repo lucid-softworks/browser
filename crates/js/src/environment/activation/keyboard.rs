@@ -201,10 +201,8 @@ fn edit(ctx: &mut Ctx, el: &Value, id: &Value, key: &str, character: bool) -> Js
             let value = js_str(ctx, &old);
             ctx.member_set(el, "__userEditStart", value)?;
         }
-        text.splice(
-            start..end,
-            primitives::decode_lumen_string(insert).encode_utf16(),
-        );
+        let insert = primitives::decode_lumen_string(insert);
+        text.splice(start..end, insert.encode_utf16());
         let value = js_str(ctx, &String::from_utf16_lossy(&text));
         // Bypass own setters installed by framework value trackers.
         if textarea {
@@ -212,7 +210,7 @@ fn edit(ctx: &mut Ctx, el: &Value, id: &Value, key: &str, character: bool) -> Js
         } else {
             call(ctx, "__setInputValue", &[id.clone(), value])?;
         }
-        caret(ctx, el, start + usize::from(!insert.is_empty()))?;
+        caret(ctx, el, start + insert.encode_utf16().count())?;
         dispatch(ctx, id, "input", &props)?;
     }
     if key == "Enter" && !textarea {
@@ -236,7 +234,10 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         _ => "",
     };
     let shift = arg(args, 5).boolean_value(ctx);
-    if &*key == "Tab" && (phase == "keyup" || id.as_num_opt() == Some(0.)) {
+    let ctrl = arg(args, 6).boolean_value(ctx);
+    let alt = arg(args, 7).boolean_value(ctx);
+    let meta = arg(args, 8).boolean_value(ctx);
+    if (&*key == "Tab" && phase == "keyup") || id.as_num_opt() == Some(0.) {
         let doc = global(ctx, "document")?;
         for key in ["activeElement", "body", "documentElement"] {
             let target = ctx.member_get(&doc, key)?;
@@ -250,7 +251,7 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         return Ok(Undefined);
     };
     let el = creation::document::wrap(ctx, n)?;
-    let single = primitives::decode_lumen_string(&key).encode_utf16().count() == 1;
+    let single = crate::KeyInput::is_character(&primitives::decode_lumen_string(&key));
     let legacy = match &*key {
         "Enter" => 13,
         "Backspace" => 8,
@@ -272,27 +273,36 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         } else {
             legacy
         } as f64);
-        let p = object(
+        object(
             ctx,
             &[
+                ("shiftKey", Bool(shift)),
+                ("ctrlKey", Bool(ctrl)),
+                ("altKey", Bool(alt)),
+                ("metaKey", Bool(meta)),
+                (
+                    "location",
+                    Num(arg(args, 9).as_num_opt().unwrap_or_default()),
+                ),
+                ("repeat", Bool(matches!(arg(args, 10), Bool(true)))),
                 ("key", Value::str(&*key)),
                 ("code", Value::str(&*code)),
                 ("keyCode", c.clone()),
                 ("which", c.clone()),
                 ("charCode", if press { c } else { Num(0.) }),
             ],
-        )?;
-        if !press {
-            ctx.member_set(&p, "shiftKey", Bool(shift))?;
-        }
-        Ok(p)
+        )
     };
     let mut allowed = !matches!(arg(args, 4), Bool(false));
     if phase.is_empty() || phase == "keydown" {
         let p = props(ctx, false)?;
         allowed = dispatch(ctx, &id, "keydown", &p)?;
     }
-    if (phase.is_empty() || phase == "keypress") && allowed && (single || &*key == "Enter") {
+    if (phase.is_empty() || phase == "keypress")
+        && allowed
+        && !(ctrl || alt || meta)
+        && (single || &*key == "Enter")
+    {
         let p = props(ctx, true)?;
         allowed = dispatch(ctx, &id, "keypress", &p)?;
     }
@@ -307,7 +317,7 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         if &*key == "Enter" {
             click(ctx, &el, true)?;
         }
-        if !edit(ctx, &el, &id, &key, single)? {
+        if !(ctrl || alt || meta) && !edit(ctx, &el, &id, &key, single)? {
             return Ok(Bool(false));
         }
     }

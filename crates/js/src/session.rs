@@ -73,6 +73,34 @@ impl LayoutSnapshot {
     }
 }
 
+/// Desktop keystrokes include both transitions. Remote input can hold keys
+/// across commands while other sources dispatch intervening actions.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyAction {
+    #[default]
+    Press,
+    Down,
+    Up,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct KeyInput {
+    pub action: KeyAction,
+    pub location: u8,
+    pub repeat: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl KeyInput {
+    pub fn is_character(value: &str) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        value.graphemes(true).take(2).count() == 1
+    }
+}
+
 /// Commands sent to the session's runtime thread. Each variant that produces a result carries a
 /// one-shot reply channel (a fresh `mpsc` per call) so callers block on exactly their own answer.
 pub(crate) enum SessionCmd {
@@ -91,7 +119,7 @@ pub(crate) enum SessionCmd {
         node_id: usize,
         key: String,
         code: String,
-        shift: bool,
+        input: KeyInput,
         reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
     /// Run a host operation or console evaluation and drain the event loop.
@@ -546,12 +574,30 @@ impl Session {
         code: &str,
         shift: bool,
     ) -> (dom::Document, Vec<String>, bool) {
+        self.dispatch_key_input(
+            node_id,
+            key,
+            code,
+            KeyInput {
+                shift,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn dispatch_key_input(
+        &self,
+        node_id: usize,
+        key: &str,
+        code: &str,
+        input: KeyInput,
+    ) -> (dom::Document, Vec<String>, bool) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Key {
             node_id,
             key: key.to_string(),
             code: code.to_string(),
-            shift,
+            input,
             reply: reply_tx,
         };
         if self.tx.send(cmd).is_ok() {
@@ -1170,7 +1216,7 @@ pub(crate) fn session_thread_main(
                 node_id,
                 key,
                 code,
-                shift,
+                input,
                 reply,
             } => {
                 let scope = engine.ctx();
@@ -1180,8 +1226,15 @@ pub(crate) fn session_thread_main(
                 let mut results = Vec::new();
                 let mut allowed = true;
                 let mut leave_page = false;
-                host_state(scope).pip_activation.set(key != "Escape");
-                for phase in ["keydown", "keypress", "default", "keyup"] {
+                host_state(scope)
+                    .pip_activation
+                    .set(input.action != KeyAction::Up && key != "Escape");
+                let phases: &[&str] = match input.action {
+                    KeyAction::Press => &["keydown", "keypress", "default", "keyup"],
+                    KeyAction::Down => &["keydown", "keypress", "default"],
+                    KeyAction::Up => &["keyup"],
+                };
+                for &phase in phases {
                     let result = run_operation(scope, |ctx| {
                         let key = js_str(ctx, &key);
                         let code = js_str(ctx, &code);
@@ -1194,7 +1247,12 @@ pub(crate) fn session_thread_main(
                                 code,
                                 Value::str(phase),
                                 Value::Bool(allowed),
-                                Value::Bool(shift),
+                                Value::Bool(input.shift),
+                                Value::Bool(input.ctrl),
+                                Value::Bool(input.alt),
+                                Value::Bool(input.meta),
+                                Num(input.location.into()),
+                                Value::Bool(input.repeat),
                             ],
                         )
                     });

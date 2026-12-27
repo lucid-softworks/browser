@@ -688,16 +688,26 @@ impl Engine {
 
     /// Deliver a physical key press. Tab may start at the document without a focused control.
     pub fn dispatch_key(&mut self, key: &str, code: &str) -> bool {
-        self.dispatch_key_inner(key, code, false)
+        self.dispatch_key_input(key, code, KeyInput::default())
     }
 
     /// False hands focus back to the shell at the edge of the document.
     pub fn dispatch_tab(&mut self, backward: bool) -> bool {
-        self.dispatch_key_inner("Tab", "Tab", backward)
+        self.dispatch_key_input(
+            "Tab",
+            "Tab",
+            KeyInput {
+                shift: backward,
+                ..Default::default()
+            },
+        )
     }
 
-    fn dispatch_key_inner(&mut self, key: &str, code: &str, shift: bool) -> bool {
+    pub fn dispatch_key_input(&mut self, key: &str, code: &str, input: KeyInput) -> bool {
         if let LoadState::Failed { retry, focused, .. } = &mut self.state {
+            if input.action == KeyAction::Up {
+                return false;
+            }
             if key == "Tab" {
                 *focused = !*focused;
                 return *focused;
@@ -714,7 +724,7 @@ impl Engine {
         }
         let node = match self.focused_node {
             Some(n) => n,
-            None if key == "Tab" => dom::NodeId(0),
+            None if key == "Tab" || input.action != KeyAction::Press => dom::NodeId(0),
             None => return false,
         };
         let session = match &self.session {
@@ -722,9 +732,9 @@ impl Engine {
             None => return false,
         };
         let (mut snapshot, console, leave_page) =
-            session.dispatch_key_with_shift(node.0, key, code, shift);
+            session.dispatch_key_input(node.0, key, code, input);
         snapshot.prune_invalid();
-        if key == "Enter" {
+        if key == "Enter" && input.action != KeyAction::Up && node.0 != 0 {
             self.focus_value = node_value(&snapshot, node);
         }
 
