@@ -150,6 +150,7 @@ pub(super) const ALL_LONGHANDS: &[&str] = &[
     "border-inline-end-color",
 ];
 pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
+    "background",
     "mask",
     "border",
     "border-width",
@@ -879,6 +880,16 @@ pub(super) const PSEUDO_CLASSES: &[&str] = &[
 ];
 pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
     match name {
+        "background" => &[
+            "background-image",
+            "background-position",
+            "background-size",
+            "background-repeat",
+            "background-origin",
+            "background-clip",
+            "background-attachment",
+            "background-color",
+        ],
         "mask" => &[
             "mask-image",
             "mask-position",

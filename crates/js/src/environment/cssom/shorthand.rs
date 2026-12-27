@@ -1,5 +1,6 @@
 //! Shorthand expansion and CSSOM value serialization use identical longhand order.
 use super::{calc, syntax::*, tables::*};
+pub(super) mod background;
 pub(super) mod mask;
 
 const IMAGE: [&str; 5] = ["none", "100%", "1", "0", "stretch"];
@@ -198,6 +199,7 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
     }
     let s = lower.as_str();
     let parts = match name {
+        "background" => return background::expand(v),
         "mask" => return mask::expand(v),
         "flex" => return flex(if matches!(s, "none" | "auto") { s } else { v }),
         "font" => {
@@ -342,6 +344,7 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
         };
     }
     match name {
+        "background" => background::serialize(v),
         "mask" => mask::serialize(v),
         "border-radius" => {
             let mut x = vec![];
