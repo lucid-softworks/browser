@@ -255,28 +255,7 @@ fn media(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
     }
 }
 fn control(ctx: &mut Ctx, el: &Value, op: &str, args: &[Value]) -> Js {
-    let input = arg(args, 0);
     let v = ctx.member_get(el, "value")?;
-    if matches!(op, "stepDown" | "stepUp") {
-        let step = attr(ctx, el, "step")?;
-        let step = call(ctx, "parseFloat", &[step])?
-            .as_num_opt()
-            .filter(|n| !n.is_nan() && *n != 0.)
-            .unwrap_or(1.);
-        let value = call(ctx, "parseFloat", &[v])?
-            .as_num_opt()
-            .filter(|n| !n.is_nan())
-            .unwrap_or_default();
-        let n = if matches!(input, Null | Undefined) {
-            1.
-        } else {
-            ctx.coerce_number(input)?
-        };
-        let value = Num(value + if op == "stepUp" { step * n } else { -step * n });
-        let text = ctx.coerce_string(&value)?;
-        ctx.member_set(el, "value", Value::str(text))?;
-        return Ok(Undefined);
-    }
     let len = if v.boolean_value(ctx) {
         let text = Value::str(ctx.coerce_string(&v)?);
         number(ctx, &text, "length")?
@@ -306,7 +285,8 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
         "moveBefore" => invoke(ctx, &el, "insertBefore", &[v.clone(), arg(args, 1).clone()]),
         "attachInternals" => internals::attach(ctx, &el),
         "showPopover" | "hidePopover" | "togglePopover" => popover(ctx, &el, op, v),
-        "select" | "setSelectionRange" | "stepDown" | "stepUp" => control(ctx, &el, op, args),
+        "stepDown" | "stepUp" => input::numeric::step(ctx, &el, op == "stepUp", v),
+        "select" | "setSelectionRange" => control(ctx, &el, op, args),
         "matches" => {
             if args.is_empty() || number(ctx, &el, "nodeType")? != 1. {
                 return Err(ctx.make_error("TypeError", "Expected an element and a selector"));
@@ -325,12 +305,13 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     for (kind,names) in [
         ("Element","click checkVisibility computedStyleMap moveBefore attachInternals showPopover hidePopover togglePopover matches"),
-        ("HTMLElement","stepUp stepDown setSelectionRange select pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
+        ("HTMLInputElement","stepUp stepDown"),
+        ("HTMLElement","setSelectionRange select pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
         ("HTMLMediaElement","play pause load canPlayType addTextTrack"),("HTMLAnchorElement","click"),("HTMLAreaElement","click")
     ]{
         let proto=prototype(ctx,kind)?;
         for k in names.split_whitespace(){
-            let n=match k{"stepUp"|"stepDown"|"togglePopover"|"checkVisibility"|"matches"|"canPlayType"|"addTextTrack"=>1,"moveBefore"=>2,"setSelectionRange"=>3,_=>0};
+            let n=match k{"togglePopover"|"checkVisibility"|"matches"|"canPlayType"|"addTextTrack"=>1,"moveBefore"=>2,"setSelectionRange"=>3,_=>0};
             let f=ctx.new_native_fn(k,n,Rc::new(move|ctx,el,args|operation(ctx,el,k,args)));
             hidden(ctx,&proto,k,f.clone())?;
             if k=="matches"{hidden(ctx,&proto,"webkitMatchesSelector",f)?;}
