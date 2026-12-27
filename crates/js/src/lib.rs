@@ -4565,7 +4565,7 @@ mod tests {
     }
 
     #[test]
-    fn computed_style_untracked_property_is_empty() {
+    fn computed_cursor_defaults_to_auto_and_untracked_transition_is_empty() {
         let (mut doc, body) = doc_with_body("");
         doc.append_element(body, "div");
         let (_doc, out) = run_with_dom(
@@ -4578,7 +4578,7 @@ mod tests {
             "https://example.com/",
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(out[0].value.as_deref(), Some(","));
+        assert_eq!(out[0].value.as_deref(), Some("auto,"));
     }
 
     #[test]

@@ -150,6 +150,9 @@ pub(super) fn value(name: &str, v: &str) -> String {
     if matches!(name, "filter" | "backdrop-filter") {
         return style::serialize_filter(v).unwrap_or_default();
     }
+    if name == "cursor" {
+        return style::serialize_cursor(v).unwrap_or_default();
+    }
     if super::image_set::handles(name, v) {
         return super::image_set::serialize(name, v).unwrap_or_default();
     }

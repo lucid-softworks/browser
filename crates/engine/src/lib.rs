@@ -1035,6 +1035,21 @@ mod tests {
     }
 
     #[test]
+    fn computed_cursor_inherits_urls_hotspots_and_fallbacks() {
+        let mut e = load_rendered("<main><div></div></main>", "cursor-style.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const parent=document.querySelector('main'),el=parent.firstChild;
+            const cursor=()=>getComputedStyle(el).cursor;
+            const log=[cursor()];
+            parent.style.cursor="pointer";log.push(cursor());
+            parent.style.cursor='url("https://example.org/A.cur") 3 calc(2 + 4), url(https://example.org/B.cur), help';
+            parent.style.cursor='url("extra.cur") 3, move';
+            log.push(cursor()); el.style.cursor="initial";log.push(cursor());
+            return log.join('|');
+        })()"#),r#"auto|pointer|url("https://example.org/A.cur") 3 6, url("https://example.org/B.cur"), help|auto"#);
+    }
+
+    #[test]
     fn will_change_rejects_invalid_lists_without_overwriting_the_declaration() {
         let doc = html::parse(
             r#"<script>

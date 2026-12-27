@@ -2095,6 +2095,20 @@ pub(crate) fn apply_declaration(
                 style.background_image_url = None;
             }
         }
+        "cursor" => {
+            let cursor = match val.trim().to_ascii_lowercase().as_str() {
+                "initial" | "revert" | "revert-layer" => Some("auto".into()),
+                "inherit" | "unset" => Some(parent.get_property("cursor")),
+                _ => cursor::compute(
+                    val,
+                    base,
+                    Some(style.color_scheme.resolves_dark(color_scheme_dark())),
+                ),
+            };
+            if let Some(value) = cursor {
+                style.extra_properties.insert(prop.into(), value);
+            }
+        }
         "color-scheme" => {
             let trimmed = val.trim().to_ascii_lowercase();
             if trimmed == "inherit" {

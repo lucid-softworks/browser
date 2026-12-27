@@ -414,6 +414,7 @@ impl ComputedStyle {
             return value.clone();
         }
         let extra_initial = match name.as_str() {
+            "cursor" => Some("auto"),
             "math-depth" => Some("0"),
             "math-style" => Some("normal"),
             "hanging-punctuation"
@@ -923,6 +924,7 @@ impl ComputedStyle {
             "contain-intrinsic-inline-size",
             "contain-intrinsic-block-size",
             "color",
+            "cursor",
             "background-color",
             "border-color",
             "border-top-color",
