@@ -200,15 +200,11 @@ fn inserted(ctx: &mut Ctx, ids: Vec<NodeId>) -> Result<(), Value> {
             let dom::NodeData::Element(el) = &doc.get(id).data else {
                 continue;
             };
-            let kind = el.attrs.get("type").map_or("", String::as_str).trim();
-            let module = kind.eq_ignore_ascii_case("module");
-            if !module
-                && !kind.is_empty()
-                && !kind.eq_ignore_ascii_case("text/javascript")
-                && !kind.eq_ignore_ascii_case("application/javascript")
-            {
-                continue;
-            }
+            let module = match el.script_type() {
+                dom::ScriptType::Classic => false,
+                dom::ScriptType::Module => true,
+                _ => continue,
+            };
             (
                 el.attrs.get("src").filter(|v| !v.is_empty()).cloned(),
                 text_content(&doc, id),

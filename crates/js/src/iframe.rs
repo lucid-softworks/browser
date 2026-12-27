@@ -440,27 +440,13 @@ fn prim_frame_set(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
 
 /// Runnable scripts: (external, module, URL or inline source). Modules run after classic scripts.
 fn collect_scripts(doc: &dom::Document, base: &str) -> Vec<(bool, bool, String)> {
-    fn is_js_type(ty: Option<&str>) -> bool {
-        match ty {
-            None => true,
-            Some(t) => {
-                let t = t.trim().to_ascii_lowercase();
-                matches!(
-                    t.as_str(),
-                    "" | "text/javascript"
-                        | "application/javascript"
-                        | "text/ecmascript"
-                        | "application/ecmascript"
-                )
-            }
-        }
-    }
     fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<(bool, bool, String)>) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             if e.tag == "script" {
-                let ty = e.attrs.get("type").map(String::as_str);
-                let module = ty.is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
-                if module || (is_js_type(ty) && !e.attrs.contains_key("nomodule")) {
+                let kind = e.script_type();
+                let module = kind == dom::ScriptType::Module;
+                if module || (kind == dom::ScriptType::Classic && !e.attrs.contains_key("nomodule"))
+                {
                     if let Some(src) = e.attrs.get("src") {
                         if let Some(abs) = wurl::resolve(src, base) {
                             out.push((true, module, abs));
