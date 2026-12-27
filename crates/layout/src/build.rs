@@ -801,7 +801,7 @@ pub(crate) fn build_replaced_or_control(
     // Checkbox / radio: a small (~13px) drawn box/circle reflecting the checked state. Drawn by the
     // painter (the ☑/☐/●/○ code points aren't in the bundled font), keeping the existing toggle.
     if is_input && (input_ty == "checkbox" || input_ty == "radio") {
-        let checked = el.attrs.contains_key("checked");
+        let checked = doc.input_checked(id);
         let kind = if input_ty == "checkbox" {
             WidgetKind::Checkbox { checked }
         } else {
