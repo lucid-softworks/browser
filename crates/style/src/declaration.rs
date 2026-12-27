@@ -3100,7 +3100,10 @@ pub(crate) fn apply_declaration(
 
         // --- Sizing constraints (min/max) ---
         "min-width" => style.min_width = parse_size_constraint(val),
-        "max-width" => style.max_width = parse_size_constraint(val),
+        "max-width" => {
+            style.max_width_ch = ch_count(val).filter(|v| *v >= 0.);
+            style.max_width = parse_size_constraint(val);
+        }
         "min-height" => style.min_height = parse_size_constraint(val),
         "max-height" => style.max_height = parse_size_constraint(val),
 

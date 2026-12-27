@@ -441,6 +441,7 @@ pub struct ComputedStyle {
     pub width_pct_offset: f32,
     /// Font-relative counts resolved using the selected face at layout time.
     pub width_ch: Option<f32>,
+    pub max_width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
     /// Percentage points, in top, right, bottom, left order.
     pub margin_pct: [Option<f32>; 4],

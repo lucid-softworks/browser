@@ -11,6 +11,10 @@ pub fn set_font_unit_resolver(resolve: FontUnitResolver) {
     FONT_UNIT.set(Some(resolve));
 }
 
+pub(crate) fn font_unit(cs: &ComputedStyle, unit: &str) -> Option<f32> {
+    FONT_UNIT.get()?(cs, unit).filter(|v| v.is_finite() && *v > 0.)
+}
+
 fn length(value: &str, style: Option<&ComputedStyle>) -> Option<String> {
     let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
     let n = number.parse::<f64>().ok().filter(|v| v.is_finite())?;
@@ -32,7 +36,7 @@ fn length(value: &str, style: Option<&ComputedStyle>) -> Option<String> {
         // Use the CSS fallback when font metrics are unavailable.
         "ch" | "ex" => {
             let metric = style
-                .and_then(|cs| FONT_UNIT.get()?(cs, unit))
+                .and_then(|cs| font_unit(cs, unit))
                 .unwrap_or(font_size * 0.5);
             f64::from((n as f32) * metric)
         }

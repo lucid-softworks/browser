@@ -1197,6 +1197,7 @@ pub(crate) fn compute_element_style<'a>(
         width_pct: None,
         width_pct_offset: 0.,
         width_ch: None,
+        max_width_ch: None,
         margin_ch: [0.; 4],
         margin_pct: [None; 4],
         margin_math: None,
@@ -1921,6 +1922,7 @@ fn cascade_pseudo(
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
     ps.width_ch = None;
+    ps.max_width_ch = None;
     ps.margin_ch = [0.; 4];
     ps.margin_pct = [None; 4];
     ps.margin_math = None;
@@ -2077,6 +2079,7 @@ pub fn compute_pseudo_style(
     ps.width_pct = None;
     ps.width_pct_offset = 0.;
     ps.width_ch = None;
+    ps.max_width_ch = None;
     ps.margin_ch = [0.; 4];
     ps.margin_pct = [None; 4];
     ps.margin_math = None;

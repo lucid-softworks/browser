@@ -106,7 +106,7 @@ fn row_contribution(
     if cs.min_width.is_none() && !cs.overflow_scrollport {
         contribution = contribution.max(min_content.min(specified.unwrap_or(f32::INFINITY)));
     }
-    if let Some(style::SizeConstraint::Px(max)) = cs.max_width {
+    if let Some(style::SizeConstraint::Px(max)) = item.max_width(cs) {
         contribution = contribution.min(outer(max));
     }
     if let Some(style::SizeConstraint::Px(min)) = cs.min_width {
