@@ -316,6 +316,8 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             &[
                 "window",
                 "document",
+                "MutationObserver",
+                "MutationRecord",
                 "webkitURL",
                 "MediaSource",
                 "SourceBuffer",

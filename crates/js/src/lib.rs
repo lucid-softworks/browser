@@ -11319,6 +11319,38 @@ mod tests {
     }
 
     #[test]
+    fn worker_schedulers_do_not_select_document_mutation_observers() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    function schedule(callback) {
+                        if (typeof MutationObserver !== "function") {
+                            Promise.resolve().then(callback);
+                            return;
+                        }
+                        const node = document.createTextNode("before");
+                        new MutationObserver(callback).observe(node, {characterData: true});
+                        node.data = "after";
+                    }
+                    schedule(() => postMessage([typeof document, typeof MutationRecord]));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src])));
+                worker.onmessage = e => document.body.setAttribute("data-reply",
+                    [typeof MutationObserver, typeof MutationRecord, ...e.data].join());
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("function,function,undefined,undefined")
+        );
+    }
+
+    #[test]
     fn dedicated_worker_from_blob_object_url() {
         let (doc, body) = doc_with_body("");
         let entry = "https://x/app.js".to_string();
