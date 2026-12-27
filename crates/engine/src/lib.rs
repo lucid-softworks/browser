@@ -2749,6 +2749,29 @@ mod tests {
     }
 
     #[test]
+    fn remove_format_preserves_unselected_runs_and_selection() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><b id="orig"><i>abc</i></b></div><p>outside</p>"#,
+            "remove-format.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const editor=document.querySelector('div'), sel=getSelection();
+            const text=editor.firstChild.firstChild.firstChild;
+            sel.collapse(text,1);
+            const values=[document.queryCommandSupported('removeFormat'),
+                document.queryCommandEnabled('removeFormat'),document.execCommand('removeFormat'),
+                sel.anchorNode===text,sel.anchorOffset];
+            sel.setBaseAndExtent(text,2,text,1);
+            values.push(document.execCommand('removeFormat'),editor.innerHTML,sel.anchorOffset,sel.focusOffset);
+            sel.collapse(document.querySelector('p').firstChild,0);
+            values.push(document.execCommand('removeFormat'));
+            values.join('|')
+        "#),r#"true|true|true|true|1|true|<b id="orig"><i>a</i></b>b<b><i>c</i></b>|1|0|false"#);
+    }
+
+    #[test]
     fn editing_paragraph_limits_wrapping_to_the_current_inline_run() {
         let mut e = load_rendered(
             r#"<div contenteditable><p>first</p>abc<p>last</p></div>"#,
