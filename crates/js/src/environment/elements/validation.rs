@@ -11,10 +11,39 @@ struct Flags {
     range_underflow: bool,
     range_overflow: bool,
     step_mismatch: bool,
+    too_short: bool,
+    too_long: bool,
     custom_error: bool,
 }
 
 impl Flags {
+    fn check_length(&mut self, ctx: &mut Ctx, el: &Value) -> Js<()> {
+        let id = controls::node(ctx, el)?;
+        if !host_state(ctx).doc.borrow().get(id).value_user_edited {
+            return Ok(());
+        }
+        let textarea = tag(ctx, el) == "textarea";
+        if !textarea
+            && !matches!(
+                control_type(ctx, el, "text").as_str(),
+                "text" | "search" | "tel" | "url" | "email" | "password"
+            )
+        {
+            return Ok(());
+        }
+        let value = field(ctx, el, "value")?;
+        // The textarea API value counts a CRLF pair as one line break.
+        let mut text = primitives::decode_lumen_string(&value);
+        if textarea {
+            text = text.replace("\r\n", "\n");
+        }
+        let length = text.encode_utf16().count() as f64;
+        let min = number(ctx, el, "minLength")?;
+        let max = number(ctx, el, "maxLength")?;
+        self.too_short = length > 0. && length < min;
+        self.too_long = max >= 0. && length > max;
+        Ok(())
+    }
     fn valid(&self) -> bool {
         !(self.value_missing
             || self.type_mismatch
@@ -22,6 +51,8 @@ impl Flags {
             || self.range_underflow
             || self.range_overflow
             || self.step_mismatch
+            || self.too_short
+            || self.too_long
             || self.custom_error)
     }
 }
@@ -102,6 +133,7 @@ fn flags(ctx: &mut Ctx, el: &Value) -> Js<Flags> {
         custom_error: flag(ctx, el, "__customValidity")?,
         ..Flags::default()
     };
+    result.check_length(ctx, el)?;
     let required = has(ctx, el, "required");
     let tag = tag(ctx, el);
     match tag.as_str() {
@@ -242,6 +274,8 @@ fn install_state(ctx: &mut Ctx) -> Js<()> {
                     "rangeUnderflow" => state.range_underflow,
                     "rangeOverflow" => state.range_overflow,
                     "stepMismatch" => state.step_mismatch,
+                    "tooShort" => state.too_short,
+                    "tooLong" => state.too_long,
                     "customError" => state.custom_error,
                     _ => false,
                 }))

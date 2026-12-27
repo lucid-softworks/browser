@@ -3286,6 +3286,48 @@ mod tests {
     }
 
     #[test]
+    fn user_edits_enable_length_constraints_until_script_assigns_the_value() {
+        let mut e = load_rendered(
+            "<input minlength=2 maxlength=2><textarea minlength=3 maxlength=3></textarea>",
+            "validity-length.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            let control=document.querySelector("input"), state=control.validity;
+            function flags(){return [state.tooShort,state.tooLong,state.valid].join('|');}
+            control.focus();control.value='abc';flags()
+        "#
+            ),
+            "false|false|true"
+        );
+        e.console_eval(
+            "control.value='';control.addEventListener('input',()=>control.title=flags())",
+        );
+        e.dispatch_key("a", "KeyA");
+        assert_eq!(e.console_eval("control.title"), "true|false|false");
+        e.dispatch_key("b", "KeyB");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
+        assert_eq!(
+            e.console_eval("control.maxLength=1;flags()"),
+            "false|true|false"
+        );
+        assert_eq!(
+            e.console_eval("control.value=control.value;flags()"),
+            "false|false|true"
+        );
+        e.console_eval("control=document.querySelector('textarea');control.focus();state=control.validity;control.value='🍎'");
+        e.dispatch_key("x", "KeyX");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("flags()"), "true|false|false");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
+    }
+
+    #[test]
     fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><script>

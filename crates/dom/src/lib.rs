@@ -169,6 +169,8 @@ pub struct Node {
     /// Current option selectedness, independent of its default attribute.
     pub selectedness: Option<bool>,
     pub option_dirty: bool,
+    /// Length constraints apply only after a user edit, not a value setter.
+    pub value_user_edited: bool,
 }
 
 // Structural sharing keeps a render snapshot proportional to the number of pages,
@@ -285,6 +287,7 @@ impl Document {
             is_shadow_root: false,
             selectedness: None,
             option_dirty: false,
+            value_user_edited: false,
         });
         self.len += 1;
         id
