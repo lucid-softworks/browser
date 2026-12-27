@@ -92,7 +92,7 @@ fn readonly(ctx: &mut Ctx, obj: &Value, k: &str, v: Value) -> Js<()> {
 fn flag(ctx: &mut Ctx, obj: &Value, k: &str) -> Js<bool> {
     Ok(ctx.member_get(obj, k)?.boolean_value(ctx))
 }
-fn exception(ctx: &mut Ctx, name: &str, msg: &str) -> Value {
+pub(crate) fn exception(ctx: &mut Ctx, name: &str, msg: &str) -> Value {
     match global(ctx, "DOMException")
         .and_then(|f| ctx.construct_value(f, &[Value::str(msg), Value::str(name)]))
     {

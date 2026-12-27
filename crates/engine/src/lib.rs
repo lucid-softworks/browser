@@ -3559,6 +3559,53 @@ mod tests {
     }
 
     #[test]
+    fn parent_node_queries_distinguish_missing_and_invalid_selectors() {
+        let doc = html::parse(
+            r#"<body><script>
+            const element = document.createElement("section");
+            const fragment = document.createDocumentFragment();
+            for (const root of [document, element, fragment]) {
+                const parent = root === document ? document.body : root;
+                const undef = parent.appendChild(document.createElement("undefined"));
+                const nul = parent.appendChild(document.createElement("null"));
+                for (const method of ["querySelector", "querySelectorAll"]) {
+                    const query = (...args) => root[method](...args);
+                    try { query(); throw Error("accepted missing selector"); }
+                    catch (e) { if (!(e instanceof TypeError)) throw e; }
+                    for (const selector of ["", "div,", "[", ".5cm", "*,:bogus", ":not(ns|div)"]) {
+                        try { query(selector); throw Error("accepted " + selector); }
+                        catch (e) {
+                            if (!(e instanceof DOMException) || e.name !== "SyntaxError") throw e;
+                        }
+                    }
+                    for (const [input, expected] of [[undefined, undef], [null, nul]]) {
+                        const result = query(input);
+                        if ((method === "querySelector" ? result : result[0]) !== expected)
+                            throw Error("incorrect conversion");
+                    }
+                    const sentinel = {};
+                    try { query({toString() { throw sentinel; }}); throw Error("accepted object"); }
+                    catch (e) { if (e !== sentinel) throw e; }
+                    console.log(root.nodeType + ":" + method);
+                }
+            }
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(
+            console,
+            [
+                "9:querySelector",
+                "9:querySelectorAll",
+                "1:querySelector",
+                "1:querySelectorAll",
+                "11:querySelector",
+                "11:querySelectorAll"
+            ]
+        );
+    }
+
+    #[test]
     fn point_queries_follow_clipping_before_and_after_script_layout() {
         let html = r#"<body style="margin:0">
         <div id="under" style="height:120px"></div>
