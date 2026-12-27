@@ -8917,6 +8917,24 @@ mod tests {
     }
 
     #[test]
+    fn font_size_adjust_invalid_writes_preserve_the_metric_and_value() {
+        let mut e = load_rendered("<div></div>", "adjust.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.fontSizeAdjust='cap-height 0.8';
+            for (const bad of ['auto', '-0.1', 'ex-height', 'none from-font', 'em 0.2', '0.5 ch-width', 'ic-height none']) {
+                s.setProperty('font-size-adjust',bad);
+            }
+            const out=[s.fontSizeAdjust];
+            for(const value of ['ex-height 0.5','ic-width from-font','ch-width calc(0.5 + 1)','none']){
+                s.fontSizeAdjust=value;
+                out.push(s.fontSizeAdjust);
+            }
+            return out.join('|')
+        })()"#),"cap-height 0.8|0.5|ic-width from-font|ch-width calc(1.5)|none");
+    }
+
+    #[test]
     fn font_shorthand_serializes_family_and_only_nondefault_components() {
         let doc = html::parse(
             r#"<div></div><script>

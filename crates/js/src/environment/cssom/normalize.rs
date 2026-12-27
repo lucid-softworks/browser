@@ -113,6 +113,41 @@ fn spacing(s: &str) -> String {
     }
     s.into()
 }
+/// font-size-adjust accepts the metric before the adjustment. Ex-height
+/// is the initial metric and is omitted in the serialized declaration.
+pub(super) fn font_size_adjust(value: &str) -> Option<String> {
+    let v = value.to_ascii_lowercase();
+    let (metric, adjustment) = match words(&v).as_slice() {
+        ["none"] => return Some("none".into()),
+        [value] | ["ex-height", value] => ("", *value),
+        [metric @ ("cap-height" | "ch-width" | "ic-width" | "ic-height"), value] => {
+            (*metric, *value)
+        }
+        _ => return None,
+    };
+    let serialized = if adjustment == "from-font" {
+        adjustment.to_owned()
+    } else if let Some(n) = number(adjustment) {
+        if n < 0. || !n.is_finite() {
+            return None;
+        }
+        normalize(adjustment)
+    } else {
+        if !adjustment.ends_with(')') || !adjustment.starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        calc::number(adjustment)?;
+        // A sign that depends on the query container cannot be folded yet.
+        canonical_factor(adjustment, !calc::has_sign(adjustment))
+    };
+    Some(if metric.is_empty() {
+        serialized
+    } else {
+        format!("{metric} {serialized}")
+    })
+}
+
 pub(super) fn value(name: &str, v: &str) -> String {
     // Normalizing -0 or folding relative lengths here would change the result
     // of a subsequent sign() calculation before font metrics are available.
@@ -146,6 +181,9 @@ pub(super) fn value(name: &str, v: &str) -> String {
     let s = normalize(v);
     if wide(&s) || substitutions(&s) {
         return s;
+    }
+    if name == "font-size-adjust" {
+        return font_size_adjust(&s).unwrap_or_default();
     }
     if matches!(name, "filter" | "backdrop-filter") {
         return style::serialize_filter(v).unwrap_or_default();
