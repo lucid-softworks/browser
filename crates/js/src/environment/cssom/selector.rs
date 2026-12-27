@@ -92,30 +92,17 @@ fn attribute(s: &str) -> Option<String> {
     let mut name = s.trim();
     let mut tail = String::new();
     if let Some(i) = find(name, '=') {
-        let mut value = name[i + 1..].trim();
+        let (value, flag) = style::attribute_selector_value(&name[i + 1..])?;
         name = name[..i].trim_end();
         if name.ends_with(['~', '|', '^', '$', '*']) {
             tail.push(name.chars().last()?);
             name = &name[..name.len() - 1];
         }
         tail.push('=');
-        let mut flag = None;
-        if let Some((v, f)) = value.rsplit_once(char::is_whitespace) {
-            if matches!(f, "i" | "I" | "s" | "S") {
-                flag = Some(f);
-                value = v.trim_end()
-            }
-        }
-        if let Some(v) = quoted(value).filter(|v| v.len() + 2 == value.len()) {
-            tail.push_str(&quote(&unescape(v)))
-        } else if ident(value) == Some(value) || numeric(value).is_some() {
-            tail.push_str(&quote(value))
-        } else {
-            return None;
-        }
-        if let Some(f) = flag {
+        tail.push_str(&quote(&value));
+        if let Some(flag) = flag {
             tail.push(' ');
-            tail.push_str(&f.to_ascii_lowercase())
+            tail.push(flag);
         }
     }
     let (pre, local) = name.split_once('|').unwrap_or(("", name));
@@ -134,6 +121,26 @@ fn attribute(s: &str) -> Option<String> {
     out.push_str(&tail);
     Some(out)
 }
+/// Check attribute blocks without imposing the serializer's supported
+/// pseudo-classes or namespace bindings on stylesheet rule parsing.
+pub(super) fn valid_attributes(selector: &str) -> bool {
+    let selector = css::strip_comments(selector);
+    let mut rest = selector.as_ref();
+    while let Some(start) = find(rest, '[') {
+        let raw = &rest[start + 1..];
+        let Some(end) = find(raw, ']') else {
+            return false;
+        };
+        if attribute(&raw[..end]).is_none() {
+            return false;
+        }
+        rest = &raw[end + 1..];
+        if ident(rest).is_some() {
+            return false;
+        }
+    }
+    true
+}
 fn part(s: &str) -> Option<&str> {
     if s.starts_with('*') {
         Some("*")
@@ -143,7 +150,7 @@ fn part(s: &str) -> Option<&str> {
 }
 impl Namespaces {
     pub fn normalize(&self, s: &str) -> Option<String> {
-        self.list(s, 0)
+        self.list(css::strip_comments(s).trim(), 0)
     }
     fn list(&self, s: &str, depth: usize) -> Option<String> {
         if depth > 48 {

@@ -3559,6 +3559,36 @@ mod tests {
     }
 
     #[test]
+    fn attribute_selectors_keep_comments_and_case_flags_at_token_boundaries() {
+        let doc = html::parse(
+            r#"<!doctype html><style></style><div foo="BAR" data-comment="/*ok*/"></div>
+            <script>
+              const div = document.querySelector("div"), style = document.querySelector("style");
+              for (const [selector, expected] of [
+                ["[foo='BAR'] /* exact */", true], ["[foo=bar/**/i]", true],
+                ["[foo='bar'I]", true], ["[foo='bar' \\69]", true],
+                ["[foo='bar'/**/s]", false], ["[foo='BAR' S]", true],
+                ["[data-comment='/*ok*/']", true]
+              ]) {
+                style.textContent = selector + " { visibility: hidden }";
+                if ((document.querySelector(selector) === div) !== expected ||
+                    (getComputedStyle(div).visibility === "hidden") !== expected)
+                  throw Error(selector);
+              }
+              for (const selector of ["[foo/**/i]", "[foo='bar'i i]", "[foo='BAR' j]"]) {
+                style.textContent = selector + " { visibility: hidden }";
+                if (style.sheet.cssRules.length) throw Error(selector);
+                try { document.querySelector(selector); throw Error(selector); }
+                catch (e) { if (e.name !== "SyntaxError") throw e; }
+              }
+              console.log("ok");
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(console, ["ok"]);
+    }
+
+    #[test]
     fn parent_node_queries_distinguish_missing_and_invalid_selectors() {
         let doc = html::parse(
             r#"<body><script>

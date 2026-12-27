@@ -683,6 +683,10 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                 let mut quote: Option<char> = None;
                 while j < n {
                     let c = chars[j];
+                    if c == '\\' {
+                        consume_escape(&chars, &mut j)?;
+                        continue;
+                    }
                     if let Some(q) = quote {
                         if c == q {
                             quote = None;
@@ -1072,105 +1076,94 @@ pub fn parse_gcs_pseudo(arg: &str) -> GcsPseudo {
     }
 }
 
-/// Parse the inside of `[...]` into an [`AttrSel`].
-/// Strip a CSS attribute-namespace prefix to the local name. `*|attr` (any namespace) and `|attr` /
-/// bare `attr` (no namespace) all match our HTML attributes (which carry no namespace), so they
-/// reduce to the local name. A specific `ns|attr` is left intact — we don't track per-attribute
-/// namespaces, so it won't match a no-namespace attribute, which is the correct result for HTML.
-pub(crate) fn strip_attr_namespace(name: &str) -> String {
-    if let Some(rest) = name.strip_prefix("*|") {
-        rest.to_string()
-    } else if let Some(rest) = name.strip_prefix('|') {
-        rest.to_string()
+/// Read exactly one value token and an optional case modifier. A quoted
+/// string ends at its closing delimiter even when the modifier is adjacent.
+pub fn attribute_selector_value(raw: &str) -> Option<(String, Option<char>)> {
+    let chars: Vec<_> = raw.trim_ascii().chars().collect();
+    let mut value = String::new();
+    let mut i = 0;
+    if let Some(&quote @ ('\'' | '"')) = chars.first() {
+        i += 1;
+        loop {
+            match *chars.get(i)? {
+                c if c == quote => {
+                    i += 1;
+                    break;
+                }
+                '\\' => value.push(consume_escape(&chars, &mut i)?),
+                '\n' | '\r' | '\x0c' => return None,
+                c => {
+                    value.push(c);
+                    i += 1;
+                }
+            }
+        }
     } else {
-        name.to_string()
+        if chars.first().is_none_or(char::is_ascii_digit)
+            || (chars.first() == Some(&'-') && chars.get(1).is_none_or(char::is_ascii_digit))
+        {
+            return None;
+        }
+        while let Some(&c) = chars.get(i) {
+            if c == '\\' {
+                value.push(consume_escape(&chars, &mut i)?);
+            } else if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii() {
+                value.push(c);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if value.is_empty() {
+            return None;
+        }
     }
+    let tail: String = chars[i..].iter().collect();
+    let flag = match decode_css_ident(tail.trim_ascii())?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" => None,
+        "i" => Some('i'),
+        "s" => Some('s'),
+        _ => return None,
+    };
+    Some((value, flag))
 }
 
+/// Parse the inside of an attribute selector, including the presence-only form.
 pub(crate) fn parse_attr(inner: &str) -> Option<AttrSel> {
-    let s = inner.trim();
-    // Detect a trailing ` i` / ` s` case flag (only meaningful with a value, but tolerate it).
-    let mut case_insensitive = false;
-    let mut body = s.to_string();
-    {
-        let lower = body.to_ascii_lowercase();
-        if lower.ends_with(" i") {
-            case_insensitive = true;
-            let len = body.len() - 2;
-            body.truncate(len);
-            body = body.trim_end().to_string();
-        } else if lower.ends_with(" s") {
-            let len = body.len() - 2;
-            body.truncate(len);
-            body = body.trim_end().to_string();
-        }
-    }
-    // Find the operator.
-    let ops: [(&str, AttrOp); 6] = [
-        ("~=", AttrOp::Includes),
-        ("|=", AttrOp::DashMatch),
-        ("^=", AttrOp::Prefix),
-        ("$=", AttrOp::Suffix),
-        ("*=", AttrOp::Substring),
-        ("=", AttrOp::Equals),
-    ];
-    for (tok, op) in ops {
-        if let Some(pos) = body.find(tok) {
-            let name = body[..pos].trim().to_string();
-            let raw_val = body[pos + tok.len()..].trim();
-            let mut value = unquote(raw_val);
-            if raw_val == value {
-                if raw_val.is_empty() {
-                    return None;
-                }
-                value = decode_css_ident(raw_val)?;
-            } else if value.contains('\\') {
-                let chars: Vec<_> = value.chars().collect();
-                let mut i = 0;
-                value.clear();
-                while i < chars.len() {
-                    if chars[i] == '\\' {
-                        value.push(consume_escape(&chars, &mut i)?);
-                    } else {
-                        value.push(chars[i]);
-                        i += 1;
-                    }
-                }
-            }
-            if name.is_empty() {
-                return None;
-            }
-            return Some(AttrSel {
-                name: strip_attr_namespace(&name.to_ascii_lowercase()),
-                op,
-                value,
-                case_insensitive,
-            });
-        }
-    }
-    // No operator → presence test.
-    let name = body.trim().to_string();
-    if name.is_empty() {
+    let (name, op, value, flag) = if let Some((lhs, raw)) = inner.split_once('=') {
+        let (name, op) = match lhs.as_bytes().last() {
+            Some(b'~') => (&lhs[..lhs.len() - 1], AttrOp::Includes),
+            Some(b'|') => (&lhs[..lhs.len() - 1], AttrOp::DashMatch),
+            Some(b'^') => (&lhs[..lhs.len() - 1], AttrOp::Prefix),
+            Some(b'$') => (&lhs[..lhs.len() - 1], AttrOp::Suffix),
+            Some(b'*') => (&lhs[..lhs.len() - 1], AttrOp::Substring),
+            _ => (lhs, AttrOp::Equals),
+        };
+        let (value, flag) = attribute_selector_value(raw)?;
+        (name, op, value, flag)
+    } else {
+        (inner, AttrOp::Exists, String::new(), None)
+    };
+    let (prefix, local) = name
+        .trim_ascii()
+        .split_once('|')
+        .unwrap_or(("", name.trim_ascii()));
+    if local.is_empty() {
         return None;
     }
-    Some(AttrSel {
-        name: strip_attr_namespace(&name.to_ascii_lowercase()),
-        op: AttrOp::Exists,
-        value: String::new(),
-        case_insensitive,
-    })
-}
-
-/// Strip optional surrounding quotes.
-pub(crate) fn unquote(s: &str) -> String {
-    let s = s.trim();
-    if s.len() >= 2 {
-        let b = s.as_bytes();
-        if (b[0] == b'"' && b[s.len() - 1] == b'"') || (b[0] == b'\'' && b[s.len() - 1] == b'\'') {
-            return s[1..s.len() - 1].to_string();
-        }
+    let mut name = decode_css_ident(local)?;
+    if !matches!(prefix, "" | "*") {
+        name = format!("{}|{name}", decode_css_ident(prefix)?);
     }
-    s.to_string()
+    Some(AttrSel {
+        name: name.to_ascii_lowercase(),
+        op,
+        value,
+        case_insensitive: flag == Some('i'),
+    })
 }
 
 /// Parse a pseudo-class by name (+ optional functional argument). Returns the pseudo and its
@@ -1287,6 +1280,7 @@ pub(crate) fn parse_selector_list(arg: &str) -> Option<Vec<ComplexSelector>> {
 
 /// Split a selector list on top-level commas (not inside [], (), or quotes).
 pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
+    let s = css::strip_comments(s);
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut brk = 0i32;

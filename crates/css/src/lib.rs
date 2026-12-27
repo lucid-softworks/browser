@@ -1281,25 +1281,48 @@ fn parse_selector_list(s: &str) -> Vec<String> {
 }
 
 /// Strip `/* ... */` comments. Unterminated comments swallow the rest of the input.
-fn strip_comments(css: &str) -> String {
-    let chars: Vec<char> = css.chars().collect();
-    let mut out = String::with_capacity(css.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            // Find the terminating `*/`.
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            // Skip the closing `*/` if present.
-            i = (i + 2).min(chars.len());
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
+pub fn strip_comments(css: &str) -> std::borrow::Cow<'_, str> {
+    if !css.contains("/*") {
+        return std::borrow::Cow::Borrowed(css);
     }
-    out
+    let mut out = String::with_capacity(css.len());
+    let mut quote = None;
+    let mut chars = css.chars().peekable();
+    let mut brackets = 0usize;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            out.extend(chars.next());
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '[' => brackets += 1,
+                ']' => brackets = brackets.saturating_sub(1),
+                '/' if chars.next_if_eq(&'*').is_some() => {
+                    while let Some(ch) = chars.next() {
+                        if ch == '*' && chars.next_if_eq(&'/').is_some() {
+                            break;
+                        }
+                    }
+                    // Inside an attribute selector a comment separates tokens
+                    // such as an unquoted value and a following case modifier.
+                    if brackets > 0 {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
