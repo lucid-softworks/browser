@@ -2,7 +2,7 @@
 //! worker thread. Only owned pixels and plain data cross into the window event loop.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -15,8 +15,8 @@ pub enum Command {
         width: u32,
         height: u32,
         scale: f32,
+        dark: bool,
     },
-    Appearance(bool),
     Active(bool),
     Click {
         x: f32,
@@ -117,7 +117,7 @@ struct Mailbox {
 
 pub struct Worker {
     interrupt: Arc<Mutex<Option<engine::InterruptHandle>>>,
-    commands: mpsc::SyncSender<Message>,
+    commands: Arc<Commands>,
     mailbox: Arc<Mutex<Mailbox>>,
     shutdown: Arc<AtomicBool>,
 }
@@ -127,6 +127,50 @@ enum Message {
     Barrier(mpsc::Sender<()>),
 }
 
+// A resize updates the last queued viewport in place. Reserve one extra
+// slot so even a full input queue can accept the final size of a drag.
+const INPUT_LIMIT: usize = 256;
+
+#[derive(Default)]
+struct Commands {
+    pending: Mutex<VecDeque<Message>>,
+    ready: Condvar,
+}
+
+impl Commands {
+    fn push(&self, message: Message) -> bool {
+        let mut queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            (queue.back(), &message),
+            (
+                Some(Message::Command(Command::Viewport { .. })),
+                Message::Command(Command::Viewport { .. })
+            ) | (
+                Some(Message::Command(Command::Move { .. })),
+                Message::Command(Command::Move { .. })
+            )
+        ) {
+            queue.pop_back();
+        } else if queue.len() >= INPUT_LIMIT
+            && !matches!(message, Message::Command(Command::Viewport { .. }))
+        {
+            return false;
+        }
+        queue.push_back(message);
+        self.ready.notify_one();
+        true
+    }
+
+    fn receive(&self, timeout: Duration) -> Option<Message> {
+        let queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut queue, _) = self
+            .ready
+            .wait_timeout_while(queue, timeout, |q| q.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        queue.pop_front()
+    }
+}
+
 impl Worker {
     pub fn spawn(
         repaint: Arc<dyn Fn() + Send + Sync>,
@@ -134,7 +178,8 @@ impl Worker {
     ) -> std::io::Result<Self> {
         let interrupt = Arc::new(Mutex::new(None));
         let thread_interrupt = interrupt.clone();
-        let (commands, receiver) = mpsc::sync_channel(256);
+        let commands = Arc::new(Commands::default());
+        let receiver = commands.clone();
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_mailbox = mailbox.clone();
@@ -148,6 +193,7 @@ impl Worker {
                     *thread_interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(tab.engine.interrupt_handle());
                     tab.run(receiver, &worker_shutdown);
                 }));
+                worker_shutdown.store(true, Ordering::Relaxed);
                 if result.is_err() {
                     let mut mailbox = worker_mailbox.lock().unwrap_or_else(|e| e.into_inner());
                     let mut snapshot = mailbox.snapshot.take().unwrap_or_default();
@@ -168,8 +214,7 @@ impl Worker {
 
     /// False means the tab has closed or its input queue is full; the UI must not block waiting.
     pub fn send(&self, command: Command) -> bool {
-        !self.shutdown.load(Ordering::Relaxed)
-            && self.commands.try_send(Message::Command(command)).is_ok()
+        !self.shutdown.load(Ordering::Relaxed) && self.commands.push(Message::Command(command))
     }
 
     /// Wait for earlier commands and their rendered frame to reach the mailbox. This is only
@@ -178,7 +223,7 @@ impl Worker {
     pub fn synchronize(&self, timeout: Duration) -> bool {
         let (reply, received) = mpsc::channel();
         !self.shutdown.load(Ordering::Relaxed)
-            && self.commands.try_send(Message::Barrier(reply)).is_ok()
+            && self.commands.push(Message::Barrier(reply))
             && received.recv_timeout(timeout).is_ok()
     }
 
@@ -211,7 +256,7 @@ impl Drop for Worker {
         {
             handle.shutdown();
         }
-        let _ = self.commands.try_send(Message::Command(Command::Close));
+        self.commands.push(Message::Command(Command::Close));
         // The sticky interpreter interrupt stops author loops. Never block the window waiting
         // for a host network operation to return; the tab thread owns its final teardown.
     }
@@ -464,8 +509,7 @@ impl Tab {
         }
     }
 
-    fn run(mut self, receiver: mpsc::Receiver<Message>, shutdown: &AtomicBool) {
-        let mut pending = None;
+    fn run(mut self, receiver: Arc<Commands>, shutdown: &AtomicBool) {
         let mut last_tick = Instant::now();
         while !shutdown.load(Ordering::Relaxed) {
             let delay =
@@ -474,42 +518,16 @@ impl Tab {
                 } else {
                     Duration::from_millis(250)
                 };
-            let received = match pending.take() {
-                Some(command) => Ok(command),
-                None => receiver.recv_timeout(delay.saturating_sub(last_tick.elapsed())),
-            };
-            match received {
-                Ok(Message::Command(Command::Close))
-                | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Ok(Message::Barrier(reply)) => {
+            match receiver.receive(delay.saturating_sub(last_tick.elapsed())) {
+                Some(Message::Command(Command::Close)) => break,
+                Some(Message::Barrier(reply)) => {
                     self.engine.tick();
                     self.follow_page_navigation(None);
                     self.publish(true);
                     last_tick = Instant::now();
                     let _ = reply.send(());
                 }
-                Ok(Message::Command(mut command)) => {
-                    // Drop obsolete adjacent resize/motion requests, but never reorder a click,
-                    // key, or navigation around a viewport change.
-                    if matches!(command, Command::Move { .. } | Command::Viewport { .. }) {
-                        while let Ok(next) = receiver.try_recv() {
-                            if matches!(
-                                (&command, &next),
-                                (Command::Move { .. }, Message::Command(Command::Move { .. }))
-                                    | (
-                                        Command::Viewport { .. },
-                                        Message::Command(Command::Viewport { .. })
-                                    )
-                            ) {
-                                if let Message::Command(next) = next {
-                                    command = next;
-                                }
-                            } else {
-                                pending = Some(next);
-                                break;
-                            }
-                        }
-                    }
+                Some(Message::Command(command)) => {
                     // Bind the handoff to the actual link before page handlers
                     // run. Never carry activation across timers or other commands.
                     let link = match &command {
@@ -522,7 +540,7 @@ impl Tab {
                         self.follow_page_navigation(Some(&mail));
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                None => {}
             }
             // A steady stream of mouse/scroll commands must not starve page timers.
             if last_tick.elapsed() >= delay && !shutdown.load(Ordering::Relaxed) {
@@ -563,11 +581,9 @@ impl Tab {
                 width,
                 height,
                 scale,
+                dark,
             } => {
                 self.engine.set_viewport(width, height, scale);
-                self.snapshot.document_id != 0
-            }
-            Command::Appearance(dark) => {
                 self.engine.set_color_scheme(dark);
                 self.snapshot.document_id != 0
             }
@@ -791,7 +807,8 @@ mod tests {
         assert!(worker.send(Command::Viewport {
             width: 320,
             height: 200,
-            scale: 1.5
+            scale: 1.5,
+            dark: false,
         }));
         assert!(worker.send(Command::Navigate("about:blank".into())));
         let snapshot = wait_for(&worker, |s| !s.loading && s.url == "about:blank");
@@ -817,18 +834,67 @@ mod tests {
     }
 
     #[test]
+    fn drag_coalesces_until_input_and_retains_the_final_viewport_at_capacity() {
+        let queue = Commands::default();
+        let viewport = |width| {
+            Message::Command(Command::Viewport {
+                width,
+                height: 800,
+                scale: 1.0,
+                dark: width == 1100,
+            })
+        };
+        for width in (1200..=1280).rev() {
+            assert!(queue.push(viewport(width)));
+        }
+        for _ in 1..INPUT_LIMIT {
+            assert!(queue.push(Message::Command(Command::Click { x: 1., y: 2. })));
+        }
+        assert!(!queue.push(Message::Command(Command::Reload)));
+        for width in (1100..1200).rev() {
+            assert!(queue.push(viewport(width)));
+        }
+        let next = || queue.receive(Duration::ZERO);
+        assert!(matches!(
+            next(),
+            Some(Message::Command(Command::Viewport {
+                width: 1200,
+                dark: false,
+                ..
+            }))
+        ));
+        for _ in 1..INPUT_LIMIT {
+            assert!(matches!(
+                next(),
+                Some(Message::Command(Command::Click { .. }))
+            ));
+        }
+        assert!(matches!(
+            next(),
+            Some(Message::Command(Command::Viewport {
+                width: 1100,
+                dark: true,
+                ..
+            }))
+        ));
+        assert!(next().is_none());
+    }
+
+    #[test]
     fn synchronization_publishes_prior_input_before_acknowledging() {
         let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
         assert!(worker.send(Command::Navigate("about:blank".into())));
         assert!(worker.send(Command::Viewport {
             width: 250,
             height: 150,
-            scale: 1.0
+            scale: 1.0,
+            dark: false,
         }));
         assert!(worker.send(Command::Viewport {
             width: 300,
             height: 200,
-            scale: 1.0
+            scale: 1.0,
+            dark: false,
         }));
         assert!(worker.send(Command::Eval(
             "document.body.style.backgroundColor = 'red'; 'before barrier'".into()
