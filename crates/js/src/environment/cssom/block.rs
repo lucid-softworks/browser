@@ -115,6 +115,7 @@ impl Block {
         if self.kind == Kind::PositionTry && (imp || !css::position_try_descriptor(name)) {
             return;
         }
+        let original = v;
         let v = css::strip_comments(v);
         let v = v.trim();
         if v.is_empty() {
@@ -127,7 +128,7 @@ impl Block {
             return;
         }
         if self.kind == Kind::Descriptor && name == "unicode-range" {
-            if let Some(ranges) = css::serialize_unicode_ranges(v) {
+            if let Some(ranges) = css::serialize_unicode_ranges(original) {
                 self.put(name, ranges, imp, parsing);
             }
             return;
