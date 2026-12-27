@@ -819,20 +819,23 @@ pub(crate) fn refresh_images(
         out: &mut Vec<(dom::NodeId, String, bool)>,
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
-            // `<img src>`, and `<object data>` / `<embed src>` (an SVG document context that, unlike
+            // Selected image candidates, and `<object data>` / `<embed src>` (an SVG document context that, unlike
             // an image, loads its external resources — tracked by the `is_object` flag).
             let (attr_url, is_object) = if e.tag.eq_ignore_ascii_case("img") {
-                (e.attrs.get("src"), false)
+                (html::image_source(e, style::viewport_metrics()), false)
             } else if e.tag.eq_ignore_ascii_case("video") {
                 // A poster is an image request. Never send the video source to the decoder.
                 (
-                    e.attrs.get("poster").filter(|url| !url.trim().is_empty()),
+                    e.attrs
+                        .get("poster")
+                        .map(String::as_str)
+                        .filter(|url| !url.trim().is_empty()),
                     false,
                 )
             } else if e.tag.eq_ignore_ascii_case("object") {
-                (e.attrs.get("data"), true)
+                (e.attrs.get("data").map(String::as_str), true)
             } else if e.tag.eq_ignore_ascii_case("embed") {
-                (e.attrs.get("src"), true)
+                (e.attrs.get("src").map(String::as_str), true)
             } else {
                 (None, false)
             };
@@ -865,7 +868,7 @@ pub(crate) fn refresh_images(
         let dom::NodeData::Element(el) = &doc.get(id).data else {
             continue;
         };
-        let Some(src) = el.attrs.get("src").map(|s| s.trim()) else {
+        let Some(src) = html::image_source(el, style::viewport_metrics()) else {
             continue;
         };
         if src.starts_with("data:") {

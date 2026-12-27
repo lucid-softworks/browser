@@ -327,6 +327,7 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
             Attr("alt", "alt", Text),
             Attr("src", "src", Url),
             Attr("srcset", "srcset", Text),
+            Attr("sizes", "sizes", Text),
             Attr(
                 "fetchPriority",
                 "fetchpriority",

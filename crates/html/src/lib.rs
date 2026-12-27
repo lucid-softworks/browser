@@ -24,6 +24,8 @@
 
 use dom::{Document, ElementData, NodeData, NodeId};
 
+mod srcset;
+pub use srcset::image_source;
 pub mod xml;
 pub use xml::parse_xml;
 

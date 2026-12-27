@@ -944,7 +944,7 @@ pub(crate) fn prim_computed_style_names(scope: &mut Ctx, args: NativeArgs, rv: &
 }
 
 fn update_image_request(state: &HostState, n: dom::NodeId, name: &str) {
-    if name != "src" {
+    if !matches!(name, "src" | "srcset" | "sizes") {
         return;
     }
     state.image_natural.borrow_mut().remove(&n.0);
