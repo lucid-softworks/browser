@@ -687,6 +687,29 @@ mod tests {
     }
 
     #[test]
+    fn progress_folds_constants_and_defers_relative_lengths() {
+        let mut e = load_rendered("<div></div>", "css-progress.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const el=document.querySelector('div'),s=el.style,c=getComputedStyle(el),out=[];
+            for(const value of ['0px','5px','10px','15px']){
+                s.opacity='progress('+value+', 0px, 10px)';
+                out.push(s.opacity,c.opacity);
+            }
+            s.fontSize='10px';
+            s.opacity='progress(1em, 0px, 20px)';
+            out.push(s.opacity,c.opacity);
+            s.fontSize='20px';out.push(c.opacity);
+            s.opacity='progress(1deg, 0px, 2px)';out.push(c.opacity);
+            return out.join('|');
+        })()"#
+            ),
+            "calc(0)|0|calc(0.5)|0.5|calc(1)|1|calc(1)|1|progress(1em, 0px, 20px)|0.5|1|1"
+        );
+    }
+
+    #[test]
     fn exponential_math_resolves_typed_declarations() {
         let doc = html::parse(
             r#"<div><b></b><i></i><b></b><p></p></div><script>

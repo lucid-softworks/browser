@@ -52,6 +52,7 @@ impl Metrics {
             "em" | "cap" | "ic" => self.fs,
             "ch" => self.ch.unwrap_or(self.fs * 0.5),
             "ex" => self.fs * 0.5,
+            "rex" => self.rfs * 0.5,
             "rem" => self.rfs,
             "lh" => self.fs * 1.2,
             "rlh" => self.rfs * 1.2,
@@ -278,6 +279,46 @@ impl Parser<'_> {
         self.rest = self.rest.trim_start().strip_prefix(')')?;
         Some(value)
     }
+    fn progress(&mut self, depth: usize) -> Option<Quantity> {
+        use Quantity::*;
+        let no_clamp = if let Some(tail) = self
+            .rest
+            .trim_start()
+            .strip_prefix("no-clamp")
+            .filter(|s| s.starts_with(char::is_whitespace))
+        {
+            self.rest = tail;
+            true
+        } else {
+            false
+        };
+        let value = self.expr(0, depth)?;
+        self.rest = self.rest.trim_start().strip_prefix(',')?;
+        let start = self.expr(0, depth)?;
+        self.rest = self.rest.trim_start().strip_prefix(',')?;
+        let end = self.expr(0, depth)?;
+        self.rest = self.rest.trim_start().strip_prefix(')')?;
+        let (offset, range) = match (value.combine(b'-', start)?, end.combine(b'-', start)?) {
+            (Scalar(a), Scalar(b))
+            | (Angle(a), Angle(b))
+            | (Time(a), Time(b))
+            | (Resolution(a), Resolution(b))
+            | (Flex(a), Flex(b))
+            | (Length(a, 0.), Length(b, 0.))
+            | (Length(0., a), Length(0., b)) => (a, b),
+            _ => return None,
+        };
+        let fraction = if range == 0. && (!no_clamp || offset == 0.) {
+            0.
+        } else {
+            offset / range
+        };
+        Some(Scalar(if no_clamp {
+            fraction
+        } else {
+            fraction.clamp(0., 1.)
+        }))
+    }
     fn step_function(&mut self, name: &str, depth: usize) -> Option<Quantity> {
         use Quantity::*;
         let mut strategy = if name == "round" { "nearest" } else { name };
@@ -367,6 +408,9 @@ impl Parser<'_> {
         {
             self.rest = inner;
             self.step_function(name, depth + 1)?
+        } else if let Some(inner) = s.strip_prefix("progress(") {
+            self.rest = inner;
+            self.progress(depth + 1)?
         } else if let Some((name, inner)) = s
             .split_once('(')
             .filter(|(name, _)| matches!(*name, "sin" | "cos" | "tan"))
@@ -678,6 +722,62 @@ impl MarginExpressions {
         Metrics { ch, ..self.metrics }.length(self.values.get(i)?.as_deref()?, Some(width))
     }
 }
+/// Only fold progress expressions whose units have a context-independent
+/// conversion. The result remains a calculation in specified CSS values.
+pub fn specified_progress(input: &str) -> Option<String> {
+    if !input.contains('(') {
+        return None;
+    }
+    let s = input.trim().to_ascii_lowercase();
+    if !s.contains("progress(") {
+        return None;
+    }
+    if s.split(|c: char| !c.is_ascii_alphabetic()).any(|u| {
+        matches!(
+            u,
+            "em" | "rem"
+                | "ex"
+                | "rex"
+                | "ch"
+                | "lh"
+                | "rlh"
+                | "cap"
+                | "ic"
+                | "vw"
+                | "vh"
+                | "vi"
+                | "vb"
+                | "vmin"
+                | "vmax"
+                | "cqw"
+        )
+    }) {
+        return Some(input.trim().into());
+    }
+    let scale = s.strip_prefix("scale(").and_then(|s| s.strip_suffix(')'));
+    let (n, suffix) = match parse(scale.unwrap_or(&s), Metrics::default())? {
+        Quantity::Scalar(n) => (n, ""),
+        Quantity::Length(n, 0.) => (n, "px"),
+        Quantity::Time(n) => (n, "s"),
+        Quantity::Angle(n) => (n.to_degrees(), "deg"),
+        _ => return None,
+    };
+    let calc = format!("calc({}{suffix})", fmt(n));
+    Some(if scale.is_some() {
+        format!("scale({calc})")
+    } else {
+        calc
+    })
+}
+
+#[test]
+fn progress_is_a_typed_number() {
+    assert_eq!(number("progress(2s, 1s, 3000ms)"), Some(0.5));
+    assert_eq!(number("progress(2, 1, 1)"), Some(0.));
+    assert_eq!(number("progress(no-clamp -1, 0, 2)"), Some(-0.5));
+    assert_eq!(number("progress(1deg, 0s, 2deg)"), None);
+    assert_eq!(number("progress(1, 0, 2, 3)"), None);
+}
 pub fn has_sign(v: &str) -> bool {
     v.contains("abs(") || v.contains("sign(")
 }
@@ -692,6 +792,7 @@ pub fn has_step_or_sign(v: &str) -> bool {
     has_exponential(v)
         || has_sign(v)
         || v.contains("round(")
+        || v.contains("progress(")
         || v.contains("mod(")
         || v.contains("rem(")
         || v.contains("min(")

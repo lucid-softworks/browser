@@ -145,6 +145,9 @@ pub(super) fn value(name: &str, v: &str) -> String {
             .saturating_sub(v.matches(')').count());
         return format!("{v}{}", ")".repeat(unclosed));
     }
+    if let Some(value) = calc::specified_progress(v) {
+        return value;
+    }
     // A pending substitution keeps its original component values until computed-value time.
     if name == "color" && substitutions(v) {
         return v.trim().to_owned();

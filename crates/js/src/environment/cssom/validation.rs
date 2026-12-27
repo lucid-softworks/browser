@@ -182,8 +182,18 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if COLOR_LONGHANDS.contains(&name) {
         return color(v);
     }
+    if v.contains("progress(") {
+        match name {
+            "opacity" | "scale" | "order" | "column-count" | "flex-grow" | "flex-shrink" => {
+                return calc::number(v).is_some()
+            }
+            "letter-spacing" => return calc::Metrics::default().length(v, None).is_some(),
+            _ => {}
+        }
+    }
     if OPACITY_VALUED.contains(&name) {
-        return number(v.strip_suffix('%').unwrap_or(v)).is_some();
+        return number(v.strip_suffix('%').unwrap_or(v)).is_some()
+            || v.starts_with("calc(") && calc::number(v).is_some();
     }
     // At parse time sibling-index() has a known integer type. Its actual
     // value is resolved against the element during cascade.
