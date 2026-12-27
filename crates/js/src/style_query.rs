@@ -1027,6 +1027,13 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
         }
         e.attrs.insert(name.clone(), value);
     }
+    if name == "selected" {
+        environment::elements::controls::default_selected_changed(
+            &mut state.doc.borrow_mut(),
+            n,
+            true,
+        );
+    }
     state.record_mutation(MutationRec {
         kind: "attributes",
         target: n,
@@ -1067,6 +1074,13 @@ pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: Stri
         // shift_remove preserves the insertion order of the remaining attributes (swap_remove,
         // the `remove` alias on IndexMap, would not — the DOM exposes attributes in order).
         e.attrs.shift_remove(&name);
+    }
+    if name == "selected" {
+        environment::elements::controls::default_selected_changed(
+            &mut state.doc.borrow_mut(),
+            n,
+            false,
+        );
     }
     state.record_mutation(MutationRec {
         kind: "attributes",

@@ -211,22 +211,7 @@ pub(crate) fn size_widget_box(
 /// (A `<select multiple>` / `size>1` is a multi-row listbox in real browsers; for v1 we still
 /// render the single selected/first label, which is acceptable.)
 pub(crate) fn selected_option_text(doc: &dom::Document, select_id: dom::NodeId) -> String {
-    // Collect descendant <option> ids depth-first.
-    let mut options: Vec<dom::NodeId> = Vec::new();
-    fn walk(doc: &dom::Document, id: dom::NodeId, out: &mut Vec<dom::NodeId>) {
-        for &child in &doc.get(id).children {
-            if child.0 >= doc.len() {
-                continue;
-            }
-            if let dom::NodeData::Element(el) = &doc.get(child).data {
-                if el.tag.eq_ignore_ascii_case("option") {
-                    out.push(child);
-                }
-            }
-            walk(doc, child, out);
-        }
-    }
-    walk(doc, select_id, &mut options);
+    let options = doc.select_options(select_id);
     if options.is_empty() {
         return String::new();
     }
@@ -250,13 +235,17 @@ pub(crate) fn selected_option_text(doc: &dom::Document, select_id: dom::NodeId) 
         collapse_whitespace(&s)
     };
 
-    // 1. An <option selected>.
-    for &opt in &options {
-        if let dom::NodeData::Element(el) = &doc.get(opt).data {
-            if el.attrs.contains_key("selected") {
-                return option_text(opt);
-            }
-        }
+    // Prefer current selectedness over the original content attribute.
+    let selected = doc.selected_options(select_id);
+    if options
+        .iter()
+        .any(|&id| doc.get(id).selectedness.is_some() || doc.option_default_selected(id))
+    {
+        return selected
+            .first()
+            .copied()
+            .map(option_text)
+            .unwrap_or_default();
     }
 
     // 2. The <option> whose value matches the <select>'s `value` attribute.
@@ -277,7 +266,11 @@ pub(crate) fn selected_option_text(doc: &dom::Document, select_id: dom::NodeId) 
     }
 
     // 3. The first option.
-    option_text(options[0])
+    selected
+        .first()
+        .copied()
+        .map(option_text)
+        .unwrap_or_default()
 }
 
 /// True if `el` is a field that should show a text caret when focused: a `<textarea>` or a

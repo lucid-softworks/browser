@@ -17,78 +17,166 @@ fn option_value(ctx: &mut Ctx, el: &Value) -> Js {
     }
     Ok(Value::str(field(ctx, el, "textContent")?.trim()))
 }
-fn options(ctx: &mut Ctx, el: Value, _: &[Value]) -> Js {
-    let list = invoke(ctx, &el, "querySelectorAll", &[Value::str("option")])?;
-    let values = items(ctx, &list)?;
-    Ok(ctx.make_array(values))
+use dom::{Document, NodeData, NodeId};
+fn node(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
+    let raw = ctx.member_get(el, "__node")?;
+    wrappers::node_id(ctx, &raw).ok_or_else(|| ctx.make_error("TypeError", "Expected a control"))
+}
+
+/// Refresh the button's display copy, never its source options.
+pub(crate) fn sync_content(doc: &mut Document, select: NodeId) {
+    let mut stack = doc.get(select).children.clone();
+    while let Some(id) = stack.pop() {
+        let NodeData::Element(el) = &doc.get(id).data else {
+            continue;
+        };
+        match el.tag.as_str() {
+            "selectedcontent" => {
+                let source = doc.selected_options(select).first().copied();
+                for old in std::mem::take(&mut doc.get_mut(id).children) {
+                    doc.get_mut(old).parent = None;
+                }
+                if let Some(option) = source {
+                    for child in doc.get(option).children.clone() {
+                        let copy = crate::primitives::clone_node_arena(doc, child, true);
+                        doc.get_mut(copy).parent = Some(id);
+                        doc.get_mut(id).children.push(copy);
+                    }
+                }
+                break;
+            }
+            "select" | "option" | "optgroup" => {}
+            _ => stack.extend(doc.get(id).children.iter().copied()),
+        }
+    }
+}
+pub(crate) fn default_selected_changed(doc: &mut Document, id: NodeId, selected: bool) {
+    if doc.get(id).option_dirty
+        || !matches!(&doc.get(id).data, NodeData::Element(e) if e.tag == "option")
+    {
+        return;
+    }
+    doc.set_option_selected(id, selected);
+    if let Some(owner) = doc.option_owner(id) {
+        sync_content(doc, owner);
+    }
+}
+
+pub(crate) fn inserted(doc: &mut Document, root: NodeId) -> bool {
+    if let Some(owner) = doc.inserted_option(root) {
+        sync_content(doc, owner);
+        return true;
+    }
+    false
 }
 fn select(ctx: &mut Ctx, el: Value, key: &str, value: Option<&Value>) -> Js {
-    if key == "options" {
-        let prev = ctx.member_get(&el, "__options")?;
+    let id = node(ctx, &el)?;
+    let state = host_state(ctx);
+    if key == "selected" {
+        if let Some(value) = value {
+            let selected = value.boolean_value(ctx);
+            state.bump_dom_version();
+            let mut doc = state.doc.borrow_mut();
+            doc.get_mut(id).option_dirty = true;
+            doc.set_option_selected(id, selected);
+            if let Some(owner) = doc.option_owner(id) {
+                sync_content(&mut doc, owner);
+            }
+            return Ok(Undefined);
+        }
+        return Ok(Bool(state.doc.borrow().option_selected(id)));
+    }
+    if matches!(key, "options" | "selectedOptions") {
+        let selected = key == "selectedOptions";
+        let cache = if selected {
+            "__selectedOptions"
+        } else {
+            "__options"
+        };
+        let prev = ctx.member_get(&el, cache)?;
         if prev.as_obj().is_some() {
             return Ok(prev);
         }
-        let resolve = ctx.new_native_fn("", 0, Rc::new(options));
+        let resolve = ctx.new_native_fn(
+            "",
+            0,
+            Rc::new(move |ctx, el, _| {
+                let id = node(ctx, &el)?;
+                let ids = {
+                    let state = host_state(ctx);
+                    let doc = state.doc.borrow();
+                    if selected {
+                        doc.selected_options(id)
+                    } else {
+                        doc.select_options(id)
+                    }
+                };
+                let values = ids
+                    .into_iter()
+                    .map(|id| creation::document::wrap(ctx, id))
+                    .collect::<Js<Vec<_>>>()?;
+                Ok(ctx.make_array(values))
+            }),
+        );
         let resolve = bind(ctx, resolve, std::slice::from_ref(&el))?;
         let list = call(ctx, "__makeHTMLCollection", &[resolve])?;
-        hidden(ctx, &el, "__options", list.clone())?;
+        hidden(ctx, &el, cache, list.clone())?;
         return Ok(list);
     }
-    let list = invoke(ctx, &el, "querySelectorAll", &[Value::str("option")])?;
-    let values = items(ctx, &list)?;
     let index = key == "selectedIndex";
     if let Some(v) = value {
         let target = if index {
-            ctx.coerce_number(v)?.trunc().rem_euclid(4294967296.) as u32 as i32
+            let n = ctx.coerce_number(v)?.trunc().rem_euclid(4294967296.) as u32;
+            state
+                .doc
+                .borrow()
+                .select_options(id)
+                .get(n as usize)
+                .copied()
         } else {
             let v = if matches!(v, Null | Undefined) {
                 Value::str("")
             } else {
                 Value::str(ctx.coerce_string(v)?)
             };
-            let mut result = -1;
-            for (i, el) in values.iter().enumerate() {
-                let option = option_value(ctx, el)?;
-                if ctx.values_strict_equal(&v, &option) {
-                    result = i as i32;
+            let options = state.doc.borrow().select_options(id);
+            let mut target = None;
+            for option in options {
+                let el = creation::document::wrap(ctx, option)?;
+                let text = option_value(ctx, &el)?;
+                if ctx.values_strict_equal(&v, &text) {
+                    target = Some(option);
                     break;
                 }
             }
-            result
+            target
         };
-        for (i, option) in values.iter().enumerate() {
-            if i as i32 == target {
-                invoke(
-                    ctx,
-                    option,
-                    "setAttribute",
-                    &[Value::str("selected"), Value::str("")],
-                )?;
-            } else {
-                invoke(ctx, option, "removeAttribute", &[Value::str("selected")])?;
-            }
+        state.bump_dom_version();
+        let mut doc = state.doc.borrow_mut();
+        doc.choose_option(id, target);
+        if let Some(target) = target {
+            doc.get_mut(target).option_dirty = true;
         }
+        sync_content(&mut doc, id);
         return Ok(Undefined);
     }
-    let selected = values
-        .iter()
-        .position(|v| has(ctx, v, "selected"))
-        .unwrap_or(0);
+    let current = state.doc.borrow().selected_options(id).first().copied();
     if index {
-        return Ok(Num(if values.is_empty() {
-            -1.
-        } else {
-            selected as f64
-        }));
+        let options = state.doc.borrow().select_options(id);
+        return Ok(Num(options
+            .iter()
+            .position(|&v| Some(v) == current)
+            .map_or(-1., |i| i as f64)));
     }
-    if let Some(v) = values.get(selected) {
-        option_value(ctx, v)
+    if let Some(current) = current {
+        let option = creation::document::wrap(ctx, current)?;
+        option_value(ctx, &option)
     } else {
         Ok(Value::str(""))
     }
 }
 fn value(ctx: &mut Ctx, el: Value, kind: &str, key: &str, v: Option<&Value>) -> Js {
-    if kind == "select" {
+    if matches!(kind, "select" | "option") {
         return select(ctx, el, key, v);
     }
     let raw = ctx.member_get(&el, "__node")?;
@@ -150,7 +238,12 @@ pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
         "script" => ("script", "text"),
         "input" => ("input", "value"),
         "textarea" => ("textarea", "value"),
-        "select" => ("select", "value options selectedIndex"),
+        "select" => {
+            let id = node(ctx, el)?;
+            sync_content(&mut host_state(ctx).doc.borrow_mut(), id);
+            ("select", "value options selectedOptions selectedIndex")
+        }
+        "option" => ("option", "selected"),
         "style" | "link" => return hidden(ctx, el, "__sheetHost", Bool(true)),
         "dialog" => {
             ctx.member_set(el, "returnValue", Value::str(""))?;
@@ -169,7 +262,7 @@ pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
             0,
             Rc::new(move |ctx, el, _| value(ctx, el, kind, key, None)),
         );
-        let set = (key != "options").then(|| {
+        let set = (!matches!(key, "options" | "selectedOptions")).then(|| {
             ctx.new_native_fn(
                 &format!("set {key}"),
                 1,

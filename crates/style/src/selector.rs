@@ -1754,13 +1754,11 @@ fn pseudo_matches(
             .unwrap_or(false),
         Pseudo::Empty => is_empty_element(doc, id),
         Pseudo::Checked => {
-            (el.tag.eq_ignore_ascii_case("input") || el.tag.eq_ignore_ascii_case("option"))
-                && el.attrs.keys().any(|k| {
-                    k.eq_ignore_ascii_case("checked") || k.eq_ignore_ascii_case("selected")
-                })
+            (el.tag.eq_ignore_ascii_case("input") && has_attr(el, "checked"))
+                || (el.tag.eq_ignore_ascii_case("option") && doc.option_selected(id))
         }
-        Pseudo::Disabled => is_form_control(&el.tag) && has_attr(el, "disabled"),
-        Pseudo::Enabled => is_form_control(&el.tag) && !has_attr(el, "disabled"),
+        Pseudo::Disabled => is_form_control(&el.tag) && doc.control_disabled(id),
+        Pseudo::Enabled => is_form_control(&el.tag) && !doc.control_disabled(id),
         Pseudo::Required => is_form_control(&el.tag) && has_attr(el, "required"),
         Pseudo::Optional => is_form_control(&el.tag) && !has_attr(el, "required"),
         Pseudo::Link => el.tag.eq_ignore_ascii_case("a") && has_attr(el, "href"),

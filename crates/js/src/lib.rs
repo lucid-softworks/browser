@@ -12519,6 +12519,73 @@ mod tests {
     }
 
     #[test]
+    fn select_wrappers_update_live_selected_options_without_changing_defaults() {
+        let doc = html::parse(
+            "<select><button><selectedcontent></selectedcontent></button><option selected>A</option><div><option selected>B</option></div></select>",
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const s=document.querySelector('select'), selected=s.selectedOptions;
+            const content=s.querySelector('selectedcontent');
+            const report=()=>Array.from(selected,o=>o.textContent).join('')+':'+content.textContent;
+            const log=[selected===s.selectedOptions,report()];
+            const wrapper=document.createElement('div');
+            wrapper.innerHTML='<span><option selected>C</option></span>';
+            s.prepend(wrapper);
+            log.push(report(),s.value,s.selectedIndex,s.options[2].defaultSelected,s.options[2].selected);
+            s.options[1].selected=true;
+            s.append(document.createElement('div'));
+            log.push(report(),s.selectedIndex,s.options[0].defaultSelected,s.options[0].matches(':checked'));
+            s.multiple=true;
+            s.options[0].selected=true;
+            log.push(Array.from(selected,o=>o.textContent).join(''));
+            s.multiple=false;
+            s.innerHTML='<option selected>X</option><div><option selected>Y</option></div>';
+            log.push(s.value,s.selectedIndex);
+            log.join('|')
+        "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|B:B|C:C|C|0|true|false|A:A|1|true|false|CA|Y|1"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn select_disabled_state_stops_at_nested_control_boundaries() {
+        let doc = html::parse(
+            "<style>option{color:black}option:disabled{color:gray}</style><select><optgroup><div><option>A</option></div></optgroup></select>",
+        );
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const s=document.querySelector('select'), group=s.firstChild, option=s.options[0];
+            const style=getComputedStyle(option), log=[style.color];
+            group.disabled=true;
+            log.push(style.color,option.matches(':disabled'),option.disabled);
+            group.disabled=false;
+            log.push(style.color);
+            s.disabled=true;
+            const nested=document.createElement('optgroup');
+            group.append(nested);
+            const child=document.createElement('option');
+            nested.append(child);
+            log.push(s.options.length,group.matches(':disabled'),option.matches(':disabled'),nested.matches(':disabled'),child.matches(':disabled'));
+            log.join('|')
+        "#.into()],
+            "https://example.test/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("rgb(0, 0, 0)|rgb(128, 128, 128)|true|false|rgb(0, 0, 0)|1|true|true|false|false"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn select_options_remain_live_across_mutation_and_selection() {
         let doc = html::parse(
             "<html><body><select id=s><option value=a>A</option></select></body></html>",
