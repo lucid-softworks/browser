@@ -1330,7 +1330,7 @@ pub(crate) fn resolve_out_of_flow(
         {
             // An absolutely positioned sibling with auto insets starts
             // where the next normal-flow block would start.
-            block_cursor = if matches!(child.content, BoxContent::Block) {
+            block_cursor = if matches!(child.content, BoxContent::Block | BoxContent::Anonymous) {
                 let rect = child.dimensions.margin_box();
                 Some((
                     parent_content.x,
@@ -1356,7 +1356,15 @@ pub(crate) fn resolve_out_of_flow(
                     child,
                     cb,
                     static_rect,
-                    inline_cursor.or(block_cursor),
+                    // Block-level boxes start on the next line. Only an inline outer display
+                    // uses the advance of the last inline leaf as its static position.
+                    if block_flow
+                        && style_of(child, styles).is_some_and(|s| s.static_position_block)
+                    {
+                        block_cursor
+                    } else {
+                        inline_cursor.or(block_cursor)
+                    },
                     fa,
                     anchors,
                     ctx,
