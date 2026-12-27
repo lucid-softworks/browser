@@ -2139,6 +2139,35 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_skip_link_does_not_finish_startup_before_the_location_chooser() {
+        let mut engine = window_engine(320, 240, 1.).ok().unwrap();
+        engine.console_eval(
+            r##"
+            document.body.innerHTML = '<a href="#main" style="position:absolute;top:-80px">Skip to main content</a><main id="main" style="height:100vh"></main>';
+            let turns = 0;
+            function step() {
+                document.body.dataset.turn = ++turns;
+                if (turns === 18) {
+                    document.querySelector('main').innerHTML =
+                        '<label>Select your location<select><option>Albania</option><option>Japan</option></select></label>';
+                }
+                if (turns < 24) setTimeout(step, 0);
+            }
+            setTimeout(step, 0);
+            "##,
+        );
+        engine.render();
+        assert!(!engine.has_layout_content());
+        settle_initial_content(&mut engine, Instant::now(), Duration::from_secs(5));
+        assert!(engine.has_layout_content());
+        assert_eq!(engine.console_eval("turns"), "18");
+        assert_eq!(
+            engine.console_eval("document.querySelector('select').options.length"),
+            "2"
+        );
+    }
+
+    #[test]
     fn empty_shell_settles_until_content_then_yields() {
         let mut engine = window_engine(160, 100, 1.).ok().unwrap();
         engine.console_eval(
