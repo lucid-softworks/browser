@@ -231,7 +231,7 @@ fn run(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     if queue.borrow().real_start.is_none() {
         // During load, do not jump past network completions in this page or a
         // worker. Real elapsed time still makes timeouts and aborts runnable.
-        let waiting = host_state(ctx).in_flight.get() != 0 || worker::has_pending_fetches(ctx);
+        let waiting = host_state(ctx).waiting_on_network() || worker::has_pending_network(ctx);
         let mut q = queue.borrow_mut();
         let now = std::time::Instant::now();
         if let Some(last) = q.network_wait.take() {

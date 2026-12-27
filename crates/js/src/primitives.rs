@@ -1740,6 +1740,7 @@ pub(crate) fn prim_ws_connect(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     let id = state.next_ws_id.fetch_add(1, Ordering::Relaxed);
     let evt_tx = state.ws_evt_tx.clone();
     let protocols = arg_str(scope, &args, 1);
+    state.ws_connecting.borrow_mut().insert(id);
     match (state.ws_connector)(resolved, protocols, id, evt_tx) {
         Ok(out_tx) => {
             state.ws_senders.borrow_mut().insert(id, out_tx);

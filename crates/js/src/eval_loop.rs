@@ -543,6 +543,11 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
 /// Dispatch one WebSocket event to JS by calling `__wsDeliver(id, kind, payload)` with the payload
 /// as a string argument (so user-controlled message data can't break out of a source literal).
 pub(crate) fn deliver_ws_event(scope: &mut Ctx, id: u64, kind: u8, payload: &str) {
+    if matches!(kind, 0 | 3 | 4) {
+        if let Some(state) = host_state_opt(scope) {
+            state.ws_connecting.borrow_mut().remove(&id);
+        }
+    }
     let payload = js_str(scope, payload);
     call_global_fn(
         scope,

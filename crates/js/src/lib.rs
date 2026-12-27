@@ -139,6 +139,7 @@ struct HostState {
     ws_evt_tx: Sender<WsEvent>,
     /// Per-socket outgoing senders, keyed by socket id. `__wsSend`/`__wsClose` look up the id here;
     /// a close (kind 3) event removes the entry. The socket thread closes when its receiver drops.
+    ws_connecting: RefCell<std::collections::HashSet<u64>>,
     ws_senders: RefCell<HashMap<u64, Sender<WsOut>>>,
     /// Monotonic id source for WebSocket connections (handed to JS so it can correlate events).
     next_ws_id: AtomicU64,
@@ -217,6 +218,12 @@ struct HostState {
 }
 
 impl HostState {
+    // Keep virtual timers from racing ahead of a handshake. An open socket
+    // may live indefinitely and must not hold the load drain open.
+    fn waiting_on_network(&self) -> bool {
+        self.in_flight.get() != 0 || !self.ws_connecting.borrow().is_empty()
+    }
+
     fn author_sheets(&self, doc: &dom::Document) -> Rc<[css::Stylesheet]> {
         collect_author_sheets(
             doc,
@@ -295,6 +302,7 @@ impl HostState {
             in_flight: Cell::new(0),
             ws_connector,
             ws_evt_tx,
+            ws_connecting: RefCell::default(),
             ws_senders: RefCell::new(HashMap::new()),
             next_ws_id: AtomicU64::new(1),
             mutations: RefCell::new(Vec::new()),
