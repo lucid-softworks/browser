@@ -565,7 +565,13 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "scroll-margin-right",
     "scroll-margin-top",
     "scroll-padding",
+    "scroll-padding-block",
+    "scroll-padding-block-end",
+    "scroll-padding-block-start",
     "scroll-padding-bottom",
+    "scroll-padding-inline",
+    "scroll-padding-inline-end",
+    "scroll-padding-inline-start",
     "scroll-padding-left",
     "scroll-padding-right",
     "scroll-padding-top",
@@ -1011,12 +1017,9 @@ pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
             "scroll-margin-bottom",
             "scroll-margin-left",
         ],
-        "scroll-padding" => &[
-            "scroll-padding-top",
-            "scroll-padding-right",
-            "scroll-padding-bottom",
-            "scroll-padding-left",
-        ],
+        "scroll-padding" | "scroll-padding-block" | "scroll-padding-inline" => {
+            style::scroll_padding::longhands(name)
+        }
         "contain-intrinsic-size" => &["contain-intrinsic-width", "contain-intrinsic-height"],
         "white-space" => &["white-space-collapse", "text-wrap-mode"],
         "inset-block" => &["inset-block-start", "inset-block-end"],

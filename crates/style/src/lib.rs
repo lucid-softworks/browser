@@ -27,6 +27,7 @@ mod position_area;
 pub use position_area::position_area;
 mod queries;
 mod relative_rgb;
+pub mod scroll_padding;
 mod selector;
 mod serialize;
 mod shapes;
