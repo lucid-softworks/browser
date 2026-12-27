@@ -18,6 +18,7 @@ pub(super) fn class(kind: &str) -> (&'static str, u8) {
         "@import" => ("CSSImportRule", 3),
         "@media" => ("CSSMediaRule", 4),
         "@font-face" => ("CSSFontFaceRule", 5),
+        "@property" => ("CSSPropertyRule", 0),
         "@position-try" => ("CSSPositionTryRule", 0),
         "@page" => ("CSSPageRule", 6),
         "@keyframes" | "@-webkit-keyframes" => ("CSSKeyframesRule", 7),
@@ -36,6 +37,10 @@ fn group_edit(ctx: &mut Ctx, parent: Value, op: &'static str, args: &[Value]) ->
 }
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let base = prototype(ctx, "CSSRule")?;
+    let list = prototype(ctx, "CSSRuleList")?;
+    let array = prototype(ctx, "Array")?;
+    let values = ctx.member_get(&array, "values")?;
+    install_iterator(ctx, &list, values)?;
     properties(
         ctx,
         &base,
@@ -83,6 +88,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ),
         ("CSSNamespaceRule", &["namespaceURI", "prefix"], &[]),
         ("CSSFontFaceRule", &["style"], &[]),
+        (
+            "CSSPropertyRule",
+            &["name", "syntax", "inherits", "initialValue"],
+            &[],
+        ),
         ("CSSPositionTryRule", &["style", "name"], &["style"]),
         ("CSSCounterStyleRule", &["name"], &["name"]),
         ("CSSFontFeatureValuesRule", &["fontFamily"], &["fontFamily"]),
@@ -125,6 +135,27 @@ pub(super) fn make(
         ("__type", Num(ty.into())),
     ] {
         hidden(ctx, &r, key, v)?;
+    }
+    if let Some(p) = parsed.property {
+        let mut text = format!(
+            "@property {} {{ syntax: {}; inherits: {};",
+            syntax::escape(&p.name),
+            syntax::quote(&p.syntax),
+            p.inherits
+        );
+        if let Some(value) = &p.initial_value {
+            text.push_str(&format!(" initial-value: {value};"));
+        }
+        text.push_str(" }");
+        for (key, v) in [
+            ("__name", Value::str(p.name)),
+            ("__syntax", Value::str(p.syntax)),
+            ("__inherits", Bool(p.inherits)),
+            ("__initialValue", p.initial_value.map_or(Null, Value::str)),
+            ("__cssText", Value::str(text)),
+        ] {
+            hidden(ctx, &r, key, v)?;
+        }
     }
     match kind {
         "style" | "@font-face" | "@position-try" | "@counter-style" | "@page" | "keyframe" => {
@@ -203,6 +234,9 @@ fn property(ctx: &mut Ctx, r: Value, key: &'static str, value: Option<&Value>) -
         _ => {}
     }
     let kind = field(ctx, &r, "__kind")?;
+    if kind.as_ref() == "@property" {
+        return ctx.member_get(&r, &format!("__{key}"));
+    }
     let pre = field(ctx, &r, "__prelude")?;
     let s = pre.trim();
     if kind.as_ref() == "@counter-style" && COUNTER.contains(&key) {

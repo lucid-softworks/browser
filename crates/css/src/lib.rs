@@ -104,9 +104,9 @@ pub struct PropertyRule {
     pub name: String,
     /// The declared `syntax` string with surrounding quotes stripped (e.g. `<length>`, `*`).
     pub syntax: String,
-    /// The `inherits` flag (defaults to false if absent / unparseable).
+    /// The `inherits` flag (defaults to true if absent / unparseable).
     pub inherits: bool,
-    /// The `initial-value`, if declared. `None` when omitted (only valid for the `*` syntax).
+    /// The `initial-value`, if declared. `None` when omitted.
     pub initial_value: Option<String>,
 }
 
@@ -566,23 +566,25 @@ fn strip_url_or_string(s: &str) -> Option<String> {
 }
 
 /// Parse the descriptor body of an `@property --x { … }` rule.
-fn parse_property_body(name: &str, body: &str) -> PropertyRule {
+pub fn parse_property_body(name: &str, body: &str) -> PropertyRule {
     let mut rule = PropertyRule {
         name: name.to_string(),
-        ..Default::default()
+        inherits: true,
+        syntax: "*".into(),
+        initial_value: None,
     };
     for (k, v) in parse_declarations(body) {
         match k.as_str() {
             "syntax" => {
                 let v = v.trim();
-                let v = v
-                    .strip_prefix('"')
-                    .and_then(|r| r.strip_suffix('"'))
-                    .or_else(|| v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-                    .unwrap_or(v);
-                rule.syntax = v.trim().to_string();
+                if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    if let Some(s) = v[1..].strip_suffix(q) {
+                        rule.syntax = s.into();
+                    }
+                }
             }
-            "inherits" => rule.inherits = v.trim().eq_ignore_ascii_case("true"),
+            "inherits" if v.eq_ignore_ascii_case("true") => rule.inherits = true,
+            "inherits" if v.eq_ignore_ascii_case("false") => rule.inherits = false,
             "initial-value" => rule.initial_value = Some(v.trim().to_string()),
             _ => {}
         }
