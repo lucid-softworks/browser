@@ -549,7 +549,7 @@ fn build_browsing_context(
 
     // Resolve the frame's document HTML + its base URL (+ the response's charset, if any).
     let (doc, frame_url, frame_charset) = match &srcdoc {
-        Some(s) => (parse_frame_text(s), url.to_string(), None),
+        Some(s) => (parse_frame_text(s), "about:srcdoc".to_owned(), None),
         None => {
             if url.starts_with("blob:") {
                 let data = crate::worker::object_url_data(scope, url);

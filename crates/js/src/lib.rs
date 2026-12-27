@@ -9919,6 +9919,33 @@ mod tests {
     }
 
     #[test]
+    fn srcdoc_overrides_and_restores_a_live_blob_frame() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const frame = document.createElement("iframe");
+            frame.src = URL.createObjectURL(new Blob(["src"], {type:"text/html"}));
+            let loads = 0;
+            frame.onload = () => {
+                const doc = frame.contentDocument;
+                console.log(doc.location.protocol, doc.body.textContent);
+                switch (++loads) {
+                    case 1: frame.setAttribute("srcdoc", "first"); break;
+                    case 2: frame.srcdoc = "second"; break;
+                    case 3: frame.removeAttribute("srcdoc"); break;
+                }
+            };
+            document.body.appendChild(frame);
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            ["blob: src", "about: first", "about: second", "blob: src"]
+        );
+    }
+
+    #[test]
     fn html_blob_navigation_replaces_the_frame_document() {
         let script = r##"
             const frame = document.body.appendChild(document.createElement("iframe"));
