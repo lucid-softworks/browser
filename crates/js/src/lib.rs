@@ -5837,6 +5837,63 @@ mod tests {
     }
 
     #[test]
+    fn character_data_edits_update_shared_live_ranges_before_observer_delivery() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const text = document.createTextNode("abcdefghij");
+            const other = document.createTextNode("other");
+            function range(node, start, end) {
+                const r = document.createRange();
+                r.setStart(node, start);
+                r.setEnd(node, end);
+                return r;
+            }
+            const outer = range(text, 2, 8);
+            const inner = range(text, 4, 5);
+            const untouched = range(other, 1, 3);
+            function report() {
+                const offsets = (r, node) => {
+                    if (r.startContainer !== node || r.endContainer !== node)
+                        throw new Error("range changed containers");
+                    return r.startOffset + "-" + r.endOffset;
+                };
+                console.log(offsets(outer, text), offsets(inner, text), offsets(untouched, other));
+            }
+            let deliveries = 0;
+            const observer = new MutationObserver(() => {
+                report();
+                if (++deliveries === 1) {
+                    text.textContent = "reset";
+                    queueMicrotask(() => console.log("after reset"));
+                }
+            });
+            observer.observe(text, {characterData: true});
+            text.insertData(0, "🙂");
+            report();
+            text.replaceData(5, 3, "X");
+            report();
+            text.deleteData(0, 2);
+            report();
+            text.appendData("!");
+            text.deleteData(7, 1);
+            "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            [
+                "4-10 6-7 1-3",
+                "4-8 5-5 1-3",
+                "2-6 3-3 1-3",
+                "2-6 3-3 1-3",
+                "0-0 0-0 1-3",
+                "after reset"
+            ]
+        );
+    }
+
+    #[test]
     fn replace_child_with_itself_runs_live_range_mutation_steps() {
         let (doc, _body) = doc_with_body("");
         let (_doc, out) = run_with_dom(
