@@ -7,11 +7,30 @@ fn data(ctx: &mut Ctx, node: &Value) -> Js<Vec<u16>> {
         .collect())
 }
 
-/// Rebalance the run touching the edit. An ordinary space can stand alone
+/// Preserve the original text node and update ranges via CharacterData.
+pub(super) fn insert(
+    ctx: &mut Ctx,
+    sel: &Value,
+    node: &Value,
+    offset: usize,
+    text: &str,
+) -> Js<()> {
+    invoke(
+        ctx,
+        node,
+        "insertData",
+        &[Num(offset as f64), Value::str(text)],
+    )?;
+    let end = offset + primitives::decode_lumen_string(text).encode_utf16().count();
+    rebalance(ctx, node, offset, end)?;
+    collapse(ctx, sel, node, end as f64)
+}
+
+/// Rebalance the runs touching the edit. An ordinary space can stand alone
 /// between words, but must not collapse at either edge of a text node.
-fn rebalance(ctx: &mut Ctx, node: &Value, offset: usize) -> Js<()> {
+fn rebalance(ctx: &mut Ctx, node: &Value, offset: usize, limit: usize) -> Js<()> {
     let value = data(ctx, node)?;
-    if offset > value.len() {
+    if limit > value.len() {
         return Ok(());
     }
     let space = |c: &u16| matches!(*c, 32 | 160);
@@ -21,8 +40,8 @@ fn rebalance(ctx: &mut Ctx, node: &Value, offset: usize) -> Js<()> {
             .rev()
             .take_while(|c| space(c))
             .count();
-    let end = offset + value[offset..].iter().take_while(|c| space(c)).count();
-    if start == end {
+    let end = limit + value[limit..].iter().take_while(|c| space(c)).count();
+    if !value[start..end].iter().any(space) {
         return Ok(());
     }
     let parent = ctx.member_get(node, "parentElement")?;
@@ -32,32 +51,46 @@ fn rebalance(ctx: &mut Ctx, node: &Value, offset: usize) -> Js<()> {
     ) {
         return Ok(());
     }
-    let count = end - start;
-    let replacement: String = (0..count)
-        .map(|i| {
-            if (count == 1 && start > 0 && end < value.len())
-                || (i % 2 == 1 && start + i + 1 < value.len())
-            {
-                ' '
-            } else {
-                '\u{a0}'
-            }
-        })
-        .collect();
-    if !replacement
-        .encode_utf16()
-        .eq(value[start..end].iter().copied())
-    {
-        invoke(
-            ctx,
-            node,
-            "replaceData",
-            &[
-                Num(start as f64),
-                Num(count as f64),
-                Value::str(replacement),
-            ],
-        )?;
+    // Inserting a word can split a space run into two. Treat each run
+    // independently and leave the intervening text and its live ranges alone.
+    let mut cursor = start;
+    while cursor < end {
+        if !space(&value[cursor]) {
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        while cursor < end && space(&value[cursor]) {
+            cursor += 1;
+        }
+        let end = cursor;
+        let count = end - start;
+        let replacement: String = (0..count)
+            .map(|i| {
+                if (count == 1 && start > 0 && end < value.len())
+                    || (i % 2 == 1 && start + i + 1 < value.len())
+                {
+                    ' '
+                } else {
+                    '\u{a0}'
+                }
+            })
+            .collect();
+        if !replacement
+            .encode_utf16()
+            .eq(value[start..end].iter().copied())
+        {
+            invoke(
+                ctx,
+                node,
+                "replaceData",
+                &[
+                    Num(start as f64),
+                    Num(count as f64),
+                    Value::str(replacement),
+                ],
+            )?;
+        }
     }
     Ok(())
 }
@@ -185,9 +218,9 @@ pub(super) fn delete(
         None
     };
     if let Some(next) = following {
-        rebalance(ctx, &next, 0)?;
+        rebalance(ctx, &next, 0, 0)?;
     } else {
-        rebalance(ctx, &node, start)?;
+        rebalance(ctx, &node, start, start)?;
     }
     if value.len() == count {
         let mut empty = node.clone();

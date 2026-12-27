@@ -269,6 +269,10 @@ fn edit(ctx: &mut Ctx, target: Option<&Value>, action: Edit<'_>) -> Js<bool> {
     if text.is_empty() {
         return Ok(true);
     }
+    if text != "\n" && number(ctx, &node, "nodeType")? == 3. {
+        text::insert(ctx, &sel, &node, offset as usize, text)?;
+        return Ok(true);
+    }
     let (parent, before) = boundary(ctx, &node, offset)?;
     if text == "\n" {
         if soft
@@ -282,7 +286,7 @@ fn edit(ctx: &mut Ctx, target: Option<&Value>, action: Edit<'_>) -> Js<bool> {
             split(ctx, &sel, &host, parent, before, italic)?;
         }
     } else {
-        let n = text_node(ctx, text)?;
+        let n = text_node(ctx, "")?;
         put(ctx, &parent, &n, &before)?;
         if before.boolean_value(ctx)
             && tag(ctx, &before) == "br"
@@ -290,8 +294,7 @@ fn edit(ctx: &mut Ctx, target: Option<&Value>, action: Edit<'_>) -> Js<bool> {
         {
             invoke(ctx, &parent, "removeChild", &[before])?;
         }
-        let length = number(ctx, &n, "length")?;
-        collapse(ctx, &sel, &n, length)?;
+        text::insert(ctx, &sel, &n, 0, text)?;
     }
     Ok(true)
 }
