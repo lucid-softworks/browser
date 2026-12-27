@@ -116,6 +116,9 @@ pub(super) fn value(name: &str, v: &str) -> String {
                 canonical_factor(&s, true)
             }
         }
+        "color" | "background-color" if s.to_ascii_lowercase().starts_with("color(") => {
+            style::serialize_absolute_color(&s).unwrap_or(s)
+        }
         "color" => style::serialize_relative_rgb(&s).unwrap_or(s),
         "flex-basis" => canonical_factor(&s, false),
         "position-area" => style::position_area(&s, false).unwrap_or_default(),

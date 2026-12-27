@@ -23,7 +23,19 @@ pub(crate) fn parse_body(args: &str) -> Option<Relative> {
         .trim_start()
         .strip_prefix("from")?
         .strip_prefix(char::is_whitespace)?;
-    // Slashes inside an origin or a calc() belong to that nested function.
+    let (main, alpha) = split_alpha(body)?;
+    let mut tokens = tokenize_paren_aware(main).into_iter();
+    let origin = tokens.next()?;
+    let channels = tokens.collect::<Vec<_>>().try_into().ok()?;
+    Some(Relative {
+        origin,
+        channels,
+        alpha,
+    })
+}
+
+// Slashes inside an origin or a calc() belong to that nested function.
+pub(crate) fn split_alpha(body: &str) -> Option<(&str, Option<String>)> {
     let mut depth = 0usize;
     let mut slash = None;
     for (i, c) in body.char_indices() {
@@ -43,17 +55,9 @@ pub(crate) fn parse_body(args: &str) -> Option<Relative> {
     if depth != 0 {
         return None;
     }
-    let (main, alpha) = slash.map_or((body, None), |i| {
+    Some(slash.map_or((body, None), |i| {
         (&body[..i], Some(body[i + 1..].trim().to_owned()))
-    });
-    let mut tokens = tokenize_paren_aware(main).into_iter();
-    let origin = tokens.next()?;
-    let channels = tokens.collect::<Vec<_>>().try_into().ok()?;
-    Some(Relative {
-        origin,
-        channels,
-        alpha,
-    })
+    }))
 }
 
 // Avoid an eight-bit round trip for absolute RGB origins. In particular,
@@ -146,7 +150,7 @@ fn origin_channels(value: &str, current: Rgb, inherited: Rgb) -> Option<[Option<
     if let Some(rgb) = rgb_origin(value) {
         return Some(rgb);
     }
-    if let Some(mut channels) = absolute_srgb(value) {
+    if let Some(mut channels) = crate::absolute_color::srgb_channels(value) {
         for v in channels[..3].iter_mut().flatten() {
             *v *= 255.;
         }
@@ -206,30 +210,6 @@ impl Relative {
     }
 }
 
-fn absolute_srgb(value: &str) -> Option<[Option<f32>; 4]> {
-    let body = value.strip_prefix("color(")?.strip_suffix(')')?;
-    let body = body.replace('/', " / ");
-    let parts: Vec<_> = body.split_ascii_whitespace().collect();
-    let ["srgb", r, g, b, rest @ ..] = parts.as_slice() else {
-        return None;
-    };
-    let component = |token: &str| {
-        if token == "none" {
-            Some(None)
-        } else {
-            Some(Some(
-                crate::parse_percent_or_unit(token).filter(|n| n.is_finite())?,
-            ))
-        }
-    };
-    let alpha = match rest {
-        [] => Some(1.),
-        ["/", v] => component(v)?.map(|n| n.clamp(0., 1.)),
-        _ => return None,
-    };
-    Some([component(r)?, component(g)?, component(b)?, alpha])
-}
-
 fn normalized(mut channels: [Option<f32>; 4]) -> [Option<f32>; 4] {
     for v in channels[..3].iter_mut().flatten() {
         *v /= 255.;
@@ -238,11 +218,10 @@ fn normalized(mut channels: [Option<f32>; 4]) -> [Option<f32>; 4] {
 }
 
 pub(crate) fn compute(value: &str, current: Rgb, inherited: Rgb) -> Option<(Rgba, String)> {
-    let channels = if let Some(channels) = absolute_srgb(value) {
-        channels
-    } else {
-        normalized(parse(value)?.resolve(current, inherited)?)
-    };
+    if value.starts_with("color(") {
+        return crate::absolute_color::compute(value, crate::cascade::root_em());
+    }
+    let channels = normalized(parse(value)?.resolve(current, inherited)?);
     let [r, g, b, a] = channels.map(|v| (v.unwrap_or_default().clamp(0., 1.) * 255.).round() as u8);
     Some((Rgba { r, g, b, a }, serialize(channels)))
 }
