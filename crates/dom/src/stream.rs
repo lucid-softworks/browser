@@ -2,10 +2,10 @@
 //! access units cross the document snapshot boundary.
 use std::{collections::VecDeque, sync::Arc};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Sample {
     pub config: Arc<[u8]>,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub pts: f64,
     pub duration: f64,
     pub sync: bool,

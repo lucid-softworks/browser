@@ -13,11 +13,39 @@ const PAGE_PIXELS: u64 = 12 * 1024 * 1024;
 type Picture = (f64, Arc<DecodedImage>);
 
 #[derive(Default)]
-pub(super) struct Videos(HashMap<NodeId, Player>);
+struct Players(HashMap<NodeId, Player>);
+
+mod delivery;
+
+#[derive(Default)]
+pub(super) struct Videos {
+    local: Players,
+    worker: Option<delivery::Worker>,
+    presented: PageImages,
+}
+
+#[derive(Clone)]
+struct Source {
+    id: NodeId,
+    playing: bool,
+    url: Arc<str>,
+    stream: Option<Arc<std::sync::Mutex<dom::stream::Stream>>>,
+}
+impl Source {
+    fn same_media(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.url == other.url
+            && match (&self.stream, &other.stream) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
 
 struct Player {
     live: Option<Box<Live>>,
-    url: String,
+    url: Arc<str>,
     frames: Vec<Picture>,
     index: usize,
     elapsed: f64,
@@ -25,6 +53,12 @@ struct Player {
 }
 
 impl crate::Engine {
+    /// Keep fetch, codec and audio work off interactive hosts' page threads.
+    /// Headless navigation retains the synchronous, host-driven media clock.
+    pub fn enable_background_media(&mut self) {
+        self.background_media = true;
+    }
+
     /// Install a lazy device factory before starting playback.
     pub fn set_audio_output(&mut self, open: audio::OpenAudio) {
         self.open_audio = Some(open);
@@ -32,22 +66,38 @@ impl crate::Engine {
 
     /// Keep feeding the device when a playing tab is in the background.
     pub fn needs_audio_ticks(&self) -> bool {
-        self.videos.0.values().any(|player| {
-            player.last.is_some() && player.live.as_ref().is_some_and(|live| live.audio.active())
-        }) || self.child_needs_audio_ticks()
+        self.videos
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.audio_active())
+            || self.videos.local.0.values().any(|player| {
+                player.last.is_some()
+                    && player.live.as_ref().is_some_and(|live| live.audio.active())
+            })
+            || self.child_needs_audio_ticks()
     }
 }
 
 impl Videos {
-    pub fn sync(&mut self, doc: &Document, base: &str, open: Option<audio::OpenAudio>) {
-        if doc.media_playing.is_empty() {
-            self.0.clear();
-            return;
-        }
-        let mut next = HashMap::new();
-        let mut remaining = PAGE_PIXELS;
+    pub fn resized(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.resized)
+    }
+    pub fn sync(
+        &mut self,
+        doc: &Document,
+        base: &str,
+        open: Option<audio::OpenAudio>,
+        background: bool,
+    ) {
+        let mut sources = Vec::new();
         for (&id, &playing) in doc.media_playing.iter() {
-            if next.len() >= 4 {
+            if !playing
+                && !self.local.0.contains_key(&id)
+                && !self.worker.as_ref().is_some_and(|w| w.contains(id))
+            {
+                continue;
+            }
+            if sources.len() >= 4 {
                 break;
             }
             let NodeData::Element(el) = &doc.get(id).data else {
@@ -76,6 +126,58 @@ impl Videos {
             } else {
                 continue;
             };
+            sources.push(Source {
+                id,
+                playing,
+                url: url.into(),
+                stream: stream.cloned(),
+            });
+        }
+        if !background {
+            self.local.sync(sources, open);
+            return;
+        }
+        if sources.is_empty() {
+            self.worker = None;
+            self.presented.clear();
+            return;
+        }
+        if self.worker.is_none() {
+            self.local.0.clear();
+            self.worker = delivery::Worker::new(open);
+        }
+        if let Some(worker) = &mut self.worker {
+            worker.sync(sources, &mut self.presented);
+        }
+    }
+
+    pub fn advance(&mut self, now: Instant) -> bool {
+        if let Some(worker) = &mut self.worker {
+            worker.poll(&mut self.presented)
+        } else {
+            self.local.advance(now)
+        }
+    }
+
+    pub fn frames(&self) -> impl Iterator<Item = (NodeId, &Arc<DecodedImage>)> {
+        self.local
+            .frames()
+            .chain(self.presented.iter().map(|(&id, frame)| (id, frame)))
+    }
+}
+
+impl Players {
+    fn sync(&mut self, sources: Vec<Source>, open: Option<audio::OpenAudio>) {
+        let mut next = HashMap::new();
+        let mut remaining = PAGE_PIXELS;
+        for Source {
+            id,
+            playing,
+            url,
+            stream,
+        } in sources
+        {
+            let stream = stream.as_ref();
             let mut player = if let Some(old) = self.0.remove(&id).filter(|p| {
                 p.url == url
                     && match (&p.live, stream) {
@@ -157,7 +259,9 @@ impl Videos {
             .iter()
             .filter_map(|(&id, p)| Some((id, &p.frames.get(p.index)?.1)))
     }
+}
 
+impl Videos {
     pub fn overlay<'a>(&self, images: &'a PageImages) -> Cow<'a, PageImages> {
         let mut result = Cow::Borrowed(images);
         for (id, frame) in self.frames() {
@@ -352,7 +456,7 @@ impl super::Engine {
             .frames()
             .find(|(node, _)| *node == id)
             .map(|(_, image)| image.clone());
-        if image.is_none() {
+        if image.is_none() && !self.videos.worker.as_ref().is_some_and(|w| w.pending(id)) {
             self.update_picture_in_picture(sequence, None);
         }
         image.map(|image| PictureInPictureFrame { sequence, image })

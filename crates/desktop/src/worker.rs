@@ -287,6 +287,7 @@ impl Tab {
         });
         let mut engine = engine::Engine::with_default_font(font.clone());
         engine.set_audio_output(crate::audio::open);
+        engine.enable_background_media();
         if picture_in_picture {
             engine.enable_picture_in_picture();
         }
