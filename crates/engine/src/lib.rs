@@ -361,6 +361,41 @@ mod tests {
     }
 
     #[test]
+    fn heading_levels_follow_live_offsets_and_resets() {
+        let doc = html::parse(
+            r#"<section><div><h1 aria-level=7></h1><p role=heading></p></div></section><script>
+            const h=document.querySelector("h1"), box=h.parentNode;
+            console.log(h.matches(":heading"),h.matches(":heading(2)"),document.querySelectorAll(":heading").length);
+            box.parentNode.headingOffset=2;
+            box.setAttribute("headingoffset","1");
+            console.log(box.headingOffset,h.matches(":heading(1,4)"),document.querySelector(":heading(4)")===h);
+            box.headingReset=true;
+            console.log(h.matches(":heading(2)"),box.hasAttribute("headingreset"));
+            h.headingOffset=20;
+            console.log(h.matches(":heading(9)"),h.matches(":heading(8)"));
+            h.removeAttribute("headingoffset");
+            box.removeAttribute("headingreset");
+            console.log(h.matches(":heading(4)"));
+            const shadow=box.attachShadow({mode:"open"});
+            shadow.innerHTML="<h1></h1><h1 headingreset></h1><slot headingoffset=4></slot>";
+            console.log(shadow.firstChild.matches(":heading(4)"),shadow.children[1].matches(":heading(1)"),h.matches(":heading(4)"));
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true false 1",
+                "1 true true",
+                "true true",
+                "true false",
+                "true",
+                "true true true"
+            ]
+        );
+    }
+
+    #[test]
     fn forced_layout_uses_the_engine_face_without_web_fonts() {
         use layout::TextMeasurer;
         let face = SystemFont::from_bytes(
