@@ -310,6 +310,14 @@ pub(crate) fn extract_specifiers(src: &str) -> Vec<SpecifierRef> {
                         }
                         if k < n && (b[k] == b'"' || b[k] == b'\'') {
                             if let Some((spec, end)) = read_string(b, k) {
+                                // A chunk loader such as import("./" + filename) needs the
+                                // complete expression resolved at runtime. Fetching its prefix
+                                // as a module would request the asset directory instead.
+                                let next = b[end..].iter().find(|c| !c.is_ascii_whitespace());
+                                if !matches!(next, Some(b')' | b',')) {
+                                    i = end;
+                                    continue;
+                                }
                                 out.push(SpecifierRef {
                                     start: k,
                                     end,
@@ -911,6 +919,61 @@ mod import_map_tests {
             resolve("./local.js", &entries[0]).as_deref(),
             Some("https://site.test/app/local.js")
         );
+    }
+
+    #[test]
+    fn prefetch_ignores_chunk_prefixes_but_keeps_literal_dynamic_imports() {
+        let found = extract_specifiers(
+            r#"import("./"+chunk(id)); import('./fixed.js' ); import('data.json', options)"#,
+        );
+        assert_eq!(
+            found.iter().map(|s| s.spec.as_str()).collect::<Vec<_>>(),
+            ["./fixed.js", "data.json"]
+        );
+    }
+
+    #[test]
+    fn mapped_runtime_upgrades_a_lazy_consent_element_with_fresh_storage() {
+        let dir = std::env::temp_dir().join(format!("engine_lazy_consent_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("assets/runtime.js"),
+            r#"export function load(name) { return import("./" + name + ".js"); }"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("assets/consent.js"),
+            r#"export function register() {
+                customElements.define("site-consent",class extends HTMLElement {
+                    connectedCallback() {
+                        if (this.dataset.required === "true" && !localStorage.getItem("decision")) {
+                            this.innerHTML="<button>Accept</button><button>Reject</button><button>Manage cookies</button>";
+                        }
+                    }
+                });
+            }"#).unwrap();
+        let page = dir.join("index.html");
+        std::fs::write(
+            &page,
+            r#"<!doctype html><body>
+            <script type="importmap">{"imports":{"runtime":"./assets/runtime.js"}}</script>
+            <script type="module">
+                import { load } from "runtime";
+                load("consent").then(m=>m.register());
+            </script>
+            <site-consent data-required="true"></site-consent>
+            </body>"#,
+        )
+        .unwrap();
+        let mut engine = Engine::new();
+        let url = format!(
+            "file:///{}",
+            page.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        assert_eq!(engine.load_url(&url), 0);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(engine.console_eval("Array.from(document.querySelectorAll('site-consent button'),b=>b.textContent).join('|')"),"Accept|Reject|Manage cookies","{:?}",engine.console_lines());
     }
 
     #[test]
