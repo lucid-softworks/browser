@@ -760,6 +760,15 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     None
                 } else {
                     match pe_name_l.as_str() {
+                        name if name.starts_with("view-transition") && double_colon => {
+                            let tail: String = chars[after_pe..].iter().collect();
+                            let key = view_transition_pseudo(name, pe_arg.as_deref(), &tail)?;
+                            if !tail.is_empty() {
+                                spec.b += 1;
+                            }
+                            after_pe = n;
+                            Some(PseudoElement::Other(key))
+                        }
                         "slotted" if double_colon => {
                             let arg = pe_arg.as_deref()?.trim();
                             let (_, _, pseudo) = parse_compound(arg)?;
@@ -901,6 +910,63 @@ pub(crate) fn pseudo_element_key(name: &str, arg: Option<&str>) -> Option<String
             }
         }
     }
+}
+
+/// Selector syntax differs from getComputedStyle's pseudo argument. Preserve
+/// escapes so an identifier spelling `\*` remains distinct from a wildcard.
+pub fn view_transition_pseudo(name: &str, arg: Option<&str>, tail: &str) -> Option<String> {
+    if name == "view-transition" {
+        return (arg.is_none() && tail.is_empty()).then(|| name.to_owned());
+    }
+    if !matches!(
+        name,
+        "view-transition-group"
+            | "view-transition-image-pair"
+            | "view-transition-old"
+            | "view-transition-new"
+    ) || !(tail.is_empty() || tail.eq_ignore_ascii_case(":only-child"))
+    {
+        return None;
+    }
+    let raw = arg?.trim();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    loop {
+        if i == 0 && chars.first() == Some(&'*') {
+            i += 1;
+        } else {
+            let mut ident = String::new();
+            let start = i;
+            while let Some(&c) = chars.get(i) {
+                if c == '\\' {
+                    ident.push(consume_escape(&chars, &mut i)?);
+                } else if is_name_char(c) {
+                    if c.is_ascii_digit() && (i == start || i == start + 1 && chars[start] == '-') {
+                        return None;
+                    }
+                    ident.push(c);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if ident.is_empty()
+                || chars[start..i] == ['-']
+                || matches!(
+                    ident.to_ascii_lowercase().as_str(),
+                    "default" | "inherit" | "initial" | "unset" | "revert" | "revert-layer"
+                )
+            {
+                return None;
+            }
+        }
+        match chars.get(i) {
+            Some('.') => i += 1,
+            None => break,
+            _ => return None,
+        }
+    }
+    Some(format!("{name}({raw}){}", tail.to_ascii_lowercase()))
 }
 
 /// Whether `s` is a valid CSS identifier: non-empty, may not start with a digit (nor `-` followed
@@ -1228,6 +1294,12 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         }
         "not" => {
             let list = parse_selector_list(arg?)?;
+            if list
+                .iter()
+                .any(|selector| selector.pseudo_element.is_some())
+            {
+                return None;
+            }
             let s = list.iter().fold(Spec::default(), |acc, c| {
                 acc.max_with(unpack_spec(c.specificity))
             });

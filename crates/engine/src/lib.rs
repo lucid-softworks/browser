@@ -3781,6 +3781,42 @@ mod tests {
     }
 
     #[test]
+    fn view_transition_selectors_share_argument_validation() {
+        let doc = html::parse(
+            r#"<style>::view-transition.a{} ::view-transition-new(*.card){}</style>
+            <script>
+                const sheet = document.querySelector('style').sheet;
+                console.log(sheet.cssRules.length, sheet.cssRules[0].selectorText);
+                for (const sel of ['::view-transition.a', '::view-transition-old(initial)',
+                                   '::view-transition-group(*. a)', ':not(::view-transition)']) {
+                    try { document.querySelector(sel); } catch(e) { console.log(e.name); }
+                    try { sheet.insertRule(sel + '{}'); } catch(e) { console.log(e.name); }
+                    console.log(CSS.supports('selector(' + sel + ')'));
+                }
+                for (const arg of ['*.card', '\\*.card', 'hero.card.header']) {
+                    const sel = ':root::view-transition-new(' + arg + '):only-child';
+                    sheet.insertRule(sel + '{}', 0);
+                    console.log(document.querySelector(sel) === null, sheet.cssRules[0].selectorText);
+                }
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console[0], "1 ::view-transition-new(*.card)");
+        assert_eq!(
+            console[1..13],
+            ["SyntaxError", "SyntaxError", "false"].repeat(4)
+        );
+        assert_eq!(
+            console[13..],
+            [
+                "true :root::view-transition-new(*.card):only-child",
+                r"true :root::view-transition-new(\*.card):only-child",
+                "true :root::view-transition-new(hero.card.header):only-child"
+            ]
+        );
+    }
+
+    #[test]
     fn attribute_selectors_keep_comments_and_case_flags_at_token_boundaries() {
         let doc = html::parse(
             r#"<!doctype html><style></style><div foo="BAR" data-comment="/*ok*/"></div>
