@@ -75,6 +75,9 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
             prelude = prelude[end..].trim();
             name
         } else {
+            if prelude.contains('[') && !super::selector::valid_attributes(prelude) {
+                continue;
+            }
             let lower = prelude.to_ascii_lowercase();
             if ["::part", "::slotted", "::highlight"].iter().any(|n| {
                 lower.match_indices(n).any(|(i, _)| {
