@@ -290,6 +290,7 @@ impl Tab {
         if picture_in_picture {
             engine.enable_picture_in_picture();
         }
+        engine.defer_startup_tasks();
         engine.prepare_navigation();
         Self {
             engine,

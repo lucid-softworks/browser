@@ -227,6 +227,9 @@ pub(crate) fn drain_event_loop(
     let tick = scope.op_state().take::<HostTick>().is_some();
     let initial_version = tick.then(|| host_state(scope).dom_version.get());
     let load = scope.op_state().take::<LoadStart>();
+    // Interactive hosts have their own frame clock. Leave all queued tasks
+    // and network completions pending until the first live rendering turn.
+    let defer_tasks = load.is_some() && crate::HostContext::current().startup_tasks_deferred();
     let start = load
         .as_ref()
         .map_or_else(std::time::Instant::now, |load| load.0);
@@ -241,6 +244,9 @@ pub(crate) fn drain_event_loop(
     // loop stays alive on the network budget while either the page or a worker has requests pending.
     let mut worker_in_flight = 0usize;
     loop {
+        if defer_tasks {
+            break;
+        }
         if scope.execution_cancelled() {
             if let Some(last) = results.last_mut() {
                 last.error = Some(EXECUTION_STOPPED.to_string());
@@ -369,12 +375,12 @@ pub(crate) fn drain_event_loop(
 
     // One final sweep: settle any completions that landed after the loop's last check, then run a
     // microtask checkpoint so their `.then` chains progress before we snapshot.
-    if resolve_completed_fetches(scope, fetch_rx) {
+    if !defer_tasks && resolve_completed_fetches(scope, fetch_rx) {
         did_work = true;
         microtask_checkpoint(scope);
     }
     // Same final sweep for WebSocket events that arrived after the loop's last pass.
-    if deliver_ws_events(scope, ws_evt_rx) {
+    if !defer_tasks && deliver_ws_events(scope, ws_evt_rx) {
         did_work = true;
         microtask_checkpoint(scope);
     }
@@ -382,7 +388,8 @@ pub(crate) fn drain_event_loop(
     // The final sweeps must not restart a backlog after a live load yielded.
     // Pending callbacks remain in the same realm for subsequent render turns.
     let can_run_task = || {
-        !render_turn
+        !defer_tasks
+            && !render_turn
             && (load.is_none() || (iterations < EVENT_LOOP_CAP && start.elapsed() < budget))
     };
 
