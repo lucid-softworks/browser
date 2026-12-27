@@ -34,8 +34,7 @@ pub enum NodeData {
     /// A `<!DOCTYPE ...>` node (nodeType 10). Carries the name and the (usually empty) public/system
     /// identifiers. Not rendered; present so `document.doctype` and the ChildNode mixin work.
     DocumentType(DoctypeData),
-    /// A processing instruction `<?target data?>` (nodeType 7). Created via
-    /// `document.createProcessingInstruction`; not produced by the HTML parser.
+    /// A processing instruction `<?target data?>` (nodeType 7).
     ProcessingInstruction(ProcessingInstructionData),
 }
 

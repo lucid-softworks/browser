@@ -149,7 +149,7 @@ fn html_markup(doc: &dom::Document, id: dom::NodeId, include_root: bool) -> Stri
                 out.push_str(&p.target);
                 out.push(' ');
                 out.push_str(&p.data);
-                out.push('>');
+                out.push_str("?>");
             }
             dom::NodeData::Document | dom::NodeData::DocumentFragment => {
                 for &child in &doc.get(id).children {
