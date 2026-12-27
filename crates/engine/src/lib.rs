@@ -3761,6 +3761,39 @@ mod tests {
     }
 
     #[test]
+    fn list_marker_names_preserve_custom_identifiers_and_strings() {
+        let doc = html::parse(
+            r#"<ul style="list-style-type:DECIMAL-LEADING-ZERO"><li></li></ul>
+        <script>
+        const li=document.querySelector('li'),s=li.style,c=getComputedStyle(li);
+        console.log(c.listStyleType);
+        s.listStyleType="CJK-Ideographic";
+        console.log(s.listStyleType,c.listStyleType);
+        s.listStyleType="MyMarker";
+        console.log(c.listStyleType);
+        s.listStyleType='"UPPER-ROMAN"';
+        console.log(s.listStyleType,c.listStyleType);
+        s.content='counters(MyCount, ".", Japanese-Informal)';
+        console.log(s.content);
+        s.listStyleType='disc';
+        console.log(c.listStyleType);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "decimal-leading-zero",
+                "trad-chinese trad-chinese",
+                "MyMarker",
+                r#""UPPER-ROMAN" "UPPER-ROMAN""#,
+                r#"counters(MyCount, ".", japanese)"#,
+                "disc"
+            ]
+        );
+    }
+
+    #[test]
     fn logical_text_alignment_uses_the_direction_of_each_block() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

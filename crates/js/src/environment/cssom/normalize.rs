@@ -60,6 +60,43 @@ pub(super) fn normalize(v: &str) -> String {
     out.push_str(&v[start..]);
     normalize_css_numbers(&out)
 }
+/// Normalize only the style argument. Counter names are case sensitive and
+/// the separator string in counters() may itself contain commas.
+pub(super) fn counter_content(value: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for token in words(value) {
+        let Some((name, body)) = token.strip_suffix(')').and_then(|t| t.split_once('(')) else {
+            parts.push(token.to_owned());
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        let required = match name.as_str() {
+            "counter" => 1,
+            "counters" => 2,
+            _ => {
+                parts.push(token.to_owned());
+                continue;
+            }
+        };
+        let args = split(body, |c| c == ',');
+        if args.len() < required || args.len() > required + 1 || args.iter().any(|a| a.is_empty()) {
+            return None;
+        }
+        let mut text = args[..required].join(", ");
+        if let Some(kind) = args.get(required) {
+            let kind = style::counter_style_name(kind);
+            if kind == "none" {
+                return None;
+            }
+            if kind != "decimal" {
+                text.push_str(", ");
+                text.push_str(&kind);
+            }
+        }
+        parts.push(format!("{name}({text})"));
+    }
+    Some(parts.join(" "))
+}
 fn spacing(s: &str) -> String {
     if let Some(expr) = s.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
         let t = words(expr);
@@ -118,6 +155,12 @@ pub(super) fn value(name: &str, v: &str) -> String {
     }
     if name.starts_with("corner-") && name.ends_with("-shape") {
         return super::shorthand::corner_shape(&s).unwrap_or_default();
+    }
+    if name == "list-style-type" {
+        return style::counter_style_name(&strings(v));
+    }
+    if name == "content" && s.contains("counter") {
+        return strings(&counter_content(&s).unwrap_or_default());
     }
     let ordered = |order: &str| {
         order

@@ -133,6 +133,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if !svg.is_empty() {
         return svg.contains(&v);
     }
+    if name == "content" && v.contains("counter") {
+        return super::normalize::counter_content(value).is_some();
+    }
     if COLOR_LONGHANDS.contains(&name) {
         return color(v);
     }
