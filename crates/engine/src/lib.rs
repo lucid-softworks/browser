@@ -832,6 +832,25 @@ mod tests {
     }
 
     #[test]
+    fn will_change_rejects_invalid_lists_without_overwriting_the_declaration() {
+        let doc = html::parse(
+            r#"<script>
+          const s=document.createElement("div").style;
+          s.willChange="transform, --custom,contents";
+          for(const v of ["auto transform","auto, opacity","color, INHERIT","all","opacity,","-2bad","will-change","none","opacity, default"]){
+            s.setProperty("will-change",v);
+            if(CSS.supports("will-change",v))console.log("unexpected",v);
+          }
+          console.log(s.willChange);
+          s.willChange="auto";
+          console.log(s.willChange,CSS.supports("will-change","scroll-position, transform"));
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(log, ["transform, --custom, contents", "auto true"]);
+    }
+
+    #[test]
     fn gradient_interpolation_round_trips_through_cssom() {
         let doc = html::parse(
             r#"<div></div><script>

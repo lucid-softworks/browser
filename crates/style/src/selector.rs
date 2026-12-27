@@ -1046,6 +1046,23 @@ pub(crate) fn decode_css_ident(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// Decode one CSS <custom-ident>, excluding CSS-wide and reserved keywords.
+pub fn custom_ident(s: &str) -> Option<String> {
+    if matches!(s, "" | "-")
+        || s.strip_prefix('-')
+            .unwrap_or(s)
+            .starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let name = decode_css_ident(s)?;
+    (!matches!(
+        name.to_ascii_lowercase().as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule" | "default"
+    ))
+    .then_some(name)
+}
+
 /// The result of normalizing `getComputedStyle`'s second (`pseudoElt`) argument per CSSOM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GcsPseudo {
