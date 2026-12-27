@@ -3410,6 +3410,105 @@ mod tests {
     }
 
     #[test]
+    fn grid_min_height_contributes_once_across_column_fragments() {
+        let mut doc = dom::Document::new();
+        let columns = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            columns,
+            "style",
+            "width:100px;height:100px;columns:2;column-gap:0",
+        );
+        let grid = doc.append_element(columns, "div");
+        set_attr(&mut doc, grid, "style", "display:grid");
+        let item = doc.append_element(grid, "div");
+        set_attr(&mut doc, item, "style", "min-height:200px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let mc = find_box(&tree, &|b| b.node == Some(columns)).unwrap();
+        assert_eq!(mc.children.len(), 2);
+        for (index, fragment) in mc.children.iter().enumerate() {
+            let x = index as f32 * 50.;
+            let geometry = fragment.grid_geometry.as_ref().unwrap();
+            assert_eq!(geometry.tracks[1], [200.]);
+            assert_eq!(geometry.column_lines, [x, x + 50.]);
+            assert_eq!(fragment.children.len(), 1);
+            let part = &fragment.children[0];
+            assert_eq!(part.node, Some(item));
+            let rect = part.dimensions.content;
+            assert_eq!(
+                (rect.x, rect.y, rect.width, rect.height),
+                (x, 0., 50., 100.)
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_grid_item_resumes_with_only_unconsumed_children() {
+        let mut doc = dom::Document::new();
+        let columns = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            columns,
+            "style",
+            "width:110px;height:100px;columns:2;column-gap:10px",
+        );
+        let grid = doc.append_element(columns, "div");
+        set_attr(&mut doc, grid, "style", "display:grid");
+        let last = doc.append_element(grid, "div");
+        set_attr(&mut doc, last, "style", "height:50px");
+        let first = doc.append_element(grid, "div");
+        set_attr(&mut doc, first, "style", "height:150px;grid-row-start:1");
+        let children = std::array::from_fn::<_, 3, _>(|_| {
+            let child = doc.append_element(first, "div");
+            set_attr(&mut doc, child, "style", "height:50px");
+            child
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let mc = find_box(&tree, &|b| b.node == Some(columns)).unwrap();
+        assert_eq!(mc.children.len(), 2);
+        let a = &mc.children[0];
+        let b = &mc.children[1];
+        assert_eq!(
+            a.grid_geometry.as_ref().unwrap().row_lines,
+            [0., 150., 200.]
+        );
+        assert_eq!(
+            b.grid_geometry.as_ref().unwrap().row_lines,
+            [-100., 50., 100.]
+        );
+        assert_eq!(a.children.len(), 1);
+        assert_eq!(b.children.len(), 2);
+        let mut consumed = Vec::new();
+        for (fragment, x, height) in [(a, 0., 100.), (b, 60., 50.)] {
+            let item = find_box(fragment, &|item| item.node == Some(first)).unwrap();
+            let rect = item.dimensions.content;
+            assert_eq!((rect.x, rect.y, rect.height), (x, 0., height));
+            for child in &item.children {
+                let r = child.dimensions.content;
+                consumed.push((child.node.unwrap(), r.x, r.y, r.height));
+            }
+        }
+        assert_eq!(
+            consumed,
+            [
+                (children[0], 0., 0., 50.),
+                (children[1], 0., 50., 50.),
+                (children[2], 60., 0., 50.)
+            ]
+        );
+        let last_rect = find_box(b, &|child| child.node == Some(last))
+            .unwrap()
+            .dimensions
+            .content;
+        assert_eq!(
+            (last_rect.x, last_rect.y, last_rect.height),
+            (60., 50., 50.)
+        );
+    }
+
+    #[test]
     fn wrapped_flex_rows_resume_at_each_column_boundary() {
         let mut doc = dom::Document::new();
         let columns = doc.append_element(doc.root(), "div");

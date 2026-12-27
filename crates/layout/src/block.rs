@@ -722,7 +722,7 @@ pub(crate) fn layout_block_children(
     height
 }
 
-/// Split a laid-out row flex subtree at a column boundary. Descendant
+/// Split a laid-out grid or row flex subtree at a column boundary. Descendant
 /// coordinates are still in the original flow here, so an item that spans
 /// several columns keeps its alignment, line gap and already-consumed height.
 /// Move whole boxes where possible. Only crossing boxes need a continuation.
@@ -746,7 +746,7 @@ fn split_at_column(b: &mut LayoutBox, end: f32) -> Option<LayoutBox> {
         return None;
     }
 
-    // A child may overflow a fixed-height flex item into the next column.
+    // A child may overflow a fixed-height item into the next column.
     // Keep it in paint order under a zero-height continuation in that case.
     let earlier = std::mem::take(&mut b.children);
     let mut next = b.clone();
@@ -768,7 +768,7 @@ fn split_at_column(b: &mut LayoutBox, end: f32) -> Option<LayoutBox> {
 }
 
 /// Place in-flow blocks in columns. Definite-height columns fragment
-/// wrapped row flex containers, in addition to honoring explicit breaks.
+/// grids and wrapped row flex containers, in addition to honoring explicit breaks.
 pub(crate) fn layout_multicol(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -809,14 +809,15 @@ pub(crate) fn layout_multicol(
             continue;
         }
         let end = content.y + content.height;
-        let fragment_rows = content.height > 0.
-            && end > col_top
-            && ccs.display == style::Display::Flex
+        let wrapped_rows = ccs.display == style::Display::Flex
             && ccs.flex_wrap != style::FlexWrap::NoWrap
             && matches!(
                 ccs.flex_direction,
                 style::FlexDirection::Row | style::FlexDirection::RowReverse
             );
+        let fragment_rows = content.height > 0.
+            && end > col_top
+            && (wrapped_rows || ccs.display == style::Display::Grid);
         if prev_break_after
             || (ccs.break_before_column && col_y[col] > col_top)
             || (fragment_rows && col_y[col] >= end)
@@ -843,7 +844,9 @@ pub(crate) fn layout_multicol(
                 if col == col_y.len() {
                     col_y.push(col_top);
                 }
-                shift_subtree(&mut next, col_width + gap, col_top - end);
+                // Keep the original track sizes and move the grid lines by
+                // the same consumed block distance as the remaining items.
+                translate_layout_subtree(&mut next, col_width + gap, col_top - end);
                 child = next;
             }
         }

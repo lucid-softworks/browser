@@ -779,14 +779,9 @@ pub(crate) fn resolve_row_heights(
             // Both height estimates are content-box sizes. Include the item's
             // outer edges even when a definite height exceeds its laid-out text.
             let measured = measured_h.get(idx).copied().unwrap_or(0.0);
-            let outer = est.max(measured) + v_edges;
-            let h = if let Some(style::SizeConstraint::Px(limit)) =
-                style_of(child, styles).and_then(|cs| cs.max_height)
-            {
-                outer.min(limit + v_edges)
-            } else {
-                outer
-            };
+            // Resolve absolute constraints before distributing the row across
+            // fragments. A percentage has no definite row basis here.
+            let h = clamp_height(child, est.max(measured), 0., styles) + v_edges;
             let span = span.min(num - r);
             if span > 1 {
                 spanning.push((span, r, h));
