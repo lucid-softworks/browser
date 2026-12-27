@@ -2249,6 +2249,101 @@ mod tests {
     }
 
     #[test]
+    fn row_intrinsic_widths_use_item_contributions_before_flexing() {
+        // At 10px the stub measures each character at 6px. The first item
+        // contributes 18px or 36px, while the second cannot shrink below 40px.
+        for (width, wrap, expected) in [
+            ("min-content", "nowrap", 63.),
+            ("max-content", "nowrap", 81.),
+            ("min-content", "wrap", 40.),
+            ("max-content", "wrap", 81.),
+        ] {
+            let mut doc = dom::Document::new();
+            let row = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                row,
+                "style",
+                &format!(
+                    "display:flex;width:{width};font-size:10px;column-gap:5px;flex-wrap:{wrap}"
+                ),
+            );
+            let first = doc.append_element(row, "div");
+            doc.append_child(first, dom::NodeData::Text("abc de".into()));
+            let second = doc.append_element(row, "div");
+            set_attr(&mut doc, second, "style", "flex:1 0 40px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, row).width, expected, "{width} {wrap}");
+        }
+    }
+
+    #[test]
+    fn floated_flex_and_static_position_share_the_preceding_block_margin() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "margin-left:8px");
+        let before = doc.append_element(parent, "div");
+        set_attr(&mut doc, before, "style", "height:20px;margin-bottom:15px");
+        let abs = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            abs,
+            "style",
+            "position:absolute;width:100px;height:100px",
+        );
+        let row = doc.append_element(parent, "div");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;float:left;height:100px",
+        );
+        let item = doc.append_element(row, "div");
+        set_attr(&mut doc, item, "style", "flex:1 0 100px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+        let r = rect_of(&tree, row);
+        assert_eq!((r.x, r.y, r.width), (8., 35., 100.));
+        assert_eq!(r, rect_of(&tree, abs));
+    }
+
+    #[test]
+    fn shrink_to_fit_flex_row_respects_basis_and_minimum() {
+        for (item_style, child_style, expected) in [
+            ("flex:0 0 auto", "float:left;width:100px", 100.),
+            ("flex:1 0 100px", "width:0", 100.),
+            ("flex:0 1 100px;min-width:0", "width:200px", 100.),
+            ("flex:0 0 0px;border:10px solid", "width:80px", 100.),
+            (
+                "flex:0 0 200px;border:10px solid;box-sizing:border-box;max-width:100px",
+                "width:0",
+                100.,
+            ),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, parent, "style", "width:0");
+            let row = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                row,
+                "style",
+                "display:flex;float:left;height:100px",
+            );
+            let item = doc.append_element(row, "div");
+            set_attr(&mut doc, item, "style", item_style);
+            for _ in 0..2 {
+                let child = doc.append_element(item, "div");
+                set_attr(&mut doc, child, "style", child_style);
+            }
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 500., 300., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, row).width, expected, "{item_style}");
+        }
+    }
+
+    #[test]
     fn nested_flex_row_counts_in_flow_siblings_and_gaps() {
         let mut doc = dom::Document::new();
         let header = doc.append_element(doc.root(), "header");
