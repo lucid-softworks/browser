@@ -150,6 +150,7 @@ pub(super) const ALL_LONGHANDS: &[&str] = &[
     "border-inline-end-color",
 ];
 pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
+    "mask",
     "border",
     "border-width",
     "border-style",
@@ -464,6 +465,12 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "marker-start",
     "mask",
     "mask-border",
+    "mask-border-mode",
+    "mask-border-outset",
+    "mask-border-repeat",
+    "mask-border-slice",
+    "mask-border-source",
+    "mask-border-width",
     "mask-clip",
     "mask-composite",
     "mask-image",
@@ -872,6 +879,22 @@ pub(super) const PSEUDO_CLASSES: &[&str] = &[
 ];
 pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
     match name {
+        "mask" => &[
+            "mask-image",
+            "mask-position",
+            "mask-size",
+            "mask-repeat",
+            "mask-origin",
+            "mask-clip",
+            "mask-composite",
+            "mask-mode",
+            "mask-border-source",
+            "mask-border-mode",
+            "mask-border-outset",
+            "mask-border-repeat",
+            "mask-border-slice",
+            "mask-border-width",
+        ],
         "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
         "padding" => &[
             "padding-top",

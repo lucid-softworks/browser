@@ -359,6 +359,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
             one("none contents inline-block inline-table inline-flex inline-grid grid-lanes inline-grid-lanes table-row-group table-header-group table-footer-group table-row table-cell table-column-group table-column table-caption ruby-base ruby-text ruby-base-container ruby-text-container -webkit-box -webkit-inline-box",v)
             || groups(v,&["block inline run-in","flow flow-root table flex grid ruby math","list-item"])
         }
+        "mask" => shorthand::mask::expand(v).is_some(),
         "shape-margin" => dimension(v),
         "shape-inside" | "shape-subtract" => {
             v == "auto"
