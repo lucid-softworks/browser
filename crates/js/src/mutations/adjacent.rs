@@ -21,6 +21,7 @@ pub(super) fn method(ctx: &mut Ctx, obj: Value, n: NodeId, op: &str, args: &[Val
             ))
         }
         "getHTML" => return call(ctx, "__innerHTML", &[number(n)]),
+        "setHTML" => return environment::sanitizer::set_html(ctx, n, args),
         "setHTMLUnsafe" => {
             markup(ctx, number(n), a)?;
             environment::shadow::declarations(ctx, n)?;

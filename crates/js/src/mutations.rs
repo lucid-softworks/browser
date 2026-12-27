@@ -446,6 +446,7 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         | "remove" => variadic(ctx, n, op, args),
         "hasAttributes"
         | "getHTML"
+        | "setHTML"
         | "setHTMLUnsafe"
         | "closest"
         | "insertAdjacentHTML"
@@ -503,6 +504,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             &[
                 ("getHTML", 0),
                 ("hasAttributes", 0),
+                ("setHTML", 1),
                 ("setHTMLUnsafe", 1),
                 ("closest", 1),
                 ("insertAdjacentHTML", 2),
