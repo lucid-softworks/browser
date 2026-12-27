@@ -5,6 +5,19 @@ mod text;
 
 pub(super) fn install(ctx: &mut Ctx, doc: &Value) -> Js<()> {
     hidden(ctx, doc, "__paragraphSeparator", Value::str("div"))?;
+    hidden(ctx, doc, "__styleWithCSS", Bool(false))?;
+    methods(
+        ctx,
+        doc,
+        &[
+            ("queryCommandSupported", 1),
+            ("queryCommandEnabled", 1),
+            ("queryCommandState", 1),
+            ("queryCommandValue", 1),
+            ("queryCommandIndeterm", 1),
+        ],
+        query,
+    )?;
     methods(ctx, doc, &[("execCommand", 1)], command)
 }
 
@@ -31,6 +44,12 @@ fn command(ctx: &mut Ctx, doc: Value, _: &str, args: &[Value]) -> Js {
             hidden(ctx, &range, "__typingItalic", Bool(toggle))?;
             true
         }
+        "stylewithcss" => {
+            let enabled = !ctx.coerce_string(value)?.eq_ignore_ascii_case("false");
+            ctx.member_set(&doc, "__styleWithCSS", Bool(enabled))?;
+            true
+        }
+        "removeformat" => format::remove(ctx)?,
         "insertparagraph" | "insertlinebreak" => {
             insert(ctx, None, "\n", name == "insertlinebreak")?
         }
@@ -40,6 +59,57 @@ fn command(ctx: &mut Ctx, doc: Value, _: &str, args: &[Value]) -> Js {
         }
         _ => false,
     }))
+}
+
+mod format;
+
+fn query(ctx: &mut Ctx, doc: Value, op: &str, args: &[Value]) -> Js {
+    let name = ctx.coerce_string(arg(args, 0))?.to_ascii_lowercase();
+    let supported = matches!(name.as_str(), "stylewithcss" | "removeformat");
+    Ok(match op {
+        "queryCommandSupported" => Bool(supported),
+        "queryCommandEnabled" => {
+            Bool(supported && (name == "stylewithcss" || active_range(ctx)?.is_some()))
+        }
+        "queryCommandValue" => Value::str(""),
+        "queryCommandState" if name == "stylewithcss" => ctx.member_get(&doc, "__styleWithCSS")?,
+        _ => Bool(false),
+    })
+}
+
+fn rich_host(ctx: &mut Ctx, mut node: Value) -> Js {
+    while node.boolean_value(ctx) {
+        if number(ctx, &node, "nodeType")? == 1. && activation::has(ctx, &node, "contenteditable") {
+            if let Value::Str(mode) = attr(ctx, &node, "contenteditable")? {
+                if mode.is_empty() || mode.eq_ignore_ascii_case("true") {
+                    return Ok(node);
+                }
+                if mode.eq_ignore_ascii_case("false") || mode.eq_ignore_ascii_case("plaintext-only")
+                {
+                    break;
+                }
+            }
+        }
+        node = ctx.member_get(&node, "parentElement")?;
+    }
+    Ok(Null)
+}
+
+/// Both endpoints must belong to the same rich-text editing host.
+fn active_range(ctx: &mut Ctx) -> Js<Option<(Value, Value, Value)>> {
+    let sel = call(ctx, "getSelection", &[])?;
+    if !flag(ctx, &sel, "rangeCount")? {
+        return Ok(None);
+    }
+    let range = invoke(ctx, &sel, "getRangeAt", &[Num(0.)])?;
+    let start = ctx.member_get(&range, "startContainer")?;
+    let end = ctx.member_get(&range, "endContainer")?;
+    let host = rich_host(ctx, start)?;
+    let other = rich_host(ctx, end)?;
+    Ok(
+        (host.boolean_value(ctx) && ctx.values_strict_equal(&host, &other))
+            .then_some((sel, range, host)),
+    )
 }
 
 fn create(ctx: &mut Ctx, tag: &str) -> Js {
