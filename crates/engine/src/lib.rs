@@ -3209,6 +3209,45 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_rule_splits_the_host_and_replaces_a_range() {
+        let doc = html::parse(
+            r#"<body><div contenteditable>foobar</div><script>
+        const host=document.querySelector('div'),sel=getSelection();
+        const cmd='insertHorizontalRule';
+        function insert(){
+            console.log(document.execCommand(cmd),host.innerHTML,sel.anchorNode===host,sel.anchorOffset,sel.isCollapsed);
+        }
+        sel.collapse(host.firstChild,3);
+        console.log(document.queryCommandSupported(cmd),document.queryCommandEnabled(cmd));
+        insert();
+        host.textContent='abcdef';
+        sel.setBaseAndExtent(host.firstChild,2,host.firstChild,4);
+        insert();
+        host.innerHTML='<b>abcd</b>';
+        sel.collapse(host.firstChild.firstChild,2);
+        insert();
+        host.innerHTML='foox<span contenteditable="false">keep</span>ybar';
+        sel.setBaseAndExtent(host.firstChild,3,host.lastChild,1);
+        insert();
+        sel.collapse(document.body,0);
+        console.log(document.execCommand(cmd));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true",
+                "true foo<hr>bar true 2 true",
+                "true ab<hr>ef true 2 true",
+                "true <b>ab</b><hr><b>cd</b> true 2 true",
+                r#"true foo<hr><span contenteditable="false">keep</span>bar true 2 true"#,
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn text_edits_follow_the_caret_and_replace_selected_ranges() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><textarea id="area"></textarea>
