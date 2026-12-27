@@ -213,11 +213,8 @@ pub(crate) fn alpha_str(a: u8) -> String {
         let scale = 10f32.powi(places as i32);
         let d = (a as f32 / 255.0 * scale).round() / scale;
         if (d * 255.0).round() as u8 == a {
-            let mut s = format!("{:.*}", places as usize, d);
-            while s.ends_with('0') {
-                s.pop();
-            }
-            return s;
+            // Display uses the shortest decimal and leaves no trailing point for zero.
+            return d.to_string();
         }
     }
     format!("{}", a as f32 / 255.0)
