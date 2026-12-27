@@ -741,7 +741,7 @@ pub(crate) fn layout_block_children(
     height
 }
 
-/// Split a laid-out grid or row flex subtree at a column boundary. Descendant
+/// Split a laid-out block subtree at a column boundary. Descendant
 /// coordinates are still in the original flow here, so an item that spans
 /// several columns keeps its alignment, line gap and already-consumed height.
 /// Move whole boxes where possible. Only crossing boxes need a continuation.
@@ -786,8 +786,49 @@ fn split_at_column(b: &mut LayoutBox, end: f32) -> Option<LayoutBox> {
     Some(next)
 }
 
+/// Close the auto-height column set between two spanners. Items were
+/// measured at column width in one continuous flow. Balance that flow
+/// before positioning the next full-width spanner or fragmenting the
+/// enclosing multicolumn box.
+fn balance_column_set(
+    children: &mut Vec<LayoutBox>,
+    start: usize,
+    top: f32,
+    bottom: f32,
+    count: usize,
+    stride: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    let height = (bottom - top) / count as f32;
+    if height <= 0. || count <= 1 || count > 1024 {
+        return bottom;
+    }
+    for mut child in children.split_off(start) {
+        if is_out_of_flow(&child, styles) {
+            children.push(child);
+            continue;
+        }
+        let mut col =
+            (((child.dimensions.border_box().y - top) / height).floor() as usize).min(count - 1);
+        loop {
+            let end = top + (col + 1) as f32 * height;
+            let next = if col + 1 < count {
+                split_at_column(&mut child, end)
+            } else {
+                None
+            };
+            translate_layout_subtree(&mut child, col as f32 * stride, -(col as f32) * height);
+            children.push(child);
+            let Some(rest) = next else { break };
+            child = rest;
+            col += 1;
+        }
+    }
+    top + height
+}
+
 /// Place in-flow blocks in columns. Definite-height columns fragment
-/// grids and wrapped row flex containers, in addition to honoring explicit breaks.
+/// grids, wrapped flex rows and nested multicolumn containers.
 pub(crate) fn layout_multicol(
     boxx: &mut LayoutBox,
     ctx: Ctx,
@@ -803,6 +844,22 @@ pub(crate) fn layout_multicol(
     let mut col_top = content.y; // top of the current column row (resets after a column-spanning box)
     let mut col = 0usize;
     let mut prev_break_after = false;
+    let mut set_start = 0;
+    let balance = cs.height.is_none()
+        && content.height == 0.
+        && boxx.children.iter().any(|child| {
+            style_of(child, styles).is_some_and(|cs| cs.column_span_all)
+                && !is_out_of_flow(child, styles)
+        });
+    let close_set = |children: &mut Vec<LayoutBox>, start, top, col, columns: &[f32]| {
+        let bottom = columns.iter().copied().fold(top, f32::max);
+        // Explicit column breaks already determined the set's height.
+        if balance && col == 0 {
+            balance_column_set(children, start, top, bottom, n, col_width + gap, styles)
+        } else {
+            bottom
+        }
+    };
     for mut child in std::mem::take(&mut boxx.children) {
         if is_out_of_flow(&child, styles) {
             boxx.children.push(child);
@@ -811,7 +868,7 @@ pub(crate) fn layout_multicol(
         let ccs = style_of(&child, styles).cloned().unwrap_or_default();
         if ccs.column_span_all {
             // Full-width box below the current column row; content after it begins a fresh row.
-            let row_bottom = col_y.iter().cloned().fold(col_top, f32::max);
+            let row_bottom = close_set(&mut boxx.children, set_start, col_top, col, &col_y);
             let containing = Rect {
                 x: content.x,
                 y: row_bottom,
@@ -824,6 +881,7 @@ pub(crate) fn layout_multicol(
             col_top = span_bottom;
             col = 0;
             boxx.children.push(child);
+            set_start = boxx.children.len();
             prev_break_after = false;
             continue;
         }
@@ -836,7 +894,7 @@ pub(crate) fn layout_multicol(
             );
         let fragment_rows = content.height > 0.
             && end > col_top
-            && (wrapped_rows || ccs.display == style::Display::Grid);
+            && (wrapped_rows || ccs.display == style::Display::Grid || ccs.column_count.is_some());
         if prev_break_after
             || (ccs.break_before_column && col_y[col] > col_top)
             || (fragment_rows && col_y[col] >= end)
@@ -873,8 +931,9 @@ pub(crate) fn layout_multicol(
         boxx.children.push(child);
         prev_break_after = ccs.break_after_column;
     }
+    let bottom = close_set(&mut boxx.children, set_start, col_top, col, &col_y);
     resolve_out_of_flow(boxx, ctx, styles, measurer);
-    (col_y.iter().cloned().fold(content.y, f32::max) - content.y).max(0.0)
+    (bottom - content.y).max(0.)
 }
 
 /// Whether an in-flow child is inline-level — so it flows beside floats (within the float band)
