@@ -1724,7 +1724,7 @@ pub(crate) fn prim_start_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut Nativ
     rv.set(Value::Num(id as f64));
 }
 
-/// `__wsConnect(url) -> id (number)`
+/// `__wsConnect(url, protocols) -> id (number)`
 ///
 /// Backs `new WebSocket(url)`. Allocates a socket id, then asks the host `ws_connector` to spawn a
 /// background socket thread (which runs `net::ws_run`). On success the per-socket outgoing sender is
@@ -1751,7 +1751,9 @@ pub(crate) fn prim_ws_connect(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     let state = host_state(scope);
     let id = state.next_ws_id.fetch_add(1, Ordering::Relaxed);
     let evt_tx = state.ws_evt_tx.clone();
-    match (state.ws_connector)(resolved, id, evt_tx) {
+    let protocols = arg_str(scope, &args, 1);
+    state.ws_connecting.borrow_mut().insert(id);
+    match (state.ws_connector)(resolved, protocols, id, evt_tx) {
         Ok(out_tx) => {
             state.ws_senders.borrow_mut().insert(id, out_tx);
         }

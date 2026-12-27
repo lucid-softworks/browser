@@ -45,10 +45,11 @@ type WsEvent = (u64, u8, String);
 type WsOut = (u8, String);
 
 /// Host WebSocket connector (built by the engine, mirroring `request_fetcher`): given
-/// `(url, id, ws_evt_tx)` it spawns the socket thread and returns the per-socket outgoing sender,
+/// `(url, protocols, id, ws_evt_tx)` it spawns the socket thread and returns the per-socket outgoing sender,
 /// or `Err` if the thread couldn't start. Crosses the crate boundary with PRIMITIVE tuples only.
-type WsConnector =
-    Arc<dyn Fn(String, u64, Sender<WsEvent>) -> Result<Sender<WsOut>, String> + Send + Sync>;
+type WsConnector = Arc<
+    dyn Fn(String, String, u64, Sender<WsEvent>) -> Result<Sender<WsOut>, String> + Send + Sync,
+>;
 
 /// A JS execution result: the value rendered as a string (if any) plus any console output
 /// captured during execution.
@@ -138,6 +139,7 @@ struct HostState {
     ws_evt_tx: Sender<WsEvent>,
     /// Per-socket outgoing senders, keyed by socket id. `__wsSend`/`__wsClose` look up the id here;
     /// a close (kind 3) event removes the entry. The socket thread closes when its receiver drops.
+    ws_connecting: RefCell<std::collections::HashSet<u64>>,
     ws_senders: RefCell<HashMap<u64, Sender<WsOut>>>,
     /// Monotonic id source for WebSocket connections (handed to JS so it can correlate events).
     next_ws_id: AtomicU64,
@@ -216,6 +218,12 @@ struct HostState {
 }
 
 impl HostState {
+    // Keep virtual timers from racing ahead of a handshake. An open socket
+    // may live indefinitely and must not hold the load drain open.
+    fn waiting_on_network(&self) -> bool {
+        self.in_flight.get() != 0 || !self.ws_connecting.borrow().is_empty()
+    }
+
     fn author_sheets(&self, doc: &dom::Document) -> Rc<[css::Stylesheet]> {
         collect_author_sheets(
             doc,
@@ -243,7 +251,7 @@ impl HostState {
             Rc::new(|_| None),
             Arc::new(|_, _, _, _| None),
             tx,
-            Arc::new(|_, _, _| Err("no WebSocket connector".to_string())),
+            Arc::new(|_, _, _, _| Err("no WebSocket connector".to_string())),
             ws_tx,
             Arc::new(move |_| fb_get.lock().map(|g| g.clone()).unwrap_or_default()),
             Arc::new(move |_, v| {
@@ -294,6 +302,7 @@ impl HostState {
             in_flight: Cell::new(0),
             ws_connector,
             ws_evt_tx,
+            ws_connecting: RefCell::default(),
             ws_senders: RefCell::new(HashMap::new()),
             next_ws_id: AtomicU64::new(1),
             mutations: RefCell::new(Vec::new()),
@@ -8764,7 +8773,7 @@ mod tests {
 
     /// A WebSocket connector that always errs (default for tests not exercising `WebSocket`).
     fn no_ws() -> WsConnector {
-        Arc::new(|_url, _id, _evt| Err("no WebSocket connector".to_string()))
+        Arc::new(|_url, _protocols, _id, _evt| Err("no WebSocket connector".to_string()))
     }
 
     fn noop_cookie_get() -> Arc<dyn Fn(&str) -> String + Send + Sync> {

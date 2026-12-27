@@ -100,7 +100,7 @@ fn serialize(pairs: &Pairs) -> String {
     out
 }
 
-fn iterable(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
+pub(crate) fn iterable(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
     if obj.as_obj().is_none() {
         return Ok(None);
     }
@@ -114,7 +114,7 @@ fn iterable(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
     }
     ctx.invoke(f, obj.clone(), &[]).map(Some)
 }
-fn next(ctx: &mut Ctx, it: &Value) -> Js<Option<Value>> {
+pub(crate) fn next(ctx: &mut Ctx, it: &Value) -> Js<Option<Value>> {
     let f = ctx.member_get(it, "next")?;
     let step = ctx.invoke(f, it.clone(), &[])?;
     if step.as_obj().is_none() {

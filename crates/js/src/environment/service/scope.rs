@@ -32,7 +32,8 @@ fn import(ctx: &mut Ctx, scope: Value, args: &[Value]) -> Js {
     Ok(Undefined)
 }
 pub(super) fn run(ctx: &mut Ctx, reg: &Value, sw: &Value, source: &Value) -> Js {
-    let scope = Realm::new(ctx)?.global;
+    let realm = Realm::new(ctx)?;
+    let scope = realm.global.clone();
     let g = ctx.global_this();
     let children = ctx
         .realm_resource_for_host::<Scopes>(&g)
@@ -57,7 +58,7 @@ pub(super) fn run(ctx: &mut Ctx, reg: &Value, sw: &Value, source: &Value) -> Js 
     let proto = ctx.member_get(&ctor, "prototype")?;
     collections::reflect(ctx, "setPrototypeOf", &[scope.clone(), proto])?;
     events::handlers::target(ctx, &scope)?;
-    for name in "ServiceWorkerGlobalScope ServiceWorker ServiceWorkerRegistration Clients Client WindowClient EventTarget Event CustomEvent MessageEvent ExtendableMessageEvent ExtendableEvent FetchEvent CookieChangeEvent CookieStore Request Response Headers File Blob FormData URL URLSearchParams caches MessageChannel MessagePort DOMException TextEncoder TextDecoder ReadableStream WritableStream TransformStream AbortController AbortSignal structuredClone setTimeout clearTimeout setInterval clearInterval queueMicrotask console btoa atob crypto performance".split_whitespace(){
+    for name in "ServiceWorkerGlobalScope ServiceWorker ServiceWorkerRegistration Clients Client WindowClient EventTarget Event CustomEvent MessageEvent ExtendableMessageEvent ExtendableEvent FetchEvent CookieChangeEvent CookieStore Request Response Headers File Blob FormData URL URLSearchParams caches MessageChannel MessagePort DOMException TextEncoder TextDecoder WebSocketError ReadableStream WritableStream TransformStream AbortController AbortSignal structuredClone setTimeout clearTimeout setInterval clearInterval queueMicrotask console btoa atob crypto performance".split_whitespace(){
         let value=global(ctx,name)?;
         hidden(ctx,&scope,name,value)?;
     }
@@ -104,6 +105,7 @@ pub(super) fn run(ctx: &mut Ctx, reg: &Value, sw: &Value, source: &Value) -> Js 
         Rc::new(|ctx, _, args| network::fetch_request(ctx, args, false)),
     );
     hidden(ctx, &scope, "fetch", fetch)?;
+    socket::install_service_worker(ctx, &realm)?;
     evaluate(ctx, &scope, source)
 }
 pub(crate) fn intercept(ctx: &mut Ctx, url: &str, opts: &Value) -> Js<Option<Value>> {

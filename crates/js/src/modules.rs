@@ -144,7 +144,7 @@ pub fn run_modules(
         url,
         fetcher,
         request_fetcher,
-        Arc::new(|_, _, _| Err("no WebSocket connector".to_string())),
+        Arc::new(|_, _, _, _| Err("no WebSocket connector".to_string())),
         cookie_getter,
         cookie_setter,
         None,

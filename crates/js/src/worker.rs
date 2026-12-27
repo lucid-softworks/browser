@@ -469,13 +469,13 @@ fn realm_is_active(scope: &mut Ctx, realm: &Realm) -> bool {
     })
 }
 
-pub(crate) fn has_pending_fetches(scope: &mut Ctx) -> bool {
+pub(crate) fn has_pending_network(scope: &mut Ctx) -> bool {
     with_workers(scope, |registry, ctx| {
         registry.borrow().realms.iter().any(|worker| {
             worker.alive
                 && ctx
                     .realm_resource_for_host::<HostState>(&worker.context.global)
-                    .is_some_and(|state| state.in_flight.get() != 0)
+                    .is_some_and(|state| state.waiting_on_network())
         })
     })
 }
