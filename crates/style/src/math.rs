@@ -358,6 +358,35 @@ fn fmt(n: f64) -> String {
         v.to_string()
     }
 }
+/// A DOMMatrix has no element, container or viewport against which to
+/// resolve relative units. Retain the CSS type until the caller knows
+/// which dimension a transform argument requires.
+#[derive(Clone, Copy)]
+pub enum TransformValue {
+    Number(f64),
+    Pixels(f64),
+    Radians(f64),
+}
+pub fn transform_value(input: &str) -> Option<TransformValue> {
+    if input.contains('%') {
+        return None;
+    }
+    let unavailable = f64::NAN;
+    let metrics = Metrics {
+        fs: unavailable,
+        ch: None,
+        rfs: unavailable,
+        vw: unavailable,
+        vh: unavailable,
+    };
+    match parse(input, metrics)? {
+        Quantity::Scalar(n) if n.is_finite() => Some(TransformValue::Number(n)),
+        Quantity::Angle(n) if n.is_finite() => Some(TransformValue::Radians(n)),
+        Quantity::Length(n, 0.) if n.is_finite() => Some(TransformValue::Pixels(n)),
+        _ => None,
+    }
+}
+
 pub fn valid(s: &str) -> bool {
     matches!(
         parse(s, Metrics::default()),
