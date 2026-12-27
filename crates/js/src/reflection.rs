@@ -137,7 +137,7 @@ pub(super) fn root(ctx: &Ctx, key: &str) -> Value {
 }
 
 fn resolve(ctx: &mut Ctx, input: &str) -> Js<Option<wurl::Url>> {
-    let page = ctx.member_get(&ctx.global_this(), "__pageURL")?;
+    let page = host_get(ctx, "__pageURL");
     let page = page.to_rust_string_lossy(ctx);
     let state = host_state(ctx);
     let doc = state.doc.borrow();
@@ -403,7 +403,7 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
     style_query::set_dom_attribute(&state, id, attr.into(), value);
     if matches!(kind, FrameUrl | FrameDoc) {
         let global = ctx.global_this();
-        let load = ctx.member_get(&global, "__loadFrameEl")?;
+        let load = host_get(ctx, "__loadFrameEl");
         if load.is_callable() {
             if matches!(kind, FrameUrl) {
                 ctx.member_set(&obj, "__frameLoadedKey", Undefined)?;

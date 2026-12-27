@@ -4,7 +4,7 @@ use super::*;
 
 fn synthetic(ctx: &mut Ctx, args: &[Value], bubbles: bool) -> Js {
     let g = ctx.global_this();
-    let wrap = ctx.member_get(&g, "__nodeFor")?;
+    let wrap = host_get(ctx, "__nodeFor");
     let mut node = ctx.invoke(wrap, Undefined, std::slice::from_ref(arg(args, 0)))?;
     if node.as_obj().is_none() {
         return Ok(Bool(true));
@@ -18,7 +18,7 @@ fn synthetic(ctx: &mut Ctx, args: &[Value], bubbles: bool) -> Js {
             "mousedown" | "pointerdown" | "click" | "keydown" | "touchstart" | "touchend"
         )
     {
-        let now = ctx.member_get(&g, "__loopNow")?;
+        let now = host_get(ctx, "__loopNow");
         let time = ctx.invoke(now, Undefined, &[])?;
         ctx.set_realm_value_for_host(&g, "browser.activationStamp", time);
     }
@@ -41,7 +41,7 @@ fn synthetic(ctx: &mut Ctx, args: &[Value], bubbles: bool) -> Js {
         && bubbles
         && matches!(ctx.member_get(&node,"__localName")?,Value::Str(s) if &*s=="svg")
     {
-        let hit = ctx.member_get(&g, "__svgHitTest")?;
+        let hit = host_get(ctx, "__svgHitTest");
         let x = field(ctx, props, "clientX")?;
         if hit.is_callable() && x.as_num_opt().is_some() {
             let y = field(ctx, props, "clientY")?;
@@ -123,7 +123,6 @@ fn synthetic(ctx: &mut Ctx, args: &[Value], bubbles: bool) -> Js {
     dispatch::dispatch(ctx, &node, &event)
 }
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
-    let g = ctx.global_this();
     for (name, bubbles) in [
         ("__dispatchSyntheticEvent", true),
         ("__dispatchSyntheticEventNonBubbling", false),
@@ -133,7 +132,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             3,
             Rc::new(move |ctx, _, args| synthetic(ctx, args, bubbles)),
         );
-        wrappers::hidden(ctx, &g, name, f)?;
+        set_host_value(ctx, name, f)?;
     }
     Ok(())
 }

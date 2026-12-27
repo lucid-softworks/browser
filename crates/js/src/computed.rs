@@ -192,7 +192,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ("computed.names", &g, "__computedStyleNames"),
         ("computed.prop", &g, "__computedStyleProp"),
     ] {
-        let value = ctx.member_get(obj, prop)?;
+        let value = if prop.starts_with("__") {
+            host_get(ctx, prop)
+        } else {
+            ctx.member_get(obj, prop)?
+        };
         ctx.set_realm_value_for_host(&g, key, value);
     }
     ctx.set_realm_value_for_host(&g, "computed.map", map);

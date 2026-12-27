@@ -533,7 +533,11 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         ("svg.setAttr", "__setAttr"),
         ("svg.parseInt", "parseInt"),
     ] {
-        let value = ctx.member_get(&global, name)?;
+        let value = if name.starts_with("__") {
+            host_get(ctx, name)
+        } else {
+            ctx.member_get(&global, name)?
+        };
         ctx.set_realm_value_for_host(&global, key, value);
     }
     graphics::install(ctx)?;

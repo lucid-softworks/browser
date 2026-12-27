@@ -304,7 +304,7 @@ pub(crate) fn padding_edge(ctx: &mut Ctx, el: &Value, vertical: bool) -> Js<f64>
 }
 /// Read the first client rectangle without invoking a page-provided method.
 pub(crate) fn webdriver_first_rect(ctx: &mut Ctx, handle: usize) -> Js<Option<layout::Rect>> {
-    let handles = global(ctx, "__wd_elements")?;
+    let handles = ctx.member_get(&ctx.global_this(), "__wd_elements")?;
     let element = ctx.member_get(&handles, &handle.to_string())?;
     if element.as_obj().is_none() {
         return Ok(None);
@@ -362,7 +362,7 @@ pub(crate) fn install(ctx: &mut Ctx, proto: &Value) -> Js<()> {
         }
     }
     let f = ctx.new_native_fn("__scrollElements", 2, Rc::new(wheel));
-    hidden(ctx, &g, "__scrollElements", f)?;
+    set_host_value(ctx, "__scrollElements", f)?;
     let f = ctx.new_native_fn("__elementScrollOffsets", 0, Rc::new(offsets));
-    hidden(ctx, &g, "__elementScrollOffsets", f)
+    set_host_value(ctx, "__elementScrollOffsets", f)
 }

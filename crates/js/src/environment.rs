@@ -61,6 +61,11 @@ fn arg(args: &[Value], i: usize) -> &Value {
     args.get(i).unwrap_or(&Undefined)
 }
 pub(crate) fn global(ctx: &mut Ctx, name: &str) -> Js {
+    // Host-only primitives and state live in realm host storage; internal `__` names never
+    // resolve from the page global, so page scripts can neither read nor shadow them.
+    if name.starts_with("__") {
+        return Ok(host_get(ctx, name));
+    }
     ctx.member_get(&ctx.global_this(), name)
 }
 pub(crate) fn invoke(ctx: &mut Ctx, obj: &Value, op: &str, args: &[Value]) -> Js {
@@ -68,7 +73,12 @@ pub(crate) fn invoke(ctx: &mut Ctx, obj: &Value, op: &str, args: &[Value]) -> Js
     ctx.invoke(f, obj.clone(), args)
 }
 pub(crate) fn call(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js {
-    invoke(ctx, &ctx.global_this(), name, args)
+    let g = ctx.global_this();
+    if name.starts_with("__") {
+        let f = host_get(ctx, name);
+        return ctx.invoke(f, g, args);
+    }
+    invoke(ctx, &g, name, args)
 }
 pub(crate) fn object(ctx: &mut Ctx, fields: &[(&str, Value)]) -> Js {
     let o = Value::Obj(ctx.new_object());
@@ -128,7 +138,11 @@ fn methods(
             n,
             Rc::new(move |ctx, obj, args| run(ctx, obj, name, args)),
         );
-        ctx.member_set(obj, name, f)?;
+        if name.starts_with("__") && ctx.values_strict_equal(obj, &ctx.global_this()) {
+            set_host_value(ctx, name, f)?;
+        } else {
+            ctx.member_set(obj, name, f)?;
+        }
     }
     Ok(())
 }
