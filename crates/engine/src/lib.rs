@@ -335,6 +335,32 @@ mod tests {
     }
 
     #[test]
+    fn canvas_ink_bounds_exclude_trailing_spaces_and_follow_alignment() {
+        let face = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let mut engine = Engine::with_font(Some(face));
+        assert_eq!(engine.load_url("about:blank"), 0);
+        let result = engine.console_eval(r#"(() => {
+            const c = document.createElement('canvas').getContext('2d');
+            c.font = '21.5px sans-serif';
+            const j = c.measureText('j');
+            const spaced = c.measureText('j ');
+            c.textAlign = 'center';
+            const centered = c.measureText('j ');
+            const blank = c.measureText(' ');
+            return [j.actualBoundingBoxLeft > 0, j.width < spaced.width,
+                j.actualBoundingBoxRight === spaced.actualBoundingBoxRight,
+                Math.abs(centered.actualBoundingBoxLeft - j.actualBoundingBoxLeft - spaced.width/2) < 0.001,
+                Math.abs(centered.actualBoundingBoxRight - j.actualBoundingBoxRight + spaced.width/2) < 0.001,
+                blank.width > 0 && blank.actualBoundingBoxLeft === 0 && blank.actualBoundingBoxRight === 0
+            ].join(',');
+        })()"#);
+        assert_eq!(result, "true,true,true,true,true,true");
+    }
+
+    #[test]
     fn forced_layout_uses_the_engine_face_without_web_fonts() {
         use layout::TextMeasurer;
         let face = SystemFont::from_bytes(

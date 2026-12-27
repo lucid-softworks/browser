@@ -20,6 +20,8 @@ struct State {
     color: Rc<str>,
     font: Rc<str>,
     size: f64,
+    family: Rc<str>,
+    weight: f32,
     align: Rc<str>,
     baseline: Rc<str>,
     clip: Option<Rect>,
@@ -37,6 +39,8 @@ impl Default for State {
             color: "rgba(0,0,0,0)".into(),
             font: "10px sans-serif".into(),
             size: 10.,
+            family: "sans-serif".into(),
+            weight: 400.,
             align: "start".into(),
             baseline: "alphabetic".into(),
             clip: None,
@@ -70,19 +74,6 @@ fn values<const N: usize>(ctx: &mut Ctx, args: &[Value]) -> Js<[f64; N]> {
 }
 fn array(ctx: &mut Ctx, nums: impl IntoIterator<Item = f64>) -> Value {
     ctx.make_array(nums.into_iter().map(Num).collect())
-}
-fn font_size(s: &str) -> Option<f64> {
-    for (unit, scale) in [("px", 1.), ("pt", 1.333)] {
-        for (i, _) in s.match_indices(unit) {
-            let num = s[..i]
-                .rsplit(|c: char| !c.is_ascii_digit() && c != '.')
-                .next()?;
-            if let Ok(v) = num.parse::<f64>() {
-                return Some(v * scale);
-            }
-        }
-    }
-    None
 }
 fn get(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str) -> Js {
     if matches!(op, "fillStyle" | "strokeStyle") {
@@ -118,10 +109,12 @@ fn set(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, v: &Value) -> Js {
                 "textAlign" => s.align = text,
                 "textBaseline" => s.baseline = text,
                 _ => {
-                    if let Some(size) = font_size(&text) {
-                        s.size = size;
+                    if let Some((size, weight, family)) = style::canvas_font(&text) {
+                        s.size = size.into();
+                        s.weight = weight;
+                        s.family = family.into();
+                        s.font = text;
                     }
-                    s.font = text;
                 }
             }
         }

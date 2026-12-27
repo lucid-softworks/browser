@@ -364,9 +364,30 @@ impl LayoutBox {
     }
 }
 
+/// Horizontal advance and ink rectangle relative to the left alphabetic origin.
+/// The ink rectangle uses layout coordinates (positive y down).
+#[derive(Default)]
+pub struct TextMetrics {
+    pub width: f32,
+    pub ink: Option<Rect>,
+    pub ascent: f32,
+    pub descent: f32,
+}
+
 /// How the layout engine measures text. Implemented by the engine over its font so layout
 /// stays decoupled from font rasterization.
 pub trait TextMeasurer {
+    /// Detailed metrics, when glyph outlines are available to the measurer.
+    fn text_metrics(
+        &self,
+        _text: &str,
+        _px: f32,
+        _weight: f32,
+        _family: Option<&str>,
+    ) -> Option<TextMetrics> {
+        None
+    }
+
     /// Advance width (px) of `text` rendered at `px` size and CSS weight. `family` is the
     /// computed `font-family` list (e.g. `"Ahem"`, `"Arial, sans-serif"`); the measurer selects the
     /// first matching loaded face, falling back to the system font when `None` / unmatched.
