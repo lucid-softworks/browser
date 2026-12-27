@@ -51,6 +51,88 @@ pub(crate) fn frame_for_input(
     })
 }
 
+/// Frame selection is relative to the active WebDriver browsing context.
+pub enum WebDriverFrame {
+    Index(u16),
+    /// An unrecognized wire ID still needs its browsing context checked first.
+    Element(Option<usize>),
+}
+
+#[derive(Debug)]
+pub enum WebDriverFrameError {
+    NoSuchWindow,
+    NoSuchFrame,
+    NoSuchElement,
+    StaleElement,
+}
+
+pub(crate) fn in_frame<T: 'static>(
+    ctx: &mut Ctx,
+    frame: Option<u64>,
+    f: impl FnOnce(&mut Ctx) -> T + 'static,
+) -> Option<T> {
+    let Some(generation) = frame else {
+        return Some(f(ctx));
+    };
+    let (realm, host) = frame_for_input(ctx, generation)?;
+    with_realm(ctx, &realm, move |ctx| {
+        let _host = host.enter();
+        f(ctx)
+    })
+    .ok()
+}
+
+pub(crate) fn webdriver_child(
+    ctx: &mut Ctx,
+    target: WebDriverFrame,
+) -> Result<u64, WebDriverFrameError> {
+    use WebDriverFrameError::*;
+    let state = host_state(ctx);
+    let id = match target {
+        WebDriverFrame::Index(i) => {
+            let doc = state.doc.borrow();
+            *crate::query_within(&doc, doc.root(), "iframe, frame")
+                .get(usize::from(i))
+                .ok_or(NoSuchFrame)?
+        }
+        WebDriverFrame::Element(handle) => {
+            let handle = handle.ok_or(NoSuchElement)?;
+            let handles = ctx
+                .member_get(&ctx.global_this(), "__wd_elements")
+                .map_err(|_| NoSuchElement)?;
+            let el = ctx
+                .member_get(&handles, &handle.to_string())
+                .map_err(|_| NoSuchElement)?;
+            let raw = ctx.member_get(&el, "__node").map_err(|_| NoSuchElement)?;
+            let id = crate::wrappers::node_id(ctx, &raw).ok_or(NoSuchElement)?;
+            let doc = state.doc.borrow();
+            let mut ancestor = id;
+            while ancestor != doc.root() {
+                ancestor = doc.get(ancestor).parent.ok_or(StaleElement)?;
+            }
+            if !matches!(&doc.get(id).data, dom::NodeData::Element(e) if matches!(e.tag.as_str(), "iframe"|"frame"))
+            {
+                return Err(NoSuchFrame);
+            }
+            id
+        }
+    };
+    let parent = ctx.object_addr(&ctx.global_this());
+    with_frames(ctx, |registry, ctx| {
+        registry
+            .borrow()
+            .iter()
+            .find(|f| {
+                f.alive
+                    && !f.is_aux
+                    && f.node_id as usize == id.0
+                    && ctx.object_addr(&f.parent.global) == parent
+            })
+            .map(|f| f.generation)
+    })
+    .ok_or(NoSuchFrame)
+}
+
 pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
     for update in updates {
         let realm = with_frames(scope, |r, _| {
@@ -659,6 +741,7 @@ fn build_browsing_context(
     };
     let nav_type = nav_type.to_string();
     let frame_host = child_host.clone();
+    let parent_window = (same_origin_parent && !is_aux).then(|| parent.global.clone());
     let initialized = with_realm(scope, &ctx_global, move |ctx| {
         let _host = child_host.enter();
         let global = ctx.global_this();
@@ -688,7 +771,10 @@ fn build_browsing_context(
         if crate::messaging::install(
             ctx,
             node_id,
-            crate::messaging::Endpoint::Frame { auxiliary: is_aux },
+            crate::messaging::Endpoint::Frame {
+                auxiliary: is_aux,
+                same_origin_parent: parent_window,
+            },
         )
         .is_err()
         {

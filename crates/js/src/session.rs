@@ -120,7 +120,13 @@ pub(crate) enum SessionCmd {
     FrameSnapshots {
         reply: std::sync::mpsc::Sender<Vec<crate::FrameSnapshot>>,
     },
+    WebDriverFrame {
+        parent: Option<u64>,
+        target: WebDriverFrame,
+        reply: std::sync::mpsc::Sender<Result<u64, WebDriverFrameError>>,
+    },
     WebDriverFirstRect {
+        frame: Option<u64>,
         handle: usize,
         reply: std::sync::mpsc::Sender<Option<layout::Rect>>,
     },
@@ -671,11 +677,62 @@ impl Session {
         (out.value.as_deref() == Some("true"), doc, console)
     }
 
-    /// Resolve a WebDriver handle on the runtime thread. Geometry is viewport-relative in CSS pixels.
-    pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
+    pub fn webdriver_frame(
+        &self,
+        parent: Option<u64>,
+        target: WebDriverFrame,
+    ) -> Result<u64, WebDriverFrameError> {
         let (reply, rx) = std::sync::mpsc::channel();
         self.tx
-            .send(SessionCmd::WebDriverFirstRect { handle, reply })
+            .send(SessionCmd::WebDriverFrame {
+                parent,
+                target,
+                reply,
+            })
+            .map_err(|_| WebDriverFrameError::NoSuchWindow)?;
+        rx.recv_timeout(execution_budget())
+            .unwrap_or(Err(WebDriverFrameError::NoSuchWindow))
+    }
+
+    /// Keep the top-level snapshot while running the command inside the selected realm.
+    pub fn webdriver_frame_eval(
+        &self,
+        frame: u64,
+        source: &str,
+    ) -> Option<(String, dom::Document, Vec<String>)> {
+        let source = source.to_owned();
+        let (out, doc, console) = self.run(move |ctx| {
+            iframe::in_frame(ctx, Some(frame), move |ctx| {
+                let value = eval_value(ctx, &source)?;
+                Ok(if value.is_undefined() {
+                    Value::str("undefined")
+                } else {
+                    value
+                })
+            })
+            .unwrap_or(Ok(Value::Undefined))
+        });
+        let display = if let Some(err) = out.error {
+            format!("Uncaught {err}")
+        } else {
+            out.value?
+        };
+        Some((display, doc, console))
+    }
+
+    /// Resolve a WebDriver handle on the runtime thread. Geometry is viewport-relative in CSS pixels.
+    pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
+        self.webdriver_rect_in(None, handle)
+    }
+
+    pub fn webdriver_rect_in(&self, frame: Option<u64>, handle: usize) -> Option<layout::Rect> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(SessionCmd::WebDriverFirstRect {
+                frame,
+                handle,
+                reply,
+            })
             .ok()?;
         rx.recv_timeout(execution_budget()).ok().flatten()
     }
@@ -1228,9 +1285,27 @@ pub(crate) fn session_thread_main(
             SessionCmd::FrameSnapshots { reply } => {
                 let _ = reply.send(crate::iframe::snapshot_frames(engine.ctx()));
             }
-            SessionCmd::WebDriverFirstRect { handle, reply } => {
-                let rect = environment::scroll::webdriver_first_rect(engine.ctx(), handle);
-                let _ = reply.send(rect.ok().flatten());
+            SessionCmd::WebDriverFrame {
+                parent,
+                target,
+                reply,
+            } => {
+                let result = iframe::in_frame(engine.ctx(), parent, move |ctx| {
+                    iframe::webdriver_child(ctx, target)
+                });
+                let _ = reply.send(result.unwrap_or(Err(WebDriverFrameError::NoSuchWindow)));
+            }
+            SessionCmd::WebDriverFirstRect {
+                frame,
+                handle,
+                reply,
+            } => {
+                let rect = iframe::in_frame(engine.ctx(), frame, move |ctx| {
+                    environment::scroll::webdriver_first_rect(ctx, handle)
+                        .ok()
+                        .flatten()
+                });
+                let _ = reply.send(rect.flatten());
             }
             SessionCmd::Inspect { operation, reply } => {
                 let scope = engine.ctx();
