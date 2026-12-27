@@ -205,6 +205,8 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
         if scroll != 0. {
             let paths = layout::viewport_fixed_paths(&root, styles);
             layout::offset_fixed_boxes(&mut root, &paths, scroll);
+            let mut sticky = layout::viewport_sticky_paths(&root, styles, vh as f32, 1.);
+            layout::offset_sticky_boxes(&mut root, &mut sticky, styles, scroll);
         }
         *state.hit_regions.borrow_mut() = layout::HitRegions::from_layout(&root, 1.0);
         let mut rects = state.layout_rects.borrow_mut();
