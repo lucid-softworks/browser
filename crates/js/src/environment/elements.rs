@@ -73,12 +73,7 @@ fn style_map(ctx: &mut Ctx, el: &Value) -> Js {
             if op == "has" {
                 return Ok(Bool(v.boolean_value(ctx)));
             }
-            let to_string = ctx.new_native_fn(
-                "toString",
-                0,
-                Rc::new(|ctx, obj, _| ctx.member_get(&obj, "value")),
-            );
-            object(ctx, &[("value", v), ("toString", to_string)])
+            cssom::style_map::reify(ctx, &v)
         },
     )?;
     Ok(map)
