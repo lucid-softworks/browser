@@ -8703,6 +8703,81 @@ mod tests {
     }
 
     #[test]
+    fn cors_preflight_settles_once_before_load_timeouts() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let fetcher: crate::RequestFetcher = Arc::new(move |method, url, _, raw| {
+            let path = url.rsplit('/').next().unwrap();
+            let headers: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let requested = headers["Access-Control-Request-Method"]
+                .as_str()
+                .unwrap_or_default();
+            let accept = headers["Accept"].as_str().unwrap_or_default();
+            seen.lock()
+                .unwrap()
+                .push(format!("{path}:{method}:{requested}:{accept}"));
+            if method == "OPTIONS" {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if path == "network" {
+                    return None;
+                }
+                let status = if path == "redirect" { 307 } else { 200 };
+                let allow = if path == "denied" { "PATCH" } else { "patch" };
+                return Some(
+                    serde_json::json!({
+                        "status": status, "headers": [
+                            ["Access-Control-Allow-Origin", "*"],
+                            ["Access-Control-Allow-Methods", allow],
+                            ["Access-Control-Max-Age", "0"],
+                            ["Location", "https://other.test/moved"]
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            Some(r#"{"status":200,"headers":[["Access-Control-Allow-Origin","*"]]}"#.into())
+        });
+        let (session, _, out) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                var events = [];
+                const timer = setTimeout(() => events.push('timeout'), 2000);
+                Promise.all(['ok', 'denied', 'redirect', 'network'].map(path =>
+                    fetch(new Request('https://other.test/' + path, {method:'patch'}))
+                        .then(r => r.status, e => e.name)
+                )).then(results => { clearTimeout(timer); events.push(...results); });
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            no_fetch(),
+            fetcher,
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            session.repl_eval("events.join('|')").0,
+            "200|TypeError|TypeError|TypeError"
+        );
+        let mut requests = calls.lock().unwrap().clone();
+        requests.sort();
+        assert_eq!(
+            requests,
+            [
+                "denied:OPTIONS:patch:*/*",
+                "network:OPTIONS:patch:*/*",
+                "ok:OPTIONS:patch:*/*",
+                "ok:patch::",
+                "redirect:OPTIONS:patch:*/*"
+            ]
+        );
+    }
+
+    #[test]
     fn async_fetch_resolves_during_init_drain() {
         // The async fetch() must complete during Session::new's init drain even though the host
         // request takes time: the request runs on a background thread and the drain keeps looping

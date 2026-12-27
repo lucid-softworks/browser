@@ -45,6 +45,7 @@ struct Clock {
     tasks: Vec<Task>,
     free: Vec<usize>,
     virtual_ms: f64,
+    network_wait: Option<std::time::Instant>,
     real_start: Option<f64>,
     frame_deadline: Option<f64>,
     frame_time: Option<f64>,
@@ -89,7 +90,7 @@ impl Clock {
                     }
             })
             .min_by(|(_, a), (_, b)| a.when.total_cmp(&b.when).then(a.id.cmp(&b.id)))?;
-        if self.real_start.is_some() {
+        if self.real_start.is_some() || self.network_wait.is_some() {
             if task.when > now {
                 return None;
             }
@@ -216,6 +217,17 @@ fn run(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     };
     if queue.borrow().tasks.is_empty() {
         return Ok(Value::Bool(false));
+    }
+    if queue.borrow().real_start.is_none() {
+        // During load, do not jump past network completions in this page or a
+        // worker. Real elapsed time still makes timeouts and aborts runnable.
+        let waiting = host_state(ctx).in_flight.get() != 0 || worker::has_pending_fetches(ctx);
+        let mut q = queue.borrow_mut();
+        let now = std::time::Instant::now();
+        if let Some(last) = q.network_wait.take() {
+            q.virtual_ms += now.duration_since(last).as_secs_f64() * 1000.;
+        }
+        q.network_wait = waiting.then_some(now);
     }
     let now = loop_time(ctx, &queue);
     let Some(task) = queue.borrow_mut().due(phase, now) else {

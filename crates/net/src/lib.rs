@@ -1204,7 +1204,7 @@ fn request_streaming_core(
             pending: true,
             started: start,
             entry: NetEntry {
-                method: method.to_ascii_uppercase(),
+                method: method.to_owned(),
                 url: url.to_owned(),
                 status: 0,
                 error: None,
@@ -1253,7 +1253,7 @@ fn request_streaming_core(
         Err(err) => (err.status, false, String::new()),
     };
     let entry = NetEntry {
-        method: method.to_ascii_uppercase(),
+        method: method.to_owned(),
         url: url.to_string(),
         status,
         error: result.as_ref().err().map(|err| err.category),
@@ -1443,7 +1443,7 @@ fn request_streaming_inner(
         // the only such header on the wire, not be shadowed or duplicated by our default.
         let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
         let mut req = ag
-            .request(&method_uc, url)
+            .request(method, url)
             // Bound the whole request (DNS + connect + read) so one stalled connection can't
             // hang the engine. Kept modest so a dead sub-resource fails fast.
             .timeout(std::time::Duration::from_secs(8));
@@ -1606,7 +1606,14 @@ fn request_streaming_inner(
     // disk cache can still be populated after a successful read.
     let want_cache = status == 200 && cache.is_some();
     let mut cache_buf: Vec<u8> = Vec::new();
+    // CORS preflight is decided from the status and headers. Do not wait
+    // for a body that might never end, even on a rejected preflight.
+    let preflight = method == "OPTIONS"
+        && headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("access-control-request-method"));
     let cap = match kind {
+        _ if preflight => 0,
         RequestKind::Bounded(n) => (n as u64).saturating_add(1).min(MAX_BODY_BYTES),
         _ => MAX_BODY_BYTES,
     };
@@ -2380,6 +2387,37 @@ mod tests {
         });
         assert_eq!(fetch_bounded_http(&url, 2), None);
         assert_eq!(fetch_bounded_http(&url, 4), Some(b"clip".to_vec()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn preflight_finishes_at_headers_without_reading_an_unterminated_body() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n").unwrap();
+            // The server withholds EOF until the client has stopped reading.
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        let result = request(
+            "OPTIONS",
+            &url,
+            None,
+            &[("Access-Control-Request-Method".into(), "PUT".into())],
+        )
+        .unwrap();
+        assert_eq!(result.status, 200);
+        assert!(result.body.is_empty());
         server.join().unwrap();
     }
 
