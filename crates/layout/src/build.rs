@@ -1134,10 +1134,8 @@ pub(crate) fn build_box(
                 out.extend(children);
                 return;
             }
-            // Block-in-inline: an inline element that contains block-level children is blockified so
-            // those blocks get a real box (CSS splits the inline around the blocks; we approximate by
-            // making the inline parent a block container). Without this, e.g. a block inside a <span>
-            // — or the block shadow content of an inline custom-element host — never lays out.
+            // Keep the block container fallback for positioned wrappers and
+            // independent formatting contexts that cannot be lifted into their parent.
             let block_in_inline = cs.display == style::Display::Inline
                 && matches!(content, BoxContent::Inline)
                 && children
@@ -1182,6 +1180,28 @@ pub(crate) fn build_box(
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
             apply_ch_lengths(&mut bx, cs, bx_ctx.measurer);
+            if block_in_inline
+                && cs.writing_mode == style::WritingMode::HorizontalTb
+                && cs.position == style::Position::Static
+                && cs.float == style::Float::None
+                && node
+                    .parent
+                    .and_then(|id| styles.get(&id))
+                    .is_some_and(|parent| {
+                        matches!(
+                            parent.display,
+                            style::Display::Block
+                                | style::Display::Inline
+                                | style::Display::InlineBlock
+                        )
+                    })
+                && children.iter().all(|child| {
+                    !is_out_of_flow(child, styles) && float_of(child, styles) == style::Float::None
+                })
+            {
+                split_inline(bx, children, cs.direction, out);
+                return;
+            }
             if block_in_inline {
                 // This synthetic block only hosts the inline's block children.
                 // Vertical inline padding does not advance normal flow.
@@ -1227,6 +1247,53 @@ pub(crate) fn build_box(
             // (shouldn't normally appear mid-tree) would have its children walked elsewhere.
         }
     }
+}
+
+/// CSS 2.1 §9.2.1.1: the containing block groups each continuation with
+/// its adjacent inline siblings. The intervening blocks are siblings too.
+fn split_inline(
+    mut inline: LayoutBox,
+    children: Vec<LayoutBox>,
+    direction: style::Direction,
+    out: &mut Vec<LayoutBox>,
+) {
+    inline.content = BoxContent::Inline;
+    let rtl = direction == style::Direction::Rtl;
+    let emit = |run: Vec<LayoutBox>, first: bool, last: bool, out: &mut Vec<LayoutBox>| {
+        let mut fragment = inline.clone();
+        let d = &mut fragment.dimensions;
+        // Slice only the inline-axis edges, preserving the block-axis decorations.
+        let (left, right) = if rtl { (last, first) } else { (first, last) };
+        for edges in [&mut d.margin, &mut d.border, &mut d.padding] {
+            if !left {
+                edges.left = 0.;
+            }
+            if !right {
+                edges.right = 0.;
+            }
+        }
+        if !run.is_empty() || d.margin_box().width != 0. {
+            fragment.children = run;
+            out.push(fragment);
+        }
+    };
+    let mut first = true;
+    let mut run = Vec::new();
+    for mut child in children {
+        if matches!(child.content, BoxContent::Anonymous) {
+            run.extend(child.children);
+        } else {
+            if first || !run.is_empty() {
+                emit(std::mem::take(&mut run), first, false, out);
+            }
+            if child.split_inline_parent.is_none() && inline.style.accepts_pointer_events() {
+                child.split_inline_parent = inline.node;
+            }
+            out.push(child);
+            first = false;
+        }
+    }
+    emit(run, false, true, out);
 }
 
 /// Emit the boxes for a `white-space: pre`/`pre-wrap` text node: spaces are preserved and each

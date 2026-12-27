@@ -3796,6 +3796,86 @@ mod tests {
     }
 
     #[test]
+    fn empty_inline_continuations_keep_only_their_own_edge() {
+        for (direction, padding, before) in [
+            ("ltr", "right", false),
+            ("ltr", "left", true),
+            ("rtl", "right", true),
+            ("rtl", "left", false),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            let span = doc.append_element(parent, "span");
+            let block = doc.append_element(span, "span");
+            let after = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("direction:{direction};line-height:20px"),
+            );
+            set_attr(
+                &mut doc,
+                span,
+                "style",
+                &format!(
+                    "border-top:5px solid blue;border-bottom:5px solid blue;padding-{padding}:10px"
+                ),
+            );
+            set_attr(&mut doc, block, "style", "display:block;height:30px");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&tree, block).y,
+                if before { 20. } else { 0. },
+                "{direction} {padding}"
+            );
+            assert_eq!(rect_of(&tree, block).width, 300.);
+            assert_eq!(rect_of(&tree, span).width, 10.);
+            assert_eq!(rect_of(&tree, after).y, 50.);
+        }
+    }
+
+    #[test]
+    fn split_inline_keeps_the_block_margin_hit_target() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let link = doc.append_element(parent, "a");
+        let block = doc.append_element(link, "div");
+        set_attr(&mut doc, block, "style", "margin-left:40px;height:30px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let hits = HitRegions::from_layout(&tree, 1.);
+        assert_eq!(hits.node_at(20., 15.), Some(link));
+        assert_eq!(hits.node_at(60., 15.), Some(block));
+    }
+
+    #[test]
+    fn split_inline_joins_outer_siblings_on_each_side_of_a_block() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "line-height:20px");
+        doc.append_child(parent, dom::NodeData::Text("before".into()));
+        let span = doc.append_element(parent, "span");
+        let nested = doc.append_element(span, "span");
+        doc.append_child(nested, dom::NodeData::Text("start".into()));
+        let block = doc.append_element(nested, "div");
+        set_attr(&mut doc, block, "style", "height:30px");
+        doc.append_child(nested, dom::NodeData::Text("end".into()));
+        doc.append_child(parent, dom::NodeData::Text("after".into()));
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        assert_eq!(rect_of(&tree, block).y, 20.);
+        let text = collect_text_box_list(&tree);
+        assert_eq!(
+            text.iter()
+                .map(|b| b.dimensions.content.y)
+                .collect::<Vec<_>>(),
+            vec![0., 0., 50., 50.]
+        );
+    }
+
+    #[test]
     fn inline_list_reset_does_not_add_block_padding_around_block_children() {
         let mut doc = dom::Document::new();
         doc.quirks_mode = false;

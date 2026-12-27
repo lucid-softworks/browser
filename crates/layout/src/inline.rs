@@ -736,7 +736,31 @@ pub(crate) fn collect_inline_items(
             }
             BoxContent::Inline => {
                 let start = out.len();
-                collect_inline_items(child.children, ctx, containing_size, styles, measurer, out);
+                collect_inline_items(
+                    std::mem::take(&mut child.children),
+                    ctx,
+                    containing_size,
+                    styles,
+                    measurer,
+                    out,
+                );
+                if out.len() == start {
+                    // An empty inline creates a line only if it has inline-axis
+                    // edges. Vertical decorations paint outside the line box.
+                    let d = &mut child.dimensions;
+                    if d.margin_box().width != 0. {
+                        d.content.height = child.style.line_height.unwrap_or_else(|| {
+                            measurer.line_height(
+                                child.style.font_size,
+                                child.style.font_family.as_deref(),
+                            )
+                        });
+                        d.margin.top = -d.padding.top - d.border.top;
+                        d.margin.bottom = -d.padding.bottom - d.border.bottom;
+                        out.push(InlineItem::Atomic(Box::new(child)));
+                    }
+                    continue;
+                }
                 // The wrapper disappears during flattening. Attach its padding to
                 // the boundary fragments so it neither wraps alone nor repeats on
                 // continuation lines. Nested wrappers contribute cumulatively.

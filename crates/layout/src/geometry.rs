@@ -402,9 +402,7 @@ fn collect_rects(
                     .is_some_and(|cs| cs.display == style::Display::Inline && !cs.display_block)
                 && matches!(
                     boxx.content,
-                    crate::BoxContent::Block
-                        | crate::BoxContent::Inline
-                        | crate::BoxContent::Anonymous
+                    crate::BoxContent::Block | crate::BoxContent::Anonymous
                 );
             if !inline_wrapper {
                 add(out, &mut None, node, rect);
@@ -461,8 +459,8 @@ impl HitRegions {
         let mut regions = Vec::new();
         let mut pending = vec![(root, None)];
         while let Some((b, clip)) = pending.pop() {
-            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
-                let r = clipped(b.dimensions.border_box(), clip);
+            let mut add = |id, rect| {
+                let r = clipped(rect, clip);
                 if r.width > 0. && r.height > 0. {
                     regions.push((
                         id,
@@ -474,6 +472,13 @@ impl HitRegions {
                         },
                     ));
                 }
+            };
+            // Register the inline's region first so the child's own border box wins.
+            if let Some(parent) = b.split_inline_parent {
+                add(parent, b.dimensions.margin_box());
+            }
+            if let Some(id) = b.node.filter(|_| b.style.accepts_pointer_events()) {
+                add(id, b.dimensions.border_box());
             }
             let clip = if b.style.clips_overflow {
                 let r = clipped(b.dimensions.padding_box(), clip);

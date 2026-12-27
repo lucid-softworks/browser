@@ -304,6 +304,9 @@ pub struct LayoutBox {
     pub may_overflow_vertically: bool,
     /// Preserve flex/grid item stack levels when moved to an ancestor paint context.
     pub(crate) stacked_item: bool,
+    /// The inline whose anonymous block contains this in-flow block. Its
+    /// margins still hit the inline even though the boxes are laid out as siblings.
+    pub(crate) split_inline_parent: Option<dom::NodeId>,
     /// Block layout found no in-flow content separating the vertical margins.
     pub(crate) children_collapse_through: bool,
     /// Preferred character count and whether the input reserves search decoration space.
@@ -344,6 +347,7 @@ impl LayoutBox {
             children: Vec::new(),
             may_overflow_vertically: false,
             stacked_item: false,
+            split_inline_parent: None,
             children_collapse_through: false,
             input_size: None,
             textarea_grid: None,
