@@ -4304,6 +4304,35 @@ mod tests {
     }
 
     #[test]
+    fn minimum_height_centers_column_contents_around_an_absolute_header() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}section{padding-bottom:64px}
+            main{min-height:clamp(640px,100svh,800px)}
+            .column{position:relative;display:flex;flex-direction:column;
+                justify-content:center;min-height:inherit}
+            header{position:absolute;top:64px;height:88px}
+            article{height:158px}footer{height:40px}
+            </style><section><main><div class="column"><div>
+            <header>Heading</header><article>Terminal</article>
+            </div></div></main></section><footer>Links</footer>"#,
+            "browser-inherit-min-height-column.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const box=sel=>document.querySelector(sel).getBoundingClientRect();
+            return [box('.column').height,box('header').bottom,box('article').top,
+                box('section').height,box('footer').top].join('|')
+        })()"#
+            ),
+            "800|152|321|864|864"
+        );
+    }
+
+    #[test]
     fn named_grid_areas_place_content_in_the_flexible_column() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

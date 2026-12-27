@@ -747,9 +747,13 @@ pub(crate) fn layout_flex_with_height(
         let used_main: f32 = line.iter().map(|&mi| extents[mi]).sum::<f32>() + total_gap;
         // Positional alignment can shift overflowing content before the start edge.
         // Distributed alignment must not turn a deficit into negative gaps.
-        // An auto-height column grows with its contents.
+        // An auto-height column grows with its contents. Its minimum may
+        // still leave space to align the measured items, without becoming
+        // a definite height for percentage-sized descendants.
         let free_space = if main_avail.is_finite() {
             main_box - used_main
+        } else if cs.min_height.is_some() {
+            (clamp_height(boxx, used_main, 0., styles) - used_main).max(0.)
         } else {
             0.
         };
