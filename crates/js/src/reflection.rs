@@ -135,11 +135,14 @@ fn root(ctx: &Ctx, key: &str) -> Value {
         .expect("HTML reflection intrinsic")
 }
 
-fn resolve(ctx: &mut Ctx, input: &str) -> Js<String> {
+fn resolve(ctx: &mut Ctx, input: &str) -> Js<Option<wurl::Url>> {
     let page = ctx.member_get(&ctx.global_this(), "__pageURL")?;
     let page = page.to_rust_string_lossy(ctx);
-    let base = primitives::document_base_url(&host_state(ctx).doc.borrow(), &page);
-    Ok(wurl::resolve(input, &base).unwrap_or_else(|| input.to_owned()))
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let base = wurl::Url::parse(&primitives::document_base_url(&doc, &page)).ok();
+    let encoding = doc.source_encoding.unwrap_or("UTF-8");
+    Ok(wurl::Url::parse_in_document(input, base.as_ref(), encoding).ok())
 }
 
 fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
@@ -205,12 +208,12 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
         Flag => Bool(raw.is_some()),
         Url | FrameUrl if raw.is_none() => Value::str(""),
         Url | FrameUrl | Action => {
-            let value = resolve(ctx, s)?;
+            let value = resolve(ctx, s)?.map_or_else(|| s.to_owned(), |url| url.href());
             js_str(ctx, &value)
         }
         LinkPart => {
             let parsed = if raw.is_some() {
-                wurl::Url::parse(&resolve(ctx, s)?).ok()
+                resolve(ctx, s)?
             } else {
                 None
             };
@@ -312,7 +315,11 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
             let Ok(mut url) = wurl::Url::parse(&href.to_rust_string_lossy(ctx)) else {
                 return Ok(Undefined);
             };
-            url.set(name, &value);
+            if name == "search" {
+                url.set_search(&value, host_state(ctx).doc.borrow().source_encoding);
+            } else {
+                url.set(name, &value);
+            }
             url.href()
         }
         Text | NullToEmpty | Url | Action | FrameDoc | FrameUrl | OptionValue | Keywords(..) => {

@@ -4878,6 +4878,37 @@ mod tests {
     }
 
     #[test]
+    fn hyperlink_query_uses_the_document_encoding() {
+        for (charset, query) in [("gb18030", "%A2%E3"), ("utf-8", "%E2%82%AC")] {
+            let markup = format!(
+                r#"<meta charset="{charset}"><script>
+                const a = document.createElement('a');
+                a.href = '/\u20ac?\u20ac#\u20ac';
+                console.log(a.search);
+                console.log(a.href);
+                a.search = '?q=\u20ac';
+                console.log(a.search);
+                console.log(new URL('https://example.com/?\u20ac').search);
+                a.href = 'ws://example.com/?\u20ac';
+                console.log(a.search);
+            </script>"#
+            );
+            let doc = html::parse_bytes(markup.as_bytes(), "text/html");
+            let (_, logs) = run_scripts(doc, "https://example.com/");
+            assert_eq!(
+                logs,
+                [
+                    format!("?{query}"),
+                    format!("https://example.com/%E2%82%AC?{query}#%E2%82%AC"),
+                    format!("?q={query}"),
+                    "?%E2%82%AC".to_string(),
+                    "?%E2%82%AC".to_string(),
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn base_href_keeps_the_document_url_for_page_scripts() {
         let mut e = load_rendered(
             r#"<!doctype html><base href="https://cdn.example/assets/">

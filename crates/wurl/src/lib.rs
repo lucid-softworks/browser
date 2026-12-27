@@ -727,21 +727,7 @@ impl Url {
                     .map(|u| *self = u);
                 }
             }
-            "search" => {
-                if value.is_empty() {
-                    self.query = None;
-                } else {
-                    let v = value.strip_prefix('?').unwrap_or(value);
-                    self.query = Some(String::new());
-                    let _ = basic_parse(
-                        v,
-                        None,
-                        Some((self.clone_into_override(), State::Query)),
-                        None,
-                    )
-                    .map(|u| *self = u);
-                }
-            }
+            "search" => self.set_search(value, None),
             "hash" => {
                 if value.is_empty() {
                     self.fragment = None;
@@ -765,6 +751,23 @@ impl Url {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Hyperlinks pass the document encoding. URL objects use the UTF-8 default.
+    pub fn set_search(&mut self, value: &str, encoding: Option<&str>) {
+        if value.is_empty() {
+            self.query = None;
+        } else {
+            let v = value.strip_prefix('?').unwrap_or(value);
+            self.query = Some(String::new());
+            let _ = basic_parse(
+                v,
+                None,
+                Some((self.clone_into_override(), State::Query)),
+                encoding,
+            )
+            .map(|u| *self = u);
         }
     }
 
@@ -1384,7 +1387,7 @@ fn basic_parse(
                     url.fragment = Some(String::new());
                     state = State::Fragment;
                 } else if let Some(ch) = c {
-                    if query_enc.is_some() {
+                    if query_enc.is_some() && special && !matches!(url.scheme(), "ws" | "wss") {
                         raw_query.get_or_insert_with(String::new).push(ch);
                     }
                     let set = if special {
