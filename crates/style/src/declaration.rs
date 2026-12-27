@@ -1886,7 +1886,21 @@ pub(crate) fn apply_declaration(
                         style.underline_style.color = Some(color);
                     }
                 }
-                "fill" => style.svg_fill_current = is_current,
+                "fill" => {
+                    let paint = val.trim();
+                    if paint.eq_ignore_ascii_case("none")
+                        || paint.eq_ignore_ascii_case("transparent")
+                        || paint.starts_with("url(")
+                    {
+                        style.extra_properties.insert(prop.into(), paint.into());
+                        if let Some(colors) = style.extra_colors.as_mut() {
+                            colors.remove(prop);
+                        }
+                    } else if parse_color_ctx(paint, current_color, inherited_color).is_some() {
+                        style.extra_properties.remove(prop);
+                    }
+                    style.svg_fill_current = is_current;
+                }
                 "stroke" => style.svg_stroke_current = is_current,
                 _ => {}
             }

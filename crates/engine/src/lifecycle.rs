@@ -1037,14 +1037,16 @@ impl Engine {
                 _ => continue,
             };
             let (iw, ih) = svg::intrinsic_size(el);
-            let (mut w, mut h) = match rects.get(&id.0) {
+            let (w, h) = match rects.get(&id.0) {
                 Some(r) if r.width >= 1.0 && r.height >= 1.0 => (r.width, r.height),
                 // No box yet: rasterize at intrinsic size × scale.
                 _ => (iw * self.scale, ih * self.scale),
             };
-            w = w.round().clamp(1.0, 4096.0);
-            h = h.round().clamp(1.0, 4096.0);
-            let bmp = svg::rasterize_svg(doc, id, w as u32, h as u32, font, svg_styles);
+            // Clamp both axes by the same factor. Independent limits change
+            // the viewport aspect ratio and expose empty bands around viewBox art.
+            let scale = (4096.0 / w.max(h)).min(1.);
+            let pixels = |axis: f32| (axis * scale).round().clamp(1., 4096.) as u32;
+            let bmp = svg::rasterize_svg(doc, id, pixels(w), pixels(h), font, svg_styles);
             next.insert(id, bmp);
         }
         self.svg_bitmaps = next;
