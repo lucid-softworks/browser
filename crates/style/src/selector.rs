@@ -162,6 +162,7 @@ pub(crate) enum Pseudo {
     Active,
     FocusWithin,
     FocusVisible,
+    PopoverOpen,
     /// `:lang(<ident>)` — matches if the element's (inherited) `lang` equals the argument or begins
     /// with `<arg>-`. The argument is stored lowercased.
     Lang(String),
@@ -1166,6 +1167,7 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "active" => Pseudo::Active,
         "focus-within" => Pseudo::FocusWithin,
         "focus-visible" => Pseudo::FocusVisible,
+        "popover-open" => Pseudo::PopoverOpen,
         // Best-effort never-match (parse cleanly, never match).
         "target" | "default" | "placeholder-shown" | "read-only" | "read-write" | "in-range"
         | "out-of-range" | "valid" | "invalid" | "indeterminate" | "autofill" => Pseudo::NeverMatch,
@@ -1784,6 +1786,7 @@ fn pseudo_matches(
                     .unwrap_or(false)
         }
         Pseudo::Focus | Pseudo::FocusVisible => interaction_focused() == Some(id.0),
+        Pseudo::PopoverOpen => doc.open_popovers.contains(&id),
         Pseudo::FocusWithin => {
             let f = interaction_focused();
             f == Some(id.0)

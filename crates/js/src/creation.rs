@@ -249,7 +249,7 @@ pub(super) fn install_attributes(
                 if matches!(name.as_str(), "id" | "name") {
                     call_global_fn(ctx, "__documentNamedInvalidate", &[]);
                 }
-                if name.starts_with("aria-") {
+                if name.starts_with("aria-") || name == "popovertarget" {
                     call_global_fn(
                         ctx,
                         "__aomNoteAttrChange",

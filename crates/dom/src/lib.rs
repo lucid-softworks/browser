@@ -133,6 +133,8 @@ pub struct Document {
     /// Image constructor nodes can request a resource before insertion. The
     /// revision distinguishes consecutive assignments, even to the same URL.
     pub constructed_images: Arc<IndexMap<NodeId, u64>>,
+    /// Elements currently in the popover showing state.
+    pub open_popovers: Arc<indexmap::IndexSet<NodeId>>,
     /// Explicit video play/pause requests, separate from content attributes.
     pub media_playing: Arc<IndexMap<NodeId, bool>>,
     pub media_streams: Arc<IndexMap<NodeId, Arc<std::sync::Mutex<stream::Stream>>>>,

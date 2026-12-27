@@ -314,7 +314,6 @@ pub(crate) fn attributes(ctx: &mut Ctx, el: &Value, id: dom::NodeId) -> Js<()> {
     if popover {
         let style = ctx.member_get(el, "style")?;
         let display = ctx.member_get(&style, "display")?;
-        hidden(ctx, el, "__popoverOpen", Bool(false))?;
         hidden(ctx, el, "__popoverDisplay", display)?;
         ctx.member_set(&style, "display", Value::str("none"))?;
     }

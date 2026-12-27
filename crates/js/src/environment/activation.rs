@@ -7,6 +7,7 @@ pub(crate) mod forms;
 enum Kind {
     Check,
     Radio,
+    Popover,
     Submit,
     Reset,
     Link,
@@ -58,11 +59,13 @@ fn kind(ctx: &mut Ctx, el: &Value, descendants: &[Value]) -> Js<Option<Kind>> {
             "radio" => Some(Radio),
             "submit" | "image" => Some(Submit),
             "reset" => Some(Reset),
+            "button" if has(ctx, el, "popovertarget") => Some(Popover),
             _ => None,
         },
         "button" => match control_type(ctx, el, "submit").as_str() {
             "submit" => Some(Submit),
             "reset" => Some(Reset),
+            _ if has(ctx, el, "popovertarget") => Some(Popover),
             _ => None,
         },
         "a" | "area" if has(ctx, el, "href") => Some(Link),
@@ -183,11 +186,22 @@ impl Activation {
                     send(ctx, &el, name, true, false);
                 }
             }
-            Submit | Reset => {
+            Submit | Reset | Popover => {
                 let form = forms::owner(ctx, &el)?;
-                if self.kind == Submit {
+                if self.kind == Popover || !form.boolean_value(ctx) {
+                    let target = ctx.member_get(&el, "popoverTargetElement")?;
+                    if target.as_obj().is_some() && has(ctx, &target, "popover") {
+                        let action = field(ctx, &el, "popoverTargetAction")?;
+                        let op = match &*action {
+                            "show" => "showPopover",
+                            "hide" => "hidePopover",
+                            _ => "togglePopover",
+                        };
+                        elements::popover(ctx, &target, op, &Undefined)?;
+                    }
+                } else if self.kind == Submit {
                     forms::submit(ctx, &form, &el, true)?;
-                } else if form.boolean_value(ctx) {
+                } else {
                     send(ctx, &form, "reset", false, true);
                 }
             }
