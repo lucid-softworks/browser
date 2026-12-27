@@ -358,5 +358,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     )?;
     references::install(ctx)?;
     validation::install(ctx)?;
+    let input = prototype(ctx, "HTMLInputElement")?;
+    input::numeric::install(ctx, &input);
     partial::install(ctx)
 }

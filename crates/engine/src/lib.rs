@@ -7408,6 +7408,39 @@ mod tests {
     }
 
     #[test]
+    fn input_value_as_number_uses_utc_and_the_live_sanitized_value() {
+        let mut e = load_rendered("<input type=date>", "value-as-number.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const i = document.querySelector('input');
+            const values = [Number.isNaN(i.valueAsNumber)];
+            i.value = '2019-02-29';
+            values.push(Number.isNaN(i.valueAsNumber));
+            i.value = '2016-02-29';
+            values.push(i.valueAsNumber);
+            i.valueAsNumber = -86400000;
+            values.push(i.value);
+            i.type = 'number';
+            i.value = '1e3';
+            values.push(i.valueAsNumber);
+            i.valueAsNumber = -1.125;
+            values.push(i.value);
+            i.valueAsNumber = NaN;
+            values.push(i.value === '');
+            i.type = 'range';
+            i.valueAsNumber = 120;
+            values.push(i.valueAsNumber);
+            i.type = 'text';
+            try { i.valueAsNumber = 0; } catch(e) { values.push(e.name); }
+            values.join('|')
+        "#
+            ),
+            "true|true|1456704000000|1969-12-31|1000|-1.125|true|100|InvalidStateError"
+        );
+    }
+
+    #[test]
     fn hidden_input_keeps_its_form_value_without_a_layout_box() {
         let mut e = load_rendered(
             r#"<form><input id="price" name="price" type="HiDdEn" value="42"
