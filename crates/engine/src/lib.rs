@@ -5388,6 +5388,40 @@ mod tests {
     }
 
     #[test]
+    fn shadow_hosts_require_an_eligible_html_name_and_namespace() {
+        let doc = html::parse(
+            r#"<body><script>
+          const html = 'http://www.w3.org/1999/xhtml';
+          const svg = 'http://www.w3.org/2000/svg';
+          for (const mode of ['open', 'closed']) {
+            for (const [ns, name] of [[svg, 'article'], [svg, 'x-widget'], [null, 'div'],
+                                      ['', 'span'], [html, 'input'], [html, 'DIV']]) {
+              const host = document.createElementNS(ns, name);
+              try {
+                host.attachShadow({mode});
+                throw Error('invalid host accepted');
+              } catch (e) {
+                if (!(e instanceof DOMException) || e.name !== 'NotSupportedError') throw e;
+              }
+              if (host.shadowRoot || host.childNodes.length) throw Error('mutated invalid host');
+            }
+            for (const name of ['article', 'x-widget']) {
+              const host = document.createElementNS(html, name);
+              const root = host.attachShadow({mode});
+              root.innerHTML = '<span>child</span>';
+              if (!(root instanceof ShadowRoot) || !(root instanceof DocumentFragment)
+                  || root.host !== host || host.shadowRoot !== (mode === 'open' ? root : null)
+                  || root.querySelector('span').textContent !== 'child') throw Error('invalid root');
+            }
+            console.log(mode);
+          }
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console, ["open", "closed"]);
+    }
+
+    #[test]
     fn no_scripts_yields_empty_console() {
         let doc = html::parse("<html><body><p>hi</p></body></html>");
         let (_doc, console) = run_scripts(doc, "https://example.com/");

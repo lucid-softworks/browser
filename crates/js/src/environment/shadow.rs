@@ -3,16 +3,90 @@
 use super::*;
 mod adopted;
 
+// Use the factory metadata for createElementNS. The arena represents both
+// an ordinary HTML element and an explicitly null namespace as None.
+fn eligible(ctx: &mut Ctx, host: &Value) -> Js<bool> {
+    let raw = ctx.member_get(host, "__node")?;
+    let id = wrappers::node_id(ctx, &raw)
+        .ok_or_else(|| ctx.make_error("TypeError", "Expected an element"))?;
+    let meta = creation::document::metadata(ctx, id)?;
+    if meta.as_obj().is_some() {
+        return Ok(
+            matches!(ctx.member_get(&meta, "namespaceURI")?, Value::Str(ns) if &*ns=="http://www.w3.org/1999/xhtml")
+                && eligible_name(&field(ctx, &meta, "localName")?),
+        );
+    }
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let dom::NodeData::Element(el) = &doc.get(id).data else {
+        return Err(ctx.make_error("TypeError", "Expected an element"));
+    };
+    Ok(matches!(
+        el.namespace.as_deref(),
+        None | Some("http://www.w3.org/1999/xhtml")
+    ) && eligible_name(&el.tag))
+}
+
+fn eligible_name(name: &str) -> bool {
+    matches!(
+        name,
+        "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "div"
+            | "footer"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "main"
+            | "nav"
+            | "p"
+            | "section"
+            | "span"
+    ) || (name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.contains('-')
+        && name.chars().all(|c| {
+            c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || matches!(c, '.' | '_' | '-')
+                || !c.is_ascii()
+        })
+        && !matches!(
+            name,
+            "annotation-xml"
+                | "color-profile"
+                | "font-face"
+                | "font-face-src"
+                | "font-face-uri"
+                | "font-face-format"
+                | "font-face-name"
+                | "missing-glyph"
+        ))
+}
+
 fn attach(ctx: &mut Ctx, host: Value, args: &[Value]) -> Js {
+    if !eligible(ctx, &host)? {
+        return Err(exception(
+            ctx,
+            "NotSupportedError",
+            "This element cannot host a shadow root",
+        ));
+    }
     let existing = ctx.member_get(&host, "__shadow")?;
     if existing.as_obj().is_some() {
         return Ok(existing);
     }
     let doc = global(ctx, "document")?;
     let root = invoke(ctx, &doc, "createElement", &[Value::str("div")])?;
-    let frag = prototype(ctx, "DocumentFragment")?;
-    let lookup = ctx.member_get(&frag, "getElementById")?;
-    hidden(ctx, &root, "getElementById", lookup)?;
+    let proto = prototype(ctx, "ShadowRoot")?;
+    collections::reflect(ctx, "setPrototypeOf", &[root.clone(), proto])?;
+    wrappers::getter(ctx, &root, "nodeType", Num(11.));
+    wrappers::getter(ctx, &root, "nodeName", Value::str("#document-fragment"));
     let g = ctx.global_this();
     let mut ids = global(ctx, "__shadowRootIds")?;
     if ids.as_obj().is_none() {
@@ -67,6 +141,11 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         let proto = prototype(ctx, name)?;
         adopted::accessors(ctx, &proto);
     }
+    // The render tree still uses an element as its shadow subtree container.
+    // Keep its native child queries and innerHTML on the ShadowRoot interface.
+    let shadow = prototype(ctx, "ShadowRoot")?;
+    node_properties::install(ctx, &shadow, true);
+    collections::queries::install_methods(ctx, &shadow, 1)?;
     let proto = prototype(ctx, "Element")?;
     let f = ctx.new_native_fn("attachShadow", 1, Rc::new(attach));
     hidden(ctx, &proto, "attachShadow", f)?;
