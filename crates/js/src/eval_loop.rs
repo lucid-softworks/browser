@@ -529,7 +529,11 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
         Some(rx) => rx,
         None => return false,
     };
-    let mut any = false;
+    // An active socket can refill the queue faster than handlers drain it.
+    // Let live tabs paint between bursts, leaving remaining events in order.
+    let interactive = scope.op_state().has::<RenderTurns>();
+    let start = std::time::Instant::now();
+    let mut delivered = 0;
     while let Ok((id, kind, payload)) = rx.try_recv() {
         // On close, drop the outgoing sender for this id (the socket thread is finishing).
         if kind == 3 {
@@ -538,9 +542,15 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
             }
         }
         deliver_ws_event(scope, id, kind, &payload);
-        any = true;
+        microtask_checkpoint(scope);
+        delivered += 1;
+        if interactive
+            && (delivered >= 64 || start.elapsed() >= std::time::Duration::from_millis(4))
+        {
+            break;
+        }
     }
-    any
+    delivered > 0
 }
 
 /// Dispatch one WebSocket event to JS by calling `__wsDeliver(id, kind, payload)` with the payload

@@ -1727,6 +1727,19 @@ pub(crate) fn apply_declaration(
                 _ => {}
             }
         }
+        if matches!(prop, "overflow-wrap" | "word-wrap") {
+            if !matches!(computed.as_str(), "normal" | "anywhere" | "break-word") {
+                return;
+            }
+            let alias = if prop == "overflow-wrap" {
+                "word-wrap"
+            } else {
+                "overflow-wrap"
+            };
+            style
+                .extra_properties
+                .insert(alias.to_string(), computed.clone());
+        }
         style.extra_properties.insert(prop.to_string(), computed);
         if prop == "white-space" {
             let current = style.get_property("text-wrap");

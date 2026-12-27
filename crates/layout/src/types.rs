@@ -119,6 +119,8 @@ pub struct PaintStyle {
     /// `word-break` mode. Read by inline layout to decide which soft-wrap opportunities exist inside
     /// a text run — notably whether an ideographic run may break at all.
     pub word_break: style::WordBreak,
+    /// Allow an emergency break inside a run that cannot fit on its own line.
+    pub emergency_wrap: bool,
     /// Per-box opacity (0.0..=1.0); the painter multiplies painted alpha by this (and threads it
     /// to the subtree). 1.0 = fully opaque.
     pub opacity: f32,
@@ -213,6 +215,7 @@ impl Default for PaintStyle {
             vertical_align: style::VerticalAlign::Baseline,
             white_space: style::WhiteSpace::Normal,
             word_break: style::WordBreak::Normal,
+            emergency_wrap: false,
             opacity: 1.0,
             visible: true,
             pointer_events_none: false,

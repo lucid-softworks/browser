@@ -324,6 +324,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         vertical_align: cs.vertical_align,
         white_space: cs.white_space,
         word_break: cs.word_break,
+        emergency_wrap: cs
+            .extra_properties
+            .get("overflow-wrap")
+            .is_some_and(|value| matches!(value.as_str(), "break-word" | "anywhere"))
+            || cs
+                .extra_properties
+                .get("word-break")
+                .is_some_and(|value| value == "break-word"),
         opacity: cs.opacity,
         visible: cs.visibility == style::Visibility::Visible,
         pointer_events_none: cs

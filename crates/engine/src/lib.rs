@@ -4131,6 +4131,29 @@ mod tests {
     }
 
     #[test]
+    fn incoming_long_messages_wrap_inside_a_clipped_column() {
+        let mut e = load_rendered(
+            r#"<style>
+            main { width:100px; overflow:hidden; line-height:20px; font-size:16px }
+            .wrap { overflow-wrap:break-word } .preserve { word-wrap:anywhere; white-space:pre-wrap }
+            .single { white-space:nowrap } i { display:inline-block; width:16px; height:12px }
+            </style><main><div class="wrap"></div><div class="preserve"></div>
+            <div class="wrap single"></div><div></div></main>"#,
+            "browser_message_wrapping.html",
+            340,
+            420,
+        );
+        e.console_eval(
+            r#"for (const row of document.querySelectorAll('main div')) {
+             row.innerHTML = '<i></i><span>ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789</span>'
+        }"#,
+        );
+        e.tick();
+        e.render();
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main div'), row => row.getBoundingClientRect().height > 40).join()"), "true,true,false,false");
+    }
+
+    #[test]
     fn atomic_navigation_includes_margins_and_respects_nowrap() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

@@ -108,7 +108,10 @@ pub(crate) fn layout_inline_children(
         )
     };
     let mut last_break = (0, 0., 0., 0.);
-    for item in items {
+    for item in items
+        .into_iter()
+        .flat_map(|item| emergency_breaks(item, avail, measurer))
+    {
         // A single line beyond the limit proves the clamp is necessary.
         if lines.len() > limit {
             break;
@@ -208,10 +211,11 @@ pub(crate) fn layout_inline_children(
                 if style.white_space == style::WhiteSpace::PreWrap =>
             {
                 !text.starts_with([' ', '\t'])
-                    && match cur.last() {
-                        Some((InlineItem::Word { text, .. }, _)) => text.ends_with([' ', '\t']),
-                        _ => true,
-                    }
+                    && (style.emergency_wrap
+                        || match cur.last() {
+                            Some((InlineItem::Word { text, .. }, _)) => text.ends_with([' ', '\t']),
+                            _ => true,
+                        })
             }
             InlineItem::Word { style, .. } => !matches!(
                 style.white_space,
@@ -596,6 +600,52 @@ pub(crate) enum InlineItem {
         font_size: f32,
         line_height: Option<f32>,
     },
+}
+
+/// A normal word that can move intact to a fresh line must remain indivisible.
+/// Only split an oversized run, retaining its original text node and edge spacing.
+fn emergency_breaks(
+    item: InlineItem,
+    width: f32,
+    measurer: &dyn TextMeasurer,
+) -> impl Iterator<Item = InlineItem> {
+    if let InlineItem::Word {
+        text,
+        style,
+        node,
+        leads_space,
+        ends_space,
+        leading,
+        trailing,
+    } = &item
+    {
+        if style.emergency_wrap
+            && !matches!(
+                style.white_space,
+                style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+            )
+            && !text.starts_with([' ', '\t'])
+            && item.metrics(measurer).0 > width
+        {
+            let parts = crate::linebreak::segments(text, style::WordBreak::BreakAll);
+            let len = parts.len();
+            let pieces: Vec<_> = parts
+                .into_iter()
+                .enumerate()
+                .map(|(i, part)| InlineItem::Word {
+                    text: part.to_owned(),
+                    style: style.clone(),
+                    node: *node,
+                    leads_space: i == 0 && *leads_space,
+                    ends_space: i + 1 == len && *ends_space,
+                    leading: if i == 0 { *leading } else { 0. },
+                    trailing: if i + 1 == len { *trailing } else { 0. },
+                })
+                .collect();
+            return None.into_iter().chain(pieces);
+        }
+    }
+    Some(item).into_iter().chain(Vec::new())
 }
 
 impl InlineItem {
