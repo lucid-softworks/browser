@@ -26,6 +26,7 @@ const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 /// A parked (non-current) window: its engine and last-loaded URL, set aside while another window is
 /// current. Switching windows swaps one of these into the [`Session`]'s current `engine`/`url`.
 struct ParkedWindow {
+    rect: WindowRect,
     engine: engine::Engine,
     document_id: uuid::Uuid,
     url: String,
@@ -47,8 +48,7 @@ struct Session {
     /// Index of the active entry in `history`.
     history_index: usize,
     keyboard: keyboard::Keyboard,
-    width: u32,
-    height: u32,
+    rect: WindowRect,
     scale: f32,
     /// Handle of the current window (the one `engine`/`url` belong to).
     handle: String,
@@ -169,12 +169,14 @@ impl Session {
     /// Create a fresh background window at `about:blank` and return its handle. Does not switch to
     /// it (the W3C `New Window` command leaves the current window unchanged).
     fn new_window(&mut self) -> Result<String, WdError> {
-        let engine = window_engine(self.width, self.height, self.scale)?;
+        let engine = window_engine(self.rect.width, self.rect.height, self.scale)?;
+        engine.set_window_position(self.rect.x, self.rect.y);
         let handle = format!("window-{}", self.next_window);
         self.next_window += 1;
         self.parked.insert(
             handle.clone(),
             ParkedWindow {
+                rect: self.rect,
                 engine,
                 document_id: uuid::Uuid::new_v4(),
                 url: "about:blank".to_string(),
@@ -206,6 +208,7 @@ impl Session {
         self.parked.insert(
             std::mem::replace(&mut self.handle, target.to_string()),
             ParkedWindow {
+                rect: std::mem::replace(&mut self.rect, park.rect),
                 engine: prev_engine,
                 document_id: std::mem::replace(&mut self.document_id, park.document_id),
                 url: prev_url,
@@ -224,6 +227,7 @@ impl Session {
         self.order.retain(|h| h != &self.handle);
         if let Some(next) = self.order.last().cloned() {
             if let Some(park) = self.parked.remove(&next) {
+                self.rect = park.rect;
                 self.engine = park.engine; // drops the closed window's engine
                 self.document_id = park.document_id;
                 self.url = park.url;
@@ -680,8 +684,12 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         history: vec!["about:blank".to_string()],
         history_index: 0,
         keyboard: keyboard::Keyboard::default(),
-        width,
-        height,
+        rect: WindowRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
         scale,
         handle: handle.clone(),
         parked: HashMap::new(),
@@ -1534,8 +1542,8 @@ fn element_click(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
         // WebDriver's in-view center is based on the first client rectangle.
         let left = r.x.max(0.);
         let top = r.y.max(0.);
-        let right = (r.x + r.width).min(s.width as f32 / s.scale);
-        let bottom = (r.y + r.height).min(s.height as f32 / s.scale);
+        let right = (r.x + r.width).min(s.rect.width as f32 / s.scale);
+        let bottom = (r.y + r.height).min(s.rect.height as f32 / s.scale);
         if left >= right || top >= bottom {
             return Err(WdError::new(
                 400,
@@ -1723,33 +1731,70 @@ fn element_screenshot(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResu
 // Window
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct WindowRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+impl WindowRect {
+    fn json(self) -> Json {
+        obj(vec![
+            ("x", Json::Num(self.x.into())),
+            ("y", Json::Num(self.y.into())),
+            ("width", Json::Num(self.width.into())),
+            ("height", Json::Num(self.height.into())),
+        ])
+    }
+
+    // Validate before truncating fractions or applying headless size constraints.
+    fn updated(self, body: &str) -> Result<Self, WdError> {
+        let Some(Json::Obj(fields)) = parse(body) else {
+            return Err(WdError::invalid_argument("expected a window rect object"));
+        };
+        let number = |name: &str, min: i32| match fields.get(name) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Num(n)) if (f64::from(min)..=f64::from(i32::MAX)).contains(n) => {
+                Ok(Some(*n as i32))
+            }
+            _ => Err(WdError::invalid_argument(format!("invalid window {name}"))),
+        };
+        // Keep a usable minimum and bound an RGBA viewport to 256 MiB at scale 1.
+        let dimension = |n: i32| n.clamp(64, 8192) as u32;
+        Ok(Self {
+            x: number("x", i32::MIN)?.unwrap_or(self.x),
+            y: number("y", i32::MIN)?.unwrap_or(self.y),
+            width: number("width", 0)?.map(dimension).unwrap_or(self.width),
+            height: number("height", 0)?.map(dimension).unwrap_or(self.height),
+        })
+    }
+}
+
 fn window_rect(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
     with_session(id, sessions, |s| {
-        Ok(obj(vec![
-            ("x", Json::Num(0.0)),
-            ("y", Json::Num(0.0)),
-            ("width", Json::Num(s.width as f64)),
-            ("height", Json::Num(s.height as f64)),
-        ]))
+        if s.closed_window {
+            return Err(WdError::no_such_window());
+        }
+        Ok(s.rect.json())
     })
 }
 
 fn set_window_rect(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let parsed = parse(body).unwrap_or(Json::Null);
     with_session(id, sessions, |s| {
-        if let Some(w) = parsed.get("width").and_then(|v| v.as_f64()) {
-            s.width = (w as u32).max(1);
+        let next = s.rect.updated(body)?;
+        if s.closed_window {
+            return Err(WdError::no_such_window());
         }
-        if let Some(h) = parsed.get("height").and_then(|v| v.as_f64()) {
-            s.height = (h as u32).max(1);
+        if (next.x, next.y) != (s.rect.x, s.rect.y) {
+            s.engine.set_window_position(next.x, next.y);
         }
-        s.engine.set_viewport(s.width, s.height, s.scale);
-        Ok(obj(vec![
-            ("x", Json::Num(0.0)),
-            ("y", Json::Num(0.0)),
-            ("width", Json::Num(s.width as f64)),
-            ("height", Json::Num(s.height as f64)),
-        ]))
+        if (next.width, next.height) != (s.rect.width, s.rect.height) {
+            s.engine.set_viewport(next.width, next.height, s.scale);
+        }
+        s.rect = next;
+        Ok(next.json())
     })
 }
 

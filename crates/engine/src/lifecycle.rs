@@ -172,6 +172,12 @@ impl Engine {
         }
     }
 
+    /// Move the window in screen CSS pixels without resizing its viewport.
+    pub fn set_window_position(&self, x: i32, y: i32) {
+        let _host = self.js_context.enter();
+        js::set_window_position(x, y);
+    }
+
     pub fn set_viewport(&mut self, w: u32, h: u32, scale: f32) {
         let _host = self.js_context.enter();
         let (w, h) = (w.max(1), h.max(1));

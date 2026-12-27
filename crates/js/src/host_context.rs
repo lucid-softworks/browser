@@ -17,6 +17,7 @@ struct HostData {
     spare: Option<crate::session::Spare>,
     shutdown: bool,
     metrics: (u32, u32, f32),
+    window_position: Arc<Mutex<(i32, i32)>>,
     dark: bool,
     isolated: bool,
     response_size: u32,
@@ -39,6 +40,7 @@ impl Default for HostContext {
             spare: None,
             shutdown: false,
             metrics: (1200, 780, 2.0),
+            window_position: Arc::default(),
             dark: false,
             isolated: false,
             response_size: 0,
@@ -101,6 +103,7 @@ impl HostContext {
             data.execution = parent.execution.clone();
             data.shutdown = parent.shutdown;
             data.metrics = (width.max(1), height.max(1), parent.metrics.2);
+            data.window_position = parent.window_position.clone();
             data.dark = parent.dark;
             data.isolated = parent.isolated;
             data.font = parent.font.clone();
@@ -244,6 +247,13 @@ pub(crate) fn record_history_change(url: String, replace: bool) {
 }
 pub(crate) fn set_pending_navigation(url: String, replace: bool) {
     with_data(|d| d.navigation = Some((url, replace)));
+}
+// Frames have separate viewports but move with their top-level window.
+pub fn set_window_position(x: i32, y: i32) {
+    with_data(|d| *d.window_position.lock().unwrap_or_else(|e| e.into_inner()) = (x, y));
+}
+pub(crate) fn window_position() -> (i32, i32) {
+    with_data(|d| *d.window_position.lock().unwrap_or_else(|e| e.into_inner()))
 }
 pub fn set_device_metrics(width: u32, height: u32, ratio: f32) {
     with_data(|d| {
