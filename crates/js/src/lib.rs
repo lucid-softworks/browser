@@ -1026,6 +1026,75 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_frame_attribute_methods_use_the_receivers_document() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"(() => {
+            const frame=document.createElement('iframe');
+            document.head.appendChild(frame);
+            const {Element: ForeignElement, Document: ForeignDocument}=frame.contentWindow;
+            const {getAttribute, setAttribute, removeAttribute}=ForeignElement.prototype;
+            const {createElement}=ForeignDocument.prototype;
+            frame.remove();
+            const script=createElement.call(document,'script');
+            if (script.ownerDocument!==document) return 'foreign';
+            Element.prototype.getAttribute=() => 'overridden';
+            setAttribute.call(script,'src','/page.js');
+            const src=getAttribute.call(script,'src');
+            removeAttribute.call(script,'src');
+            return [src,getAttribute.call(script,'src')===null].join();
+        })()"#,
+        );
+        assert_eq!(out.value.as_deref(), Some("/page.js,true"), "{out:?}");
+    }
+
+    #[test]
+    fn document_script_and_storage_descriptors_support_native_method_wrappers() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"(() => {
+            const descriptor = Object.getOwnPropertyDescriptor;
+            for (const [proto,keys] of [
+                [Document.prototype, ["createElement", "createElementNS", "append", "prepend", "write", "cookie", "getElementsByTagName"]],
+                [Node.prototype, ["parentElement"]],
+                [Element.prototype, ["tagName"]],
+                [HTMLScriptElement.prototype, ["src", "type", "defer", "async"]],
+                [HTMLIFrameElement.prototype, ["src", "height"]],
+                [Storage.prototype, ["setItem", "removeItem"]]
+            ]) {
+                for (const key of keys) {
+                    const desc = descriptor(proto,key);
+                    if (!desc || !desc.configurable) return key;
+                }
+            }
+            let seen = "";
+            const create = Document.prototype.createElement;
+            Document.prototype.createElement = function(...args) {
+                seen += args[0];
+                return create.apply(this,args);
+            };
+            const script = document.createElement("script");
+            script.extra = 1;
+            if (Object.keys(script).join() !== "extra") return "enumeration";
+            const src = descriptor(HTMLScriptElement.prototype,"src");
+            Object.defineProperty(HTMLScriptElement.prototype, "src", {
+                ...src, set(url){ seen += ":" + url; src.set.call(this,url); }
+            });
+            script.src = "/app.js";
+            if (script.src !== "https://example.test/app.js") return script.src;
+            if (descriptor(Element.prototype,"tagName").get.call(script) !== "SCRIPT") return "tag";
+            const set = Storage.prototype.setItem;
+            set.call(sessionStorage,"test","s");
+            set.call(localStorage,"test","l");
+            const result = seen+":"+sessionStorage.test+localStorage.test;
+            Storage.prototype.removeItem.call(localStorage,"test");
+            return result;
+        })()"#,
+        );
+        assert_eq!(out.value.as_deref(), Some("script:/app.js:sl"), "{out:?}");
+    }
+
+    #[test]
     fn prototype_child_getters_support_repeated_toolbar_updates() {
         let (doc, _) = doc_with_body("");
         let (_, out) = run_with_dom(

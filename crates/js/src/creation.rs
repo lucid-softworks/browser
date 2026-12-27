@@ -186,6 +186,35 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     attributes::factories(ctx, global)
 }
 
+/// A borrowed DOM method must resolve numeric node IDs in the receiver's
+/// arena. Keep the pristine binding so a page wrapping the public method
+/// can still call an original obtained from a same-origin frame.
+pub(super) fn receiver_method(
+    ctx: &mut Ctx,
+    obj: &Value,
+    method: &str,
+) -> Result<Option<Value>, Value> {
+    let token = ctx.member_get(obj, "__nodeRealmToken")?;
+    if !token.boolean_value(ctx)
+        || ctx.values_strict_equal(&token, &collections::root(ctx, "browser.nodeToken"))
+    {
+        return Ok(None);
+    }
+    let doc = if matches!(method, "createElement" | "createElementNS") {
+        obj.clone()
+    } else {
+        ctx.member_get(obj, "ownerDocument")?
+    };
+    let view = ctx.member_get(&doc, "defaultView")?;
+    if !ctx
+        .realm_value_for_host(&view, "browser.nodeToken")
+        .is_some_and(|key| ctx.values_strict_equal(&key, &token))
+    {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
+    Ok(ctx.realm_value_for_host(&view, method))
+}
+
 fn attribute_key(ctx: &mut Ctx, id: dom::NodeId, name: &str) -> String {
     let name = decode_lumen_string(name);
     attributes::qualified(ctx, id, &name).unwrap_or(name)
@@ -204,6 +233,9 @@ pub(super) fn install_attributes(
             Rc::new(move |ctx, obj, args| {
                 if args.len() < argc {
                     return Err(ctx.make_error("TypeError", "Missing required attribute argument"));
+                }
+                if let Some(native) = receiver_method(ctx, &obj, method)? {
+                    return ctx.invoke(native, obj, args);
                 }
                 let number = ctx.member_get(&obj, "__node")?;
                 let id = wrappers::node_id(ctx, &number)
@@ -276,6 +308,7 @@ pub(super) fn install_attributes(
                 Ok(Value::Undefined)
             }),
         );
+        ctx.set_realm_value_for_host(&ctx.global_this(), method, f.clone());
         interfaces.builtin(ctx, proto, method, f)?;
     }
     attributes::install(ctx, proto, interfaces)

@@ -452,6 +452,10 @@ fn accessors(ctx: &Ctx, spec: Attr) -> (Value, Value) {
 }
 
 pub(super) fn apply_html(ctx: &mut Ctx, obj: &Value, tag: &str) -> Js {
+    if matches!(tag, "script" | "iframe") {
+        // These interfaces share reflected accessors on their prototype.
+        return Ok(Undefined);
+    }
     let specs = table::attributes(tag);
     if specs.is_empty() {
         return Ok(Undefined);
@@ -505,6 +509,17 @@ pub(super) fn globals(ctx: &mut Ctx, element: &Value, html: &Value) -> Js<()> {
     ] {
         let method = ctx.member_get(element, name)?;
         ctx.set_realm_value_for_host(&global, key, method);
+    }
+    for (tag, class) in [
+        ("script", "HTMLScriptElement"),
+        ("iframe", "HTMLIFrameElement"),
+    ] {
+        let ctor = ctx.member_get(&global, class)?;
+        let proto = ctx.member_get(&ctor, "prototype")?;
+        for &spec in table::attributes(tag) {
+            let (get, set) = accessors(ctx, spec);
+            ctx.define_accessor_value(&proto, spec.0, Some(get), Some(set), true);
+        }
     }
     let template = ctx.member_get(&global, "HTMLTemplateElement")?;
     let template = ctx.member_get(&template, "prototype")?;
