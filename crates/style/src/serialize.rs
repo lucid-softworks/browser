@@ -25,31 +25,52 @@ pub(crate) fn is_reserved_font_family_word(body: &str) -> bool {
     )
 }
 
-pub(crate) fn is_css_ident_word(w: &str) -> bool {
-    let mut chars = w.chars();
-    let first = match chars.next() {
-        Some(c) => c,
-        None => return false,
-    };
-    // Optional leading hyphen.
-    let (first, rest_from): (char, bool) = if first == '-' {
-        match chars.next() {
-            Some(c) => (c, true),
-            None => return false,
+// Validate token starts before decoding escapes. An escaped digit may begin
+// an identifier, but a literal leading digit would start a number or dimension.
+fn family_identifiers(chars: &[char]) -> Option<String> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
         }
+        let mut word = String::new();
+        let start = i;
+        while i < chars.len() && !chars[i].is_ascii_whitespace() {
+            let c = chars[i];
+            if c == '\\' {
+                word.push(crate::selector::consume_escape(chars, &mut i)?);
+            } else {
+                let digit_allowed = i > start && !(i == start + 1 && chars[start] == '-');
+                if c.is_ascii()
+                    && !(c.is_ascii_alphabetic()
+                        || matches!(c, '-' | '_')
+                        || digit_allowed && c.is_ascii_digit())
+                {
+                    return None;
+                }
+                word.push(c);
+                i += 1;
+            }
+        }
+        if chars[start..i] == ['-'] {
+            return None;
+        }
+        words.push(word);
+    }
+    let name = words.join(" ");
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default"
+    ) {
+        return None;
+    }
+    Some(if words.iter().all(|w| is_css_ident(w)) {
+        name
     } else {
-        (first, false)
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    let _ = rest_from;
-    for c in chars {
-        if !(c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            return false;
-        }
-    }
-    true
+        serialize_css_string(&name)
+    })
 }
 
 /// Serialize a `font-family` list to CSSOM canonical form: split on top-level commas, normalize the
@@ -69,7 +90,7 @@ pub fn serialize_font_family(val: &str) -> Option<String> {
     for part in split_top_level_commas(val) {
         let fam = part.trim();
         if fam.is_empty() {
-            continue;
+            return None;
         }
         let chars: Vec<char> = fam.chars().collect();
         let first = chars[0];
@@ -97,7 +118,7 @@ pub fn serialize_font_family(val: &str) -> Option<String> {
             // backslashes are re-escaped and accumulate on every re-serialization.
             let body = unescape_css_string(&chars[1..k]);
             let words: Vec<&str> = body.split(' ').collect();
-            let all_ident = !words.is_empty() && words.iter().all(|w| is_css_ident_word(w));
+            let all_ident = !words.is_empty() && words.iter().all(|w| is_css_ident(w));
             let round_trips = all_ident && words.join(" ") == body;
             if round_trips && !is_reserved_font_family_word(&body) {
                 out.push(body);
@@ -108,9 +129,7 @@ pub fn serialize_font_family(val: &str) -> Option<String> {
                 ));
             }
         } else {
-            // Unquoted: collapse internal whitespace runs to single spaces.
-            let collapsed: Vec<&str> = fam.split_whitespace().collect();
-            out.push(collapsed.join(" "));
+            out.push(family_identifiers(&chars)?);
         }
     }
     Some(out.join(", "))
@@ -163,6 +182,12 @@ pub(crate) fn split_top_level_commas(s: &str) -> Vec<String> {
     let mut buf = String::new();
     while i < bytes.len() {
         let c = bytes[i];
+        if c == '\\' && i + 1 < bytes.len() {
+            buf.push(c);
+            buf.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
         if let Some(q) = quote {
             buf.push(c);
             if c == q {

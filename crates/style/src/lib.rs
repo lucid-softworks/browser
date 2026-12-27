@@ -28,7 +28,7 @@ pub use colors::is_system_color_keyword;
 pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
 pub use computed_style::*;
-pub use declaration::canvas_font;
+pub use declaration::{canvas_font, font_shorthand_family};
 pub use lengths::*;
 pub use selector::*;
 pub use serialize::*;

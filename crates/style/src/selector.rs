@@ -927,7 +927,7 @@ pub(crate) fn is_css_ident(s: &str) -> bool {
 }
 
 /// Consume one escape, including the optional whitespace terminating a hex escape.
-fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
+pub(crate) fn consume_escape(chars: &[char], i: &mut usize) -> Option<char> {
     *i += 1;
     let first = *chars.get(*i)?;
     if !first.is_ascii_hexdigit() {

@@ -632,19 +632,6 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "z-index",
     "zoom",
 ];
-pub(super) const GENERIC_FONT_FAMILIES: &[&str] = &[
-    "cursive",
-    "fantasy",
-    "math",
-    "monospace",
-    "sans-serif",
-    "serif",
-    "system-ui",
-    "ui-monospace",
-    "ui-rounded",
-    "ui-sans-serif",
-    "ui-serif",
-];
 pub(super) const BORDER_STYLE_KW: &[&str] = &[
     "dashed", "dotted", "double", "groove", "hidden", "inset", "none", "outset", "ridge", "solid",
 ];
