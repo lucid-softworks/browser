@@ -7,6 +7,7 @@ pub(crate) mod forms;
 enum Kind {
     Check,
     Radio,
+    Command,
     Popover,
     Submit,
     Reset,
@@ -62,6 +63,16 @@ fn kind(ctx: &mut Ctx, el: &Value, descendants: &[Value]) -> Js<Option<Kind>> {
             "button" if has(ctx, el, "popovertarget") => Some(Popover),
             _ => None,
         },
+        "button"
+            if has(ctx, el, "commandfor")
+                && !matches!(control_type(ctx, el, "").as_str(), "submit" | "reset") =>
+        {
+            if control_type(ctx, el, "") != "button" && forms::owner(ctx, el)?.boolean_value(ctx) {
+                Some(Inert)
+            } else {
+                Some(Command)
+            }
+        }
         "button" => match control_type(ctx, el, "submit").as_str() {
             "submit" => Some(Submit),
             "reset" => Some(Reset),
@@ -170,6 +181,66 @@ fn send(ctx: &mut Ctx, el: &Value, kind: &str, bubbles: bool, cancelable: bool) 
         let _ = invoke(ctx, el, "dispatchEvent", &[e]);
     }
 }
+fn invoke_command(ctx: &mut Ctx, button: &Value) -> Js<()> {
+    let target = ctx.member_get(button, "commandForElement")?;
+    if !flag(ctx, button, "isConnected")? || target.as_obj().is_none() {
+        return Ok(());
+    }
+    // Resolve both the command and its target before listeners can mutate the button.
+    let command = field(ctx, button, "command")?;
+    let op = match &*command {
+        "show-modal" => "showModal",
+        "close" => "close",
+        "request-close" => "requestClose",
+        "show-popover" => "showPopover",
+        "hide-popover" => "hidePopover",
+        "toggle-popover" => "togglePopover",
+        _ if command.starts_with("--") => "",
+        _ => return Ok(()),
+    };
+    let popover = op.ends_with("Popover");
+    if !op.is_empty() && !popover && tag(ctx, &target) != "dialog" {
+        return Ok(());
+    }
+    if popover && field(ctx, &target, "namespaceURI")?.as_ref() != "http://www.w3.org/1999/xhtml" {
+        return Ok(());
+    }
+    let init = object(
+        ctx,
+        &[
+            ("source", button.clone()),
+            ("command", Value::str(command)),
+            ("cancelable", Bool(true)),
+            ("composed", Bool(true)),
+        ],
+    )?;
+    if !crate::events::dispatch::command(ctx, &target, &init)?.boolean_value(ctx)
+        || !flag(ctx, &target, "isConnected")?
+        || op.is_empty()
+    {
+        return Ok(());
+    }
+    if popover {
+        if has(ctx, &target, "popover") {
+            elements::popover(ctx, &target, op, &Undefined)?;
+        }
+        return Ok(());
+    }
+    let id = aria::receiver(ctx, &target)?;
+    if host_state(ctx).doc.borrow().open_popovers.contains(&id)
+        || (op == "showModal") == has(ctx, &target, "open")
+    {
+        return Ok(());
+    }
+    let value = attr(ctx, button, "value")?;
+    let args = if matches!(value, Null | Undefined) {
+        &[][..]
+    } else {
+        std::slice::from_ref(&value)
+    };
+    elements::controls::dialog(ctx, target, op, args)?;
+    Ok(())
+}
 impl Activation {
     pub(crate) fn finish(self, ctx: &mut Ctx, canceled: bool) -> Js<()> {
         if canceled {
@@ -181,6 +252,7 @@ impl Activation {
         let el = self.el;
         match self.kind {
             Inert => {}
+            Command => invoke_command(ctx, &el)?,
             Check | Radio => {
                 for name in ["input", "change"] {
                     send(ctx, &el, name, true, false);

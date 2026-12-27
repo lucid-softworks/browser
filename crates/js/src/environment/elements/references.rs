@@ -180,8 +180,18 @@ fn reflected_keyword(ctx: &mut Ctx, proto: &Value, name: &'static str, key: &'st
             if key == "popover" && matches!(raw, Null | Undefined) {
                 return Ok(Null);
             }
-            let value = ctx.coerce_string(&raw)?.to_ascii_lowercase();
+            let value = ctx.coerce_string(&raw)?;
+            if key == "command" && value.starts_with("--") {
+                return Ok(raw);
+            }
+            let value = value.to_ascii_lowercase();
             Ok(Value::str(match (key, value.as_str()) {
+                (
+                    "command",
+                    "show-modal" | "close" | "request-close" | "show-popover" | "hide-popover"
+                    | "toggle-popover",
+                ) => &value,
+                ("command", _) => "",
                 ("popover", "" | "auto") => "auto",
                 ("popover", "hint") => "hint",
                 ("popover", _) => "manual",
@@ -216,6 +226,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     for &(name, key) in PROPERTIES {
         reference(ctx, &proto, name, key);
     }
+    let button = prototype(ctx, "HTMLButtonElement")?;
+    reference(ctx, &button, "commandForElement", "commandfor");
+    reflected_keyword(ctx, &button, "command", "command");
     let html = prototype(ctx, "HTMLElement")?;
     reflected_keyword(ctx, &html, "popover", "popover");
     for class in ["HTMLButtonElement", "HTMLInputElement"] {
@@ -228,7 +241,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         2,
         Rc::new(|ctx, _, args| {
             if let [el, Value::Str(key), ..] = args {
-                if &**key == "popovertarget" || PROPERTIES.iter().any(|(_, attr)| *attr == &**key) {
+                if matches!(&**key, "popovertarget" | "commandfor")
+                    || PROPERTIES.iter().any(|(_, attr)| *attr == &**key)
+                {
                     clear(ctx, el, key)?;
                 }
             }

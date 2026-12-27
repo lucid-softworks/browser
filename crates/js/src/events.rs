@@ -14,6 +14,7 @@ type Js<T = Value> = Result<T, Value>;
 struct Event {
     storage: Option<WeakObject>,
     initialized: Cell<bool>,
+    trusted: Cell<bool>,
     bubbles: Cell<bool>,
     cancelable: Cell<bool>,
     composed: bool,
@@ -146,7 +147,7 @@ fn get(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
         "defaultPrevented" => Bool(e.canceled.get()),
         "returnValue" => Bool(!e.canceled.get()),
         "cancelBubble" => Bool(e.stop.get()),
-        "isTrusted" => Bool(false),
+        "isTrusted" => Bool(e.trusted.get()),
         "timeStamp" => Num(e.timestamp),
         "eventPhase" => Num(e.phase.get().into()),
         _ => {
@@ -199,6 +200,7 @@ fn action(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             e.bubbles.set(arg(args, 1).boolean_value(ctx));
             e.cancelable.set(arg(args, 2).boolean_value(ctx));
             e.initialized.set(true);
+            e.trusted.set(false);
             e.canceled.set(false);
             e.stop.set(false);
             e.immediate.set(false);

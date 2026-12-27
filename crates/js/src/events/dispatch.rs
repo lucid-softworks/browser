@@ -265,13 +265,23 @@ fn path(ctx: &mut Ctx, target: &Value) -> Js<Vec<Value>> {
     Ok(path)
 }
 
+/// Only user-agent actions may create trusted events. A later dispatchEvent
+/// from script always resets the flag, even for an existing native event.
+pub(crate) fn command(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
+    let event = construct(ctx, "CommandEvent", "command", init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}
 pub(super) fn dispatch(ctx: &mut Ctx, target: &Value, event: &Value) -> Js {
+    dispatch_with_trust(ctx, target, event, false)
+}
+fn dispatch_with_trust(ctx: &mut Ctx, target: &Value, event: &Value, trusted: bool) -> Js {
     let s = state(ctx, event)?;
     let bag = s.storage(ctx)?;
     if !s.initialized.get() || s.dispatching.replace(true) {
         return exception(ctx, "InvalidStateError", "Uninitialized or active event");
     }
 
+    s.trusted.set(trusted);
     let result = (|| {
         let kind = ctx.member_get(&bag, "type")?.to_rust_string_lossy(ctx);
         let path = path(ctx, target)?;
