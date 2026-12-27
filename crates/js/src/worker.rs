@@ -303,6 +303,7 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         cookie_setter,
     );
     register_host_state(scope, &ctx_global.global, state);
+    let realtime = crate::timers::is_realtime(scope);
     let context = ctx_global.clone();
     let initialized = with_realm(scope, &ctx_global, move |cscope| {
         // Each worker needs its own store before either a blob script or importScripts runs.
@@ -327,6 +328,9 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             || crate::messaging::install(cscope, id, crate::messaging::Endpoint::Worker).is_err()
         {
             return false;
+        }
+        if realtime {
+            crate::timers::enter_realtime(cscope);
         }
         // Top-level code may immediately reply or create a nested worker.
         with_workers(cscope, |r, _scope| {
@@ -480,6 +484,33 @@ pub(crate) fn has_pending_network(scope: &mut Ctx) -> bool {
     })
 }
 
+/// Reset interval guards once per outer turn, never on each pump pass.
+pub(crate) fn begin_drain(scope: &mut Ctx) {
+    with_workers(scope, |r, ctx| {
+        for worker in r.borrow().realms.iter().filter(|w| w.alive) {
+            crate::timers::begin_turn(ctx, &worker.context.global);
+        }
+    });
+}
+
+/// Workers created during the page's virtual load must advance with the
+/// live session. Use each realm's own time origin without holding the registry.
+pub(crate) fn enter_realtime(scope: &mut Ctx) {
+    let realms: Vec<_> = with_workers(scope, |r, _| {
+        r.borrow()
+            .realms
+            .iter()
+            .filter(|w| w.alive)
+            .map(|w| w.context.clone())
+            .collect()
+    });
+    for realm in realms {
+        if realm_is_active(scope, &realm) {
+            let _ = with_realm(scope, &realm, crate::timers::enter_realtime);
+        }
+    }
+}
+
 pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
     // Phase 1: collect completed fetches / ws events per realm under a short borrow (try_recv runs
     // no JS). Running worker JS may re-enter WORKER_REG (spawn a sub-worker, terminate), so we must
@@ -572,6 +603,70 @@ mod retirement_tests {
                 "terminated worker must release host data"
             );
         }
+        clear_workers(ctx);
+        crate::clear_frames(ctx);
+    }
+    #[test]
+    fn worker_timers_follow_live_turns_after_virtual_load() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
+        set_page_context(ctx, page);
+
+        let output = eval_source(
+            ctx,
+            r#"
+        var messages = [];
+        const worker = new Worker(URL.createObjectURL(new Blob([`
+            const start=Date.now(); let elapsed=0, count=0;
+            Date.now=()=>start+elapsed;
+            onmessage=e=>elapsed=e.data;
+            setInterval(()=>postMessage(++count),100);
+            setTimeout(()=>postMessage('marker'),5100);
+        `], {type:'text/javascript'})));
+        worker.onmessage=e=>messages.push(e.data);
+        "#,
+            "create",
+        );
+        assert!(output.error.is_none(), "{output:?}");
+        let mut results = [output];
+        let _ = drain_runtime(&mut engine, &mut results, None, None);
+        let ctx = engine.ctx();
+        call_global_fn(ctx, "__enterRealtime", &[]);
+        enter_realtime(ctx);
+        for elapsed in [0, 100, 200, 4999, 5100, 5300] {
+            let ctx = engine.ctx();
+            assert!(
+                eval_source(ctx, &format!("worker.postMessage({elapsed})"), "advance")
+                    .error
+                    .is_none()
+            );
+            for _ in 0..4 {
+                drain_runtime(&mut engine, &mut results, None, None);
+            }
+            let seen = eval_source(engine.ctx(), "messages.join()", "check");
+            assert_eq!(
+                seen.value.as_ref().unwrap().contains("marker"),
+                elapsed >= 5100,
+                "{seen:?}"
+            );
+        }
+        let ctx = engine.ctx();
+        assert_eq!(
+            eval_source(
+                ctx,
+                "messages.filter(x=>typeof x==='number').length >= 5",
+                "count"
+            )
+            .value
+            .as_deref(),
+            Some("true")
+        );
         clear_workers(ctx);
         crate::clear_frames(ctx);
     }
