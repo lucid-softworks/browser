@@ -240,6 +240,7 @@ pub(super) fn install_attributes(
                     key
                 };
                 style_query::set_dom_attribute(&state, id, key, decode_lumen_string(&value));
+                svg_interfaces::members::list_changed(ctx, &obj, &name)?;
                 if name.starts_with("on") {
                     events::handlers::attribute(ctx, &obj, &name, Some(&value))?;
                 }

@@ -8,6 +8,7 @@ mod matrix;
 mod path;
 pub(crate) mod presentation;
 mod values;
+pub(crate) use values::items::changed as list_changed;
 use Value::{Bool, Null, Num, Undefined};
 
 type Js<T = Value> = Result<T, Value>;
