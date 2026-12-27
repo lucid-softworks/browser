@@ -12221,6 +12221,58 @@ mod tests {
     }
 
     #[test]
+    fn inserted_modulepreloads_share_dynamic_import_sources_without_running_them() {
+        let entry = "https://x/start.js".to_owned();
+        let mut modules = ModuleSources::from(std::collections::HashMap::from([(
+            entry.clone(), r#"
+                for (const href of ["./part.js", "/part.js", "https://other.test/x.js", "./retry.js"]) {
+                    const link = document.createElement("link");
+                    link.rel = "modulepreload";
+                    link.href = href;
+                    document.head.appendChild(link);
+                }
+                console.log("before:" + globalThis.loaded);
+                const part = await import("./part.js");
+                const retry = await import("./retry.js");
+                console.log("ready:" + part.name + retry.name);
+            "#.to_owned(),
+        )]));
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requests.clone();
+        modules.preload = Some(std::sync::Arc::new(move |url| {
+            log.lock().unwrap().push(url.to_owned());
+            (url == "https://x/part.js")
+                .then(|| "globalThis.loaded=true;export const name='Sign in';".to_owned())
+        }));
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            Box::new(|url| {
+                (url == "https://x/retry.js").then(|| {
+                    (
+                        "export const name=' Book a demo';".to_owned(),
+                        "text/javascript".to_owned(),
+                    )
+                })
+            }),
+            no_request(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let mut requested = requests.lock().unwrap().clone();
+        requested.sort();
+        assert_eq!(requested, ["https://x/part.js", "https://x/retry.js"]);
+        assert_eq!(
+            all_console(&out),
+            ["before:undefined", "ready:Sign in Book a demo"],
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn dynamic_import_of_on_demand_fetched_module_resolves() {
         // Module A is in the pre-fetched map and dynamically imports B at runtime. B is provided
         // ONLY by the fetcher (not in `modules`), simulating browserscore's per-feature modules

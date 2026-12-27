@@ -270,7 +270,11 @@ pub(crate) fn drain_event_loop(
         // ticks cheap. Worker fetches resolve inside pump_workers below, which also reports the live
         // worker in-flight count.
         let in_flight = page_in_flight + worker_in_flight;
-        budget = if in_flight > 0 {
+        // Sequential dynamic imports can yield through timers between fetches.
+        // Keep the network budget during startup while imports make progress.
+        budget = if in_flight > 0
+            || (load.is_some() && crate::modules::loading_modules(scope, idle_budget))
+        {
             network_budget
         } else {
             idle_budget
