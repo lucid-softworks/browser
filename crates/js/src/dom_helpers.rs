@@ -185,7 +185,7 @@ fn html_markup(doc: &dom::Document, id: dom::NodeId, include_root: bool) -> Stri
     out
 }
 
-fn clear_light_dom(doc: &mut dom::Document, id: dom::NodeId) {
+pub(crate) fn clear_light_dom(doc: &mut dom::Document, id: dom::NodeId) {
     for child in std::mem::take(&mut doc.get_mut(id).children) {
         if doc.get(child).is_shadow_root {
             doc.get_mut(id).children.push(child);
