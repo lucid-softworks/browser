@@ -2270,6 +2270,32 @@ mod tests {
     }
 
     #[test]
+    fn positioned_widget_overlays_label_for_delegated_clicks() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+            <div style="position:relative;width:180px;height:44px">
+             <input type="checkbox" id="trigger" style="position:absolute;top:0;left:0;width:100%;height:100%;margin:0;opacity:0;z-index:2">
+             <label for="trigger" style="display:block;width:180px;height:44px"><span>Languages</span></label>
+            </div>
+            <script>
+              document.addEventListener('click', e=>{
+                e.preventDefault();
+                if(e.target.id==='trigger') document.body.dataset.menu='open';
+              });
+            </script>"#,
+            "widget-overlay.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(90,22).id"),
+            "trigger"
+        );
+        e.dispatch_click(90., 22.);
+        assert_eq!(e.console_eval("document.body.dataset.menu"), "open");
+    }
+
+    #[test]
     fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
         let mut e = load_rendered(
             r#"<body style="margin:0">
