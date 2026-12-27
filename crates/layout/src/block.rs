@@ -1428,10 +1428,66 @@ pub(crate) fn layout_out_of_flow(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) {
-    let cs = match style_of(boxx, styles) {
-        Some(cs) => cs.clone(),
-        None => return,
+    let Some(cs) = style_of(boxx, styles) else {
+        return;
     };
+    let layout = |target: &mut LayoutBox, style: &style::ComputedStyle| {
+        layout_position_candidate(
+            target,
+            cb,
+            parent_content,
+            inline_static,
+            flex_align,
+            anchors,
+            ctx,
+            styles,
+            measurer,
+            style,
+        );
+    };
+    let original = cs.position_tries.as_ref().map(|_| boxx.clone());
+    layout(boxx, cs);
+    if let (Some(original), Some(options)) = (original, &cs.position_tries) {
+        let fits = |b: &LayoutBox| {
+            let m = b.dimensions.margin_box();
+            m.x >= cb.x
+                && m.y >= cb.y
+                && m.x + m.width <= cb.x + cb.width
+                && m.y + m.height <= cb.y + cb.height
+        };
+        if !fits(boxx) {
+            for option in options.iter() {
+                let mut candidate = original.clone();
+                candidate.dimensions.margin = edges_of(option.margin);
+                layout(&mut candidate, option);
+                if fits(&candidate) {
+                    *boxx = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    // Resolve descendants once, using the chosen box's final containing block.
+    let resolve_ctx = Ctx {
+        positioned: boxx.dimensions.padding_box(),
+        ..ctx.for_children(boxx, styles)
+    };
+    resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_position_candidate(
+    boxx: &mut LayoutBox,
+    cb: Rect,
+    parent_content: Rect,
+    inline_static: Option<(f32, f32)>,
+    flex_align: Option<(bool, bool, style::JustifyContent, style::AlignSelf)>,
+    anchors: &anchors::Anchors,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    cs: &style::ComputedStyle,
+) {
     let mut margin = boxx.dimensions.margin;
     let border = boxx.dimensions.border;
     let padding = boxx.dimensions.padding;
@@ -1464,7 +1520,7 @@ pub(crate) fn layout_out_of_flow(
             .strip_prefix("anchor(")
             .and_then(|s| s.strip_suffix(')'))
         {
-            return anchors.inset(&cs, cb, name, args);
+            return anchors.inset(cs, cb, name, args);
         }
         style::eval_with_container_height(expression, cs.font_size, Some(ctx.query_height))
     };
@@ -1769,14 +1825,6 @@ pub(crate) fn layout_out_of_flow(
     let used_bottom = (cb.y + cb.height) - (mb_top + mb.height);
     let used_right = (cb.x + cb.width) - (mb_left + mb.width);
     boxx.used_insets = Some([used_top, used_right, used_bottom, used_left]);
-
-    // Recompute the containing block for nested absolutes now that this box's height (and any
-    // `bottom` re-anchor shift) is final.
-    let resolve_ctx = Ctx {
-        positioned: boxx.dimensions.padding_box(),
-        ..ctx.for_children(boxx, styles)
-    };
-    resolve_out_of_flow(boxx, resolve_ctx, styles, measurer);
 }
 
 /// Apply relative or sticky positioning to `boxx` and its whole subtree without affecting siblings.

@@ -2204,7 +2204,7 @@ pub(crate) fn apply_declaration(
                 });
             }
         }
-        "anchor-name" | "position-anchor" => {
+        "anchor-name" | "position-anchor" | "position-try-fallbacks" => {
             style
                 .extra_properties
                 .insert(prop.into(), val.trim().into());

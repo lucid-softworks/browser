@@ -16,6 +16,7 @@ pub(super) enum Kind {
     Page,
     Keyframe,
     Descriptor,
+    PositionTry,
 }
 #[derive(Clone, Default)]
 pub(super) struct Block {
@@ -110,6 +111,9 @@ impl Block {
         }
     }
     pub fn set(&mut self, name: &str, v: &str, imp: bool, parsing: bool) {
+        if self.kind == Kind::PositionTry && (imp || !css::position_try_descriptor(name)) {
+            return;
+        }
         let v = v.trim();
         if v.is_empty() {
             self.entries.shift_remove(name);

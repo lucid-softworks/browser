@@ -95,7 +95,7 @@ impl Declaration {
         }
     }
 }
-fn trap(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
+fn trap<const POSITION_TRY: bool>(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
     let [target, prop, ..] = args else {
         return Ok(Undefined);
     };
@@ -104,6 +104,15 @@ fn trap(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
     };
     if collections::reflect(ctx, "has", &args[..2])?.boolean_value(ctx) {
         return collections::reflect(ctx, op, &args[..if op == "set" { 3 } else { 2 }]);
+    }
+    if POSITION_TRY && !key.bytes().all(|b| b.is_ascii_digit()) {
+        let supported = css::position_try_descriptor(&syntax::property(key));
+        if op == "has" {
+            return Ok(Bool(supported));
+        }
+        if !supported {
+            return Ok(if op == "set" { Bool(true) } else { Undefined });
+        }
     }
     match op {
         "has" => Ok(Bool(validation::known(&syntax::property(key)))),
@@ -124,7 +133,12 @@ fn trap(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
     }
 }
 pub(super) fn make(ctx: &mut Ctx, kind: Kind, fields: &[(&str, Value)]) -> Js {
-    let obj = instance(ctx, "CSSStyleDeclaration")?;
+    let (class, handler_key) = if kind == Kind::PositionTry {
+        ("CSSPositionTryDescriptors", "cssom.positionTry")
+    } else {
+        ("CSSStyleDeclaration", "cssom.declaration")
+    };
+    let obj = instance(ctx, class)?;
     for (k, v) in fields {
         hidden(ctx, &obj, k, v.clone())?;
     }
@@ -156,14 +170,27 @@ pub(super) fn make(ctx: &mut Ctx, kind: Kind, fields: &[(&str, Value)]) -> Js {
     let set = callback(ctx, "set cssText", 1)?;
     ctx.define_accessor_value(&obj, "length", Some(length), None, false);
     ctx.define_accessor_value(&obj, "cssText", Some(get), Some(set), true);
-    let handler = collections::root(ctx, "cssom.declaration");
+    let handler = collections::root(ctx, handler_key);
     ctx.construct_value(collections::root(ctx, "computed.proxy"), &[obj, handler])
 }
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let handler = ctx.new_object_with_proto(&Null);
-    methods(ctx, &handler, &[("get", 3), ("set", 4), ("has", 2)], trap)?;
+    methods(
+        ctx,
+        &handler,
+        &[("get", 3), ("set", 4), ("has", 2)],
+        trap::<false>,
+    )?;
     let g = ctx.global_this();
     ctx.set_realm_value_for_host(&g, "cssom.declaration", handler);
+    let descriptors = ctx.new_object_with_proto(&Null);
+    methods(
+        ctx,
+        &descriptors,
+        &[("get", 3), ("set", 4), ("has", 2)],
+        trap::<true>,
+    )?;
+    ctx.set_realm_value_for_host(&g, "cssom.positionTry", descriptors);
     let p = prototype(ctx, "Element")?;
     let get = ctx.new_native_fn(
         "get __styleObj",

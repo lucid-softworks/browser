@@ -5514,6 +5514,60 @@ mod tests {
     }
 
     #[test]
+    fn position_try_uses_the_first_fitting_rule_after_descriptor_edits() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            @position-try --near {left:anchor(right); top:anchor(top)}
+            @position-try --far {left: 12px; top: 25px}
+            body {margin:0}
+            #origin {position:absolute; anchor-name:--a; left:10px; top:20px; width:60px; height:40px}
+            #target {position:absolute; position-anchor:--a; left:450px; width:40px; height:40px; position-try-fallbacks:--near, --far}
+            </style><div id="origin"></div><div id="target"></div>"#,
+            "browser_position_try.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("function coords() { const r=target.getBoundingClientRect(); return [r.left,r.top].join(); } coords()"),"70,20");
+        assert_eq!(
+            e.console_eval(
+                "document.querySelector('style').sheet.cssRules[0].style.left='380px'; coords()"
+            ),
+            "12,25"
+        );
+        assert_eq!(
+            e.console_eval("target.style.left='32px'; target.getBoundingClientRect().left"),
+            "32"
+        );
+    }
+
+    #[test]
+    fn position_try_rule_exposes_live_filtered_descriptors() {
+        let doc = html::parse(
+            r#"<style>@position-try --move { left: anchor(right); color:red; }</style>
+        <script>
+        const rule=document.querySelector("style").sheet.cssRules[0];
+        console.log(rule instanceof CSSPositionTryRule, rule.name, rule.style instanceof CSSPositionTryDescriptors);
+        console.log(rule.style.length, rule.style.item(0), rule.style.left);
+        rule.style.left="12px";
+        rule.style.setProperty("position","static");
+        console.log(rule.cssText,rule.style.color===undefined);
+        rule.style.cssText="width:10px; --extra:1;";
+        console.log(rule.cssText);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true --move true",
+                "1 left anchor(right)",
+                "@position-try --move { left: 12px; } true",
+                "@position-try --move { width: 10px; }"
+            ]
+        );
+    }
+
+    #[test]
     fn cssom_edits_after_navigation_resize_gallery_cards() {
         let mut e = load_rendered(
             "<style>.card { width: 90px }</style><body><div id='box' class='card'>item</div>",
