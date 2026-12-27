@@ -2029,6 +2029,38 @@ mod tests {
     }
 
     #[test]
+    fn passive_listener_defaults_distinguish_root_targets_and_explicit_false() {
+        let doc = html::parse(
+            r#"<body><div></div><script>
+        function cancel(target, type, options) {
+            const evt=new Event(type,{cancelable:true});
+            function prevent(e) {e.preventDefault();}
+            target.addEventListener(type,prevent,options);
+            const result=target.dispatchEvent(evt);
+            target.removeEventListener(type,prevent,options);
+            return result + "/" + evt.defaultPrevented;
+        }
+        for(const target of [window,document,document.documentElement,document.body,document.querySelector("div")]){
+            console.log(cancel(target,"touchstart"),cancel(target,"wheel",{passive:undefined}),
+                        cancel(target,"mousewheel",{passive:false}),cancel(target,"touchend",{passive:true}));
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        let root = "true/false true/false false/true true/false";
+        assert_eq!(
+            logs,
+            [
+                root,
+                root,
+                root,
+                root,
+                "false/true false/true false/true true/false"
+            ]
+        );
+    }
+
+    #[test]
     fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
         let mut e = load_rendered(
             r#"<body style="margin:0">
