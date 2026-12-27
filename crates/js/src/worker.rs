@@ -457,6 +457,17 @@ fn realm_is_active(scope: &mut Ctx, realm: &Realm) -> bool {
     })
 }
 
+pub(crate) fn has_pending_fetches(scope: &mut Ctx) -> bool {
+    with_workers(scope, |registry, ctx| {
+        registry.borrow().realms.iter().any(|worker| {
+            worker.alive
+                && ctx
+                    .realm_resource_for_host::<HostState>(&worker.context.global)
+                    .is_some_and(|state| state.in_flight.get() != 0)
+        })
+    })
+}
+
 pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
     // Phase 1: collect completed fetches / ws events per realm under a short borrow (try_recv runs
     // no JS). Running worker JS may re-enter WORKER_REG (spawn a sub-worker, terminate), so we must

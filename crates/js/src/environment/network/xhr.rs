@@ -180,7 +180,7 @@ fn method(ctx: &mut Ctx, xhr: Value, op: &str, args: &[Value]) -> Js {
     let state = number(ctx, &xhr, "readyState")?;
     match op {
         "open" => {
-            let method = ctx.coerce_string(v)?.to_uppercase();
+            let method = normalize_method(&ctx.coerce_string(v)?);
             let url = ctx.coerce_string(arg(args, 1))?;
             let url = body::absolute(ctx, &Value::str(url))?;
             if wurl::Url::parse(&url.to_rust_string_lossy(ctx)).is_err() {

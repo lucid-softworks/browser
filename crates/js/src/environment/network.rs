@@ -8,6 +8,13 @@ mod cors;
 mod fetch;
 mod xhr;
 type Headers = BTreeMap<String, String>;
+// Fetch normalizes only these six methods. Extension methods are case-sensitive.
+pub(super) fn normalize_method(method: &str) -> String {
+    match method.to_ascii_uppercase().as_str() {
+        m @ ("DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT") => m.to_owned(),
+        _ => method.to_owned(),
+    }
+}
 struct Request {
     method: String,
     url: String,
@@ -18,6 +25,7 @@ struct Request {
     origin: String,
     cross: bool,
     hops: u8,
+    preflight: cors::Preflight,
 }
 struct Envelope {
     status: i32,
@@ -110,7 +118,7 @@ fn complete(ctx: &mut Ctx, job: &Value, req: &Request, result: Js<Envelope>) -> 
         Err(e) => invoke(ctx, job, "reject", &[e]),
     }
 }
-fn step(ctx: &mut Ctx, job: Value, req: Request, body: Value) -> Js {
+fn step(ctx: &mut Ctx, job: Value, mut req: Request, body: Value) -> Js {
     if flag(ctx, &job, "settled")? {
         return Ok(Undefined);
     }

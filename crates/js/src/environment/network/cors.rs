@@ -77,6 +77,14 @@ struct Grant {
 #[derive(Default)]
 pub(super) struct Grants(RefCell<HashMap<(String, bool, String), Grant>>);
 
+// OPTIONS and the actual request are separate steps of the same fetch job.
+// Approval covers one hop only, even when the server disables caching.
+pub(super) enum Preflight {
+    Check,
+    Pending(Vec<String>),
+    Approved,
+}
+
 impl Request {
     pub(super) fn new(
         ctx: &mut Ctx,
@@ -103,6 +111,7 @@ impl Request {
             origin: page,
             cross,
             hops: 0,
+            preflight: Preflight::Check,
         })
     }
     fn allowed(&self, h: &Headers) -> bool {
@@ -112,7 +121,7 @@ impl Request {
         grant(h, "access-control-allow-origin", &self.origin)
             && (!self.credentials || grant(h, "access-control-allow-credentials", "true"))
     }
-    fn preflight(&self, ctx: &mut Ctx) -> Js<()> {
+    fn preflight(&mut self, ctx: &mut Ctx, transport: &str) -> Js<Option<Value>> {
         let mut names: Vec<_> = self
             .headers
             .iter()
@@ -122,9 +131,10 @@ impl Request {
             })
             .collect();
         if simple(&self.method) && names.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         names.sort();
+        names.dedup();
         let key = (self.origin.clone(), self.credentials, self.url.clone());
         let cache = ctx
             .realm_resource_for_host::<Grants>(&ctx.global_this())
@@ -137,9 +147,10 @@ impl Request {
                 && (simple(&self.method) || g.methods.contains(&self.method))
                 && names.iter().all(|k| g.headers.contains(k))
         }) {
-            return Ok(());
+            return Ok(None);
         }
         let mut pre = Headers::from([
+            ("Accept".into(), "*/*".into()),
             ("Origin".into(), self.origin.clone()),
             ("Access-Control-Request-Method".into(), self.method.clone()),
         ]);
@@ -148,7 +159,7 @@ impl Request {
         }
         let result = call(
             ctx,
-            "__request",
+            transport,
             &[
                 Value::str("OPTIONS"),
                 Value::str(self.url.clone()),
@@ -156,16 +167,23 @@ impl Request {
                 json_headers(&pre),
             ],
         )?;
-        let env = Envelope::parse(ctx, &result)?;
+        self.preflight = Preflight::Pending(names);
+        Ok(Some(result))
+    }
+    fn check_preflight(&self, ctx: &mut Ctx, env: &Envelope, names: Vec<String>) -> Js<()> {
         let h = &env.headers;
         if !(200..300).contains(&env.status) || !self.allowed(h) {
             return Err(failed(ctx));
         }
-        let methods = tokens(h, "access-control-allow-methods");
-        if !(simple(&self.method)
-            || methods.contains(&self.method.to_ascii_lowercase())
-            || !self.credentials && methods.iter().any(|m| m == "*"))
-        {
+        let method_allowed = h
+            .get("access-control-allow-methods")
+            .is_some_and(|methods| {
+                methods
+                    .split(',')
+                    .map(str::trim)
+                    .any(|m| m == self.method || !self.credentials && m == "*")
+            });
+        if !simple(&self.method) && !method_allowed {
             return Err(failed(ctx));
         }
         let allowed = tokens(h, "access-control-allow-headers");
@@ -184,6 +202,13 @@ impl Request {
             .parse::<u32>()
             .unwrap_or_default();
         if age > 0 {
+            let now = call(ctx, "__loopNow", &[])?
+                .as_num_opt()
+                .unwrap_or_default();
+            let key = (self.origin.clone(), self.credentials, self.url.clone());
+            let cache = ctx
+                .realm_resource_for_host::<Grants>(&ctx.global_this())
+                .unwrap();
             let mut grants = cache.0.borrow_mut();
             grants.retain(|_, v| v.expires > now);
             let g = grants.entry(key).or_default();
@@ -193,11 +218,16 @@ impl Request {
         }
         Ok(())
     }
-    pub(super) fn send(&self, ctx: &mut Ctx, body: &Value, sync: bool) -> Js {
+    pub(super) fn send(&mut self, ctx: &mut Ctx, body: &Value, sync: bool) -> Js {
+        let transport = if sync { "__request" } else { "__startFetch" };
         if self.cross {
             match self.mode.as_str() {
                 "same-origin" => return Err(failed(ctx)),
-                "cors" => self.preflight(ctx)?,
+                "cors" if matches!(self.preflight, Preflight::Check) => {
+                    if let Some(result) = self.preflight(ctx, transport)? {
+                        return Ok(result);
+                    }
+                }
                 _ => {}
             }
         }
@@ -216,7 +246,7 @@ impl Request {
         };
         call(
             ctx,
-            if sync { "__request" } else { "__startFetch" },
+            transport,
             &[
                 Value::str(self.method.clone()),
                 Value::str(self.url.clone()),
@@ -226,6 +256,12 @@ impl Request {
         )
     }
     pub(super) fn process(&mut self, ctx: &mut Ctx, mut env: Envelope) -> Js<Option<Envelope>> {
+        if let Preflight::Pending(names) = std::mem::replace(&mut self.preflight, Preflight::Check)
+        {
+            self.check_preflight(ctx, &env, names)?;
+            self.preflight = Preflight::Approved;
+            return Ok(None);
+        }
         let cors = self.cross && self.mode == "cors";
         if cors && !self.allowed(&env.headers) {
             return Err(failed(ctx));

@@ -73,7 +73,7 @@ fn request(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
             };
         }
         if *key == "method" {
-            value = Value::str(ctx.coerce_string(&value)?.to_uppercase());
+            value = Value::str(network::normalize_method(&ctx.coerce_string(&value)?));
         }
         if *key == "headers" {
             value = headers::make(ctx, &value)?;
