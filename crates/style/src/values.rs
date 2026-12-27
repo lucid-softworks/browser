@@ -231,6 +231,12 @@ pub enum AlignSelf {
 pub enum TrackSize {
     /// minmax(<length>, min-content)
     MinIntrinsic(f32),
+    /// minmax(<length>, max-content)
+    MaxIntrinsic(f32),
+    /// minmax(min-content, <length>)
+    MinContentCapped(f32),
+    /// minmax(max-content, <length>)
+    MaxContentCapped(f32),
     MaxContent,
     MinContent,
     /// minmax(0, <length>)
