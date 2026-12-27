@@ -239,6 +239,11 @@ impl Namespaces {
                     out.push_str(&name);
                     let arg = match name.as_str() {
                         "not" | "is" | "where" | "has" => self.list(arg, depth + 1)?,
+                        "heading" if functional => style::heading_levels(arg)?
+                            .iter()
+                            .map(i32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
                         n if n.starts_with("nth-") => nth(arg)?,
                         _ => arg.to_string(),
                     };

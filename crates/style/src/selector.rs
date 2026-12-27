@@ -140,6 +140,7 @@ pub(crate) enum Pseudo {
     FirstOfType,
     LastOfType,
     OnlyOfType,
+    Heading(Option<Vec<i32>>),
     NthChild(NthArg),
     NthLastChild(NthArg),
     NthOfType(NthArg),
@@ -1272,6 +1273,10 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
             }
             Pseudo::Lang(a.to_ascii_lowercase())
         }
+        "heading" => Pseudo::Heading(match arg {
+            Some(s) => Some(heading_levels(s)?),
+            None => None,
+        }),
         "nth-child" => Pseudo::NthChild(parse_nth(arg?)?),
         "nth-last-child" => Pseudo::NthLastChild(parse_nth(arg?)?),
         "nth-of-type" => Pseudo::NthOfType(parse_nth(arg?)?),
@@ -1878,6 +1883,45 @@ fn attr_value_matches(actual: Option<&str>, a: &AttrSel) -> bool {
     }
 }
 
+/// The functional :heading() accepts a non-empty comma-separated integer list.
+pub fn heading_levels(input: &str) -> Option<Vec<i32>> {
+    input.split(',').map(|s| s.trim().parse().ok()).collect()
+}
+
+/// Walk DOM parents (including the shadow host), not assigned slots. A reset
+/// stops inheritance after contributing its own offset.
+fn heading_level(doc: &dom::Document, id: dom::NodeId, el: &dom::ElementData) -> Option<i32> {
+    if el.namespace.as_deref().unwrap_or(XHTML_NS) != XHTML_NS {
+        return None;
+    }
+    let local = el.tag.rsplit(':').next()?;
+    let [b'h', digit @ b'1'..=b'6'] = local.as_bytes() else {
+        return None;
+    };
+    let mut level = i32::from(digit - b'0');
+    let mut ancestor = Some(id);
+    while let Some(n) = ancestor {
+        let node = doc.get(n);
+        if let dom::NodeData::Element(element) = &node.data {
+            if element.namespace.as_deref().unwrap_or(XHTML_NS) == XHTML_NS {
+                if let Some(value) = element.attrs.get("headingoffset") {
+                    let value = value.trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+                    let digits = value.strip_prefix('+').unwrap_or(value);
+                    let end = digits.bytes().take_while(u8::is_ascii_digit).count();
+                    if let Ok(offset) = digits[..end].parse::<i32>() {
+                        level = level.saturating_add(offset).min(9);
+                    }
+                }
+                if level == 9 || element.attrs.contains_key("headingreset") {
+                    break;
+                }
+            }
+        }
+        ancestor = node.parent;
+    }
+    Some(level)
+}
+
 /// Match a pseudo-class against an element node.
 fn pseudo_matches(
     doc: &dom::Document,
@@ -1888,6 +1932,8 @@ fn pseudo_matches(
 ) -> bool {
     match p {
         Pseudo::Root => el.tag.eq_ignore_ascii_case("html"),
+        Pseudo::Heading(levels) => heading_level(doc, id, el)
+            .is_some_and(|level| levels.as_ref().is_none_or(|list| list.contains(&level))),
         Pseudo::FirstChild => element_index(doc, id).map(|(i, _)| i == 0).unwrap_or(false),
         Pseudo::LastChild => element_index(doc, id)
             .map(|(i, t)| i + 1 == t)
