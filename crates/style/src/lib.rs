@@ -9,6 +9,8 @@
 //! selector (`*`), and grouped comma lists. A single compound like `p.note` (a tag plus one
 //! class/id) is also handled. Descendant combinators (`div p`) are NOT supported.
 
+mod absolute_color;
+pub use absolute_color::serialize_absolute_color;
 mod cascade;
 mod color_mix;
 mod colors;

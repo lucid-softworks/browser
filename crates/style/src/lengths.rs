@@ -74,6 +74,7 @@ fn eval_math(
     let lower = value.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
+        allow_nonfinite: false,
         channels: None,
         percentage_basis: None,
         chars: &chars,
@@ -116,6 +117,18 @@ pub(crate) fn eval_mix_weight(value: &str) -> Option<f32> {
     })
 }
 
+/// CSS math retains NaN and infinity until the consuming channel is resolved.
+pub(crate) fn eval_color_channel(value: &str, em: f32, percent_basis: f32) -> Option<f32> {
+    let chars: Vec<_> = value.chars().collect();
+    evaluate(&mut MathParser {
+        chars: &chars,
+        allow_nonfinite: true,
+        font_size: Some(em),
+        percent_basis,
+        ..Default::default()
+    })
+}
+
 fn evaluate(p: &mut MathParser<'_>) -> Option<f32> {
     p.skip_ws();
     let v = p.parse_expr()?;
@@ -123,7 +136,7 @@ fn evaluate(p: &mut MathParser<'_>) -> Option<f32> {
     if p.pos != p.chars.len() {
         return None; // trailing garbage → bail
     }
-    if v.is_finite() {
+    if p.allow_nonfinite || v.is_finite() {
         Some(v)
     } else {
         None
@@ -135,6 +148,7 @@ fn evaluate(p: &mut MathParser<'_>) -> Option<f32> {
 /// resolved to px (or a unitless number for bare numbers / multipliers).
 #[derive(Default)]
 pub(crate) struct MathParser<'a> {
+    allow_nonfinite: bool,
     channels: Option<(&'a [f32; 4], [&'static str; 4])>,
     percentage_basis: Option<f32>,
     chars: &'a [char],
@@ -188,7 +202,7 @@ impl<'a> MathParser<'a> {
                 Some('/') => {
                     self.pos += 1;
                     let d = self.parse_factor()?;
-                    if d == 0.0 {
+                    if d == 0.0 && !self.allow_nonfinite {
                         return None;
                     }
                     acc /= d;
@@ -241,6 +255,13 @@ impl<'a> MathParser<'a> {
         let name: String = self.chars[name_start..self.pos].iter().collect();
         self.skip_ws();
         if self.peek() != Some('(') {
+            if self.allow_nonfinite {
+                match name.as_str() {
+                    "nan" => return Some(f32::NAN),
+                    "infinity" => return Some(f32::INFINITY),
+                    _ => {}
+                }
+            }
             let (channels, names) = self.channels?;
             let channel = names.iter().position(|&keyword| keyword == name)?;
             return Some(channels[channel]);

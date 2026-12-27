@@ -841,6 +841,30 @@ mod tests {
     }
 
     #[test]
+    fn absolute_color_normalizes_channels_before_paint_quantization() {
+        let doc = html::parse(
+            r#"<div></div><script>
+            const el = document.querySelector('div');
+            for (const value of ['color(srgb 0% 0% 0%)', 'color(srgb 12.5% 0 1 / 60%)',
+                                 'color(display-p3 200% none -10% / 110%)', 'color(xyz 50% 0 0)']) {
+                el.style.color = value;
+                console.log(el.style.color, getComputedStyle(el).color);
+            }
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                "color(srgb 0 0 0) color(srgb 0 0 0)",
+                "color(srgb 0.125 0 1 / 0.6) color(srgb 0.125 0 1 / 0.6)",
+                "color(display-p3 2 none -0.1) color(display-p3 2 none -0.1)",
+                "color(xyz-d65 0.5 0 0) color(xyz-d65 0.5 0 0)"
+            ]
+        );
+    }
+
+    #[test]
     fn gradient_masks_composite_nested_descendants() {
         let path = std::env::temp_dir().join("browser_gradient_masks.html");
         std::fs::write(&path,"<body style='margin:0;background:white'><div style='width:100px;mask-image:linear-gradient(90deg,#0000 20%,#000 80%)'><div style='height:100px;background:red;-webkit-mask-image:linear-gradient(#0000 20%,#000 80%)'></div></div></body>").unwrap();
