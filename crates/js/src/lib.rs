@@ -197,12 +197,8 @@ struct HostState {
     image_natural: RefCell<HashMap<usize, (f32, f32)>>,
     /// Child-frame image completions queued for the next event-loop turn.
     frame_image_loads: RefCell<Vec<usize>>,
-    /// Rasterized RGBA pixels of each `<canvas>` (and decoded `<img>`), keyed by node id, pushed by
-    /// the engine after it rasterizes the display lists. `(width, height, rgba8)` — straight-alpha,
-    /// row-major, 4 bytes/pixel. Backs `ctx.getImageData` and `ctx.drawImage` sizing checks. Empty
-    /// until the first push; reflects the PREVIOUS frame's pixels (a one-render lag — `getImageData`
-    /// after a draw sees the right pixels on the next render).
-    canvas_pixels: RefCell<HashMap<usize, (u32, u32, Vec<u8>)>>,
+    /// Rendered canvas prefixes for synchronous 2D readback in this realm.
+    canvas_pixels: RefCell<environment::canvas::Readbacks>,
     /// Vertical scroll offset (CSS px) at the last push. `__rect` subtracts this to make
     /// `getBoundingClientRect` viewport-relative. No horizontal scroll is tracked.
     viewport_scroll_y: Cell<f32>,
@@ -317,7 +313,7 @@ impl HostState {
             used_margins: RefCell::new(HashMap::new()),
             image_natural: RefCell::new(HashMap::new()),
             frame_image_loads: RefCell::default(),
-            canvas_pixels: RefCell::new(HashMap::new()),
+            canvas_pixels: RefCell::default(),
             viewport_scroll_y: Cell::new(0.0),
             doc_height: Cell::new(0.0),
             page_url: RefCell::new(String::new()),

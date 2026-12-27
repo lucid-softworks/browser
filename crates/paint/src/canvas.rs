@@ -818,8 +818,36 @@ pub fn rasterize_canvas(
     font: Option<&dyn GlyphRasterizer>,
     sources: &HashMap<usize, (&[u8], u32, u32)>,
 ) -> RasterImage {
-    let mut cnv = Canvas::new(cv.width, cv.height);
-    for cmd in &cv.commands {
+    rasterize_canvas_from(cv, font, sources, None)
+}
+
+/// Replay commands appended after an already rendered prefix. Reuse its pixels
+/// so reads retain external images and glyphs supplied by the frame renderer.
+pub fn rasterize_canvas_from(
+    cv: &CanvasList,
+    font: Option<&dyn GlyphRasterizer>,
+    sources: &HashMap<usize, (&[u8], u32, u32)>,
+    prefix: Option<&(usize, RasterImage)>,
+) -> RasterImage {
+    let (mut cnv, start) = match prefix {
+        Some((count, image))
+            if *count <= cv.commands.len()
+                && (image.w, image.h) == (cv.width, cv.height)
+                && image.rgba.len() == cv.width as usize * cv.height as usize * 4 =>
+        {
+            (
+                Canvas {
+                    w: cv.width,
+                    h: cv.height,
+                    px: image.rgba.clone(),
+                    clip: None,
+                },
+                *count,
+            )
+        }
+        _ => (Canvas::new(cv.width, cv.height), 0),
+    };
+    for cmd in &cv.commands[start..] {
         let op = cmd.get("op").map(|o| o.as_str()).unwrap_or("");
         let alpha = cmd.f("alpha", 1.0) as f32;
         // Each command may carry a clip rect (bounding box of the clip path); set it for this op.

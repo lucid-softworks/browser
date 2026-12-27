@@ -1370,11 +1370,7 @@ pub(crate) fn session_thread_main(
                 // persistent context to reach the slot. Fire-and-forget: no reply.
                 let scope = engine.ctx();
                 let state = host_state(scope);
-                let mut map = state.canvas_pixels.borrow_mut();
-                map.clear();
-                for (id, w, h, rgba) in pixels {
-                    map.insert(id, (w, h, rgba));
-                }
+                state.canvas_pixels.borrow_mut().commit(pixels);
             }
             SessionCmd::FramePixels { updates } => {
                 crate::iframe::set_frame_pixels(engine.ctx(), updates)
@@ -1466,6 +1462,57 @@ mod session_tests {
         )
         .0
     }
+    #[test]
+    fn canvas_reads_observe_successive_fills_in_the_same_task() {
+        let session = session();
+        let output = session
+            .repl_eval(
+                r#"
+            const c = document.createElement('canvas');
+            c.width = 2; c.height = 1;
+            const p = c.getContext('2d');
+            const read = () => p.getImageData(0, 0, 1, 1).data;
+            const samples = [];
+            for (const color of ['rgb(0, 255, 0)', '#f00', '#0f0f']) {
+                p.fillStyle = color;
+                p.fillRect(0, 0, 2, 1);
+                samples.push(read());
+            }
+            p.clearRect(0, 0, 2, 1);
+            samples.push(read());
+            samples.map(pixel => pixel.join(',')).join('|')
+        "#,
+            )
+            .0;
+        assert_eq!(output, "0,255,0,255|255,0,0,255|0,255,0,255|0,0,0,0");
+    }
+
+    #[test]
+    fn canvas_readback_replays_only_commands_after_the_rendered_prefix() {
+        let session = session();
+        session.repl_eval(
+            r#"
+            var c = document.createElement('canvas');
+            c.width = 2; c.height = 1;
+            var p = c.getContext('2d');
+            p.fillRect(0,0,2,1);
+        "#,
+        );
+        let lists = paint::canvas::parse_canvas_lists(&session.canvas_lists());
+        let id = lists[0].id;
+        // Simulate pixels only the frame renderer could supply. A second fill
+        // arrives between submission and the worker receiving the bitmap.
+        session.repl_eval("p.fillStyle='blue'; p.fillRect(0,0,1,1)");
+        let frame = vec![(id, 2, 1, vec![0, 255, 0, 255, 0, 255, 0, 255])];
+        session.set_canvas_pixels(frame.clone());
+        let read = "p.getImageData(0,0,2,1).data.join(',')";
+        assert_eq!(session.repl_eval(read).0, "0,0,255,255,0,255,0,255");
+        session.canvas_lists();
+        session.repl_eval("p.clearRect(0,0,2,1); p.fillStyle='red'; p.fillRect(0,0,1,1)");
+        session.set_canvas_pixels(frame);
+        assert_eq!(session.repl_eval(read).0, "255,0,0,255,0,0,0,0");
+    }
+
     #[test]
     fn tick_checkpoints_between_tasks_and_yields_on_mutation() {
         let session = session();

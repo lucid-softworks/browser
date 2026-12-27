@@ -981,8 +981,8 @@ impl Engine {
             let bmp = canvas::rasterize_canvas(&cv, font, &sources);
             next.insert(dom::NodeId(cv.id), bmp);
         }
-        // Push the freshly-rasterized pixels back to the JS Session so getImageData reads real RGBA
-        // (one-render lag — the next getImageData call sees these). Fire-and-forget.
+        // Synchronous getImageData can start with these pixels and replay
+        // only commands recorded since the frame was submitted.
         let pixels: Vec<(usize, u32, u32, Vec<u8>)> = next
             .iter()
             .map(|(id, img)| (id.0, img.w, img.h, img.rgba.clone()))

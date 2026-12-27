@@ -363,6 +363,7 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[V
                 if x + w >= cw as f64 && y + h >= ch as f64 {
                     let list = ctx.member_get(obj, "__list")?;
                     ctx.member_set(&list, "length", Num(0.))?;
+                    pixels::discard(ctx, obj)?;
                     return Ok(Undefined);
                 }
             }

@@ -150,11 +150,7 @@ pub(crate) fn set_frame_pixels(scope: &mut Ctx, updates: Vec<FramePixels>) {
                         state.frame_image_loads.borrow_mut().push(id);
                     }
                 }
-                let mut pixels = state.canvas_pixels.borrow_mut();
-                pixels.clear();
-                for (id, w, h, rgba) in update.canvases {
-                    pixels.insert(id, (w, h, rgba));
-                }
+                state.canvas_pixels.borrow_mut().commit(update.canvases);
             });
         }
     }
