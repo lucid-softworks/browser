@@ -5528,6 +5528,20 @@ mod tests {
     }
 
     #[test]
+    fn css_rotation_turns_the_pixels_of_inline_svg_indicators() {
+        for (angle, upper, lower) in [(90, true, false), (-90, false, true)] {
+            let html = format!(
+                r#"<style>body{{margin:0}} svg{{display:block;transform:rotate({angle}deg)}}</style>
+                <svg width="32" height="32" viewBox="0 0 32 32"><path fill="red" d="M4 4 L28 16 L4 28 Z"/></svg>"#
+            );
+            let e = load_rendered(&html, &format!("browser_svg_rotate_{angle}.html"), 100, 100);
+            assert_eq!(px_at(&e, 9, 8) == (255, 0, 0), upper);
+            assert_eq!(px_at(&e, 9, 23) == (255, 0, 0), lower);
+            assert_eq!(px_at(&e, 16, 16), (255, 0, 0));
+        }
+    }
+
+    #[test]
     fn svg_percentage_viewports_fit_block_and_flex_icons() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
