@@ -287,7 +287,12 @@ impl Engine {
     }
 
     pub fn load_url(&mut self, url: &str) -> i32 {
-        self.load_url_inner(url, true, None)
+        self.load_url_until(url, None)
+    }
+
+    /// Limit the top-level network request to the caller's remaining navigation budget.
+    pub fn load_url_until(&mut self, url: &str, deadline: Option<Instant>) -> i32 {
+        self.load_url_inner(url, true, None, deadline)
     }
 
     /// For shells with their own tab badges. Offer an early paint while scripts
@@ -297,7 +302,7 @@ impl Engine {
         // heap to be released in parallel. Join it by the next load or close.
         self.retiring = self.session.take().map(js::Session::retire);
         self.prepare_navigation();
-        self.load_url_inner(url, false, Some(&mut preview))
+        self.load_url_inner(url, false, Some(&mut preview), None)
     }
 
     fn load_url_inner(
@@ -305,6 +310,7 @@ impl Engine {
         url: &str,
         fetch_icon: bool,
         preview: Option<&mut dyn FnMut(Framebuffer)>,
+        deadline: Option<Instant>,
     ) -> i32 {
         let _host = self.js_context.enter();
         self.font_faces.clear();
@@ -350,7 +356,7 @@ impl Engine {
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
-            let result = net::fetch_navigation(&target, &mut |chunk| {
+            let result = net::fetch_navigation_until(&target, deadline, &mut |chunk| {
                 parser.feed(chunk);
                 // Partial frames are pure cost when nobody is listening — only paint when a frame
                 // callback is installed.

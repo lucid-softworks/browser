@@ -1146,13 +1146,22 @@ pub fn fetch_navigation(
     url: &str,
     on_chunk: &mut dyn FnMut(&[u8]),
 ) -> Result<ResponseMeta, RequestFailure> {
+    fetch_navigation_until(url, None, on_chunk)
+}
+
+/// Stream a navigation with a deadline shared across attempts and retry delays.
+pub fn fetch_navigation_until(
+    url: &str,
+    deadline: Option<std::time::Instant>,
+    on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<ResponseMeta, RequestFailure> {
     // GET-only streaming: no request body or custom headers. Records the network log exactly once.
     request_streaming_core(
         "GET",
         url,
         None,
         &[],
-        RequestKind::Navigation,
+        RequestKind::Navigation(deadline),
         RequestOpts::default(),
         on_chunk,
     )
@@ -1162,7 +1171,7 @@ pub fn fetch_navigation(
 enum RequestKind {
     Resource,
     Bounded(usize),
-    Navigation,
+    Navigation(Option<std::time::Instant>),
 }
 
 /// Read a small HTTP resource, stopping at the first byte over budget.
@@ -1233,7 +1242,7 @@ fn request_streaming_core(
             on_chunk(chunk);
         });
     // Keep the local error page for a denial with no document to render.
-    if kind == RequestKind::Navigation && total == 0 {
+    if matches!(kind, RequestKind::Navigation(_)) && total == 0 {
         if let Ok(meta) = &result {
             if meta.status >= 400 {
                 result = Err(RequestFailure {
@@ -1431,8 +1440,22 @@ fn request_streaming_inner(
     //     would block a single dead sub-resource (image/script) for ~a minute and freeze the
     //     page load. So transport errors get ONE quick retry (catches a transient reset) and a
     //     modest timeout, never the multiply-the-timeout loop.
+    let remaining = || match kind {
+        RequestKind::Navigation(Some(end)) => {
+            end.saturating_duration_since(std::time::Instant::now())
+        }
+        _ => std::time::Duration::MAX,
+    };
     let mut attempt = 0;
     let resp = loop {
+        let timeout = remaining().min(std::time::Duration::from_secs(8));
+        if timeout.is_zero() {
+            return Err(RequestFailure {
+                status: 0,
+                category: "timeout",
+                message: "navigation deadline exceeded".into(),
+            });
+        }
         let ag = if opts.follow_redirects {
             agent()
         } else {
@@ -1446,7 +1469,7 @@ fn request_streaming_inner(
             .request(method, url)
             // Bound the whole request (DNS + connect + read) so one stalled connection can't
             // hang the engine. Kept modest so a dead sub-resource fails fast.
-            .timeout(std::time::Duration::from_secs(8));
+            .timeout(timeout);
         if !has("User-Agent") {
             req = req.set("User-Agent", browser_identity::user_agent());
         }
@@ -1486,7 +1509,7 @@ fn request_streaming_inner(
                 // HTML error documents belong to the responding site. Allow
                 // navigation to display them without retrying or treating the
                 // same response as a successful subresource.
-                let error_document = kind == RequestKind::Navigation
+                let error_document = matches!(kind, RequestKind::Navigation(_))
                     && resp.header("Content-Type").is_some_and(|ct| {
                         ct.split(';')
                             .next()
@@ -1499,7 +1522,7 @@ fn request_streaming_inner(
                 }
                 if (code == 429 || code >= 500) && attempt < 3 {
                     attempt += 1;
-                    std::thread::sleep(backoff(attempt));
+                    std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
                 }
                 return Err(RequestFailure {
@@ -1513,7 +1536,7 @@ fn request_streaming_inner(
             Err(e) => {
                 if attempt < 1 {
                     attempt += 1;
-                    std::thread::sleep(backoff(attempt));
+                    std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
                 }
                 return Err(RequestFailure {
