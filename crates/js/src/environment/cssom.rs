@@ -8,6 +8,7 @@ mod list;
 mod media;
 mod normalize;
 mod parse;
+mod registration;
 mod rule;
 mod selector;
 mod sheet;
@@ -60,6 +61,7 @@ fn namespace(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
                 .ok_or_else(|| ctx.make_error("TypeError", "CSS.escape requires one argument"))?;
             Ok(Value::str(syntax::escape(&ctx.coerce_string(v)?)))
         }
+        "registerProperty" => registration::register(ctx, arg(args, 0)),
         "px" => {
             let ctor = global(ctx, "CSSUnitValue")?;
             ctx.construct_value(ctor, &[arg(args, 0).clone(), Value::str("px")])

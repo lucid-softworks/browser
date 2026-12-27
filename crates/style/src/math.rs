@@ -412,7 +412,7 @@ impl Parser<'_> {
         Some(lhs)
     }
 }
-fn parse(s: &str, metrics: Metrics) -> Option<Quantity> {
+pub(crate) fn parse(s: &str, metrics: Metrics) -> Option<Quantity> {
     parse_with_basis(s, metrics, None)
 }
 fn parse_with_basis(s: &str, metrics: Metrics, basis: Option<f64>) -> Option<Quantity> {
