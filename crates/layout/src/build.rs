@@ -1473,6 +1473,9 @@ pub(crate) fn nearest_element_text_transform(
 pub(crate) fn apply_text_transform(s: &str, t: style::TextTransform) -> String {
     match t {
         style::TextTransform::None => s.to_string(),
+        style::TextTransform::MathAuto => {
+            style::math_auto(s).map_or_else(|| s.to_owned(), |c| c.to_string())
+        }
         style::TextTransform::Uppercase => s.to_uppercase(),
         style::TextTransform::Lowercase => s.to_lowercase(),
         style::TextTransform::Capitalize => {

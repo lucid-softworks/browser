@@ -1291,6 +1291,16 @@ pub(crate) fn presentational_hints(
         out.push(("display".into(), "none".into()));
     }
     if el.namespace.as_deref() == Some("http://www.w3.org/1998/Math/MathML") {
+        if tag == "mi" {
+            let normal = el
+                .attrs
+                .get("mathvariant")
+                .is_some_and(|v| v.eq_ignore_ascii_case("normal"));
+            out.push((
+                "text-transform".into(),
+                if normal { "none" } else { "math-auto" }.into(),
+            ));
+        }
         if let Some(dir) = el.attrs.get("dir") {
             if dir.eq_ignore_ascii_case("rtl") || dir.eq_ignore_ascii_case("ltr") {
                 out.push(("direction".into(), dir.clone()));
@@ -3182,6 +3192,7 @@ pub(crate) fn apply_declaration(
             "uppercase" => style.text_transform = TextTransform::Uppercase,
             "lowercase" => style.text_transform = TextTransform::Lowercase,
             "capitalize" => style.text_transform = TextTransform::Capitalize,
+            "math-auto" => style.text_transform = TextTransform::MathAuto,
             _ => {}
         },
         "letter-spacing" => {

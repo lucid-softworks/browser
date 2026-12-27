@@ -6637,6 +6637,33 @@ mod tests {
     }
 
     #[test]
+    fn selection_math_auto_keeps_source_offsets_and_range_text() {
+        let mut e = load_rendered(
+            r#"<span id="css" style="text-transform:math-auto">A</span><math><mi id="letter">h</mi><mi id="word">Ab</mi><mi id="plain" mathvariant="normal">B</mi></math>"#,
+            "selection-math-auto.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const sel = getSelection();
+            const checks = [];
+            for (const id of ['css','letter','word','plain']) {
+                const el = document.getElementById(id);
+                sel.setBaseAndExtent(el.firstChild, 0, el.firstChild, 1);
+                checks.push(sel.toString(), sel.getRangeAt(0).toString(), el.textContent);
+            }
+            sel.selectAllChildren(document.querySelector("math"));
+            checks.push(sel.toString());
+            checks.join('|')
+        "#
+            ),
+            "𝐴|A|A|ℎ|h|h|A|A|Ab|B|B|B|ℎAbB"
+        );
+    }
+
+    #[test]
     fn selection_collapse_ignores_detached_and_foreign_targets() {
         let mut engine = load_rendered(
             "<p>abcdef</p>",

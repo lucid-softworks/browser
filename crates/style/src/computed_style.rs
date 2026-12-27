@@ -608,6 +608,7 @@ impl ComputedStyle {
                 TextTransform::Uppercase => "uppercase",
                 TextTransform::Lowercase => "lowercase",
                 TextTransform::Capitalize => "capitalize",
+                TextTransform::MathAuto => "math-auto",
             }
             .to_string(),
             "letter-spacing" => {
