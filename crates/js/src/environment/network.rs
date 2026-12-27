@@ -23,6 +23,9 @@ struct Request {
     credentials: bool,
     page: String,
     origin: String,
+    /// Whether the initiating document is a `file:` document. `file:` targets are
+    /// only reachable from a matching `file:` initiator (the local-scheme rule).
+    from_file: bool,
     cross: bool,
     hops: u8,
     preflight: cors::Preflight,

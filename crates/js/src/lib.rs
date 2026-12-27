@@ -9284,6 +9284,90 @@ mod tests {
     }
 
     #[test]
+    fn fetch_file_scheme_from_remote_origin_is_rejected() {
+        // A remote (https) origin must not read local files: fetch("file://…") rejects with a
+        // TypeError and the host request fetcher is never reached.
+        let entry = "https://x/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"fetch("file:///etc/passwd").then(
+                r => console.log("unexpected:" + r.status),
+                e => console.log("caught:" + e.name)
+            );"#
+            .to_string(),
+        );
+
+        let reached = Arc::new(std::sync::Mutex::new(false));
+        let seen = reached.clone();
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, _u, _b, _h| {
+            *seen.lock().unwrap() = true;
+            None
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console.iter().any(|l| l == "caught:TypeError"),
+            "console was {console:?}"
+        );
+        assert!(
+            !*reached.lock().unwrap(),
+            "the host request fetcher must not run for a file:// target"
+        );
+    }
+
+    #[test]
+    fn fetch_file_scheme_from_file_origin_is_allowed() {
+        // A `file:` document may still fetch other `file:` URLs (the local-scheme rule permits a
+        // matching initiator), so the fix must not over-block local page fetches.
+        let entry = "file:///tmp/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"fetch("file:///tmp/data.txt").then(r => r.text()).then(t => console.log("got:" + t));"#
+                .to_string(),
+        );
+
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            assert_eq!(u, "file:///tmp/data.txt");
+            Some(
+                r#"{"ok":true,"status":200,"statusText":"OK","url":"file:///tmp/data.txt","contentType":"text/plain","body":"hello"}"#
+                    .to_string(),
+            )
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "file:///tmp/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console.iter().any(|l| l == "got:hello"),
+            "console was {console:?}"
+        );
+    }
+
+    #[test]
     fn cors_preflight_settles_once_before_load_timeouts() {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = calls.clone();
