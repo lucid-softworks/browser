@@ -15,6 +15,8 @@ use base64::Engine as _;
 
 use crate::json::{obj, parse, Json};
 
+mod bidi;
+
 /// The W3C web element identifier key. Every element reference is a single-key object using it.
 const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 
@@ -52,6 +54,7 @@ struct Session {
     next_window: u64,
     /// Script timeout in ms, from `Set Timeouts` (default 30s, per the WebDriver default).
     script_timeout_ms: u64,
+    bidi: Option<bidi::Endpoint>,
 }
 
 /// Layout needs a font even for pages containing only colored boxes. Headless hosts
@@ -151,6 +154,7 @@ impl Session {
 /// only ever touched by one request at a time.
 #[derive(Default)]
 struct Sessions {
+    address: Option<std::net::SocketAddr>,
     map: HashMap<String, Session>,
 }
 
@@ -217,6 +221,7 @@ pub fn run(port: u16) -> std::io::Result<()> {
 /// blocks on a helper thread, so timers and completed fetches can advance while
 /// a client is idle. A rendezvous channel leaves queued connections to the OS.
 pub fn serve(listener: TcpListener) -> std::io::Result<()> {
+    let address = listener.local_addr()?;
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::Builder::new()
         .name("webdriver-accept".into())
@@ -227,7 +232,10 @@ pub fn serve(listener: TcpListener) -> std::io::Result<()> {
                 }
             }
         })?;
-    let mut sessions = Mutex::new(Sessions::default());
+    let mut sessions = Mutex::new(Sessions {
+        address: Some(address),
+        ..Sessions::default()
+    });
     let interval = Duration::from_millis(16);
     let mut next_tick = Instant::now();
     loop {
@@ -241,6 +249,9 @@ pub fn serve(listener: TcpListener) -> std::io::Result<()> {
                 // Still check the request channel after every frame.
                 next_tick = Instant::now() + interval;
                 for session in active.values_mut() {
+                    if let Some(endpoint) = &mut session.bidi {
+                        endpoint.poll();
+                    }
                     if !session.engine.script_execution_stopped() {
                         session.engine.tick();
                     }
@@ -259,12 +270,21 @@ pub fn serve(listener: TcpListener) -> std::io::Result<()> {
 
 /// Read and parse one HTTP request, dispatch it, and write the JSON response.
 fn handle_connection(mut stream: TcpStream, sessions: &Mutex<Sessions>) -> std::io::Result<()> {
-    let (method, path, body) = match read_request(&mut stream)? {
-        Some(req) => req,
+    let result = match read_request(&mut stream)? {
+        Some(Request::Http { method, path, body }) => dispatch(&method, &path, &body, sessions),
+        Some(Request::Upgrade { path, headers }) => {
+            let mut sessions = sessions.lock().unwrap();
+            let endpoint = path
+                .strip_prefix("/session/")
+                .and_then(|id| sessions.map.get_mut(id))
+                .and_then(|session| session.bidi.as_mut());
+            return match endpoint {
+                Some(endpoint) => endpoint.accept(stream, &headers),
+                None => write_response(&mut stream, 404, "Not Found", "{}"),
+            };
+        }
         None => return Ok(()),
     };
-
-    let result = dispatch(&method, &path, &body, sessions);
     match result {
         Ok(value) => {
             let payload = obj(vec![("value", value)]).to_string();
@@ -291,8 +311,20 @@ fn handle_connection(mut stream: TcpStream, sessions: &Mutex<Sessions>) -> std::
     }
 }
 
+enum Request {
+    Http {
+        method: String,
+        path: String,
+        body: String,
+    },
+    Upgrade {
+        path: String,
+        headers: Vec<u8>,
+    },
+}
+
 /// Read an HTTP request: the request line, headers, and (Content-Length-delimited) body.
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, String, String)>> {
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     // Read until we have the full headers (\r\n\r\n).
@@ -319,8 +351,11 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, Strin
 
     let mut content_length = 0usize;
     for line in lines {
-        if let Some((_, v)) = line.split_once(':') {
-            if line.to_ascii_lowercase().starts_with("content-length:") {
+        if let Some((name, v)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket") {
+                return Ok(Some(Request::Upgrade { path, headers: buf }));
+            }
+            if name.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
             }
         }
@@ -337,7 +372,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, Strin
     }
     body.truncate(content_length);
     let body = String::from_utf8_lossy(&body).to_string();
-    Ok(Some((method, path, body)))
+    Ok(Some(Request::Http { method, path, body }))
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -488,7 +523,7 @@ fn settle_navigation(session: &mut Session) {
 
 fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
     let parsed = parse(body).unwrap_or(Json::Null);
-    // Capabilities: accept anything. Pull a window size if the client offered one.
+    // Read the common capabilities and the first offered alternative.
     let caps = parsed.get("capabilities");
     let always = caps.and_then(|c| c.get("alwaysMatch"));
     let first = caps
@@ -505,6 +540,14 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         }
     }
 
+    let bidi = match always
+        .and_then(|c| c.get("webSocketUrl"))
+        .or_else(|| first.and_then(|c| c.get("webSocketUrl")))
+    {
+        Some(Json::Bool(true)) => Some(bidi::Endpoint::default()),
+        None | Some(Json::Null | Json::Bool(false)) => None,
+        _ => return Err(WdError::invalid_argument("webSocketUrl must be a boolean")),
+    };
     let scale = 1.0f32;
     let engine = window_engine(width, height, scale)?;
 
@@ -526,10 +569,9 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         order: vec![handle],
         next_window: 1,
         script_timeout_ms: 30_000,
+        bidi,
     };
-    sessions.lock().unwrap().map.insert(id.clone(), session);
-
-    let returned_caps = obj(vec![
+    let mut returned_caps = vec![
         ("browserName", Json::Str(browser_identity::NAME.to_string())),
         (
             "browserVersion",
@@ -545,11 +587,22 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         ),
         ("setWindowRect", Json::Bool(true)),
         ("proxy", obj(vec![])),
-    ]);
+    ];
+    let mut sessions = sessions.lock().unwrap();
+    if session.bidi.is_some() {
+        let address = sessions
+            .address
+            .ok_or_else(|| WdError::new(500, "session not created", "Missing WebDriver address"))?;
+        returned_caps.push((
+            "webSocketUrl",
+            Json::Str(format!("ws://{address}/session/{id}")),
+        ));
+    }
+    sessions.map.insert(id.clone(), session);
 
     Ok(obj(vec![
         ("sessionId", Json::Str(id)),
-        ("capabilities", returned_caps),
+        ("capabilities", obj(returned_caps)),
     ]))
 }
 
