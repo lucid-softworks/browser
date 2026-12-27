@@ -5770,6 +5770,40 @@ mod tests {
     }
 
     #[test]
+    fn customized_builtins_keep_native_identity_and_upgrade_clones() {
+        let mut e = load_rendered(
+            r#"<button id="original" is="x-control">Press</button><div id="host"></div>"#,
+            "customized-builtin.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            let count = 0;
+            class Control extends HTMLButtonElement {
+                constructor() { super(); this.serial = ++count; }
+            }
+            customElements.define("x-control", Control, {extends: "button"});
+            const source = document.getElementById("original");
+            source.removeAttribute("is");
+            const fresh = new Control();
+            const byOptions = document.createElement("button", {is: "x-control"});
+            const wrong = document.createElement("div", {is: "x-control"});
+            const plain = document.createElement("button");
+            plain.setAttribute("is", "x-control");
+            document.body.appendChild(plain);
+            const container = document.getElementById("host");
+            container.innerHTML = '<button is="x-control"></button>';
+            const elements = [source, fresh, byOptions, container.firstChild, source.cloneNode(true)];
+            const valid = elements.every(el => el instanceof Control && el instanceof HTMLButtonElement
+                && el.localName === "button" && el.ownerDocument === document && el.constructor === Control);
+            fresh.disabled = true;
+            [valid, count, new Set(elements.map(el => el.serial)).size, fresh.hasAttribute("disabled"),
+                elements[4].textContent, byOptions.hasAttribute("is"), plain instanceof Control,
+                wrong instanceof Control].join("|")
+        "#), "true|5|5|true|Press|false|false|false");
+    }
+
+    #[test]
     fn body_onload_attribute_fires_on_window_load() {
         // `<body onload="...">` is a Window-reflecting body event handler: it sets window.onload and
         // must run when the `load` event fires — even if no script ever touches `document.body`. This

@@ -123,6 +123,16 @@ fn html_markup(doc: &dom::Document, id: dom::NodeId, include_root: bool) -> Stri
             dom::NodeData::Element(e) => {
                 out.push('<');
                 out.push_str(&e.tag);
+                if let Some(name) = doc
+                    .get(id)
+                    .is_value
+                    .as_deref()
+                    .filter(|_| !e.attrs.contains_key("is"))
+                {
+                    out.push_str(" is=\"");
+                    out.push_str(&escape_attr(name));
+                    out.push('"');
+                }
                 for (k, v) in &e.attrs {
                     out.push(' ');
                     out.push_str(k);

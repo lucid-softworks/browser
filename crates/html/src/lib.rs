@@ -1046,7 +1046,12 @@ impl<'a> Parser<'a> {
         if attrs.is_empty() {
             return;
         }
-        if let NodeData::Element(e) = &mut self.doc.get_mut(node).data {
+        // Structural elements can be allocated before their start tag.
+        let current = self.doc.get_mut(node);
+        if current.is_value.is_none() {
+            current.is_value = attrs.get("is").map(|v| v.as_str().into());
+        }
+        if let NodeData::Element(e) = &mut current.data {
             for (k, v) in attrs {
                 e.attrs.entry(k).or_insert(v);
             }
