@@ -4088,6 +4088,33 @@ mod tests {
     }
 
     #[test]
+    fn clipped_max_content_flex_row_preserves_border_box_cards() {
+        let cards = "<article><header>Developer</header><p>Card text</p></article>".repeat(12);
+        let mut e = load_rendered(
+            &format!(
+                r#"<style>
+            body{{margin:0;background:white}}
+            main{{overflow:hidden;margin:0 16px}}
+            section{{display:flex;gap:8px;padding:0 16px;width:max-content}}
+            article{{display:flex;flex-direction:column;justify-content:space-between;
+               box-sizing:border-box;width:360px;height:246px;padding:24px;background:lime}}
+            </style><main><section>{cards}</section></main>"#
+            ),
+            "browser-max-content-cards.html",
+            1280,
+            300,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const cards=[...document.querySelectorAll('article')].map(x=>x.getBoundingClientRect());
+            const track=document.querySelector('section').getBoundingClientRect();
+            return [track.width,cards.every((r,i)=>r.width===360 && r.height===246 && r.x===32+i*368),
+                cards.filter(r=>r.x<1264).length].join('|')
+        })()"#),"4440|true|4");
+        assert_eq!(px_at(&e, 1263, 100), (0, 255, 0));
+        assert_eq!(px_at(&e, 1264, 100), (255, 255, 255));
+    }
+
+    #[test]
     fn flex_header_reserves_inline_button_minimum_width() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
