@@ -1642,6 +1642,20 @@ pub(crate) fn compute_element_style<'a>(
             update_custom_property(&mut vars, &name, value.as_ref());
         }
     }
+    let resolve_index = |value: String| {
+        if !value.contains('(') || value.contains(['\'', '"']) {
+            return value;
+        }
+        let lower = value.to_ascii_lowercase();
+        if !math::has_exponential(&lower)
+            || !lower.contains("sibling-index()")
+            || lower.contains("url(")
+        {
+            return value;
+        }
+        let index = crate::selector::element_index(doc, node_id).map_or(1, |(i, _)| i + 1);
+        lower.replace("sibling-index()", &index.to_string())
+    };
     // Normal (non-important) declarations, in ascending cascade order (later wins).
     for m in &matches {
         for (prop, val) in m.decls {
@@ -1657,6 +1671,7 @@ pub(crate) fn compute_element_style<'a>(
             }
             let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
                 .declaration(prop, val);
+            let resolved = resolve_index(resolved);
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
@@ -1691,6 +1706,7 @@ pub(crate) fn compute_element_style<'a>(
             }
             let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
                 .declaration(prop, val);
+            let resolved = resolve_index(resolved);
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
