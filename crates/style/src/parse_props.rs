@@ -198,7 +198,7 @@ pub(crate) fn parse_line_height(val: &str, font_size: f32) -> Option<f32> {
         return None;
     }
     if has_math_func(&v) {
-        return eval_length(&v, font_size);
+        return font_length(&v, font_size);
     }
     if let Some(p) = v.strip_suffix('%') {
         return p.trim().parse::<f32>().ok().map(|x| x / 100.0 * font_size);

@@ -7023,6 +7023,33 @@ mod tests {
     }
 
     #[test]
+    fn font_shorthand_serializes_family_and_only_nondefault_components() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                 const el = document.querySelector('div'), s = el.style;
+                 s.font = 'normal xx-small/normal serif';
+                 console.log(s.font, s.fontSize, s.fontFamily, getComputedStyle(el).font);
+                 s.font = 'condensed bold small-caps italic 20px/1.5 FB Armada';
+                 console.log(s.font);
+                 console.log(getComputedStyle(el).font);
+                 s.fontFamily = 'Menu';
+                 s.lineHeight = 'normal';
+                 console.log(s.font);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                "xx-small serif xx-small serif 9px serif",
+                "italic small-caps bold condensed 20px / 1.5 FB Armada",
+                "italic small-caps 700 condensed 20px / 30px FB Armada",
+                "italic small-caps bold condensed 20px Menu"
+            ]
+        );
+    }
+
+    #[test]
     fn normal_line_height_uses_font_metrics() {
         use layout::TextMeasurer;
         let font = SystemFont::from_bytes(

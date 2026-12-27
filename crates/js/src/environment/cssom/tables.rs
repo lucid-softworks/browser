@@ -141,15 +141,6 @@ pub(super) const ALL_LONGHANDS: &[&str] = &[
     "border-inline-start-color",
     "border-inline-end-color",
 ];
-pub(super) const FONT_VARIANT_LONGHANDS: &[&str] = &[
-    "font-variant-ligatures",
-    "font-variant-caps",
-    "font-variant-alternates",
-    "font-variant-numeric",
-    "font-variant-east-asian",
-    "font-variant-position",
-    "font-variant-emoji",
-];
 pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
     "border",
     "border-width",
@@ -182,6 +173,7 @@ pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
     "place-items",
     "place-self",
     "columns",
+    "font",
     "font-variant",
 ];
 pub(super) const KNOWN_PROPERTIES: &[&str] = &[
@@ -984,6 +976,21 @@ pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
             "column-rule-style",
             "column-rule-color",
         ],
+        "font" => &[
+            "font-style",
+            "font-variant-ligatures",
+            "font-variant-caps",
+            "font-variant-alternates",
+            "font-variant-numeric",
+            "font-variant-east-asian",
+            "font-variant-position",
+            "font-variant-emoji",
+            "font-weight",
+            "font-stretch",
+            "font-size",
+            "line-height",
+            "font-family",
+        ],
         "font-variant" => &[
             "font-variant-ligatures",
             "font-variant-caps",
@@ -1019,21 +1026,6 @@ pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
 }
 pub(super) fn keywords(name: &str) -> &'static [&'static str] {
     match name {
-        "font" => &[
-            "font-style",
-            "font-variant-ligatures",
-            "font-variant-caps",
-            "font-variant-alternates",
-            "font-variant-numeric",
-            "font-variant-east-asian",
-            "font-variant-position",
-            "font-variant-emoji",
-            "font-weight",
-            "font-stretch",
-            "font-size",
-            "line-height",
-            "font-family",
-        ],
         "background" => &[
             "background-image",
             "background-position-x",

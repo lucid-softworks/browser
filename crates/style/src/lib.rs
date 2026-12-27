@@ -28,7 +28,7 @@ pub use colors::is_system_color_keyword;
 pub use colors::parse_rgba_ctx;
 pub use colors::system_color;
 pub use computed_style::*;
-pub use declaration::{canvas_font, font_shorthand_family};
+pub use declaration::{canvas_font, parse_font_shorthand, FontShorthand};
 pub use lengths::*;
 pub use selector::*;
 pub use serialize::*;
@@ -999,6 +999,16 @@ mod tests {
         }
         let s = cs_of("<p>x</p>", "p{font: 542.5 20px serif}", |e| e.tag == "p");
         assert_eq!(s.font_weight, 542.5);
+    }
+
+    #[test]
+    fn font_shorthand_percentages_in_math_use_font_metrics() {
+        let cs = cs_of(
+            "<div>x</div>",
+            "div { font: calc(50% + 2px)/calc(120% + 1em) serif }",
+            |e| e.tag == "div",
+        );
+        assert_eq!(cs.get_property("font"), "10px / 22px serif");
     }
 
     #[test]
