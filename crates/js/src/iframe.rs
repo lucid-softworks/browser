@@ -551,7 +551,16 @@ fn build_browsing_context(
     let (doc, frame_url, frame_charset) = match &srcdoc {
         Some(s) => (parse_frame_text(s), url.to_string(), None),
         None => {
-            if let Some((html, charset)) = decode_data_url(url) {
+            if url.starts_with("blob:") {
+                let data = crate::worker::object_url_data(scope, url);
+                let Some(crate::worker::ObjectUrlData::Html { bytes, mime }) = data.as_deref()
+                else {
+                    return false;
+                };
+                let doc = html::parse_bytes(bytes, mime);
+                let charset = doc.source_encoding.map(str::to_owned);
+                (doc, url.to_string(), charset)
+            } else if let Some((html, charset)) = decode_data_url(url) {
                 (parse_frame_text(&html), url.to_string(), charset)
             } else if url.is_empty() || url == "about:blank" {
                 (dom::Document::new(), "about:blank".to_string(), None)
