@@ -1532,7 +1532,12 @@ pub(crate) fn apply_declaration(
         prop,
         "width" | "height" | "left" | "right" | "top" | "bottom"
     ) {
-        if val.to_ascii_lowercase().contains("cqh") {
+        if matches!(prop, "left" | "right" | "top" | "bottom")
+            && val.starts_with("anchor(")
+            && val.ends_with(')')
+        {
+            style.extra_properties.insert(prop.into(), val.into());
+        } else if val.to_ascii_lowercase().contains("cqh") {
             if eval_with_container_height(val, style.font_size, Some(100.0)).is_none() {
                 return;
             }
@@ -2180,6 +2185,11 @@ pub(crate) fn apply_declaration(
                     )
                 });
             }
+        }
+        "anchor-name" | "position-anchor" => {
+            style
+                .extra_properties
+                .insert(prop.into(), val.trim().into());
         }
         "top" => {
             style.top = parse_length_fs(val, style.font_size);
