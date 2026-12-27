@@ -35,6 +35,13 @@ fn supports(ctx: &mut Ctx, args: &[Value]) -> Js<bool> {
         return Ok(check(&input, &ctx.coerce_string(arg(args, 1))?));
     }
     let s = input.trim();
+    if syntax::function(s, "selector") && s.to_ascii_lowercase().contains("::view-transition") {
+        return Ok(s
+            .split_once('(')
+            .and_then(|(_, body)| body.strip_suffix(')'))
+            .and_then(|body| selector::Namespaces::default().normalize(body))
+            .is_some());
+    }
     if ["selector", "font-tech", "font-format"]
         .iter()
         .any(|f| syntax::function(s, f))

@@ -207,6 +207,7 @@ impl Namespaces {
                     s = &s[if double { 2 } else { 1 }..];
                     let name = ident(s)?.to_ascii_lowercase();
                     s = &s[name.len()..];
+                    let functional = s.starts_with('(');
                     let arg = if let Some(raw) = s.strip_prefix('(') {
                         let i = find(raw, ')')?;
                         s = &raw[i + 1..];
@@ -214,6 +215,18 @@ impl Namespaces {
                     } else {
                         ""
                     };
+                    if name.starts_with("view-transition") {
+                        if !double || depth != 0 {
+                            return None;
+                        }
+                        out.push_str("::");
+                        out.push_str(&style::view_transition_pseudo(
+                            &name,
+                            functional.then_some(arg),
+                            s,
+                        )?);
+                        break;
+                    }
                     if PSEUDO_ELEMENTS.contains(&name.as_str()) && arg.is_empty() {
                         out.push_str("::");
                         out.push_str(&name);
