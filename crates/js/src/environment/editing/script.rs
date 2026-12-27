@@ -63,43 +63,13 @@ pub(super) fn query(ctx: &mut Ctx, name: &str, op: &str) -> Js {
     if op == "queryCommandEnabled" {
         return Ok(Bool(true));
     }
-    let runs = selected_runs(ctx, &range, &host)?;
+    let runs = format::visible_runs(ctx, &range, &host)?;
     let (enabled, mixed) = state(ctx, &range, &host, &runs, requested(name))?;
     Ok(Bool(if op == "queryCommandIndeterm" {
         mixed
     } else {
         enabled
     }))
-}
-
-fn selected_runs(ctx: &mut Ctx, range: &Value, host: &Value) -> Js<Vec<Run>> {
-    let mut visible = Vec::new();
-    for run in format::collect_runs(ctx, range, host, true)? {
-        let node = &run.0;
-        if run.3 != 0.
-            && field(ctx, node, "data")?
-                .chars()
-                .all(|c| c.is_ascii_whitespace())
-        {
-            let parent = ctx.member_get(node, "parentElement")?;
-            if !matches!(
-                computed(ctx, &parent, "whiteSpace")?.as_ref(),
-                "pre" | "pre-wrap" | "break-spaces"
-            ) {
-                let prev = ctx.member_get(node, "previousSibling")?;
-                let next = ctx.member_get(node, "nextSibling")?;
-                if !prev.boolean_value(ctx)
-                    || !next.boolean_value(ctx)
-                    || block_sibling(ctx, &prev)?
-                    || block_sibling(ctx, &next)?
-                {
-                    continue;
-                }
-            }
-        }
-        visible.push(run)
-    }
-    Ok(visible)
 }
 
 fn plain_script(ctx: &mut Ctx, node: &Value) -> Js<bool> {
@@ -197,7 +167,7 @@ pub(super) fn toggle(ctx: &mut Ctx, name: &str) -> Js<bool> {
     let Some((sel, range, host)) = active_range(ctx)? else {
         return Ok(false);
     };
-    let mut runs = selected_runs(ctx, &range, &host)?;
+    let mut runs = format::visible_runs(ctx, &range, &host)?;
     let wanted = requested(name);
     let (enabled, _) = state(ctx, &range, &host, &runs, wanted)?;
     let wanted = if enabled { 0 } else { wanted };

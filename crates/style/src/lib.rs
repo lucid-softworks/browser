@@ -16,6 +16,8 @@ mod color_mix;
 mod colors;
 mod computed_style;
 mod declaration;
+mod display;
+pub use display::display_value;
 mod filters;
 pub use filters::serialize_filter;
 mod gradient;
@@ -26,6 +28,7 @@ mod parse_props;
 mod position_area;
 pub use position_area::position_area;
 mod queries;
+pub mod registration;
 mod relative_rgb;
 mod selector;
 mod serialize;
@@ -1411,7 +1414,7 @@ mod tests {
         assert_eq!(map[&a].display, Display::Flex);
         assert_eq!(map[&a].position, Position::Relative);
         assert_eq!(map[&b].display, Display::Grid);
-        assert_eq!(map[&c].display, Display::InlineBlock);
+        assert_eq!(map[&c].display, Display::Block);
         assert_eq!(map[&c].position, Position::Absolute);
     }
 

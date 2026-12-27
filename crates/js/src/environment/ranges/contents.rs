@@ -31,7 +31,13 @@ enum Part {
 }
 // Plan both partial branches before touching the tree. This also rejects a
 // contained doctype before extraction can remove any of its siblings.
-fn plan(ctx: &mut Ctx, ancestor: NodeId, a: &Point, b: &Point) -> Js<Vec<Part>> {
+fn plan(
+    ctx: &mut Ctx,
+    ancestor: NodeId,
+    a: &Point,
+    b: &Point,
+    for_fragment: bool,
+) -> Js<Vec<Part>> {
     let mut parts = vec![];
     let mut todo = vec![(ancestor, false)];
     while let Some((n, close)) = todo.pop() {
@@ -54,7 +60,7 @@ fn plan(ctx: &mut Ctx, ancestor: NodeId, a: &Point, b: &Point) -> Js<Vec<Part>> 
             if p.cmp(ctx, b) >= 0 {
                 continue;
             }
-            if kind(ctx, n) == 10 {
+            if for_fragment && kind(ctx, n) == 10 {
                 return Err(exception(
                     ctx,
                     "HierarchyRequestError",
@@ -113,7 +119,7 @@ fn transfer(ctx: &mut Ctx, r: &Value, extract: bool) -> Js {
         }
     };
     let mut stack = vec![ctx.member_get(&frag, "__node")?];
-    for part in plan(ctx, ancestor, &a, &b)? {
+    for part in plan(ctx, ancestor, &a, &b, true)? {
         let dest = stack.last().unwrap().clone();
         let child = match part {
             Part::Close => {
@@ -301,7 +307,30 @@ fn run(ctx: &mut Ctx, r: Value, op: &str, args: &[Value]) -> Js {
                     a.offset.max(b.offset),
                 );
             }
-            Ok(Value::str(""))
+            // A selection wrapped in a link can span several text nodes
+            // and inline elements. Read the same partial branches as
+            // cloneContents, without cloning nodes or including comments.
+            let (Some(start), Some(end)) = (a.id, b.id) else {
+                return Ok(Value::str(""));
+            };
+            let Some(root) = common(ctx, start, end) else {
+                return Ok(Value::str(""));
+            };
+            let mut out = String::new();
+            for part in plan(ctx, root, &a, &b, false)? {
+                let value = match part {
+                    Part::Whole(n) if matches!(kind(ctx, n), 1 | 3 | 4) => {
+                        call(ctx, "__textContent", &[num(n)])?
+                    }
+                    Part::Text(n, lo, hi) if matches!(kind(ctx, n), 3 | 4) => {
+                        let text = call(ctx, "__textContent", &[num(n)])?;
+                        character::slice(ctx, &text, lo, hi)?
+                    }
+                    _ => continue,
+                };
+                out.push_str(&ctx.coerce_string(&value)?);
+            }
+            Ok(Value::str(out))
         }
         _ => {
             let (a, b) = pair(ctx, &r)?;

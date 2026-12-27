@@ -157,6 +157,36 @@ pub(super) fn collect_runs(
     Ok(runs)
 }
 
+pub(super) fn visible_runs(ctx: &mut Ctx, range: &Value, host: &Value) -> Js<Vec<Run>> {
+    let mut visible = Vec::new();
+    for run in collect_runs(ctx, range, host, true)? {
+        let node = &run.0;
+        if run.3 != 0.
+            && field(ctx, node, "data")?
+                .chars()
+                .all(|c| c.is_ascii_whitespace())
+        {
+            let parent = ctx.member_get(node, "parentElement")?;
+            if !matches!(
+                computed(ctx, &parent, "whiteSpace")?.as_ref(),
+                "pre" | "pre-wrap" | "break-spaces"
+            ) {
+                let prev = ctx.member_get(node, "previousSibling")?;
+                let next = ctx.member_get(node, "nextSibling")?;
+                if !prev.boolean_value(ctx)
+                    || !next.boolean_value(ctx)
+                    || block_sibling(ctx, &prev)?
+                    || block_sibling(ctx, &next)?
+                {
+                    continue;
+                }
+            }
+        }
+        visible.push(run)
+    }
+    Ok(visible)
+}
+
 pub(super) fn remove(ctx: &mut Ctx) -> Js<bool> {
     let Some((sel, range, host)) = active_range(ctx)? else {
         return Ok(false);
