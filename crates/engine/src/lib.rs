@@ -167,6 +167,8 @@ pub struct Engine {
     /// stylesheets after load; consulted (alongside `font`) when measuring/painting text whose
     /// computed `font-family` names a declared face.
     font_faces: HashMap<String, SystemFont>,
+    script_fonts: font::script::ScriptFonts,
+    active_fonts: Option<HashMap<String, SystemFont>>,
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
@@ -476,6 +478,43 @@ mod tests {
         );
         let (_, logs) = run_scripts(doc, "https://example.org/");
         assert_eq!(logs, ["U+41", "U+A0-AF, U+1E-20", "U+A0-AF, U+1E-20 Demo"]);
+    }
+
+    #[test]
+    fn font_face_loads_a_local_resource_and_tracks_set_membership() {
+        let dir = std::env::temp_dir().join(format!("browser_script_font_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(
+            dir.join("face.ttf"),
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf"),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            r#"<body><span style="font-family:TestFace">Hello</span><script>
+        const face=new FontFace("TestFace","url(face.ttf)",{weight:"500"});
+        const pending=face.loaded;
+        face.load().then(f=>document.fonts.add(f));
+        </script>"#,
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        e.render();
+        assert_eq!(e.console_eval("[face.status,face.weight,pending===face.loaded,document.fonts.has(face),document.fonts.size,document.fonts.check('500 16px TestFace')].join('|')"),"loaded|500|true|true|1|true");
+        assert!(e
+            .active_fonts
+            .as_ref()
+            .is_some_and(|m| m.contains_key("testface")));
+        assert_eq!(
+            e.console_eval("document.fonts.delete(face);document.fonts.size"),
+            "0"
+        );
+        e.render();
+        assert!(!e.active_fonts.as_ref().unwrap().contains_key("testface"));
+        assert_eq!(e.console_eval("const bad=new FontFace('Bad','url(data:,bad)');bad.load().catch(()=>{});bad.status"),"error");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
