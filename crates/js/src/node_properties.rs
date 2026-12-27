@@ -170,7 +170,16 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                         })
                     }
                     "innerHTML" => call(ctx, "__innerHTML", &[number]),
-                    "outerHTML" => call(ctx, "__outerHTML", &[number]),
+                    "outerHTML" => {
+                        let owner = ctx.member_get(&obj, "ownerDocument")?;
+                        if owner.as_obj().is_some()
+                            && matches!(ctx.member_get(&owner, "__xmlDoc")?, Value::Bool(true))
+                        {
+                            environment::xml::serialize(ctx, &obj)
+                        } else {
+                            call(ctx, "__outerHTML", &[number])
+                        }
+                    }
                     _ => call(ctx, "__innerText", &[number]),
                 }
             }),
