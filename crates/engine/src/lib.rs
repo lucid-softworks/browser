@@ -1475,6 +1475,29 @@ mod tests {
     }
 
     #[test]
+    fn box_quads_preserve_corner_order_and_relative_coordinates() {
+        let mut e = load_rendered(
+            "<body style='margin:0'><div style='margin-left:15px;width:80px;height:40px'></div><p hidden></p>",
+            "box-quads.html", 320, 200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const el = document.querySelector('div');
+            const q = el.getBoxQuads({relativeTo:el})[0];
+            const mapped = document.convertQuadFromNode(q,el);
+            const b = mapped.getBounds();
+            return [q instanceof DOMQuad,q.p1 instanceof DOMPoint,q.p1.x,q.p1.y,
+                    q.p2.x,q.p2.y,q.p3.x,q.p3.y,q.p4.x,q.p4.y,b.left,b.width,
+                    document.querySelector('p').getBoxQuads().length,
+                    document.createElement('span').getBoxQuads().length].join(',');
+        })()"#
+            ),
+            "true,true,0,0,80,0,80,40,0,40,15,80,0,0"
+        );
+    }
+
+    #[test]
     fn bounding_client_rect_and_metrics_report_real_geometry() {
         // A div with an explicit 200x80 box. After load+layout the engine pushes the laid-out rects
         // to the JS session, so getBoundingClientRect / offsetWidth / offsetHeight read real values

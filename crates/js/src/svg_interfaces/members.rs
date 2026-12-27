@@ -8,6 +8,7 @@ mod matrix;
 mod path;
 pub(crate) mod presentation;
 mod values;
+pub(crate) use graphics::client_rect;
 use Value::{Bool, Null, Num, Undefined};
 
 type Js<T = Value> = Result<T, Value>;

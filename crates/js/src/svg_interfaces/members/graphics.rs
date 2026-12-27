@@ -125,6 +125,52 @@ fn ctm(ctx: &mut Ctx, mut id: NodeId) -> Js<Matrix> {
     }
     Ok(m)
 }
+/// SVG graphics inside a viewport are painted by SVG rather than by
+/// layout. Project their local bounds into the outer CSS box.
+pub(crate) fn client_rect(ctx: &mut Ctx, id: NodeId) -> Js<Option<[f64; 4]>> {
+    let name = tag(ctx, id);
+    if name == "svg"
+        || !(graphic(&name) || container(&name) || matches!(name.as_str(), "tspan" | "textpath"))
+    {
+        return Ok(None);
+    }
+    let mut root = id;
+    loop {
+        let name = tag(ctx, root);
+        if name == "svg" {
+            break;
+        }
+        if name.is_empty()
+            || matches!(
+                name.as_str(),
+                "defs" | "symbol" | "marker" | "clippath" | "mask"
+            )
+        {
+            return Ok(None);
+        }
+        let el = wrap(ctx, root)?;
+        if style(ctx, &el, "display")? == "none" {
+            return Ok(None);
+        }
+        let Some(parent) = host_state(ctx).doc.borrow().get(root).parent else {
+            return Ok(None);
+        };
+        root = parent;
+    }
+    let rect = ctx.member_get(&ctx.global_this(), "__rect")?;
+    let viewport = ctx.invoke(rect, Undefined, &[Num(root.0 as f64)])?;
+    if viewport.as_obj().is_none() {
+        return Ok(None);
+    }
+    let b = bounds(ctx, id)?.mapped(ctm(ctx, id)?);
+    Ok(Some([
+        field(ctx, &viewport, "left")? + b.x,
+        field(ctx, &viewport, "top")? + b.y,
+        b.w,
+        b.h,
+    ]))
+}
+
 fn style(ctx: &mut Ctx, el: &Value, name: &str) -> Js<String> {
     let v = computed::query(ctx, el, name)?;
     Ok(ctx.coerce_string(&v)?.to_string())
