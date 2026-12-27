@@ -7748,6 +7748,58 @@ mod tests {
     }
 
     #[test]
+    fn streaming_html_preserves_live_open_elements_across_writes() {
+        let doc = html::parse(
+            r#"<div></div><script>
+            const host=document.querySelector('div');
+            const writer=host.streamHTML({sanitizer:{replaceWithChildrenElements:['section']}}).getWriter();
+            (async()=>{
+                await writer.write('<article><section>');
+                const first=host.firstChild;
+                console.log(host.innerHTML);
+                await writer.write('<span>kept</span></section></article>');
+                await writer.close();
+                console.log(host.innerHTML,first===host.firstChild);
+            })();
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "<article></article>",
+                "<article><span>kept</span></article> true"
+            ]
+        );
+    }
+
+    #[test]
+    fn streaming_html_filters_complete_subtrees_across_chunk_boundaries() {
+        let doc = html::parse(
+            r#"<div>keep</div><script>
+          const host=document.querySelector('div');
+          try {host.streamHTML({sanitizer:{elements:['div'],removeElements:['div']}});}
+          catch(e){console.log(e.name,host.textContent);}
+          const config={elements:['div']};
+          const writer=host.streamHTML({sanitizer:config}).getWriter();
+          config.elements.push('span');
+          (async()=>{
+            await writer.write('<di');
+            await writer.write('v>A</div><sp');
+            console.log(host.innerHTML);
+            const first=host.firstChild;
+            await writer.write('an>B</span><!-- spl');
+            await writer.write('it -->');
+            await writer.close();
+            console.log(host.textContent,first===host.firstChild);
+          })();
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["TypeError keep", "<div>A</div>", "A true"]);
+    }
+
+    #[test]
     fn sanitizer_set_html_filters_before_replacing_the_light_dom() {
         let doc = html::parse(
             r#"<article>old</article><script>

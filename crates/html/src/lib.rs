@@ -240,6 +240,43 @@ pub fn parse(html: &str) -> Document {
     Parser::new(html).run()
 }
 
+/// Return a boundary after a complete top-level element or comment. Keep
+/// unfinished tokens, text references and open subtrees for the next write.
+/// Using the tree builder avoids treating delimiters inside attributes, raw
+/// text or nested elements as independent fragments.
+pub fn complete_fragment_prefix(html: &str, context: &str) -> (usize, bool) {
+    if is_rawtext(context) || is_rcdata(context) || context == "plaintext" || !html.contains('>') {
+        return (0, false);
+    }
+    let mut parser = Parser::new(html);
+    parser.ensure_body();
+    parser.context = Some(context);
+    parser.doc.quirks_mode = false;
+    let mut complete = 0;
+    let mut open = false;
+    let mut count = parser.doc.len();
+    parser.consume_tokens(|p, start| {
+        // A complete start tag can be published before its children arrive.
+        // Do not expose a truncated attribute, comment or raw-text token.
+        let token = &p.input[start..p.pos];
+        open = p.current_parent().0 >= count
+            && token.starts_with(b"<")
+            && token.ends_with(b">")
+            && !is_rawtext(p.tag_of(p.current_parent()))
+            && !is_rcdata(p.tag_of(p.current_parent()));
+        count = p.doc.len();
+        if Some(p.current_parent()) != p.body || !p.pending_formatting.is_empty() {
+            return;
+        }
+        if (token.starts_with(b"</") && token.ends_with(b">"))
+            || (token.starts_with(b"<!--") && token.ends_with(b"-->"))
+        {
+            complete = p.pos;
+        }
+    });
+    (complete, open && complete == 0)
+}
+
 /// Parse into a disposable arena with the receiving element as the context.
 /// Keep the synthetic document skeleton separate from the fragment contents.
 /// If table wrappers will be replaced by their children, there is no table
@@ -320,6 +357,7 @@ struct Parser<'a> {
     body: Option<NodeId>,
     context: Option<&'a str>,
     unwrap_tables: bool,
+    pending_formatting: Vec<ElementData>,
 }
 
 impl<'a> Parser<'a> {
@@ -338,6 +376,7 @@ impl<'a> Parser<'a> {
             body: None,
             context: None,
             unwrap_tables: false,
+            pending_formatting: Vec::new(),
         }
     }
 
@@ -480,8 +519,9 @@ impl<'a> Parser<'a> {
         body
     }
 
-    fn run(mut self) -> Document {
+    fn consume_tokens(&mut self, mut consumed: impl FnMut(&Self, usize)) {
         while self.pos < self.input.len() {
+            let start = self.pos;
             let c = self.input[self.pos];
             if c == b'<' {
                 // Possible tag/comment/doctype. Peek ahead.
@@ -528,7 +568,12 @@ impl<'a> Parser<'a> {
                 // Text. Accumulate decoded characters until the next '<'.
                 self.consume_text_until_lt();
             }
+            consumed(self, start);
         }
+    }
+
+    fn run(mut self) -> Document {
+        self.consume_tokens(|_, _| {});
         self.flush_text();
         // Guarantee the full skeleton even for empty / comment-only / head-only input so
         // `document.body` is never null. `ensure_body` synthesizes head (if missing) then body.
@@ -764,6 +809,10 @@ impl<'a> Parser<'a> {
                 }
                 self.ensure_body();
             }
+        }
+        for el in std::mem::take(&mut self.pending_formatting) {
+            let id = self.fragment_insert(NodeData::Element(el), true);
+            self.open.push(id);
         }
         let text = std::mem::take(&mut self.text_buf);
         let foster = !text.trim().is_empty();
@@ -1386,6 +1435,10 @@ impl<'a> Parser<'a> {
             return;
         }
 
+        if let Some(index) = self.pending_formatting.iter().rposition(|el| el.tag == tag) {
+            self.pending_formatting.remove(index);
+            return;
+        }
         // Find nearest matching open element.
         if let Some(idx) = self
             .open
@@ -1399,7 +1452,47 @@ impl<'a> Parser<'a> {
                 .map(|i| i + 1)
                 .unwrap_or(0);
             if idx >= floor && !self.adopt_paragraph(idx) {
-                // Pop everything above it, plus the match itself.
+                // Formatting popped by a misnested closer is reconstructed
+                // when text resumes. Compare original token attributes here,
+                // before the fragment sanitizer can remove any of them.
+                if self.context.is_some() {
+                    for &id in &self.open[idx + 1..] {
+                        let NodeData::Element(e) = &self.doc.get(id).data else {
+                            continue;
+                        };
+                        if e.namespace.is_some()
+                            || !matches!(
+                                e.tag.as_str(),
+                                "a" | "b"
+                                    | "big"
+                                    | "code"
+                                    | "em"
+                                    | "font"
+                                    | "i"
+                                    | "nobr"
+                                    | "s"
+                                    | "small"
+                                    | "strike"
+                                    | "strong"
+                                    | "tt"
+                                    | "u"
+                            )
+                        {
+                            continue;
+                        }
+                        let same =
+                            |other: &&ElementData| other.tag == e.tag && other.attrs == e.attrs;
+                        if self.pending_formatting.iter().filter(same).count() >= 3 {
+                            let index = self
+                                .pending_formatting
+                                .iter()
+                                .position(|other| same(&other))
+                                .unwrap();
+                            self.pending_formatting.remove(index);
+                        }
+                        self.pending_formatting.push(e.clone());
+                    }
+                }
                 self.open.truncate(idx);
             }
         }
