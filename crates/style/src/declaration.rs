@@ -1986,7 +1986,7 @@ pub(crate) fn apply_declaration(
                     style
                         .background_gradient
                         .clone_from(&parent.background_gradient);
-                    style.background_size = parent.background_size;
+                    style.background_size = parent.background_size.clone();
                     style.background_repeat = parent.background_repeat;
                     style.background_position = parent.background_position;
                 }
@@ -2020,8 +2020,12 @@ pub(crate) fn apply_declaration(
             };
             let shorthand_color;
             let color = if prop == "background" {
-                let Some(bg) = parse_background_shorthand(val, current_color, inherited_color)
-                else {
+                let Some(bg) = parse_background_shorthand(
+                    val,
+                    current_color,
+                    inherited_color,
+                    style.font_size,
+                ) else {
                     return;
                 };
                 style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
@@ -2064,7 +2068,7 @@ pub(crate) fn apply_declaration(
                 _ => BoxSizing::ContentBox,
             }
         }
-        "background-size" => style.background_size = parse_bg_size(val),
+        "background-size" => style.background_size = parse_bg_size(val, style.font_size),
         "background-repeat" => style.background_repeat = parse_bg_repeat(val),
         "background-position" => style.background_position = parse_bg_position(val),
         "background-image" => {

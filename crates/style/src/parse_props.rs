@@ -446,6 +446,7 @@ pub(crate) fn parse_background_shorthand(
     val: &str,
     current: (u8, u8, u8),
     inherited: (u8, u8, u8),
+    font_size: f32,
 ) -> Option<BgShorthand> {
     // Preserve a foreground gradient over one URL. For other stacks
     // keep the preferred image and the final layer's background color.
@@ -457,7 +458,7 @@ pub(crate) fn parse_background_shorthand(
             '(' => depth += 1,
             ')' => depth -= 1,
             ',' if depth == 0 => {
-                let layer = parse_background_layer(&spaced, current, inherited)?;
+                let layer = parse_background_layer(&spaced, current, inherited, font_size)?;
                 if layer.color.is_some() {
                     return None;
                 }
@@ -476,7 +477,7 @@ pub(crate) fn parse_background_shorthand(
     if depth != 0 {
         return None;
     }
-    let mut last = parse_background_layer(&spaced, current, inherited)?;
+    let mut last = parse_background_layer(&spaced, current, inherited, font_size)?;
     if layers.is_empty() {
         return Some(last);
     }
@@ -498,6 +499,7 @@ fn parse_background_layer(
     spaced: &str,
     current: (u8, u8, u8),
     inherited: (u8, u8, u8),
+    font_size: f32,
 ) -> Option<BgShorthand> {
     if spaced.trim().is_empty() {
         return None;
@@ -536,12 +538,7 @@ fn parse_background_layer(
             "/" if after_position && size.is_none() => {
                 let mut value = tokens.next()?.to_ascii_lowercase();
                 if !matches!(value.as_str(), "cover" | "contain") {
-                    let valid_size = |v: &str| match parse_bg_len(v) {
-                        Some(BgLen::Calc(_, _)) => true,
-                        Some(BgLen::Auto) => true,
-                        Some(BgLen::Pct(n) | BgLen::Px(n)) => n >= 0.0,
-                        None => false,
-                    };
+                    let valid_size = |v: &str| valid_bg_dimension(v, font_size);
                     if !valid_size(&value) {
                         return None;
                     }
@@ -550,7 +547,7 @@ fn parse_background_layer(
                         value.push_str(&tokens.next()?);
                     }
                 }
-                size = Some(parse_bg_size(&value));
+                size = Some(parse_bg_size(&value, font_size));
             }
             "inherit" | "auto" => return None,
             t if matches!(t, "left" | "right" | "center" | "top" | "bottom")
@@ -602,7 +599,7 @@ fn parse_background_layer(
 
 /// Parse `background-size`: `cover` / `contain` / `auto`, or one–two components (px / percentage /
 /// `auto`). A single component sets the width; the height defaults to `auto`.
-pub(crate) fn parse_bg_size(val: &str) -> BgSize {
+pub(crate) fn parse_bg_size(val: &str, font_size: f32) -> BgSize {
     let v = val.trim().to_ascii_lowercase();
     match v.as_str() {
         "cover" => return BgSize::Cover,
@@ -610,13 +607,33 @@ pub(crate) fn parse_bg_size(val: &str) -> BgSize {
         "" | "auto" | "auto auto" | "initial" | "unset" | "normal" => return BgSize::Auto,
         _ => {}
     }
-    let mut it = v.split_whitespace();
-    let x = it.next().and_then(parse_bg_len);
-    let y = it.next().and_then(parse_bg_len);
-    match (x, y) {
-        (None, _) => BgSize::Auto,
+    let mut tokens = tokenize_paren_aware(&v).into_iter();
+    let Some(x) = tokens.next() else {
+        return BgSize::Auto;
+    };
+    let y = tokens.next().unwrap_or_else(|| "auto".into());
+    if tokens.next().is_some() {
+        return BgSize::Auto;
+    }
+    match (parse_bg_len(&x), parse_bg_len(&y)) {
         (Some(w), Some(h)) => BgSize::Exact(w, h),
-        (Some(w), None) => BgSize::Exact(w, BgLen::Auto),
+        _ if valid_bg_dimension(&x, font_size) && valid_bg_dimension(&y, font_size) => {
+            BgSize::Calculated(std::sync::Arc::new(CalculatedBgSize {
+                axes: [x, y],
+                metrics: math::Metrics::current(font_size),
+            }))
+        }
+        _ => BgSize::Auto,
+    }
+}
+
+fn valid_bg_dimension(v: &str, font_size: f32) -> bool {
+    match parse_bg_len(v) {
+        Some(BgLen::Calc(_, _) | BgLen::Auto) => true,
+        Some(BgLen::Pct(n) | BgLen::Px(n)) => n >= 0.,
+        None => math::Metrics::current(font_size)
+            .length(v, Some(100.))
+            .is_some(),
     }
 }
 

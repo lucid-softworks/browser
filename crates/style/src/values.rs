@@ -859,7 +859,7 @@ pub enum BgLen {
 }
 
 /// `background-size`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum BgSize {
     /// Natural image size (`auto` / unset).
     #[default]
@@ -870,6 +870,25 @@ pub enum BgSize {
     Contain,
     /// Explicit per-axis size (px / percentage / `auto`).
     Exact(BgLen, BgLen),
+    /// Comparisons involving percentages need the final positioning area.
+    Calculated(std::sync::Arc<CalculatedBgSize>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalculatedBgSize {
+    pub(crate) metrics: crate::math::Metrics,
+    pub(crate) axes: [String; 2],
+}
+
+impl CalculatedBgSize {
+    pub fn resolve(&self, width: f32, height: f32) -> (Option<f32>, Option<f32>) {
+        let axis = |token: &str, basis| match token {
+            "auto" => None,
+            "0" => Some(0.),
+            _ => self.metrics.length(token, Some(basis)).map(|v| v.max(0.)),
+        };
+        (axis(&self.axes[0], width), axis(&self.axes[1], height))
+    }
 }
 
 /// `background-repeat`.
