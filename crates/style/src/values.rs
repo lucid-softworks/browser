@@ -882,13 +882,10 @@ pub enum BgRepeat {
     NoRepeat,
 }
 
-/// A resolved `background-image: url(...)` layer for painting. Gradients use `background_gradient`;
-/// this is only for raster/SVG image sources. Multiple comma-separated layers collapse to the first.
-/// `position` is each axis as a fraction 0..1 (the CSS percentage convention: the image's f-point
-/// aligns to the box's f-point). Out of scope: explicit length positions/sizes, multiple layers,
-/// `background-attachment`, `background-origin`/`-clip` (painted in the border box).
+/// A resolved URL background layer, including the longhands that apply to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BgImage {
+    pub lighten: bool,
     /// The image source url (quotes stripped, `var()` resolved): a `data:` URL or a URL to fetch.
     pub url: String,
     pub size: BgSize,

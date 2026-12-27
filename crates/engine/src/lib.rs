@@ -6028,6 +6028,36 @@ mod tests {
     }
 
     #[test]
+    fn layered_url_backgrounds_keep_each_images_size_position_and_repeat() {
+        let image = |color: &str| {
+            format!(
+                r#"url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='{color}'/%3E%3C/svg%3E")"#
+            )
+        };
+        let html = format!(
+            r#"<style>
+            body {{margin:0}}
+            div {{
+                width:100px;height:80px;background-color:black;
+                background-repeat:no-repeat,no-repeat;
+                background-size:20px 10px, 60px 40px, cover;
+                background-image:{},{},{};
+                background-position:center, bottom right, top right;
+                background-blend-mode:normal, lighten, normal
+            }}</style><div></div>"#,
+            image("red"),
+            image("lime"),
+            image("blue")
+        );
+        let e = load_rendered(&html, "browser-background-layers.html", 120, 90);
+        assert_eq!(px_at(&e, 50, 42), (255, 0, 0));
+        assert_eq!(px_at(&e, 20, 15), (0, 0, 255));
+        assert_eq!(px_at(&e, 80, 60), (0, 255, 255));
+        assert_eq!(px_at(&e, 20, 60), (0, 0, 255));
+        assert_eq!(px_at(&e, 80, 20), (0, 0, 255));
+    }
+
+    #[test]
     fn translucent_background_blends_without_dimming_children() {
         let html = r#"<html><body style="margin:0;background:white">
           <div style="width:100px;height:80px;background:rgba(0,0,0,.1)">

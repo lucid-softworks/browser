@@ -177,9 +177,9 @@ pub struct PaintExtras {
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,
     pub mask_gradient: Option<Box<style::Gradient>>,
-    /// A `background-image: url(...)` layer, if any. The engine fetches/decodes it and composes a
+    /// URL background layers in front-to-back CSS order. The engine fetches/decodes it and composes a
     /// per-box bitmap (honoring size/repeat/position) the painter blits as the background.
-    pub background_image: Option<style::BgImage>,
+    pub background_images: Vec<style::BgImage>,
 }
 
 impl Default for PaintStyle {

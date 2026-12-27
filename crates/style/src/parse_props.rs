@@ -705,6 +705,50 @@ pub(crate) fn parse_position(val: &str) -> Option<(BgLen, BgLen)> {
     }
 }
 
+impl ComputedStyle {
+    /// Match longhands to URL layers after cascade. Shorter CSS lists repeat
+    /// cyclically, independent of the order in which declarations appeared.
+    pub fn background_images(&self) -> Vec<BgImage> {
+        let Some(first) = &self.background_image_url else {
+            return Vec::new();
+        };
+        let list = |key: &str| {
+            self.extra_properties
+                .get(key)
+                .map(|s| split_top_level_commas(s))
+                .unwrap_or_default()
+        };
+        let images = list("background-image");
+        let sizes = list("background-size");
+        let positions = list("background-position");
+        let repeats = list("background-repeat");
+        let modes = list("background-blend-mode");
+        (0..images.len().max(1))
+            .map(|i| {
+                let at = |items: &[String]| i % items.len().max(1);
+                BgImage {
+                    url: images
+                        .get(i)
+                        .and_then(|s| extract_css_url(s))
+                        .unwrap_or_else(|| first.clone()),
+                    size: sizes
+                        .get(at(&sizes))
+                        .map_or(self.background_size, |s| parse_bg_size(s)),
+                    position: positions
+                        .get(at(&positions))
+                        .map_or(self.background_position, |s| parse_bg_position(s)),
+                    repeat: repeats
+                        .get(at(&repeats))
+                        .map_or(self.background_repeat, |s| parse_bg_repeat(s)),
+                    lighten: modes
+                        .get(at(&modes))
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("lighten")),
+                }
+            })
+            .collect()
+    }
+}
+
 pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
     parse_position(val).unwrap_or((BgLen::Pct(0.), BgLen::Pct(0.)))
 }

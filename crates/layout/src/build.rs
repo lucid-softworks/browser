@@ -371,12 +371,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 border_radius_pct: cs.border_radius_pct,
                 mask_image: cs.mask_image.clone(),
                 mask_gradient: cs.mask_gradient.clone(),
-                background_image: cs.background_image_url.as_ref().map(|url| style::BgImage {
-                    url: url.clone(),
-                    size: cs.background_size,
-                    repeat: cs.background_repeat,
-                    position: cs.background_position,
-                }),
+                background_images: cs.background_images(),
             }))
         } else {
             None
