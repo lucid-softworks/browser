@@ -11,6 +11,7 @@ pub(super) mod cache;
 pub(super) mod canvas;
 pub(super) mod channel;
 pub(super) mod clear;
+pub(super) mod clipboard;
 pub(super) mod clone;
 pub(super) mod cookies;
 pub(crate) mod cssom;
