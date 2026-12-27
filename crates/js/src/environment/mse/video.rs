@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let p = prototype(ctx, "HTMLVideoElement")?;
+    let media = prototype(ctx, "HTMLMediaElement")?;
     for (key, storage) in [("volume", "__mediaVolume"), ("muted", "__mediaMuted")] {
         let get = ctx.new_native_fn(
             "get",
@@ -51,7 +52,10 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 Ok(Undefined)
             }),
         );
-        ctx.define_accessor_value(&p, key, Some(get), Some(set), true);
+        // Both audio and video follow the muted attribute until the first
+        // assignment, even one that sets the same effective value.
+        let prototype = if key == "muted" { &media } else { &p };
+        ctx.define_accessor_value(prototype, key, Some(get), Some(set), true);
     }
     for key in [
         "currentTime",
