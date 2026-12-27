@@ -1261,6 +1261,16 @@ fn table_baseline(
         .fold(None, |acc, b| Some(acc.map_or(b, |a: f32| a.max(b))))
 }
 
+/// Match the painter by centering the em box in the computed line height.
+pub(crate) fn text_baseline(b: &LayoutBox) -> f32 {
+    let size = b.style.font_size;
+    let half_leading = b
+        .style
+        .line_height
+        .map_or(0., |height| (height - size) * 0.5);
+    half_leading + size * 0.8
+}
+
 pub(crate) fn nth_line_baseline(
     item: &LayoutBox,
     n: u32,
@@ -1286,7 +1296,7 @@ pub(crate) fn nth_line_baseline(
             BoxContent::Text(_) | BoxContent::Marker(_) => {
                 out.push((
                     b.dimensions.content.y,
-                    b.dimensions.content.y + b.style.font_size * 0.8,
+                    b.dimensions.content.y + text_baseline(b),
                 ));
             }
             _ if b.children.is_empty() => {
