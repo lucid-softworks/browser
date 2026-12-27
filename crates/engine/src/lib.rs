@@ -5227,6 +5227,35 @@ mod tests {
     }
 
     #[test]
+    fn xhr_blob_uses_effective_mime_type_without_changing_headers() {
+        let mut e = load_rendered(
+            r#"<script>
+            const results = [];
+            for (const override of [null, 'Text/Plain; CHARSET=GBK', 'invalid']) {
+                const x = new XMLHttpRequest();
+                x.open('GET', 'data:image/png;base64,AP+AQQ==', false);
+                x.responseType='blob';
+                if (override) x.overrideMimeType(override);
+                x.send();
+                results.push([x.response instanceof Blob,x.response.size,x.response.type,x.getResponseHeader('Content-Type')].join(':'));
+                try { x.overrideMimeType('text/html'); } catch(e) {results.push(e.name);}
+            }
+            </script>"#,
+            "xhr-blob.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            concat!(
+                "true:4:image/png:image/png|InvalidStateError|",
+                "true:4:text/plain;charset=GBK:image/png|InvalidStateError|",
+                "true:4:application/octet-stream:image/png|InvalidStateError"
+            )
+        );
+    }
+
+    #[test]
     fn fetch_preserves_binary_data_and_host_response_bytes() {
         let file = std::env::temp_dir().join(format!("browser-fetch-{}.bin", std::process::id()));
         std::fs::write(&file, [0, 255, 128, 65]).unwrap();
