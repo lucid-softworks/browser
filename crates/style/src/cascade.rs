@@ -1317,6 +1317,7 @@ pub(crate) fn compute_element_style<'a>(
         "text-overflow",
         "overflow-x",
         "overflow-y",
+        "position-area",
         "contain",
         "content-visibility",
         "contain-intrinsic-size",

@@ -114,6 +114,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "align-self" | "align-content" | "justify-self" | "justify-content" => align(name, v),
         "flex-basis" => one("auto content fit-content min-content max-content", v) || dimension(v),
         "flex" => shorthand::flex(v).is_some(),
+        "position-area" => style::position_area(v, false).is_some(),
         "flex-grow" | "flex-shrink" => {
             function(v, "calc") || !v.starts_with('-') && number(v).is_some()
         }

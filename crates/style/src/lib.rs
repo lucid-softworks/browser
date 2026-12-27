@@ -15,6 +15,8 @@ mod computed_style;
 mod declaration;
 mod lengths;
 mod parse_props;
+mod position_area;
+pub use position_area::position_area;
 mod queries;
 mod selector;
 mod serialize;
