@@ -4866,6 +4866,60 @@ mod tests {
     }
 
     #[test]
+    fn player_worker_delivers_media_after_wasm_initialization() {
+        // The local red/blue test clip is silent. A blob worker waits for a
+        // play intent and uses an imported JS callback to obtain the segment.
+        let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let mut e = load_rendered(
+            &format!(
+                r#"<video width="32" height="32"></video>
+                <script>
+                const video = document.querySelector("video"), media = new MediaSource();
+                const worker = new Worker(URL.createObjectURL(new Blob([`
+                    const bytes = Uint8Array.of(
+                        0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,
+                        2,9,1,3,101,110,118,1,102,0,0,3,2,1,0,
+                        7,5,1,1,103,0,1,10,6,1,4,0,16,0,11
+                    );
+                    let segment;
+                    const module = new WebAssembly.Module(bytes);
+                    const player = new WebAssembly.Instance(module, {{env:{{f:()=>segment.length}}}});
+                    onmessage = event => {{
+                        segment = event.data;
+                        if (player.exports.g() > 0) postMessage(segment);
+                    }};
+                `], {{type:"text/javascript"}})));
+                media.onsourceopen = () => {{
+                    const buffer = media.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                    worker.onmessage = event => buffer.appendBuffer(event.data);
+                    video.play();
+                    worker.postMessage(new Uint8Array({bytes:?}));
+                }};
+                video.src = URL.createObjectURL(media);
+                </script>"#
+            ),
+            "worker-fragment-playback.html",
+            80,
+            80,
+        );
+        for _ in 0..12 {
+            e.tick();
+            e.render();
+        }
+        assert_eq!(
+            e.console_eval("[video.videoWidth,video.buffered.length,video.paused].join()"),
+            "16,1,false",
+            "{:?}",
+            e.console_lines()
+        );
+        e.advance_videos(Instant::now() + std::time::Duration::from_millis(500));
+        e.tick();
+        assert_eq!(e.console_eval("video.currentTime > 0"), "true");
+        assert_eq!(e.console_eval("video.pause(); video.paused"), "true");
+        assert_eq!(e.console_eval("video.play(); video.paused"), "false");
+    }
+
+    #[test]
     fn media_source_streams_fragments_before_end_of_stream() {
         // Remuxed red-blue.mp4 using -c copy -movflags empty_moov+default_base_moof+frag_every_frame.
         let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
