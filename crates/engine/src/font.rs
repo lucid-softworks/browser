@@ -2,6 +2,7 @@
 //! the same GlyphRasterizer boundary so layout and painting agree on advances.
 
 mod arabic;
+mod metrics;
 mod variable;
 use variable::OutlineFont;
 
@@ -146,7 +147,7 @@ fn fallback_fonts() -> &'static [Face] {
 struct Face {
     base: std::sync::Arc<fontdue::Font>,
     variable: Option<std::sync::Arc<OutlineFont>>,
-    arabic: Option<std::sync::Arc<OutlineFont>>,
+    outline: Option<std::sync::Arc<OutlineFont>>,
 }
 
 impl Face {
@@ -155,7 +156,7 @@ impl Face {
             fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default()).ok()?;
         let outline = OutlineFont::new(bytes).map(std::sync::Arc::new);
         Some(Self {
-            arabic: outline.as_ref().filter(|_| base.has_glyph('ا')).cloned(),
+            outline: outline.clone(),
             base: std::sync::Arc::new(base),
             variable: outline.filter(|font| font.has_weight_axis()),
         })
@@ -428,6 +429,9 @@ pub(crate) struct RunFont<'a> {
 }
 
 impl RunFont<'_> {
+    pub(crate) fn web_font(&self) -> Option<&SystemFont> {
+        self.web
+    }
     pub(crate) fn synthetic_bold(&self) -> bool {
         self.weight >= 600.
             && !self

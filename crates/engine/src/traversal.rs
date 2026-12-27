@@ -50,6 +50,23 @@ pub(crate) struct PageMeasurer {
 }
 
 impl layout::TextMeasurer for PageMeasurer {
+    fn text_metrics(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: Option<&str>,
+    ) -> Option<layout::TextMetrics> {
+        let font = Fonts {
+            system: &self.font,
+            faces: &self.faces,
+        }
+        .pick(family, weight);
+        font.web_font()
+            .unwrap_or(&self.font)
+            .text_metrics(text, px, weight)
+    }
+
     fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
         FontMeasurer {
             font: &self.font,

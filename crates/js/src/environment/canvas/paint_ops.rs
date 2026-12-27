@@ -197,35 +197,76 @@ fn gradient(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     ctx.member_set(&g, "addColorStop", f)?;
     Ok(g)
 }
-fn measure(ctx: &mut Ctx, v: &Value, size: f64) -> Js {
+fn measure(ctx: &mut Ctx, obj: &Value, v: &Value, state: &State) -> Js {
     let s = if matches!(v, Null | Undefined) {
         Rc::from("")
     } else {
         ctx.coerce_string(v)?
     };
-    let width = primitives::decode_lumen_string(&s)
-        .encode_utf16()
-        .map(
-            |u| match char::from_u32(u.into()).unwrap_or(char::REPLACEMENT_CHARACTER) {
-                'i' | 'I' | 'l' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.32,
-                'm' | 'w' | 'M' | 'W' | '@' => 0.92,
-                'A'..='Z' => 0.68,
-                ' ' => 0.30,
-                _ => 0.52,
-            },
-        )
-        .sum::<f64>()
-        * size;
+    let text = primitives::decode_lumen_string(&s).replace(['\t', '\n', '\r', '\x0c'], " ");
+    let metrics = crate::host_context::page_measurer()
+        .and_then(|m| m.text_metrics(&text, state.size as f32, state.weight, Some(&state.family)))
+        .unwrap_or_else(|| {
+            // Standalone JS sessions may lack a host font.
+            let width = text
+                .encode_utf16()
+                .map(
+                    |u| match char::from_u32(u.into()).unwrap_or(char::REPLACEMENT_CHARACTER) {
+                        'i' | 'I' | 'l' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.32,
+                        'm' | 'w' | 'M' | 'W' | '@' => 0.92,
+                        'A'..='Z' => 0.68,
+                        ' ' => 0.30,
+                        _ => 0.52,
+                    },
+                )
+                .sum::<f64>()
+                * state.size;
+            let width = width as f32;
+            let ascent = state.size as f32 * 0.8;
+            let descent = state.size as f32 * 0.2;
+            layout::TextMetrics {
+                width,
+                ascent,
+                descent,
+                ink: (!text.trim().is_empty()).then_some(layout::Rect {
+                    x: 0.,
+                    y: -ascent,
+                    width: width
+                        - (text.len() - text.trim_end_matches(' ').len()) as f32
+                            * state.size as f32
+                            * 0.3,
+                    height: ascent + descent,
+                }),
+            }
+        });
+    let rtl = matches!(ctx.member_get(obj, "direction")?, Value::Str(dir) if &*dir == "rtl");
+    let x = match &*state.align {
+        "center" => metrics.width / 2.,
+        "right" => metrics.width,
+        "start" if rtl => metrics.width,
+        "end" if !rtl => metrics.width,
+        _ => 0.,
+    };
+    let y = match &*state.baseline {
+        "top" => -metrics.ascent,
+        "hanging" => -metrics.ascent * 0.8,
+        "middle" => (metrics.descent - metrics.ascent) / 2.,
+        "bottom" | "ideographic" => metrics.descent,
+        _ => 0.,
+    };
+    let [left, right, ascent, descent] = metrics.ink.map_or([0.; 4], |b| {
+        [x - b.x, b.x + b.width - x, y - b.y, b.y + b.height - y]
+    });
     object(
         ctx,
         &[
-            ("width", Num(width)),
-            ("actualBoundingBoxLeft", Num(0.)),
-            ("actualBoundingBoxRight", Num(width)),
-            ("actualBoundingBoxAscent", Num(size * 0.8)),
-            ("actualBoundingBoxDescent", Num(size * 0.2)),
-            ("fontBoundingBoxAscent", Num(size * 0.8)),
-            ("fontBoundingBoxDescent", Num(size * 0.2)),
+            ("width", Num(metrics.width.into())),
+            ("actualBoundingBoxLeft", Num(left.into())),
+            ("actualBoundingBoxRight", Num(right.into())),
+            ("actualBoundingBoxAscent", Num(ascent.into())),
+            ("actualBoundingBoxDescent", Num(descent.into())),
+            ("fontBoundingBoxAscent", Num((metrics.ascent + y).into())),
+            ("fontBoundingBoxDescent", Num((metrics.descent - y).into())),
         ],
     )
 }
@@ -286,7 +327,7 @@ fn image(ctx: &mut Ctx, obj: &Value, s: &State, args: &[Value]) -> Js {
 pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[Value]) -> Js {
     let s = data.borrow().state.clone();
     match op {
-        "measureText" => return measure(ctx, arg(args, 0), s.size),
+        "measureText" => return measure(ctx, obj, arg(args, 0), &s),
         "createPattern" => {
             let rep = arg(args, 1);
             let rep = if rep.boolean_value(ctx) {

@@ -19,7 +19,7 @@ pub(super) fn shape(
     }
     let first = text.chars().find(|ch| ch.script() == Script::Arabic)?;
     let face = family.font_for(first);
-    let source = face.arabic.as_ref()?;
+    let source = face.outline.as_ref()?;
     // Leave mixed-direction and multi-face runs to the ordinary path.
     if !text.chars().all(|ch| {
         matches!(
@@ -80,7 +80,7 @@ mod tests {
         let Some(font) = SystemFont::load() else {
             return;
         };
-        if font.font_for('ب').arabic.is_none() {
+        if !font.font_for('ب').base.has_glyph('ا') || font.font_for('ب').outline.is_none() {
             return;
         }
         let mut positions = Vec::new();

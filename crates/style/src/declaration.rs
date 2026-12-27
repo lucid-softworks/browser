@@ -453,6 +453,13 @@ fn is_font_prefix_keyword(t: &str) -> bool {
     ) || parse_font_weight(t, 400.).is_some()
 }
 
+/// Resolve the size, weight and family list of a canvas font shorthand.
+pub fn canvas_font(value: &str) -> Option<(f32, f32, String)> {
+    let value = value.trim();
+    let font = parse_font_shorthand(value, &value.to_ascii_lowercase(), 16., 400., None)?;
+    Some((font.size, font.weight, font.family))
+}
+
 /// The longhand values a valid `font` shorthand resolves to.
 struct FontShorthand {
     size: f32,
