@@ -501,6 +501,9 @@ fn dispatch(method: &str, path: &str, body: &str, sessions: &Mutex<Sessions>) ->
         ("POST", ["session", id, "execute", "sync"]) => execute_sync(id, body, sessions),
         ("POST", ["session", id, "execute", "async"]) => execute_async(id, body, sessions),
 
+        ("GET", ["session", id, "element", eid, "shadow"]) => {
+            with_session(id, sessions, |s| shadow::get(s, eid))
+        }
         ("POST", ["session", id, "shadow", root, "element"]) => {
             with_session(id, sessions, |s| shadow::find(s, root, body))
         }

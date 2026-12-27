@@ -21,6 +21,18 @@ fn resolve(s: &Session, command: WebDriverShadow) -> Result<u64, WdError> {
         })
 }
 
+const SHADOW_KEY: &str = "shadow-6066-11e4-a52e-4f735466cecf";
+
+pub(super) fn get(s: &Session, eid: &str) -> WdResult {
+    // Check that the selected realm is still live before rejecting an unknown element.
+    let handle = s.local_handle(eid).ok().and_then(|id| id.parse().ok());
+    let token = resolve(s, WebDriverShadow::Register(handle))?;
+    Ok(obj(vec![(
+        SHADOW_KEY,
+        Json::Str(format!("shadow-{token}")),
+    )]))
+}
+
 pub(super) fn find(s: &mut Session, token: &str, body: &str) -> WdResult {
     let params = parse(body).unwrap_or(Json::Null);
     let using = params
@@ -57,6 +69,29 @@ pub(super) fn find(s: &mut Session, token: &str, body: &str) -> WdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_shadow_root_registers_only_live_hosts() {
+        let sessions = Mutex::new(Sessions::default());
+        let response = new_session(r#"{"capabilities":{}}"#, &sessions).unwrap();
+        let id = response.get("sessionId").unwrap().as_str().unwrap();
+        let host = execute_sync(id, r#"{"script":"return document.body;"}"#, &sessions).unwrap();
+        let eid = host.get(ELEMENT_KEY).unwrap().as_str().unwrap();
+        let path = format!("/session/{id}/element/{eid}/shadow");
+        let get = || dispatch("GET", &path, "", &sessions);
+        assert_eq!(get().unwrap_err().code, "no such shadow root");
+        execute_sync(
+            id,
+            r#"{"script":"document.body.attachShadow({mode:'closed'});"}"#,
+            &sessions,
+        )
+        .unwrap();
+        let first = get().unwrap();
+        assert!(first.get(SHADOW_KEY).and_then(Json::as_str).is_some());
+        assert_eq!(get().unwrap(), first);
+        execute_sync(id, r#"{"script":"document.body.remove();"}"#, &sessions).unwrap();
+        assert_eq!(get().unwrap_err().code, "stale element reference");
+    }
 
     #[test]
     fn shadow_search_ignores_light_dom_and_nested_roots() {
