@@ -40,7 +40,8 @@ impl Block {
             kind,
             ..Self::default()
         };
-        for part in split(text, |c| c == ';') {
+        let text = css::strip_comments(text);
+        for part in split(&text, |c| c == ';') {
             let Some(i) = find(part, ':') else { continue };
             let mut name = unescape(part[..i].trim());
             if name.is_empty() {
@@ -114,6 +115,7 @@ impl Block {
         if self.kind == Kind::PositionTry && (imp || !css::position_try_descriptor(name)) {
             return;
         }
+        let v = css::strip_comments(v);
         let v = v.trim();
         if v.is_empty() {
             self.entries.shift_remove(name);

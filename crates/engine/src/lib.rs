@@ -2331,6 +2331,34 @@ mod tests {
     }
 
     #[test]
+    fn named_colors_accept_comments_without_joining_identifiers() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                #swatch {color:/**/aliceblue; color:trans/**/parent}
+            </style><div id="swatch"></div>"#,
+            "browser_css_named_color_comments.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+                const initial = getComputedStyle(swatch).color;
+                swatch.style.color = '/**/transparent';
+                const commented = getComputedStyle(swatch).color;
+                swatch.style.color = 'transparent';
+                const plain = getComputedStyle(swatch).color;
+                swatch.style.color = 're/**/d';
+                [initial, CSS.supports('color','/**/transparent'),
+                 CSS.supports('color','trans/**/parent'), commented, plain,
+                 swatch.style.color].join('|')
+            "#
+            ),
+            "rgb(240, 248, 255)|true|false|rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|transparent"
+        );
+    }
+
+    #[test]
     fn color_scheme_light_dark_follows_os() {
         // `light dark` (both supported) → follow the OS appearance.
         let html = "<html style=\"color-scheme: light dark\"><body>hi</body></html>";
