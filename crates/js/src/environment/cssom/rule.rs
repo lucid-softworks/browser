@@ -12,7 +12,7 @@ const COUNTER: &[&str] = &[
     "speakAs",
     "fallback",
 ];
-fn class(kind: &str) -> (&'static str, u8) {
+pub(super) fn class(kind: &str) -> (&'static str, u8) {
     match kind {
         "style" => ("CSSStyleRule", 1),
         "@import" => ("CSSImportRule", 3),
@@ -155,7 +155,12 @@ pub(super) fn make(
             let m = media::make(ctx, &Null, sheet, info.media)?;
             hidden(ctx, &r, "__media", m)?;
         }
-        "@font-feature-values" => features::install(ctx, &r, sheet, parsed.body)?,
+        "@font-feature-values" => {
+            if let Some(family) = features::families(parsed.prelude) {
+                hidden(ctx, &r, "__prelude", Value::str(&family))?;
+            }
+            features::install(ctx, &r, sheet, parsed.body)?;
+        }
         _ => {}
     }
     Ok(r)
@@ -212,6 +217,7 @@ fn property(ctx: &mut Ctx, r: Value, key: &'static str, value: Option<&Value>) -
         let text = string(ctx, v)?;
         let next = match key {
             "conditionText" => None,
+            "fontFamily" => features::families(&text),
             "selectorText" if kind.as_ref() == "@page" => parse::page(&text),
             "selectorText" => list::namespaces(ctx, &sheet)?.normalize(&text),
             _ => Some(text.to_string()),

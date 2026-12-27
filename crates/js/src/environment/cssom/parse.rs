@@ -69,6 +69,11 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
                 .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
                 .map_or(prelude.len(), |i| i + 1);
             let name = prelude[..end].to_ascii_lowercase();
+            if name == "@font-feature-values"
+                && (!block || super::features::families(prelude[end..].trim()).is_none())
+            {
+                continue;
+            }
             if name == "@charset" {
                 continue;
             }
