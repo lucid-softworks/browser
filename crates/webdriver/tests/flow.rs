@@ -462,6 +462,90 @@ document.getElementById('form').addEventListener('submit', function (e) {
 }
 
 #[test]
+fn frame_commands_select_nested_documents_and_scope_element_handles() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
+    let (_, body) = request(port, "POST", "/session", Some("{}"));
+    let session = value(&body);
+    let sid = session.get("sessionId").unwrap().as_str().unwrap();
+    let post = |path: &str, body: &str, expected: u16| {
+        let (status, body) = request(port, "POST", &format!("/session/{sid}/{path}"), Some(body));
+        assert_eq!(status, expected, "{path}: {body}");
+        value(&body)
+    };
+    let script = |body: &str| {
+        post(
+            "execute/sync",
+            &format!(r#"{{"script":{},"args":[]}}"#, Json::Str(body.into())),
+            200,
+        )
+    };
+    let find = |selector: &str| {
+        post(
+            "element",
+            &format!(r#"{{"using":"css selector","value":"{selector}"}}"#),
+            200,
+        )
+    };
+    let switch =
+        |id: Json| assert_eq!(post("frame", &format!(r#"{{"id":{id}}}"#), 200), Json::Null);
+    script(
+        r#"document.body.innerHTML = '<p>top</p><iframe></iframe><iframe srcdoc="<p>child</p><iframe srcdoc=&quot;<p>nested</p>&quot;></iframe>"></iframe>';"#,
+    );
+    let top = find("p");
+    for invalid in [
+        "null",
+        "{}",
+        r#"{"id":false}"#,
+        r#"{"id":-1}"#,
+        r#"{"id":1.5}"#,
+        r#"{"id":65536}"#,
+        r#"{"id":{}}"#,
+        r#"{"id":{"shadow-6066-11e4-a52e-4f735466cecf":"0"}}"#,
+    ] {
+        assert_eq!(
+            post("frame", invalid, 400).get("error").unwrap().as_str(),
+            Some("invalid argument")
+        );
+    }
+    for missing in [Json::Num(2.), Json::Num(65535.), top.clone()] {
+        assert_eq!(
+            post("frame", &format!(r#"{{"id":{missing}}}"#), 404)
+                .get("error")
+                .unwrap()
+                .as_str(),
+            Some("no such frame")
+        );
+    }
+    switch(Json::Num(1.));
+    let child = find("p");
+    assert_ne!(child, top);
+    let nested = find("iframe");
+    switch(nested);
+    let read = "return document.querySelector('p').textContent";
+    assert_eq!(script(read).as_str(), Some("nested"));
+    assert_eq!(post("frame/parent", "{}", 200), Json::Null);
+    assert_eq!(script(read).as_str(), Some("child"));
+    let args = format!(r#"{{"script":"return arguments[0].textContent","args":[{child}]}}"#);
+    assert_eq!(post("execute/sync", &args, 200).as_str(), Some("child"));
+    switch(Json::Num(0.));
+    switch(Json::Null);
+    assert_eq!(script(read).as_str(), Some("top"));
+    assert_eq!(
+        post("execute/sync", &args, 404)
+            .get("error")
+            .unwrap()
+            .as_str(),
+        Some("no such element")
+    );
+    assert_eq!(
+        request(port, "DELETE", &format!("/session/{sid}"), None).0,
+        200
+    );
+}
+
+#[test]
 fn click_navigation_and_get_form_submission_preserve_history() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -74,22 +74,34 @@ pub(crate) fn inserted(ctx: &mut Ctx, n: NodeId) {
         Ok(())
     });
 }
+pub(crate) fn replace_data(
+    ctx: &mut Ctx,
+    node: NodeId,
+    offset: usize,
+    removed: usize,
+    added: usize,
+) -> Js<()> {
+    each(ctx, |_, p, id| {
+        if id == node && p.offset > offset {
+            p.offset = if p.offset - offset <= removed {
+                offset
+            } else {
+                p.offset - removed + added
+            };
+        }
+        Ok(())
+    })
+}
+
 fn change(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     let Some(node) = wrappers::node_id(ctx, arg(args, 0)) else {
         return Ok(Undefined);
     };
     let second = wrappers::node_id(ctx, arg(args, 1));
     let value = |i| arg(args, i).as_num_opt().unwrap_or_default() as u32 as usize;
-    let (a, b, c, d) = (value(1), value(2), value(3), value(4));
+    let (b, c, d) = (value(2), value(3), value(4));
     each(ctx, |ctx, p, id| {
         match op {
-            "__rangesReplaceData" if id == node && p.offset > a => {
-                p.offset = if p.offset <= a + b {
-                    a
-                } else {
-                    p.offset - b + c
-                };
-            }
             "__rangesMergeText" => {
                 if Some(id) == second {
                     move_to(ctx, p, node, p.offset + d)?;
@@ -117,11 +129,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     methods(
         ctx,
         g,
-        &[
-            ("__rangesReplaceData", 4),
-            ("__rangesSplit", 5),
-            ("__rangesMergeText", 5),
-        ],
+        &[("__rangesSplit", 5), ("__rangesMergeText", 5)],
         change,
     )
 }

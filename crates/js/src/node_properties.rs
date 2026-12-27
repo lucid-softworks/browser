@@ -212,7 +212,12 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                             call(ctx, "__setInnerHTML", &[n.clone(), value])?;
                             let hook = ctx.member_get(&ctx.global_this(), "__scriptMarkInert")?;
                             if hook.is_callable() {
-                                ctx.invoke(hook, Value::Undefined, &[n])?;
+                                ctx.invoke(hook, Value::Undefined, std::slice::from_ref(&n))?;
+                            }
+                            if let Some(id) = crate::wrappers::node_id(ctx, &n) {
+                                if connected(ctx, id)?.boolean_value(ctx) {
+                                    call(ctx, "__frameOnInsert", &[n])?;
+                                }
                             }
                         }
                         "outerText" => {
