@@ -88,6 +88,7 @@ fn full_webdriver_flow() {
         .expect("sessionId")
         .to_string();
     assert!(!sid.is_empty());
+    assert!(v.get("capabilities").unwrap().get("webSocketUrl").is_none());
 
     // Navigate to a file: page with a known title + an element. (Our `net` layer serves
     // `http(s)://` and `file://`; it has no `data:` handler, so the test uses a temp file.)
@@ -804,4 +805,68 @@ document.getElementById('cancel').addEventListener('click', function(e) {{ e.pre
     assert_eq!(command("GET", "/url", None), Json::Str(source_url));
     request(port, "DELETE", &format!("/session/{sid}"), None);
     std::fs::remove_file(source).unwrap();
+}
+
+#[test]
+fn bidi_socket_follows_the_negotiated_http_session() {
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
+
+    let connect = |url: &str| {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        tungstenite::client(url, stream).map_err(Box::new)
+    };
+    let (status, response) = request(
+        port,
+        "POST",
+        "/session",
+        Some(r#"{"capabilities":{"firstMatch":[{"webSocketUrl":true}]}}"#),
+    );
+    assert_eq!(status, 200);
+    let session = value(&response);
+    let id = session.get("sessionId").unwrap().as_str().unwrap();
+    let url = session
+        .get("capabilities")
+        .unwrap()
+        .get("webSocketUrl")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(url, format!("ws://127.0.0.1:{port}/session/{id}"));
+    let (mut socket, _) = connect(url).unwrap();
+    let command = |id, method| {
+        Message::text(format!(
+            r#"{{"id":{id},"method":"{method}","params":{{}}}}"#
+        ))
+    };
+    socket.send(command(3, "session.unknown")).unwrap();
+    let error = parse(socket.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(error.get("id"), Some(&Json::Num(3.)));
+    assert_eq!(error.get("type").and_then(Json::as_str), Some("error"));
+    assert_eq!(
+        error.get("error").and_then(Json::as_str),
+        Some("unknown command")
+    );
+
+    socket.send(command(4, "session.status")).unwrap();
+    let ok = parse(socket.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ok.get("id"), Some(&Json::Num(4.)));
+    assert_eq!(ok.get("type").and_then(Json::as_str), Some("success"));
+    socket.close(None).unwrap();
+    assert!(matches!(socket.read().unwrap(), Message::Close(_)));
+
+    // A client can reconnect until the HTTP session is deleted.
+    let (mut socket, _) = connect(url).unwrap();
+    assert_eq!(
+        request(port, "DELETE", &format!("/session/{id}"), None).0,
+        200
+    );
+    assert!(matches!(socket.read().unwrap(), Message::Close(_)));
+    assert!(connect(url).is_err());
 }

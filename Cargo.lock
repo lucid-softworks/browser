@@ -4964,6 +4964,8 @@ dependencies = [
  "engine",
  "image",
  "net",
+ "serde_json",
+ "tungstenite",
 ]
 
 [[package]]
