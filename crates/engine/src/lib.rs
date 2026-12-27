@@ -335,6 +335,45 @@ mod tests {
     }
 
     #[test]
+    fn matrix_dictionary_validation_precedes_canvas_mutation() {
+        let doc = html::parse(
+            r#"<canvas width=10 height=10></canvas><script>
+          let m=DOMMatrix.fromMatrix({a:2,m42:4});
+          console.log(m.a,m.m11,m.f,m.m42,m.d,m.is2D);
+          console.log(m.multiply({e:3}).e,m.e,m.preMultiplySelf({e:3}).e);
+          console.log(DOMMatrixReadOnly.fromMatrix({m43:2}).is2D);
+          const ctx=document.querySelector("canvas").getContext("2d");
+          ctx.setTransform({m41:3,f:1});
+          for(const op of [()=>ctx.setTransform({a:1,m11:2}),()=>m.multiplySelf({is2D:true,m13:1})]){
+            try{op()}catch(e){console.log(e.name)}
+          }
+          ctx.setTransform({d:Infinity});
+          const saved=ctx.getTransform();
+          console.log(saved instanceof DOMMatrix,saved.e,saved.m42,m.e);
+          ctx.resetTransform();
+          const path=new Path2D(), next=new Path2D();
+          path.rect(0,0,2,2);
+          next.addPath(path,{m41:4,m42:5});
+          ctx.fill(next);
+          console.log(ctx.getImageData(0,0,1,1).data[3],ctx.getImageData(4,5,1,1).data[3]);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "2 2 4 4 1 true",
+                "6 0 3",
+                "false",
+                "TypeError",
+                "TypeError",
+                "true 3 1 3",
+                "0 255"
+            ]
+        );
+    }
+
+    #[test]
     fn canvas_ink_bounds_exclude_trailing_spaces_and_follow_alignment() {
         let face = SystemFont::from_bytes(
             include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
