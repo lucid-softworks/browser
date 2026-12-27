@@ -136,6 +136,40 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if !svg.is_empty() {
         return svg.contains(&v);
     }
+    if v.contains("min(") || v.contains("max(") {
+        let metrics = calc::Metrics::default();
+        let angle = |s: &str| metrics.dimension("rotate", s, None).is_some();
+        match name {
+            "transition-delay" => {
+                return split(v, |c| c == ',')
+                    .iter()
+                    .all(|s| metrics.dimension(name, s, None).is_some())
+            }
+            "rotate" => {
+                return match words(v).as_slice() {
+                    [a] | ["x" | "y" | "z", a] | [a, "x" | "y" | "z"] => angle(a),
+                    [x, y, z, a] => {
+                        [x, y, z].iter().all(|s| calc::number(s).is_some()) && angle(a)
+                            || [y, z, a].iter().all(|s| calc::number(s).is_some()) && angle(x)
+                    }
+                    _ => false,
+                }
+            }
+            "transform" => {
+                return words(v).iter().all(|part| {
+                    let Some((func, arg)) = part.split_once('(') else {
+                        return false;
+                    };
+                    if !matches!(func, "rotate" | "rotatex" | "rotatey" | "rotatez") {
+                        return true;
+                    }
+                    arg.strip_suffix(')')
+                        .is_some_and(|s| angle(s) || number(s) == Some(0.))
+                })
+            }
+            _ => {}
+        }
+    }
     if name == "content" && v.contains("counter") {
         return super::normalize::counter_content(value).is_some();
     }
