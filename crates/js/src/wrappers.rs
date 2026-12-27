@@ -388,8 +388,13 @@ enum ElementName {
 pub(crate) fn arena_name(ctx: &mut Ctx, data: &dom::NodeData) -> Value {
     use dom::NodeData::*;
     match data {
-        Element(e) if e.namespace.as_deref() == Some("http://www.w3.org/1998/Math/MathML") => {
-            js_str(ctx, &e.tag)
+        Element(e)
+            if matches!(
+                e.namespace.as_deref(),
+                Some("http://www.w3.org/1998/Math/MathML" | "http://www.w3.org/2000/svg")
+            ) =>
+        {
+            js_str(ctx, html::element_local_name(e))
         }
         Element(e) => js_str(ctx, &e.tag.to_ascii_lowercase().to_uppercase()),
         Text(_) => Value::str("#text"),
@@ -434,8 +439,7 @@ fn node_fields(
     let name = arena_name(ctx, data);
     match data {
         Element(e) => {
-            let tag_name = e.tag.to_ascii_lowercase();
-            local = js_str(ctx, &tag_name);
+            local = js_str(ctx, html::element_local_name(e));
             ns = js_str(
                 ctx,
                 e.namespace

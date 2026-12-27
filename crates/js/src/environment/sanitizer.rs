@@ -368,11 +368,7 @@ impl Config {
                         continue;
                     }
                     let name = Name {
-                        local: match (ns, e.tag.as_str()) {
-                            (SVG, "foreignobject") => "foreignObject".into(),
-                            (SVG, "textpath") => "textPath".into(),
-                            _ => e.tag.clone(),
-                        },
+                        local: html::element_local_name(e).into(),
                         ns: ns.into(),
                     };
                     unwrap = self.replace.contains(&name);
