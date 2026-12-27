@@ -4883,6 +4883,31 @@ mod tests {
     }
 
     #[test]
+    fn minmax_invalid_writes_preserve_prior_typed_values() {
+        let mut e = load_rendered("<div></div>", "minmax-invalid.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const s=document.querySelector('div').style;
+            for (const [key,valid,bad] of [
+                ['transitionDelay','min(1s, 500ms), 2s',['min()', 'max(1s,)', 'min(1s, 0deg)']],
+                ['rotate','max(1deg, 2turn)',['min(,)', 'max(5deg, 0%)']],
+                ['transform','rotate(min(1turn, 30deg))',['rotate(max())','rotate(min(5deg, 0))']],
+                ['marginLeft','max(1%, 2px)',['min(1% + )','max(0s, 1%)']]
+            ]){
+                s[key]=valid;
+                const previous=s[key];
+                if (!previous)return key+' rejected';
+                for(const value of bad){s[key]=value;if(s[key]!==previous)return value;}
+            }
+            return 'ok';
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
     fn sign_and_abs_resolve_with_font_and_container_metrics() {
         let doc = html::parse(
             r#"<main style="width:100px;font-size:20px"><div></div></main>

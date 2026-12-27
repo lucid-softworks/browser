@@ -304,6 +304,13 @@ pub(crate) fn split_top_commas(s: &str) -> Vec<String> {
 
 /// Parse an angle token (`90deg`, `0.5turn`, `1.57rad`, bare number=deg) to degrees.
 pub(crate) fn parse_angle_deg(tok: &str) -> Option<f32> {
+    if tok.contains('(') {
+        if let math::Quantity::Angle(n) =
+            math::parse_with_container(tok, math::Metrics::default(), None, None)?
+        {
+            return Some(n.to_degrees() as f32);
+        }
+    }
     let t = tok.trim().to_ascii_lowercase();
     if let Some(n) = t.strip_suffix("deg") {
         n.trim().parse::<f32>().ok()

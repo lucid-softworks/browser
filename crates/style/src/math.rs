@@ -55,10 +55,10 @@ impl Metrics {
             "rem" => self.rfs,
             "lh" => self.fs * 1.2,
             "rlh" => self.rfs * 1.2,
-            "vw" | "vi" => self.vw / 100.,
-            "vh" | "vb" => self.vh / 100.,
-            "vmax" => self.vw.max(self.vh) / 100.,
-            "vmin" => self.vw.min(self.vh) / 100.,
+            "vw" | "vi" | "svw" | "lvw" | "dvw" | "svi" | "lvi" | "dvi" => self.vw / 100.,
+            "vh" | "vb" | "svh" | "lvh" | "dvh" | "svb" | "lvb" | "dvb" => self.vh / 100.,
+            "vmax" | "svmax" | "lvmax" | "dvmax" => self.vw.max(self.vh) / 100.,
+            "vmin" | "svmin" | "lvmin" | "dvmin" => self.vw.min(self.vh) / 100.,
             _ => return None,
         })
     }
@@ -76,6 +76,28 @@ pub(crate) enum Quantity {
     Length(f64, f64),
 }
 impl Quantity {
+    fn compare(self, other: Self, minimum: bool) -> Option<Self> {
+        use Quantity::*;
+        let choose = |a: f64, b: f64| {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if minimum {
+                a.min(b)
+            } else {
+                a.max(b)
+            }
+        };
+        Some(match (self, other) {
+            (Scalar(a), Scalar(b)) => Scalar(choose(a, b)),
+            (Angle(a), Angle(b)) => Angle(choose(a, b)),
+            (Time(a), Time(b)) => Time(choose(a, b)),
+            (Resolution(a), Resolution(b)) => Resolution(choose(a, b)),
+            (Flex(a), Flex(b)) => Flex(choose(a, b)),
+            (Length(a, 0.), Length(b, 0.)) => Length(choose(a, b), 0.),
+            (Length(0., a), Length(0., b)) => Length(0., choose(a, b)),
+            _ => return None,
+        })
+    }
     fn scale(self, n: f64) -> Self {
         match self {
             Self::Resolution(x) => Self::Resolution(x * n),
@@ -279,6 +301,18 @@ impl Parser<'_> {
                 self.rest = self.rest.trim_start().strip_prefix(')')?;
             }
             n
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(k, _)| matches!(*k, "min" | "max"))
+        {
+            self.rest = inner;
+            let mut result = self.expr(0, depth + 1)?;
+            while let Some(tail) = self.rest.trim_start().strip_prefix(',') {
+                self.rest = tail;
+                result = result.compare(self.expr(0, depth + 1)?, name == "min")?;
+            }
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            result
         } else if let Some(inner) = s.strip_prefix("atan2(") {
             use Quantity::*;
             self.rest = inner;
@@ -578,7 +612,7 @@ pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
     })
 }
 impl Metrics {
-    pub(crate) fn dimension(self, name: &str, s: &str, basis: Option<f32>) -> Option<String> {
+    pub fn dimension(self, name: &str, s: &str, basis: Option<f32>) -> Option<String> {
         match (name, parse_with_basis(s, self, basis.map(f64::from))?) {
             ("image-resolution", Quantity::Resolution(n)) if n >= 0. => {
                 Some(format!("{}dppx", fmt(n)))
@@ -617,6 +651,8 @@ pub fn has_step_or_sign(v: &str) -> bool {
         || v.contains("round(")
         || v.contains("mod(")
         || v.contains("rem(")
+        || v.contains("min(")
+        || v.contains("max(")
 }
 impl Metrics {
     pub fn current(font_size: f32) -> Self {
