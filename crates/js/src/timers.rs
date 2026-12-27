@@ -116,10 +116,6 @@ impl Clock {
     }
 }
 
-fn clock(ctx: &Ctx) -> Rc<RefCell<Clock>> {
-    ctx.realm_resource_for_host(&ctx.global_this())
-        .expect("realm timer clock")
-}
 pub(super) fn is_realtime(ctx: &Ctx) -> bool {
     clock(ctx).borrow().real_start.is_some()
 }
@@ -135,6 +131,10 @@ pub(super) fn begin_turn(ctx: &Ctx, global: &Value) {
     }
 }
 
+fn clock(ctx: &Ctx) -> Rc<RefCell<Clock>> {
+    ctx.realm_resource_for_host(&ctx.global_this())
+        .expect("realm timer clock")
+}
 pub(super) fn has_frame(ctx: &Ctx) -> bool {
     clock(ctx)
         .borrow()
