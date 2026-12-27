@@ -240,6 +240,9 @@ pub(super) fn install_attributes(
                     key
                 };
                 style_query::set_dom_attribute(&state, id, key, decode_lumen_string(&value));
+                if name.starts_with("on") {
+                    events::handlers::attribute(ctx, &obj, &name, Some(&value))?;
+                }
                 if name == "type" {
                     environment::input::selection(ctx, &obj)?;
                 }
@@ -252,7 +255,9 @@ pub(super) fn install_attributes(
                 if matches!(name.as_str(), "id" | "name") {
                     call_global_fn(ctx, "__documentNamedInvalidate", &[]);
                 }
-                if name.starts_with("aria-") || name == "popovertarget" {
+                if name.starts_with("aria-")
+                    || matches!(name.as_str(), "popovertarget" | "commandfor")
+                {
                     call_global_fn(
                         ctx,
                         "__aomNoteAttrChange",

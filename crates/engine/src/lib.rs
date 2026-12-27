@@ -2625,6 +2625,37 @@ mod tests {
     }
 
     #[test]
+    fn form_owner_tracks_explicit_ids_and_parser_inserted_controls() {
+        let mut e = load_rendered(
+            r#"<body><form id=one></form><form id=two>
+            <input id=inside><input id=external form=one></form>"#,
+            "form-owner.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const first=document.getElementById('one'),second=document.getElementById('two'),
+                  local=document.getElementById('inside'),other=document.getElementById('external');
+            const checks=[local.form===second,other.form===first];
+            first.appendChild(local);checks.push(local.form===first);
+            const shadow=document.createElement('span');shadow.id='one';
+            first.parentNode.insertBefore(shadow,first);checks.push(other.form===null);
+            shadow.remove();checks.push(other.form===first);
+            first.id='changed';checks.push(other.form===null);
+            other.setAttribute('form','');checks.push(other.form===null);
+            other.removeAttribute('form');checks.push(other.form===second);
+            second.remove();other.setAttribute('form','changed');checks.push(other.form===second);
+            document.body.appendChild(second);checks.push(other.form===first);
+            checks.join()
+        "#
+            ),
+            "true,true,true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
     fn form_prototype_methods_support_borrowed_calls_and_cancellation() {
         let mut e = load_rendered(
             r#"<body><form id="f" action="https://example.org/find"><input id="q" name="q" value="saturn"><button id="go">Find</button></form>
@@ -2943,6 +2974,38 @@ mod tests {
     }
 
     #[test]
+    fn editable_script_commands_toggle_exclusive_typing_and_selection_styles() {
+        let doc = html::parse(
+            r#"<body><div contenteditable>abcd</div><script>
+        const host=document.querySelector('div'), sel=getSelection();
+        const exec=name=>document.execCommand(name);
+        sel.collapse(host.firstChild,2);
+        console.log(exec('superscript'),document.queryCommandState('superscript'),host.innerHTML);
+        console.log(exec('subscript'),document.queryCommandState('superscript'),document.queryCommandState('subscript'));
+        document.execCommand('insertText',false,'x');
+        console.log(host.innerHTML,sel.isCollapsed);
+        sel.setBaseAndExtent(host.children[0].firstChild,1,host.children[0].firstChild,0);
+        console.log(exec('superscript'),host.innerHTML,sel.anchorOffset,sel.focusOffset);
+        console.log(exec('superscript'),host.innerHTML,sel.toString());
+        sel.collapse(document.body,0);
+        console.log(exec('subscript'),document.queryCommandEnabled('superscript'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true abcd",
+                "true false true",
+                "ab<sub>x</sub>cd true",
+                "true ab<sup>x</sup>cd 1 0",
+                "true abxcd x",
+                "false false"
+            ]
+        );
+    }
+
+    #[test]
     fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><script>
@@ -3082,6 +3145,39 @@ mod tests {
         e.console_eval("area.select()");
         e.dispatch_key("Delete", "Delete");
         assert_eq!(e.console_eval("lastEdit"), ",0,0");
+    }
+
+    #[test]
+    fn input_picker_requires_and_consumes_one_user_activation() {
+        let mut e = load_rendered(
+            r#"<button id="trigger">activate</button><input id="date" type="date">
+            <script>
+            const input=document.querySelector('input');
+            function show() {
+                try {input.showPicker();return 'ok';}
+                catch(e){return e instanceof DOMException ? e.name : 'unexpected';}
+            }
+            document.querySelector('button').onclick=()=>{
+                input.readOnly=true;
+                const disabled=show();
+                input.readOnly=false;
+                window.outcome=[disabled,show(),show(),navigator.userActivation.isActive,
+                    navigator.userActivation.hasBeenActive].join('|');
+            };
+            </script>"#,
+            "picker-activation.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("show()"), "NotAllowedError");
+        let _ = e.render();
+        let button = e.node_by_attr_id("trigger").unwrap();
+        let (x, y) = e.node_center_device(button).unwrap();
+        e.dispatch_click(x, y);
+        assert_eq!(
+            e.console_eval("outcome"),
+            "InvalidStateError|ok|NotAllowedError|false|true"
+        );
     }
 
     #[test]
@@ -5790,6 +5886,36 @@ mod tests {
     }
 
     #[test]
+    fn aria_string_setters_deliver_attribute_reactions() {
+        let doc = html::parse(
+            r#"<script>
+            customElements.define('x-aria',class extends HTMLElement {
+                static get observedAttributes(){return ['aria-atomic'];}
+                attributeChangedCallback(name,old,value,namespace){
+                    console.log(name,old,value,namespace,this.ariaAtomic);
+                }
+            });
+            const el=document.createElement('x-aria');
+            el.setAttribute=el.removeAttribute=()=>{throw Error('unexpected override');};
+            el.ariaAtomic=true;
+            el.ariaAtomic='false';
+            el.ariaAtomic=null;
+            el.ariaAtomic=null;
+            console.log(el.hasAttribute('aria-atomic'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "aria-atomic null true null true",
+                "aria-atomic true false null false",
+                "aria-atomic false null null null",
+                "false"
+            ]
+        );
+    }
+    #[test]
     fn inline_scripts_share_state_in_document_order() {
         let doc = html::parse(
             r#"<html><body><script>var x = 5;</script><script>console.log(x * 2)</script></body></html>"#,
@@ -6245,6 +6371,36 @@ mod tests {
     }
 
     #[test]
+    fn xml_outer_html_preserves_namespaces_and_html_void_syntax() {
+        let doc = html::parse(
+            r#"<script>
+            const doc=document.implementation.createDocument(null,"");
+            const html="http://www.w3.org/1999/xhtml";
+            const anchor=doc.createElementNS(html,"a");
+            console.log(anchor.outerHTML);
+            anchor.appendChild(doc.createElementNS(html,"br"));
+            const child=doc.createElementNS("urn:example","x:child");
+            child.appendChild(doc.createElementNS(null,"item"));
+            anchor.appendChild(child);
+            console.log(anchor.outerHTML);
+            const root=new DOMParser().parseFromString(anchor.outerHTML,"application/xml").documentElement;
+            console.log(root.namespaceURI,root.lastChild.namespaceURI,root.lastChild.prefix,root.lastChild.firstChild.namespaceURI);
+            console.log(document.createElement('br').outerHTML);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                r#"<a xmlns="http://www.w3.org/1999/xhtml"></a>"#,
+                r#"<a xmlns="http://www.w3.org/1999/xhtml"><br /><x:child xmlns:x="urn:example"><item xmlns=""/></x:child></a>"#,
+                "http://www.w3.org/1999/xhtml urn:example x null",
+                "<br>"
+            ]
+        );
+    }
+
+    #[test]
     fn xml_mixed_text_and_cdata_preserve_style_and_script_order() {
         let doc = html::xml::parse_xml(
             r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
@@ -6397,10 +6553,124 @@ mod tests {
     }
 
     #[test]
+    fn body_and_frameset_handlers_follow_their_owning_window() {
+        let doc = html::parse(
+            r#"<body><script>
+        const body=document.body;
+        for(const tag of ["body","frameset"]) {
+            const other=document.createElement(tag), f=()=>{};
+            other.onblur=f;
+            console.log(body.onblur===f,window.onblur===f);
+            window.onblur=null;
+            console.log(other.onblur===null,body.onblur===null);
+            window.onpageswap=f;
+            console.log(other.onpageswap===f);
+            other.onpageswap=null;
+            console.log(window.onpageswap===null);
+            other.onclick=f;
+            console.log(body.onclick===null,window.onclick===null);
+            window.count=0;
+            other.setAttribute("onresize","window.count++");
+            other.dispatchEvent(new Event("resize"));
+            window.dispatchEvent(new Event("resize"));
+            other.removeAttribute("onresize");
+            window.dispatchEvent(new Event("resize"));
+            console.log(window.count,window.onresize===null);
+        }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true true",
+                "true true",
+                "true",
+                "true",
+                "true true",
+                "1 true"
+            ]
+            .repeat(2)
+        );
+    }
+
+    #[test]
     fn no_scripts_yields_empty_console() {
         let doc = html::parse("<html><body><p>hi</p></body></html>");
         let (_doc, console) = run_scripts(doc, "https://example.com/");
         assert!(console.is_empty());
+    }
+
+    #[test]
+    fn dialog_button_commands_resolve_then_dispatch_before_default_action() {
+        let doc = html::parse(
+            r#"<dialog id=d></dialog><button commandfor=d command=show-modal></button><script>
+            const dialog=document.querySelector("dialog"), button=document.querySelector("button");
+            let received;
+            dialog.addEventListener("command",e=>{
+                received=e;
+                console.log(e instanceof CommandEvent,e.source===button,e.command,e.cancelable,e.isTrusted);
+                e.preventDefault();
+            },{once:true});
+            button.click();
+            dialog.dispatchEvent(received);
+            console.log(dialog.open,dialog.matches(':modal'),received.isTrusted);
+            dialog.addEventListener("command",()=>button.command='request-close',{once:true});
+            button.click();
+            console.log(dialog.open,dialog.matches(':modal'));
+            dialog.addEventListener('cancel',e=>e.preventDefault(),{once:true});
+            button.click();
+            console.log(dialog.open);
+            button.setAttribute('value','result');
+            button.click();
+            console.log(dialog.open,dialog.matches(':modal'),dialog.returnValue);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true show-modal true true",
+                "false false false",
+                "true true",
+                "true",
+                "false false result"
+            ]
+        );
+    }
+
+    #[test]
+    fn dialog_request_close_honors_cancel_and_queues_close() {
+        let doc = html::parse(
+            r#"<dialog></dialog><script>
+            const d=document.querySelector('dialog');
+            d.show();
+            d.addEventListener('cancel',e=>{ console.log(e.cancelable,e.bubbles); e.preventDefault(); },{once:true});
+            d.addEventListener('close',()=>console.log('close',d.returnValue));
+            d.requestClose('never');
+            console.log(d.open,d.matches(':modal'),d.returnValue==='');
+            d.requestClose('ok');
+            console.log(d.open,d.returnValue);
+            d.requestClose('ignored');
+            d.showModal();
+            console.log(d.open,d.matches(':modal'));
+            d.open=false;
+            d.open=true;
+            console.log(d.matches(':modal'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true false",
+                "true false true",
+                "false ok",
+                "true true",
+                "false",
+                "close ok"
+            ]
+        );
     }
 
     #[test]
@@ -7061,6 +7331,35 @@ mod tests {
         e.console_eval("field.value='Typed'");
         e.render();
         assert!(!hint(&e));
+    }
+
+    #[test]
+    fn will_validate_tracks_type_and_disabled_ancestors() {
+        let doc = html::parse(
+            r#"<body><fieldset disabled><legend></legend><legend></legend></fieldset>
+        <input type=hidden><script>
+        const el=document.querySelector('input'), fs=document.querySelector('fieldset');
+        console.log(el.willValidate);
+        el.type='text';
+        console.log(el.willValidate);
+        el.disabled=true;
+        console.log(el.willValidate);
+        el.disabled=false;
+        fs.append(el);
+        console.log(el.willValidate);
+        fs.firstElementChild.append(el);
+        console.log(el.willValidate);
+        fs.children[1].append(el);
+        console.log(el.willValidate);
+        fs.disabled=false;
+        console.log(el.willValidate);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["false", "true", "false", "false", "true", "false", "true"]
+        );
     }
 
     #[test]

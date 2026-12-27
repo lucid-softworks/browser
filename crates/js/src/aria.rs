@@ -82,23 +82,23 @@ pub(super) fn install(ctx: &Ctx, proto: &Value) {
             &format!("set {name}"),
             1,
             Rc::new(move |ctx, obj, args| {
-                let id = receiver(ctx, &obj)?;
-                let state = host_state(ctx);
+                receiver(ctx, &obj)?;
+                // Use the original attribute operations to deliver custom-element
+                // reactions without invoking author overrides on the instance.
+                let key = Value::str(attr.as_str());
                 match args.first() {
                     None | Some(Value::Undefined | Value::Null) => {
-                        style_query::remove_dom_attribute(&state, id, attr.clone())
+                        ctx.invoke(reflection::root(ctx, "reflection.remove"), obj, &[key])
                     }
                     Some(v) => {
                         let value = ctx.coerce_string(v)?;
-                        style_query::set_dom_attribute(
-                            &state,
-                            id,
-                            attr.clone(),
-                            decode_lumen_string(&value),
-                        );
+                        ctx.invoke(
+                            reflection::root(ctx, "reflection.set"),
+                            obj,
+                            &[key, Value::str(value)],
+                        )
                     }
                 }
-                Ok(Value::Undefined)
             }),
         );
         ctx.define_accessor_value(proto, name, Some(get), Some(set), true);

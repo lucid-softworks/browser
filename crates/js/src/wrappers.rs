@@ -70,6 +70,7 @@ const HTML_INTERFACES: &[&str] = &[
 
 fn html_interface(tag: &str) -> &'static str {
     match tag {
+        "dialog" => "HTMLDialogElement",
         "div" => "HTMLDivElement",
         "span" => "HTMLSpanElement",
         "p" => "HTMLParagraphElement",
@@ -629,6 +630,7 @@ pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(),
     install_string_reflections(ctx, &interfaces.global)?;
     environment::dataset::install(ctx, &proto);
     environment::elements::install(ctx)?;
+    events::handlers::install_body(ctx)?;
     // Build global reflection descriptors once. Only the HTMLOrSVGElement
     // mixin belongs on the common Element prototype.
     let html = ctx.member_get(&interfaces.global, "HTMLElement")?;

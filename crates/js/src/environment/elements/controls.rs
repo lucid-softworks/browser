@@ -1,5 +1,63 @@
 //! Live form control properties and element-specific initialization.
 use super::*;
+pub(super) fn show_picker(ctx: &mut Ctx, el: Value, _: &[Value]) -> Js {
+    let id = node(ctx, &el)?;
+    let (kind, immutable) = {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        let NodeData::Element(e) = &doc.get(id).data else {
+            return Err(ctx.make_error("TypeError", "Expected an input"));
+        };
+        if e.tag != "input" {
+            return Err(ctx.make_error("TypeError", "Expected an input"));
+        }
+        let kind = input::kind(e);
+        let readonly = e.attrs.contains_key("readonly")
+            && !matches!(
+                kind.as_str(),
+                "button"
+                    | "checkbox"
+                    | "color"
+                    | "file"
+                    | "hidden"
+                    | "image"
+                    | "radio"
+                    | "range"
+                    | "reset"
+                    | "submit"
+            );
+        (
+            kind,
+            readonly || doc.control_disabled(id) || clear::disabled_by_fieldset(&doc, id),
+        )
+    };
+    if immutable {
+        return Err(exception(
+            ctx,
+            "InvalidStateError",
+            "The input is not mutable",
+        ));
+    }
+    if !matches!(kind.as_str(), "file" | "color")
+        && matches!(
+            ctx.realm_value_for_host(&ctx.global_this(), "browser.crossOriginFrame"),
+            Some(Bool(true))
+        )
+    {
+        return Err(exception(ctx, "SecurityError", "Cross-origin input picker"));
+    }
+    if !navigator::consume_activation(ctx)? {
+        return Err(exception(
+            ctx,
+            "NotAllowedError",
+            "A user gesture is required to show a picker",
+        ));
+    }
+    // A headless host has no picker UI. Even inputs without a picker
+    // consume activation, and the command never moves focus.
+    Ok(Undefined)
+}
+
 fn text_input(ctx: &mut Ctx, el: &Value) -> bool {
     matches!(
         activation::control_type(ctx, el, "text").as_str(),
@@ -239,20 +297,67 @@ fn value(ctx: &mut Ctx, el: Value, kind: &str, key: &str, v: Option<&Value>) -> 
     }
     Ok(Undefined)
 }
-fn dialog(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
+pub(crate) fn dialog(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
+    let id = node(ctx, &el)?;
     let raw = ctx.member_get(&el, "__node")?;
-    if op != "close" {
+    if matches!(op, "show" | "showModal") {
+        let modal = op == "showModal";
+        if has(ctx, &el, "open") {
+            if host_state(ctx).doc.borrow().modal_dialogs.contains(&id) != modal {
+                return Err(exception(
+                    ctx,
+                    "InvalidStateError",
+                    "Dialog already open in another mode",
+                ));
+            }
+            return Ok(Undefined);
+        }
+        if modal {
+            if !flag(ctx, &el, "isConnected")?
+                || host_state(ctx).doc.borrow().open_popovers.contains(&id)
+            {
+                return Err(exception(
+                    ctx,
+                    "InvalidStateError",
+                    "Cannot show this dialog modally",
+                ));
+            }
+            std::sync::Arc::make_mut(&mut host_state(ctx).doc.borrow_mut().modal_dialogs)
+                .insert(id);
+        }
         return call(ctx, "__setAttr", &[raw, Value::str("open"), Value::str("")]);
     }
-    if has(ctx, &el, "open") {
-        call(ctx, "__removeAttr", &[raw, Value::str("open")])?;
-        if let Some(v) = args.first().filter(|v| !matches!(v, Undefined)) {
-            let text = ctx.coerce_string(v)?;
-            ctx.member_set(&el, "returnValue", Value::str(text))?;
-        }
-        let ev = event(ctx, "Event", "close", &[])?;
-        invoke(ctx, &el, "dispatchEvent", &[ev])?;
+    let result = args
+        .first()
+        .filter(|v| !matches!(v, Undefined))
+        .map(|v| ctx.coerce_string(v))
+        .transpose()?;
+    if !has(ctx, &el, "open") {
+        return Ok(Undefined);
     }
+    if op == "requestClose" {
+        let cancel = event(ctx, "Event", "cancel", &[("cancelable", Bool(true))])?;
+        if !invoke(ctx, &el, "dispatchEvent", &[cancel])?.boolean_value(ctx)
+            || !has(ctx, &el, "open")
+        {
+            return Ok(Undefined);
+        }
+    }
+    call(ctx, "__removeAttr", &[raw, Value::str("open")])?;
+    if let Some(text) = result {
+        ctx.member_set(&el, "returnValue", Value::str(text))?;
+    }
+    // The open flag changes synchronously, but close is dispatched in a later task.
+    let callback = ctx.new_native_fn(
+        "",
+        0,
+        Rc::new(|ctx, dialog, _| {
+            let ev = event(ctx, "Event", "close", &[])?;
+            invoke(ctx, &dialog, "dispatchEvent", &[ev])
+        }),
+    );
+    let task = bind(ctx, callback, &[el])?;
+    call(ctx, "setTimeout", &[task, Num(0.)])?;
     Ok(Undefined)
 }
 pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
@@ -269,12 +374,7 @@ pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
         "style" | "link" => return hidden(ctx, el, "__sheetHost", Bool(true)),
         "dialog" => {
             ctx.member_set(el, "returnValue", Value::str(""))?;
-            return methods(
-                ctx,
-                el,
-                &[("show", 0), ("showModal", 0), ("close", 1)],
-                dialog,
-            );
+            return Ok(());
         }
         _ => return Ok(()),
     };

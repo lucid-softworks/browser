@@ -46,6 +46,18 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
             auxiliary,
             same_origin_parent,
         } => {
+            let cross_origin = !auxiliary
+                && same_origin_parent.as_ref().is_none_or(|parent| {
+                    matches!(
+                        ctx.realm_value_for_host(parent, "browser.crossOriginFrame"),
+                        Some(Value::Bool(true))
+                    )
+                });
+            ctx.set_realm_value_for_host(
+                &global,
+                "browser.crossOriginFrame",
+                Value::Bool(cross_origin),
+            );
             // Keep the child-specific postMessage endpoint while permitting same-origin
             // lookup of the embedding window's methods and document.
             let page = match same_origin_parent {
