@@ -896,6 +896,34 @@ mod tests {
     }
 
     #[test]
+    fn filter_lists_validate_and_compute_without_inheritance() {
+        let doc = html::parse(
+            r#"<div style="color:lime"><span></span></div><script>
+            const d=document.querySelector("div"),s=d.style,c=getComputedStyle(d);
+            console.log(c.filter,c.getPropertyValue("backdrop-filter"));
+            s.filter="blur(2px) contrast(150%)";
+            s.filter="auto";
+            s.backdropFilter="auto";
+            console.log(s.filter,c.filter,c.getPropertyValue("backdrop-filter"));
+            s.filter="drop-shadow(1px 2px)";
+            console.log(c.filter,getComputedStyle(d.firstElementChild).filter);
+            s.backdropFilter="invert(200%) blur()";
+            console.log(c.getPropertyValue("backdrop-filter"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "none none",
+                "blur(2px) contrast(150%) blur(2px) contrast(1.5) none",
+                "drop-shadow(rgb(0, 255, 0) 1px 2px 0px) none",
+                "invert(1) blur(0px)"
+            ]
+        );
+    }
+
+    #[test]
     fn absolute_color_normalizes_channels_before_paint_quantization() {
         let doc = html::parse(
             r#"<div></div><script>

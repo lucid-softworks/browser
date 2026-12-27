@@ -418,6 +418,8 @@ impl ComputedStyle {
             | "hyphens"
             | "text-fit"
             | "text-group-align"
+            | "filter"
+            | "backdrop-filter"
             | "word-space-transform" => Some("none"),
             "hyphenate-character"
             | "hyphenate-limit-chars"

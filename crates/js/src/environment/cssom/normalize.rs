@@ -109,6 +109,9 @@ pub(super) fn value(name: &str, v: &str) -> String {
     if wide(&s) || substitutions(&s) {
         return s;
     }
+    if matches!(name, "filter" | "backdrop-filter") {
+        return style::serialize_filter(v).unwrap_or_default();
+    }
     if name == "scale" {
         return calc::fold(&s).unwrap_or(s);
     }
