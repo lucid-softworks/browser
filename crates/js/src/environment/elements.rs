@@ -79,7 +79,7 @@ fn style_map(ctx: &mut Ctx, el: &Value) -> Js {
     )?;
     Ok(map)
 }
-pub(super) fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
+pub(super) fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value, source: &Value) -> Js {
     if !has(ctx, el, "popover") {
         return Err(exception(
             ctx,
@@ -110,15 +110,18 @@ pub(super) fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
             ("open", "closed")
         };
         for before in [true, false] {
-            let ev = event(
+            let init = object(
                 ctx,
-                "Event",
-                if before { "beforetoggle" } else { "toggle" },
-                &[("cancelable", Bool(before && show))],
+                &[
+                    ("cancelable", Bool(before && show)),
+                    ("oldState", Value::str(old)),
+                    ("newState", Value::str(new)),
+                    ("source", source.clone()),
+                ],
             )?;
-            hidden(ctx, &ev, "oldState", Value::str(old))?;
-            hidden(ctx, &ev, "newState", Value::str(new))?;
-            if !invoke(ctx, el, "dispatchEvent", &[ev])?.boolean_value(ctx) || !before {
+            let kind = if before { "beforetoggle" } else { "toggle" };
+            if !crate::events::dispatch::toggle(ctx, el, kind, &init)?.boolean_value(ctx) || !before
+            {
                 break;
             }
             if show && (!flag(ctx, el, "isConnected")? || !has(ctx, el, "popover")) {
@@ -284,7 +287,19 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
         "computedStyleMap" => style_map(ctx, &el),
         "moveBefore" => invoke(ctx, &el, "insertBefore", &[v.clone(), arg(args, 1).clone()]),
         "attachInternals" => internals::attach(ctx, &el),
-        "showPopover" | "hidePopover" | "togglePopover" => popover(ctx, &el, op, v),
+        "showPopover" | "togglePopover" if v.as_obj().is_some() => {
+            let force = if op == "togglePopover" {
+                ctx.member_get(v, "force")?
+            } else {
+                Undefined
+            };
+            let source = ctx.member_get(v, "source")?;
+            if !matches!(source, Undefined | Null) {
+                aria::receiver(ctx, &source)?;
+            }
+            popover(ctx, &el, op, &force, &source)
+        }
+        "showPopover" | "hidePopover" | "togglePopover" => popover(ctx, &el, op, v, &Null),
         "stepDown" | "stepUp" => input::numeric::step(ctx, &el, op == "stepUp", v),
         "select" | "setSelectionRange" => control(ctx, &el, op, args),
         "matches" => {
@@ -320,6 +335,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let input = prototype(ctx, "HTMLInputElement")?;
     let show = ctx.new_native_fn("showPicker", 0, Rc::new(controls::show_picker));
     hidden(ctx, &input, "showPicker", show)?;
+    controls::install_checkedness(ctx, &input);
     let media = prototype(ctx, "HTMLMediaElement")?;
     for (name, value) in [
         ("currentTime", Num(0.)),

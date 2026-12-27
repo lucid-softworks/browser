@@ -171,7 +171,6 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
             Attr("accept", "accept", Text),
             Attr("alt", "alt", Text),
             Attr("autocomplete", "autocomplete", Text),
-            Attr("checked", "checked", Flag),
             Attr("defaultChecked", "checked", Flag),
             Attr("dirName", "dirname", Text),
             Attr("disabled", "disabled", Flag),
@@ -296,7 +295,8 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
         ],
         "option" => &[
             Attr("disabled", "disabled", Flag),
-            Attr("label", "label", Text),
+            Attr("text", "", OptionText),
+            Attr("label", "label", OptionValue),
             Attr("defaultSelected", "selected", Flag),
             Attr("selected", "selected", Flag),
             Attr("value", "value", OptionValue),

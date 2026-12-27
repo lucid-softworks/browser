@@ -308,15 +308,18 @@ pub(super) fn advance(ctx: &mut Ctx, backward: bool) -> Js<bool> {
     change(ctx, &Null)?;
     Ok(false)
 }
+pub(super) fn blur(ctx: &mut Ctx, obj: &Value) -> Js<()> {
+    let _host = enter_host(ctx);
+    if focused(ctx, obj)? {
+        change(ctx, &Null)?;
+    }
+    Ok(())
+}
 fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     let _host = enter_host(ctx);
     let opts = arg(args, 0);
     match op {
-        "blur" => {
-            if focused(ctx, &obj)? {
-                change(ctx, &Null)?
-            }
-        }
+        "blur" => blur(ctx, &obj)?,
         "focus" => focus(ctx, &obj, opts)?,
         _ => {
             let option = |ctx: &mut Ctx, k: &str, default: &str| -> Js<Rc<str>> {

@@ -667,7 +667,11 @@ impl Url {
 
     pub fn set(&mut self, prop: &str, value: &str) {
         match prop {
-            "protocol" => self.set_scheme(value),
+            "protocol" => {
+                if let Some(url) = self.with_protocol(value) {
+                    *self = url;
+                }
+            }
             "username" => {
                 if !self.cannot_have_credentials() {
                     self.username = percent_encode_str(value, in_userinfo_set);
@@ -775,12 +779,13 @@ impl Url {
         self.clone()
     }
 
-    fn set_scheme(&mut self, value: &str) {
+    /// Return the result of a scheme-start state override. URL setters ignore
+    /// syntax failures, whereas Location.protocol must report them.
+    pub fn with_protocol(&self, value: &str) -> Option<Self> {
         // The scheme setter parses "value:" with scheme-start state override.
         let mut input = value.to_string();
         input.push(':');
-        let _ = basic_parse(&input, None, Some((self.clone(), State::SchemeStart)), None)
-            .map(|u| *self = u);
+        basic_parse(&input, None, Some((self.clone(), State::SchemeStart)), None).ok()
     }
 }
 

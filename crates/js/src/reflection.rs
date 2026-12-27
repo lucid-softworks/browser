@@ -20,6 +20,7 @@ enum Kind {
     FrameUrl,
     FrameDoc,
     OptionValue,
+    OptionText,
     Natural,
     ImageSize,
     NullToEmpty,
@@ -145,6 +146,43 @@ fn resolve(ctx: &mut Ctx, input: &str) -> Js<Option<wurl::Url>> {
     Ok(wurl::Url::parse_in_document(input, base.as_ref(), encoding).ok())
 }
 
+/// Collect the current descendant text before collapsing HTML spaces, so
+/// boundaries between adjacent text nodes do not introduce extra spaces.
+pub(crate) fn option_text(ctx: &mut Ctx, id: dom::NodeId) -> Js {
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let mut pending = doc.get(id).children.clone();
+    pending.reverse();
+    let mut text = String::new();
+    while let Some(node) = pending.pop() {
+        let child = doc.get(node);
+        match &child.data {
+            dom::NodeData::Text(s) | dom::NodeData::Cdata(s) => text.push_str(s),
+            dom::NodeData::Element(e) => {
+                if matches!(e.tag.as_str(), "img" | "script") {
+                    // The arena stores both HTML and explicit null namespaces
+                    // as None. Creation metadata distinguishes the latter.
+                    let meta = creation::document::metadata(ctx, node)?;
+                    let null_ns = meta.as_obj().is_some()
+                        && matches!(ctx.member_get(&meta, "namespaceURI")?, Null);
+                    let ns = e.namespace.as_deref().unwrap_or(HTML);
+                    if (ns == HTML && !null_ns)
+                        || (ns == "http://www.w3.org/2000/svg" && e.tag == "script")
+                    {
+                        continue;
+                    }
+                }
+                pending.extend(child.children.iter().rev().copied());
+            }
+            _ => {}
+        }
+    }
+    Ok(js_str(
+        ctx,
+        &text.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+    ))
+}
+
 fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
     let id = receiver(ctx, &obj)?;
     let raw = match &host_state(ctx).doc.borrow().get(id).data {
@@ -191,12 +229,9 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
                 .unwrap_or_default();
             Num((if width { w } else { h }) as u32 as f64)
         }
-        OptionValue if raw.is_none() => {
-            let text = ctx.member_get(&obj, "textContent")?;
-            let text = text.to_rust_string_lossy(ctx);
-            js_str(ctx, text.trim())
-        }
-        Text | NullToEmpty | FrameDoc | OptionValue => js_str(ctx, s),
+        OptionValue if raw.is_some() => js_str(ctx, s),
+        OptionText | OptionValue => option_text(ctx, id)?,
+        Text | NullToEmpty | FrameDoc => js_str(ctx, s),
         Nonce => {
             let slot = ctx.invoke(root(ctx, "nonce.get"), root(ctx, "nonce.map"), &[obj])?;
             if matches!(slot, Undefined) {
@@ -322,6 +357,11 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
             }
             url.href()
         }
+        OptionText => {
+            let text = Value::str(ctx.coerce_string(v)?);
+            ctx.member_set(&obj, "textContent", text)?;
+            return Ok(Undefined);
+        }
         Text | NullToEmpty | Url | Action | FrameDoc | FrameUrl | OptionValue | Keywords(..) => {
             string(ctx)?
         }
@@ -350,7 +390,7 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
         }
     };
     if (attr == "src"
-        && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="video"))
+        && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if matches!(el.tag.as_str(), "audio" | "video")))
         || (attr == "type"
             && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="input"))
     {

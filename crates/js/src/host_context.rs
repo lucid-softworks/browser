@@ -289,6 +289,8 @@ pub fn set_interaction_state(hover: Option<usize>, focus: Option<usize>) {
 pub(crate) fn set_script_focus(id: Option<usize>) {
     let hover = with_data(|d| d.interaction.0);
     set_interaction_state(hover, id);
+    // Selector queries can run before the next layout synchronizes styles.
+    style::set_interaction_state(hover, id);
 }
 
 pub(crate) fn focused_node() -> Option<usize> {

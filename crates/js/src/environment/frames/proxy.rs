@@ -37,7 +37,7 @@ pub(super) fn location(ctx: &mut Ctx, el: &Value) -> Js {
                 } else {
                     let loc = frame_get(ctx, &el, "location")?;
                     if loc.as_obj().is_some() {
-                        let _ = ctx.member_set(&loc, &key, args[2].clone());
+                        ctx.member_set(&loc, &key, args[2].clone())?;
                     }
                 }
                 return Ok(Bool(true));
