@@ -39,6 +39,88 @@ pub(crate) fn intrinsic_width(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
+    intrinsic_width_for(boxx, styles, measurer, false)
+}
+
+/// Only row flex containers have separate min/max contributions here.
+pub(crate) fn is_flex_row(cs: &style::ComputedStyle) -> bool {
+    matches!(
+        cs.display,
+        style::Display::Flex | style::Display::InlineFlex
+    ) && matches!(
+        cs.flex_direction,
+        style::FlexDirection::Row | style::FlexDirection::RowReverse
+    ) && cs.writing_mode == style::WritingMode::HorizontalTb
+}
+
+/// Determine a row item's border-box contribution before distributing free
+/// space. The flex basis bounds the size only along an inflexible direction.
+fn row_contribution(
+    item: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    preferred: f32,
+    minimum: bool,
+) -> f32 {
+    let Some(cs) = style_of(item, styles) else {
+        return preferred;
+    };
+    if matches!(item.content, BoxContent::Text(_)) {
+        return preferred;
+    }
+    let d = item.dimensions;
+    let edges = d.padding.left + d.padding.right + d.border.left + d.border.right;
+    let outer = |size: f32| {
+        if cs.box_sizing == style::BoxSizing::BorderBox {
+            size.max(edges)
+        } else {
+            size + edges
+        }
+    };
+    let specified = explicit_width(item, styles).map(outer);
+    let preferred = specified.unwrap_or(preferred);
+    let basis = cs.flex_basis.map(outer).unwrap_or(preferred);
+    let min_content =
+        if minimum || (cs.flex_basis.is_some() && cs.min_width.is_none() && cs.flex_grow == 0.) {
+            if matches!(item.content, BoxContent::Image(_) | BoxContent::Widget(_))
+                || item.style.white_space == style::WhiteSpace::Nowrap
+            {
+                preferred
+            } else {
+                crate::table::cell_min_content_width(item, styles, measurer)
+            }
+        } else {
+            edges
+        };
+    let mut contribution = if minimum {
+        min_content.max(specified.unwrap_or(0.))
+    } else {
+        preferred
+    };
+    if cs.flex_grow == 0. {
+        contribution = contribution.min(basis);
+    }
+    if cs.flex_shrink == 0. {
+        contribution = contribution.max(basis);
+    }
+    if cs.min_width.is_none() && !cs.overflow_scrollport {
+        contribution = contribution.max(min_content.min(specified.unwrap_or(f32::INFINITY)));
+    }
+    if let Some(style::SizeConstraint::Px(max)) = cs.max_width {
+        contribution = contribution.min(outer(max));
+    }
+    if let Some(style::SizeConstraint::Px(min)) = cs.min_width {
+        contribution = contribution.max(outer(min));
+    }
+    contribution
+}
+
+pub(crate) fn intrinsic_width_for(
+    boxx: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    minimum: bool,
+) -> f32 {
     if let Some(cs) = style_of(boxx, styles) {
         if cs.contain_width {
             let p = boxx.dimensions.padding;
@@ -148,6 +230,13 @@ pub(crate) fn intrinsic_width(
                 let margin = item.dimensions.margin;
                 let outer = contribution + margin.left + margin.right;
                 if !row {
+                    width = width.max(edges + outer);
+                    continue;
+                }
+                let outer = row_contribution(item, styles, measurer, contribution, minimum)
+                    + margin.left
+                    + margin.right;
+                if minimum && cs.flex_wrap != style::FlexWrap::NoWrap {
                     width = width.max(edges + outer);
                     continue;
                 }
@@ -295,6 +384,21 @@ fn intrinsic_line_width(
                 }
                 let margin = child.dimensions.margin;
                 let width = intrinsic_width(child, styles, measurer) + margin.left + margin.right;
+                // An empty zero-height float does not exclude later floats
+                // from this band. It still contributes its own width.
+                if child.children.is_empty()
+                    && matches!(child.content, BoxContent::Block)
+                    && child.dimensions.margin_box().height == 0.
+                    && style_of(child, styles).is_some_and(|cs| {
+                        cs.height.unwrap_or(0.) == 0.
+                            && cs.height_pct.is_none()
+                            && cs.min_height.is_none()
+                            && cs.aspect_ratio.is_none()
+                    })
+                {
+                    max_block = max_block.max(left + right + width);
+                    continue;
+                }
                 if side == style::Float::Left {
                     left += width;
                 } else {

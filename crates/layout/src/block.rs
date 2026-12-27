@@ -260,11 +260,16 @@ fn layout_block_beside_floats(
         margin.left + margin.right + border.left + border.right + padding.left + padding.right;
     let border_box = box_sizing_of(boxx, styles) == style::BoxSizing::BorderBox;
     let pb_h = padding.left + padding.right + border.left + border.right;
+    let intrinsic_row = style_of(boxx, styles)
+        .filter(|cs| is_flex_row(cs) && (cs.width_min_content || cs.width_max_content));
     let tentative_width = match explicit_w {
         Some(w) if border_box => (w - pb_h).max(0.0),
         Some(w) => w,
-        None => boxx
-            .textarea_width(measurer)
+        None => intrinsic_row
+            .map(|cs| {
+                (intrinsic_width_for(boxx, styles, measurer, cs.width_min_content) - pb_h).max(0.)
+            })
+            .or_else(|| boxx.textarea_width(measurer))
             .unwrap_or_else(|| (containing.width - horizontal).max(0.0)),
     };
     // Clamp the used width to min-width / max-width (resolved against the containing block).
@@ -491,6 +496,18 @@ fn margin_collapses_through(boxx: &LayoutBox) -> bool {
         && (boxx.children.is_empty() || boxx.children_collapse_through)
 }
 
+/// The part of the last in-flow block's bottom margin folded into its
+/// parent by collapse_block_edges. Out-of-flow siblings still see this gap.
+fn collapsed_bottom(child: &LayoutBox) -> f32 {
+    // An empty block may already have transferred both margins to the top.
+    if margin_collapses_through(child) {
+        return 0.;
+    }
+    child
+        .used_margins
+        .map_or(0., |m| (m[2] - child.dimensions.margin.bottom).max(0.))
+}
+
 /// Lay out a block's block-level children top-to-bottom. Returns the total content height.
 /// Adjacent vertical margins collapse, including both margins of an empty block. Out-of-flow
 /// children are skipped here (they take no space) and resolved later.
@@ -538,6 +555,7 @@ pub(crate) fn layout_block_children(
         && boxx.dimensions.border.top == 0.;
     let mut pending_margin = CollapsingMargin::default();
     let mut cursor_y = collapse_anchor;
+    let mut sibling_y = cursor_y;
     // Floats placed by this container (its own block formatting context). Empty for the common
     // float-free page, in which case every helper below is a cheap no-op and the flow is unchanged.
     let mut floats = FloatCtx::new(content.x, content.x + content.width);
@@ -553,12 +571,9 @@ pub(crate) fn layout_block_children(
         let clear = clear_of(child, styles);
 
         if float != style::Float::None {
-            // `clear` drops a float below the relevant earlier floats before it's placed.
-            let start_y = if floats.is_empty() {
-                cursor_y
-            } else {
-                floats.clear_to(clear, cursor_y)
-            };
+            // A last block's margin can collapse out of its parent, but
+            // the float following that block still starts below the margin.
+            let start_y = floats.clear_to(clear, sibling_y);
             layout_float_child(
                 child,
                 content,
@@ -569,9 +584,12 @@ pub(crate) fn layout_block_children(
                 styles,
                 measurer,
             );
-            // A float doesn't advance normal flow, but a `clear` on it still moves the pen down so
-            // following in-flow content starts below the cleared floats.
-            cursor_y = cursor_y.max(start_y);
+            // A float doesn't advance normal flow. Preserve clearance
+            // for subsequent siblings without charging a folded margin twice.
+            if start_y > sibling_y {
+                cursor_y = cursor_y.max(start_y);
+            }
+            sibling_y = start_y;
             continue;
         }
 
@@ -697,6 +715,7 @@ pub(crate) fn layout_block_children(
             pending_margin = CollapsingMargin::default();
             cursor_y = collapse_anchor;
         }
+        sibling_y = cursor_y + collapsed_bottom(child);
     }
     // at_start stays true across a chain of empty, adjoining blocks. Record
     // that result for the parent instead of walking the subtree again.
@@ -903,7 +922,12 @@ fn layout_float_child(
             let h_edges = own_edges + m.left + m.right;
             let intrinsic = (intrinsic_width(child, styles, measurer) - own_edges).max(0.0);
             let avail = (content.width - h_edges).max(0.0);
-            intrinsic.min(avail) + h_edges
+            let minimum = if style_of(child, styles).is_some_and(is_flex_row) && avail < intrinsic {
+                (intrinsic_width_for(child, styles, measurer, true) - own_edges).max(0.)
+            } else {
+                0.
+            };
+            intrinsic.min(avail.max(minimum)) + h_edges
         }
     };
     let size_rc = Rect {
@@ -1125,6 +1149,11 @@ pub(crate) fn resolve_out_of_flow(
     // gets the static x/y immediately after that content (e.g. `12345<span style=position:absolute>`
     // sits after "12345", not at the container origin). Reset by a real block, which starts a line.
     let mut inline_cursor: Option<(f32, f32)> = None;
+    let mut block_cursor = None;
+    let block_flow = flex_parent.is_none()
+        && !is_grid_parent
+        && style_of(boxx, styles)
+            .is_some_and(|cs| cs.writing_mode == style::WritingMode::HorizontalTb);
     for i in 0..boxx.children.len() {
         // A control's inline text and caret share its DOM node for hit testing.
         // Their positions were already resolved inside the control's line box.
@@ -1133,6 +1162,22 @@ pub(crate) fn resolve_out_of_flow(
             && matches!(child.content, BoxContent::Text(_) | BoxContent::Caret)
         {
             continue;
+        }
+        if block_flow
+            && !is_out_of_flow(child, styles)
+            && float_of(child, styles) == style::Float::None
+        {
+            // An absolutely positioned sibling with auto insets starts
+            // where the next normal-flow block would start.
+            block_cursor = if matches!(child.content, BoxContent::Block) {
+                let rect = child.dimensions.margin_box();
+                Some((
+                    parent_content.x,
+                    rect.y + rect.height + collapsed_bottom(child),
+                ))
+            } else {
+                None
+            };
         }
         match position_of(&boxx.children[i], styles) {
             style::Position::Absolute => {
@@ -1149,7 +1194,7 @@ pub(crate) fn resolve_out_of_flow(
                     child,
                     cb,
                     static_rect,
-                    inline_cursor,
+                    inline_cursor.or(block_cursor),
                     fa,
                     ctx,
                     styles,
