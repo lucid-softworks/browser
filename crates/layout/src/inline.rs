@@ -32,15 +32,18 @@ pub(crate) fn layout_inline_children(
     // *swapped* from horizontal text. We reuse the same line breaking, then map the result to physical
     // coordinates in the vertical branch below. (Glyphs are not rotated; this targets the layout
     // geometry that `check-layout` tests assert.)
-    let vertical_wm = style_of(boxx, styles).map(|cs| cs.writing_mode);
-    let vertical = matches!(
-        vertical_wm,
-        Some(style::WritingMode::VerticalRl | style::WritingMode::VerticalLr)
-    );
+    let (writing_mode, direction) = style_of(boxx, styles)
+        .map(|cs| (cs.writing_mode, cs.direction))
+        .unwrap_or(ctx.parent_flow);
+    let vertical = writing_mode != style::WritingMode::HorizontalTb;
     // For vertical, line breaking runs against the inline (vertical) extent; without a known one we
     // don't wrap (forced `<br>` breaks still apply), which matches these tests.
     let avail = if vertical {
-        f32::MAX
+        if content.height > 0. {
+            content.height
+        } else {
+            f32::MAX
+        }
     } else {
         content.width.max(0.0)
     };
@@ -258,15 +261,18 @@ pub(crate) fn layout_inline_children(
         };
         let block_size: f32 = lines.iter().map(line_h).sum();
         let inline_size: f32 = lines.iter().map(|l| l.width).fold(0.0, f32::max);
-        boxx.dimensions.content.width = block_size;
-        let rl = matches!(vertical_wm, Some(style::WritingMode::VerticalRl));
+        if !matches!(boxx.content, BoxContent::Anonymous) && explicit_width(boxx, styles).is_none()
+        {
+            boxx.dimensions.content.width = block_size;
+        }
+        let rl = writing_mode == style::WritingMode::VerticalRl;
         let mut new_children: Vec<LayoutBox> = Vec::new();
         let mut block_cursor = 0.0f32; // distance from the block-start edge
         for line in &lines {
             let lh = line_h(line);
             // Physical x of this line's strip (its block-start edge).
             let line_x = if rl {
-                content.x + block_size - block_cursor - lh
+                content.x + boxx.dimensions.content.width - block_cursor - lh
             } else {
                 content.x + block_cursor
             };
@@ -291,7 +297,11 @@ pub(crate) fn layout_inline_children(
             let mut tb = LayoutBox::new(BoxContent::Text(text), style, node);
             tb.dimensions.content = Rect {
                 x: line_x,
-                y: content.y,
+                y: if direction == style::Direction::Rtl && content.height > 0. {
+                    content.y + content.height - line.width
+                } else {
+                    content.y
+                },
                 width: lh,
                 height: line.width,
             };
@@ -299,7 +309,6 @@ pub(crate) fn layout_inline_children(
             block_cursor += lh;
         }
         boxx.children = new_children;
-        let _ = ctx;
         return inline_size;
     }
 
@@ -429,6 +438,15 @@ pub(crate) fn layout_inline_children(
                     let dx = (line_x + off) - mb.x;
                     let dy = y - mb.y;
                     shift_subtree(&mut ab, dx, dy);
+                    if matches!(ab.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+                        apply_relative_offset(
+                            &mut ab,
+                            content,
+                            ctx.scrollport,
+                            styles,
+                            content.height > 0. || explicit_height(boxx, styles).is_some(),
+                        );
+                    }
                     new_children.push(ab);
                 }
             }

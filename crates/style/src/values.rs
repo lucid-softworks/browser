@@ -333,6 +333,7 @@ pub struct ComputedStyle {
     pub writing_mode: WritingMode,
     /// Text color (r, g, b).
     pub color: (u8, u8, u8),
+    pub color_alpha: u8,
     /// Background color, if any (r, g, b). `None` means transparent.
     pub background_color: Option<(u8, u8, u8)>,
     /// Alpha (0..=255) of `background_color`. Forced colors replaces the RGB with Canvas but keeps

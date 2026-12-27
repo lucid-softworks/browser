@@ -96,6 +96,7 @@ pub fn layout_document(
     let ctx = Ctx {
         flex_probes: &Default::default(),
         measuring_flex: false,
+        parent_flow: (style::WritingMode::HorizontalTb, style::Direction::Ltr),
         positioned: viewport,
         query_height: viewport.height,
         quirks_table_basis: None,
@@ -2742,6 +2743,64 @@ mod tests {
     }
 
     #[test]
+    fn absolute_static_position_follows_the_last_line_in_parent_flow() {
+        use style::Direction::{Ltr, Rtl};
+        use style::WritingMode::{HorizontalTb, VerticalLr, VerticalRl};
+        struct Square;
+        impl TextMeasurer for Square {
+            fn text_width(&self, text: &str, px: f32, _: f32, _: Option<&str>) -> f32 {
+                text.chars().count() as f32 * px
+            }
+            fn line_height(&self, px: f32, _: Option<&str>) -> f32 {
+                px
+            }
+        }
+        for (flow, direction, child_flow, x, y) in [
+            (VerticalLr, Ltr, VerticalLr, 80., 160.),
+            (VerticalRl, Ltr, VerticalRl, 160., 160.),
+            (VerticalRl, Rtl, VerticalRl, 160., 80.),
+            (HorizontalTb, Ltr, VerticalLr, 160., 80.),
+            (HorizontalTb, Ltr, HorizontalTb, 160., 80.),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "div");
+            doc.append_child(parent, dom::NodeData::Text("1 2 34".into()));
+            let child = doc.append_element(parent, "span");
+            doc.append_child(child, dom::NodeData::Text("X".into()));
+            let parent_style = style::ComputedStyle {
+                display: style::Display::Block,
+                display_block: true,
+                position: style::Position::Relative,
+                width: Some(320.),
+                height: Some(320.),
+                writing_mode: flow,
+                direction,
+                font_size: 80.,
+                line_height: Some(80.),
+                ..Default::default()
+            };
+            let child_style = style::ComputedStyle {
+                position: style::Position::Absolute,
+                writing_mode: child_flow,
+                direction,
+                font_size: 80.,
+                line_height: Some(80.),
+                ..Default::default()
+            };
+            let styles = HashMap::from([(parent, parent_style), (child, child_style)]);
+            let root = layout_document(&doc, &styles, 800., 600., &Square, &HashMap::new(), None);
+            let abs = find_box(&root, &|b| b.node == Some(child)).unwrap();
+            let r = abs.dimensions.border_box();
+            assert_eq!(
+                (r.x, r.y, r.width, r.height),
+                (x, y, 80., 80.),
+                "{flow:?} {direction:?}"
+            );
+            assert_eq!(abs.used_insets, Some([y, 240. - x, 240. - y, x]));
+        }
+    }
+
+    #[test]
     fn absolute_child_offsets_from_positioned_parent_padding_box() {
         let mut doc = dom::Document::new();
         let root = doc.root();
@@ -4462,6 +4521,36 @@ mod tests {
             sbox.dimensions.content.y,
             p_bottom
         );
+    }
+
+    #[test]
+    fn relative_inline_image_moves_without_advancing_the_next_image() {
+        let mut doc = dom::Document::new();
+        let body = doc.append_element(doc.root(), "body");
+        let img = doc.append_element(body, "img");
+        let next = doc.append_element(body, "img");
+        let styles = HashMap::from([
+            (body, block_style(true)),
+            (
+                img,
+                style::ComputedStyle {
+                    position: style::Position::Relative,
+                    left: Some(80.),
+                    top: Some(160.),
+                    ..Default::default()
+                },
+            ),
+            (next, style::ComputedStyle::default()),
+        ]);
+        let sizes = HashMap::from([(img, (80., 80.)), (next, (80., 80.))]);
+        let root = layout_document(&doc, &styles, 800., 600., &Stub, &sizes, None);
+        for (id, y) in [(img, 160.), (next, 0.)] {
+            let r = find_box(&root, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((r.x, r.y), (80., y));
+        }
     }
 
     #[test]

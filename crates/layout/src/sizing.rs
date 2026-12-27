@@ -10,6 +10,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) flex_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, FlexProbe>>,
     /// A temporary flex measurement needs item extents but discards descendant positions.
     pub(crate) measuring_flex: bool,
+    /// Logical axes for anonymous line boxes and out-of-flow static positions.
+    pub(crate) parent_flow: (style::WritingMode, style::Direction),
     pub(crate) positioned: Rect,
     /// Nearest size query container's content height, falling back to the viewport.
     pub(crate) query_height: f32,
@@ -25,6 +27,9 @@ impl Ctx<'_> {
         parent: &LayoutBox,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     ) -> Self {
+        if let Some(cs) = style_of(parent, styles) {
+            self.parent_flow = (cs.writing_mode, cs.direction);
+        }
         if style_of(parent, styles)
             .and_then(|s| s.extra_properties.get("container-type"))
             .is_some_and(|v| v == "size")

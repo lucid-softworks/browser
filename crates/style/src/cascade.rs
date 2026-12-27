@@ -1136,6 +1136,7 @@ pub(crate) fn compute_element_style<'a>(
         direction: parent.direction,       // inherited
         writing_mode: parent.writing_mode, // inherited
         color: parent.color,
+        color_alpha: parent.color_alpha,
         forced_color_adjust_off: parent.forced_color_adjust_off, // inherited
         font_variant_emoji_emoji: parent.font_variant_emoji_emoji, // inherited
         accent_color: parent.accent_color,                       // inherited
