@@ -1,0 +1,413 @@
+//! CSS Color interpolation in HSL. Preserve missing channels until the colors
+//! are paired, and postpone conversion to paint bytes until after mixing.
+use crate::*;
+
+type Rgb = (u8, u8, u8);
+#[derive(Clone, Copy)]
+struct Hsl {
+    h: Option<f32>,
+    s: Option<f32>,
+    l: Option<f32>,
+    a: Option<f32>,
+}
+
+impl Hsl {
+    fn from_rgb(c: Rgba) -> Self {
+        let [r, g, b] = [c.r, c.g, c.b].map(|v| v as f32 / 255.);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let l = (max + min) * 0.5;
+        let h = (d != 0.).then(|| {
+            let sector = if r == max {
+                (g - b) / d
+            } else if g == max {
+                (b - r) / d + 2.
+            } else {
+                (r - g) / d + 4.
+            };
+            (60. * sector).rem_euclid(360.)
+        });
+        let s = if d == 0. {
+            0.
+        } else {
+            d / (1. - (2. * l - 1.).abs())
+        };
+        Self {
+            h,
+            s: Some(s),
+            l: Some(l),
+            a: Some(c.a as f32 / 255.),
+        }
+    }
+    fn rgb(self) -> [f32; 3] {
+        hsl_to_srgb(
+            self.h.unwrap_or_default(),
+            self.s.unwrap_or_default(),
+            self.l.unwrap_or_default(),
+        )
+    }
+    fn paint(self) -> Rgba {
+        let [r, g, b] = self.rgb().map(|x| (x * 255.).round() as u8);
+        Rgba {
+            r,
+            g,
+            b,
+            a: (self.a.unwrap_or_default() * 255.).round() as u8,
+        }
+    }
+    fn serialize(self, computed: bool) -> String {
+        let alpha = match self.a {
+            None => " / none".to_string(),
+            Some(1.) => String::new(),
+            Some(a) => format!(" / {}", num(a)),
+        };
+        if self.h.is_none() || self.s.is_none() || self.l.is_none() || self.a.is_none() {
+            let percent =
+                |v: Option<f32>| v.map_or_else(|| "none".into(), |p| format!("{}%", num(p * 100.)));
+            let h = self.h.map_or_else(|| "none".into(), num);
+            return format!("hsl({h} {} {}{alpha})", percent(self.s), percent(self.l));
+        }
+        if computed {
+            let [r, g, b] = self.rgb().map(num);
+            format!("color(srgb {r} {g} {b}{alpha})")
+        } else {
+            let c = self.paint();
+            rgba_str((c.r, c.g, c.b), c.a)
+        }
+    }
+}
+
+fn component(value: &str, parser: impl FnOnce(&str) -> Option<f32>) -> Option<Option<f32>> {
+    if value == "none" {
+        Some(None)
+    } else {
+        Some(Some(parser(value).filter(|v| v.is_finite())?))
+    }
+}
+
+fn parse_hsl(body: &str) -> Option<Hsl> {
+    let normalized = body.replace(',', " ").replace('/', " / ");
+    let parts: Vec<_> = normalized.split_ascii_whitespace().collect();
+    let [h, s, l, rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let a = match rest {
+        [] => Some(1.),
+        ["/", a] | [a] if *a != "/" && (rest.len() == 2 || body.contains(',')) => {
+            component(a, parse_percent_or_unit)?.map(|a| a.clamp(0., 1.))
+        }
+        _ => return None,
+    };
+    let channel = |v: &str| {
+        component(v, |v| {
+            Some((v.strip_suffix('%').unwrap_or(v).parse::<f32>().ok()? / 100.).clamp(0., 1.))
+        })
+    };
+    Some(Hsl {
+        h: component(h, parse_number)?.map(|h| h.rem_euclid(360.)),
+        s: channel(s)?,
+        l: channel(l)?,
+        a,
+    })
+}
+
+struct Stop {
+    color: Hsl,
+    text: String,
+    weight: Option<f32>,
+    calculation: Option<String>,
+}
+
+// Convert CIE Lab/LCH (D50) and Display P3 stops to the renderer's sRGB
+// gamut before using the same RGB-to-HSL conversion as ordinary color stops.
+fn wide_stop(value: &str) -> Option<(Hsl, String)> {
+    let (space, body) = value.strip_suffix(')')?.split_once('(')?;
+    let parts = body.split_ascii_whitespace().collect::<Vec<_>>();
+    let (rgb, text) = match parts.as_slice() {
+        [l, a, b] if matches!(space, "lab" | "lch" | "oklab" | "oklch") => {
+            let ok = space.starts_with("ok");
+            let max = if ok { 1. } else { 100. };
+            let light = parse_percent(l)
+                .map(|v| v * max / 100.)
+                .or_else(|| l.parse().ok())?
+                .clamp(0., max);
+            let text = format!("{space}({} {a} {b})", num(light));
+            let x = a.parse::<f32>().ok()?;
+            let y = parse_number(b)?;
+            let (a, b) = if space.ends_with("lch") {
+                (x * y.to_radians().cos(), x * y.to_radians().sin())
+            } else {
+                (x, y)
+            };
+            let color = if ok {
+                oklab_to_srgb(light, a, b)
+            } else {
+                let inv = |v: f32| {
+                    if v > 6. / 29. {
+                        v.powi(3)
+                    } else {
+                        (116. * v - 16.) / 903.2963
+                    }
+                };
+                let f = (light + 16.) / 116.;
+                let (x, y, z) = (
+                    0.96422 * inv(f + a / 500.),
+                    inv(f),
+                    0.82521 * inv(f - b / 200.),
+                );
+                // D50 XYZ to linear sRGB, including chromatic adaptation.
+                (
+                    srgb_encode(3.133856 * x - 1.616867 * y - 0.490615 * z),
+                    srgb_encode(-0.978768 * x + 1.916142 * y + 0.033454 * z),
+                    srgb_encode(0.071945 * x - 0.228991 * y + 1.405243 * z),
+                )
+            };
+            (color, text)
+        }
+        ["display-p3", r, g, b] if space == "color" => {
+            let decode = |v: &str| {
+                let n = parse_percent_or_unit(v)?;
+                Some(if n <= 0.04045 {
+                    n / 12.92
+                } else {
+                    ((n + 0.055) / 1.055).powf(2.4)
+                })
+            };
+            let (r, g, b) = (decode(r)?, decode(g)?, decode(b)?);
+            (
+                (
+                    srgb_encode(1.22494 * r - 0.22494 * g),
+                    srgb_encode(-0.042057 * r + 1.042057 * g),
+                    srgb_encode(-0.019638 * r - 0.078636 * g + 1.098274 * b),
+                ),
+                value.into(),
+            )
+        }
+        _ => return None,
+    };
+    let (r, g, b) = rgb;
+    Some((Hsl::from_rgb(Rgba { r, g, b, a: 255 }), text))
+}
+
+fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
+    let tokens = tokenize_paren_aware(raw);
+    let (value, weight, calculation) = match tokens.as_slice() {
+        [color] => (color.as_str(), None, None),
+        [a, b] => {
+            let percentage = |token: &str| parse_percent(token).or_else(|| eval_mix_weight(token));
+            let (value, weight, p) = if let Some(p) = percentage(a) {
+                (b, a, p)
+            } else {
+                (a, b, percentage(b)?)
+            };
+            if !(0.0..=100.).contains(&p) {
+                return None;
+            }
+            (
+                value.as_str(),
+                Some(p),
+                weight.starts_with("calc(").then(|| weight.clone()),
+            )
+        }
+        _ => return None,
+    };
+    let (color, text) = if let Some(body) = value
+        .strip_prefix("hsl(")
+        .or_else(|| value.strip_prefix("hsla("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let c = parse_hsl(body)?;
+        (c, c.serialize(false))
+    } else if let Some(body) = value.strip_prefix("hwb(").and_then(|v| v.strip_suffix(')')) {
+        // HWB uses the same hue and alpha syntax. In the achromatic
+        // region, the sum of whiteness and blackness normalizes to one.
+        let c = parse_hsl(body)?;
+        let white = c.s.unwrap_or_default();
+        let black = c.l.unwrap_or_default();
+        let mut hsl = if white + black >= 1. {
+            Hsl {
+                h: None,
+                s: Some(0.),
+                l: Some(white / (white + black)),
+                a: c.a,
+            }
+        } else {
+            let light = (1. + white - black) * 0.5;
+            let saturation = (1. - white - black) / (1. - (2. * light - 1.).abs());
+            Hsl {
+                h: c.h,
+                s: Some(saturation),
+                l: Some(light),
+                a: c.a,
+            }
+        };
+        if c.s.is_none() && c.l.is_none() {
+            hsl.s = None;
+            hsl.l = None;
+        }
+        (hsl, value.to_string())
+    } else if let Some(wide) = wide_stop(value) {
+        wide
+    } else if value.starts_with("color-mix(") {
+        mix(value, current, depth + 1)?
+    } else {
+        if matches!(value, "inherit" | "unset" | "initial" | "revert") {
+            return None;
+        }
+        let rgba = parse_rgba_ctx(value, current, current)?;
+        let text = if value.starts_with('#') || value.starts_with("rgb") {
+            rgba_str((rgba.r, rgba.g, rgba.b), rgba.a)
+        } else {
+            value.to_string()
+        };
+        (Hsl::from_rgb(rgba), text)
+    };
+    Some(Stop {
+        color,
+        text,
+        weight,
+        calculation,
+    })
+}
+
+fn hue_delta(delta: f32, mode: &str) -> f32 {
+    match mode {
+        "longer" if delta > 0. && delta < 180. => delta - 360.,
+        "longer" if delta <= 0. && delta > -180. => delta + 360.,
+        "increasing" if delta < 0. => delta + 360.,
+        "decreasing" if delta > 0. => delta - 360.,
+        "shorter" if delta > 180. => delta - 360.,
+        "shorter" if delta < -180. => delta + 360.,
+        _ => delta,
+    }
+}
+
+fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Hsl, String)> {
+    if depth >= 16 {
+        return None;
+    }
+    let parts = split_top_level_commas(value.strip_prefix("color-mix(")?.strip_suffix(')')?);
+    let [method, inputs @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let mode = match method
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["in", "hsl"] => "shorter",
+        ["in", "hsl", mode @ ("shorter" | "longer" | "increasing" | "decreasing"), "hue"] => *mode,
+        _ => return None,
+    };
+    if inputs.len() < 2 {
+        return None;
+    }
+    let stops = inputs
+        .iter()
+        .map(|v| stop(v, current, depth))
+        .collect::<Option<Vec<_>>>()?;
+    let explicit: f32 = stops.iter().filter_map(|s| s.weight).sum();
+    let omitted = stops.iter().filter(|s| s.weight.is_none()).count();
+    let share = (100. - explicit).max(0.) / omitted.max(1) as f32;
+    let total = explicit + share * omitted as f32;
+    let method = if mode == "shorter" {
+        "in hsl".into()
+    } else {
+        format!("in hsl {mode} hue")
+    };
+    let mut text = format!("color-mix({method}");
+    let calculated = stops.iter().any(|s| s.calculation.is_some());
+    let equal = stops
+        .iter()
+        .all(|s| s.weight.unwrap_or(share) == 100. / stops.len() as f32);
+    let mut result = stops[0].color;
+    let mut used = 0.;
+    for (i, stop) in stops.iter().enumerate() {
+        let p = stop.weight.unwrap_or(share);
+        text.push_str(", ");
+        text.push_str(&stop.text);
+        if let Some(calc) = &stop.calculation {
+            text.push(' ');
+            text.push_str(calc);
+        } else if (!equal && !calculated) || (calculated && stop.weight.is_some()) {
+            text.push_str(&format!(" {}%", num(p)));
+        }
+        used += p;
+        if i > 0 {
+            let t = if used == 0. {
+                1. / (i + 1) as f32
+            } else {
+                p / used
+            };
+            result = interpolate(result, stop.color, t, mode);
+        }
+    }
+    result.a = result.a.map(|a| a * (total / 100.).min(1.));
+    text.push(')');
+    Some((result, text))
+}
+
+fn interpolate(a: Hsl, b: Hsl, t: f32, mode: &str) -> Hsl {
+    let blend = |x: f32, y: f32| x * (1. - t) + y * t;
+    let alpha_a = a.a.or(b.a).unwrap_or(1.);
+    let alpha_b = b.a.or(a.a).unwrap_or(1.);
+    let alpha = blend(alpha_a, alpha_b);
+    // Hue follows the selected arc without premultiplication. Saturation
+    // and lightness are alpha-premultiplied before interpolation.
+    let channel = |x: Option<f32>, y: Option<f32>| {
+        let (x, y) = (x.or(y)?, y.or(x)?);
+        Some(if alpha > 0. {
+            blend(x * alpha_a, y * alpha_b) / alpha
+        } else {
+            blend(x, y)
+        })
+    };
+    let h = a
+        .h
+        .or(b.h)
+        .map(|start| (start + t * hue_delta(b.h.unwrap_or(start) - start, mode)).rem_euclid(360.));
+    Hsl {
+        h,
+        s: channel(a.s, b.s),
+        l: channel(a.l, b.l),
+        a: a.a.or(b.a).map(|_| alpha),
+    }
+}
+
+/// Validate and serialize a specified HSL color mix for CSSOM.
+pub fn serialize_color_mix(value: &str) -> Option<String> {
+    mix(&value.trim().to_ascii_lowercase(), (0, 0, 0), 0).map(|(_, s)| s)
+}
+
+pub(crate) fn compute(value: &str, current: Rgb) -> Option<(Rgba, String)> {
+    if let Some(body) = value
+        .strip_prefix("hsl(")
+        .and_then(|s| s.strip_suffix(')'))
+        .filter(|s| s.contains("none"))
+    {
+        let c = parse_hsl(body)?;
+        return Some((c.paint(), c.serialize(true)));
+    }
+    let (c, _) = mix(value, current, 0)?;
+    Some((c.paint(), c.serialize(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preserves_missing_channels_and_premultiplies_opacity() {
+        let (_, text) = compute(
+            "color-mix(in hsl, hsl(none 100% 50% / .5) 25%, hsl(120 100% 50%) 25%)",
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(text, "color(srgb 0 1 0 / 0.375)");
+        assert_eq!(
+            serialize_color_mix("color-mix(in hsl, red calc(20%), blue)").as_deref(),
+            Some("color-mix(in hsl, red calc(20%), blue)")
+        );
+        assert!(serialize_color_mix("color-mix(in hsl, red 42% 1%, blue)").is_none());
+    }
+}

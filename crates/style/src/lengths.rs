@@ -59,6 +59,7 @@ fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>)
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
         channels: None,
+        percentage_basis: None,
         chars: &chars,
         pos: 0,
         font_size,
@@ -73,7 +74,22 @@ pub(crate) fn eval_with_channels(value: &str, channels: &[f32; 4], basis: f32) -
     let chars: Vec<char> = value.chars().collect();
     evaluate(&mut MathParser {
         chars: &chars,
-        channels: Some((channels, basis)),
+        channels: Some(channels),
+        percentage_basis: Some(basis),
+        ..Default::default()
+    })
+}
+
+/// A percentage in a color weight is relative to 100, independent of the viewport.
+pub(crate) fn eval_mix_weight(value: &str) -> Option<f32> {
+    if !value.starts_with("calc(") || !value.contains('%') {
+        return None;
+    }
+    let chars: Vec<_> = value.chars().collect();
+    evaluate(&mut MathParser {
+        chars: &chars,
+        percentage_basis: Some(100.),
+        font_size: Some(crate::cascade::root_em()),
         ..Default::default()
     })
 }
@@ -97,7 +113,8 @@ fn evaluate(p: &mut MathParser<'_>) -> Option<f32> {
 /// resolved to px (or a unitless number for bare numbers / multipliers).
 #[derive(Default)]
 pub(crate) struct MathParser<'a> {
-    channels: Option<(&'a [f32; 4], f32)>,
+    channels: Option<&'a [f32; 4]>,
+    percentage_basis: Option<f32>,
     chars: &'a [char],
     pos: usize,
     font_size: Option<f32>,
@@ -201,7 +218,7 @@ impl<'a> MathParser<'a> {
         let name: String = self.chars[name_start..self.pos].iter().collect();
         self.skip_ws();
         if self.peek() != Some('(') {
-            let (channels, _) = self.channels?;
+            let channels = self.channels?;
             let channel = match name.as_str() {
                 "r" => 0,
                 "g" => 1,
@@ -237,6 +254,7 @@ impl<'a> MathParser<'a> {
                     None
                 }
             }
+            "sign" if args.len() == 1 => Some(if args[0] == 0. { 0. } else { args[0].signum() }),
             "min" => args.iter().cloned().reduce(f32::min),
             "max" => args.iter().cloned().reduce(f32::max),
             "clamp" => {
@@ -276,7 +294,7 @@ impl<'a> MathParser<'a> {
             self.pos += 1;
         }
         let unit: String = self.chars[unit_start..self.pos].iter().collect();
-        if let Some((_, basis)) = self.channels {
+        if let Some(basis) = self.percentage_basis {
             if unit == "%" {
                 return Some(num / 100. * basis);
             }

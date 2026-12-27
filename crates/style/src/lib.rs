@@ -10,6 +10,7 @@
 //! class/id) is also handled. Descendant combinators (`div p`) are NOT supported.
 
 mod cascade;
+mod color_mix;
 mod colors;
 mod computed_style;
 mod declaration;
@@ -25,6 +26,7 @@ mod values;
 mod variables;
 
 pub use cascade::*;
+pub use color_mix::serialize_color_mix;
 pub use colors::is_system_color_keyword;
 pub use colors::parse_rgba_ctx;
 pub use colors::system_color;

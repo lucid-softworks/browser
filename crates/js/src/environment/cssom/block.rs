@@ -193,9 +193,15 @@ impl Block {
                 }
             }
         }
-        self.entries
-            .get(name)
-            .map_or_else(String::new, |(s, _)| s.clone())
+        // Keep the original HSL components for the cascade. Only the CSSOM
+        // representation uses rounded sRGB bytes for nested legacy colors.
+        let Some((value, _)) = self.entries.get(name) else {
+            return String::new();
+        };
+        if COLOR_LONGHANDS.contains(&name) && value.to_ascii_lowercase().starts_with("color-mix(") {
+            return style::serialize_color_mix(value).unwrap_or_else(|| value.clone());
+        }
+        value.clone()
     }
     fn contiguous(&self, keys: &[&str], name: &str) -> bool {
         let Some(group) = logical(name) else {
@@ -255,6 +261,13 @@ impl Block {
             }
             out.push_str(&prop);
             out.push_str(": ");
+            if group
+                && val.is_none()
+                && COLOR_LONGHANDS.contains(&name.as_str())
+                && value.to_ascii_lowercase().starts_with("color-mix(")
+            {
+                val = style::serialize_color_mix(value);
+            }
             out.push_str(val.as_ref().unwrap_or(value));
             if *imp {
                 out.push_str(" !important")

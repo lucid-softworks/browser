@@ -15,6 +15,10 @@ pub(crate) fn parse_color_ctx(
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
 
+    if lower.starts_with("color-mix(") {
+        let (c, _) = crate::color_mix::compute(&lower, current)?;
+        return Some((c.r, c.g, c.b));
+    }
     // Keywords.
     match lower.as_str() {
         "currentcolor" => return Some(current),
@@ -53,6 +57,9 @@ pub(crate) fn parse_color(val: &str) -> Option<(u8, u8, u8)> {
 pub fn parse_rgba_ctx(val: &str, current: (u8, u8, u8), inherited: (u8, u8, u8)) -> Option<Rgba> {
     let v = val.trim();
     let lower = v.to_ascii_lowercase();
+    if lower.starts_with("color-mix(") {
+        return crate::color_mix::compute(&lower, current).map(|(c, _)| c);
+    }
     match lower.as_str() {
         "currentcolor" => {
             return Some(Rgba {
@@ -257,6 +264,11 @@ pub(crate) fn parse_percent_or_unit(tok: &str) -> Option<f32> {
 
 /// HSL (h in degrees, s/l in 0..1) → sRGB 8-bit.
 pub(crate) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    let [r, g, b] = hsl_to_srgb(h, s, l).map(|n| (n * 255.).round() as u8);
+    (r, g, b)
+}
+
+pub(crate) fn hsl_to_srgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     let h = ((h % 360.0) + 360.0) % 360.0;
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
@@ -269,11 +281,7 @@ pub(crate) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
         4 => (x, 0.0, c),
         _ => (c, 0.0, x),
     };
-    (
-        (((r1 + m) * 255.0).round()).clamp(0.0, 255.0) as u8,
-        (((g1 + m) * 255.0).round()).clamp(0.0, 255.0) as u8,
-        (((b1 + m) * 255.0).round()).clamp(0.0, 255.0) as u8,
-    )
+    [r1 + m, g1 + m, b1 + m]
 }
 
 /// OKLCH (L 0..1, C chroma, H degrees) → sRGB 8-bit.

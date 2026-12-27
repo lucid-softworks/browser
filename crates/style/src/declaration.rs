@@ -1878,6 +1878,7 @@ pub(crate) fn apply_declaration(
                 style.color_explicit = false;
             } else if let Some((c, text)) =
                 crate::relative_rgb::compute(&trimmed, current_color, inherited_color)
+                    .or_else(|| crate::color_mix::compute(&trimmed, inherited_color))
             {
                 style.extra_properties.insert("color".into(), text);
                 style.color = (c.r, c.g, c.b);
