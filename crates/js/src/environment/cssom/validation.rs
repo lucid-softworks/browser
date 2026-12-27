@@ -94,6 +94,13 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if name.starts_with("--") || wide(v) || substitutions(v) {
         return true;
     }
+    if name == "font-family" {
+        return style::serialize_font_family(value).is_some();
+    }
+    if name == "font" {
+        return one("caption icon menu message-box small-caption status-bar", v)
+            || style::font_shorthand_family(value).is_some();
+    }
     let svg = svg_values(name);
     if !svg.is_empty() {
         return svg.contains(&v);

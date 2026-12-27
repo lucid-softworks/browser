@@ -6884,6 +6884,36 @@ mod tests {
     }
 
     #[test]
+    fn font_family_rejects_invalid_tokens_before_replacing_declarations() {
+        let doc = html::parse(
+            r#"<style>div {font-family: serif; font-family: 0simple}</style><div></div>
+               <script>
+                 const el = document.querySelector('div'), s = el.style;
+                 console.log(getComputedStyle(el).fontFamily);
+                 s.fontFamily = '"0simple"';
+                 for (const invalid of ['0simple', '-1abc', 'A,,B', 'simple!', 'simple, inherit', 'a "b"'])
+                   s.fontFamily = invalid;
+                 console.log(s.fontFamily);
+                 s.fontFamily = '\\30 simple, 納豆嫌い, a\\,b';
+                 console.log(s.fontFamily);
+                 s.font = '16px serif';
+                 s.font = 'italic 12px/1.5 0simple';
+                 console.log(s.font);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                "serif",
+                r#""0simple""#,
+                r#""0simple", 納豆嫌い, "a,b""#,
+                "16px serif"
+            ]
+        );
+    }
+
+    #[test]
     fn normal_line_height_uses_font_metrics() {
         use layout::TextMeasurer;
         let font = SystemFont::from_bytes(

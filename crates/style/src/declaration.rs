@@ -470,6 +470,26 @@ struct FontShorthand {
     italic: bool,
 }
 
+/// Extract the family without resolving relative lengths. CSSOM validates
+/// declarations before a parent font or viewport is available.
+pub fn font_shorthand_family(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let mut tokens = tokens_with_offsets(&lower).into_iter().peekable();
+    while tokens.next_if(|(_, t)| is_font_prefix_keyword(t)).is_some() {}
+    let (offset, size) = tokens.next()?;
+    let mut end = offset + size.len();
+    let height = size.split_once('/').map(|(_, h)| h).or_else(|| {
+        let (off, next) = tokens.next_if(|(_, t)| t.starts_with('/'))?;
+        end = off + next.len();
+        next.strip_prefix('/')
+    });
+    if height == Some("") {
+        let (off, line) = tokens.next()?;
+        end = off + line.len();
+    }
+    serialize_font_family(value[end..].trim())
+}
+
 /// Parse the supported CSS2-style `font` shorthand (stretch keywords, no oblique angles):
 /// `[ <font-style> || <font-variant-css2> || <font-weight> || <font-stretch> ]? <font-size>
 ///  [ / <line-height> ]? <font-family>`.

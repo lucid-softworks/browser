@@ -3,41 +3,6 @@ use crate::primitives::normalize_css_numbers;
 
 mod anchor;
 
-fn family(v: &str) -> String {
-    let mut parts = vec![];
-    for fam in split(v, |c| c == ',') {
-        if fam.is_empty() {
-            continue;
-        }
-        if fam.starts_with(['\'', '"']) {
-            let Some(body) = quoted(fam).filter(|q| q.len() + 2 == fam.len()) else {
-                return String::new();
-            };
-            let body = unescape(body);
-            let ident = body.split(' ').all(|w| {
-                let s = w.strip_prefix('-').unwrap_or(w);
-                s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            });
-            let lower = body.to_ascii_lowercase();
-            parts.push(
-                if ident
-                    && !wide(&lower)
-                    && lower != "default"
-                    && !GENERIC_FONT_FAMILIES.contains(&lower.as_str())
-                {
-                    body
-                } else {
-                    quote(&body)
-                },
-            );
-        } else {
-            parts.push(fam.split_whitespace().collect::<Vec<_>>().join(" "))
-        }
-    }
-    parts.join(", ")
-}
 fn strings(mut s: &str) -> String {
     let mut out = String::new();
     while let Some(i) = s.find(['\'', '"']) {
@@ -130,7 +95,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
         {
             anchor::serialize(&s, 0).unwrap_or(s)
         }
-        "font-family" => family(&s),
+        "font-family" => style::serialize_font_family(v).unwrap_or_default(),
         "content" | "quotes" => strings(&s),
         "font" => s.split('/').map(str::trim).collect::<Vec<_>>().join(" / "),
         "flex-grow" | "flex-shrink" => {
