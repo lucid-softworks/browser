@@ -312,6 +312,9 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         {
             return false;
         }
+        if realtime {
+            crate::timers::enter_realtime(cscope);
+        }
         let href = js_str(cscope, &script_url);
         if crate::eval_loop::remove_globals(
             cscope,
@@ -328,9 +331,6 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             || crate::messaging::install(cscope, id, crate::messaging::Endpoint::Worker).is_err()
         {
             return false;
-        }
-        if realtime {
-            crate::timers::enter_realtime(cscope);
         }
         // Top-level code may immediately reply or create a nested worker.
         with_workers(cscope, |r, _scope| {
