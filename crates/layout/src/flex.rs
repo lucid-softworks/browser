@@ -296,7 +296,18 @@ pub(crate) fn layout_flex_with_height(
             match resolved_width(child, styles, content.width) {
                 Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
                 Some(w) => w,
-                None => (intrinsic_width(child, styles, measurer) - edges).max(0.0),
+                None => {
+                    let preferred = (intrinsic_width(child, styles, measurer) - edges).max(0.);
+                    let available = (content.width - cross_edges).max(0.);
+                    if !main_horizontal && !ccs.width_max_content && preferred > available {
+                        // Non-stretched column items with auto width use fit-content.
+                        // Leave room for the margins and preserve unbreakable text.
+                        let min = crate::table::cell_min_content_width(child, styles, measurer);
+                        available.max(min - edges).min(preferred)
+                    } else {
+                        preferred
+                    }
+                }
             }
         };
         // Base main size (content-box): flex-basis (px, then percentage of the container main size),

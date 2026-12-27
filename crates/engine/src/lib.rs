@@ -8192,6 +8192,36 @@ mod tests {
     }
 
     #[test]
+    fn centered_column_fits_wrapped_copy_and_padded_inline_links() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <style>
+                body { margin:0 }
+                main { display:flex; flex-direction:column; align-items:safe center; overflow:hidden }
+                p { margin:0; text-align:center; line-height:24px }
+                .copy { padding:0 5% }
+                span { padding:0 16px }
+            </style>
+            <main>
+                <a><p class="copy">A long introduction that should wrap onto multiple lines within this narrow column. Extra words ensure that even a compact typeface must wrap the opening text.</p></a>
+                <p class="actions"><a><span>Donate</span></a>&#8195;<a><span>Read more</span></a></p>
+            </main>"#,
+            "browser-flex-column-inline-links.html",
+            480,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('p'),p=>{
+                    const r=p.getBoundingClientRect();
+                    return [r.left>=0 && r.right<=480, r.height>24].join();
+                }).join('|')"#
+            ),
+            "true,true|true,false"
+        );
+    }
+
+    #[test]
     fn flex_rows_respect_width_limits_when_sharing_space() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
