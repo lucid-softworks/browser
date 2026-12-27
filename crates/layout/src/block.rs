@@ -179,6 +179,23 @@ pub(crate) fn collapse_block_edges(
     }
 }
 
+/// Resolve percentage margins before margin collapsing or inline measurement.
+pub(crate) fn resolve_margin_percentages(
+    boxx: &mut LayoutBox,
+    cs: &style::ComputedStyle,
+    width: f32,
+) {
+    let m = &mut boxx.dimensions.margin;
+    for (edge, pct) in [&mut m.top, &mut m.right, &mut m.bottom, &mut m.left]
+        .into_iter()
+        .zip(cs.margin_pct)
+    {
+        if let Some(pct) = pct {
+            *edge = width * (pct / 100.);
+        }
+    }
+}
+
 /// All four percentages use the containing block's width, including top
 /// and bottom. Start from computed values on every measurement pass.
 pub(crate) fn resolve_padding(boxx: &mut LayoutBox, cs: &style::ComputedStyle, width: f32) {
@@ -567,6 +584,9 @@ pub(crate) fn layout_block_children(
             continue; // already laid out in the block-start border above
         }
 
+        if let Some(cs) = style_of(child, styles) {
+            resolve_margin_percentages(child, cs, content.width);
+        }
         let float = float_of(child, styles);
         let clear = clear_of(child, styles);
 

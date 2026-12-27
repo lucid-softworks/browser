@@ -1138,6 +1138,106 @@ fn legacy_color(mut value: String) -> String {
     value
 }
 
+/// HTML dimension parsing consumes a decimal prefix. Only an immediately
+/// following percent sign matters, and signs and exponents aren't CSS numbers here.
+fn html_dimension(value: &str, ignore_zero: bool) -> Option<String> {
+    let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let mut end = value.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
+        return None;
+    }
+    if value[end..].starts_with('.') {
+        end += 1;
+        end += value[end..].bytes().take_while(u8::is_ascii_digit).count();
+    }
+    let n = value[..end].parse::<f32>().ok()?;
+    let unit = if value[end..].starts_with('%') {
+        "%"
+    } else {
+        "px"
+    };
+    (n.is_finite() && (!ignore_zero || n != 0.)).then(|| format!("{n}{unit}"))
+}
+
+fn picture_source(doc: &dom::Document, id: dom::NodeId) -> Option<&dom::ElementData> {
+    let parent = doc.get(doc.get(id).parent?);
+    if !matches!(&parent.data,dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("picture"))
+    {
+        return None;
+    }
+    for &child in &parent.children {
+        if child == id {
+            break;
+        }
+        if let dom::NodeData::Element(source) = &doc.get(child).data {
+            if source.tag.eq_ignore_ascii_case("source")
+                && source
+                    .attrs
+                    .get("srcset")
+                    .is_some_and(|s| !s.trim().is_empty())
+                && media_applies(source.attrs.get("media").map(String::as_str))
+                && source
+                    .attrs
+                    .get("type")
+                    .is_none_or(|t| t.is_empty() || t.to_ascii_lowercase().starts_with("image/"))
+            {
+                return Some(source);
+            }
+        }
+    }
+    None
+}
+
+fn dimension_hints(
+    doc: &dom::Document,
+    id: dom::NodeId,
+    el: &dom::ElementData,
+    tag: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    let image_input = tag == "input"
+        && el
+            .attrs
+            .get("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("image"));
+    let spacing = image_input || matches!(tag, "img" | "embed" | "marquee" | "object");
+    let cell = matches!(tag, "td" | "th");
+    let both = spacing || cell || matches!(tag, "iframe" | "video" | "table");
+    let dimensions = if tag == "img" {
+        picture_source(doc, id)
+            .filter(|s| s.attrs.contains_key("width") || s.attrs.contains_key("height"))
+            .unwrap_or(el)
+    } else {
+        el
+    };
+    let mut hint = |name: &str, ignore_zero: bool| {
+        if let Some(value) = dimensions
+            .attrs
+            .get(name)
+            .and_then(|v| html_dimension(v, ignore_zero))
+        {
+            out.push((name.into(), value));
+        }
+    };
+    if both || matches!(tag, "hr" | "col" | "colgroup") {
+        hint("width", cell || tag == "table");
+    }
+    if both || tag == "tr" {
+        hint("height", cell);
+    }
+    if spacing {
+        for (attr, a, b) in [
+            ("hspace", "margin-left", "margin-right"),
+            ("vspace", "margin-top", "margin-bottom"),
+        ] {
+            if let Some(value) = el.attrs.get(attr).and_then(|v| html_dimension(v, false)) {
+                out.push((a.into(), value.clone()));
+                out.push((b.into(), value));
+            }
+        }
+    }
+}
+
 /// Map legacy HTML presentational attributes to CSS declarations ("presentational hints", per the
 /// HTML spec). The returned declarations are injected into the cascade at the very end of the UA
 /// origin — above the UA stylesheet, below all author CSS — so author rules always win while these
@@ -1152,9 +1252,7 @@ fn legacy_color(mut value: String) -> String {
 /// - `align=left|center|right` on `td`/`th`/`tr` → `text-align`. On `table`/`img` it is skipped
 ///   (float/box alignment isn't modeled) — documented as a gap.
 /// - `valign` on `td`/`th`/`tr` → `vertical-align`.
-/// - `width`/`height` (`N` px or `N%`) on `table`/`td`/`th` → `width`/`height` (px only; `%` is
-///   mapped to a `%` string which the length parser drops — a documented gap for table/cell `%`).
-///   `<img>` width/height are handled in the replaced-element path, so they are NOT emitted here.
+/// - HTML dimension attributes map to sizes and spacing, retaining percentages until layout.
 /// - `<font color>` → `color`; `<font size>` → absolute CSS font-size keyword;
 ///   `<font face>` → `font-family`.
 pub(crate) fn presentational_hints(
@@ -1183,22 +1281,12 @@ pub(crate) fn presentational_hints(
     }
     let attr = |name: &str| el.attrs.get(name).map(|s| s.trim().to_string());
 
-    // A length attribute value: bare number → px; `N%` → percent string (length parser ignores %).
-    let len_to_css = |v: &str| -> String {
-        let t = v.trim();
-        if let Some(p) = t.strip_suffix('%') {
-            if p.trim().parse::<f32>().is_ok() {
-                return format!("{}%", p.trim());
-            }
-        }
-        // strip a trailing "px" if the author wrote one, else treat the number as px.
-        let n = t.trim_end_matches("px").trim();
-        if n.parse::<f32>().is_ok() {
-            format!("{n}px")
-        } else {
-            t.to_string()
-        }
-    };
+    if matches!(
+        el.namespace.as_deref(),
+        None | Some("http://www.w3.org/1999/xhtml")
+    ) {
+        dimension_hints(doc, node_id, el, &tag, &mut out);
+    }
 
     match tag.as_str() {
         "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -1206,16 +1294,6 @@ pub(crate) fn presentational_hints(
                 if matches!(a.as_str(), "left" | "center" | "right") {
                     out.push(("text-align".into(), a));
                 }
-            }
-        }
-        "img" => {
-            // Keep percentages relative until the containing block is known.
-            // Numeric image dimensions are handled during replaced sizing.
-            if let Some(pct) = attr("width")
-                .and_then(|v| v.strip_suffix('%')?.trim().parse::<f32>().ok())
-                .filter(|n| n.is_finite() && *n >= 0.)
-            {
-                out.push(("width".into(), format!("{pct}%")));
             }
         }
         "table" => {
@@ -1234,12 +1312,6 @@ pub(crate) fn presentational_hints(
             }
             if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
-            }
-            if let Some(w) = attr("width") {
-                out.push(("width".into(), len_to_css(&w)));
-            }
-            if let Some(h) = attr("height") {
-                out.push(("height".into(), len_to_css(&h)));
             }
         }
         "td" | "th" => {
@@ -1268,19 +1340,6 @@ pub(crate) fn presentational_hints(
             }
             if let Some(c) = attr("bgcolor").map(legacy_color) {
                 out.push(("background-color".into(), c));
-            }
-            if let Some(w) = attr("width") {
-                out.push(("width".into(), len_to_css(&w)));
-            }
-            if let Some(h) = attr("height") {
-                out.push(("height".into(), len_to_css(&h)));
-            }
-        }
-        "col" | "colgroup" => {
-            // `<col width="N">` / `<colgroup width="N">` → a column width (consumed by `layout_table`
-            // via the column's computed `width`). `span` is read directly off the attribute there.
-            if let Some(w) = attr("width") {
-                out.push(("width".into(), len_to_css(&w)));
             }
         }
         "tr" => {
@@ -2515,6 +2574,12 @@ pub(crate) fn apply_declaration(
             let b = parts.next().unwrap_or(t);
             let l = parts.next().unwrap_or(r);
             style.margin_ch = [t, r, b, l];
+            let mut parts = val.split_whitespace().map(parse_percent);
+            let t = parts.next().flatten();
+            let r = parts.next().unwrap_or(t);
+            let b = parts.next().unwrap_or(t);
+            let l = parts.next().unwrap_or(r);
+            style.margin_pct = [t, r, b, l];
         }
         "margin-top" => set_margin_side(style, EdgeSide::Top, 0, val),
         "margin-right" => set_margin_side(style, EdgeSide::Right, 1, val),

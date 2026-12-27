@@ -689,6 +689,22 @@ mod tests {
     }
 
     #[test]
+    fn html_dimensions_are_presentational_hints() {
+        let doc = html::parse(
+            r#"<style>#author {width: 17px}</style><body><div style="display:none">
+            <hr width="200"><hr width="25.5%"><hr width="+10"><hr width="200" id="author">
+            <img hspace="3%" width="7.5in"></div>
+            <script>
+            for(const hr of document.querySelectorAll("hr")) console.log(getComputedStyle(hr).width);
+            const image=getComputedStyle(document.querySelector("img"));
+            console.log(image.width, image.marginLeft, image.marginRight);
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console, ["200px", "25.5%", "auto", "17px", "7.5px 3% 3%"]);
+    }
+
+    #[test]
     fn hr_paints_a_visible_horizontal_rule() {
         // An <hr> gets a UA height + gray background, so it must paint a horizontal band of
         // non-background (gray ~#888) pixels. Backgrounds paint without a font (deterministic in CI).

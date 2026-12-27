@@ -835,7 +835,7 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                     // A specified length is already the used value (and stays fresh between layouts);
                     // only resolve `auto`/percentage via the laid-out box. width/height don't apply to
                     // non-replaced inline boxes or display:none, where the computed value is reported.
-                    if computed != "auto"
+                    if (computed != "auto" && !computed.ends_with('%'))
                         || cs.display_none
                         || matches!(cs.display, style::Display::Inline)
                     {
@@ -865,11 +865,9 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                     }
                 })
             } else if let Some(idx) = margin_idx {
-                // Only an `auto` margin needs the engine's resolved used value; a specified margin's
-                // computed value is always current (and not stale between layouts). Falls back to the
-                // computed value if the engine hasn't pushed a used margin yet.
+                // Auto and percentage margins need the used value when a box exists.
                 with_computed_style(&state, n, |cs| match cs {
-                    Some(cs) if cs.margin_auto[idx] => state
+                    Some(cs) if cs.margin_auto[idx] || cs.margin_pct[idx].is_some() => state
                         .used_margins
                         .borrow()
                         .get(&n.0)

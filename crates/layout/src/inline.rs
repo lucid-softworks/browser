@@ -666,6 +666,11 @@ pub(crate) fn collect_inline_items(
             child.content,
             BoxContent::Block | BoxContent::Inline | BoxContent::Image(_) | BoxContent::Widget(_)
         );
+        if is_element_box {
+            if let Some(cs) = style_of(&child, styles) {
+                crate::block::resolve_margin_percentages(&mut child, cs, cb_width);
+            }
+        }
         let is_atomic = is_element_box
             && child.node.and_then(|n| styles.get(&n)).is_some_and(|cs| {
                 matches!(
