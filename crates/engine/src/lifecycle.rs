@@ -1117,7 +1117,7 @@ impl Engine {
     /// painter blits the result (source-over) atop the box's background color. Background-free pages
     /// clear the caches and pay nothing. Call AFTER `ensure_layout`.
     pub(crate) fn update_bg_image_bitmaps(&mut self) {
-        let mut targets: Vec<(dom::NodeId, layout::Rect, style::BgImage)> = Vec::new();
+        let mut targets: Vec<(dom::NodeId, layout::Dimensions, style::BgImage)> = Vec::new();
         if let Some(cache) = &self.layout_cache {
             collect_bg_targets(&cache.root, &mut targets);
         }
@@ -1179,20 +1179,24 @@ impl Engine {
                     .round()
                     .clamp(1.0, 8192.0) as u32;
                 if let Some(src) = self.bg_sources.get(&bg.url) {
-                    self.canvas_bg = Some((pid, compose_background(src, vw, vh, &bg)));
+                    self.canvas_bg = Some((
+                        pid,
+                        compose_background(src, vw, vh, layout::Edges::default(), &bg),
+                    ));
                 }
             }
         }
 
         let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
-        for (id, rect, bg) in targets {
+        for (id, dimensions, bg) in targets {
+            let rect = dimensions.border_box();
             let src = match self.bg_sources.get(&bg.url) {
                 Some(s) => s,
                 None => continue, // fetch/decode failed
             };
             let w = rect.width.round().clamp(1.0, 8192.0) as u32;
             let h = rect.height.round().clamp(1.0, 8192.0) as u32;
-            next.insert(id, compose_background(src, w, h, &bg));
+            next.insert(id, compose_background(src, w, h, dimensions.border, &bg));
         }
         self.bg_bitmaps = next;
     }

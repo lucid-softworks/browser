@@ -658,10 +658,10 @@ pub(crate) fn collect_mask_targets(
     }
 }
 
-/// Collect (node, border-box rect, BgImage) for every box carrying a `background-image: url(...)`.
+/// Collect (node, box dimensions, BgImage) for every box carrying a `background-image: url(...)`.
 pub(crate) fn collect_bg_targets(
     b: &layout::LayoutBox,
-    out: &mut Vec<(dom::NodeId, layout::Rect, style::BgImage)>,
+    out: &mut Vec<(dom::NodeId, layout::Dimensions, style::BgImage)>,
 ) {
     if let Some(node) = b.node {
         if let Some(bg) = b
@@ -670,7 +670,7 @@ pub(crate) fn collect_bg_targets(
             .as_deref()
             .and_then(|e| e.background_image.clone())
         {
-            out.push((node, b.dimensions.border_box(), bg));
+            out.push((node, b.dimensions, bg));
         }
     }
     for c in &b.children {
@@ -680,16 +680,16 @@ pub(crate) fn collect_bg_targets(
 
 /// Fetch + decode a `background-image` source `url` (resolved against `base`) into a decoded RGBA
 /// image at natural size. Handles `data:` URLs and http(s); SVG is rasterized at its intrinsic size
-/// (via [`decode_any_image`]). Returns `None` on fetch/decode failure.
-pub(crate) fn load_bg_source(url: &str, base: &str) -> Option<DecodedImage> {
+/// with its unrounded intrinsic ratio retained for sizing. Returns `None` on fetch/decode failure.
+pub(crate) fn load_bg_source(url: &str, base: &str) -> Option<ImageSource> {
     let url = url.trim();
     if url.starts_with("data:") {
         let bytes = decode_data_url(url)?;
-        return decode_any_image(&bytes, "", url);
+        return decode_image_source(&bytes, "", url);
     }
     let abs = resolve_url(base, url)?;
     let resp = net::fetch(&abs).ok()?;
-    decode_any_image(&resp.body, &resp.content_type, &abs)
+    decode_image_source(&resp.body, &resp.content_type, &abs)
 }
 
 /// Resolve a [`style::BgLen`] against a box extent (px) and the image's natural extent. `auto`
@@ -703,25 +703,31 @@ pub(crate) fn resolve_bg_len(l: style::BgLen, box_extent: f32) -> Option<f32> {
     }
 }
 
+/// Choose the constrained axis first so even extreme ratios never require
+/// allocating a bitmap at the concrete object size.
+pub(crate) fn fit_size(ratio: Option<f32>, bw: f32, bh: f32, fit: style::BgSize) -> (f32, f32) {
+    let Some(ratio) = ratio.filter(|r| r.is_finite() && *r > 0.) else {
+        return (bw, bh);
+    };
+    if (bw >= bh * ratio) == matches!(fit, style::BgSize::Cover) {
+        (bw, bw / ratio)
+    } else {
+        (bh * ratio, bh)
+    }
+}
+
 /// The rendered tile size (px) for a background image in a `box_w`×`box_h` box, per `background-size`.
 pub(crate) fn bg_tile_size(
-    src: &DecodedImage,
+    src: &ImageSource,
     box_w: u32,
     box_h: u32,
     size: style::BgSize,
 ) -> (f32, f32) {
-    let (sw, sh) = (src.w.max(1) as f32, src.h.max(1) as f32);
+    let (sw, sh) = (src.bitmap.w.max(1) as f32, src.bitmap.h.max(1) as f32);
     let (bw, bh) = (box_w as f32, box_h as f32);
     match size {
         style::BgSize::Auto => (sw, sh),
-        style::BgSize::Cover => {
-            let s = (bw / sw).max(bh / sh);
-            (sw * s, sh * s)
-        }
-        style::BgSize::Contain => {
-            let s = (bw / sw).min(bh / sh);
-            (sw * s, sh * s)
-        }
+        style::BgSize::Cover | style::BgSize::Contain => fit_size(src.ratio, bw, bh, size),
         style::BgSize::Exact(x, y) => match (resolve_bg_len(x, bw), resolve_bg_len(y, bh)) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (w, sh * (w / sw)), // height auto: keep aspect
@@ -747,11 +753,13 @@ pub(crate) fn bg_offset(pos: style::BgLen, box_extent: f32, tile: f32) -> f32 {
 /// `-position`. Pixels outside the placed/tiled image stay transparent (so the box's background
 /// color shows through when the painter blits this source-over). Nearest-neighbour sampling.
 pub(crate) fn compose_background(
-    src: &DecodedImage,
+    source: &ImageSource,
     box_w: u32,
     box_h: u32,
+    border: layout::Edges,
     bg: &style::BgImage,
 ) -> DecodedImage {
+    let src = &source.bitmap;
     let box_w = box_w.clamp(1, 8192);
     let box_h = box_h.clamp(1, 8192);
     let mut out = vec![0u8; (box_w as usize) * (box_h as usize) * 4];
@@ -762,7 +770,11 @@ pub(crate) fn compose_background(
             h: box_h,
         };
     }
-    let (tw, th) = bg_tile_size(src, box_w, box_h, bg.size);
+    // The bitmap covers the border box, but default background-origin
+    // resolves size and position against the padding box.
+    let width = (box_w as f32 - border.left - border.right).round().max(0.) as u32;
+    let height = (box_h as f32 - border.top - border.bottom).round().max(0.) as u32;
+    let (tw, th) = bg_tile_size(source, width, height, bg.size);
     if tw < 1.0 || th < 1.0 {
         return DecodedImage {
             rgba: out,
@@ -771,8 +783,8 @@ pub(crate) fn compose_background(
         };
     }
     let (off_x, off_y) = (
-        bg_offset(bg.position.0, box_w as f32, tw),
-        bg_offset(bg.position.1, box_h as f32, th),
+        border.left + bg_offset(bg.position.0, width as f32, tw),
+        border.top + bg_offset(bg.position.1, height as f32, th),
     );
     let (rep_x, rep_y) = match bg.repeat {
         style::BgRepeat::Repeat => (true, true),
@@ -1142,4 +1154,84 @@ pub(crate) fn find_tag(doc: &dom::Document, root: dom::NodeId, tag: &str) -> Opt
         }
     }
     None
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use style::{BgImage, BgLen, BgRepeat, BgSize};
+
+    #[test]
+    fn svg_cover_retains_partial_dimensions_ratio_beyond_raster_limits() {
+        let bg = BgImage {
+            url: String::new(),
+            size: BgSize::Cover,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Pct(0.), BgLen::Pct(0.)),
+        };
+        for (axis, view_box, ratio) in [
+            ("height", "1 2147483647", 1. / 2147483648.),
+            ("width", "2147483647 1", 2147483648.),
+        ] {
+            let svg = format!(
+                r#"<svg {axis}="8px" viewBox="0 0 {view_box}" preserveAspectRatio="none">
+              <rect width="100%" height="100%" fill="lime"/>
+            </svg>"#
+            );
+            let source = decode_image_source(svg.as_bytes(), "image/svg+xml", "").unwrap();
+            for (bw, bh) in [(256, 768), (768, 256)] {
+                let (tw, th) = bg_tile_size(&source, bw, bh, bg.size);
+                assert_eq!(tw / th, ratio);
+                assert!(tw >= bw as f32 && th >= bh as f32);
+                assert!(tw == bw as f32 || th == bh as f32);
+                let painted = compose_background(&source, bw, bh, layout::Edges::default(), &bg);
+                assert!(painted
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [0, 255, 0, 255]));
+            }
+        }
+    }
+
+    #[test]
+    fn svg_cover_positions_percentage_rectangles_from_the_padding_edge() {
+        let svg = br#"<svg height="16" viewBox="0 0 4 16" preserveAspectRatio="none">
+            <rect width="100%" height="50%" fill="lime"/>
+            <rect y="50%" width="100%" height="50%" fill="aqua"/>
+        </svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        let bg = BgImage {
+            url: String::new(),
+            size: BgSize::Cover,
+            repeat: BgRepeat::NoRepeat,
+            position: (BgLen::Pct(0.), BgLen::Pct(0.)),
+        };
+        let border = layout::Edges {
+            top: 1.,
+            left: 1.,
+            right: 1.,
+            bottom: 1.,
+        };
+        let painted = compose_background(&source, 10, 26, border, &bg);
+        // An 8x24 positioning area yields an 8x32 tile beginning at (1,1).
+        let pixel = |x: usize, y: usize| &painted.rgba[4 * (10 * y + x)..][..4];
+        assert_eq!(pixel(0, 1), [0, 0, 0, 0]);
+        assert_eq!(pixel(1, 16), [0, 255, 0, 255]);
+        assert_eq!(pixel(1, 17), [0, 255, 255, 255]);
+    }
+
+    #[test]
+    fn svg_cover_uses_definite_dimensions_then_viewbox_then_positioning_area() {
+        for (attrs, tile) in [
+            (r#"width="16" height="8" viewBox="0 0 4 16""#, (200., 100.)),
+            (r#"width="50%" height="8" viewBox="0 0 4 16""#, (100., 400.)),
+            (r#"height="8""#, (100., 100.)),
+        ] {
+            let svg = format!("<svg {attrs}></svg>");
+            let source = decode_image_source(svg.as_bytes(), "image/svg+xml", "").unwrap();
+            assert_eq!(bg_tile_size(&source, 100, 100, BgSize::Cover), tile);
+        }
+    }
 }

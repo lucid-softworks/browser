@@ -1238,6 +1238,17 @@ pub(crate) fn fetch_favicon(url: &str, font: Option<&SystemFont>) -> Option<Deco
 /// threaded into the off-main-thread image fetch). `ctype` is the response content-type (may be
 /// empty for `data:` URLs), `url` the source URL (for the `.svg` extension hint).
 pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<DecodedImage> {
+    Some(decode_image_source(bytes, ctype, url)?.bitmap)
+}
+
+/// The bitmap is a bounded sample. Its rounded dimensions need not have
+/// the intrinsic aspect ratio used by CSS to size a vector background.
+pub(crate) struct ImageSource {
+    pub(crate) bitmap: DecodedImage,
+    pub(crate) ratio: Option<f32>,
+}
+
+pub(crate) fn decode_image_source(bytes: &[u8], ctype: &str, url: &str) -> Option<ImageSource> {
     let ct = ctype.to_ascii_lowercase();
     let path = url
         .split(['?', '#'])
@@ -1247,7 +1258,11 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
     if is_svg_source(&ct, &path, bytes) {
         decode_svg_image(bytes)
     } else {
-        decode_image(bytes)
+        let bitmap = decode_image(bytes)?;
+        Some(ImageSource {
+            ratio: Some(bitmap.w as f32 / bitmap.h.max(1) as f32),
+            bitmap,
+        })
     }
 }
 
@@ -1295,17 +1310,20 @@ fn decode_svg_sized(
 
 /// Parse standalone SVG markup and rasterize it at its intrinsic size (from width/height/viewBox),
 /// clamped so a missing/huge size can't blow up memory. For `<img src="*.svg">`.
-fn decode_svg_image(bytes: &[u8]) -> Option<DecodedImage> {
+fn decode_svg_image(bytes: &[u8]) -> Option<ImageSource> {
     let markup = String::from_utf8_lossy(bytes);
     let doc = html::parse(&markup);
     let svg_id = find_svg_root(&doc, doc.root())?;
-    let (iw, ih) = match &doc.get(svg_id).data {
-        dom::NodeData::Element(e) => crate::svg::intrinsic_size(e),
-        _ => return None,
+    let dom::NodeData::Element(el) = &doc.get(svg_id).data else {
+        return None;
     };
+    let (iw, ih) = crate::svg::intrinsic_size(el);
     let w = (iw.round() as u32).clamp(1, 1024);
     let h = (ih.round() as u32).clamp(1, 1024);
-    Some(crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None))
+    Some(ImageSource {
+        ratio: crate::svg::intrinsic_ratio(el),
+        bitmap: crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None),
+    })
 }
 
 /// Parse standalone SVG markup for an `<object>`/`<embed>` (a document context, unlike `<img>`):
