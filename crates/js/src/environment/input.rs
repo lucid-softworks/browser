@@ -2,6 +2,7 @@
 use super::*;
 use dom::ElementData;
 pub(super) mod constraints;
+pub(super) mod numeric;
 
 pub(crate) fn kind(el: &ElementData) -> String {
     el.attrs

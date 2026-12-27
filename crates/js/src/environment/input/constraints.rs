@@ -9,7 +9,7 @@ pub(crate) struct Constraints {
 }
 
 // Proleptic Gregorian calendar, with day zero on 1970-01-01.
-fn jan1(year: u32) -> i64 {
+pub(super) fn jan1(year: u32) -> i64 {
     let n = i64::from(year) - 1;
     n * 365 + n / 4 - n / 100 + n / 400 - 719162
 }
@@ -27,7 +27,7 @@ fn seconds(s: &str) -> Option<f64> {
     let minute = f64::from(pair(fields.next()?)?);
     Some(hour * 3600. + minute * 60. + fields.next().unwrap_or("0").parse::<f64>().ok()?)
 }
-fn scalar(kind: &str, s: &str) -> Option<f64> {
+pub(super) fn scalar(kind: &str, s: &str) -> Option<f64> {
     Some(match kind {
         "date" => days(s)? as f64,
         "month" => {
