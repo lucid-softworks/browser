@@ -2115,31 +2115,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_block_tagline_uses_last_line_baseline_beside_logo() {
-        let mut e = load_rendered(
-            r#"<style>body{margin:0;font:20px/24px sans-serif}
-            .logo{display:inline-block;width:120px;height:160px}
-            .tag{display:inline-block;margin-top:-40px}
-            .tag span{display:block}</style>
-            <div class="logo"></div><div class="tag"><span>A</span><span>B</span></div>
-            <div id="next">Next</div>"#,
-            "inline-tagline.html",
-            640,
-            400,
-        );
-        assert_eq!(
-            e.console_eval(
-                r#"(() => {
-            const box=q=>document.querySelector(q).getBoundingClientRect();
-            return [box('.tag').top>90,box('.tag span:last-child').top<box('.logo').bottom,
-                    box('#next').top>=box('.tag').bottom].join();
-        })()"#
-            ),
-            "true,true,true"
-        );
-    }
-
-    #[test]
     fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
         let mut e = load_rendered(
             r#"<body style="margin:0">
@@ -8317,6 +8292,31 @@ mod tests {
         assert_eq!(px_at(&e, 32, 70), (255, 0, 0));
         assert_eq!(px_at(&e, 32, 50), (255, 255, 255));
         assert_eq!(px_at(&e, 50, 70), (255, 255, 255));
+    }
+
+    #[test]
+    fn inline_block_tagline_uses_last_line_baseline_beside_logo() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;font:20px/24px sans-serif}
+            .logo{display:inline-block;width:120px;height:160px}
+            .tag{display:inline-block;margin-top:-40px}
+            .tag span{display:block}</style>
+            <div class="logo"></div><div class="tag"><span>A</span><span>B</span></div>
+            <div id="next">Next</div>"#,
+            "inline-tagline.html",
+            640,
+            400,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const box=q=>document.querySelector(q).getBoundingClientRect();
+            return [box('.tag').top>90,box('.tag span:last-child').top<box('.logo').bottom,
+                    box('#next').top>=box('.tag').bottom].join();
+        })()"#
+            ),
+            "true,true,true"
+        );
     }
 
     #[test]
