@@ -7025,6 +7025,45 @@ mod tests {
     }
 
     #[test]
+    fn screen_layout_exposes_desktop_navigation_and_both_sidebars() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                nav, aside { display:none }
+                </style><style media="screen">
+                @media (min-width: 960px) {
+                    nav, aside { display:block }
+                    nav a { display:inline-block; padding:12px }
+                    main { display:flex }
+                    aside { width:25% }
+                    article { width:50% }
+                }
+                </style>
+                <nav><a href="/home">Home</a><a href="/about">About</a><a href="/books">Books and Interviews</a></nav>
+                <main><aside>Author</aside><article>Biography</article><aside>Selected Works</aside></main>
+                <script>void 0</script>"#,
+            "browser-desktop-screen-columns.html",
+            1280,
+            800,
+        );
+        let check = r#"(()=>{
+                const sidebarWidths = Array.from(document.querySelectorAll('aside'), e=>e.getBoundingClientRect().width);
+                const clickable = Array.from(document.querySelectorAll('nav a')).filter(a=>{
+                    const r=a.getBoundingClientRect();
+                    return r.width>0 && r.height>0 && a.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+                });
+                return [clickable.length,...sidebarWidths].join();
+            })()"#;
+        assert_eq!(e.console_eval(check), "3,320,320");
+        e.set_viewport(640, 800, 1.);
+        e.render();
+        assert_eq!(e.console_eval(check), "0,0,0");
+        e.set_viewport(1280, 800, 1.);
+        e.render();
+        assert_eq!(e.console_eval(check), "3,320,320");
+    }
+
+    #[test]
     fn stylesheet_media_gates_linked_and_inline_rules_on_resize() {
         let dir = std::env::temp_dir().join(format!("browser_sheet_media_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
