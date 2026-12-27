@@ -1057,6 +1057,9 @@ pub(crate) fn prim_remove_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nati
 }
 
 pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: String) {
+    if name == "popover" {
+        std::sync::Arc::make_mut(&mut state.doc.borrow_mut().open_popovers).shift_remove(&n);
+    }
     state.bump_dom_version(); // invalidate getComputedStyle cache
     update_image_request(state, n, &name);
     let old = if state.observers_active.get() {

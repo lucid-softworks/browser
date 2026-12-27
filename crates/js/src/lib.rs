@@ -685,7 +685,7 @@ mod tests {
                    var invalid=!internals.checkValidity() && internals.form===f && c.__formValue==='answer';
                    var a=p.animate([{opacity:0},{opacity:1}],100000); var tracked=p.getAnimations()[0]===a && document.getAnimations()[0]===a; a.cancel();
                    var vt=document.startViewTransition(function(){document.body.setAttribute('data-vt','ran')});
-                   [shown,p.style.display,log.join(','),invalid,tracked,vt.types instanceof Set].join('|')"#
+                   [shown,getComputedStyle(p).display,log.join(','),invalid,tracked,vt.types instanceof Set].join('|')"#
                     .to_string(),
                 "document.body.getAttribute('data-vt')".to_string(),
             ],
