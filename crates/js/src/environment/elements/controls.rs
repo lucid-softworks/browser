@@ -1,5 +1,63 @@
 //! Live form control properties and element-specific initialization.
 use super::*;
+pub(super) fn show_picker(ctx: &mut Ctx, el: Value, _: &[Value]) -> Js {
+    let id = node(ctx, &el)?;
+    let (kind, immutable) = {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        let NodeData::Element(e) = &doc.get(id).data else {
+            return Err(ctx.make_error("TypeError", "Expected an input"));
+        };
+        if e.tag != "input" {
+            return Err(ctx.make_error("TypeError", "Expected an input"));
+        }
+        let kind = input::kind(e);
+        let readonly = e.attrs.contains_key("readonly")
+            && !matches!(
+                kind.as_str(),
+                "button"
+                    | "checkbox"
+                    | "color"
+                    | "file"
+                    | "hidden"
+                    | "image"
+                    | "radio"
+                    | "range"
+                    | "reset"
+                    | "submit"
+            );
+        (
+            kind,
+            readonly || doc.control_disabled(id) || clear::disabled_by_fieldset(&doc, id),
+        )
+    };
+    if immutable {
+        return Err(exception(
+            ctx,
+            "InvalidStateError",
+            "The input is not mutable",
+        ));
+    }
+    if !matches!(kind.as_str(), "file" | "color")
+        && matches!(
+            ctx.realm_value_for_host(&ctx.global_this(), "browser.crossOriginFrame"),
+            Some(Bool(true))
+        )
+    {
+        return Err(exception(ctx, "SecurityError", "Cross-origin input picker"));
+    }
+    if !navigator::consume_activation(ctx)? {
+        return Err(exception(
+            ctx,
+            "NotAllowedError",
+            "A user gesture is required to show a picker",
+        ));
+    }
+    // A headless host has no picker UI. Even inputs without a picker
+    // consume activation, and the command never moves focus.
+    Ok(Undefined)
+}
+
 fn text_input(ctx: &mut Ctx, el: &Value) -> bool {
     matches!(
         activation::control_type(ctx, el, "text").as_str(),

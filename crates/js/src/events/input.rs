@@ -20,7 +20,7 @@ fn synthetic(ctx: &mut Ctx, args: &[Value], bubbles: bool) -> Js {
     {
         let now = ctx.member_get(&g, "__loopNow")?;
         let time = ctx.invoke(now, Undefined, &[])?;
-        ctx.member_set(&g, "__uaStamp", time)?;
+        ctx.set_realm_value_for_host(&g, "browser.activationStamp", time);
     }
     let button = matches!(
         kind,
