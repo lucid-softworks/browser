@@ -350,7 +350,7 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
         }
     };
     if (attr == "src"
-        && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="video"))
+        && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if matches!(el.tag.as_str(), "audio" | "video")))
         || (attr == "type"
             && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="input"))
     {

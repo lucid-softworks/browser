@@ -121,7 +121,35 @@ fn stream(ctx: &mut Ctx, video: &Value) -> Js<Option<Shared>> {
 }
 pub(crate) fn attach(ctx: &mut Ctx, video: &Value, id: NodeId, src: &str) -> Js<()> {
     let state = host_state(ctx);
-    if !matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="video") {
+    let is_video = match &state.doc.borrow().get(id).data {
+        dom::NodeData::Element(e) if e.tag == "video" => true,
+        dom::NodeData::Element(e) if e.tag == "audio" => false,
+        _ => return Ok(()),
+    };
+    // An empty data URL cannot provide a playable resource. Queue failure
+    // independently of playback flags, and ignore superseded source loads.
+    let url = src.split('#').next().unwrap_or_default().trim();
+    if url
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        && url
+            .split_once(',')
+            .is_none_or(|(_, data)| data.trim().is_empty())
+    {
+        let task = ctx.new_native_fn(
+            "",
+            0,
+            Rc::new(|ctx, el, args| {
+                let current = activation::attr(ctx, &el, "src")?;
+                if ctx.values_strict_equal(&current, arg(args, 0)) {
+                    fire(ctx, &el, "error")?;
+                }
+                Ok(Undefined)
+            }),
+        );
+        schedule(ctx, task, &[video.clone(), Value::str(src)])?;
+    }
+    if !is_video {
         return Ok(());
     }
     let Some(urls) = ctx.realm_value_for_host(&ctx.global_this(), "mse.urls") else {
