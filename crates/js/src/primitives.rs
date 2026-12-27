@@ -15,6 +15,22 @@ pub(crate) fn arg_str(scope: &mut Ctx, args: &NativeArgs, i: i32) -> String {
     render_value(scope, args.get(i))
 }
 
+/// Whether the realm's page is itself a `file:` document. Read from the rust-side `page_url`
+/// (not the script-writable `__pageURL` global), so page scripts cannot spoof the initiator.
+pub(crate) fn page_is_file(scope: &mut Ctx) -> bool {
+    let state = host_state(scope);
+    let page = state.page_url.borrow();
+    wurl::Url::parse(page.as_str()).is_ok_and(|u| u.scheme() == "file")
+}
+
+/// Whether `target` is a local-scheme URL this realm may not request. Per the Fetch spec's
+/// local-scheme rule, `file:` targets are only reachable from a `file:` initiator; for any other
+/// initiator `origin()` is `None`, which would otherwise treat the request as same-origin and let
+/// a remote page read local files.
+pub(crate) fn local_file_blocked(scope: &mut Ctx, target: &str) -> bool {
+    !page_is_file(scope) && wurl::Url::parse(target).is_ok_and(|u| u.scheme() == "file")
+}
+
 pub(crate) fn arg_node(scope: &mut Ctx, args: &NativeArgs, i: i32) -> Option<dom::NodeId> {
     if i >= args.length() {
         return None;
@@ -1722,6 +1738,10 @@ pub(crate) fn prim_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRetur
             _ => raw.clone(),
         }
     };
+    if local_file_blocked(scope, &resolved) {
+        rv.set_null();
+        return;
+    }
     let body = (host_state(scope).fetcher)(&resolved).map(|(b, _)| b);
     match body {
         Some(s) => {
@@ -1761,6 +1781,10 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
             _ => raw.clone(),
         }
     };
+    if local_file_blocked(scope, &resolved) {
+        rv.set_null();
+        return;
+    }
     let envelope = (host_state(scope).request_fetcher)(&method, &resolved, &body, &headers_json);
     match envelope {
         Some(s) => {
@@ -1802,6 +1826,11 @@ pub(crate) fn prim_start_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut Nativ
             _ => raw.clone(),
         }
     };
+
+    if local_file_blocked(scope, &resolved) {
+        rv.set_null();
+        return;
+    }
 
     let state = host_state(scope);
     let id = state.next_fetch_id.fetch_add(1, Ordering::Relaxed);

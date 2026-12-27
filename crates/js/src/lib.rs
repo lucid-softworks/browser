@@ -9368,6 +9368,111 @@ mod tests {
     }
 
     #[test]
+    fn internal_request_primitives_reject_file_from_remote_origin() {
+        // Calling the host primitives directly must not bypass the local-scheme rule: a remote
+        // (https) page cannot read local files through __request, __fetch, or __startFetch.
+        let entry = "https://x/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"
+            const req = globalThis.__request("GET", "file:///etc/passwd", "", "{}");
+            const fetched = globalThis.__fetch("file:///etc/passwd");
+            const started = globalThis.__startFetch("GET", "file:///etc/passwd", "", "{}");
+            console.log(JSON.stringify([
+                typeof globalThis.__request, typeof globalThis.__fetch, typeof globalThis.__startFetch,
+                req, fetched, started
+            ]));
+        "#
+            .to_string(),
+        );
+
+        let fetches = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_fetches = fetches.clone();
+        let fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send> =
+            Box::new(move |u: &str| {
+                seen_fetches.lock().unwrap().push(u.to_string());
+                Some(("SECRET".to_string(), "text/plain".to_string()))
+            });
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_requests = requests.clone();
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            seen_requests.lock().unwrap().push(u.to_string());
+            Some("SECRET".to_string())
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            fetcher,
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console
+                .iter()
+                .any(|l| l == r#"["function","function","function",null,null,null]"#),
+            "console was {console:?}"
+        );
+        assert!(
+            fetches.lock().unwrap().is_empty(),
+            "the host fetcher must not run for a file:// target: {:?}",
+            fetches.lock().unwrap()
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "the host request fetcher must not run for a file:// target: {:?}",
+            requests.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn internal_request_primitives_allow_file_from_file_origin() {
+        // A file: document may still call the primitives for file: targets.
+        let entry = "file:///tmp/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"console.log("req=" + globalThis.__request("GET", "file:///tmp/data.txt", "", "{}"));"#
+                .to_string(),
+        );
+
+        let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
+            assert_eq!(u, "file:///tmp/data.txt");
+            Some(
+                r#"{"ok":true,"status":200,"statusText":"OK","url":"file:///tmp/data.txt","contentType":"text/plain","body":"hello"}"#
+                    .to_string(),
+            )
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "file:///tmp/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console
+                .iter()
+                .any(|l| l.starts_with("req={") && l.contains("hello")),
+            "console was {console:?}"
+        );
+    }
+
+    #[test]
     fn cors_preflight_settles_once_before_load_timeouts() {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = calls.clone();

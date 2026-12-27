@@ -100,16 +100,6 @@ impl Request {
             page = ctx.member_get(&loc, "origin")?;
         }
         let page = page.to_rust_string_lossy(ctx);
-        // `file:` URLs have no http/https origin, so `origin(&url)` below returns `None` and the
-        // request would be treated as same-origin. Remember whether the initiator is itself a
-        // `file:` document so `send` can reject a local-scheme target from any other initiator.
-        let from_file = {
-            let loc = global(ctx, "location")?;
-            ctx.member_get(&loc, "protocol")?
-                .to_rust_string_lossy(ctx)
-                .trim_end_matches(':')
-                .eq_ignore_ascii_case("file")
-        };
         let cross = origin(&url).is_some_and(|o| o != page);
         Ok(Self {
             method,
@@ -119,7 +109,6 @@ impl Request {
             credentials,
             page: page.clone(),
             origin: page,
-            from_file,
             cross,
             hops: 0,
             preflight: Preflight::Check,
@@ -232,8 +221,9 @@ impl Request {
     pub(super) fn send(&mut self, ctx: &mut Ctx, body: &Value, sync: bool) -> Js {
         // A `file:` target is only reachable from a `file:` initiator (the local-scheme rule).
         // Reject it here rather than in `new` so redirects are covered too: `step` re-runs `send`
-        // after each hop with the redirected URL.
-        if !self.from_file && Url::parse(&self.url).is_ok_and(|u| u.scheme() == "file") {
+        // after each hop with the redirected URL. The primitives enforce the same rule, so calling
+        // `__request`/`__fetch` directly cannot bypass it.
+        if crate::local_file_blocked(ctx, &self.url) {
             return Err(failed(ctx));
         }
         let transport = if sync { "__request" } else { "__startFetch" };
