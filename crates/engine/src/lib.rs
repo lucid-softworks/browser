@@ -916,6 +916,22 @@ mod tests {
     }
 
     #[test]
+    fn calc_dimension_sums_combine_absolute_lengths_and_order_units() {
+        let mut e = load_rendered("<div></div>", "calc-order.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const style=document.querySelector('div').style;
+            style.height='calc(1vW + 1px + 1CQW + 3% + 1in + 2Em - 3em)';
+            style.width='calc(2vmin - 1vmax + 1ch)';
+            return [style.height,style.width].join('|');
+        })()"#
+            ),
+            "calc(3% + 1cqw - 1em + 97px + 1vw)|calc(1ch - 1vmax + 2vmin)"
+        );
+    }
+
+    #[test]
     fn html_dimensions_are_presentational_hints() {
         let doc = html::parse(
             r#"<style>#author {width: 17px}</style><body><div style="display:none">

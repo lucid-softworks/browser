@@ -97,6 +97,55 @@ pub(super) fn counter_content(value: &str) -> Option<String> {
     }
     Some(parts.join(" "))
 }
+/// In a sum of lengths, combine compatible absolute units before sorting.
+/// Keep relative units distinct until their font, viewport or container is known.
+fn dimension_sum(v: &str) -> Option<String> {
+    let lower = v.to_ascii_lowercase();
+    let terms = words(lower.strip_prefix("calc(")?.strip_suffix(')')?);
+    if terms.len() < 3 || terms.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut sums = std::collections::BTreeMap::<&str, f64>::new();
+    let mut sign = 1.;
+    for (i, word) in terms.into_iter().enumerate() {
+        if i % 2 == 1 {
+            sign = match word {
+                "+" => 1.,
+                "-" => -1.,
+                _ => return None,
+            };
+            continue;
+        }
+        let (mut n, mut unit) = calc::numeric(word)?;
+        if !n.is_finite()
+            || unit.is_empty()
+            || !unit.bytes().all(|c| c.is_ascii_lowercase()) && unit != "%"
+        {
+            return None;
+        }
+        if matches!(unit, "cm" | "mm" | "q" | "in" | "pc" | "pt") {
+            let calc::TransformValue::Pixels(px) = calc::transform_value(word)? else {
+                return None;
+            };
+            n = px;
+            unit = "px";
+        }
+        *sums.entry(unit).or_default() += sign * n;
+    }
+    let mut out = String::new();
+    // '%' sorts before every ASCII letter.
+    for (unit, n) in sums {
+        if !out.is_empty() {
+            out.push_str(if n < 0. { " - " } else { " + " });
+        } else if n < 0. {
+            out.push('-');
+        }
+        let magnitude = (n.abs() * 1e6).round() / 1e6;
+        out.push_str(&format!("{magnitude}{unit}"));
+    }
+    Some(format!("calc({out})"))
+}
+
 fn spacing(s: &str) -> String {
     if let Some(expr) = s.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
         let t = words(expr);
@@ -152,6 +201,26 @@ pub(super) fn value(name: &str, v: &str) -> String {
     }
     if super::image_set::handles(name, v) {
         return super::image_set::serialize(name, v).unwrap_or_default();
+    }
+    if matches!(
+        name,
+        "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "min-block-size"
+            | "max-block-size"
+            | "flex-basis"
+    ) {
+        if let Some(sum) = dimension_sum(&s) {
+            return sum;
+        }
     }
     if name == "scale" {
         return calc::fold(&s).unwrap_or(s);
