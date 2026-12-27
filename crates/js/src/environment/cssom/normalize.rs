@@ -1,6 +1,8 @@
 use super::{calc, shorthand::canonical_factor, syntax::*, tables::*};
 use crate::primitives::normalize_css_numbers;
 
+mod anchor;
+
 fn family(v: &str) -> String {
     let mut parts = vec![];
     for fam in split(v, |c| c == ',') {
@@ -122,6 +124,12 @@ pub(super) fn value(name: &str, v: &str) -> String {
             .join(" ")
     };
     match name {
+        "left" | "right" | "top" | "bottom" | "inset-block-start" | "inset-block-end"
+        | "inset-inline-start" | "inset-inline-end"
+            if s.contains("anchor(") =>
+        {
+            anchor::serialize(&s, 0).unwrap_or(s)
+        }
         "font-family" => family(&s),
         "content" | "quotes" => strings(&s),
         "font" => s.split('/').map(str::trim).collect::<Vec<_>>().join(" / "),
