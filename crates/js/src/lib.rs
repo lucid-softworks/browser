@@ -92,6 +92,7 @@ struct HostState {
     linked_css: RefCell<LinkedCss>,
     clock_origin: Cell<std::time::Instant>,
     doc: SharedDoc,
+    webdriver_roots: RefCell<HashMap<dom::NodeId, u64>>,
     attribute_names: RefCell<HashMap<dom::NodeId, HashMap<String, creation::Name>>>,
     // Bidirectional template element ↔ content fragment IDs. No JS wrappers are retained.
     template_pairs: RefCell<HashMap<dom::NodeId, dom::NodeId>>,
@@ -278,6 +279,7 @@ impl HostState {
         cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
     ) -> Rc<Self> {
         Rc::new(HostState {
+            webdriver_roots: RefCell::default(),
             pip_activation: Cell::new(false),
             pip_sequence: Cell::new(0),
             linked_css: RefCell::default(),
@@ -1080,6 +1082,25 @@ mod tests {
             out.value.as_deref(),
             Some("1|NotAllowedError|true|0|true|true|0|true")
         );
+    }
+
+    #[test]
+    fn late_definition_upgrades_hosts_in_closed_shadow_roots() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const root = document.body.attachShadow({mode: 'closed'});
+            root.innerHTML = '<nested-host></nested-host>';
+            customElements.define('nested-host', class extends HTMLElement {
+                constructor() {
+                    super();
+                    this.attachShadow({mode: 'open'}).innerHTML = '<button>nested</button>';
+                }
+            });
+            root.querySelector('nested-host').shadowRoot.querySelector('button').textContent
+        "#,
+        );
+        assert_eq!(out.value.as_deref(), Some("nested"), "{out:?}");
     }
 
     #[test]

@@ -292,15 +292,16 @@ fn registry(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
     }
     ctx.member_set(&table, &name, ctor.clone())?;
     defs(ctx).0.borrow_mut().insert(name.to_string(), observed);
-    let doc = global(ctx, "document")?;
-    let live = invoke(
-        ctx,
-        &doc,
-        "getElementsByTagName",
-        std::slice::from_ref(input),
-    )?;
-    for el in items(ctx, &live)? {
-        connect(ctx, &el)?;
+    // Upgrade shadow-including descendants too. Public document queries
+    // intentionally hide elements inside both open and closed roots.
+    let state = host_state(ctx);
+    let root = state.doc.borrow().root();
+    for id in candidates(ctx, root, true) {
+        if matches!(&state.doc.borrow().get(id).data, dom::NodeData::Element(el) if el.tag == name.as_ref())
+        {
+            let el = creation::document::wrap(ctx, id)?;
+            connect(ctx, &el)?;
+        }
     }
     if entry.as_obj().is_some() {
         invoke(ctx, &entry, "resolve", std::slice::from_ref(ctor))?;

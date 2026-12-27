@@ -4,7 +4,7 @@ use super::*;
 use creation::document::wrap;
 use dom::{NodeData, NodeId};
 
-fn scoped(ctx: &mut Ctx, root: NodeId, ids: Vec<NodeId>) -> Js<Vec<NodeId>> {
+pub(crate) fn scoped(ctx: &mut Ctx, root: NodeId, ids: Vec<NodeId>) -> Js<Vec<NodeId>> {
     let shadows = ctx.member_get(&ctx.global_this(), "__shadowRootIds")?;
     if matches!(shadows, Undefined | Null) {
         return Ok(ids);
