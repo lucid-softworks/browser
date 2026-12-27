@@ -194,6 +194,8 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         &[
             ("width", Num(1512.)),
             ("height", Num(982.)),
+            ("availLeft", Num(0.)),
+            ("availTop", Num(0.)),
             ("availWidth", Num(1512.)),
             ("availHeight", Num(944.)),
             ("colorDepth", Num(24.)),

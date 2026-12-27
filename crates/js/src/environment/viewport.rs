@@ -328,14 +328,23 @@ fn scroll(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
 }
 pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     install_visual_viewport(ctx, g)?;
-    for k in [
-        "scrollX",
-        "pageXOffset",
-        "screenX",
-        "screenY",
-        "screenLeft",
-        "screenTop",
-    ] {
+    for k in ["screenX", "screenLeft", "screenY", "screenTop"] {
+        let get = ctx.new_native_fn(
+            k,
+            0,
+            Rc::new(move |ctx, _, _| {
+                let _host = enter_host(ctx);
+                let (x, y) = crate::window_position();
+                Ok(Num(if matches!(k, "screenX" | "screenLeft") {
+                    x
+                } else {
+                    y
+                } as f64))
+            }),
+        );
+        ctx.define_accessor_value(g, k, Some(get), None, false);
+    }
+    for k in ["scrollX", "pageXOffset"] {
         ctx.member_set(g, k, Num(0.))?;
     }
     for k in ["scrollY", "pageYOffset"] {
