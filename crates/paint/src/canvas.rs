@@ -332,6 +332,19 @@ impl Canvas {
             clip: None,
         }
     }
+    /// Mutable scanlines restricted to the current clip and canvas bounds.
+    fn clipped_rows(&mut self) -> impl Iterator<Item = &mut [u8]> {
+        let w = self.w as i32;
+        let (x0, y0, x1, y1) = self.clip.unwrap_or((0, 0, w, self.h as i32));
+        let start = x0.clamp(0, w) as usize * 4;
+        let end = x1.clamp(0, w) as usize * 4;
+        self.px
+            .chunks_exact_mut(self.w.max(1) as usize * 4)
+            .take(y1.max(0) as usize)
+            .skip(y0.max(0) as usize)
+            .map(move |row| &mut row[start..end.max(start)])
+    }
+
     /// True if (x,y) is inside the active clip rect (or no clip is set).
     #[inline]
     fn in_clip(&self, x: i32, y: i32) -> bool {
@@ -357,12 +370,7 @@ impl Canvas {
             d[3] = 255;
             return;
         }
-        let sa = c.a as u32;
-        let ia = 255 - sa;
-        d[0] = ((c.r as u32 * sa + d[0] as u32 * ia) / 255) as u8;
-        d[1] = ((c.g as u32 * sa + d[1] as u32 * ia) / 255) as u8;
-        d[2] = ((c.b as u32 * sa + d[2] as u32 * ia) / 255) as u8;
-        d[3] = (sa + d[3] as u32 * ia / 255).min(255) as u8;
+        composite_pixel(d, &[c.r, c.g, c.b, c.a], false);
     }
     /// Erase (set transparent) one pixel — used by clearRect.
     #[inline]
@@ -376,6 +384,24 @@ impl Canvas {
         let i = ((y as usize) * (self.w as usize) + (x as usize)) * 4;
         self.px[i..i + 4].fill(0);
     }
+}
+
+/// Weight straight-alpha components in premultiplied space, then unpremultiply
+/// once for canvas storage. XOR keeps only the non-overlapping portions.
+fn composite_pixel(dst: &mut [u8], src: &[u8], xor: bool) {
+    let sa = u32::from(src[3]);
+    let da = u32::from(dst[3]);
+    let sw = sa * if xor { 255 - da } else { 255 };
+    let dw = da * (255 - sa);
+    let sum = sw + dw;
+    if sum == 0 {
+        dst.fill(0);
+        return;
+    }
+    for i in 0..3 {
+        dst[i] = ((u32::from(src[i]) * sw + u32::from(dst[i]) * dw + sum / 2) / sum) as u8;
+    }
+    dst[3] = ((sum + 127) / 255) as u8;
 }
 
 /// Read a command's optional `clip` field into a device-pixel rect `(x0, y0, x1, y1)` (exclusive
@@ -852,6 +878,19 @@ pub fn rasterize_canvas_from(
         let alpha = cmd.f("alpha", 1.0) as f32;
         // Each command may carry a clip rect (bounding box of the clip path); set it for this op.
         cnv.clip = read_clip(cmd);
+        // Composite once per drawing command, including when multiple
+        // segments of a stroke overlap. Copy also replaces uncovered pixels
+        // within the clip with transparent black.
+        let mode = cmd.get("composite").map(Json::as_str).unwrap_or("");
+        let mut saved = Vec::new();
+        if matches!(mode, "copy" | "xor") {
+            for row in cnv.clipped_rows() {
+                if mode == "xor" {
+                    saved.extend_from_slice(row);
+                }
+                row.fill(0);
+            }
+        }
         match op {
             "fillRect" => {
                 let paint = Paint::from_cmd(cmd, alpha);
@@ -902,6 +941,15 @@ pub fn rasterize_canvas_from(
                 put_image_data(&mut cnv, cmd);
             }
             _ => {}
+        }
+        if !saved.is_empty() {
+            let pixels = cnv
+                .clipped_rows()
+                .flat_map(|row| row.as_chunks_mut::<4>().0);
+            for (src, dst) in pixels.zip(saved.as_chunks_mut::<4>().0) {
+                composite_pixel(dst, src, true);
+                *src = *dst;
+            }
         }
     }
     RasterImage {

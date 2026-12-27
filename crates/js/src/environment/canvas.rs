@@ -29,6 +29,7 @@ struct State {
     align: Rc<str>,
     baseline: Rc<str>,
     clip: Option<Rect>,
+    composite: Rc<str>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -51,6 +52,7 @@ impl Default for State {
             align: "start".into(),
             baseline: "alphabetic".into(),
             clip: None,
+            composite: "source-over".into(),
         }
     }
 }
@@ -89,6 +91,7 @@ fn get(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str) -> Js {
     }
     let s = &d.borrow().state;
     Ok(match op {
+        "globalCompositeOperation" => Value::str(&*s.composite),
         "shadowBlur" => Num(s.blur),
         "shadowColor" => Value::str(&*s.color),
         "shadowOffsetX" => Num(s.shadow[0]),
@@ -107,6 +110,40 @@ fn get(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str) -> Js {
 }
 fn set(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, v: &Value) -> Js {
     match op {
+        "globalCompositeOperation" => {
+            let mode = ctx.coerce_string(v)?;
+            if matches!(
+                mode.as_ref(),
+                "source-over"
+                    | "source-in"
+                    | "source-out"
+                    | "source-atop"
+                    | "destination-over"
+                    | "destination-in"
+                    | "destination-out"
+                    | "destination-atop"
+                    | "lighter"
+                    | "copy"
+                    | "xor"
+                    | "multiply"
+                    | "screen"
+                    | "overlay"
+                    | "darken"
+                    | "lighten"
+                    | "color-dodge"
+                    | "color-burn"
+                    | "hard-light"
+                    | "soft-light"
+                    | "difference"
+                    | "exclusion"
+                    | "hue"
+                    | "saturation"
+                    | "color"
+                    | "luminosity"
+            ) {
+                d.borrow_mut().state.composite = mode;
+            }
+        }
         "fillStyle" | "strokeStyle" => {
             let styles = ctx.member_get(obj, "__paint")?;
             ctx.member_set(&styles, op, v.clone())?;
@@ -242,7 +279,6 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
         &[
             ("canvas", el.clone()),
             ("direction", Value::str("ltr")),
-            ("globalCompositeOperation", Value::str("source-over")),
             ("imageSmoothingEnabled", Bool(true)),
             ("__nodeId", Num(node)),
             ("__list", list),
@@ -261,6 +297,7 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
         ..Default::default()
     }));
     for name in [
+        "globalCompositeOperation",
         "shadowBlur",
         "shadowColor",
         "shadowOffsetX",

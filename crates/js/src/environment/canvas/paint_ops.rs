@@ -103,6 +103,9 @@ fn emit(
             [0., 0.]
         };
         let cmd = object(ctx, &[("op", Value::str(op)), ("alpha", Num(s.alpha))])?;
+        if op != "clearRect" && matches!(s.composite.as_ref(), "xor" | "copy") {
+            ctx.member_set(&cmd, "composite", Value::str(&*s.composite))?;
+        }
         for (k, v) in fields {
             ctx.member_set(&cmd, k, v.clone())?;
         }
@@ -147,7 +150,7 @@ fn emit(
             }
         }
         if let Some([x, y, w, h]) = s.clip {
-            let clip = array(ctx, [x + offset[0], y + offset[1], w, h]);
+            let clip = array(ctx, [x, y, w, h]);
             ctx.member_set(&cmd, "clip", clip)?;
         }
         if shade {
@@ -400,6 +403,7 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[V
             let rect = values(ctx, args)?;
             let [x, y, w, h] = rect;
             if op == "clearRect"
+                && s.clip.is_none()
                 && s.m.0[1].abs() < 1e-6
                 && s.m.0[2].abs() < 1e-6
                 && x <= 0.
