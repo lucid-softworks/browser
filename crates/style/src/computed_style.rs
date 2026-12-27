@@ -231,6 +231,11 @@ pub(crate) fn rgba_str((r, g, b): (u8, u8, u8), a: u8) -> String {
 }
 
 impl ComputedStyle {
+    /// Resolve a live presentation attribute in this element's cascaded variable environment.
+    pub fn resolve_presentation_value(&self, name: &str, value: &str) -> String {
+        variables::resolve_declaration_value(name, value, &self.custom_props)
+    }
+
     /// Resolve the specified width before box-sizing adjustments, using the
     /// containing block as the basis for percentages and mixed lengths.
     pub fn resolve_width(&self, basis: f32) -> Option<f32> {

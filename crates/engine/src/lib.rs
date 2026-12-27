@@ -5238,6 +5238,34 @@ mod tests {
     }
 
     #[test]
+    fn svg_presentation_variables_follow_inheritance_and_changes() {
+        let doc = html::parse(
+            r#"<body style="--size:10px"><svg><rect stroke-width="var(--missing, var(--size, 3px))"></rect></svg>
+        <script>
+            const rect=document.querySelector("rect"), style=getComputedStyle(rect);
+            console.log(style.strokeWidth);
+            document.body.style.setProperty("--size","12px");
+            console.log(style.strokeWidth);
+            rect.style.setProperty("--missing","2px");
+            console.log(style.strokeWidth);
+            rect.style.removeProperty("--missing");
+            document.body.style.removeProperty("--size");
+            console.log(style.strokeWidth,rect.getAttribute("stroke-width"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "10px",
+                "12px",
+                "2px",
+                "3px var(--missing, var(--size, 3px))"
+            ]
+        );
+    }
+
+    #[test]
     fn animated_svg_numbers_use_live_attribute_defaults() {
         let doc = html::parse(
             r#"<script>
