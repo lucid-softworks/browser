@@ -210,6 +210,14 @@ fn edit(ctx: &mut Ctx, el: &Value, id: &Value, key: &str, character: bool) -> Js
         } else {
             call(ctx, "__setInputValue", &[id.clone(), value])?;
         }
+        // Publish the edit before input listeners inspect live validity.
+        if let Some(node) = wrappers::node_id(ctx, id) {
+            host_state(ctx)
+                .doc
+                .borrow_mut()
+                .get_mut(node)
+                .value_user_edited = true;
+        }
         caret(ctx, el, start + insert.encode_utf16().count())?;
         dispatch(ctx, id, "input", &props)?;
     }

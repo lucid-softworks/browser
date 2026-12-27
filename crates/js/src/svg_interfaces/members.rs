@@ -9,6 +9,7 @@ mod path;
 pub(crate) mod presentation;
 mod values;
 pub(crate) use graphics::client_rect;
+pub(crate) use values::items::changed as list_changed;
 use Value::{Bool, Null, Num, Undefined};
 
 type Js<T = Value> = Result<T, Value>;
@@ -135,7 +136,6 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
             };
             let attribute = match name {
                 "className" => "class",
-                "href" if matches!(attr(ctx, el, "href")?, Null | Undefined) => "xlink:href",
                 _ => name,
             }
             .to_owned();
@@ -147,7 +147,11 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
                 0,
                 Rc::new(move |ctx, this, _| {
                     let el = ctx.member_get(&this, "__element")?;
-                    let value = attr(ctx, &el, &read)?;
+                    let value = if read == "href" {
+                        elements::href(ctx, &el)?
+                    } else {
+                        attr(ctx, &el, &read)?
+                    };
                     let raw = match &value {
                         Value::Str(v) => &**v,
                         _ => "",
@@ -205,7 +209,11 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
                         _ if matches!(v, Null | Undefined) => Value::str(""),
                         _ => Value::str(ctx.coerce_string(v)?),
                     };
-                    write(ctx, &el, &attribute, value)
+                    if attribute == "href" {
+                        elements::set_href(ctx, &el, value)
+                    } else {
+                        write(ctx, &el, &attribute, value)
+                    }
                 }),
             );
             wrappers::hidden(ctx, &obj, "__bget", get.clone())?;
