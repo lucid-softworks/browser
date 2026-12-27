@@ -8180,6 +8180,47 @@ mod tests {
     }
 
     #[test]
+    fn blob_image_bitmap_crops_and_draws_an_immutable_snapshot() {
+        let mut img = image::RgbaImage::from_pixel(3, 2, image::Rgba([0, 0, 255, 255]));
+        img.put_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let html = format!(
+            r#"<body style="margin:0"><canvas width="3" height="2"></canvas><script>
+            const blob = new Blob([new Uint8Array({png:?})], {{type:'image/png'}});
+            const canvas = document.querySelector('canvas');
+            const c = canvas.getContext('2d');
+            const result = [];
+            const whole = createImageBitmap(blob);
+            result.push(whole instanceof Promise);
+            Promise.all([whole, createImageBitmap(blob,1,1,1,1)]).then(([full, crop])=>{{
+                result.push(full instanceof ImageBitmap,full.width,full.height,crop.width,crop.height);
+                c.drawImage(full,0,0);
+                c.drawImage(crop,0,0);
+                crop.close();
+                result.push(crop.width,crop.height,Array.from(c.getImageData(0,0,2,1).data));
+                const p3=c.getImageData(0,0,1,1,{{colorSpace:'display-p3'}});
+                result.push(p3.colorSpace,p3.data[0] < 240 && p3.data[1] > 45 && p3.data[2] > 30);
+            }});
+            createImageBitmap(blob,0,0,0,1).catch(e=>window.emptyCrop=e.name);
+            createImageBitmap(new Blob(['bad'])).catch(e=>window.badImage=e.name);
+        </script></body>"#
+        );
+        let (mut e, at) = canvas_render_px(&html, "browser-blob-bitmap.html");
+        assert_eq!(
+            e.console_eval("result.join('|')"),
+            "true|true|3|2|1|1|0|0|255,0,0,255,0,0,255,255|display-p3|true"
+        );
+        assert_eq!(
+            e.console_eval("emptyCrop+'|'+badImage"),
+            "RangeError|InvalidStateError"
+        );
+        assert_eq!(at(e.render(), 0, 0), [255, 0, 0, 255]);
+    }
+
+    #[test]
     fn canvas_fill_rect_paints_red_inside_only() {
         // A 200x120 canvas at the top-left; fill a red rect at (10,10,50,40).
         let html = "<html><body style='margin:0'><canvas id='c' width='200' height='120'></canvas>\

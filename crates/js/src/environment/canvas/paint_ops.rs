@@ -292,7 +292,12 @@ fn image(ctx: &mut Ctx, obj: &Value, s: &State, args: &[Value]) -> Js {
     if !src.boolean_value(ctx) {
         return Ok(Undefined);
     }
-    let mut id = ctx.member_get(src, "__node")?;
+    let bitmap = ctx.member_get(src, "__bitmapSnapshot")?.is_callable();
+    let mut id = if bitmap {
+        Num(0.)
+    } else {
+        ctx.member_get(src, "__node")?
+    };
     if id.as_num_opt().is_none() {
         let canvas = ctx.member_get(src, "canvas")?;
         if !canvas.boolean_value(ctx) {
@@ -325,19 +330,26 @@ fn image(ctx: &mut Ctx, obj: &Value, s: &State, args: &[Value]) -> Js {
         _ => values(ctx, &args[1..])?,
     }
     .map(zero);
+    let mut fields = vec![
+        ("sx", Num(sx)),
+        ("sy", Num(sy)),
+        ("sw", Num(sw)),
+        ("sh", Num(sh)),
+    ];
+    if bitmap {
+        let space = ctx.member_get(obj, "__colorSpace")?;
+        let encoded = invoke(ctx, src, "__bitmapSnapshot", &[space])?;
+        fields.extend([("b64", encoded), ("iw", Num(w)), ("ih", Num(h))]);
+    } else {
+        fields.push(("src", id));
+    }
     emit(
         ctx,
         obj,
         s,
         "drawImage",
         Shape::Quad(s.m.quad([x, y, dw, dh])),
-        &[
-            ("src", id),
-            ("sx", Num(sx)),
-            ("sy", Num(sy)),
-            ("sw", Num(sw)),
-            ("sh", Num(sh)),
-        ],
+        &fields,
         None,
     )
 }

@@ -16,7 +16,7 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         if c.boolean_value(ctx) {
             return Ok(c);
         }
-        return make(ctx, &obj, true);
+        return make(ctx, &obj, true, arg(args, 1));
     }
     let w = int(number(ctx, &obj, "width")?);
     let h = int(number(ctx, &obj, "height")?);
