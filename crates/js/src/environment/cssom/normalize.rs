@@ -173,6 +173,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
             .join(" ")
     };
     match name {
+        "display" => style::display_value(v).unwrap_or_default().into(),
         "will-change" => split(v, |c| c == ',').join(", "),
         "left" | "right" | "top" | "bottom" | "inset-block-start" | "inset-block-end"
         | "inset-inline-start" | "inset-inline-end"

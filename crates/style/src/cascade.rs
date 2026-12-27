@@ -1174,6 +1174,7 @@ pub(crate) fn compute_element_style<'a>(
         display_none: false, // not inherited
         display_block: false,
         display: Display::Inline,
+        display_detail: None,
         box_parent_display: if parent.display == Display::Contents {
             parent.box_parent_display
         } else {
@@ -1825,12 +1826,10 @@ pub(crate) fn compute_element_style<'a>(
             style.display = Display::None;
         }
     }
-    blockify_item(style.box_parent_display, &mut style.display);
-    // A floated box is blockified (CSS 2.2 §9.7): a non-`none` `float` forces inline-level displays
-    // to block so it lays out as a block-level float. (Absolute/fixed override float, handled below.)
-    if style.float != Float::None && matches!(style.display, Display::Inline | Display::InlineBlock)
+    blockify_item(style.box_parent_display, &mut style);
+    if style.float != Float::None || matches!(style.position, Position::Absolute | Position::Fixed)
     {
-        style.display = Display::Block;
+        style.blockify();
     }
     // `float` has no effect on absolutely positioned boxes (CSS 2.2 §9.7): `position:absolute`/
     // `fixed` wins and the box is taken out of flow, not floated.
@@ -2164,7 +2163,7 @@ pub fn compute_pseudo_style(
         ps.content = Some(resolve_content_attr(&content, &el));
     }
 
-    blockify_item(element_style.display, &mut ps.display);
+    blockify_item(element_style.display, &mut ps);
 
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
@@ -2175,16 +2174,11 @@ pub fn compute_pseudo_style(
     Some(ps)
 }
 
-fn blockify_item(parent: Display, display: &mut Display) {
+fn blockify_item(parent: Display, style: &mut ComputedStyle) {
     if matches!(
         parent,
         Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
     ) {
-        *display = match *display {
-            Display::Inline | Display::InlineBlock => Display::Block,
-            Display::InlineFlex => Display::Flex,
-            Display::InlineGrid => Display::Grid,
-            other => other,
-        };
+        style.blockify();
     }
 }
