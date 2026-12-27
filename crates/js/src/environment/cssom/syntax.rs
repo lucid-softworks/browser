@@ -188,7 +188,7 @@ pub(super) fn substitutions(s: &str) -> bool {
             part.trim_end()
                 .rsplit(|c: char| !c.is_ascii_alphabetic() && c != '-')
                 .next(),
-            Some("var" | "env")
+            Some("var" | "env" | "if")
         )
     })
 }

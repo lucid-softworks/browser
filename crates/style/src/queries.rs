@@ -183,7 +183,7 @@ fn media_conjunction_matches(lower: &str) -> bool {
 }
 
 /// Split off one comparison without treating the equals sign in <= or >= as a second operator.
-fn split_comparison(input: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn split_comparison(input: &str) -> Option<(&str, &str, &str)> {
     let pos = input.find(['<', '>', '='])?;
     let (left, rest) = input.split_at(pos);
     let len = if rest.starts_with("<=") || rest.starts_with(">=") {

@@ -1329,7 +1329,7 @@ pub fn parse_declarations(s: &str) -> Vec<(String, String)> {
 }
 
 /// Split `s` on top-level occurrences of `sep` (not inside `(…)`, `[…]`, or string literals).
-fn split_top_level(s: &str, sep: char) -> Vec<String> {
+pub fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -1370,7 +1370,7 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
 }
 
 /// Find the index (in chars-as-bytes terms via char_indices) of the first top-level `sep`.
-fn find_top_level(s: &str, sep: char) -> Option<usize> {
+pub fn find_top_level(s: &str, sep: char) -> Option<usize> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut prev_backslash = false;

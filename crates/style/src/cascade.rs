@@ -1560,10 +1560,12 @@ pub(crate) fn compute_element_style<'a>(
     // map only when a declaration or a reset actually changes an entry.
     let mut vars = Arc::clone(parent_vars);
     let has_registered = REGISTERED_PROPERTIES.with(|c| !c.borrow().is_empty());
+    let mut has_conditionals = false;
     let mut declared_here = std::collections::HashSet::new();
     for m in &matches {
         for (prop, val) in m.decls {
             if prop.starts_with("--") {
+                has_conditionals |= val.contains("if(");
                 if has_registered {
                     declared_here.insert(prop.as_str());
                 }
@@ -1603,7 +1605,8 @@ pub(crate) fn compute_element_style<'a>(
                     if important != important_pass {
                         continue;
                     }
-                    let resolved = resolve_declaration_value(prop, val, &vars);
+                    let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
+                        .declaration(prop, val);
                     // Only carry the size and scheme out: other shorthand longhands participate in their
                     // ordinary cascade below, after the element's final size is known.
                     let mut font = style.clone();
@@ -1626,6 +1629,19 @@ pub(crate) fn compute_element_style<'a>(
     if let Some(ratio) = style.line_height_ratio {
         style.line_height = Some(ratio * style.font_size);
     }
+    // Resolve conditional custom properties against the same cascade snapshot.
+    // Children inherit the selected value, not the condition in the parent.
+    if has_conditionals {
+        let env = Environment::element(&vars, parent_vars, el, style.font_size);
+        let changes: Vec<_> = vars
+            .iter()
+            .filter(|(_, value)| value.contains("if("))
+            .map(|(name, value)| (name.clone(), env.custom(name, value)))
+            .collect();
+        for (name, value) in changes {
+            update_custom_property(&mut vars, &name, value.as_ref());
+        }
+    }
     // Normal (non-important) declarations, in ascending cascade order (later wins).
     for m in &matches {
         for (prop, val) in m.decls {
@@ -1639,7 +1655,8 @@ pub(crate) fn compute_element_style<'a>(
             if important {
                 continue; // important declarations are applied in the final pass below
             }
-            let resolved = resolve_declaration_value(prop, val, &vars);
+            let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
+                .declaration(prop, val);
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
@@ -1672,7 +1689,8 @@ pub(crate) fn compute_element_style<'a>(
             if !important {
                 continue;
             }
-            let resolved = resolve_declaration_value(prop, val, &vars);
+            let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
+                .declaration(prop, val);
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,

@@ -6703,6 +6703,28 @@ mod tests {
     }
 
     #[test]
+    fn inline_if_resolves_queries_before_substituting_the_selected_value() {
+        let doc = html::parse(
+            r#"<style>
+        body { --pick: if(style(--mode: enabled): var(--answer); else: var(--missing)); --mode:var(--flag); --flag: enabled; --answer: 21px; }
+        div { --flag: disabled; width: var(--pick); }
+        </style><body><div></div><script>
+        const el=document.body;
+        const read=()=>getComputedStyle(el).getPropertyValue("--pick");
+        console.log(read(),getComputedStyle(el.firstElementChild).width);
+        el.style.setProperty("--pick","if(style(--mode: disabled): var(--missing); else: 17px)");
+        console.log(read());
+        el.style.width="if(style(--mode: enabled): 13px; else: var(--missing))";
+        console.log(getComputedStyle(el).width);
+        el.style.setProperty("--pick","if(style(--mode): if(style(--flag: enabled): yes; else: no); else: never)");
+        console.log(read());
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["21px 21px", "17px", "13px", "yes"]);
+    }
+
+    #[test]
     fn percentage_border_radius_resolves_from_box_size() {
         let fb = render_html(
             r#"<html><body style="margin:0"><div style="width:100px;height:40px;background:#ff0000;border-radius:50%"></div></body></html>"#,

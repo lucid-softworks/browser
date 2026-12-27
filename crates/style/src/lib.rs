@@ -50,6 +50,7 @@ pub(crate) use colors::*;
 pub(crate) use declaration::*;
 pub(crate) use parse_props::*;
 pub(crate) use queries::*;
+pub use variables::set_supports_declaration;
 pub(crate) use variables::*;
 
 #[cfg(test)]
