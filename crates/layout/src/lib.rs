@@ -4353,6 +4353,104 @@ mod tests {
         );
     }
 
+    fn grid_item_rects(container: &str, items: &[(&str, &str)]) -> Vec<Rect> {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", container);
+        for &(rule, text) in items {
+            let child = doc.append_element(grid, "div");
+            set_attr(&mut doc, child, "style", rule);
+            if !text.is_empty() {
+                doc.append_child(child, dom::NodeData::Text(text.into()));
+            }
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let lanes = find_box(&tree, &|b| b.node == Some(grid)).unwrap();
+        lanes
+            .children
+            .iter()
+            .map(|child| child.dimensions.border_box())
+            .collect()
+    }
+
+    #[test]
+    fn grid_auto_columns_reserve_max_content_before_sharing_free_space() {
+        let items = [
+            ("width:max-content", "XXXXX XXXXX"),
+            ("width:max-content", "XX"),
+        ];
+        for (width, second_x) in [(60, 66.), (98, 76.)] {
+            let rects = grid_item_rects(
+                &format!("display:grid;grid-template-columns:auto auto;width:{width}px;font-size:10px;line-height:10px"),
+                &items,
+            );
+            assert_eq!((rects[0].width, rects[0].height), (66., 10.));
+            assert_eq!((rects[1].x, rects[1].width), (second_x, 12.));
+        }
+    }
+
+    #[test]
+    fn row_lane_placement_counts_margins_and_clears_the_whole_span() {
+        let rects = grid_item_rects(
+            "display:grid-lanes;grid-template-rows:auto auto auto;width:300px;fit-tolerance:0",
+            &[
+                ("grid-row:1;width:100px;height:100px;margin-right:40px", ""),
+                ("grid-row:2;width:100px;height:100px;margin-bottom:10px", ""),
+                ("grid-row:3;width:100px;height:100px;margin-right:40px", ""),
+                ("width:100px;height:100px", ""),
+                ("width:100px;height:100px;margin-left:-20px", ""),
+                ("width:100px;grid-row:span 2", ""),
+            ],
+        );
+        // Item 4 leaves the cursor on row 3. With rows 1 and 3 tied at
+        // 140px, item 5 takes row 3. The two-row item then fits rows 1–2.
+        let coords: Vec<_> = rects.iter().map(|r| (r.x, r.y, r.height)).collect();
+        assert_eq!(
+            coords,
+            [
+                (0., 0., 100.),
+                (0., 100., 100.),
+                (0., 210., 100.),
+                (100., 100., 100.),
+                (120., 210., 100.),
+                (200., 0., 210.)
+            ]
+        );
+    }
+
+    #[test]
+    fn definite_lane_placement_leaves_the_auto_cursor_at_the_first_row() {
+        let rects = grid_item_rects(
+            "display:grid-lanes;grid-template-rows:repeat(3,40px);gap:10px;fit-tolerance:0",
+            &[
+                ("width:50px;grid-row:2", ""),
+                ("width:50px", ""),
+                ("width:50px", ""),
+                ("width:50px", ""),
+            ],
+        );
+        let coords: Vec<_> = rects.iter().map(|r| (r.x, r.y)).collect();
+        assert_eq!(coords, [(0., 50.), (0., 0.), (0., 100.), (60., 0.)]);
+    }
+
+    #[test]
+    fn spanning_lane_items_use_max_content_widths_and_wrap_ties_to_the_start() {
+        let rule = "width:max-content;padding:5px";
+        let span = "width:max-content;padding:5px;grid-row:span 2";
+        let rects = grid_item_rects(
+            "display:grid-lanes;grid-template-rows:repeat(3,auto);width:100px;gap:10px;font-size:10px;line-height:10px;fit-tolerance:0",
+            &[(rule,"XX"),(rule,"XXX"),(rule,"XXXX"),(span,"XXX XXX"),(span,"XXX XXX")],
+        );
+        // 6px glyphs and 10px padding. The first span follows the second
+        // item. The next span has equal candidate offsets and wraps to row 1.
+        assert_eq!(
+            (rects[3].x, rects[3].y, rects[3].width, rects[3].height),
+            (38., 0., 52., 50.)
+        );
+        assert_eq!((rects[4].x, rects[4].y), (100., 0.));
+    }
+
     #[test]
     fn grid_lanes_pack_items_into_the_shortest_row_with_gaps() {
         let mut doc = dom::Document::new();

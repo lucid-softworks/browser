@@ -23,6 +23,8 @@ fn grid_item_width(
         } else {
             width
         }
+    } else if cs.width_max_content {
+        intrinsic_width(child, styles, measurer) - edges
     } else if cs.width_min_content {
         crate::table::cell_min_content_width(child, styles, measurer) - edges
     } else if auto_margin {
@@ -186,7 +188,10 @@ pub(crate) fn layout_grid(
             let width = grid_item_width(child, &ccs, content.width, styles, measurer)
                 .unwrap_or_else(|| (intrinsic_width(child, styles, measurer) - edges).max(0.));
             lane_ends[row..row + row_span].fill(x + width + edges + margins + cs.column_gap);
-            cursor_r = (row + row_span) % num_rows;
+            // Definite placements occupy lanes but leave the auto cursor alone.
+            if row_opt.is_none() {
+                cursor_r = (row + row_span) % num_rows;
+            }
             placed.push(Placed {
                 idx: i,
                 row,
@@ -273,7 +278,22 @@ pub(crate) fn layout_grid(
     // Size newly created implicit columns using the existing Auto track policy.
     col_tracks.resize(num_cols, style::TrackSize::Auto);
     // Resolve single-column contributions before sharing space with other tracks.
-    let mut minima = vec![0.; num_cols];
+    let mut minima = vec![0f32; num_cols];
+    // An item explicitly requesting max-content keeps its unwrapped width.
+    // Reserve it in automatic columns before sharing any remaining space.
+    for p in &placed {
+        let child = &boxx.children[p.idx];
+        if p.lane.is_none()
+            && p.col_span == 1
+            && matches!(col_tracks[p.col], style::TrackSize::Auto)
+            && style_of(child, styles).is_some_and(|s| s.width_max_content)
+        {
+            let margin = child.dimensions.margin;
+            let contribution =
+                intrinsic_width(child, styles, measurer) + margin.left + margin.right;
+            minima[p.col] = minima[p.col].max(contribution);
+        }
+    }
     for (col, track) in col_tracks.iter_mut().enumerate() {
         if !matches!(
             track,
@@ -632,7 +652,10 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::MinContent
             | style::TrackSize::MaxContent
             | style::TrackSize::MinIntrinsic(_) => unreachable!("resolved during placement"),
-            style::TrackSize::Auto => auto_count += 1,
+            style::TrackSize::Auto => {
+                fixed += minima[i];
+                auto_count += 1;
+            }
             style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => {}
         }
     }
@@ -678,7 +701,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
             style::TrackSize::MinContent
             | style::TrackSize::MaxContent
             | style::TrackSize::MinIntrinsic(_) => unreachable!("resolved during placement"),
-            style::TrackSize::Auto => auto_each,
+            style::TrackSize::Auto => minima[i] + auto_each,
             style::TrackSize::AutoRepeatFill(_) | style::TrackSize::AutoRepeatFit(_) => 0.0,
         })
         .collect()
@@ -712,13 +735,16 @@ pub(crate) fn resolve_row_heights(
             let b = child.dimensions.border;
             let p = child.dimensions.padding;
             let v_edges = m.top + m.bottom + b.top + b.bottom + p.top + p.bottom;
-            let measured = measured_h.get(idx).copied().unwrap_or(0.0) + v_edges;
+            // Both height estimates are content-box sizes. Include the item's
+            // outer edges even when a definite height exceeds its laid-out text.
+            let measured = measured_h.get(idx).copied().unwrap_or(0.0);
+            let outer = est.max(measured) + v_edges;
             let h = if let Some(style::SizeConstraint::Px(limit)) =
                 style_of(child, styles).and_then(|cs| cs.max_height)
             {
-                est.max(measured).min(limit + v_edges)
+                outer.min(limit + v_edges)
             } else {
-                est.max(measured)
+                outer
             };
             let span = span.min(num - r);
             if span > 1 {

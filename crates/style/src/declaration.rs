@@ -1928,7 +1928,7 @@ pub(crate) fn apply_declaration(
             if v.eq_ignore_ascii_case("none") {
                 style.transform = None;
                 style.transform_percent = [0.; 4];
-            } else if let Some((matrix, percent)) = parse_transform(v) {
+            } else if let Some((matrix, percent)) = parse_transform(v, style.font_size) {
                 style.transform = Some(matrix);
                 style.transform_percent = percent;
             }
@@ -2627,6 +2627,7 @@ pub(crate) fn apply_declaration(
         "width" => {
             style.width_authored = true;
             style.width_min_content = val.trim().eq_ignore_ascii_case("min-content");
+            style.width_max_content = val.trim().eq_ignore_ascii_case("max-content");
             style.width_ch = ch_count(val).filter(|v| *v >= 0.);
             if let Some(InsetValue::Calc { pct, px }) = parse_calc_percent(val, style.font_size) {
                 style.width = None;

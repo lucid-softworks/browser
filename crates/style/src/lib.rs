@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn transform_translate_scale_composes() {
-        let (m, _) = parse_transform("translate(10px, 20px) scale(2)").expect("matrix");
+        let (m, _) = parse_transform("translate(10px, 20px) scale(2)", 16.).expect("matrix");
         // Composed: first translate then scale (translate outermost). Apply to origin (0,0):
         // result = T * S * (0,0) = (10, 20). Apply to (1,1): T*S = scale then translate.
         // x' = a*x + c*y + e = 2*1 + 0 + 10 = 12; y' = b*x + d*y + f = 0 + 2*1 + 20 = 22.
@@ -247,9 +247,20 @@ mod tests {
     }
 
     #[test]
+    fn translation_uses_the_elements_computed_font_size() {
+        let doc = html::parse(
+            "<div style='font-size:15px'><span style='transform:translateX(-3em)'></span></div>",
+        );
+        let map = cascade(&doc, &[]);
+        let span = elem(&doc, |e| e.tag == "span");
+        assert_eq!(map[&span].transform.unwrap()[4], -45.);
+    }
+
+    #[test]
     fn transform_percentages_follow_the_composed_axes() {
         let (m, pct) = parse_transform(
             "translateX(10px) matrix(0,2,-3,0,0,0) translate(50%,25%) translateY(-50%)",
+            16.,
         )
         .unwrap();
         assert_eq!(m[4..], [10., 0.]);
@@ -258,7 +269,7 @@ mod tests {
 
     #[test]
     fn transform_rotate_90_matrix() {
-        let (m, _) = parse_transform("rotate(90deg)").expect("matrix");
+        let (m, _) = parse_transform("rotate(90deg)", 16.).expect("matrix");
         // rotate(90deg): cos=0, sin=1 → [0, 1, -1, 0, 0, 0].
         assert!((m[0] - 0.0).abs() < 1e-5, "a={}", m[0]);
         assert!((m[1] - 1.0).abs() < 1e-5, "b={}", m[1]);
@@ -268,7 +279,7 @@ mod tests {
 
     #[test]
     fn transform_matrix_passthrough() {
-        let (m, _) = parse_transform("matrix(1,2,3,4,5,6)").expect("matrix");
+        let (m, _) = parse_transform("matrix(1,2,3,4,5,6)", 16.).expect("matrix");
         assert_eq!(m, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
