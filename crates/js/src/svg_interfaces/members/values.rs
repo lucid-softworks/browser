@@ -278,8 +278,20 @@ fn read(ctx: &mut Ctx, obj: &Value, field: &str, is_angle: bool) -> Js {
         let (v, u) = angle(&s.raw);
         (v, v, if s.animated { 2 } else { u as usize }, v.to_string())
     } else {
-        let (v, n, u, _) = geometry::length(&s.raw);
-        (v, n, u as usize, s.raw.clone())
+        // The content attribute retains its source text. A malformed value
+        // exposes the property's initial length, including its unit, instead.
+        let raw = s.raw.trim_ascii();
+        let (v, n, u, suffix) = geometry::length(raw);
+        if u != 0 && number_token(&raw[..raw.len() - suffix.len()]).is_some() {
+            (v, n, u as usize, raw.to_owned())
+        } else {
+            let fallback = match ctx.member_get(obj, "__default")? {
+                Value::Str(s) => s.to_string(),
+                _ => "0".into(),
+            };
+            let (v, n, u, _) = geometry::length(&fallback);
+            (v, n, u as usize, fallback)
+        }
     };
     if s.animated && (field == "value" || is_angle) {
         let values = animation::evaluate(ctx, &s.el, &s.name, vec![px], |_, v| {
