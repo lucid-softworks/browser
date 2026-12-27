@@ -9712,6 +9712,45 @@ mod tests {
     // --- ES module collection / import extraction / specifier rewrite -------------------
 
     #[test]
+    fn startup_modules_mount_localized_navigation_from_json_context() {
+        let mut engine = load_rendered(
+            r#"<html><head>
+              <script id="startup" type="application/json">{"locale":"en-us","product":"Writer"}</script>
+              <script type="module">
+                window.startup = JSON.parse(document.getElementById('startup').textContent);
+              </script>
+              <script type="module">
+                const {locale, product} = window.startup;
+                const base = '/' + locale + '/';
+                history.replaceState(null, '', base);
+                document.title = product;
+                document.getElementById('root').innerHTML =
+                  '<nav><a href="features">Features</a><a href="login">Sign in</a></nav>';
+                document.getElementById('splash').remove();
+              </script>
+            </head><body style="margin:0">
+              <div id="splash">Loading</div><div id="root"></div>
+            </body></html>"#,
+            "browser_localized_navigation.html",
+            1280,
+            800,
+        );
+        assert_eq!(engine.console_eval("document.title"), "Writer");
+        assert_eq!(engine.console_eval("location.pathname"), "/en-us/");
+        assert_eq!(engine.console_eval("document.links.length"), "2");
+        assert_eq!(
+            engine.console_eval("document.getElementById('root').offsetHeight > 0"),
+            "true"
+        );
+        let visible = engine.visible_text();
+        assert!(
+            visible.contains("Features") && visible.contains("Sign in"),
+            "{visible}"
+        );
+        assert!(!visible.contains("Loading"));
+    }
+
+    #[test]
     fn collect_module_entries_picks_module_scripts() {
         let doc = html::parse(
             r#"<html><body>
