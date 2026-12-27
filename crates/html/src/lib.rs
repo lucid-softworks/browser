@@ -467,16 +467,25 @@ impl<'a> Parser<'a> {
                     self.parse_end_tag();
                 } else if self.peek_at(1) == Some(b'!') || self.peek_at(1) == Some(b'?') {
                     self.flush_text();
-                    // HTML treats processing instructions and unknown declarations as
-                    // bogus comments. Preserve their data (including a leading '?');
-                    // template libraries use these nodes as insertion markers.
-                    self.pos += if self.peek_at(1) == Some(b'!') { 2 } else { 1 };
+                    let instruction = self.peek_at(1) == Some(b'?');
+                    self.pos += if instruction { 1 } else { 2 };
                     let start = self.pos;
                     self.consume_until_byte(b'>');
                     let content = String::from_utf8_lossy(&self.input[start..self.pos])
                         .replace('\0', "\u{fffd}");
-                    self.doc
-                        .append_child(self.current_parent(), NodeData::Comment(content));
+                    // Unknown declarations and invalid targets are bogus comments.
+                    // Preserve the initial '?' for template marker comments.
+                    let node = if instruction {
+                        match processing_instruction(&content[1..]) {
+                            Some(_) if self.pos == self.input.len() => break,
+                            Some(pi) => NodeData::ProcessingInstruction(pi),
+                            None if content == "?" && self.pos == self.input.len() => break,
+                            None => NodeData::Comment(content),
+                        }
+                    } else {
+                        NodeData::Comment(content)
+                    };
+                    self.doc.append_child(self.current_parent(), node);
                     self.consume_byte(); // the '>'
                 } else {
                     // A stray '<' that doesn't begin a markup construct: literal text.
@@ -1318,6 +1327,29 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn processing_instruction(input: &str) -> Option<dom::ProcessingInstructionData> {
+    let input = input.strip_suffix('?').unwrap_or(input);
+    let space = |c| matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c');
+    let end = input.find(|c| space(c) || c == '?').unwrap_or(input.len());
+    let (target, data) = input.split_at(end);
+    if !target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !target
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || target.eq_ignore_ascii_case("xml")
+        || target.eq_ignore_ascii_case("xml-stylesheet")
+    {
+        return None;
+    }
+    Some(dom::ProcessingInstructionData {
+        target: target.to_owned(),
+        data: data
+            .trim_start_matches(space)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n"),
+    })
+}
+
 fn is_tag_name_start(c: u8) -> bool {
     c.is_ascii_alphabetic()
 }
@@ -1477,6 +1509,29 @@ mod tests {
             NodeData::Comment(s) => assert_eq!(s, " hello "),
             other => panic!("expected comment, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn processing_instructions_preserve_target_case_and_normalize_data() {
+        let doc =
+            parse("<div><?_Foo-2  a\r\nb\0??><?t><?XML-stylesheet?><?bad=target?><?unfinished");
+        let div = children(&doc, body_of(&doc))[0];
+        let nodes = children(&doc, div);
+        assert_eq!(nodes.len(), 4);
+        let NodeData::ProcessingInstruction(pi) = &doc.get(nodes[0]).data else {
+            panic!("expected instruction")
+        };
+        assert_eq!(pi.target, "_Foo-2");
+        assert_eq!(pi.data, "a\nb\u{fffd}?");
+        assert!(
+            matches!(&doc.get(nodes[1]).data, NodeData::ProcessingInstruction(pi) if pi.target == "t" && pi.data.is_empty())
+        );
+        assert!(
+            matches!(&doc.get(nodes[2]).data, NodeData::Comment(data) if data == "?XML-stylesheet?")
+        );
+        assert!(
+            matches!(&doc.get(nodes[3]).data, NodeData::Comment(data) if data == "?bad=target?")
+        );
     }
 
     #[test]

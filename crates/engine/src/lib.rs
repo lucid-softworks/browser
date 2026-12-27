@@ -4863,6 +4863,33 @@ mod tests {
     }
 
     #[test]
+    fn parsed_processing_instructions_keep_target_data_and_comment_boundaries() {
+        let doc = html::parse(
+            r#"<div><?t a="b" x="yy"?><!--plain--><?xml version="1.0"?></div>
+               <script>
+                 const div = document.querySelector('div');
+                 const [pi, comment, xml] = div.childNodes;
+                 console.log(pi.nodeType, pi.target, pi.data, pi.getAttribute("a"), pi.getAttribute("x"));
+                 console.log(comment.nodeType, comment.data, xml.nodeType, xml.data);
+                 div.innerHTML = "<?Foo-2  a='&amp;'?>";
+                 console.log(div.firstChild.target, div.firstChild.getAttribute("a"));
+                 div.firstChild.setAttribute("x", "<");
+                 console.log(div.innerHTML);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(
+            console,
+            [
+                r#"7 t a="b" x="yy" b yy"#,
+                r#"8 plain 8 ?xml version="1.0"?"#,
+                "Foo-2 &",
+                r#"<?Foo-2 a="&amp;" x="&lt;"?>"#,
+            ]
+        );
+    }
+
+    #[test]
     fn inline_scripts_share_state_in_document_order() {
         let doc = html::parse(
             r#"<html><body><script>var x = 5;</script><script>console.log(x * 2)</script></body></html>"#,

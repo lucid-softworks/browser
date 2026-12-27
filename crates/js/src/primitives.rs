@@ -1281,13 +1281,16 @@ pub(crate) fn prim_set_text_content(scope: &mut Ctx, args: NativeArgs, _rv: &mut
     let state = host_state(scope);
     if let Some(n) = node {
         state.bump_dom_version(); // invalidate getComputedStyle cache
-                                  // For Text/Comment nodes, setting textContent/data is a `characterData` mutation; capture
+                                  // For CharacterData nodes, setting textContent/data is a `characterData` mutation; capture
                                   // the old string value first (for `characterDataOldValue`). For elements it replaces the
                                   // subtree (we don't emit a childList record for that simplification).
         let char_old = if state.observers_active.get() {
             match &state.doc.borrow().get(n).data {
                 dom::NodeData::Text(t) => Some(("characterData", t.clone())),
                 dom::NodeData::Comment(c) => Some(("characterData", c.clone())),
+                dom::NodeData::ProcessingInstruction(pi) => {
+                    Some(("characterData", pi.data.clone()))
+                }
                 _ => None,
             }
         } else {

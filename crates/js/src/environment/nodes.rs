@@ -1,6 +1,7 @@
 //! Shared Node methods use canonical arena handles even when a page replaces
 //! a wrapper's prototype or shadows the public parentNode accessor.
 use super::*;
+mod instruction;
 use creation::document::wrap;
 use dom::{NodeData, NodeId};
 fn illegal(ctx: &mut Ctx) -> Value {
@@ -291,6 +292,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     ] {
         api.install(ctx, name, Some(parent), false)?;
     }
+    instruction::install(ctx)?;
     let frag = prototype(ctx, "DocumentFragment")?;
     let f = ctx.new_native_fn("getElementById", 1, Rc::new(by_id));
     hidden(ctx, &frag, "getElementById", f)?;
