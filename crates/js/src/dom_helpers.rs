@@ -88,6 +88,7 @@ fn html_markup(doc: &dom::Document, id: dom::NodeId, include_root: bool) -> Stri
     }
     fn escape_text(s: &str) -> String {
         s.replace('&', "&amp;")
+            .replace('\u{a0}', "&nbsp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     }

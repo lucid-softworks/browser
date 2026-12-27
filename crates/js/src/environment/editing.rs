@@ -1,6 +1,7 @@
 //! Editing commands and keyboard input share the document's live selection.
 use super::*;
 use activation::{attr, tag};
+mod text;
 
 pub(super) fn install(ctx: &mut Ctx, doc: &Value) -> Js<()> {
     hidden(ctx, doc, "__paragraphSeparator", Value::str("div"))?;
@@ -19,6 +20,7 @@ fn command(ctx: &mut Ctx, doc: Value, _: &str, args: &[Value]) -> Js {
             ctx.member_set(&doc, "__paragraphSeparator", Value::str(separator))?;
             true
         }
+        "delete" | "forwarddelete" => edit(ctx, None, Edit::Delete(name == "forwarddelete"))?,
         "italic" => {
             let sel = call(ctx, "getSelection", &[])?;
             if !flag(ctx, &sel, "rangeCount")? || !flag(ctx, &sel, "isCollapsed")? {
@@ -222,6 +224,15 @@ fn split(
 }
 
 pub(super) fn insert(ctx: &mut Ctx, target: Option<&Value>, text: &str, soft: bool) -> Js<bool> {
+    edit(ctx, target, Edit::Insert(text, soft))
+}
+
+enum Edit<'a> {
+    Insert(&'a str, bool),
+    Delete(bool),
+}
+
+fn edit(ctx: &mut Ctx, target: Option<&Value>, action: Edit<'_>) -> Js<bool> {
     let sel = call(ctx, "getSelection", &[])?;
     if !flag(ctx, &sel, "rangeCount")? || !flag(ctx, &sel, "isCollapsed")? {
         return Ok(false);
@@ -247,6 +258,12 @@ pub(super) fn insert(ctx: &mut Ctx, target: Option<&Value>, text: &str, soft: bo
     {
         return Ok(false);
     }
+    let (text, soft) = match action {
+        Edit::Delete(forward) => {
+            return text::delete(ctx, &sel, &host, node, offset as usize, forward)
+        }
+        Edit::Insert(text, soft) => (text, soft),
+    };
     let range = invoke(ctx, &sel, "getRangeAt", &[Num(0.)])?;
     let italic = flag(ctx, &range, "__typingItalic")?;
     if text.is_empty() {
