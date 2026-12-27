@@ -18,7 +18,7 @@ fn option_value(ctx: &mut Ctx, el: &Value) -> Js {
     Ok(Value::str(field(ctx, el, "textContent")?.trim()))
 }
 use dom::{Document, NodeData, NodeId};
-fn node(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
+pub(super) fn node(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
     let raw = ctx.member_get(el, "__node")?;
     wrappers::node_id(ctx, &raw).ok_or_else(|| ctx.make_error("TypeError", "Expected a control"))
 }

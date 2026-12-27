@@ -6857,6 +6857,37 @@ mod tests {
     }
 
     #[test]
+    fn validation_dispatches_cancelable_non_bubbling_events_and_keeps_the_result() {
+        let doc = html::parse(
+            r#"<form id=f><input id=a></form><textarea form=f required></textarea><script>
+        const a=document.querySelector('input'), f=document.querySelector('form');
+        let calls=0,bubbles=0;
+        f.addEventListener('invalid',()=>bubbles++);
+        a.addEventListener('invalid',e=>{calls++;e.preventDefault(); console.log(e.cancelable,e.defaultPrevented);});
+        console.log(a.checkValidity(),a.reportValidity());
+        a.required=true;
+        console.log(a.checkValidity(),a.reportValidity(),calls,bubbles);
+        a.value='valid';
+        console.log(a.checkValidity(),f.checkValidity());
+        document.querySelector('textarea').value='ok';
+        console.log(f.reportValidity());
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true",
+                "true true",
+                "true true",
+                "false false 2 0",
+                "true false",
+                "true"
+            ]
+        );
+    }
+
+    #[test]
     fn placeholder_alpha_blends_over_the_input_background() {
         let e = load_rendered(
             r#"<!doctype html><style>

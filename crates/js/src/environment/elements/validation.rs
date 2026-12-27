@@ -1,0 +1,224 @@
+//! Form constraint validation uses live control values. Invalid event listeners
+//! may remove controls or change their values, so snapshot failures first.
+use super::*;
+use activation::{control_type, forms};
+
+#[derive(Default)]
+struct Flags {
+    value_missing: bool,
+    type_mismatch: bool,
+    pattern_mismatch: bool,
+    range_underflow: bool,
+    range_overflow: bool,
+    step_mismatch: bool,
+    custom_error: bool,
+}
+
+impl Flags {
+    fn valid(&self) -> bool {
+        !(self.value_missing
+            || self.type_mismatch
+            || self.pattern_mismatch
+            || self.range_underflow
+            || self.range_overflow
+            || self.step_mismatch
+            || self.custom_error)
+    }
+}
+
+fn candidate(ctx: &mut Ctx, el: &Value) -> Js<bool> {
+    let id = controls::node(ctx, el)?;
+    let state = host_state(ctx);
+    let doc = state.doc.borrow();
+    let dom::NodeData::Element(e) = &doc.get(id).data else {
+        return Ok(false);
+    };
+    let ty = input::kind(e);
+    let barred = match e.tag.as_str() {
+        "input" => {
+            matches!(ty.as_str(), "hidden" | "button" | "reset") || e.attrs.contains_key("readonly")
+        }
+        "button" => matches!(ty.as_str(), "button" | "reset"),
+        "textarea" => e.attrs.contains_key("readonly"),
+        "select" => false,
+        _ => true,
+    };
+    if barred || doc.control_disabled(id) || clear::disabled_by_fieldset(&doc, id) {
+        return Ok(false);
+    }
+    let mut parent = doc.get(id).parent;
+    while let Some(p) = parent {
+        if matches!(&doc.get(p).data,dom::NodeData::Element(e) if e.tag=="datalist") {
+            return Ok(false);
+        }
+        parent = doc.get(p).parent;
+    }
+    Ok(true)
+}
+
+fn pattern_mismatch(ctx: &mut Ctx, el: &Value, values: &[&str]) -> Js<bool> {
+    let Value::Str(pattern) = attr(ctx, el, "pattern")? else {
+        return Ok(false);
+    };
+    let ctor = global(ctx, "RegExp")?;
+    let flags = Value::str("v");
+    // Check the supplied expression before grouping to prevent unmatched
+    // parentheses from closing the whole-value anchor group.
+    if ctx
+        .construct_value(ctor.clone(), &[Value::str(pattern.clone()), flags.clone()])
+        .is_err()
+    {
+        return Ok(false);
+    }
+    let re = ctx.construct_value(ctor, &[Value::str(format!("^(?:{pattern})$")), flags])?;
+    for value in values {
+        if !invoke(ctx, &re, "test", &[Value::str(*value)])?.boolean_value(ctx) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b))
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn flags(ctx: &mut Ctx, el: &Value) -> Js<Flags> {
+    let mut result = Flags {
+        custom_error: flag(ctx, el, "__customValidity")?,
+        ..Flags::default()
+    };
+    let required = has(ctx, el, "required");
+    let tag = tag(ctx, el);
+    match tag.as_str() {
+        "select" | "textarea" => {
+            result.value_missing = required && field(ctx, el, "value")?.is_empty();
+            return Ok(result);
+        }
+        "input" => {}
+        _ => return Ok(result),
+    }
+    let kind = control_type(ctx, el, "text");
+    let value = field(ctx, el, "value")?;
+    result.value_missing = match kind.as_str() {
+        "hidden" | "button" | "submit" | "reset" | "image" | "color" | "range" => false,
+        "checkbox" | "radio" => required && !flag(ctx, el, "checked")?,
+        "file" => {
+            required && {
+                let files = ctx.member_get(el, "files")?;
+                !flag(ctx, &files, "length")?
+            }
+        }
+        _ => required && value.is_empty(),
+    };
+    if value.is_empty() {
+        return Ok(result);
+    }
+    if matches!(
+        kind.as_str(),
+        "text" | "search" | "url" | "tel" | "email" | "password"
+    ) {
+        let values: Vec<_> = if kind == "email" && has(ctx, el, "multiple") {
+            value.split(',').collect()
+        } else {
+            vec![value.as_ref()]
+        };
+        result.pattern_mismatch = pattern_mismatch(ctx, el, &values)?;
+        result.type_mismatch = match kind.as_str() {
+            "url" => wurl::Url::parse(&value).is_err(),
+            "email" => values.iter().any(|v| !email(v)),
+            _ => false,
+        };
+    } else {
+        let id = controls::node(ctx, el)?;
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        if let dom::NodeData::Element(e) = &doc.get(id).data {
+            let bounds = input::constraints::evaluate(e, &kind, &value);
+            result.range_underflow = bounds.underflow;
+            result.range_overflow = bounds.overflow;
+            result.step_mismatch = bounds.step_mismatch;
+        }
+    }
+    Ok(result)
+}
+
+fn check(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
+    if op == "setCustomValidity" {
+        let message = ctx.coerce_string(arg(args, 0))?;
+        hidden(ctx, &el, "__customValidity", Value::str(message))?;
+        return Ok(Undefined);
+    }
+    let mut failures = Vec::new();
+    if tag(ctx, &el) == "form" {
+        let root = invoke(ctx, &el, "getRootNode", &[])?;
+        let controls = invoke(
+            ctx,
+            &root,
+            "querySelectorAll",
+            &[Value::str("input,button,select,textarea")],
+        )?;
+        for control in items(ctx, &controls)? {
+            let owner = forms::owner(ctx, &control)?;
+            if ctx.values_strict_equal(&owner, &el)
+                && candidate(ctx, &control)?
+                && !flags(ctx, &control)?.valid()
+            {
+                failures.push(control)
+            }
+        }
+    } else if candidate(ctx, &el)? && !flags(ctx, &el)?.valid() {
+        failures.push(el)
+    }
+    let mut focus = None;
+    for control in &failures {
+        let ev = event(ctx, "Event", "invalid", &[("cancelable", Bool(true))])?;
+        let uncanceled = invoke(ctx, control, "dispatchEvent", &[ev])?.boolean_value(ctx);
+        if uncanceled && op == "reportValidity" && focus.is_none() {
+            focus = Some(control)
+        }
+    }
+    if let Some(control) = focus {
+        invoke(ctx, control, "focus", &[])?;
+    }
+    Ok(Bool(failures.is_empty()))
+}
+
+pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
+    for kind in [
+        "HTMLFormElement",
+        "HTMLInputElement",
+        "HTMLTextAreaElement",
+        "HTMLSelectElement",
+        "HTMLButtonElement",
+        "HTMLFieldSetElement",
+        "HTMLOutputElement",
+        "HTMLObjectElement",
+    ] {
+        let proto = prototype(ctx, kind)?;
+        methods(
+            ctx,
+            &proto,
+            &[("checkValidity", 0), ("reportValidity", 0)],
+            check,
+        )?;
+        if kind != "HTMLFormElement" {
+            methods(ctx, &proto, &[("setCustomValidity", 1)], check)?;
+        }
+    }
+    Ok(())
+}
