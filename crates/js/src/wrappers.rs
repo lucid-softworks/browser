@@ -70,6 +70,7 @@ const HTML_INTERFACES: &[&str] = &[
 
 fn html_interface(tag: &str) -> &'static str {
     match tag {
+        "dialog" => "HTMLDialogElement",
         "div" => "HTMLDivElement",
         "span" => "HTMLSpanElement",
         "p" => "HTMLParagraphElement",

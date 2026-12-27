@@ -1063,6 +1063,9 @@ pub(crate) fn prim_remove_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nati
 }
 
 pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: String) {
+    if name == "open" {
+        std::sync::Arc::make_mut(&mut state.doc.borrow_mut().modal_dialogs).shift_remove(&n);
+    }
     if name == "popover" {
         std::sync::Arc::make_mut(&mut state.doc.borrow_mut().open_popovers).shift_remove(&n);
     }

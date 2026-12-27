@@ -6337,6 +6337,40 @@ mod tests {
     }
 
     #[test]
+    fn dialog_request_close_honors_cancel_and_queues_close() {
+        let doc = html::parse(
+            r#"<dialog></dialog><script>
+            const d=document.querySelector('dialog');
+            d.show();
+            d.addEventListener('cancel',e=>{ console.log(e.cancelable,e.bubbles); e.preventDefault(); },{once:true});
+            d.addEventListener('close',()=>console.log('close',d.returnValue));
+            d.requestClose('never');
+            console.log(d.open,d.matches(':modal'),d.returnValue==='');
+            d.requestClose('ok');
+            console.log(d.open,d.returnValue);
+            d.requestClose('ignored');
+            d.showModal();
+            console.log(d.open,d.matches(':modal'));
+            d.open=false;
+            d.open=true;
+            console.log(d.matches(':modal'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true false",
+                "true false true",
+                "false ok",
+                "true true",
+                "false",
+                "close ok"
+            ]
+        );
+    }
+
+    #[test]
     fn popover_target_tracks_tree_and_id_changes() {
         let mut engine = load_rendered(
             "<button type=button popovertarget=panel></button>",
