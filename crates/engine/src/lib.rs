@@ -6563,6 +6563,44 @@ mod tests {
     }
 
     #[test]
+    fn dialog_button_commands_resolve_then_dispatch_before_default_action() {
+        let doc = html::parse(
+            r#"<dialog id=d></dialog><button commandfor=d command=show-modal></button><script>
+            const dialog=document.querySelector("dialog"), button=document.querySelector("button");
+            let received;
+            dialog.addEventListener("command",e=>{
+                received=e;
+                console.log(e instanceof CommandEvent,e.source===button,e.command,e.cancelable,e.isTrusted);
+                e.preventDefault();
+            },{once:true});
+            button.click();
+            dialog.dispatchEvent(received);
+            console.log(dialog.open,dialog.matches(':modal'),received.isTrusted);
+            dialog.addEventListener("command",()=>button.command='request-close',{once:true});
+            button.click();
+            console.log(dialog.open,dialog.matches(':modal'));
+            dialog.addEventListener('cancel',e=>e.preventDefault(),{once:true});
+            button.click();
+            console.log(dialog.open);
+            button.setAttribute('value','result');
+            button.click();
+            console.log(dialog.open,dialog.matches(':modal'),dialog.returnValue);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true show-modal true true",
+                "false false false",
+                "true true",
+                "true",
+                "false false result"
+            ]
+        );
+    }
+
+    #[test]
     fn dialog_request_close_honors_cancel_and_queues_close() {
         let doc = html::parse(
             r#"<dialog></dialog><script>

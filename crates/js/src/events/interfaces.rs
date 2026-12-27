@@ -19,6 +19,11 @@ type Class = (
 const CLASSES: &[Class] = &[
     ("Event", "", &[]),
     ("CustomEvent", "Event", &[("detail", Nil)]),
+    (
+        "CommandEvent",
+        "Event",
+        &[("command", Empty), ("source", Nil)],
+    ),
     ("UIEvent", "Event", &[("view", Nil), ("detail", Zero)]),
     ("FocusEvent", "UIEvent", &[("relatedTarget", Nil)]),
     (
