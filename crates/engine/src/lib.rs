@@ -5365,6 +5365,35 @@ mod tests {
     }
 
     #[test]
+    fn popover_display_follows_showing_state_without_inline_style_changes() {
+        let mut engine = load_rendered("<a popover>link</a>", "popover-display.html", 320, 200);
+        let result = engine.console_eval(
+            r#"(() => {
+            const anchor = document.querySelector('a');
+            const panel = document.createElement('div');
+            panel.setAttribute('popover','hint');
+            document.body.appendChild(panel);
+            const display = p => getComputedStyle(p).display;
+            for (const p of [anchor,panel]) {
+                if (display(p) !== 'none' || p.offsetWidth || p.offsetHeight) return 'visible initially';
+                p.showPopover();
+                if (display(p) === 'none' || !p.matches(':popover-open')) return 'not showing';
+                p.hidePopover();
+                if (display(p) !== 'none' || p.style.display !== '') return 'not hidden';
+                p.showPopover();
+                p.remove();
+                document.body.appendChild(p);
+                if (display(p) !== 'none') return 'still showing';
+                p.removeAttribute('popover');
+                if (display(p) === 'none') return 'still hidden';
+            }
+            return 'ok';
+        })()"#,
+        );
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
     fn script_dom_mutation_is_reflected_in_visible_text() {
         // A script that rewrites an element's text via the real DOM must change what the page
         // renders: the new text appears and the old text is gone.

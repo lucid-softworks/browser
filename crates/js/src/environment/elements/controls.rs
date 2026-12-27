@@ -278,7 +278,7 @@ pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
     Ok(())
 }
 pub(crate) fn attributes(ctx: &mut Ctx, el: &Value, id: dom::NodeId) -> Js<()> {
-    let (handlers, body, popover) = {
+    let (handlers, body) = {
         let host = host_state(ctx);
         let doc = host.doc.borrow();
         let dom::NodeData::Element(e) = &doc.get(id).data else {
@@ -290,11 +290,7 @@ pub(crate) fn attributes(ctx: &mut Ctx, el: &Value, id: dom::NodeId) -> Js<()> {
             .filter(|(k, _)| k.len() > 2 && k.starts_with("on"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect::<Vec<_>>();
-        (
-            handlers,
-            matches!(e.tag.as_str(), "body" | "frameset"),
-            e.attrs.contains_key("popover"),
-        )
+        (handlers, matches!(e.tag.as_str(), "body" | "frameset"))
     };
     for (key, code) in handlers {
         let reflected = global(ctx, "__windowReflectedBodyHandlers")?;
@@ -310,12 +306,6 @@ pub(crate) fn attributes(ctx: &mut Ctx, el: &Value, id: dom::NodeId) -> Js<()> {
                 let _ = ctx.member_set(&target, &key, f);
             }
         }
-    }
-    if popover {
-        let style = ctx.member_get(el, "style")?;
-        let display = ctx.member_get(&style, "display")?;
-        hidden(ctx, el, "__popoverDisplay", display)?;
-        ctx.member_set(&style, "display", Value::str("none"))?;
     }
     Ok(())
 }

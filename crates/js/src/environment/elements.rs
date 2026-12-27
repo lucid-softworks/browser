@@ -95,6 +95,13 @@ pub(super) fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
         _ if matches!(v, Undefined) => !open,
         _ => v.boolean_value(ctx),
     };
+    if show && !flag(ctx, el, "isConnected")? {
+        return Err(exception(
+            ctx,
+            "InvalidStateError",
+            "The popover is not connected.",
+        ));
+    }
     if show != open {
         let (old, new) = if show {
             ("closed", "open")
@@ -106,11 +113,14 @@ pub(super) fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
                 ctx,
                 "Event",
                 if before { "beforetoggle" } else { "toggle" },
-                &[("cancelable", Bool(before))],
+                &[("cancelable", Bool(before && show))],
             )?;
             hidden(ctx, &ev, "oldState", Value::str(old))?;
             hidden(ctx, &ev, "newState", Value::str(new))?;
             if !invoke(ctx, el, "dispatchEvent", &[ev])?.boolean_value(ctx) || !before {
+                break;
+            }
+            if show && (!flag(ctx, el, "isConnected")? || !has(ctx, el, "popover")) {
                 break;
             }
             {
@@ -123,16 +133,6 @@ pub(super) fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
                 }
             }
             state.bump_dom_version();
-            let display = ctx.member_get(el, "__popoverDisplay")?;
-            let display = if !show {
-                Value::str("none")
-            } else if display.boolean_value(ctx) {
-                display
-            } else {
-                Value::str("block")
-            };
-            let style = ctx.member_get(el, "style")?;
-            ctx.member_set(&style, "display", display)?;
         }
     }
     Ok(if op == "togglePopover" {

@@ -678,6 +678,25 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     let _ = (state.cookie_setter)(&url, &v);
 }
 
+/// A removed popover stays closed when its subtree is reinserted.
+fn close_removed_popovers(state: &HostState, child: dom::NodeId) {
+    let mut doc = state.doc.borrow_mut();
+    if doc.open_popovers.is_empty() {
+        return;
+    }
+    let open = doc.open_popovers.clone();
+    for &id in open.iter() {
+        let mut node = Some(id);
+        while let Some(n) = node {
+            if n == child {
+                std::sync::Arc::make_mut(&mut doc.open_popovers).shift_remove(&id);
+                break;
+            }
+            node = doc.get(n).parent;
+        }
+    }
+}
+
 /// `__appendChild(parentId, childId)` — reparent child under parent.
 pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
     let parent = arg_node(scope, &args, 0);
@@ -687,6 +706,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
         if state.doc.borrow().get(child).parent.is_some() {
             environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
+            close_removed_popovers(&state, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
@@ -739,6 +759,7 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
         if state.doc.borrow().get(child).parent.is_some() {
             environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
+            close_removed_popovers(&state, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
@@ -792,6 +813,7 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
         if state.doc.borrow().get(child).parent == Some(parent) {
             environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
+            close_removed_popovers(&state, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
@@ -1088,7 +1110,8 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             // a border box from the cascade so reads like `clientHeight` reflect explicit sizes.
             match node.and_then(|n| {
                 with_cascade_map(&state, |_doc, map| {
-                    map.get(&n).map(|cs| {
+                    // Hidden elements generate no boxes, regardless of padding and borders.
+                    map.get(&n).filter(|cs| !cs.display_none).map(|cs| {
                         let bw = cs.width.unwrap_or(0.0)
                             + cs.padding.left
                             + cs.padding.right
