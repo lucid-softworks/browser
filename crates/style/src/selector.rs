@@ -2092,6 +2092,15 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
         "html { color: {TEXT}; font-size: 16px }
          body { color: {TEXT}; font-size: 16px; margin: 8px }
          script, style, title { display: none }
+         address, article, aside, blockquote, center, div, figure, figcaption, footer, form,
+         h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, nav, p, plaintext,
+         pre, search, section, summary, xmp, table, caption, colgroup, col, thead, tbody, tfoot,
+         tr, td, th, dir, dd, dl, dt, menu, ol, ul, li, bdi, output,
+         [dir=ltr i], [dir=rtl i], [dir=auto i] { unicode-bidi: isolate }
+         bdo, bdo[dir] { unicode-bidi: isolate-override }
+         pre[dir=auto i], textarea[dir=auto i],
+         input[type=search i][dir=auto i], input[type=tel i][dir=auto i],
+         input[type=url i][dir=auto i], input[type=email i][dir=auto i] { unicode-bidi: plaintext }
          h1 { font-size: 2em; font-weight: bold; display: block; margin: 0.67em 0 }
          h2 { font-size: 1.5em; font-weight: bold; display: block; margin: 0.83em 0 }
          h3 { font-size: 1.17em; font-weight: bold; display: block; margin: 1em 0 }

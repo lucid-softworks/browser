@@ -4456,6 +4456,36 @@ mod tests {
     }
 
     #[test]
+    fn unicode_bidi_defaults_track_direction_and_author_overrides() {
+        let mut e = load_rendered(
+            r#"<div><a id="link"><span id="child"></span></a></div>
+          <bdo dir="rtl"></bdo><input type="tel" dir="auto"><pre dir="AUTO"></pre>"#,
+            "unicode-bidi.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const style = el => getComputedStyle(el).unicodeBidi;
+            const linkEl = document.getElementById("link");
+            const values = [style(linkEl), style(linkEl.parentNode)];
+            linkEl.dir = "LtR";
+            values.push(style(linkEl), style(linkEl.firstChild));
+            linkEl.removeAttribute("dir");
+            values.push(style(linkEl));
+            linkEl.setAttribute("dir", "rtl");
+            linkEl.style.unicodeBidi = "embed";
+            values.push(style(linkEl),style(document.querySelector("bdo")),
+                style(document.querySelector("input")),style(document.querySelector("pre")));
+            values.join('|')
+        "#
+            ),
+            "normal|isolate|isolate|normal|normal|embed|isolate-override|plaintext|plaintext"
+        );
+    }
+
+    #[test]
     fn attribute_selectors_keep_comments_and_case_flags_at_token_boundaries() {
         let doc = html::parse(
             r#"<!doctype html><style></style><div foo="BAR" data-comment="/*ok*/"></div>

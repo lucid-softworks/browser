@@ -2209,6 +2209,16 @@ pub(crate) fn apply_declaration(
             "rtl" => style.direction = Direction::Rtl,
             _ => {}
         },
+        "unicode-bidi" => {
+            let value = match val.trim().to_ascii_lowercase().as_str() {
+                "inherit" => parent.get_property(prop),
+                "initial" | "unset" => "normal".to_string(),
+                keyword @ ("normal" | "embed" | "isolate" | "bidi-override"
+                | "isolate-override" | "plaintext") => keyword.to_string(),
+                _ => return,
+            };
+            style.extra_properties.insert(prop.to_string(), value);
+        }
         "writing-mode" => match val.trim().to_ascii_lowercase().as_str() {
             "horizontal-tb" | "lr" | "lr-tb" | "rl" => {
                 style.writing_mode = WritingMode::HorizontalTb
