@@ -9,6 +9,27 @@ pub(super) fn longhands(name: &str) -> &'static [&'static str] {
         shorthand(name)
     }
 }
+pub(super) fn corner_shape(token: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    match lower.as_str() {
+        "round" | "scoop" | "bevel" | "notch" | "squircle" | "square" => Some(lower),
+        _ => {
+            let inner = lower
+                .strip_prefix("superellipse(")?
+                .strip_suffix(')')?
+                .trim();
+            let exponent = match inner {
+                "infinity" | "-infinity" => inner.to_owned(),
+                _ => number(inner)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.to_string())
+                    .or_else(|| calc::fold(inner))?,
+            };
+            Some(format!("superellipse({exponent})"))
+        }
+    }
+}
+
 fn four(v: &str) -> Option<[&str; 4]> {
     Some(match words(v).as_slice() {
         [a] => [*a; 4],
@@ -270,22 +291,26 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
         },
         _ => return None,
     };
+    if name.starts_with("corner-") {
+        return parts.into_iter().map(corner_shape).collect();
+    }
     Some(parts.into_iter().map(str::to_owned).collect())
 }
 fn pair(name: &str) -> bool {
-    matches!(
-        name,
-        "contain-intrinsic-size"
-            | "overflow"
-            | "overscroll-behavior"
-            | "gap"
-            | "margin-inline"
-            | "margin-block"
-            | "padding-inline"
-            | "padding-block"
-            | "inset-inline"
-            | "inset-block"
-    )
+    name.starts_with("corner-") && shorthand(name).len() == 2
+        || matches!(
+            name,
+            "contain-intrinsic-size"
+                | "overflow"
+                | "overscroll-behavior"
+                | "gap"
+                | "margin-inline"
+                | "margin-block"
+                | "padding-inline"
+                | "padding-block"
+                | "inset-inline"
+                | "inset-block"
+        )
 }
 fn omit(v: &[&str], defaults: &[&str], fallback: &str) -> String {
     let parts: Vec<_> = v

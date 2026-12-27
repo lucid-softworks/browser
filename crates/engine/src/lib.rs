@@ -7434,6 +7434,36 @@ mod tests {
     }
 
     #[test]
+    fn corner_shapes_expand_and_recombine_physical_and_logical_edges() {
+        let doc = html::parse(
+            r#"<body><script>
+        const s=document.body.style;
+        s.cornerTopLeftShape='round';
+        console.log(s.cornerTopLeftShape);
+        s.cornerShape='bevel superellipse(.5) bevel superellipse(.5)';
+        console.log(s.cornerShape,s.cornerTopRightShape,s.cornerBottomLeftShape);
+        s.cornerBottomShape='square notch';
+        console.log(s.cornerShape);
+        s.cornerInlineEndShape='scoop superellipse(calc(1 + 1))';
+        console.log(s.cornerStartEndShape,s.cornerEndEndShape);
+        s.cornerShape='superellipse(4px)';
+        console.log(s.cornerShape,CSS.supports("corner-shape","auto"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "round",
+                "bevel superellipse(0.5) superellipse(0.5) superellipse(0.5)",
+                "bevel superellipse(0.5) notch square",
+                "scoop superellipse(calc(2))",
+                "bevel superellipse(0.5) notch square false"
+            ]
+        );
+    }
+
+    #[test]
     fn normal_line_height_uses_font_metrics() {
         use layout::TextMeasurer;
         let font = SystemFont::from_bytes(
