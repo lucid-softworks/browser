@@ -30,7 +30,19 @@ pub(crate) fn scoped(ctx: &mut Ctx, root: NodeId, ids: Vec<NodeId>) -> Js<Vec<No
     Ok(out)
 }
 fn select(ctx: &mut Ctx, id: NodeId, selector: &str, all: bool) -> Js {
-    let ids = query_within(&host_state(ctx).doc.borrow(), id, selector);
+    let ids = {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        let url = state.page_url.borrow();
+        let target = url
+            .split_once('#')
+            .filter(|(_, fragment)| !fragment.is_empty() && selector.contains(':'))
+            .and_then(|(_, fragment)| {
+                find_by_id(&doc, doc.root(), &primitives::percent_decode_str(fragment))
+            });
+        style::query_descendants(&doc, id, selector, target)
+    }
+    .ok_or_else(|| environment::exception(ctx, "SyntaxError", "Invalid selector"))?;
     let ids = scoped(ctx, id, ids)?;
     if !all {
         return if let Some(n) = ids.first() {
@@ -127,7 +139,7 @@ pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()
                                 == kind
                         })
                         .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
-                    if args.is_empty() {
+                    if !op.starts_with("query") && args.is_empty() {
                         return Err(ctx.make_error("TypeError", "Missing required argument"));
                     }
                     if kind == 11 {
@@ -136,7 +148,10 @@ pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()
                     }
                 }
                 if op.starts_with("query") {
-                    let selector = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
+                    let arg = args
+                        .first()
+                        .ok_or_else(|| ctx.make_error("TypeError", "A selector is required"))?;
+                    let selector = ctx.coerce_string(arg)?;
                     select(
                         ctx,
                         id,

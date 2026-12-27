@@ -171,10 +171,13 @@ pub(crate) enum Pseudo {
     Not(Vec<ComplexSelector>),
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
-    /// Recognized-but-never-matches (`:visited`, `:target`, `:default`, `:placeholder-shown`,
+    /// Recognized-but-never-matches (`:default`, `:placeholder-shown`,
     /// etc.) — best-effort: parses cleanly so the rest of the selector still works, but the
     /// element never matches it.
     NeverMatch,
+    /// Unrecognized syntax is an error in unforgiving DOM selector lists.
+    Unknown,
+    Target(Option<dom::NodeId>),
 }
 
 /// An `An+B` argument for `:nth-*`.
@@ -647,6 +650,12 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
             '.' | '#' => {
                 let is_id = chars[i] == '#';
                 i += 1;
+                if chars.get(i).is_some_and(char::is_ascii_digit)
+                    || (chars.get(i) == Some(&'-')
+                        && chars.get(i + 1).is_none_or(char::is_ascii_digit))
+                {
+                    return None;
+                }
                 let mut name = String::new();
                 while i < n && is_name_char(chars[i]) {
                     if chars[i] == '\\' {
@@ -685,9 +694,7 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     }
                     j += 1;
                 }
-                if j >= n {
-                    return None; // unterminated
-                }
+                // CSS consumes an open attribute block through EOF.
                 let inner: String = chars[start..j].iter().collect();
                 let attr = parse_attr(&inner)?;
                 compound.attrs.push(attr);
@@ -731,11 +738,9 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                         }
                         k += 1;
                     }
-                    if k >= n {
-                        return None;
-                    }
+                    // An open function block is implicitly closed at EOF.
                     let a: String = chars[astart..k].iter().collect();
-                    after_pe = k + 1;
+                    after_pe = (k + 1).min(n);
                     Some(a)
                 } else {
                     None
@@ -751,6 +756,14 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                     None
                 } else {
                     match pe_name_l.as_str() {
+                        "slotted" if double_colon => {
+                            let arg = pe_arg.as_deref()?.trim();
+                            let (_, _, pseudo) = parse_compound(arg)?;
+                            if arg.is_empty() || pseudo.is_some() {
+                                return None;
+                            }
+                            Some(PseudoElement::Other(format!("slotted({arg})")))
+                        }
                         "before" if pe_arg.is_none() => Some(PseudoElement::Before),
                         "after" if pe_arg.is_none() => Some(PseudoElement::After),
                         _ => pseudo_element_key(&pe_name_l, pe_arg.as_deref())
@@ -1105,7 +1118,25 @@ pub(crate) fn parse_attr(inner: &str) -> Option<AttrSel> {
         if let Some(pos) = body.find(tok) {
             let name = body[..pos].trim().to_string();
             let raw_val = body[pos + tok.len()..].trim();
-            let value = unquote(raw_val);
+            let mut value = unquote(raw_val);
+            if raw_val == value {
+                if raw_val.is_empty() {
+                    return None;
+                }
+                value = decode_css_ident(raw_val)?;
+            } else if value.contains('\\') {
+                let chars: Vec<_> = value.chars().collect();
+                let mut i = 0;
+                value.clear();
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        value.push(consume_escape(&chars, &mut i)?);
+                    } else {
+                        value.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
             if name.is_empty() {
                 return None;
             }
@@ -1169,8 +1200,10 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         "focus-visible" => Pseudo::FocusVisible,
         "popover-open" => Pseudo::PopoverOpen,
         // Best-effort never-match (parse cleanly, never match).
-        "target" | "default" | "placeholder-shown" | "read-only" | "read-write" | "in-range"
-        | "out-of-range" | "valid" | "invalid" | "indeterminate" | "autofill" => Pseudo::NeverMatch,
+        "target" => Pseudo::Target(None),
+        "scope" | "defined" | "dir" | "host" | "host-context" | "default" | "placeholder-shown"
+        | "read-only" | "read-write" | "in-range" | "out-of-range" | "valid" | "invalid"
+        | "indeterminate" | "autofill" => Pseudo::NeverMatch,
         "lang" => {
             let a = arg?.trim().trim_matches(|c| c == '"' || c == '\'').trim();
             if a.is_empty() {
@@ -1221,7 +1254,7 @@ pub(crate) fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(Pseudo, Spe
         }
         // Unknown pseudo-class: best-effort never-match (don't drop the rule — the rest of the
         // compound may still be useful, but this element won't match it).
-        _ => Pseudo::NeverMatch,
+        _ => Pseudo::Unknown,
     };
     Some((p, class_spec))
 }
@@ -1400,6 +1433,65 @@ pub(crate) fn prev_element_siblings(doc: &dom::Document, id: dom::NodeId) -> Vec
         .copied()
         .filter(|&c| el_of(doc, c).is_some())
         .collect()
+}
+
+/// ParentNode has no namespace resolver. Reject undeclared prefixes and
+/// unknown pseudos even inside nested selectors, before visiting any node.
+fn prepare_query(selector: &mut ComplexSelector, target: Option<dom::NodeId>) -> bool {
+    for (_, c) in &mut selector.parts {
+        if matches!(c.type_ns, NsConstraint::Prefixed(_))
+            || c.attrs.iter().any(|a| !is_ident(&a.name))
+        {
+            return false;
+        }
+        for pseudo in &mut c.pseudos {
+            match pseudo {
+                Pseudo::Unknown => return false,
+                Pseudo::Target(node) => *node = target,
+                // DOM queries must never reveal a link's visited state.
+                Pseudo::Visited => *pseudo = Pseudo::NeverMatch,
+                Pseudo::Not(args) | Pseudo::Has(args) => {
+                    if !args.iter_mut().all(|arg| prepare_query(arg, target)) {
+                        return false;
+                    }
+                }
+                Pseudo::Is(args) | Pseudo::Where(args) => {
+                    args.retain_mut(|arg| prepare_query(arg, target))
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Parse the whole (unforgiving) selector list once. An invalid selector is
+/// distinct from an empty snapshot, including when the root has no children.
+pub fn query_descendants(
+    doc: &dom::Document,
+    root: dom::NodeId,
+    selectors: &str,
+    target: Option<dom::NodeId>,
+) -> Option<Vec<dom::NodeId>> {
+    let mut groups = Vec::new();
+    for group in split_selector_list(selectors) {
+        let mut selector = parse_complex(&group)?;
+        if !prepare_query(&mut selector, target) {
+            return None;
+        }
+        if selector.pseudo_element.is_none() {
+            groups.push(selector);
+        }
+    }
+    let mut result = Vec::new();
+    let mut work: Vec<_> = doc.get(root).children.iter().rev().copied().collect();
+    while let Some(id) = work.pop() {
+        if groups.iter().any(|g| complex_matches(doc, id, g)) {
+            result.push(id);
+        }
+        work.extend(doc.get(id).children.iter().rev().copied());
+    }
+    Some(result)
 }
 
 /// Match Element.matches() against the receiver, even outside the document tree.
@@ -1810,7 +1902,8 @@ fn pseudo_matches(
         Pseudo::Is(list) | Pseudo::Where(list) => {
             list.iter().any(|s| match_selector(doc, id, s, cache))
         }
-        Pseudo::NeverMatch => false,
+        Pseudo::Target(node) => *node == Some(id),
+        Pseudo::NeverMatch | Pseudo::Unknown => false,
     }
 }
 
