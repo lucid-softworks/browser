@@ -4371,6 +4371,36 @@ mod tests {
     }
 
     #[test]
+    fn image_current_src_tracks_valid_candidates_and_resolves_the_document_base() {
+        let doc = html::parse(
+            r#"<base href="/assets/"><img srcset=""><script>
+                const img = document.querySelector('img');
+                console.log(img.currentSrc === "");
+                img.srcset = "bad 1w 2x, other 1h";
+                console.log(img.currentSrc === "");
+                img.srcset = "bad 0w, hero.png 1x";
+                console.log(img.currentSrc);
+                img.srcset = "data:,a 1w 1h";
+                console.log(img.currentSrc);
+                img.src = "default.png";
+                img.removeAttribute('srcset');
+                console.log(img.currentSrc);
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/page/index.html");
+        assert_eq!(
+            console,
+            [
+                "true",
+                "true",
+                "https://example.org/assets/hero.png",
+                "data:,a",
+                "https://example.org/assets/default.png"
+            ]
+        );
+    }
+
+    #[test]
     fn repeated_external_images_share_a_decode_and_one_fetch_slot() {
         let dir = std::env::temp_dir().join(format!("browser-share-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
