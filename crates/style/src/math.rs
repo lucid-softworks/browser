@@ -218,6 +218,26 @@ impl Parser<'_> {
             };
             if name == "sqrt" {
                 Scalar(x.sqrt())
+            } else if name == "exp" {
+                Scalar(x.exp())
+            } else if name == "log" {
+                if let Some(rest) = self.rest.trim_start().strip_prefix(',') {
+                    self.rest = rest;
+                    let Scalar(base) = self.expr(0, depth)? else {
+                        return None;
+                    };
+                    // A zero or unit base is invalid. The logarithm of one
+                    // is positive zero even when the base is less than one.
+                    Scalar(if base <= 0. || base == 1. || base.is_nan() {
+                        f64::NAN
+                    } else if x == 1. {
+                        0.
+                    } else {
+                        x.log(base)
+                    })
+                } else {
+                    Scalar(x.ln())
+                }
             } else {
                 self.rest = self.rest.trim_start().strip_prefix(',')?;
                 let Scalar(y) = self.expr(0, depth)? else {
@@ -298,7 +318,7 @@ impl Parser<'_> {
             })
         } else if let Some((name, inner)) = s
             .split_once('(')
-            .filter(|(name, _)| matches!(*name, "pow" | "sqrt" | "hypot"))
+            .filter(|(name, _)| matches!(*name, "pow" | "sqrt" | "hypot" | "exp" | "log"))
         {
             self.rest = inner;
             self.exponential(name, depth + 1)?
@@ -609,7 +629,11 @@ pub fn has_sign(v: &str) -> bool {
     v.contains("abs(") || v.contains("sign(")
 }
 pub fn has_exponential(v: &str) -> bool {
-    v.contains("pow(") || v.contains("sqrt(") || v.contains("hypot(")
+    v.contains("pow(")
+        || v.contains("sqrt(")
+        || v.contains("hypot(")
+        || v.contains("exp(")
+        || v.contains("log(")
 }
 pub fn has_step_or_sign(v: &str) -> bool {
     has_exponential(v)

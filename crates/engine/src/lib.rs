@@ -686,6 +686,29 @@ mod tests {
     }
 
     #[test]
+    fn exponential_math_checks_dimensions_and_logarithm_bases() {
+        let mut e = load_rendered(
+            "<main><i></i>text<div></div></main>",
+            "exp-log.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const el=document.querySelector('div');
+            return ['log(1)','log(8,2)','log(e)','exp(0)','exp(1px)','log(3,1)',
+                    'calc(log(exp(sibling-index())))','calc(1 / log(1,0.5))'].map(value=>{
+                el.style.scale=value;
+                return getComputedStyle(el).scale;
+            }).map(v=>+v>1e30?'large':v).join('|');
+        })()"#
+            ),
+            "0|3|1|1|1|0|2|large"
+        );
+    }
+
+    #[test]
     fn stepped_math_resolves_dimensions_and_negative_operands() {
         let mut e=load_rendered("<main style='width:75px'><div style='margin-left:round(23px,10px);scale:mod(-18,5);z-index:round(-1.5)'></div></main>", "stepped.html", 320,200);
         assert_eq!(
