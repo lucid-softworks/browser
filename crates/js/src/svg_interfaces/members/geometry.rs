@@ -224,6 +224,22 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     if !matches!(data, Undefined) {
                         let n = ctx.coerce_number(&args[0])?;
                         ctx.member_set(&data, &i.to_string(), Num(n))?;
+                        if kind == "SVGPoint" {
+                            values::items::commit(ctx, &this, None)?;
+                        } else if kind == "SVGMatrix" {
+                            let transform = ctx.member_get(&this, "__transform")?;
+                            if transform.as_obj().is_some() {
+                                let m = matrix::Matrix::read(ctx, &this)?;
+                                matrix::update(ctx, &transform, m, 1, 0.)?;
+                                let params =
+                                    m.0.iter().map(f64::to_string).collect::<Vec<_>>().join(" ");
+                                values::items::commit(
+                                    ctx,
+                                    &transform,
+                                    Some(format!("matrix({params})")),
+                                )?;
+                            }
+                        }
                     }
                     Ok(Undefined)
                 })),

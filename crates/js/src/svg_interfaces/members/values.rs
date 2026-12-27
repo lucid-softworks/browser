@@ -2,6 +2,7 @@
 //! attribute and sample the document clock each time a live value is read.
 use super::*;
 use matrix::Matrix;
+pub(crate) mod items;
 
 fn object(ctx: &mut Ctx, class: &str) -> Js {
     let p = proto(ctx, class)?;
@@ -344,29 +345,64 @@ fn set(ctx: &mut Ctx, obj: &Value, field: &str, args: &[Value], is_angle: bool) 
     };
     wrappers::hidden(ctx, obj, "__unit", Num(unit as f64))?;
     wrappers::hidden(ctx, obj, "__v", Num(n))?;
+    items::commit(ctx, obj, None)?;
     Ok(Undefined)
 }
 
 pub(super) fn transforms(raw: &str) -> Vec<(String, Vec<f64>)> {
-    raw.split(')')
-        .filter_map(|s| {
-            let (name, values) = s.split_once('(')?;
-            let name = name.trim_matches(|c: char| c.is_whitespace() || c == ',');
-            matches!(
-                name,
-                "matrix" | "translate" | "scale" | "rotate" | "skewX" | "skewY"
-            )
-            .then(|| (name.to_ascii_lowercase(), animation::vector(values)))
-        })
-        .collect()
+    // A malformed suffix invalidates the complete transform list, including
+    // previously parsed functions. Do not update held items until parsing ends.
+    let mut out = vec![];
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let Some((name, tail)) = rest.split_once('(') else {
+            return vec![];
+        };
+        let Some((body, tail)) = tail.split_once(')') else {
+            return vec![];
+        };
+        let name = name.trim_end();
+        if body.split(',').any(|part| part.trim().is_empty()) {
+            return vec![];
+        }
+        let Some(values) = body
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(number_token)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return vec![];
+        };
+        if !matches!(
+            (name, values.len()),
+            ("matrix", 6)
+                | ("translate" | "scale", 1 | 2)
+                | ("rotate", 1 | 3)
+                | ("skewX" | "skewY", 1)
+        ) {
+            return vec![];
+        }
+        out.push((name.to_ascii_lowercase(), values));
+        rest = tail.trim_start();
+        if let Some(tail) = rest.strip_prefix(',') {
+            rest = tail.trim_start();
+            if rest.is_empty() {
+                return vec![];
+            }
+        }
+    }
+    out
 }
 fn list(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js {
     let source = Source::read(ctx, &obj)?;
     let mut strings = Vec::new();
     let mut transforms_list = Vec::new();
     let mut numbers = Vec::new();
-    let len = match class {
-        "SVGStringList" => {
+    let base = (!source.animated && class != "SVGStringList" && matches!(op, "getItem" | "length"))
+        .then(|| items::Values::parse(&source.name, &source.raw));
+    let len = match (&base, class) {
+        (Some(values), _) => values.len(),
+        (_, "SVGStringList") => {
             strings = source
                 .raw
                 .split(|c: char| c.is_whitespace() || c == ',')
@@ -375,7 +411,7 @@ fn list(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js 
                 .collect();
             strings.len()
         }
-        "SVGTransformList" => {
+        (_, "SVGTransformList") => {
             transforms_list = transforms(&source.raw);
             if source.animated {
                 let mut extra = vec![];
@@ -460,11 +496,16 @@ fn list(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js 
         write(ctx, &source.el, &source.name, Value::str(strings.join(" ")))?;
         return Ok(result);
     }
-    if op == "clear" && class == "SVGPointList" {
+    if op == "clear" && !source.animated {
         write(ctx, &source.el, &source.name, Value::str(""))?;
+        items::changed(ctx, &source.el, &source.name)?;
+        return Ok(Undefined);
     }
     if !matches!(op, "getItem" | "removeItem") {
         return Ok(arg.clone());
+    }
+    if let Some(values) = base {
+        return items::get(ctx, &obj, &source.name, &values, i);
     }
     match class {
         "SVGPointList" => geometry::make(ctx, "SVGPoint", &numbers[i * 2..i * 2 + 2]),
@@ -545,6 +586,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     slot,
                     Num(if key == "value" { n } else { n.trunc() }),
                 )?;
+                if key == "value" {
+                    items::commit(ctx, &obj, None)?;
+                }
                 Ok(Undefined)
             })),
         );

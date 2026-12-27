@@ -7374,6 +7374,39 @@ mod tests {
     }
 
     #[test]
+    fn svg_list_items_follow_attributes_until_detached() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const el=n=>document.createElementNS('http://www.w3.org/2000/svg',n);
+            const t=el("text"), group=el("g"), pts=el("polyline");
+            t.setAttribute("rotate","10 20"); const list=t.rotate.baseVal;
+            const first=list.getItem(0), second=list.getItem(1);
+            t.setAttribute("rotate","40 50"); const log=[first===list.getItem(0),first.value];
+            t.setAttribute("rotate","60"); t.setAttribute("rotate","5 6");
+            first.value=7; second.value=99;
+            log.push(t.getAttribute("rotate"),second===list.getItem(1),second.value);
+            pts.setAttribute("points","0,1 2,3"); const p=pts.points.getItem(1);
+            pts.setAttributeNS(null,"points","4,5 6,7"); p.x=9;
+            log.push(p.y,pts.getAttribute("points"));
+            group.setAttribute("transform","translate(3 4)");
+            const transform=group.transform.baseVal.getItem(0),matrix=transform.matrix;
+            group.setAttribute("transform","scale(5)");
+            log.push(transform.matrix===matrix,matrix.a);
+            matrix.e=8; log.push(group.getAttribute("transform"));
+            group.setAttribute("transform","scale(2),");
+            log.push(group.transform.baseVal.length,matrix.a);
+            log.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|40|7 6|false|99|7|4 5 9 7|true|5|matrix(5 0 0 5 8 0)|0|5"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn svg_lengths_and_lists_retain_their_sources() {
         let out = env_eval(
             "https://example.test/",
