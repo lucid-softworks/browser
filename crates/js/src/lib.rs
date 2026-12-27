@@ -3763,6 +3763,100 @@ mod tests {
     }
 
     #[test]
+    fn canvas_round_rect_keeps_a_closed_outline_and_a_separate_current_point() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(100,50).getContext('2d');
+            c.translate(2,3);
+            c.moveTo(3,4);
+            c.roundRect(10,20,100,50,[new DOMPoint(40,20),0,{x:10,y:5},0]);
+            c.fill();
+            c.lineTo(11,21);
+            c.stroke();
+            const [old,outline,tail]=c.__list[1].polylines;
+            const p=new Path2D();
+            p.roundRect(100,50,-100,-50,40);
+            p.lineTo(99,49);
+            c.stroke(p);
+            const [flipped,end]=c.__list[2].polylines;
+            [old,outline.slice(0,4),outline.slice(-2),tail,flipped.slice(0,2),end].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("5,7|52,23,112,23|52,23|12,23,13,24|77,53|102,53,101,52"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn canvas_round_rect_invalid_radii_do_not_change_the_path() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(100,50).getContext('2d');
+            c.moveTo(1,2);
+            const errors=[];
+            for(const r of [[],[1,2,3,4,5],-1,{x:1,y:-2},[new DOMPoint(-2,3)],0n,{x:0n}]){
+                try{c.roundRect(0,0,100,50,r)}catch(e){errors.push(e.name)}
+            }
+            c.roundRect(Infinity,0,10,10,1);
+            c.roundRect(0,0,10,10,[NaN]);
+            c.roundRect(0,0,10,10,[{get x(){c.lineTo(3,4);return -Infinity}}]);
+            c.lineTo(5,6);c.stroke();
+            errors.join(',')+'|'+JSON.stringify(c.__list[0].polylines)
+        "#,
+        );
+        assert_eq!(out.value.as_deref(),Some("RangeError,RangeError,RangeError,RangeError,RangeError,TypeError,TypeError|[[1,2,3,4,5,6]]"),"{out:?}");
+    }
+
+    #[test]
+    fn canvas_round_rect_rasterizes_corners_and_the_following_round_cap() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(100,50).getContext('2d');
+            const pixel=(x,y)=>c.getImageData(x,y,1,1).data.join(',');
+            c.fillStyle='#f00';c.fillRect(0,0,100,50);
+            c.fillStyle='#0f0';c.roundRect(0,0,100,50,[{x:40,y:20},0]);c.fill();
+            const result=[pixel(1,1),pixel(98,1),pixel(98,48),pixel(1,48)];
+            c.beginPath();c.strokeStyle='#0f0';c.lineWidth=450;
+            c.save();c.lineCap='round';c.roundRect(150,150,2000,2000,0);
+            c.lineTo(160,160);c.stroke();c.restore();
+            result.push(pixel(1,1),pixel(98,48),c.lineCap);
+            result.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("255,0,0,255|0,255,0,255|255,0,0,255|0,255,0,255|0,255,0,255|0,255,0,255|butt"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn canvas_round_rect_closing_join_and_degenerate_edges() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const c=new OffscreenCanvas(100,50).getContext('2d');
+            c.lineWidth=200;c.strokeStyle='#0f0';c.roundRect(100,50,100,100);c.stroke();
+            const pixel=()=>c.getImageData(50,25,1,1).data.join(',');
+            const result=[pixel()];
+            c.beginPath();c.strokeStyle='#f00';
+            c.roundRect(50,25,0,0);c.roundRect(100,25,1000,0);c.stroke();
+            result.push(pixel());result.join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("0,255,0,255|0,255,0,255"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn canvas_line_dash_accessors() {
         let (mut doc, body) = doc_with_body("");
         doc.append_element(body, "canvas");

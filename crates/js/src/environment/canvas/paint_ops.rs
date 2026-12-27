@@ -128,6 +128,12 @@ fn emit(
                 )?;
                 if op == "stroke" {
                     ctx.member_set(&cmd, "width", Num(s.width * scale))?;
+                    if s.cap == "round" {
+                        ctx.member_set(&cmd, "lineCap", Value::str("round"))?;
+                    }
+                    if s.join == "miter" {
+                        ctx.member_set(&cmd, "miterLimit", Num(s.miter_limit))?;
+                    }
                     if !s.dash.is_empty() {
                         let dash = array(ctx, s.dash.iter().map(|n| n * scale));
                         ctx.member_set(&cmd, "dash", dash)?;
@@ -324,7 +330,7 @@ pub(super) fn run(ctx: &mut Ctx, obj: &Value, data: &Shared, op: &str, args: &[V
     match op {
         "stroke" | "fill" => {
             let lines = path2d::transformed(ctx, arg(args, 0), s.m)
-                .unwrap_or_else(|| data.borrow_mut().path.snapshot());
+                .unwrap_or_else(|| data.borrow().path.lines());
             if lines.is_empty() {
                 return Ok(Undefined);
             }

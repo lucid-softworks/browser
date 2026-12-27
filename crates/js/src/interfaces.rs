@@ -95,6 +95,24 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     for &name in DOM_INTERFACES {
         classes.install(ctx, name, None, false)?;
     }
+    // Canvas roundRect accepts DOMPoint instances as elliptical radii.
+    let point = environment::constructor(ctx, "DOMPoint", 0, |ctx, obj, args| {
+        for (i, key) in ["x", "y", "z", "w"].iter().enumerate() {
+            let n = match args.get(i) {
+                None | Some(Value::Undefined) => {
+                    if i == 3 {
+                        1.
+                    } else {
+                        0.
+                    }
+                }
+                Some(v) => ctx.coerce_number(v)?,
+            };
+            ctx.member_set(obj, key, Value::Num(n))?;
+        }
+        Ok(Value::Undefined)
+    })?;
+    ctx.member_set(global, "DOMPoint", point)?;
     svg_interfaces::install(ctx)?;
     reflection::tokens::install(ctx)?;
     traversal::install(ctx)?;
