@@ -2943,6 +2943,38 @@ mod tests {
     }
 
     #[test]
+    fn editable_script_commands_toggle_exclusive_typing_and_selection_styles() {
+        let doc = html::parse(
+            r#"<body><div contenteditable>abcd</div><script>
+        const host=document.querySelector('div'), sel=getSelection();
+        const exec=name=>document.execCommand(name);
+        sel.collapse(host.firstChild,2);
+        console.log(exec('superscript'),document.queryCommandState('superscript'),host.innerHTML);
+        console.log(exec('subscript'),document.queryCommandState('superscript'),document.queryCommandState('subscript'));
+        document.execCommand('insertText',false,'x');
+        console.log(host.innerHTML,sel.isCollapsed);
+        sel.setBaseAndExtent(host.children[0].firstChild,1,host.children[0].firstChild,0);
+        console.log(exec('superscript'),host.innerHTML,sel.anchorOffset,sel.focusOffset);
+        console.log(exec('superscript'),host.innerHTML,sel.toString());
+        sel.collapse(document.body,0);
+        console.log(exec('subscript'),document.queryCommandEnabled('superscript'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true abcd",
+                "true false true",
+                "ab<sub>x</sub>cd true",
+                "true ab<sup>x</sup>cd 1 0",
+                "true abxcd x",
+                "false false"
+            ]
+        );
+    }
+
+    #[test]
     fn keyboard_edits_dispatch_cancelable_beforeinput_and_typed_input() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><script>
@@ -6398,6 +6430,40 @@ mod tests {
     }
 
     #[test]
+    fn dialog_request_close_honors_cancel_and_queues_close() {
+        let doc = html::parse(
+            r#"<dialog></dialog><script>
+            const d=document.querySelector('dialog');
+            d.show();
+            d.addEventListener('cancel',e=>{ console.log(e.cancelable,e.bubbles); e.preventDefault(); },{once:true});
+            d.addEventListener('close',()=>console.log('close',d.returnValue));
+            d.requestClose('never');
+            console.log(d.open,d.matches(':modal'),d.returnValue==='');
+            d.requestClose('ok');
+            console.log(d.open,d.returnValue);
+            d.requestClose('ignored');
+            d.showModal();
+            console.log(d.open,d.matches(':modal'));
+            d.open=false;
+            d.open=true;
+            console.log(d.matches(':modal'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true false",
+                "true false true",
+                "false ok",
+                "true true",
+                "false",
+                "close ok"
+            ]
+        );
+    }
+
+    #[test]
     fn popover_target_tracks_tree_and_id_changes() {
         let mut engine = load_rendered(
             "<button type=button popovertarget=panel></button>",
@@ -7055,6 +7121,37 @@ mod tests {
         e.console_eval("field.value='Typed'");
         e.render();
         assert!(!hint(&e));
+    }
+
+    #[test]
+    fn validation_dispatches_cancelable_non_bubbling_events_and_keeps_the_result() {
+        let doc = html::parse(
+            r#"<form id=f><input id=a></form><textarea form=f required></textarea><script>
+        const a=document.querySelector('input'), f=document.querySelector('form');
+        let calls=0,bubbles=0;
+        f.addEventListener('invalid',()=>bubbles++);
+        a.addEventListener('invalid',e=>{calls++;e.preventDefault(); console.log(e.cancelable,e.defaultPrevented);});
+        console.log(a.checkValidity(),a.reportValidity());
+        a.required=true;
+        console.log(a.checkValidity(),a.reportValidity(),calls,bubbles);
+        a.value='valid';
+        console.log(a.checkValidity(),f.checkValidity());
+        document.querySelector('textarea').value='ok';
+        console.log(f.reportValidity());
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true",
+                "true true",
+                "true true",
+                "false false 2 0",
+                "true false",
+                "true"
+            ]
+        );
     }
 
     #[test]

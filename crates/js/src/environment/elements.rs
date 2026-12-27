@@ -5,6 +5,7 @@ pub(crate) mod controls;
 mod internals;
 mod partial;
 mod references;
+mod validation;
 fn computed(ctx: &mut Ctx, obj: &Value, k: &str) -> Js {
     let id = ctx.member_get(obj, "__node")?;
     call(
@@ -305,10 +306,6 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
         "moveBefore" => invoke(ctx, &el, "insertBefore", &[v.clone(), arg(args, 1).clone()]),
         "attachInternals" => internals::attach(ctx, &el),
         "showPopover" | "hidePopover" | "togglePopover" => popover(ctx, &el, op, v),
-        "requestClose" => {
-            ctx.member_set(&el, "open", Bool(false))?;
-            invoke(ctx, &el, "removeAttribute", &[Value::str("open")])
-        }
         "select" | "setSelectionRange" | "stepDown" | "stepUp" => control(ctx, &el, op, args),
         "matches" => {
             if args.is_empty() || number(ctx, &el, "nodeType")? != 1. {
@@ -328,7 +325,7 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     for (kind,names) in [
         ("Element","click checkVisibility computedStyleMap moveBefore attachInternals showPopover hidePopover togglePopover matches"),
-        ("HTMLElement","stepUp stepDown setSelectionRange select requestClose pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
+        ("HTMLElement","stepUp stepDown setSelectionRange select pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
         ("HTMLMediaElement","play pause load canPlayType addTextTrack"),("HTMLAnchorElement","click"),("HTMLAreaElement","click")
     ]{
         let proto=prototype(ctx,kind)?;
@@ -347,6 +344,19 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     ] {
         hidden(ctx, &media, name, value)?;
     }
+    let dialog = prototype(ctx, "HTMLDialogElement")?;
+    methods(
+        ctx,
+        &dialog,
+        &[
+            ("show", 0),
+            ("showModal", 0),
+            ("close", 0),
+            ("requestClose", 0),
+        ],
+        controls::dialog,
+    )?;
     references::install(ctx)?;
+    validation::install(ctx)?;
     partial::install(ctx)
 }

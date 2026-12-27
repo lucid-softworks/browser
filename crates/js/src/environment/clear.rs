@@ -3,7 +3,7 @@ use super::*;
 use activation::{attr, control_type, has, tag};
 use WebDriverClearError::*;
 
-fn disabled_by_fieldset(doc: &dom::Document, mut id: dom::NodeId) -> bool {
+pub(super) fn disabled_by_fieldset(doc: &dom::Document, mut id: dom::NodeId) -> bool {
     while let Some(parent) = doc.get(id).parent {
         let node = doc.get(parent);
         if matches!(&node.data, dom::NodeData::Element(e) if e.tag == "fieldset" && e.attrs.contains_key("disabled"))

@@ -100,29 +100,36 @@ fn distribute_emphasis(ctx: &mut Ctx, block: &Value, host: &Value) -> Js<()> {
     Ok(())
 }
 
-pub(super) fn remove(ctx: &mut Ctx) -> Js<bool> {
-    let Some((sel, range, host)) = active_range(ctx)? else {
-        return Ok(false);
-    };
-    hidden(ctx, &range, "__typingItalic", Bool(false))?;
-    if flag(ctx, &range, "collapsed")? {
-        return Ok(true);
-    }
-    let start = ctx.member_get(&range, "startContainer")?;
-    let end = ctx.member_get(&range, "endContainer")?;
-    let backwards = flag(ctx, &sel, "_backwards")?;
+pub(super) type Run = (Value, f64, f64, f64);
+
+pub(super) fn selected_runs(ctx: &mut Ctx, range: &Value, host: &Value) -> Js<Vec<Run>> {
+    collect_runs(ctx, range, host, false)
+}
+
+pub(super) fn collect_runs(
+    ctx: &mut Ctx,
+    range: &Value,
+    host: &Value,
+    include_breaks: bool,
+) -> Js<Vec<Run>> {
+    let start = ctx.member_get(range, "startContainer")?;
+    let end = ctx.member_get(range, "endContainer")?;
     // Snapshot offsets before splitText and insertBefore adjust the live range.
     let mut runs = Vec::new();
     let mut stack = vec![host.clone()];
     while let Some(node) = stack.pop() {
-        if !invoke(ctx, &range, "intersectsNode", std::slice::from_ref(&node))?.boolean_value(ctx) {
+        if !invoke(ctx, range, "intersectsNode", std::slice::from_ref(&node))?.boolean_value(ctx) {
             continue;
         }
         match number(ctx, &node, "nodeType")? as u8 {
             1 => {
-                if !ctx.values_strict_equal(&node, &host)
+                if !ctx.values_strict_equal(&node, host)
                     && activation::has(ctx, &node, "contenteditable")
                 {
+                    continue;
+                }
+                if include_breaks && tag(ctx, &node) == "br" {
+                    runs.push((node, 0., 0., 0.));
                     continue;
                 }
                 let children = ctx.member_get(&node, "childNodes")?;
@@ -131,12 +138,12 @@ pub(super) fn remove(ctx: &mut Ctx) -> Js<bool> {
             3 => {
                 let length = number(ctx, &node, "length")?;
                 let a = if ctx.values_strict_equal(&node, &start) {
-                    number(ctx, &range, "startOffset")?
+                    number(ctx, range, "startOffset")?
                 } else {
                     0.
                 };
                 let b = if ctx.values_strict_equal(&node, &end) {
-                    number(ctx, &range, "endOffset")?
+                    number(ctx, range, "endOffset")?
                 } else {
                     length
                 };
@@ -147,6 +154,20 @@ pub(super) fn remove(ctx: &mut Ctx) -> Js<bool> {
             _ => {}
         }
     }
+    Ok(runs)
+}
+
+pub(super) fn remove(ctx: &mut Ctx) -> Js<bool> {
+    let Some((sel, range, host)) = active_range(ctx)? else {
+        return Ok(false);
+    };
+    hidden(ctx, &range, "__typingItalic", Bool(false))?;
+    hidden(ctx, &range, "__typingScript", Num(0.))?;
+    if flag(ctx, &range, "collapsed")? {
+        return Ok(true);
+    }
+    let backwards = flag(ctx, &sel, "_backwards")?;
+    let mut runs = selected_runs(ctx, &range, &host)?;
     let mut changed = false;
     for (node, a, b, length) in &mut runs {
         let block = ctx.member_get(node, "parentNode")?;

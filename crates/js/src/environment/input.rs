@@ -1,6 +1,7 @@
 //! Value modes and sanitization shared by the input IDL and attribute paths.
 use super::*;
 use dom::ElementData;
+pub(super) mod constraints;
 
 pub(crate) fn kind(el: &ElementData) -> String {
     el.attrs

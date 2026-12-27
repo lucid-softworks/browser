@@ -140,6 +140,56 @@ fn reader(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
     invoke(ctx, &p, "then", &[done])?;
     Ok(Undefined)
 }
+// File-backed transfer items share their backing collection with the FileList
+// assigned to an input. Only page-provided File objects enter this list.
+fn transfer(ctx: &mut Ctx, obj: &Value, _: &[Value]) -> Js {
+    let items = ctx.make_array(vec![]);
+    let files = ctx.make_array(vec![]);
+    hidden(ctx, &items, "__files", files.clone())?;
+    methods(
+        ctx,
+        &items,
+        &[("add", 1), ("clear", 0), ("remove", 1)],
+        |ctx, items, op, args| {
+            let files = ctx.member_get(&items, "__files")?;
+            match op {
+                "add" => {
+                    let file = arg(args, 0);
+                    let ctor = global(ctx, "File")?;
+                    if !ctx.instance_of_value(file, &ctor)? {
+                        return Err(ctx.make_error("TypeError", "Expected a File"));
+                    }
+                    let kind = ctx.member_get(file, "type")?;
+                    let item = object(ctx, &[("kind", Value::str("file")), ("type", kind)])?;
+                    hidden(ctx, &item, "__file", file.clone())?;
+                    methods(ctx, &item, &[("getAsFile", 0)], |ctx, item, _, _| {
+                        ctx.member_get(&item, "__file")
+                    })?;
+                    invoke(ctx, &items, "push", std::slice::from_ref(&item))?;
+                    invoke(ctx, &files, "push", std::slice::from_ref(file))?;
+                    Ok(item)
+                }
+                "clear" => {
+                    ctx.member_set(&items, "length", Num(0.))?;
+                    ctx.member_set(&files, "length", Num(0.))?;
+                    Ok(Undefined)
+                }
+                _ => {
+                    let index = ctx.coerce_number(arg(args, 0))? as u32;
+                    for array in [&items, &files] {
+                        invoke(ctx, array, "splice", &[Num(index as f64), Num(1.)])?;
+                    }
+                    Ok(Undefined)
+                }
+            }
+        },
+    )?;
+    let list = collections::files::file_list(ctx, files)?;
+    readonly(ctx, obj, "files", list)?;
+    readonly(ctx, obj, "items", items)?;
+    Ok(Undefined)
+}
+
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let api = wrappers::Interfaces::new(ctx)?;
@@ -182,6 +232,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             )?;
         }
     }
+    let transfer = constructor(ctx, "DataTransfer", 0, transfer)?;
+    hidden(ctx, &g, "DataTransfer", transfer)?;
     let ctor = constructor(ctx, "FileReader", 0, |ctx, obj, _| {
         ctx.member_set(obj, "readyState", Num(0.))?;
         events::handlers::target(ctx, obj)?;
