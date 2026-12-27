@@ -8179,6 +8179,25 @@ mod tests {
     }
 
     #[test]
+    fn ice_candidate_validates_metadata_and_keeps_signaling_fields() {
+        let mut e = load_rendered("<body></body>", "ice-candidate.html", 320, 200);
+        assert_eq!(e.console_eval(r#"
+            const results = [];
+            for (const args of [[], [{}], [{candidate:'only'}]]) {
+                try { new RTCIceCandidate(...args); } catch(e) {results.push(e.name);}
+            }
+            const text='candidate:f 1 UDP 25 192.0.2.1 5000 typ host';
+            const candidate=new RTCIceCandidate({candidate:text,sdpMLineIndex:0,
+                usernameFragment:'u',relayProtocol:'udp',url:'stun:example.org'});
+            const signaled = new RTCIceCandidate(JSON.parse(JSON.stringify(candidate)));
+            const invalid = new RTCIceCandidate({candidate:'invalid',sdpMid:'audio'});
+            results.push(signaled.candidate===text, signaled.sdpMLineIndex,signaled.usernameFragment,
+                signaled.component,signaled.port, signaled.url===null,invalid.candidate,invalid.foundation===null);
+            results.join('|')
+        "#), "TypeError|TypeError|TypeError|true|0|u|rtp|5000|true|invalid|true");
+    }
+
+    #[test]
     fn websocket_unreachable_fires_close_offline() {
         // Deterministic + offline: opening a WebSocket to an unreachable host must fire onerror then
         // onclose (readyState → 3 CLOSED). The host socket thread fails to connect and delivers
