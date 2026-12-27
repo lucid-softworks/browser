@@ -78,7 +78,7 @@ fn style_map(ctx: &mut Ctx, el: &Value) -> Js {
     )?;
     Ok(map)
 }
-fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
+pub(super) fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
     if !has(ctx, el, "popover") {
         return Err(exception(
             ctx,
@@ -86,7 +86,9 @@ fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
             "The element is not a popover.",
         ));
     }
-    let open = flag(ctx, el, "__popoverOpen")?;
+    let id = aria::receiver(ctx, el)?;
+    let state = host_state(ctx);
+    let open = state.doc.borrow().open_popovers.contains(&id);
     let show = match op {
         "showPopover" => true,
         "hidePopover" => false,
@@ -111,7 +113,16 @@ fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
             if !invoke(ctx, el, "dispatchEvent", &[ev])?.boolean_value(ctx) || !before {
                 break;
             }
-            ctx.member_set(el, "__popoverOpen", Bool(show))?;
+            {
+                let mut doc = state.doc.borrow_mut();
+                let showing = std::sync::Arc::make_mut(&mut doc.open_popovers);
+                if show {
+                    showing.insert(id);
+                } else {
+                    showing.shift_remove(&id);
+                }
+            }
+            state.bump_dom_version();
             let display = ctx.member_get(el, "__popoverDisplay")?;
             let display = if !show {
                 Value::str("none")
@@ -125,7 +136,7 @@ fn popover(ctx: &mut Ctx, el: &Value, op: &str, v: &Value) -> Js {
         }
     }
     Ok(if op == "togglePopover" {
-        Bool(flag(ctx, el, "__popoverOpen")?)
+        Bool(state.doc.borrow().open_popovers.contains(&id))
     } else {
         Undefined
     })

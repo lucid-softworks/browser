@@ -1,4 +1,4 @@
-//! Element-valued ARIA reflection. Explicit references can cross to an
+//! Element-valued attribute reflection. Explicit references can cross to an
 //! ancestor tree. IDREF strings resolve only inside the current tree.
 use super::*;
 use dom::{NodeData, NodeId};
@@ -88,6 +88,9 @@ fn get(ctx: &mut Ctx, el: Value, key: &str, multi: bool) -> Js {
         }
         let value = ctx.coerce_string(&value)?;
         if !multi {
+            if value.is_empty() {
+                return Ok(Null);
+            }
             return Ok(resolve_id(ctx, roots[0], &value)?.unwrap_or(Null));
         }
         for token in value.split_ascii_whitespace() {
@@ -153,28 +156,79 @@ fn set(ctx: &mut Ctx, el: Value, key: &str, multi: bool, value: &Value) -> Js {
     ctx.member_set(&refs, key, list)?;
     call(ctx, "__setAttr", &[id, Value::str(key), Value::str("")])
 }
+fn reference(ctx: &mut Ctx, proto: &Value, name: &'static str, key: &'static str) {
+    let multi = name.ends_with("Elements");
+    let get = ctx.new_native_fn(
+        &format!("get {name}"),
+        0,
+        Rc::new(move |ctx, el, _| get(ctx, el, key, multi)),
+    );
+    let set = ctx.new_native_fn(
+        &format!("set {name}"),
+        1,
+        Rc::new(move |ctx, el, args| set(ctx, el, key, multi, arg(args, 0))),
+    );
+    ctx.define_accessor_value(proto, name, Some(get), Some(set), true);
+}
+
+fn reflected_keyword(ctx: &mut Ctx, proto: &Value, name: &'static str, key: &'static str) {
+    let get = ctx.new_native_fn(
+        &format!("get {name}"),
+        0,
+        Rc::new(move |ctx, el, _| {
+            let raw = attr(ctx, &el, key)?;
+            if key == "popover" && matches!(raw, Null | Undefined) {
+                return Ok(Null);
+            }
+            let value = ctx.coerce_string(&raw)?.to_ascii_lowercase();
+            Ok(Value::str(match (key, value.as_str()) {
+                ("popover", "" | "auto") => "auto",
+                ("popover", "hint") => "hint",
+                ("popover", _) => "manual",
+                (_, "show") => "show",
+                (_, "hide") => "hide",
+                _ => "toggle",
+            }))
+        }),
+    );
+    let set = ctx.new_native_fn(
+        &format!("set {name}"),
+        1,
+        Rc::new(move |ctx, el, args| {
+            let v = arg(args, 0);
+            if key == "popover" && matches!(v, Null | Undefined) {
+                return invoke(ctx, &el, "removeAttribute", &[Value::str(key)]);
+            }
+            let text = ctx.coerce_string(v)?;
+            invoke(
+                ctx,
+                &el,
+                "setAttribute",
+                &[Value::str(key), Value::str(text)],
+            )
+        }),
+    );
+    ctx.define_accessor_value(proto, name, Some(get), Some(set), true);
+}
+
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let proto = prototype(ctx, "Element")?;
     for &(name, key) in PROPERTIES {
-        let multi = name.ends_with("Elements");
-        let get = ctx.new_native_fn(
-            &format!("get {name}"),
-            0,
-            Rc::new(move |ctx, el, _| get(ctx, el, key, multi)),
-        );
-        let set = ctx.new_native_fn(
-            &format!("set {name}"),
-            1,
-            Rc::new(move |ctx, el, args| set(ctx, el, key, multi, arg(args, 0))),
-        );
-        ctx.define_accessor_value(&proto, name, Some(get), Some(set), true);
+        reference(ctx, &proto, name, key);
+    }
+    let html = prototype(ctx, "HTMLElement")?;
+    reflected_keyword(ctx, &html, "popover", "popover");
+    for class in ["HTMLButtonElement", "HTMLInputElement"] {
+        let proto = prototype(ctx, class)?;
+        reference(ctx, &proto, "popoverTargetElement", "popovertarget");
+        reflected_keyword(ctx, &proto, "popoverTargetAction", "popovertargetaction");
     }
     let f = ctx.new_native_fn(
         "__aomNoteAttrChange",
         2,
         Rc::new(|ctx, _, args| {
             if let [el, Value::Str(key), ..] = args {
-                if PROPERTIES.iter().any(|(_, attr)| *attr == &**key) {
+                if &**key == "popovertarget" || PROPERTIES.iter().any(|(_, attr)| *attr == &**key) {
                     clear(ctx, el, key)?;
                 }
             }

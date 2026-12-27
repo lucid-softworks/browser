@@ -5231,6 +5231,50 @@ mod tests {
     }
 
     #[test]
+    fn popover_target_tracks_tree_and_id_changes() {
+        let mut engine = load_rendered(
+            "<button type=button popovertarget=panel></button>",
+            "popover-target.html",
+            320,
+            200,
+        );
+        let result = engine.console_eval(
+            r#"(() => {
+            const b = document.querySelector('button');
+            for (const mode of ['auto', 'hint']) {
+                const p = document.createElement('div');
+                p.popover = mode;
+                p.id = 'panel';
+                if (b.popoverTargetElement !== null) return 'missing';
+                document.body.appendChild(p);
+                if (b.popoverTargetElement !== p) return 'inserted';
+                p.id = 'other';
+                if (b.popoverTargetElement !== null) return 'renamed';
+                p.id = 'panel';
+                b.popoverTargetAction = 'ShOw';
+                b.click();
+                if (!p.matches(':popover-open')) return 'show';
+                b.popoverTargetAction = 'hide';
+                b.click();
+                if (p.matches(':popover-open')) return 'hide';
+                p.remove();
+                if (b.popoverTargetElement !== null) return 'removed';
+                b.popoverTargetElement = p;
+                if (b.popoverTargetElement !== null) return 'detached reference';
+                document.body.appendChild(p);
+                if (b.popoverTargetElement !== p) return 'explicit reference';
+                b.setAttribute('popovertarget', 'other');
+                if (b.popoverTargetElement !== null) return 'overridden reference';
+                b.setAttribute('popovertarget', 'panel');
+                p.remove();
+            }
+            return 'ok';
+        })()"#,
+        );
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
     fn script_dom_mutation_is_reflected_in_visible_text() {
         // A script that rewrites an element's text via the real DOM must change what the page
         // renders: the new text appears and the old text is gone.
