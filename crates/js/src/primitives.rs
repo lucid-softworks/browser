@@ -678,18 +678,20 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     let _ = (state.cookie_setter)(&url, &v);
 }
 
-/// A removed popover stays closed when its subtree is reinserted.
-fn close_removed_popovers(state: &HostState, child: dom::NodeId) {
+/// Removed dialogs lose modality and removed popovers stay closed on reinsertion.
+fn clear_removed_top_layer(state: &HostState, child: dom::NodeId) {
     let mut doc = state.doc.borrow_mut();
-    if doc.open_popovers.is_empty() {
+    if doc.open_popovers.is_empty() && doc.modal_dialogs.is_empty() {
         return;
     }
     let open = doc.open_popovers.clone();
-    for &id in open.iter() {
+    let dialogs = doc.modal_dialogs.clone();
+    for &id in open.iter().chain(dialogs.iter()) {
         let mut node = Some(id);
         while let Some(n) = node {
             if n == child {
                 std::sync::Arc::make_mut(&mut doc.open_popovers).shift_remove(&id);
+                std::sync::Arc::make_mut(&mut doc.modal_dialogs).shift_remove(&id);
                 break;
             }
             node = doc.get(n).parent;
@@ -706,7 +708,7 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
         if state.doc.borrow().get(child).parent.is_some() {
             environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
-            close_removed_popovers(&state, child);
+            clear_removed_top_layer(&state, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
@@ -759,7 +761,7 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
         if state.doc.borrow().get(child).parent.is_some() {
             environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
-            close_removed_popovers(&state, child);
+            clear_removed_top_layer(&state, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
@@ -813,7 +815,7 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
         if state.doc.borrow().get(child).parent == Some(parent) {
             environment::ranges::live::removing(scope, child);
             crate::traversal::before_remove(scope, child);
-            close_removed_popovers(&state, child);
+            clear_removed_top_layer(&state, child);
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache
         state.note_document_names(child);
