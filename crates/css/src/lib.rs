@@ -276,6 +276,34 @@ fn unicode_range(value: &str) -> Option<(u32, u32)> {
     (lo <= hi && hi <= 0x10ffff).then_some((lo, hi))
 }
 
+fn unicode_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
+    // Comments may separate the tokens of a range. Literal whitespace
+    // within a range is invalid and must survive comment removal.
+    strip_comments(value)
+        .split(',')
+        .map(unicode_range)
+        .collect()
+}
+
+/// CSSOM serialization of an entire @font-face unicode-range descriptor.
+/// Reject the declaration atomically if any interval is malformed.
+pub fn serialize_unicode_ranges(value: &str) -> Option<String> {
+    let ranges = unicode_ranges(value)?;
+    Some(
+        ranges
+            .into_iter()
+            .map(|(lo, hi)| {
+                if lo == hi {
+                    format!("U+{lo:X}")
+                } else {
+                    format!("U+{lo:X}-{hi:X}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 fn face_weight(value: &str) -> Option<(u16, u16)> {
     let parse = |word: &str| match word.to_ascii_lowercase().as_str() {
         "normal" => Some(400),
@@ -337,7 +365,7 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
                 );
             }
             "unicode-range" => {
-                if let Some(ranges) = v.split(',').map(unicode_range).collect::<Option<Vec<_>>>() {
+                if let Some(ranges) = self::unicode_ranges(&v) {
                     unicode_ranges = ranges;
                 }
             }

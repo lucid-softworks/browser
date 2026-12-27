@@ -126,6 +126,12 @@ impl Block {
             }
             return;
         }
+        if self.kind == Kind::Descriptor && name == "unicode-range" {
+            if let Some(ranges) = css::serialize_unicode_ranges(v) {
+                self.put(name, ranges, imp, parsing);
+            }
+            return;
+        }
         if self.raw() {
             self.put(name, normalize::normalize(v), imp, parsing);
             return;
