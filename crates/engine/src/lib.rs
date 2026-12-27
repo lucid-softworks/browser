@@ -2164,6 +2164,54 @@ mod tests {
     }
 
     #[test]
+    fn relative_rgb_resolves_origin_channels_before_calculation() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div id="swatch"><span id="label"></span></div>"#,
+            "browser_relative_rgb.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+                swatch.style.color = 'rgb(from rebeccapurple r g b)';
+                [swatch.style.color, getComputedStyle(swatch).color].join('|')
+            "#
+            ),
+            "rgb(from rebeccapurple r g b)|color(srgb 0.4 0.2 0.6)"
+        );
+        assert_eq!(
+            e.console_eval("swatch.style.color = 'rgb(from red calc(b * .5 - g * .5) g b)'; swatch.style.color"),
+            "rgb(from red calc((0.5 * b) - (0.5 * g)) g b)"
+        );
+        assert_eq!(
+            e.console_eval(
+                "swatch.style.color = 'rgb(from var(--Base) r calc(g * .5) b)'; swatch.style.color"
+            ),
+            "rgb(from var(--Base) r calc(g * .5) b)"
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+                swatch.style.color = 'rgb(from rebeccapurple r calc(g * 2) b / 25%)';
+                getComputedStyle(label).color
+            "#
+            ),
+            "color(srgb 0.4 0.4 0.6 / 0.25)"
+        );
+        assert_eq!(
+            e.console_eval(
+                "label.style.color=getComputedStyle(swatch).color; getComputedStyle(label).color"
+            ),
+            "color(srgb 0.4 0.4 0.6 / 0.25)"
+        );
+        assert_eq!(
+            e.console_eval("label.style.color='red'; getComputedStyle(label).color"),
+            "rgb(255, 0, 0)"
+        );
+    }
+
+    #[test]
     fn color_scheme_light_or_unset_stays_white() {
         // Only-light → white canvas regardless of OS flag.
         let light = "<html style=\"color-scheme: light\"><body>hi</body></html>";

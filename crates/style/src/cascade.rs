@@ -1326,6 +1326,7 @@ pub(crate) fn compute_element_style<'a>(
         "position-area",
         "contain",
         "content-visibility",
+        "background-color",
         "contain-intrinsic-size",
         "contain-intrinsic-width",
         "contain-intrinsic-height",

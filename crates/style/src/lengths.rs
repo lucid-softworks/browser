@@ -58,11 +58,27 @@ fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>)
     let lower = value.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
+        channels: None,
         chars: &chars,
         pos: 0,
         font_size,
         container_height,
     };
+    evaluate(&mut p)
+}
+
+/// Color math uses channel values in the origin's numeric scale and resolves
+/// percentages against 255 for RGB or 1 for alpha, never against the viewport.
+pub(crate) fn eval_with_channels(value: &str, channels: &[f32; 4], basis: f32) -> Option<f32> {
+    let chars: Vec<char> = value.chars().collect();
+    evaluate(&mut MathParser {
+        chars: &chars,
+        channels: Some((channels, basis)),
+        ..Default::default()
+    })
+}
+
+fn evaluate(p: &mut MathParser<'_>) -> Option<f32> {
     p.skip_ws();
     let v = p.parse_expr()?;
     p.skip_ws();
@@ -79,7 +95,9 @@ fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>)
 /// A tiny recursive-descent evaluator for CSS length math (`calc`/`min`/`max`/`clamp` and the
 /// terms they contain). Operates on a lowercased char slice. Each evaluated value is already
 /// resolved to px (or a unitless number for bare numbers / multipliers).
+#[derive(Default)]
 pub(crate) struct MathParser<'a> {
+    channels: Option<(&'a [f32; 4], f32)>,
     chars: &'a [char],
     pos: usize,
     font_size: Option<f32>,
@@ -183,7 +201,15 @@ impl<'a> MathParser<'a> {
         let name: String = self.chars[name_start..self.pos].iter().collect();
         self.skip_ws();
         if self.peek() != Some('(') {
-            return None;
+            let (channels, _) = self.channels?;
+            let channel = match name.as_str() {
+                "r" => 0,
+                "g" => 1,
+                "b" => 2,
+                "alpha" => 3,
+                _ => return None,
+            };
+            return Some(channels[channel]);
         }
         self.pos += 1; // consume '('
         let mut args: Vec<f32> = Vec::new();
@@ -250,6 +276,11 @@ impl<'a> MathParser<'a> {
             self.pos += 1;
         }
         let unit: String = self.chars[unit_start..self.pos].iter().collect();
+        if let Some((_, basis)) = self.channels {
+            if unit == "%" {
+                return Some(num / 100. * basis);
+            }
+        }
         if self.font_size.is_none() && !unit.is_empty() {
             return None;
         }

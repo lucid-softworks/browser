@@ -1861,16 +1861,31 @@ pub(crate) fn apply_declaration(
             // On color itself currentColor computes to the inherited color,
             // even if a lower-priority declaration already set a value.
             if matches!(trimmed.as_str(), "inherit" | "unset" | "currentcolor") {
+                if let Some(text) = parent.extra_properties.get("color") {
+                    style.extra_properties.insert("color".into(), text.clone());
+                } else {
+                    style.extra_properties.remove("color");
+                }
                 style.color = inherited_color;
                 style.color_alpha = parent.color_alpha;
                 style.color_is_system = parent.color_is_system;
                 style.color_explicit = false;
             } else if trimmed == "initial" {
+                style.extra_properties.remove("color");
                 style.color = ComputedStyle::default().color;
                 style.color_alpha = 255;
                 style.color_is_system = false;
                 style.color_explicit = false;
+            } else if let Some((c, text)) =
+                crate::relative_rgb::compute(&trimmed, current_color, inherited_color)
+            {
+                style.extra_properties.insert("color".into(), text);
+                style.color = (c.r, c.g, c.b);
+                style.color_alpha = c.a;
+                style.color_is_system = false;
+                style.color_explicit = true;
             } else if let Some(c) = parse_rgba_ctx(val, current_color, inherited_color) {
+                style.extra_properties.remove("color");
                 style.color = (c.r, c.g, c.b);
                 style.color_alpha = c.a;
                 style.color_is_system = has_system_color(&trimmed);
@@ -1889,6 +1904,13 @@ pub(crate) fn apply_declaration(
             // Resolve the CSS-wide keyword before color parsing, which only
             // knows the inherited foreground. The longhand preserves images.
             if val.eq_ignore_ascii_case("inherit") {
+                if let Some(text) = parent.extra_properties.get("background-color") {
+                    style
+                        .extra_properties
+                        .insert("background-color".into(), text.clone());
+                } else {
+                    style.extra_properties.remove("background-color");
+                }
                 style.background_color = parent.background_color;
                 style.background_alpha = parent.background_alpha;
                 style.bg_is_system = parent.bg_is_system;
@@ -1948,7 +1970,23 @@ pub(crate) fn apply_declaration(
             } else {
                 val
             };
-            if let Some(rgba) = parse_rgba_ctx(color, current_color, inherited_color) {
+            let rgba = if let Some((c, text)) = crate::relative_rgb::compute(
+                &color.to_ascii_lowercase(),
+                current_color,
+                inherited_color,
+            ) {
+                style
+                    .extra_properties
+                    .insert("background-color".into(), text);
+                Some(c)
+            } else {
+                let c = parse_rgba_ctx(color, current_color, inherited_color);
+                if c.is_some() {
+                    style.extra_properties.remove("background-color");
+                }
+                c
+            };
+            if let Some(rgba) = rgba {
                 style.background_color = (rgba.a != 0).then_some((rgba.r, rgba.g, rgba.b));
                 style.background_alpha = rgba.a;
                 style.bg_is_system = has_system_color(color);
