@@ -4067,6 +4067,55 @@ mod tests {
     }
 
     #[test]
+    fn typed_values_can_be_constructed_before_property_tests_are_registered() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const keyword = new CSSKeywordValue('initial');
+                const variable = new CSSUnparsedValue([' ', new CSSVariableReferenceValue('--x')]);
+                const sum = new CSSMathSum(CSS.px(1), new CSSUnitValue(2, 'em'));
+                const turn = new CSSRotate(new CSSUnitValue(45, 'deg'));
+                const transform = new CSSTransformValue([new CSSTranslate(CSS.px(1), CSS.px(2)), turn]);
+                [keyword instanceof CSSStyleValue, CSS.px(1) instanceof CSSNumericValue,
+                    keyword, variable, sum, transform].join('|');
+            "#.to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|initial| var(--x)|calc(1px + 2em)|translate(1px, 2px) rotate(45deg)")
+        );
+    }
+
+    #[test]
+    fn inline_style_map_shares_the_live_declaration() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const el = document.createElement('div');
+                const map = el.attributeStyleMap;
+                map.set('width', CSS.px(12));
+                const width = el.style.width;
+                el.style.width = '50%';
+                const value = map.get('width');
+                let invalid = false;
+                try { map.set('width', new CSSUnitValue(1, 'deg')) } catch(e) { invalid = e instanceof TypeError; }
+                [width, map === el.attributeStyleMap, value instanceof CSSUnitValue,
+                    value.value, value.unit, invalid, el.style.width].join('|');
+            "#.to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("12px|true|true|50|percent|true|50%")
+        );
+    }
+
+    #[test]
     fn inline_style_serializes_values_canonically() {
         // The inline CSSStyleDeclaration normalizes numeric tokens (leading zero, negative zero) and
         // `url()` quoting, per the CSSOM "serialize a value" rules.

@@ -12,8 +12,10 @@ mod rule;
 mod selector;
 mod sheet;
 mod shorthand;
+pub(crate) mod style_map;
 mod syntax;
 mod tables;
+mod typed;
 mod validation;
 
 fn string(ctx: &mut Ctx, v: &Value) -> Js<Rc<str>> {
@@ -51,16 +53,8 @@ fn namespace(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
             Ok(Value::str(syntax::escape(&ctx.coerce_string(v)?)))
         }
         "px" => {
-            let n = ctx.coerce_number(arg(args, 0))?;
-            let n = if n.is_nan() { 0. } else { n };
-            let obj = object(ctx, &[("value", Num(n)), ("unit", Value::str("px"))])?;
-            let f = ctx.new_native_fn(
-                "toString",
-                0,
-                Rc::new(move |_, _, _| Ok(Value::str(format!("{n}px")))),
-            );
-            hidden(ctx, &obj, "toString", f)?;
-            Ok(obj)
+            let ctor = global(ctx, "CSSUnitValue")?;
+            ctx.construct_value(ctor, &[arg(args, 0).clone(), Value::str("px")])
         }
         _ => Ok(Undefined),
     }
@@ -77,6 +71,8 @@ fn tag(ctx: &mut Ctx, obj: &Value, name: &str) -> Js<()> {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     declaration::install(ctx)?;
+    typed::install(ctx)?;
+    style_map::install(ctx)?;
     let g = ctx.global_this();
     let css = Value::Obj(ctx.new_object());
     tag(ctx, &css, "CSS")?;
