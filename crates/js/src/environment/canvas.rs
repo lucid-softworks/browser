@@ -7,6 +7,7 @@ mod offscreen;
 mod paint_ops;
 mod path2d;
 mod pixels;
+pub(crate) use pixels::Readbacks;
 
 #[derive(Clone)]
 struct State {
@@ -353,6 +354,14 @@ fn lists(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
             let el = ctx.member_get(&c, "canvas")?;
             let [w, h] = dimensions(ctx, &el)?;
             let commands = ctx.member_get(&c, "__list")?;
+            let count = number(ctx, &commands, "length")? as usize;
+            if let Some(id) = id.as_num_opt() {
+                host_state(ctx)
+                    .canvas_pixels
+                    .borrow_mut()
+                    .submitted
+                    .insert(id as usize, count);
+            }
             out.push(object(
                 ctx,
                 &[
