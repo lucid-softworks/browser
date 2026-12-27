@@ -2650,6 +2650,41 @@ mod tests {
     }
 
     #[test]
+    fn editing_delete_rebalances_whitespace_and_keeps_the_caret() {
+        let mut e = load_rendered(
+            r#"<div contenteditable>a&nbsp;</div>"#,
+            "edit-delete.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const host=document.querySelector("div"), sel=getSelection();
+            function erase(html,offset,command) {
+                host.innerHTML=html;
+                const node=host.firstChild;
+                sel.collapse(node,offset);
+                return [document.execCommand(command),host.innerHTML,
+                        sel.anchorNode===node,sel.anchorOffset,sel.isCollapsed].join('|');
+            }
+            erase("a&nbsp;",1,"forwardDelete")
+        "#
+            ),
+            "true|a|true|1|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"erase("a&nbsp;&nbsp;&nbsp;b",3,"delete")"#),
+            "true|a&nbsp; b|true|2|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"erase("a<span>&nbsp;b</span>",1,"forwardDelete")"#),
+            "true|a<span>b</span>|true|1|true"
+        );
+        assert_eq!(e.console_eval(r#"erase("&nbsp;",1,"delete"); [host.textContent,sel.anchorNode===host,sel.anchorOffset].join('|')"#),"|true|0");
+    }
+
+    #[test]
     fn editing_commands_and_enter_leave_a_caret_in_the_new_line() {
         let mut e = load_rendered(
             r#"<body><div contenteditable style="white-space:pre">abc</div>
