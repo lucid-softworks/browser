@@ -100,6 +100,7 @@ fn synthetic(ctx: &mut Ctx, args: &[Value], bubbles: bool) -> Js {
                     | "bubbles"
                     | "cancelable"
                     | "composed"
+                    | "targetRanges"
                     | "isTrusted"
                     | "target"
                     | "currentTarget"

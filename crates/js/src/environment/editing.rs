@@ -1,6 +1,7 @@
 //! Editing commands and keyboard input share the document's live selection.
 use super::*;
 use activation::{attr, tag};
+pub(super) mod deletion;
 mod script;
 mod text;
 

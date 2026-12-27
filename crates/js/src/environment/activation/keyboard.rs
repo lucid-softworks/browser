@@ -318,6 +318,30 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
             click(ctx, &el, true)?;
         }
         if !(ctrl || alt || meta)
+            && matches!(&*key, "Delete" | "Backspace")
+            && has(ctx, &el, "contenteditable")
+        {
+            let forward = &*key == "Delete";
+            if let Some(plan) = editing::deletion::plan(ctx, &el, forward)? {
+                let kind = if forward {
+                    "deleteContentForward"
+                } else {
+                    "deleteContentBackward"
+                };
+                let ranges = ctx.make_array(vec![plan.range.clone()]);
+                let props = object(
+                    ctx,
+                    &[("inputType", Value::str(kind)), ("targetRanges", ranges)],
+                )?;
+                if !dispatch(ctx, &id, "beforeinput", &props)? {
+                    return Ok(Bool(false));
+                }
+                if plan.apply(ctx, &el)? {
+                    let props = object(ctx, &[("inputType", Value::str(kind))])?;
+                    dispatch(ctx, &id, "input", &props)?;
+                }
+            }
+        } else if !(ctrl || alt || meta)
             && (single || &*key == "Enter")
             && has(ctx, &el, "contenteditable")
         {

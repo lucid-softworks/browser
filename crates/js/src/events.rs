@@ -119,6 +119,13 @@ fn initialize(
     ctx.member_set(&bag, "type", kind)?;
     ctx.member_set(&bag, "target", Null)?;
     ctx.member_set(&bag, "currentTarget", Null)?;
+    if name == "InputEvent" {
+        let ranges = field(ctx, init, "targetRanges")?;
+        if ranges.as_obj().is_some() {
+            let snapshot = ctx.invoke(root(ctx, "events.slice"), ranges, &[])?;
+            ctx.member_set(&bag, "targetRanges", snapshot)?;
+        }
+    }
     interfaces::members(ctx, obj, name, init, &bag)?;
     // Keep a traced edge on the instance even after its creating frame retires.
     let desc = ctx.new_object_with_proto(&Null);
@@ -171,9 +178,16 @@ fn action(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             e.stop.set(true);
             e.immediate.set(true);
         }
-        "composedPath" => {
+        "composedPath" | "getTargetRanges" => {
             let bag = e.storage(ctx)?;
-            let path = ctx.member_get(&bag, "path")?;
+            let path = ctx.member_get(
+                &bag,
+                if op == "composedPath" {
+                    "path"
+                } else {
+                    "targetRanges"
+                },
+            )?;
             if path.as_obj().is_none() {
                 return Ok(ctx.make_array(vec![]));
             }
