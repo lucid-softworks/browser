@@ -6210,6 +6210,31 @@ mod tests {
     }
 
     #[test]
+    fn oversized_external_svg_keeps_its_ratio_in_an_em_limited_column() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; font-size:20px }
+                main { max-width:50em; margin:auto }
+                img { width:90%; height:auto; padding-top:8px }
+            </style>
+            <main><img src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%202851%20854%22%3E%3C/svg%3E"></main>"#,
+            "browser-em-column-scaled-svg.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+                    const column=document.querySelector('main').getBoundingClientRect();
+                    const logo=document.querySelector('img').getBoundingClientRect();
+                    return [column.width,logo.width,Math.round(logo.height)].join();
+                })()"#
+            ),
+            "1000,900,278"
+        );
+    }
+
+    #[test]
     fn earlier_image_requests_do_not_evict_loaded_peers() {
         let src = "data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E";
         let html = format!(
