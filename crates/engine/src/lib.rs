@@ -8367,6 +8367,40 @@ mod tests {
     }
 
     #[test]
+    fn inline_search_paints_its_full_width_below_a_single_navigation_row() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; background:#006dad }
+                nav { display:flex; justify-content:flex-end }
+                ul { padding:0; margin:0; line-height:22.4px }
+                li { display:inline }
+                a { display:inline-block; padding:32px 15px }
+                form { width:650px; margin:auto; text-align:center }
+                input { display:inline; box-sizing:border-box; width:100%; height:50px;
+                        padding:7px 50px 7px 7px; background:white; border:0 }
+            </style>
+            <nav><ul><li><a>Blog</a></li><li><a>Docs</a></li><li><a>Log in</a></li><li><a>Register</a></li></ul></nav>
+            <form><input type="search" placeholder="Search projects"></form>"#,
+            "browser-inline-search-field.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"new Set(Array.from(document.querySelectorAll('nav a'),
+                    a=>a.getBoundingClientRect().top)).size"#
+            ),
+            "1"
+        );
+        assert_eq!(px_at(&e, 800, 110), (255, 255, 255));
+        assert_eq!(px_at(&e, 300, 110), (0, 109, 173));
+        assert_eq!(
+            e.console_eval("document.querySelector('input').getBoundingClientRect().width"),
+            "650"
+        );
+    }
+
+    #[test]
     fn placeholder_alpha_blends_over_the_input_background() {
         let e = load_rendered(
             r#"<!doctype html><style>

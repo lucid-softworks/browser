@@ -672,14 +672,12 @@ pub(crate) fn collect_inline_items(
             }
         }
         let is_atomic = is_element_box
-            && child.node.and_then(|n| styles.get(&n)).is_some_and(|cs| {
-                matches!(
-                    cs.display,
-                    style::Display::InlineBlock
-                        | style::Display::InlineFlex
-                        | style::Display::InlineGrid
-                )
-            });
+            && matches!(
+                display_of(&child, styles),
+                style::Display::InlineBlock
+                    | style::Display::InlineFlex
+                    | style::Display::InlineGrid
+            );
 
         if is_atomic {
             // Resolve before shrink-to-fit replaces the available width.

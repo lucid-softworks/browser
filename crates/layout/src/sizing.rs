@@ -175,9 +175,11 @@ pub(crate) fn display_of(
                 // context. The editor itself always lays out one inline line.
                 match cs.display {
                     style::Display::Flex | style::Display::Grid => style::Display::Block,
-                    style::Display::InlineFlex | style::Display::InlineGrid => {
-                        style::Display::InlineBlock
-                    }
+                    // The editor is an atomic inline even with display:inline. Flattening
+                    // it into its parent would discard its size, background and clipping.
+                    style::Display::Inline
+                    | style::Display::InlineFlex
+                    | style::Display::InlineGrid => style::Display::InlineBlock,
                     _ => cs.display,
                 }
             } else {

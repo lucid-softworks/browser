@@ -418,12 +418,10 @@ fn intrinsic_line_width(
                 }
                 BoxContent::Caret => max_inline += child.dimensions.margin_box().width,
                 _ if matches!(
-                    style_of(child, styles).map(|s| s.display),
-                    Some(
-                        style::Display::InlineBlock
-                            | style::Display::InlineFlex
-                            | style::Display::InlineGrid
-                    )
+                    display_of(child, styles),
+                    style::Display::InlineBlock
+                        | style::Display::InlineFlex
+                        | style::Display::InlineGrid
                 ) =>
                 {
                     // Atomic inlines contribute at least their definite minimum border-box
