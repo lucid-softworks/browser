@@ -172,13 +172,28 @@ pub(crate) fn intrinsic_width(
         return edges + crate::table::row_group_width(boxx, styles, measurer);
     }
 
+    // Forced breaks separate independent max-content contributions. Soft
+    // wraps must remain disabled while finding the widest line.
+    edges
+        + boxx
+            .children
+            .split(|child| matches!(child.content, BoxContent::LineBreak))
+            .map(|line| intrinsic_line_width(line, styles, measurer))
+            .fold(0., f32::max)
+}
+
+fn intrinsic_line_width(
+    children: &[LayoutBox],
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
     // Gather all words in the subtree; the intrinsic (max-content) inline width is the sum of
     // word widths on a single unwrapped line for the longest text run. We approximate with the
     // widest single contiguous run of text.
     let mut max_inline = 0.0f32;
     let mut words: Vec<InlineWord> = Vec::new();
     // Atomic children contribute their own intrinsic width below, including their text.
-    collect_inline_words(&boxx.children, &mut words, &|child| {
+    collect_inline_words(children, &mut words, &|child| {
         matches!(child.content, BoxContent::Inline)
             && !matches!(
                 display_of(child, styles),
@@ -218,7 +233,7 @@ pub(crate) fn intrinsic_width(
         // starts with an atomic inline, the first word can also have a
         // collapsed leading space, which line filling will charge.
         let mut after_atomic = false;
-        for child in &boxx.children {
+        for child in children {
             if is_out_of_flow(child, styles) {
                 continue;
             }
@@ -261,7 +276,7 @@ pub(crate) fn intrinsic_width(
     // ordinary inline wrappers, stopping at independently sized boxes so
     // their descendants are counted only once.
     let mut max_block = 0.0f32;
-    let mut pending = vec![boxx.children.as_slice()];
+    let mut pending = vec![children];
     while let Some(children) = pending.pop() {
         // Consecutive floats share a row at max-content width. Counting
         // only the widest one forces a shrink-to-fit parent to stack them.
@@ -339,7 +354,7 @@ pub(crate) fn intrinsic_width(
         }
     }
 
-    edges + max_inline.max(max_block)
+    max_inline.max(max_block)
 }
 
 /// The block size (sum of per-line line-heights) of a vertical-writing-mode element's inline content,

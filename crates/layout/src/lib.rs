@@ -4704,6 +4704,80 @@ mod tests {
     }
 
     #[test]
+    fn grid_stretches_only_auto_sizes_without_auto_margins() {
+        for (rule, expected) in [
+            ("place-self:stretch", (0., 0., 100., 80.)),
+            ("place-self:start stretch", (0., 0., 100., 20.)),
+            ("place-self:stretch start", (0., 0., 36., 80.)),
+            ("place-self:start", (0., 0., 36., 20.)),
+            ("place-self:stretch;margin:auto", (32., 30., 36., 20.)),
+            ("place-self:stretch;margin-left:auto", (64., 0., 36., 80.)),
+            ("place-self:stretch;margin-top:auto", (0., 60., 100., 20.)),
+            (
+                "place-self:stretch;width:55px;height:30px",
+                (0., 0., 55., 30.),
+            ),
+            (
+                "place-self:stretch;width:50%;height:25%;padding:3px;box-sizing:border-box",
+                (0., 0., 50., 20.),
+            ),
+            (
+                "place-self:stretch;max-width:70px;max-height:40px",
+                (0., 0., 70., 40.),
+            ),
+        ] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                "display:grid;grid:80px / 100px;font-size:10px;line-height:10px",
+            );
+            let item = doc.append_element(grid, "div");
+            set_attr(&mut doc, item, "style", rule);
+            doc.append_child(item, dom::NodeData::Text("X XX X".into()));
+            doc.append_element(item, "br");
+            doc.append_child(item, dom::NodeData::Text("X".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 300., &Stub, &HashMap::new(), None);
+            let bounds = find_box(&tree, &|b| b.node == Some(item))
+                .unwrap()
+                .dimensions
+                .border_box();
+            assert_eq!(
+                (bounds.x, bounds.y, bounds.width, bounds.height),
+                expected,
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_range_control_can_stretch_beyond_or_below_intrinsic_dimensions() {
+        for (rows, cols) in [(80, 300), (0, 0)] {
+            let mut doc = dom::Document::new();
+            let grid = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                grid,
+                "style",
+                &format!("display:grid;grid:{rows}px / {cols}px;place-items:stretch"),
+            );
+            let input = doc.append_element(grid, "input");
+            set_attr(&mut doc, input, "type", "range");
+            set_attr(&mut doc, input, "style", "margin:0;padding:0;border:none");
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 400., 300., &Stub, &HashMap::new(), None);
+            let bounds = find_box(&tree, &|b| b.node == Some(input))
+                .unwrap()
+                .dimensions
+                .border_box();
+            assert_eq!((bounds.width, bounds.height), (cols as f32, rows as f32));
+        }
+    }
+
+    #[test]
     fn grid_align_self_end_positions_item_at_cell_bottom() {
         // An `align-self: end` grid item (height 20) in a 60px row sits at the cell bottom (offset
         // 40), content-sized rather than stretched to fill the cell.
