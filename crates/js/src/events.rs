@@ -145,6 +145,38 @@ fn initialize(
     Ok(obj.clone())
 }
 
+/// A toggle source is retargeted relative to the current listener. Outside
+/// dispatch there is no current target, so expose the outermost shadow host.
+fn toggle_source(ctx: &mut Ctx, bag: &Value) -> Js {
+    let source = ctx.member_get(bag, "source")?;
+    if matches!(source, Null) {
+        return Ok(Null);
+    }
+    let id = aria::receiver(ctx, &source)?;
+    let current = ctx.member_get(bag, "currentTarget")?;
+    let raw = field(ctx, &current, "__node")?;
+    let target = wrappers::node_id(ctx, &raw);
+    let mut visible = id;
+    {
+        let state = host_state(ctx);
+        let doc = state.doc.borrow();
+        let ancestors = |node| std::iter::successors(node, |&n| doc.get(n).parent);
+        for root in ancestors(Some(id)).filter(|&n| doc.get(n).is_shadow_root) {
+            if ancestors(target).any(|n| n == root) {
+                break;
+            }
+            if let Some(host) = doc.get(root).parent {
+                visible = host;
+            }
+        }
+    }
+    if visible == id {
+        Ok(source)
+    } else {
+        creation::document::wrap(ctx, visible)
+    }
+}
+
 fn get(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
     let e = state(ctx, &obj)?;
     Ok(match key {
@@ -182,6 +214,10 @@ fn get(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
             Num(value + scroll)
         }
         "eventPhase" => Num(e.phase.get().into()),
+        "source" => {
+            let bag = e.storage(ctx)?;
+            toggle_source(ctx, &bag)?
+        }
         _ => {
             let bag = e.storage(ctx)?;
             ctx.member_get(&bag, if key == "srcElement" { "target" } else { key })?

@@ -54,7 +54,27 @@ fn remove(ctx: &mut Ctx, owner: &Value, list: &List, entry: &Rc<Listener>) -> Js
     Ok(())
 }
 
-fn register(ctx: &mut Ctx, owner: Value, args: &[Value], add: bool) -> Js {
+// Resolve the default at registration time. Replacing the document body
+// later must not change an already registered listener.
+fn default_passive(ctx: &mut Ctx, target: &Value, kind: &str) -> Js<bool> {
+    if !matches!(kind, "touchstart" | "touchmove" | "wheel" | "mousewheel") {
+        return Ok(false);
+    }
+    let doc = root(ctx, "events.document");
+    if ctx.values_strict_equal(target, &ctx.global_this()) || ctx.values_strict_equal(target, &doc)
+    {
+        return Ok(true);
+    }
+    for name in ["documentElement", "body"] {
+        let element = field(ctx, &doc, name)?;
+        if ctx.values_strict_equal(target, &element) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn register(ctx: &mut Ctx, target: &Value, owner: Value, args: &[Value], add: bool) -> Js {
     let callback = arg(args, 1);
     if matches!(callback, Null | Undefined) {
         return Ok(Undefined);
@@ -71,7 +91,11 @@ fn register(ctx: &mut Ctx, owner: Value, args: &[Value], add: bool) -> Js {
         options.boolean_value(ctx)
     };
     let once = add && dictionary && flag(ctx, options, "once")?;
-    let passive = add && dictionary && flag(ctx, options, "passive")?;
+    let passive = if add && dictionary {
+        ctx.member_get(options, "passive")?
+    } else {
+        Undefined
+    };
     let signal = if add && dictionary {
         ctx.member_get(options, "signal")?
     } else {
@@ -104,6 +128,10 @@ fn register(ctx: &mut Ctx, owner: Value, args: &[Value], add: bool) -> Js {
     if !add {
         return Ok(Undefined);
     }
+    let passive = match passive {
+        Undefined => default_passive(ctx, target, &kind)?,
+        value => value.boolean_value(ctx),
+    };
     if kind == "load" {
         ctx.realm_resource_for_host::<ObservedLoad>(&ctx.global_this())
             .unwrap()
@@ -276,6 +304,10 @@ pub(crate) fn command(ctx: &mut Ctx, target: &Value, init: &Value) -> Js {
     let event = construct(ctx, "CommandEvent", "command", init)?;
     dispatch_with_trust(ctx, target, &event, true)
 }
+pub(crate) fn toggle(ctx: &mut Ctx, target: &Value, kind: &str, init: &Value) -> Js {
+    let event = construct(ctx, "ToggleEvent", kind, init)?;
+    dispatch_with_trust(ctx, target, &event, true)
+}
 pub(super) fn dispatch(ctx: &mut Ctx, target: &Value, event: &Value) -> Js {
     dispatch_with_trust(ctx, target, event, false)
 }
@@ -345,7 +377,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 if op == "dispatchEvent" {
                     dispatch(ctx, &obj, arg(args, 0))
                 } else {
-                    register(ctx, owner, args, op == "addEventListener")
+                    register(ctx, &obj, owner, args, op == "addEventListener")
                 }
             }),
         );

@@ -352,10 +352,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "text-anchor" => one("start middle end", v),
         "text-decoration-style" => one("solid double dotted dashed wavy", v),
         "text-decoration-line" => style::text_decoration_line(v).is_some(),
-        "display" => {
-            one("none contents inline-block inline-table inline-flex inline-grid grid-lanes inline-grid-lanes table-row-group table-header-group table-footer-group table-row table-cell table-column-group table-column table-caption ruby-base ruby-text ruby-base-container ruby-text-container -webkit-box -webkit-inline-box",v)
-            || groups(v,&["block inline run-in","flow flow-root table flex grid ruby math","list-item"])
-        }
+        "display" => style::display_value(v).is_some(),
         "shape-margin" => dimension(v),
         "shape-inside" | "shape-subtract" => {
             v == "auto"

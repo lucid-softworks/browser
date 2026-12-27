@@ -92,7 +92,7 @@ pub(super) fn qualified(ctx: &mut Ctx, id: NodeId, name: &str) -> Option<String>
         .find(|k| map.get(*k).map_or(k.as_str(), |m| &m.qualified) == name)
         .cloned()
 }
-fn by_ns(ctx: &mut Ctx, id: NodeId, ns: Option<&str>, local: &str) -> Option<String> {
+pub(crate) fn by_ns(ctx: &mut Ctx, id: NodeId, ns: Option<&str>, local: &str) -> Option<String> {
     keys(ctx, id).into_iter().find(|k| {
         let m = meta(ctx, id, k);
         m.ns.as_deref() == ns && m.local == local
@@ -119,6 +119,7 @@ fn remove(ctx: &mut Ctx, el: &Value, id: NodeId, key: &str) -> Js<()> {
     node::detach(ctx, el, id, key)?;
     let state = host_state(ctx);
     style_query::remove_dom_attribute(&state, id, key.into());
+    svg_interfaces::members::list_changed(ctx, el, key)?;
     if key.starts_with("on") {
         events::handlers::attribute(ctx, el, key, None)?;
     }
@@ -165,7 +166,8 @@ fn method(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
                     .insert(key.clone(), m);
                 key
             });
-            style_query::set_dom_attribute(&state, id, key, v);
+            style_query::set_dom_attribute(&state, id, key.clone(), v);
+            svg_interfaces::members::list_changed(ctx, &el, &key)?;
             return Ok(Undefined);
         }
         "hasAttributeNS" => {

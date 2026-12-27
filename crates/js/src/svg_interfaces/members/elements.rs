@@ -1,13 +1,26 @@
 //! SVG element attributes, document access, and animation event interfaces.
 use super::*;
 pub(super) const NS: &str = "http://www.w3.org/2000/svg";
-pub(super) fn href(ctx: &mut Ctx, el: &Value) -> Js {
-    let v = attr(ctx, el, "href")?;
-    if matches!(v, Null | Undefined) {
-        attr(ctx, el, "xlink:href")
-    } else {
-        Ok(v)
+/// SVG2 uses the unqualified attribute first. Re-evaluate the key for every
+/// access because a retained SVGAnimatedString can outlive either attribute.
+fn href_key(ctx: &mut Ctx, el: &Value) -> Js<String> {
+    let id = aria::receiver(ctx, el)?;
+    if let Some(key) = creation::by_ns(ctx, id, None, "href") {
+        return Ok(key);
     }
+    if let Some(key) = creation::by_ns(ctx, id, Some("http://www.w3.org/1999/xlink"), "href") {
+        return Ok(key);
+    }
+    // Parsed SVG may store a qualified name without namespace metadata.
+    Ok(creation::by_ns(ctx, id, None, "xlink:href").unwrap_or_else(|| "href".to_owned()))
+}
+pub(super) fn href(ctx: &mut Ctx, el: &Value) -> Js {
+    let key = href_key(ctx, el)?;
+    attr(ctx, el, &key)
+}
+pub(super) fn set_href(ctx: &mut Ctx, el: &Value, value: Value) -> Js {
+    let key = href_key(ctx, el)?;
+    write(ctx, el, &key, value)
 }
 pub(super) fn target(ctx: &mut Ctx, el: &Value) -> Js {
     if let Value::Str(h) = href(ctx, el)? {
@@ -172,7 +185,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             if let Ok(url) = link(ctx, &el) {
                 ctx.member_set(&url, key, args[0].clone())?;
                 let h = ctx.member_get(&url, "href")?;
-                write(ctx, &el, "href", h)?;
+                set_href(ctx, &el, h)?;
             }
             Ok(Undefined)
         });

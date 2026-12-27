@@ -97,6 +97,17 @@ fn set_transform(ctx: &mut Ctx, obj: &Value, matrix: Value, kind: u8, angle: f64
     Ok(Undefined)
 }
 
+pub(super) fn update(ctx: &mut Ctx, obj: &Value, m: Matrix, kind: u8, angle: f64) -> Js {
+    let matrix = ctx.member_get(obj, "__matrix")?;
+    let data = ctx.member_get(&matrix, "__d")?;
+    for (i, n) in m.0.into_iter().enumerate() {
+        ctx.member_set(&data, &i.to_string(), Num(n))?;
+    }
+    ctx.member_set(obj, "__type", Num(kind as f64))?;
+    ctx.member_set(obj, "__angle", Num(angle))?;
+    Ok(Undefined)
+}
+
 fn numbers(ctx: &mut Ctx, args: &[Value]) -> Js<Vec<f64>> {
     args.iter().map(|v| ctx.coerce_number(v)).collect()
 }
@@ -105,6 +116,7 @@ pub(super) fn make(ctx: &mut Ctx, name: &str, v: &[f64]) -> Js {
     let (matrix, kind, angle) = Matrix::transform(&name.to_ascii_lowercase(), v);
     let obj = ctx.new_object_with_proto(&root(ctx, "SVGTransform"));
     let m = matrix.object(ctx)?;
+    wrappers::hidden(ctx, &m, "__transform", obj.clone())?;
     set_transform(ctx, &obj, m, kind, angle)?;
     Ok(obj)
 }
@@ -200,12 +212,20 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             op,
             n,
             Rc::new(move |ctx, this, args| {
-                if kind == "matrix" {
-                    return set_transform(ctx, &this, args[0].clone(), 1, 0.);
-                }
-                let (matrix, ty, angle) = Matrix::transform(kind, &numbers(ctx, &args[..n])?);
-                let m = matrix.object(ctx)?;
-                set_transform(ctx, &this, m, ty, angle)
+                let values = if kind == "matrix" {
+                    Matrix::read(ctx, &args[0])?.0.to_vec()
+                } else {
+                    numbers(ctx, &args[..n])?
+                };
+                let (m, ty, angle) = Matrix::transform(kind, &values);
+                update(ctx, &this, m, ty, angle)?;
+                let params = values
+                    .iter()
+                    .map(f64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                values::items::commit(ctx, &this, Some(format!("{kind}({params})")))?;
+                Ok(Undefined)
             }),
         )?;
     }
