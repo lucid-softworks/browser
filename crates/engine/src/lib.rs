@@ -4618,6 +4618,47 @@ mod tests {
     }
 
     #[test]
+    fn selection_collapse_ignores_detached_and_foreign_targets() {
+        let mut engine = load_rendered(
+            "<p>abcdef</p>",
+            "selection-collapse-detached.html",
+            320,
+            200,
+        );
+        let result = engine.console_eval(
+            r#"(() => {
+            const text = document.querySelector('p').firstChild;
+            const sel = getSelection();
+            const fragment = document.createDocumentFragment();
+            const detached = fragment.appendChild(document.createTextNode('xy'));
+            const foreign = document.implementation.createHTMLDocument('').body;
+            sel.setBaseAndExtent(text, 5, text, 1);
+            const range = sel.getRangeAt(0);
+            for (const target of [detached, foreign]) {
+                sel.collapse(target, 0);
+                if (sel.rangeCount !== 1 || sel.getRangeAt(0) !== range ||
+                    sel.anchorNode !== text || sel.anchorOffset !== 5 ||
+                    sel.focusNode !== text || sel.focusOffset !== 1) return 'changed';
+            }
+            try {
+                sel.collapse(detached, 3);
+                return 'missing error';
+            } catch (error) {
+                if (error.name !== 'IndexSizeError') return error.name;
+            }
+            sel.removeAllRanges();
+            sel.setPosition(detached, 1);
+            if (sel.rangeCount !== 0 || sel.anchorNode !== null || sel.focusNode !== null)
+                return 'created';
+            document.body.appendChild(fragment);
+            sel.collapse(detached, 1);
+            return sel.anchorNode === detached && sel.anchorOffset === 1;
+        })()"#,
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
     fn focused_input_caret_tracks_selection_without_moving_value_text() {
         fn geometry(e: &mut Engine, start: usize, end: usize, direction: &str) -> (f32, f32, f32) {
             e.console_eval(&format!(
