@@ -132,7 +132,7 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
                         Value::Num(parent_ratio),
                     ],
                 );
-                scope.drain_microtasks_for_host();
+                crate::microtask_checkpoint(scope);
             }
             let state = host_state(scope);
             if let Some(y) = crate::take_pending_scroll() {
@@ -895,12 +895,12 @@ pub(crate) fn notify_frame_images(scope: &mut Ctx) -> bool {
                     ran = true;
                 }
             }
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             ran |= matches!(
                 crate::environment::call(ctx, "__frameIntersections", &[]),
                 Ok(Value::Bool(true))
             );
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             ran
         })
         .unwrap_or(false);
@@ -931,7 +931,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_fetch_completion(ctx, completion);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -941,7 +941,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         let _ = with_realm(scope, &realm, move |ctx| {
             deliver_ws_event(ctx, id, kind, &payload);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
         });
         did_work = true;
     }
@@ -952,7 +952,7 @@ pub fn pump_frames(scope: &mut Ctx) -> (bool, usize) {
         }
         if let Ok((ran, pending)) = with_realm(scope, &realm, |ctx| {
             let ran = run_due_timers(ctx);
-            ctx.drain_microtasks_for_host();
+            crate::microtask_checkpoint(ctx);
             (ran, host_state(ctx).in_flight.get())
         }) {
             did_work |= ran;

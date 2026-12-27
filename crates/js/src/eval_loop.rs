@@ -149,6 +149,13 @@ pub(crate) fn eval_source(scope: &mut Ctx, source: &str, name: &str) -> EvalOutp
     })
 }
 
+/// All realms share Lumen's job queue. End transaction creation scopes
+/// only once the entire queue (including nested promise jobs) has drained.
+pub(crate) fn microtask_checkpoint(ctx: &mut Ctx) {
+    ctx.drain_microtasks_for_host();
+    indexeddb::end_checkpoint(ctx);
+}
+
 /// Every host operation receives the same microtask checkpoint and console
 /// capture as a script evaluated in the persistent realm.
 pub(crate) fn run_operation(
@@ -157,7 +164,7 @@ pub(crate) fn run_operation(
 ) -> EvalOutput {
     host_state(scope).console.borrow_mut().clear();
     let result = run(scope);
-    scope.drain_microtasks_for_host();
+    microtask_checkpoint(scope);
     let (value, error) = if scope.execution_cancelled() {
         (None, Some(EXECUTION_STOPPED.to_string()))
     } else {
@@ -241,7 +248,7 @@ pub(crate) fn drain_event_loop(
         // checkpoint so the `.then` chains progress within this same drain.
         if resolve_completed_fetches(scope, fetch_rx) {
             did_work = true;
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
         }
 
         // Opportunistically deliver any pending WebSocket events (non-blocking). A socket is
@@ -249,7 +256,7 @@ pub(crate) fn drain_event_loop(
         // ~one drain pass. A delivered handler may queue microtasks, so checkpoint after.
         if deliver_ws_events(scope, ws_evt_rx) {
             did_work = true;
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
         }
 
         let page_in_flight = host_state_opt(scope)
@@ -269,7 +276,7 @@ pub(crate) fn drain_event_loop(
             break;
         }
         // Run any pending Lumen microtasks/promise jobs first.
-        scope.drain_microtasks_for_host();
+        microtask_checkpoint(scope);
 
         // Then run one due timer/microtask from the JS event loop, and advance any dedicated
         // workers' loops (their queued message deliveries / fetches / timers run in their own
@@ -282,14 +289,14 @@ pub(crate) fn drain_event_loop(
         // The microtask queue is shared by all realms. Finish the page task
         // before a child frame or worker can drain it against its own globals.
         if ran {
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
         }
         let (wran, wif) = pump_realms(scope);
         worker_in_flight = wif;
         iterations += 1;
         if render_turn {
             did_work |= ran || wran;
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             // Let cooperative schedulers resume work within this frame.
             // Yield at a DOM change or a pending animation frame, and keep
             // the microtask checkpoint above between individual tasks.
@@ -311,7 +318,7 @@ pub(crate) fn drain_event_loop(
             {
                 iterations += 1;
                 did_work = true;
-                scope.drain_microtasks_for_host();
+                microtask_checkpoint(scope);
             }
             break;
         }
@@ -320,7 +327,7 @@ pub(crate) fn drain_event_loop(
         } else {
             // Nothing left in the page loop; one more microtask checkpoint in case the last timer
             // queued a job, and one more worker pump in case a microtask queued worker work.
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             let (wran2, wif2) = pump_realms(scope);
             worker_in_flight = wif2;
             if run_due_timers(scope) || wran2 {
@@ -333,7 +340,7 @@ pub(crate) fn drain_event_loop(
                         Ok(completion) => {
                             deliver_fetch_completion(scope, completion);
                             did_work = true;
-                            scope.drain_microtasks_for_host();
+                            microtask_checkpoint(scope);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         // All senders gone (shouldn't happen mid-flight): stop waiting.
@@ -354,19 +361,19 @@ pub(crate) fn drain_event_loop(
     // Even when a live load yields before its first timer, finish promise
     // jobs queued by lifecycle listeners or the last task.
     if load.is_some() {
-        scope.drain_microtasks_for_host();
+        microtask_checkpoint(scope);
     }
 
     // One final sweep: settle any completions that landed after the loop's last check, then run a
     // microtask checkpoint so their `.then` chains progress before we snapshot.
     if resolve_completed_fetches(scope, fetch_rx) {
         did_work = true;
-        scope.drain_microtasks_for_host();
+        microtask_checkpoint(scope);
     }
     // Same final sweep for WebSocket events that arrived after the loop's last pass.
     if deliver_ws_events(scope, ws_evt_rx) {
         did_work = true;
-        scope.drain_microtasks_for_host();
+        microtask_checkpoint(scope);
     }
 
     // The final sweeps must not restart a backlog after a live load yielded.
@@ -388,13 +395,13 @@ pub(crate) fn drain_event_loop(
         let mut rounds = 0usize;
         while rounds < 64 && has_mutations(scope) {
             call_global_fn(scope, "__deliverMutations", &[]);
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             // A callback may have scheduled timers; let one round of due work run so e.g. a
             // setTimeout(0) inside an observer still progresses within this drain.
             if can_run_task() {
                 run_due_timers(scope);
             }
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             did_work = true;
             rounds += 1;
         }
@@ -407,9 +414,9 @@ pub(crate) fn drain_event_loop(
         let mut rounds = 0usize;
         while can_run_task() {
             let (w, wif) = pump_realms(scope);
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             let p = can_run_task() && run_due_timers(scope);
-            scope.drain_microtasks_for_host();
+            microtask_checkpoint(scope);
             if w || p {
                 did_work = true;
             }
