@@ -1032,6 +1032,22 @@ pub(crate) fn build_box(
                 push_pre_text(doc, id, text, styles, out);
                 return;
             }
+            // Do not turn indentation into a line box. Keep just the
+            // pending separator when whitespace follows an atomic inline.
+            if !text.is_empty() && text.as_bytes().iter().all(u8::is_ascii_whitespace) {
+                if let Some(prev) = out.last_mut().filter(|b| {
+                    matches!(b.content, BoxContent::Image(_) | BoxContent::Widget(_))
+                        || matches!(
+                            display_of(b, styles),
+                            style::Display::InlineBlock
+                                | style::Display::InlineFlex
+                                | style::Display::InlineGrid
+                        )
+                }) {
+                    prev.trailing_space = true;
+                    return;
+                }
+            }
             let collapsed = collapse_whitespace(text);
             if collapsed.is_empty() {
                 return;

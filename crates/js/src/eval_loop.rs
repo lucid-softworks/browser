@@ -237,6 +237,10 @@ pub(crate) fn drain_event_loop(
     let mut budget = idle_budget;
     let mut iterations = 0usize;
     let mut did_work = false;
+    // One socket budget per interactive turn, including the final sweep.
+    // A timer that schedules another timer may otherwise consume a new
+    // batch on every pass through this loop before the host can paint.
+    let mut ws_evt_rx = ws_evt_rx;
     // Outstanding async fetches across all dedicated workers (updated each pass by pump_workers); the
     // loop stays alive on the network budget while either the page or a worker has requests pending.
     let mut worker_in_flight = 0usize;
@@ -258,6 +262,9 @@ pub(crate) fn drain_event_loop(
         // long-lived, so this never gates the loop (no `in_flight`); events simply arrive within
         // ~one drain pass. A delivered handler may queue microtasks, so checkpoint after.
         if deliver_ws_events(scope, ws_evt_rx) {
+            if render_turn {
+                ws_evt_rx = None;
+            }
             did_work = true;
             microtask_checkpoint(scope);
         }

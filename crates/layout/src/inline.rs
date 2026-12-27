@@ -108,7 +108,7 @@ pub(crate) fn layout_inline_children(
         )
     };
     let mut last_break = (0, 0., 0., 0.);
-    for item in items
+    for (item, first_piece) in items
         .into_iter()
         .flat_map(|item| emergency_breaks(item, avail, measurer))
     {
@@ -155,6 +155,7 @@ pub(crate) fn layout_inline_children(
         // A collapsed space advances the same amount whether the following
         // word continues this paint run or starts a differently colored span.
         let space_style = match (&item, cur.last()) {
+            (_, Some((InlineItem::Atomic(b), _))) if b.trailing_space => Some(&boxx.style),
             (InlineItem::Word { style, .. }, Some(_)) if leads_space => Some(style),
             // Atomic boxes have no leading text run. Measure a pending source
             // space with the preceding text's font before deciding whether to wrap.
@@ -226,7 +227,16 @@ pub(crate) fn layout_inline_children(
         if lines.len() + 1 == limit && can_wrap && cursor_x + ellipsis_width <= line_avail {
             last_break = (cur.len(), cursor_x, line_h, max_fs);
         }
-        if can_wrap && !cur.is_empty() && cursor_x + space_w + w > line_avail {
+        // Prefer a real break before an oversized word to splitting it
+        // across the space left by the preceding username or badge.
+        let move_word = first_piece
+            && (leads_space
+                || match cur.last() {
+                    Some((InlineItem::Atomic(_), _)) => true,
+                    Some((InlineItem::Word { text, .. }, _)) => text.ends_with([' ', '\t']),
+                    _ => false,
+                });
+        if can_wrap && !cur.is_empty() && (move_word || cursor_x + space_w + w > line_avail) {
             lines.push(PlacedLine {
                 top: line_top,
                 items: std::mem::take(&mut cur),
@@ -395,8 +405,39 @@ pub(crate) fn layout_inline_children(
         } else {
             measurer.line_height(line_font, None)
         };
-        // The emitted Text box's own height matches the line advance.
-        let text_lh = lh;
+        // Middle aligns the margin-box midpoint with the parent baseline
+        // plus half the x-height. A tall icon can extend the line on both
+        // sides of that midpoint. Keep text on the parent strut.
+        let half_middle = line
+            .items
+            .iter()
+            .filter_map(|(item, _)| match item {
+                InlineItem::Atomic(b) if b.style.vertical_align == style::VerticalAlign::Middle => {
+                    Some(b.dimensions.margin_box().height * 0.5)
+                }
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        let (lh, text_lh, text_offset, middle) = if half_middle > 0. {
+            let s = &boxx.style;
+            let fs = s.font_size;
+            let family = s.font_family.as_deref();
+            let strut = s
+                .line_height
+                .unwrap_or_else(|| measurer.line_height(fs, family));
+            let baseline = (strut - fs) * 0.5 + fs * 0.8;
+            let center = baseline - measurer.x_height(fs, s.font_weight, family) * 0.5;
+            let middle = center.max(half_middle);
+            let offset = middle - center;
+            (
+                lh.max(middle + half_middle).max(offset + strut),
+                strut,
+                offset,
+                middle,
+            )
+        } else {
+            (lh, lh, 0., 0.)
+        };
         // `text-indent` shifts the first line's start by the indent and shrinks its alignment box.
         let indent = if line_idx == 0 { text_indent } else { 0.0 };
         if line.top > y {
@@ -452,7 +493,7 @@ pub(crate) fn layout_inline_children(
                 );
                 tb.dimensions.content = Rect {
                     x: line_x + r.start_off,
-                    y: y + voff,
+                    y: y + text_offset + voff,
                     width: w,
                     height: text_lh,
                 };
@@ -496,7 +537,12 @@ pub(crate) fn layout_inline_children(
                     // Reposition so the atomic box's margin-box sits at (line_x + off, y).
                     let mb = ab.dimensions.margin_box();
                     let dx = (line_x + off) - mb.x;
-                    let dy = y - mb.y;
+                    let offset = match ab.style.vertical_align {
+                        style::VerticalAlign::Middle => middle - mb.height * 0.5,
+                        style::VerticalAlign::Bottom => lh - mb.height,
+                        _ => 0.,
+                    };
+                    let dy = y + offset - mb.y;
                     shift_subtree(&mut ab, dx, dy);
                     if matches!(ab.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
                         apply_relative_offset(
@@ -608,7 +654,7 @@ fn emergency_breaks(
     item: InlineItem,
     width: f32,
     measurer: &dyn TextMeasurer,
-) -> impl Iterator<Item = InlineItem> {
+) -> impl Iterator<Item = (InlineItem, bool)> {
     if let InlineItem::Word {
         text,
         style,
@@ -632,20 +678,25 @@ fn emergency_breaks(
             let pieces: Vec<_> = parts
                 .into_iter()
                 .enumerate()
-                .map(|(i, part)| InlineItem::Word {
-                    text: part.to_owned(),
-                    style: style.clone(),
-                    node: *node,
-                    leads_space: i == 0 && *leads_space,
-                    ends_space: i + 1 == len && *ends_space,
-                    leading: if i == 0 { *leading } else { 0. },
-                    trailing: if i + 1 == len { *trailing } else { 0. },
+                .map(|(i, part)| {
+                    (
+                        InlineItem::Word {
+                            text: part.to_owned(),
+                            style: style.clone(),
+                            node: *node,
+                            leads_space: i == 0 && *leads_space,
+                            ends_space: i + 1 == len && *ends_space,
+                            leading: if i == 0 { *leading } else { 0. },
+                            trailing: if i + 1 == len { *trailing } else { 0. },
+                        },
+                        i == 0,
+                    )
                 })
                 .collect();
             return None.into_iter().chain(pieces);
         }
     }
-    Some(item).into_iter().chain(Vec::new())
+    Some((item, false)).into_iter().chain(Vec::new())
 }
 
 impl InlineItem {
