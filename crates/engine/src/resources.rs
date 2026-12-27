@@ -593,6 +593,89 @@ struct SheetVisits {
     seen: std::collections::HashSet<(String, Option<String>)>,
 }
 
+// Keep import discovery, fetch limits, and diagnostics on the navigation
+// thread. Only the independent, CPU-bound body parses run in parallel.
+const PARALLEL_SHEET_BYTES: usize = 32 * 1024;
+type ParseJob = Box<dyn FnOnce() + Send>;
+
+struct SheetParsers<'scope, 'env> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    limit: usize,
+    workers: Vec<std::sync::mpsc::SyncSender<ParseJob>>,
+    sheets: Vec<css::Stylesheet>,
+    pending: Vec<(usize, std::sync::mpsc::Receiver<css::Stylesheet>)>,
+}
+
+impl<'scope, 'env> SheetParsers<'scope, 'env> {
+    fn new(scope: &'scope std::thread::Scope<'scope, 'env>) -> Self {
+        Self {
+            scope,
+            limit: std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(3)),
+            workers: vec![],
+            sheets: vec![],
+            pending: vec![],
+        }
+    }
+
+    fn push(&mut self, text: &str, base: &str, media: &Option<String>) {
+        if text.len() >= PARALLEL_SHEET_BYTES && self.limit > 0 {
+            // One queued body per worker at most. If all queues are full,
+            // parse on the caller instead of accumulating unbounded copies.
+            if self.workers.len() < self.limit {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<ParseJob>(1);
+                if std::thread::Builder::new()
+                    .spawn_scoped(self.scope, move || {
+                        for parse in rx {
+                            parse();
+                        }
+                    })
+                    .is_ok()
+                {
+                    self.workers.push(tx);
+                } else {
+                    self.limit = self.workers.len();
+                }
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let body = text.to_owned();
+            let url = base.to_owned();
+            let mut job: ParseJob = Box::new(move || {
+                let _ = tx.send(css::parse_with_base(&body, &url));
+            });
+            // A newly started worker should receive this job even if an older worker has freed its queue slot.
+            for worker in self.workers.iter().rev() {
+                match worker.try_send(job) {
+                    Ok(()) => {
+                        self.pending.push((self.sheets.len(), rx));
+                        self.sheets.push(css::Stylesheet {
+                            owner_media: media.clone(),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                    Err(
+                        std::sync::mpsc::TrySendError::Full(task)
+                        | std::sync::mpsc::TrySendError::Disconnected(task),
+                    ) => job = task,
+                }
+            }
+        }
+        let mut sheet = css::parse_with_base(text, base);
+        sheet.owner_media.clone_from(media);
+        self.sheets.push(sheet);
+    }
+
+    fn finish(mut self) -> Vec<css::Stylesheet> {
+        drop(self.workers);
+        for (i, result) in self.pending {
+            let mut sheet = result.recv().expect("stylesheet parser stopped");
+            sheet.owner_media = self.sheets[i].owner_media.take();
+            self.sheets[i] = sheet;
+        }
+        self.sheets
+    }
+}
+
 impl NavigationCss {
     pub(crate) fn refresh(
         &mut self,
@@ -642,31 +725,24 @@ impl NavigationCss {
         sources: Vec<StyleSource>,
         base: &str,
     ) -> (Vec<css::Stylesheet>, Vec<String>) {
-        let mut sheets = Vec::new();
         let mut console = Vec::new();
-
-        // Import cycles terminate independently for each enclosing media list.
         let mut visits = SheetVisits::default();
-        for source in &sources {
-            let start = sheets.len();
-            match source {
-                StyleSource::Inline(src, media) => {
-                    visits.media.clone_from(media);
-                    // Inline `<style>` may itself `@import` (rare, but cheap): resolve those against
-                    // the page/base URL, recursively pulling them in BEFORE the inline body's rules.
-                    self.process_css_text(src, base, &mut sheets, &mut console, &mut visits);
+        let sheets = std::thread::scope(|scope| {
+            let mut sheets = SheetParsers::new(scope);
+            for source in &sources {
+                match source {
+                    StyleSource::Inline(src, media) => {
+                        visits.media.clone_from(media);
+                        self.process_css_text(src, base, &mut sheets, &mut console, &mut visits);
+                    }
+                    StyleSource::External(url, media) => {
+                        visits.media.clone_from(media);
+                        self.fetch_css(url, &mut sheets, &mut console, &mut visits);
+                    }
                 }
-                StyleSource::External(url, media) => {
-                    visits.media.clone_from(media);
-                    self.fetch_css(url, &mut sheets, &mut console, &mut visits);
-                }
-            };
-            // Imported sheets share the owner's media list. Keep this separate
-            // from each rule's media query so comma lists remain independent.
-            for sheet in &mut sheets[start..] {
-                sheet.owner_media.clone_from(&visits.media);
             }
-        }
+            sheets.finish()
+        });
         self.sources = sources;
         self.base = base.to_owned();
         self.bodies
@@ -683,7 +759,7 @@ impl NavigationCss {
         &mut self,
         text: &str,
         base_url: &str,
-        sheets: &mut Vec<css::Stylesheet>,
+        sheets: &mut SheetParsers<'_, '_>,
         console: &mut Vec<String>,
         visits: &mut SheetVisits,
     ) {
@@ -693,7 +769,7 @@ impl NavigationCss {
                 None => console.push(format!("[skipped @import (unresolvable): {spec}]")),
             }
         }
-        sheets.push(css::parse_with_base(text, base_url));
+        sheets.push(text, base_url, &visits.media);
     }
 
     /// Fetch the external CSS at absolute URL `url`, then process it (following its own `@import`s).
@@ -702,7 +778,7 @@ impl NavigationCss {
     fn fetch_css(
         &mut self,
         url: &str,
-        sheets: &mut Vec<css::Stylesheet>,
+        sheets: &mut SheetParsers<'_, '_>,
         console: &mut Vec<String>,
         visits: &mut SheetVisits,
     ) {
@@ -1680,4 +1756,61 @@ pub(crate) fn draw_run(
         );
     }
     end
+}
+
+#[cfg(test)]
+mod sheet_parser_tests {
+    use super::*;
+
+    #[test]
+    fn large_sheets_preserve_import_order_media_and_base_on_refresh() {
+        let mut css = NavigationCss::default();
+        let base = "https://example.test/page";
+        let pad = format!("/*{}*/", "x".repeat(PARALLEL_SHEET_BYTES));
+        let url = "https://example.test/css/a.css";
+        let child = "https://example.test/css/b.css";
+        css.bodies.insert(
+            url.into(),
+            format!("@import 'b.css';{pad}.a{{color:red}}").into(),
+        );
+        css.bodies.insert(
+            child.into(),
+            format!("@import 'a.css';{pad}.b{{color:blue}}").into(),
+        );
+        for last in [".last", ".changed"] {
+            let (sheets, notes) = css.collect(
+                vec![
+                    StyleSource::Inline(".first{color:green}".into(), None),
+                    StyleSource::External(url.into(), Some("screen".into())),
+                    StyleSource::Inline(
+                        format!("@import 'css/b.css';{pad}{last}{{color:red}}"),
+                        Some("print".into()),
+                    ),
+                ],
+                base,
+            );
+            assert!(notes.is_empty(), "{notes:?}");
+            let order: Vec<_> = sheets
+                .iter()
+                .map(|s| {
+                    (
+                        s.rules[0].selectors[0].as_str(),
+                        s.owner_media.as_deref(),
+                        s.rules[0].base_url.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    (".first", None, Some(base)),
+                    (".b", Some("screen"), Some(child)),
+                    (".a", Some("screen"), Some(url)),
+                    (".a", Some("print"), Some(url)),
+                    (".b", Some("print"), Some(child)),
+                    (last, Some("print"), Some(base)),
+                ]
+            );
+        }
+    }
 }
