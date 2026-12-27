@@ -475,7 +475,17 @@ fn blob(ctx: &mut Ctx, args: &[Value]) -> Js {
                     | "application/ecmascript"
             ) || (mime.is_empty() && std::str::from_utf8(&data).is_ok())
             {
-                return worker::script_url(ctx, &data);
+                let source = String::from_utf8_lossy(&data).into_owned();
+                return worker::object_url(ctx, worker::ObjectUrlData::Script(source));
+            }
+            if essence == "text/html" {
+                return worker::object_url(
+                    ctx,
+                    worker::ObjectUrlData::Html {
+                        bytes: data,
+                        mime: mime.to_owned(),
+                    },
+                );
             }
             let mime = if mime.is_empty() {
                 "application/octet-stream"
@@ -568,7 +578,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                 "createObjectURL" => blob(ctx, args),
                 "revokeObjectURL" => {
                     let url = ctx.coerce_string(args.first().unwrap_or(&Undefined))?;
-                    worker::revoke_script(ctx, &url);
+                    worker::revoke_object_url(ctx, &url);
                     environment::mse::revoke(ctx, &[Value::str(url)])
                 }
                 _ => parse_static(ctx, key, args),

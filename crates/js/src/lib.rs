@@ -10088,6 +10088,70 @@ mod tests {
     }
 
     #[test]
+    fn srcdoc_overrides_and_restores_a_live_blob_frame() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const frame = document.createElement("iframe");
+            frame.src = URL.createObjectURL(new Blob(["src"], {type:"text/html"}));
+            let loads = 0;
+            frame.onload = () => {
+                const doc = frame.contentDocument;
+                console.log(doc.location.protocol, doc.body.textContent);
+                switch (++loads) {
+                    case 1: frame.setAttribute("srcdoc", "first"); break;
+                    case 2: frame.srcdoc = "second"; break;
+                    case 3: frame.removeAttribute("srcdoc"); break;
+                }
+            };
+            document.body.appendChild(frame);
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.console,
+            ["blob: src", "about: first", "about: second", "blob: src"]
+        );
+    }
+
+    #[test]
+    fn html_blob_navigation_replaces_the_frame_document() {
+        let script = r##"
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            const url = text => URL.createObjectURL(new Blob([text], {type: "text/html;charset=utf-8"}));
+            const first = url("Test");
+            const second = url("<p>One<p>Two");
+            let count = 0;
+            frame.onload = () => {
+                const doc = frame.contentDocument;
+                doc.normalize();
+                if (++count === 1) {
+                    console.log(new URL(first).origin, doc.body.textContent);
+                    URL.revokeObjectURL(first);
+                    frame.src = second + "#part";
+                } else {
+                    const paragraphs = doc.querySelectorAll("p");
+                    console.log(paragraphs.length, paragraphs[0].textContent, paragraphs[1].textContent);
+                    URL.revokeObjectURL(second);
+                    frame.src = first;
+                }
+            };
+            frame.onerror = () => console.log("revoked");
+            frame.src = first;
+        "##;
+        let (_, results) = run_with_dom(
+            html::parse("<body></body>"),
+            vec![script.to_owned()],
+            "https://example.test/",
+        );
+        assert_eq!(results[0].error, None, "{results:?}");
+        assert_eq!(
+            results[0].console,
+            ["https://example.test Test", "2 One Two", "revoked"]
+        );
+    }
+
+    #[test]
     fn iframe_contentdocument_queries_loaded_realm() {
         // Setting iframe.src navigates the frame; contentDocument exposes the loaded realm's parsed
         // document, so querySelector finds its content and the anchor decomposition works.
