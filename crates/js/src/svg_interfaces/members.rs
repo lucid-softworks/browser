@@ -162,14 +162,11 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
                             Num(n.as_num_opt().filter(|v| !v.is_nan()).unwrap_or_default())
                         }
                         Property::Enum(keywords, default) => {
-                            let index = if matches!(value, Undefined | Null) {
-                                default
-                            } else {
-                                keywords
-                                    .split_whitespace()
-                                    .position(|s| s == raw)
-                                    .map_or(0, |i| i + 1)
-                            };
+                            // Invalid and missing keywords both use this property's initial value.
+                            let index = keywords
+                                .split_whitespace()
+                                .position(|s| s == raw)
+                                .map_or(default, |i| i + 1);
                             Num(index as f64)
                         }
                         _ => Value::str(raw),
@@ -275,7 +272,9 @@ fn install_reflections(ctx: &mut Ctx) -> Js<()> {
             "over in out atop xor arithmetic",
             1,
         ),
+        ("feblend","mode","normal multiply screen darken lighten overlay color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity",1),
         ("feconvolvematrix", "edgeMode", "duplicate wrap none", 1),
+        ("fegaussianblur", "edgeMode", "duplicate wrap none", 3),
         (
             "fedisplacementmap",
             "xChannelSelector yChannelSelector",

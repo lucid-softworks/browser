@@ -5238,6 +5238,38 @@ mod tests {
     }
 
     #[test]
+    fn animated_svg_enumerations_fall_back_without_rewriting_content() {
+        let doc = html::parse(
+            r#"<script>
+            const make=tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
+            for (const [tag,name,valid] of [['clipPath','clipPathUnits','objectBoundingBox'],['feGaussianBlur','edgeMode','wrap'],['feBlend','mode','screen']]) {
+                const el=make(tag), value=el[name];
+                el.setAttribute(name,valid);
+                const selected=value.baseVal;
+                el.setAttribute(name,'');
+                const empty=value.animVal;
+                el.setAttribute(name,'invalid');
+                console.log(selected,empty,value.baseVal,value.animVal,el.getAttribute(name));
+                el.removeAttribute(name);
+                console.log(value.baseVal,value.animVal);
+            }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "2 1 1 1 invalid",
+                "1 1",
+                "2 3 3 3 invalid",
+                "3 3",
+                "3 1 1 1 invalid",
+                "1 1"
+            ]
+        );
+    }
+
+    #[test]
     fn animated_svg_numbers_use_live_attribute_defaults() {
         let doc = html::parse(
             r#"<script>
