@@ -967,6 +967,11 @@ window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_e
         let timeout = Duration::from_millis(s.script_timeout_ms);
         let start = Instant::now();
         loop {
+            // A stopped script context cannot run the callback. Waiting out the
+            // WebDriver timeout here also blocks other commands on the session.
+            if s.engine.script_execution_stopped() {
+                return Err(WdError::script_timeout());
+            }
             if s.engine.console_eval("window.__wd_async_done || 0") == "1" {
                 break;
             }
@@ -1555,6 +1560,24 @@ fn get_timeouts(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_script_stops_waiting_when_the_page_is_interrupted() {
+        let sessions = Mutex::new(Sessions::default());
+        let response = new_session("{}", &sessions).ok().unwrap();
+        let id = response.get("sessionId").unwrap().as_str().unwrap();
+        {
+            let mut sessions = sessions.lock().unwrap();
+            let session = sessions.map.get_mut(id).unwrap();
+            session.script_timeout_ms = 10_000;
+            session.engine.interrupt_handle().interrupt();
+            assert!(session.engine.script_execution_stopped());
+        }
+        let start = Instant::now();
+        let err = execute_async(id, r#"{"script":"","args":[]}"#, &sessions).unwrap_err();
+        assert_eq!(err.code, "script timeout");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn empty_shell_settles_until_content_then_yields() {
