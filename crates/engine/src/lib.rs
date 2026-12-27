@@ -5751,6 +5751,36 @@ mod tests {
     }
 
     #[test]
+    fn aria_string_setters_deliver_attribute_reactions() {
+        let doc = html::parse(
+            r#"<script>
+            customElements.define('x-aria',class extends HTMLElement {
+                static get observedAttributes(){return ['aria-atomic'];}
+                attributeChangedCallback(name,old,value,namespace){
+                    console.log(name,old,value,namespace,this.ariaAtomic);
+                }
+            });
+            const el=document.createElement('x-aria');
+            el.setAttribute=el.removeAttribute=()=>{throw Error('unexpected override');};
+            el.ariaAtomic=true;
+            el.ariaAtomic='false';
+            el.ariaAtomic=null;
+            el.ariaAtomic=null;
+            console.log(el.hasAttribute('aria-atomic'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "aria-atomic null true null true",
+                "aria-atomic true false null false",
+                "aria-atomic false null null null",
+                "false"
+            ]
+        );
+    }
+    #[test]
     fn inline_scripts_share_state_in_document_order() {
         let doc = html::parse(
             r#"<html><body><script>var x = 5;</script><script>console.log(x * 2)</script></body></html>"#,
