@@ -335,6 +335,30 @@ mod tests {
     }
 
     #[test]
+    fn matrix_stringifier_uses_internal_components_and_rejects_nonfinite_values() {
+        let doc = html::parse(
+            r#"<script>
+          console.log(String(new DOMMatrix()));
+          const m=new DOMMatrixReadOnly([1,-0,0,1,2,3]);
+          Object.defineProperty(m,"m41",{get(){throw Error("unexpected getter")}});
+          console.log(String(m));
+          console.log(String(WebKitCSSMatrix.fromMatrix({m13:4,m43:7})));
+          try {String(new DOMMatrix([1,0,0,1,Infinity,0]))} catch(e){console.log(e.name)}
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "matrix(1, 0, 0, 1, 0, 0)",
+                "matrix(1, 0, 0, 1, 2, 3)",
+                "matrix3d(1, 0, 4, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 7, 1)",
+                "InvalidStateError"
+            ]
+        );
+    }
+
+    #[test]
     fn matrix_dictionary_validation_precedes_canvas_mutation() {
         let doc = html::parse(
             r#"<canvas width=10 height=10></canvas><script>
