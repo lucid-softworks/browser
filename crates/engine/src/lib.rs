@@ -2096,6 +2096,31 @@ mod tests {
     }
 
     #[test]
+    fn computed_hsl_preserves_slash_alpha() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div id="sample"></div>"#,
+            "browser_hsl_alpha.html",
+            320,
+            200,
+        );
+        for (component, expected) in [
+            (" / 0.5", "rgba(89, 166, 89, 0.5)"),
+            (" / 50%", "rgba(89, 166, 89, 0.5)"),
+            (" / 0", "rgba(89, 166, 89, 0)"),
+            (" / 0%", "rgba(89, 166, 89, 0)"),
+            ("", "rgb(89, 166, 89)"),
+        ] {
+            assert_eq!(
+                e.console_eval(&format!(
+                "sample.style.color = 'hsl(120 30% 50%{component})'; getComputedStyle(sample).color"
+            )),
+                expected,
+                "alpha {component}"
+            );
+        }
+    }
+
+    #[test]
     fn color_scheme_dark_gives_dark_canvas() {
         // `color-scheme: dark` (only dark) → dark canvas regardless of OS flag.
         let html = "<html style=\"color-scheme: dark\"><body>hi</body></html>";
