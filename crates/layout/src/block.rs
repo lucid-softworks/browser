@@ -1577,13 +1577,9 @@ fn layout_position_candidate(
         }
     });
 
-    // Resolve positioned image percentages against the padding box now that
-    // both axes are definite. Build-time image sizes are intrinsic fallbacks.
-    if matches!(boxx.content, BoxContent::Image(_))
-        && !boxx.style.is_iframe
-        && !boxx.style.is_svg
-        && !boxx.style.is_video_poster
-    {
+    // Positioned images and widgets use the containing padding box for
+    // percentages. Intrinsic sizes (e.g. a checkbox's 13px) are fallbacks.
+    if replaced && !boxx.style.is_iframe && !boxx.style.is_svg && !boxx.style.is_video_poster {
         if cs.width_pct.is_some() {
             replaced_w = explicit_w.unwrap_or(replaced_w);
         }

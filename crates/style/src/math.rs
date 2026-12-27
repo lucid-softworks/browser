@@ -55,10 +55,10 @@ impl Metrics {
             "rem" => self.rfs,
             "lh" => self.fs * 1.2,
             "rlh" => self.rfs * 1.2,
-            "vw" | "vi" => self.vw / 100.,
-            "vh" | "vb" => self.vh / 100.,
-            "vmax" => self.vw.max(self.vh) / 100.,
-            "vmin" => self.vw.min(self.vh) / 100.,
+            "vw" | "vi" | "svw" | "lvw" | "dvw" | "svi" | "lvi" | "dvi" => self.vw / 100.,
+            "vh" | "vb" | "svh" | "lvh" | "dvh" | "svb" | "lvb" | "dvb" => self.vh / 100.,
+            "vmax" | "svmax" | "lvmax" | "dvmax" => self.vw.max(self.vh) / 100.,
+            "vmin" | "svmin" | "lvmin" | "dvmin" => self.vw.min(self.vh) / 100.,
             _ => return None,
         })
     }
@@ -76,6 +76,28 @@ pub(crate) enum Quantity {
     Length(f64, f64),
 }
 impl Quantity {
+    fn compare(self, other: Self, minimum: bool) -> Option<Self> {
+        use Quantity::*;
+        let choose = |a: f64, b: f64| {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if minimum {
+                a.min(b)
+            } else {
+                a.max(b)
+            }
+        };
+        Some(match (self, other) {
+            (Scalar(a), Scalar(b)) => Scalar(choose(a, b)),
+            (Angle(a), Angle(b)) => Angle(choose(a, b)),
+            (Time(a), Time(b)) => Time(choose(a, b)),
+            (Resolution(a), Resolution(b)) => Resolution(choose(a, b)),
+            (Flex(a), Flex(b)) => Flex(choose(a, b)),
+            (Length(a, 0.), Length(b, 0.)) => Length(choose(a, b), 0.),
+            (Length(0., a), Length(0., b)) => Length(0., choose(a, b)),
+            _ => return None,
+        })
+    }
     fn scale(self, n: f64) -> Self {
         match self {
             Self::Resolution(x) => Self::Resolution(x * n),
@@ -196,6 +218,7 @@ fn stepped(strategy: &str, a: f64, b: f64) -> f64 {
     }
 }
 struct Parser<'a> {
+    allow_size: bool,
     container_width: Option<f64>,
     basis: Option<f64>,
     rest: &'a str,
@@ -291,7 +314,11 @@ impl Parser<'_> {
             return None;
         }
         let s = self.rest.trim_start();
-        let mut lhs = if let Some(inner) = s.strip_prefix("calc(").or_else(|| s.strip_prefix('(')) {
+        let mut lhs = if self.allow_size && s.starts_with("size") {
+            self.rest = &s[4..];
+            // Type-check against a length, retaining the keyword for layout.
+            Quantity::Length(1., 0.)
+        } else if let Some(inner) = s.strip_prefix("calc(").or_else(|| s.strip_prefix('(')) {
             self.rest = inner;
             let n = self.expr(0, depth + 1)?;
             // CSS closes open function blocks at the end of a declaration.
@@ -299,6 +326,18 @@ impl Parser<'_> {
                 self.rest = self.rest.trim_start().strip_prefix(')')?;
             }
             n
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(k, _)| matches!(*k, "min" | "max"))
+        {
+            self.rest = inner;
+            let mut result = self.expr(0, depth + 1)?;
+            while let Some(tail) = self.rest.trim_start().strip_prefix(',') {
+                self.rest = tail;
+                result = result.compare(self.expr(0, depth + 1)?, name == "min")?;
+            }
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            result
         } else if let Some(inner) = s.strip_prefix("atan2(") {
             use Quantity::*;
             self.rest = inner;
@@ -448,6 +487,7 @@ pub(crate) fn parse_with_container(
 ) -> Option<Quantity> {
     let s = s.trim().to_ascii_lowercase();
     let mut parser = Parser {
+        allow_size: false,
         container_width,
         rest: &s,
         metrics,
@@ -539,6 +579,19 @@ pub fn valid(s: &str) -> bool {
         Some(Quantity::Scalar(_) | Quantity::Length(_, _))
     )
 }
+/// A calc-size() argument must resolve to a length-percentage, never
+/// a bare number, even for zero. Only the second argument may use size.
+pub fn valid_size_term(s: &str, allow_size: bool) -> bool {
+    let mut parser = Parser {
+        allow_size,
+        container_width: None,
+        basis: Some(1.),
+        rest: s,
+        metrics: Metrics::default(),
+    };
+    matches!(parser.expr(0, 0), Some(Quantity::Length(..))) && parser.rest.trim().is_empty()
+}
+
 pub fn fold(s: &str) -> Option<String> {
     if !s.split_once('(').is_some_and(|(name, _)| {
         matches!(
@@ -598,7 +651,7 @@ pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
     })
 }
 impl Metrics {
-    pub(crate) fn dimension(self, name: &str, s: &str, basis: Option<f32>) -> Option<String> {
+    pub fn dimension(self, name: &str, s: &str, basis: Option<f32>) -> Option<String> {
         match (name, parse_with_basis(s, self, basis.map(f64::from))?) {
             ("image-resolution", Quantity::Resolution(n)) if n >= 0. => {
                 Some(format!("{}dppx", fmt(n)))
@@ -641,6 +694,8 @@ pub fn has_step_or_sign(v: &str) -> bool {
         || v.contains("round(")
         || v.contains("mod(")
         || v.contains("rem(")
+        || v.contains("min(")
+        || v.contains("max(")
 }
 impl Metrics {
     pub fn current(font_size: f32) -> Self {

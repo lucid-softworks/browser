@@ -511,6 +511,27 @@ mod tests {
     }
 
     #[test]
+    fn font_face_variation_ranges_are_absolute_and_atomic() {
+        let mut e = load_rendered(
+            "<style>@font-face {font-family: Demo; font-weight:lighter;}</style>",
+            "face.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const f=document.styleSheets[0].cssRules[0].style;
+            const out=[f.fontWeight];
+            f.fontWeight='calc(100 + 100) 900';
+            for(const bad of ['bolder', '100 1001', '500 200 300']) f.fontWeight=bad;
+            f.fontStretch='50% 50%';
+            f.fontStyle='oblique 20deg 10deg';
+            f.fontStyle='oblique 91deg';
+            document.body.style.fontWeight='lighter';
+            return [...out,f.fontWeight,f.fontStretch,f.fontStyle,document.body.style.fontWeight].join('|')
+        })()"#),"|calc(200) 900|50%|oblique 20deg 10deg|lighter");
+    }
+
+    #[test]
     fn unicode_range_descriptor_rejects_invalid_lists_atomically() {
         let doc = html::parse(
             r#"<style>@font-face {font-family: Demo; src: url(a.ttf); unicode-range: U+0041}</style>
@@ -729,41 +750,21 @@ mod tests {
     }
 
     #[test]
-    fn async_category_route_replaces_loading_title_and_paints_thread_links() {
-        let mut e = load_rendered(
-            r#"<html lang="yue"><head><meta charset="utf-8"><title>載入中...</title>
-            <style>body{margin:0}nav{height:48px}main{width:384px}a{display:block;height:72px}</style>
-            </head><body><nav></nav><main></main><script>
-              history.replaceState(null, '', '/category/1');
-              fetch('data:application/json,%5B17,23%5D').then(r => r.json()).then(ids => {
-                requestAnimationFrame(() => {
-                  document.title = '吹水台 | Forum';
-                  document.querySelector('nav').textContent = '吹水台';
-                  const list = document.createDocumentFragment();
-                  for (const id of ids) {
-                    const link = document.createElement('a');
-                    link.href = '/thread/' + id + '/page/1';
-                    link.textContent = '討論 ' + id;
-                    list.appendChild(link);
-                  }
-                  document.querySelector('main').replaceChildren(list);
-                });
-              });
-            </script></body></html>"#,
-            "browser_category_route.html",
-            1280,
-            800,
-        );
-        for _ in 0..4 {
-            e.tick();
-        }
-        assert_eq!(e.console_eval("document.title"), "吹水台 | Forum");
-        assert_eq!(e.console_eval("location.pathname"), "/category/1");
-        assert_eq!(e.console_eval("document.links.length"), "2");
-        e.render();
-        for (y, path) in [(70., "/thread/17/page/1"), (142., "/thread/23/page/1")] {
-            assert!(e.link_at(40., y).is_some_and(|href| href.ends_with(path)));
-        }
+    fn calc_size_scopes_size_and_checks_the_intrinsic_basis() {
+        let mut e = load_rendered("<div></div>", "calc-size.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const s=document.querySelector('div').style;
+            s.width='calc-size(auto, size)';
+            const initial=s.width;
+            s.width='calc-size(any, size)';
+            s.maxHeight='calc-size(auto, size)';
+            s.flexBasis='calc-size(content, size / 2)';
+            s.minWidth='calc-size(calc-size(1in, size), 20px + size * 2)';
+            return [initial,s.width,s.maxHeight,s.flexBasis,s.minWidth,
+                    CSS.supports('width','calc-size(any, 0)'),
+                    CSS.supports('width','calc-size(10px, sign(size) * size)'),
+                    CSS.supports('width','calc-size(min-content, size, 5px)')].join('|');
+        })()"#),"calc-size(auto, size)|calc-size(auto, size)||calc-size(content, 0.5 * size)|calc-size(calc-size(96px, size), 20px + (2 * size))|false|true|false");
     }
 
     #[test]
@@ -860,6 +861,76 @@ mod tests {
             e.console_eval("eventsSeen.join()"),
             "timer,first,same,timer,next"
         );
+    }
+
+    #[test]
+    fn mask_shorthand_resets_border_longhands_and_keeps_layer_images() {
+        let doc = html::parse(
+            r#"<script>
+          const s=document.createElement("div").style;
+          s.maskBorderMode="luminance";
+          s.maskBorderSource="url(old.svg)";
+          s.maskBorderWidth="4px";
+          s.mask='url("Icon.svg") repeat-x top left';
+          console.log(s.maskImage,s.maskPosition,s.maskRepeat);
+          console.log(s.maskBorderMode,s.maskBorderSource,s.maskBorderWidth,s.maskBorderOutset,s.maskBorderRepeat,s.maskBorderSlice);
+          s.mask="none / auto";
+          console.log(s.maskImage);
+          s.mask='url("a,b") center / contain no-repeat, none alpha';
+          console.log(s.maskImage,s.maskSize,s.maskMode,s.maskBorderMode);
+          s.mask="";
+          console.log(s.length);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                r#"url("Icon.svg") left top repeat-x"#,
+                "alpha none auto 0 stretch 0",
+                r#"url("Icon.svg")"#,
+                r#"url("a,b"), none contain, auto match-source, alpha alpha"#,
+                "0"
+            ]
+        );
+    }
+
+    #[test]
+    fn async_category_route_replaces_loading_title_and_paints_thread_links() {
+        let mut e = load_rendered(
+            r#"<html lang="yue"><head><meta charset="utf-8"><title>載入中...</title>
+            <style>body{margin:0}nav{height:48px}main{width:384px}a{display:block;height:72px}</style>
+            </head><body><nav></nav><main></main><script>
+              history.replaceState(null, '', '/category/1');
+              fetch('data:application/json,%5B17,23%5D').then(r => r.json()).then(ids => {
+                requestAnimationFrame(() => {
+                  document.title = '吹水台 | Forum';
+                  document.querySelector('nav').textContent = '吹水台';
+                  const list = document.createDocumentFragment();
+                  for (const id of ids) {
+                    const link = document.createElement('a');
+                    link.href = '/thread/' + id + '/page/1';
+                    link.textContent = '討論 ' + id;
+                    list.appendChild(link);
+                  }
+                  document.querySelector('main').replaceChildren(list);
+                });
+              });
+            </script></body></html>"#,
+            "browser_category_route.html",
+            1280,
+            800,
+        );
+        for _ in 0..4 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("document.title"), "吹水台 | Forum");
+        assert_eq!(e.console_eval("location.pathname"), "/category/1");
+        assert_eq!(e.console_eval("document.links.length"), "2");
+        e.render();
+        for (y, path) in [(70., "/thread/17/page/1"), (142., "/thread/23/page/1")] {
+            assert!(e.link_at(40., y).is_some_and(|href| href.ends_with(path)));
+        }
     }
 
     #[test]
@@ -2234,6 +2305,32 @@ mod tests {
                 "false/true false/true false/true true/false"
             ]
         );
+    }
+
+    #[test]
+    fn positioned_widget_overlays_label_for_delegated_clicks() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+            <div style="position:relative;width:180px;height:44px">
+             <input type="checkbox" id="trigger" style="position:absolute;top:0;left:0;width:100%;height:100%;margin:0;opacity:0;z-index:2">
+             <label for="trigger" style="display:block;width:180px;height:44px"><span>Languages</span></label>
+            </div>
+            <script>
+              document.addEventListener('click', e=>{
+                e.preventDefault();
+                if(e.target.id==='trigger') document.body.dataset.menu='open';
+              });
+            </script>"#,
+            "widget-overlay.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(90,22).id"),
+            "trigger"
+        );
+        e.dispatch_click(90., 22.);
+        assert_eq!(e.console_eval("document.body.dataset.menu"), "open");
     }
 
     #[test]
@@ -4759,6 +4856,21 @@ mod tests {
     }
 
     #[test]
+    fn clip_path_rejects_invalid_shapes_without_replacing_the_previous_value() {
+        let mut e = load_rendered("<div></div>", "clip-path-parsing.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.clipPath='fill-box';const first=s.clipPath;
+            s.clipPath='content-box circle(8px at 20% 30%)';
+            for(const v of ['auto','circle(-2px)','inset(0 round -2%)','polygon(1%)','fill-box view-box','path("M0 0 L")']){
+                if(CSS.supports('clip-path',v))return v;
+                s.clipPath=v;
+            }
+            return first+'|'+s.clipPath;
+        })()"#),"fill-box|circle(8px at 20% 30%) content-box");
+    }
+
+    #[test]
     fn shape_insets_compute_offsets_and_elliptical_radii_independently() {
         let doc = html::parse(
             r#"<body><script>
@@ -5243,6 +5355,31 @@ mod tests {
         assert!(
             painted_pixels_in(&e, cr) > painted_pixels_in(&e, ur),
             "checked checkbox should differ (more fill) than unchecked"
+        );
+    }
+
+    #[test]
+    fn minmax_invalid_writes_preserve_prior_typed_values() {
+        let mut e = load_rendered("<div></div>", "minmax-invalid.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const s=document.querySelector('div').style;
+            for (const [key,valid,bad] of [
+                ['transitionDelay','min(1s, 500ms), 2s',['min()', 'max(1s,)', 'min(1s, 0deg)']],
+                ['rotate','max(1deg, 2turn)',['min(,)', 'max(5deg, 0%)']],
+                ['transform','rotate(min(1turn, 30deg))',['rotate(max())','rotate(min(5deg, 0))']],
+                ['marginLeft','max(1%, 2px)',['min(1% + )','max(0s, 1%)']]
+            ]){
+                s[key]=valid;
+                const previous=s[key];
+                if (!previous)return key+' rejected';
+                for(const value of bad){s[key]=value;if(s[key]!==previous)return value;}
+            }
+            return 'ok';
+        })()"#
+            ),
+            "ok"
         );
     }
 
@@ -7693,6 +7830,38 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with('⚠') && l.contains("boom")),
             "got {console:?}"
+        );
+    }
+
+    #[test]
+    fn sanitizer_config_is_canonical_private_and_reusable() {
+        let doc = html::parse(
+            r#"<p>old</p><script>
+          const el=document.querySelector("p"), s=new Sanitizer({elements:["b"],attributes:["title"]});
+          const copy=s.get();
+          console.log(s instanceof Sanitizer,copy.elements[0].namespace,copy.attributes[0].namespace,copy.dataAttributes);
+          copy.elements.length=0;
+          el.setHTML("<b title='ok'>yes</b><i>no</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          console.log(s.allowElement("i"),s.allowElement("i"),s.removeElement("b"));
+          el.setHTML("<b>no</b><i>yes</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          for(const cfg of [{elements:[],removeElements:[]},{attributes:["id",{name:"id",namespace:""}]}]){
+            try {new Sanitizer(cfg)}catch(e){console.log(e.name)}
+          }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true http://www.w3.org/1999/xhtml null true",
+                r#"<b title="ok">yes</b>"#,
+                "true false true",
+                "<i>yes</i>",
+                "TypeError",
+                "TypeError"
+            ]
         );
     }
 

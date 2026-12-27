@@ -20,6 +20,8 @@ mod display;
 pub use display::display_value;
 mod filters;
 pub use filters::serialize_filter;
+mod font_face;
+pub use font_face::font_face_range;
 mod gradient;
 pub use gradient::serialize_gradient;
 mod lengths;
