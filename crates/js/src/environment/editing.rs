@@ -50,6 +50,7 @@ fn command(ctx: &mut Ctx, doc: Value, _: &str, args: &[Value]) -> Js {
             true
         }
         "removeformat" => format::remove(ctx)?,
+        "inserthorizontalrule" => html_fragment::horizontal_rule(ctx)?,
         "inserthtml" => {
             let html = ctx.coerce_string(value)?;
             insert_html(ctx, &html)?
@@ -72,7 +73,11 @@ use html_fragment::insert_html;
 fn query(ctx: &mut Ctx, doc: Value, op: &str, args: &[Value]) -> Js {
     let name = ctx.coerce_string(arg(args, 0))?.to_ascii_lowercase();
     let global = matches!(name.as_str(), "stylewithcss" | "defaultparagraphseparator");
-    let supported = global || matches!(name.as_str(), "removeformat" | "inserthtml");
+    let supported = global
+        || matches!(
+            name.as_str(),
+            "removeformat" | "inserthtml" | "inserthorizontalrule"
+        );
     Ok(match op {
         "queryCommandSupported" => Bool(supported),
         "queryCommandEnabled" => Bool(supported && (global || active_range(ctx)?.is_some())),
