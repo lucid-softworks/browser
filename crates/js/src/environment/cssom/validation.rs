@@ -186,6 +186,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "align-self" | "align-content" | "justify-self" | "justify-content" => align(name, v),
         "flex-basis" => one("auto content fit-content min-content max-content", v) || dimension(v),
         "flex" => shorthand::flex(v).is_some(),
+        "box-shadow" => style::serialize_box_shadow(value).is_some(),
         "position-area" => style::position_area(v, false).is_some(),
         "position-anchor" => v == "auto" || super::selector::dashed_ident(v),
         "anchor-name" | "position-try-fallbacks" => {

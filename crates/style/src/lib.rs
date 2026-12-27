@@ -43,6 +43,7 @@ pub use colors::system_color;
 pub use computed_style::*;
 pub use declaration::{canvas_font, parse_font_shorthand, FontShorthand};
 pub use lengths::*;
+pub use parse_props::serialize_box_shadow;
 pub use relative_rgb::serialize_relative_rgb;
 pub use selector::*;
 pub use serialize::*;
@@ -219,7 +220,7 @@ mod tests {
 
     #[test]
     fn box_shadow_single_with_rgba() {
-        let s = parse_box_shadows("2px 4px 8px rgba(0,0,0,.5)", (0, 0, 0), (0, 0, 0));
+        let s = parse_box_shadows("2px 4px 8px rgba(0,0,0,.5)", (0, 0, 0), (0, 0, 0), 16.);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].dx, 2.0);
         assert_eq!(s[0].dy, 4.0);
@@ -231,7 +232,7 @@ mod tests {
 
     #[test]
     fn box_shadow_two_layers() {
-        let s = parse_box_shadows("2px 2px 4px black, 0 0 10px red", (0, 0, 0), (0, 0, 0));
+        let s = parse_box_shadows("2px 2px 4px black, 0 0 10px red", (0, 0, 0), (0, 0, 0), 16.);
         assert_eq!(s.len(), 2);
         assert_eq!(s[1].blur, 10.0);
         assert_eq!(
@@ -247,7 +248,7 @@ mod tests {
 
     #[test]
     fn box_shadow_inset_with_spread() {
-        let s = parse_box_shadows("inset 1px 2px 3px 4px #000", (0, 0, 0), (0, 0, 0));
+        let s = parse_box_shadows("inset 1px 2px 3px 4px #000", (0, 0, 0), (0, 0, 0), 16.);
         assert_eq!(s.len(), 1);
         assert!(s[0].inset);
         assert_eq!(s[0].spread, 4.0);

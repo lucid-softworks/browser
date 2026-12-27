@@ -8696,6 +8696,20 @@ mod tests {
     }
 
     #[test]
+    fn box_shadow_validates_the_entire_list_before_replacing_it() {
+        let mut e = load_rendered("<div></div>", "box-shadow-validation.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.boxShadow='inset 1px -2px red, 3px 4px 0 -5px';
+            for(const value of ['auto','1px','inset 1px inset 2px','red 1px 2px, 4px 2px -3px','1px 2px,','1px red 2px','2px 3px 0 1px 5px']){
+                if(CSS.supports('box-shadow',value))return value;
+                s.boxShadow=value;
+            }
+            return s.boxShadow;
+        })()"#),"red 1px -2px inset, 3px 4px 0px -5px");
+    }
+
+    #[test]
     fn hidden_attribute_suppresses_layout_and_focus_unless_overridden() {
         let mut e = load_rendered(
             r#"<!doctype html><style>section {display:block}</style>
