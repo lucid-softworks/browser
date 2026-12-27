@@ -342,13 +342,15 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
             }
         }
     };
-    if attr == "src"
-        && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="video")
+    if (attr == "src"
+        && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="video"))
+        || (attr == "type"
+            && matches!(&state.doc.borrow().get(id).data,dom::NodeData::Element(el) if el.tag=="input"))
     {
         return ctx.invoke(
             root(ctx, "reflection.set"),
             obj,
-            &[Value::str("src"), Value::from_string(value)],
+            &[Value::str(attr), Value::from_string(value)],
         );
     }
     style_query::set_dom_attribute(&state, id, attr.into(), value);

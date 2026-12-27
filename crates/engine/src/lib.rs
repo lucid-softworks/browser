@@ -6341,6 +6341,56 @@ mod tests {
     }
 
     #[test]
+    fn input_type_changes_sanitize_live_values_and_reset_selection() {
+        let doc = html::parse(
+            r#"<body><input type=hidden><script>
+            const input = document.querySelector("input");
+            input.value = "  foo\r\nbar  ";
+            input.type = "text";
+            console.log(JSON.stringify([input.value, input.defaultValue, input.selectionStart]));
+            input.setSelectionRange(2,5,"backward");
+            input.setAttribute("type","search");
+            console.log(input.selectionStart, input.selectionEnd, input.selectionDirection);
+            input.type = 'url';
+            console.log(input.value);
+            input.type = 'number';
+            console.log(input.value === '', input.selectionStart === null);
+            input.type = 'range';
+            console.log(input.value);
+            input.type = 'color';
+            console.log(input.value);
+            input.type = "hidden";
+            input.value = "a\rb";
+            input.removeAttribute("type");
+            console.log(input.value, input.selectionStart);
+            input.type = "hidden";
+            if (input.value !== "ab") throw Error("unsanitized value returned");
+            input.type = "text";
+            input.value = "2024-02-29 09:15:00";
+            input.type = "datetime-local";
+            console.log(input.value);
+            input.type = "file";
+            try { input.value="a"; } catch(e) { console.log(e.name, input.value === ""); }
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                r#"["  foobar  ","  foo\r\nbar  ",0]"#,
+                "2 5 backward",
+                "foobar",
+                "true true",
+                "50",
+                "#000000",
+                "ab 0",
+                "2024-02-29T09:15",
+                "InvalidStateError true"
+            ]
+        );
+    }
+
+    #[test]
     fn hidden_input_keeps_its_form_value_without_a_layout_box() {
         let mut e = load_rendered(
             r#"<form><input id="price" name="price" type="HiDdEn" value="42"

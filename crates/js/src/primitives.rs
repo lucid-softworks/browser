@@ -332,7 +332,7 @@ fn prim_input_value(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let state = host_state(scope);
     let value = node
         .and_then(|node| match &state.doc.borrow().get(node).data {
-            dom::NodeData::Element(element) => element.current_value().map(str::to_owned),
+            dom::NodeData::Element(element) => Some(environment::input::value(element)),
             _ => None,
         })
         .unwrap_or_default();

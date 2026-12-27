@@ -23,6 +23,7 @@ pub(super) mod focus;
 pub(super) mod form;
 pub(super) mod frames;
 pub(super) mod headers;
+pub(super) mod input;
 pub(crate) mod lifecycle;
 pub(super) mod location;
 pub(super) mod locks;

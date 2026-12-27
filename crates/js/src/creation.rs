@@ -240,6 +240,9 @@ pub(super) fn install_attributes(
                     key
                 };
                 style_query::set_dom_attribute(&state, id, key, decode_lumen_string(&value));
+                if name == "type" {
+                    environment::input::selection(ctx, &obj)?;
+                }
                 if name == "srcdoc" {
                     attributes::srcdoc_changed(ctx, &obj, id)?;
                 }
