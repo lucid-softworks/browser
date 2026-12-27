@@ -3505,6 +3505,100 @@ mod tests {
     }
 
     #[test]
+    fn nested_columns_balance_separate_sets_around_a_fragmented_spanner() {
+        let mut doc = dom::Document::new();
+        let outer = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            outer,
+            "style",
+            "columns:2;column-gap:5px;width:105px;height:100px;column-fill:auto",
+        );
+        let inner = doc.append_element(outer, "div");
+        set_attr(&mut doc, inner, "style", "columns:2;column-gap:2px");
+        let before = doc.append_element(inner, "div");
+        set_attr(&mut doc, before, "style", "height:40px");
+        let span = doc.append_element(inner, "div");
+        set_attr(&mut doc, span, "style", "column-span:all;height:160px");
+        let after = doc.append_element(inner, "div");
+        set_attr(&mut doc, after, "style", "height:40px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let columns = find_box(&tree, &|b| b.node == Some(outer)).unwrap();
+        assert_eq!(columns.children.len(), 2);
+        let boxes = |fragment: &LayoutBox| {
+            fragment
+                .children
+                .iter()
+                .map(|child| {
+                    let rect = child.dimensions.content;
+                    (child.node.unwrap(), rect.x, rect.y, rect.width, rect.height)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            boxes(&columns.children[0]),
+            [
+                (before, 0., 0., 24., 20.),
+                (before, 26., 0., 24., 20.),
+                (span, 0., 20., 50., 80.)
+            ]
+        );
+        assert_eq!(
+            boxes(&columns.children[1]),
+            [
+                (span, 55., 0., 50., 80.),
+                (after, 55., 80., 24., 20.),
+                (after, 81., 80., 24., 20.)
+            ]
+        );
+    }
+
+    #[test]
+    fn consecutive_spanners_resume_without_restarting_the_first_column_set() {
+        let mut doc = dom::Document::new();
+        let outer = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            outer,
+            "style",
+            "columns:2;column-gap:0;width:100px;height:100px",
+        );
+        let inner = doc.append_element(outer, "div");
+        set_attr(&mut doc, inner, "style", "columns:2;column-gap:0");
+        let spans = std::array::from_fn::<_, 3, _>(|_| {
+            let span = doc.append_element(inner, "div");
+            set_attr(&mut doc, span, "style", "column-span:all;height:60px");
+            span
+        });
+        let after = doc.append_element(inner, "div");
+        set_attr(&mut doc, after, "style", "height:40px");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let columns = find_box(&tree, &|b| b.node == Some(outer)).unwrap();
+        let parts: Vec<_> = columns
+            .children
+            .iter()
+            .flat_map(|fragment| &fragment.children)
+            .map(|child| {
+                let rect = child.dimensions.content;
+                (child.node.unwrap(), rect.x, rect.y, rect.height)
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (spans[0], 0., 0., 60.),
+                (spans[1], 0., 60., 40.),
+                (spans[1], 50., 0., 20.),
+                (spans[2], 50., 20., 60.),
+                (after, 50., 80., 20.),
+                (after, 75., 80., 20.)
+            ]
+        );
+    }
+
+    #[test]
     fn grid_min_height_contributes_once_across_column_fragments() {
         let mut doc = dom::Document::new();
         let columns = doc.append_element(doc.root(), "div");
