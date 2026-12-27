@@ -190,6 +190,9 @@ pub(super) fn value(name: &str, v: &str) -> String {
         {
             anchor::serialize(&s, 0).unwrap_or(s)
         }
+        "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
+            super::shorthand::grid::line(v.trim()).unwrap_or(s)
+        }
         "font-family" => style::serialize_font_family(v).unwrap_or_default(),
         "background-image" if s.contains("-gradient(") => {
             style::serialize_gradient(&s).unwrap_or(s)

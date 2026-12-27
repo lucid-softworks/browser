@@ -123,6 +123,15 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if name == "will-change" {
         return will_change(v);
     }
+    if matches!(name, "grid-area" | "grid-row" | "grid-column") {
+        return shorthand::grid::expand(name, value).is_some();
+    }
+    if matches!(
+        name,
+        "grid-row-start" | "grid-column-start" | "grid-column-end" | "grid-row-end"
+    ) {
+        return shorthand::grid::line(value.trim()).is_some();
+    }
     if name == "font" {
         return one("caption icon menu message-box small-caption status-bar", v)
             || style::parse_font_shorthand(value).is_some();

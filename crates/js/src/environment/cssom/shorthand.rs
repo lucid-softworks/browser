@@ -1,4 +1,5 @@
 //! Shorthand expansion and CSSOM value serialization use identical longhand order.
+pub(super) mod grid;
 use super::{calc, syntax::*, tables::*};
 pub(super) mod mask;
 
@@ -217,6 +218,7 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
                     .collect(),
             );
         }
+        "grid-row" | "grid-column" | "grid-area" => return grid::expand(name, v),
         "font-variant" => return variant(s),
         "contain-intrinsic-size" => return intrinsic(v),
         "marker" => vec![v; 3],
@@ -374,6 +376,7 @@ pub(super) fn serialize(name: &str, v: &[&str]) -> String {
                 "medium",
             )
         }
+        "grid-row" | "grid-column" | "grid-area" => grid::serialize(name, v),
         "border-image" if v == IMAGE => "none".into(),
         "border-top" | "border-right" | "border-bottom" | "border-left" | "column-rule" => {
             omit(v, &["medium", "none", "currentcolor"], "medium")
