@@ -294,7 +294,8 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
         ],
         "option" => &[
             Attr("disabled", "disabled", Flag),
-            Attr("label", "label", Text),
+            Attr("text", "", OptionText),
+            Attr("label", "label", OptionValue),
             Attr("defaultSelected", "selected", Flag),
             Attr("selected", "selected", Flag),
             Attr("value", "value", OptionValue),

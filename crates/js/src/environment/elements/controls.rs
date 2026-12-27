@@ -73,7 +73,8 @@ fn option_value(ctx: &mut Ctx, el: &Value) -> Js {
     if !matches!(v, Null | Undefined) {
         return Ok(v);
     }
-    Ok(Value::str(field(ctx, el, "textContent")?.trim()))
+    let id = node(ctx, el)?;
+    reflection::option_text(ctx, id)
 }
 use dom::{Document, NodeData, NodeId};
 pub(super) fn node(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
