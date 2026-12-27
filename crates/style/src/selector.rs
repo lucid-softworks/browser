@@ -2151,7 +2151,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          strong { font-weight: bold }
          i { font-style: italic }
          em { font-style: italic }
-         a { text-decoration: underline; color: #0000ee }
+         a[href] { text-decoration: underline; color: #0000ee }
          u, ins { text-decoration: underline }
          s, del, strike { text-decoration: line-through }
          abbr[title] { text-decoration: underline }

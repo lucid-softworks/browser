@@ -388,6 +388,9 @@ enum ElementName {
 pub(crate) fn arena_name(ctx: &mut Ctx, data: &dom::NodeData) -> Value {
     use dom::NodeData::*;
     match data {
+        Element(e) if e.namespace.as_deref() == Some("http://www.w3.org/1998/Math/MathML") => {
+            js_str(ctx, &e.tag)
+        }
         Element(e) => js_str(ctx, &e.tag.to_ascii_lowercase().to_uppercase()),
         Text(_) => Value::str("#text"),
         Comment(_) => Value::str("#comment"),
