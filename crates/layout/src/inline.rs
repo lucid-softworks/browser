@@ -988,6 +988,16 @@ pub(crate) fn collect_inline_words(
                     }
                     continue;
                 }
+                // A preformatted line includes every space and admits no
+                // soft breaks, including when it consists entirely of spaces.
+                if child.style.white_space == style::WhiteSpace::Pre && !text.contains('\n') {
+                    out.push(InlineWord {
+                        text: text.to_string(),
+                        style: child.style.clone(),
+                        node: child.node,
+                    });
+                    continue;
+                }
                 // Segment as the line-filling path does, so min-content width agrees with what
                 // can actually be put on a line: for ideographic text that is one character, not
                 // the whole run. Sizing that consults min-content (grid, flex, tables) depends on
