@@ -439,6 +439,32 @@ mod tests {
     }
 
     #[test]
+    fn font_feature_values_rules_parse_and_round_trip() {
+        let doc = html::parse(
+            r#"<script>
+        const sheet=new CSSStyleSheet();
+        sheet.insertRule('@font-feature-values Demo, "Extra Face" { @styleset { ok: 1 2; bad: 1.5; } @swash { two: 1 2; good: 4; } }');
+        const rule=sheet.cssRules[0];
+        console.log(rule.type,rule.fontFamily,rule.styleset.get("ok").join(","),rule.styleset.has("bad"));
+        console.log(rule.swash.size,rule.swash.get("good")[0]);
+        sheet.insertRule(rule.cssText,1);
+        console.log(sheet.cssRules[1].cssText===rule.cssText);
+        try {sheet.insertRule('@font-feature-values Demo, serif {}')} catch(e) {console.log(e.name,sheet.cssRules.length);}
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "14 Demo, Extra Face 1,2 false",
+                "1 4",
+                "true",
+                "SyntaxError 2"
+            ]
+        );
+    }
+
+    #[test]
     fn forced_layout_uses_the_painted_web_font() {
         let dir = std::env::temp_dir().join(format!("browser_web_font_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

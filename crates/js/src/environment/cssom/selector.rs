@@ -24,7 +24,7 @@ pub(super) fn namespace(s: &str) -> (&str, &str) {
 pub(super) fn dashed_ident(s: &str) -> bool {
     s.starts_with("--") && s.len() > 2 && ident(s) == Some(s)
 }
-fn ident(s: &str) -> Option<&str> {
+pub(super) fn ident(s: &str) -> Option<&str> {
     let mut end = 0;
     let mut it = s.char_indices().peekable();
     while let Some((i, c)) = it.next() {

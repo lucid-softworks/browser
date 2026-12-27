@@ -150,6 +150,9 @@ pub(super) fn edit(ctx: &mut Ctx, sheet: &Value, parent: &Value, op: &str, args:
             return Err(exception(ctx, "SyntaxError", "Expected one rule"));
         }
         let parsed = input.remove(0);
+        if rule::class(&parsed.kind).0 == "CSSRule" {
+            return Err(exception(ctx, "SyntaxError", "Unsupported at-rule"));
+        }
         if parsed.kind == "style"
             && (!text.contains('{') || namespaces(ctx, sheet)?.normalize(parsed.prelude).is_none())
         {
