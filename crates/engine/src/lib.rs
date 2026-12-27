@@ -3431,6 +3431,32 @@ mod tests {
     }
 
     #[test]
+    fn grid_tracks_update_after_inserting_and_removing_an_overlapping_item() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main{display:grid;width:20px;grid-template-columns:minmax(max-content,60px);
+                 grid-template-rows:minmax(min-content,40px);justify-content:start}
+            div{grid-column:1;grid-row:1}span{width:45px;height:35px}
+            </style><main style="height:10px"><div></div></main><main><div></div></main>"#,
+            "browser_grid_dynamic_bounds.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval(r#"Array.from(document.querySelectorAll('main'), grid => {
+            const measure = () => { const r=grid.firstChild.getBoundingClientRect(); return r.width+'x'+r.height };
+            const extra=document.createElement('span');
+            extra.style.gridColumn='1';
+            extra.style.gridRow='1';
+            const sizes=[measure()];
+            grid.appendChild(extra);
+            sizes.push(measure());
+            extra.remove();
+            sizes.push(measure());
+            return sizes.join();
+        }).join('|')"#), "20x10,45x35,20x10|20x40,45x40,20x40");
+    }
+
+    #[test]
     fn automatic_minimum_keeps_the_center_grid_track() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

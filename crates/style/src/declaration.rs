@@ -957,13 +957,20 @@ fn parse_track_size_fs(tok: &str, font_size: f32) -> Option<TrackSize> {
     let t = tok.trim();
     if let Some(inner) = t.strip_prefix("minmax(").and_then(|v| v.strip_suffix(')')) {
         let (min, max) = inner.split_once(',')?;
-        if min.trim() == "auto" {
+        if matches!(min.trim(), "auto" | "min-content" | "max-content") {
             let limit = parse_length_fs(max.trim(), font_size)?;
-            return (limit.is_finite() && limit >= 0.).then_some(TrackSize::AutoCapped(limit));
+            return (limit.is_finite() && limit >= 0.).then_some(match min.trim() {
+                "min-content" => TrackSize::MinContentCapped(limit),
+                "max-content" => TrackSize::MaxContentCapped(limit),
+                _ => TrackSize::AutoCapped(limit),
+            });
         }
         let min = parse_length_fs(min.trim(), font_size)?;
         if !min.is_finite() || min < 0. {
             return None;
+        }
+        if max.trim() == "max-content" {
+            return Some(TrackSize::MaxIntrinsic(min));
         }
         if max.trim() == "min-content" {
             return Some(TrackSize::MinIntrinsic(min));
