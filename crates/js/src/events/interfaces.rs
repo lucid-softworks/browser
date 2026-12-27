@@ -458,6 +458,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ("Event", "stopPropagation", 0),
         ("Event", "stopImmediatePropagation", 0),
         ("Event", "composedPath", 0),
+        ("InputEvent", "getTargetRanges", 0),
         ("Event", "initEvent", 3),
         ("CustomEvent", "initCustomEvent", 4),
         ("UIEvent", "initUIEvent", 5),

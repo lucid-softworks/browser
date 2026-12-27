@@ -1,7 +1,7 @@
 //! Collapsed text edits use UTF-16 offsets, just like live DOM ranges.
 use super::*;
 
-fn data(ctx: &mut Ctx, node: &Value) -> Js<Vec<u16>> {
+pub(super) fn data(ctx: &mut Ctx, node: &Value) -> Js<Vec<u16>> {
     Ok(primitives::decode_lumen_string(&field(ctx, node, "data")?)
         .encode_utf16()
         .collect())
@@ -174,12 +174,16 @@ pub(super) fn delete(
         };
     }
     let value = data(ctx, &node)?;
-    let Some(index) = offset
-        .checked_sub(usize::from(!forward))
-        .filter(|&i| i < value.len())
-    else {
+    let Some((start, end)) = character(&value, offset, forward) else {
         return Ok(false);
     };
+    erase(ctx, sel, host, node, start, end - start, forward)
+}
+
+pub(super) fn character(value: &[u16], offset: usize, forward: bool) -> Option<(usize, usize)> {
+    let index = offset
+        .checked_sub(usize::from(!forward))
+        .filter(|&i| i < value.len())?;
     // Preserve surrogate pairs when deleting a supplementary character.
     let pair = index > 0
         && (0xdc00..=0xdfff).contains(&value[index])
@@ -192,6 +196,22 @@ pub(super) fn delete(
     } else {
         1
     };
+    Some((start, start + count))
+}
+
+pub(super) fn erase(
+    ctx: &mut Ctx,
+    sel: &Value,
+    host: &Value,
+    node: Value,
+    start: usize,
+    count: usize,
+    forward: bool,
+) -> Js<bool> {
+    let value = data(ctx, &node)?;
+    if start + count > value.len() || count == 0 {
+        return Ok(false);
+    }
     invoke(
         ctx,
         &node,

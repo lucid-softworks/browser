@@ -2947,6 +2947,54 @@ mod tests {
     }
 
     #[test]
+    fn backspace_joins_paragraphs_at_the_reported_boundaries() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><p>abc   </p><p>   def</p></div><script>
+        const host=document.querySelector('div');
+        const a=host.firstChild.firstChild,b=host.lastChild.firstChild;
+        let range;
+        host.addEventListener('beforeinput',e=>{ range=e.getTargetRanges()[0]; });
+        </script>"#,
+            "join.html",
+            320,
+            200,
+        );
+        e.console_eval("host.focus();getSelection().collapse(b,0)");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("host.innerHTML"), "<p>abcdef</p>");
+        assert_eq!(e.console_eval("[range.startContainer===a,range.startOffset,range.endContainer===b,range.endOffset].join(':')"),"true:3:true:3");
+    }
+
+    #[test]
+    fn keyboard_deletion_snapshots_target_ranges_before_mutation() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><p>abc</p></div><script>
+        const host=document.querySelector('div'), text=host.firstChild.firstChild, log=[];
+        let prevent=true;
+        host.addEventListener('beforeinput',e=>{
+            const rs=e.getTargetRanges(), r=rs[0];
+            log.push([e.inputType,r instanceof StaticRange,r.startContainer===text,r.startOffset,r.endOffset,text.data].join(':'));
+            if(prevent)e.preventDefault();
+        });
+        host.addEventListener('input',e=>log.push(e.inputType+':'+e.getTargetRanges().length+':'+text.data));
+        </script>"#,
+            "delete.html",
+            320,
+            200,
+        );
+        e.console_eval("host.focus();getSelection().collapse(text,2)");
+        e.dispatch_key("Delete", "Delete");
+        assert_eq!(
+            e.console_eval("log.join('|')"),
+            "deleteContentForward:true:true:2:3:abc"
+        );
+        e.console_eval("prevent=false;log.length=0");
+        e.dispatch_key("Delete", "Delete");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("log.join('|')"),"deleteContentForward:true:true:2:3:abc|deleteContentForward:0:ab|deleteContentBackward:true:true:1:2:ab|deleteContentBackward:0:a");
+    }
+
+    #[test]
     fn editing_paragraph_preserves_markup_and_honors_cancelled_beforeinput() {
         let mut e = load_rendered(
             r#"<div contenteditable><p style="white-space:pre"><b>abcd</b></p></div>
