@@ -236,7 +236,7 @@ pub struct Engine {
     favicon: Option<DecodedImage>,
     /// Decoded `background-image` sources at natural size, keyed by resolved url (fetched once,
     /// shared across boxes that use the same image). Rebuilt per navigation.
-    bg_sources: HashMap<String, DecodedImage>,
+    bg_sources: HashMap<String, ImageSource>,
     /// Per-box composed `background-image` bitmaps (border-box device size, image placed per
     /// size/repeat/position), keyed by node id. Rebuilt each layout (`update_bg_image_bitmaps`).
     bg_bitmaps: HashMap<dom::NodeId, DecodedImage>,

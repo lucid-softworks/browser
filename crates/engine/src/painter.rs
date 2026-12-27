@@ -968,7 +968,12 @@ pub(crate) fn paint_box_opacity(
                                 layout::ImageFit::Cover => style::BgSize::Cover,
                                 layout::ImageFit::Contain => style::BgSize::Contain,
                             };
-                            let (w, h) = bg_tile_size(img, dst.w as u32, dst.h as u32, fit);
+                            let (w, h) = fit_size(
+                                Some(img.w as f32 / img.h.max(1) as f32),
+                                dst.w as f32,
+                                dst.h as f32,
+                                fit,
+                            );
                             target.w = w.round() as i32;
                             target.h = h.round() as i32;
                             target.x += (dst.w - target.w) / 2;

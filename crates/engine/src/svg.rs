@@ -13,8 +13,7 @@
 //!
 //! ## Supported
 //! - Container: `<svg>` with `width`/`height` (px or unitless) + `viewBox="minx miny w h"`.
-//!   viewBox → box mapping is a **uniform scale-to-fit** (min of x/y scale) centered (xMidYMid meet);
-//!   `preserveAspectRatio` variants are not parsed (uniform fit only).
+//!   viewBox mapping supports the default centered fit and `preserveAspectRatio="none"`.
 //! - Shapes: `<rect>` (x/y/width/height, rx/ry), `<circle>` (cx/cy/r), `<ellipse>` (cx/cy/rx/ry),
 //!   `<line>`, `<polyline>`, `<polygon>`, `<path>`, `<text>` (x/y + text content).
 //! - Path commands: M/m L/l H/h V/v C/c S/s Q/q T/t Z/z, **and A/a elliptical arcs** (flattened).
@@ -25,8 +24,8 @@
 //!
 //! ## Skipped (no-op, never crashes)
 //! `<defs>` / gradients / `<use>` / `<symbol>` / `<clipPath>` / `<mask>` / filters / patterns,
-//! `currentColor` (treated as black), CSS class/external-stylesheet styling, percentage lengths,
-//! and `preserveAspectRatio` keywords other than the default uniform fit.
+//! `currentColor` (treated as black), CSS class/external-stylesheet styling, percentage lengths
+//! outside rectangle geometry, and other `preserveAspectRatio` alignments.
 
 use dom::{Document, NodeData, NodeId};
 use layout::svg::geometry::{flatten_ellipse, flatten_path, flatten_rect, parse_transform, Affine};
@@ -474,7 +473,15 @@ pub fn rasterize_svg(
     let mut surf = Surface::new(out_w, out_h);
 
     let el = match &doc.get(svg_id).data {
-        NodeData::Element(e) => e,
+        // A zero viewBox extent disables rendering, even for percentage geometry.
+        NodeData::Element(e)
+            if !attr(e, "viewbox")
+                .map(parse_numbers)
+                .as_deref()
+                .is_some_and(empty_viewbox) =>
+        {
+            e
+        }
         _ => {
             return DecodedImage {
                 rgba: surf.px,
@@ -484,7 +491,7 @@ pub fn rasterize_svg(
         }
     };
 
-    // viewBox → device: uniform scale-to-fit (xMidYMid meet), centered.
+    // Map the root SVG viewport to device pixels.
     let base = viewbox_affine(el, out_w as f32, out_h as f32);
 
     let root_state = apply_paint(
@@ -495,6 +502,7 @@ pub fn rasterize_svg(
     let mut context = RenderContext {
         font,
         styles,
+        viewport: (out_w as f32 / base.a, out_h as f32 / base.d),
         active: Vec::new(),
         clipping: false,
     };
@@ -507,12 +515,29 @@ pub fn rasterize_svg(
     }
 }
 
-/// The `viewBox` → viewport affine for an `<svg>`/`<symbol>` element: uniform scale-to-fit
-/// (xMidYMid meet) into a `out_w`×`out_h` box, centered. Identity when there's no usable viewBox.
+fn empty_viewbox(vb: &[f32]) -> bool {
+    vb.len() == 4 && (vb[2] == 0. || vb[3] == 0.)
+}
+
+/// A pair of definite lengths takes precedence. If either is missing or
+/// relative, only the viewBox can supply the natural aspect ratio.
+pub(crate) fn intrinsic_ratio(el: &dom::ElementData) -> Option<f32> {
+    let length = |name| attr(el, name).and_then(parse_len);
+    if let (Some(w), Some(h)) = (length("width"), length("height")) {
+        return (w > 0. && h > 0.).then_some(w / h);
+    }
+    let vb = parse_numbers(attr(el, "viewbox")?);
+    (vb.len() == 4 && vb[2] > 0. && vb[3] > 0.).then(|| vb[2] / vb[3])
+}
+
+/// The viewBox → viewport affine. Default to xMidYMid meet.
 fn viewbox_affine(el: &dom::ElementData, out_w: f32, out_h: f32) -> Affine {
     if let Some(vb) = attr(el, "viewbox").map(parse_numbers) {
         if vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 {
             let (minx, miny, vw, vh) = (vb[0], vb[1], vb[2], vb[3]);
+            if attr(el, "preserveaspectratio").is_some_and(|v| v.trim() == "none") {
+                return Affine::scale(out_w / vw, out_h / vh).then(Affine::translate(-minx, -miny));
+            }
             let scale = (out_w / vw).min(out_h / vh);
             let tx = (out_w - vw * scale) / 2.0;
             let ty = (out_h - vh * scale) / 2.0;
@@ -536,6 +561,8 @@ fn find_by_id(doc: &Document, id: &str) -> Option<NodeId> {
 struct RenderContext<'a> {
     font: Option<&'a SystemFont>,
     styles: Option<&'a StyleMap>,
+    // Percentage lengths use the nearest SVG viewport in local user units.
+    viewport: (f32, f32),
     // Only references on the current branch are active. Siblings may reuse a resource.
     active: Vec<NodeId>,
     clipping: bool,
@@ -823,6 +850,9 @@ fn render_element_body(
                 let x = num_attr(el, "x", 0.0);
                 let y = num_attr(el, "y", 0.0);
                 let vb = attr(el, "viewbox").map(parse_numbers);
+                if vb.as_deref().is_some_and(empty_viewbox) {
+                    return;
+                }
                 let (vw, vh) = vb
                     .as_ref()
                     .filter(|v| v.len() == 4)
@@ -830,14 +860,16 @@ fn render_element_body(
                     .unwrap_or((0.0, 0.0));
                 let w = attr(el, "width").and_then(parse_len).unwrap_or(vw);
                 let h = attr(el, "height").and_then(parse_len).unwrap_or(vh);
+                let outer = context.viewport;
                 let inner = if w > 0.0 && h > 0.0 {
-                    child_m
-                        .then(Affine::translate(x, y))
-                        .then(viewbox_affine(el, w, h))
+                    let transform = viewbox_affine(el, w, h);
+                    context.viewport = (w / transform.a, h / transform.d);
+                    child_m.then(Affine::translate(x, y)).then(transform)
                 } else {
                     child_m.then(Affine::translate(x, y))
                 };
                 render_children(doc, child, inner, &child_state, surf, context, depth + 1);
+                context.viewport = outer;
             }
             // `<use xlink:href="#id">`: render the referenced element at this use's (x,y).
             "use" => {
@@ -865,10 +897,19 @@ fn render_element_body(
                 }
             }
             "rect" => {
-                let x = num_attr(el, "x", 0.0);
-                let y = num_attr(el, "y", 0.0);
-                let w = num_attr(el, "width", 0.0);
-                let h = num_attr(el, "height", 0.0);
+                let length = |name, extent: f32| {
+                    attr(el, name)
+                        .and_then(|s| match s.trim().strip_suffix('%') {
+                            Some(pct) => Some(pct.parse::<f32>().ok()? / 100. * extent),
+                            None => parse_len(s),
+                        })
+                        .unwrap_or(0.)
+                };
+                let (vw, vh) = context.viewport;
+                let x = length("x", vw);
+                let y = length("y", vh);
+                let w = length("width", vw);
+                let h = length("height", vh);
                 if w <= 0.0 || h <= 0.0 {
                     return;
                 }
@@ -1564,6 +1605,18 @@ mod tests {
         // Empty corner is transparent.
         let (.., a) = px(&img, 95, 95);
         assert_eq!(a, 0, "empty area transparent");
+    }
+
+    #[test]
+    fn zero_viewbox_extent_disables_percentage_shapes() {
+        for vb in ["0 0 0 8", "0 0 8 0"] {
+            let img = render(
+                &format!(r#"<svg viewBox="{vb}"><rect width="100%" height="100%"/></svg>"#),
+                8,
+                8,
+            );
+            assert!(img.rgba.iter().all(|v| *v == 0));
+        }
     }
 
     #[test]
