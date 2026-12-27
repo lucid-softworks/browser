@@ -3209,6 +3209,36 @@ mod tests {
     }
 
     #[test]
+    fn editing_create_link_preserves_inline_nodes_and_backward_selection() {
+        let mut e = load_rendered(
+            "<div contenteditable>one<b>two</b>three</div>",
+            "edit-create-link.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const host=document.querySelector("div"),sel=getSelection(),bold=host.querySelector("b");
+            function link(url){return document.execCommand("createLink",false,url);}
+            sel.collapse(host.firstChild,1);
+            [link("/page"),host.innerHTML,sel.anchorOffset].join('|')
+        "#),"true|one<b>two</b>three|1");
+        assert_eq!(
+            e.console_eval(
+                r#"
+            sel.setBaseAndExtent(host.lastChild,2,host.firstChild,1);
+            [link(""),link("/page"),host.innerHTML,host.querySelector("b")===bold,sel.toString(),
+                sel.anchorNode.data,sel.anchorOffset,sel.focusNode.data,sel.focusOffset].join('|')
+        "#
+            ),
+            r#"false|true|o<a href="/page">ne<b>two</b>th</a>ree|true|netwoth|th|2|ne|0"#
+        );
+        assert_eq!(e.console_eval(r#"
+            [link("/other"),host.querySelectorAll('a').length,host.querySelector('a').getAttribute('href'),
+                sel.toString()].join('|')
+        "#),"true|1|/other|netwoth");
+    }
+
+    #[test]
     fn editing_insert_image_replaces_text_and_collapses_after_the_image() {
         let mut e = load_rendered(
             "<div contenteditable>foobar</div>",
