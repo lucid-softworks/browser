@@ -173,6 +173,14 @@ fn gradient(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         "createRadialGradient" => values(ctx, args)?,
         _ => [0.; 6],
     };
+    if radial {
+        if ![x0, y0, r0, x1, y1, r1].into_iter().all(f64::is_finite) {
+            return Err(ctx.make_error("TypeError", "Radial gradient arguments must be finite"));
+        }
+        if r0 < 0. || r1 < 0. {
+            return Err(exception(ctx, "IndexSizeError", "Negative gradient radius"));
+        }
+    }
     let stops = ctx.make_array(vec![]);
     let g = object(
         ctx,
