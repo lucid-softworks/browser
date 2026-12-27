@@ -1575,4 +1575,46 @@ mod tests {
         assert_eq!(engine.visible_text(), "ready");
         assert_eq!(engine.console_eval("turns"), "18");
     }
+
+    #[test]
+    fn backdrop_filter_edge_regions_reach_screenshot_capture() {
+        let mut engine = window_engine(64, 48, 1.).ok().unwrap();
+        let geometry = engine.console_eval(
+            r#"
+            document.body.style.margin = "0";
+            document.body.innerHTML = `
+                <div style="position:relative;width:64px;height:48px;overflow:clip;background:blue">
+                    <div style="position:absolute;left:0;top:0;width:1px;height:1px;backdrop-filter:blur(3px)"></div>
+                    <div style="position:absolute;left:56px;top:44px;width:8px;height:4px;backdrop-filter:blur(96px)"></div>
+                </div>`;
+            const clip = document.body.firstElementChild;
+            // Blur reference pages walk offset parents to position mirrored copies.
+            // A cyclic chain stalls the script before WebDriver can take a screenshot.
+            Array.from(clip.children, box => {
+                let node = box, x = 0, y = 0;
+                const seen = new Set();
+                while (node) {
+                    if (seen.has(node)) throw new Error("cyclic offsetParent");
+                    seen.add(node);
+                    x += node.offsetLeft;
+                    y += node.offsetTop;
+                    node = node.offsetParent;
+                }
+                return [x, y, box.offsetWidth, box.offsetHeight].join(",");
+            }).join("|")
+            "#,
+        );
+        assert_eq!(geometry, "0,0,1,1|56,44,8,4");
+        let encoded = framebuffer_png_base64(&mut engine).ok().unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(image.dimensions(), (64, 48));
+        for (x, y) in [(0, 0), (32, 24), (63, 47)] {
+            assert_eq!(image.get_pixel(x, y).0, [0, 0, 255, 255]);
+        }
+    }
 }
