@@ -318,6 +318,21 @@ mod tests {
     }
 
     #[test]
+    fn dom_point_coordinates_use_homogeneous_defaults_and_preserve_zero() {
+        let mut e = load_rendered("<p></p>", "point.html", 100, 100);
+        assert_eq!(e.console_eval(r#"
+            const p = new DOMPoint(2);
+            const q = DOMPointReadOnly.fromPoint({x:2,w:0});
+            q.x = 3;
+            const t = new DOMMatrix().translate(4,5,6);
+            const a = p.matrixTransform(t);
+            const b = t.transformPoint(q);
+            p.y = undefined;
+            [a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w,Number.isNaN(p.y),p instanceof DOMPointReadOnly].join('|')
+        "#),"6|5|6|1|2|0|0|0|true|true");
+    }
+
+    #[test]
     fn host_fallback_enables_layout_without_system_fonts() {
         let mut engine = Engine::with_font(None);
         assert!(!engine.ensure_default_font(b"invalid"));
