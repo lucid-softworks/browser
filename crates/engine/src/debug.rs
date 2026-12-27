@@ -46,6 +46,25 @@ impl Engine {
         self.session.as_ref()?.webdriver_first_rect(handle)
     }
 
+    pub fn webdriver_clear(
+        &mut self,
+        frame: Option<u64>,
+        handle: Option<usize>,
+    ) -> Result<(), WebDriverClearError> {
+        self.render();
+        let session = self
+            .session
+            .as_ref()
+            .ok_or(WebDriverClearError::NoSuchWindow)?;
+        let (result, snapshot, console) = session.webdriver_clear(frame, handle);
+        self.adopt_session_result(snapshot, console);
+        // Commit scrollIntoView before the next script reads viewport geometry.
+        if self.apply_pending_scroll() {
+            self.render();
+        }
+        result
+    }
+
     /// Devtools console REPL: evaluate `code` in the live page's JS context, adopt any DOM
     /// changes, and return the result (or error) as a display string. No-op if no live session.
     pub fn console_eval(&mut self, code: &str) -> String {

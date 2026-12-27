@@ -463,6 +463,117 @@ document.getElementById('form').addEventListener('submit', function (e) {
 }
 
 #[test]
+fn clear_edits_live_controls_and_preserves_ineligible_values() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
+    let session = value(&body);
+    let sid = session.get("sessionId").unwrap().as_str().unwrap();
+    let post = |path: &str, body: &str, expected: u16| {
+        let (status, body) = request(port, "POST", &format!("/session/{sid}/{path}"), Some(body));
+        assert_eq!(status, expected, "{path}: {body}");
+        value(&body)
+    };
+    let script = |body: &str| {
+        post(
+            "execute/sync",
+            &format!(r#"{{"script":{},"args":[]}}"#, Json::Str(body.into())),
+            200,
+        )
+    };
+    let clear = |id: &str, status: u16| {
+        let element = post(
+            "element",
+            &format!(r##"{{"using":"css selector","value":"#{id}"}}"##),
+            200,
+        );
+        let eid = element
+            .get("element-6066-11e4-a52e-4f735466cecf")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        post(&format!("element/{eid}/clear"), "{}", status)
+    };
+    script(
+        r#"
+        document.body.innerHTML = `
+            <input id=a value=hello>
+            <textarea id=b>world</textarea>
+            <input id=c disabled value=keep>
+            <input id=d readonly value=keep>
+            <input id=e type=checkbox value=keep>
+            <input id=f style="display:none" value=keep>
+            <fieldset disabled>
+                <legend><input id=g value=hello></legend>
+                <input id=h value=keep>
+            </fieldset>
+            <input id=i type=range min=10 max=20 step=2 value=18>`;
+        window.events = [];
+        ['focus', 'input', 'change', 'blur'].forEach(function(name) {
+            document.getElementById('a').addEventListener(name, function(e) {
+                events.push(e.type + ':' + e.target.value);
+            });
+        });
+    "#,
+    );
+    for id in ["a", "a", "b", "g", "i"] {
+        assert_eq!(clear(id, 200), Json::Null);
+    }
+    assert_eq!(
+        script("return events.join(',')").as_str(),
+        Some("focus:hello,input:,change:,blur:")
+    );
+    for id in ["c", "d", "e", "h"] {
+        assert_eq!(
+            clear(id, 400).get("error").unwrap().as_str(),
+            Some("invalid element state")
+        );
+    }
+    assert_eq!(
+        clear("f", 400).get("error").unwrap().as_str(),
+        Some("element not interactable")
+    );
+    assert_eq!(
+        script("return ['a','b','c','d','e','f','g','h','i'].map(function(id){return document.getElementById(id).value;}).join(',')").as_str(),
+        Some(",,keep,keep,keep,keep,,keep,16")
+    );
+
+    // Both windows' element tables start at zero. A reference from the closed
+    // window must not clear the first input in the surviving document.
+    let window_path = format!("/session/{sid}/window");
+    let original = value(&request(port, "GET", &window_path, None).1);
+    let next = post("window/new", "{}", 200);
+    let switch = |handle: &Json| post("window", &format!(r#"{{"handle":{handle}}}"#), 200);
+    switch(next.get("handle").unwrap());
+    let foreign =
+        script("document.body.innerHTML = '<input>'; return document.querySelector('input');");
+    let eid = foreign
+        .get("element-6066-11e4-a52e-4f735466cecf")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(request(port, "DELETE", &window_path, None).0, 200);
+    switch(&original);
+    script("document.getElementById('a').value = 'preserved'");
+    assert_eq!(
+        post(&format!("element/{eid}/clear"), "{}", 404)
+            .get("error")
+            .unwrap()
+            .as_str(),
+        Some("no such element")
+    );
+    assert_eq!(
+        script("return document.getElementById('a').value").as_str(),
+        Some("preserved")
+    );
+    assert_eq!(
+        request(port, "DELETE", &format!("/session/{sid}"), None).0,
+        200
+    );
+}
+
+#[test]
 fn frame_commands_select_nested_documents_and_scope_element_handles() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

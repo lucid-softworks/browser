@@ -26,6 +26,7 @@ const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 /// current. Switching windows swaps one of these into the [`Session`]'s current `engine`/`url`.
 struct ParkedWindow {
     engine: engine::Engine,
+    document_id: uuid::Uuid,
     url: String,
     history: Vec<String>,
     history_index: usize,
@@ -38,6 +39,7 @@ struct ParkedWindow {
 /// handles in creation order, for `Get Window Handles` and for promoting a survivor on close.
 struct Session {
     engine: engine::Engine,
+    document_id: uuid::Uuid,
     url: String,
     /// Top-level navigation entries for the current window.
     history: Vec<String>,
@@ -93,8 +95,11 @@ impl Session {
         }
     }
 
-    // Each realm has its own element table starting at zero. Keep their wire IDs disjoint.
+    // Every document and child realm has its own element table starting at zero.
     fn local_handle<'a>(&self, id: &'a str) -> Result<&'a str, WdError> {
+        let id = id
+            .strip_prefix(&format!("{}-", self.document_id))
+            .ok_or_else(WdError::no_such_element)?;
         let local = match self.frames.last() {
             Some(frame) => id
                 .strip_prefix(&format!("{frame}-"))
@@ -112,9 +117,10 @@ impl Session {
             Json::Obj(o) if o.len() == 1 && o.contains_key(ELEMENT_KEY) => {
                 if let Some(Json::Str(id)) = o.get_mut(ELEMENT_KEY) {
                     if outgoing {
-                        if let Some(frame) = self.frames.last() {
-                            *id = format!("{frame}-{id}");
-                        }
+                        *id = match self.frames.last() {
+                            Some(frame) => format!("{}-{frame}-{id}", self.document_id),
+                            None => format!("{}-{id}", self.document_id),
+                        };
                     } else {
                         *id = self.local_handle(id)?.to_string();
                     }
@@ -168,6 +174,7 @@ impl Session {
             handle.clone(),
             ParkedWindow {
                 engine,
+                document_id: uuid::Uuid::new_v4(),
                 url: "about:blank".to_string(),
                 history: vec!["about:blank".to_string()],
                 history_index: 0,
@@ -198,6 +205,7 @@ impl Session {
             std::mem::replace(&mut self.handle, target.to_string()),
             ParkedWindow {
                 engine: prev_engine,
+                document_id: std::mem::replace(&mut self.document_id, park.document_id),
                 url: prev_url,
                 history: prev_history,
                 history_index: prev_history_index,
@@ -215,6 +223,7 @@ impl Session {
         if let Some(next) = self.order.last().cloned() {
             if let Some(park) = self.parked.remove(&next) {
                 self.engine = park.engine; // drops the closed window's engine
+                self.document_id = park.document_id;
                 self.url = park.url;
                 self.history = park.history;
                 self.history_index = park.history_index;
@@ -513,6 +522,7 @@ fn dispatch(method: &str, path: &str, body: &str, sessions: &Mutex<Sessions>) ->
         }
         ("GET", ["session", id, "element", eid, "name"]) => element_name(id, eid, sessions),
         ("GET", ["session", id, "element", eid, "rect"]) => element_rect(id, eid, sessions),
+        ("POST", ["session", id, "element", eid, "clear"]) => element_clear(id, eid, sessions),
         ("POST", ["session", id, "element", eid, "click"]) => element_click(id, eid, sessions),
         ("POST", ["session", id, "element", eid, "value"]) => {
             element_value(id, eid, body, sessions)
@@ -688,6 +698,7 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
     let handle = "window-0".to_string();
     let session = Session {
         engine,
+        document_id: uuid::Uuid::new_v4(),
         url: "about:blank".to_string(),
         history: vec!["about:blank".to_string()],
         history_index: 0,
@@ -909,6 +920,7 @@ fn navigate(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
 /// Load a top-level document and wait for its initial event-loop work to settle.
 fn load_and_wait(session: &mut Session, url: &str) -> Result<(), WdError> {
     session.frames.clear();
+    session.document_id = uuid::Uuid::new_v4();
     let start = Instant::now();
     let timeout = session.timeouts.page_load.unwrap_or(Duration::MAX);
     let deadline = session
@@ -1191,7 +1203,7 @@ window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_e
         }
         let raw = s.eval("window.__wd_async_result")?;
         // `raw` is already a JSON string produced by __wd_serialize.
-        parse(&raw).ok_or_else(|| WdError::javascript_error("bad async result"))
+        s.output(parse(&raw).ok_or_else(|| WdError::javascript_error("bad async result"))?)
     })
 }
 
@@ -1480,6 +1492,33 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
         for _ in 0..5 {
             s.engine.tick();
         }
+        Ok(Json::Null)
+    })
+}
+
+fn element_clear(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
+    use engine::WebDriverClearError as Error;
+    with_session(id, sessions, |s| {
+        if s.closed_window {
+            return Err(WdError::no_such_window());
+        }
+        let handle = s.local_handle(eid).ok().and_then(|id| id.parse().ok());
+        s.engine
+            .webdriver_clear(s.frames.last().copied(), handle)
+            .map_err(|err| match err {
+                Error::NoSuchWindow => WdError::no_such_window(),
+                Error::NoSuchElement => WdError::no_such_element(),
+                Error::StaleElement => {
+                    WdError::new(404, "stale element reference", "Element is detached")
+                }
+                Error::InvalidState => {
+                    WdError::new(400, "invalid element state", "Element is not editable")
+                }
+                Error::NotInteractable => {
+                    WdError::new(400, "element not interactable", "Element is not in view")
+                }
+                Error::Script(msg) => WdError::javascript_error(msg),
+            })?;
         Ok(Json::Null)
     })
 }

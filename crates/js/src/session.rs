@@ -6,6 +6,16 @@ use Value::Num;
 // consumed on the runtime thread.
 type Operation = Box<dyn FnOnce(&mut Ctx) -> Result<Value, Value> + Send>;
 
+#[derive(Debug)]
+pub enum WebDriverClearError {
+    NoSuchWindow,
+    NoSuchElement,
+    StaleElement,
+    InvalidState,
+    NotInteractable,
+    Script(String),
+}
+
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
     /// Image constructor requests processed by this render, including failures.
@@ -781,6 +791,27 @@ impl Session {
             })
             .ok()?;
         rx.recv_timeout(execution_budget()).ok().flatten()
+    }
+
+    /// Run the editing steps on the runtime thread and keep DOM changes from listeners.
+    pub fn webdriver_clear(
+        &self,
+        frame: Option<u64>,
+        handle: Option<usize>,
+    ) -> (Result<(), WebDriverClearError>, dom::Document, Vec<String>) {
+        let (reply, rx) = std::sync::mpsc::channel();
+        let (out, snapshot, console) = self.run(move |ctx| {
+            let result = iframe::in_frame(ctx, frame, move |ctx| {
+                environment::clear::clear(ctx, handle)
+            })
+            .unwrap_or(Ok(Err(WebDriverClearError::NoSuchWindow)))?;
+            let _ = reply.send(result);
+            Ok(Value::Undefined)
+        });
+        let result = rx
+            .try_recv()
+            .unwrap_or_else(|_| Err(WebDriverClearError::Script(out.error.unwrap_or_default())));
+        (result, snapshot, console)
     }
 
     /// Return element scroll offsets as `node:left:top;...`. Only elements whose scrolling
