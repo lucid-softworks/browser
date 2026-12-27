@@ -4571,6 +4571,27 @@ mod tests {
     }
 
     #[test]
+    fn meter_recomputes_dependent_values_as_bounds_change() {
+        let mut e = load_rendered("<meter></meter>", "meter.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const m = document.querySelector('meter');
+            const read = () => [m.min,m.max,m.value,m.low,m.high,m.optimum].join(',');
+            const results = [read()];
+            m.value = 7; m.low = 4; m.high = 2;
+            m.min = 3; results.push(read());
+            m.max = 9; results.push(read());
+            m.optimum = 11; m.min = -1; results.push(read());
+            try { m.max = Infinity; } catch(e) { results.push(e.name, m.max); }
+            results.join('|')
+        "#
+            ),
+            "0,1,0,0,1,0.5|3,3,3,3,3,3|3,9,7,4,4,6|-1,9,7,4,4,9|TypeError|9"
+        );
+    }
+
+    #[test]
     fn progress_and_meter_fill_proportionally() {
         let html = "<html><body>\
             <progress id=p value=0.6 max=1></progress><br>\
