@@ -105,6 +105,11 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if name == "background-image" && v.contains("-gradient(") {
         return style::serialize_gradient(value).is_some();
     }
+    if name.starts_with("corner-") && name.ends_with("-shape") {
+        let tokens = words(v);
+        return (1..=shorthand(name).len().max(1)).contains(&tokens.len())
+            && tokens.iter().all(|s| shorthand::corner_shape(s).is_some());
+    }
     let svg = svg_values(name);
     if !svg.is_empty() {
         return svg.contains(&v);

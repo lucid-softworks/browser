@@ -88,6 +88,9 @@ pub(super) fn value(name: &str, v: &str) -> String {
     if name == "scale" {
         return calc::fold(&s).unwrap_or(s);
     }
+    if name.starts_with("corner-") && name.ends_with("-shape") {
+        return super::shorthand::corner_shape(&s).unwrap_or_default();
+    }
     let ordered = |order: &str| {
         order
             .split_whitespace()
