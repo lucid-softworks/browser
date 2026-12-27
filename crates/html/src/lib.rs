@@ -238,6 +238,7 @@ pub fn parse(html: &str) -> Document {
 }
 
 mod decoding;
+mod entities;
 pub use decoding::parse_bytes;
 
 /// Retain original bytes until the response headers and encoding declaration are available.
@@ -567,13 +568,13 @@ impl<'a> Parser<'a> {
     /// Decode a character reference starting at the current `&` into `text_buf`. On any
     /// malformed reference, the literal `&` (and consumed chars) pass through.
     fn consume_entity_into_text(&mut self) {
-        let decoded = self.read_entity();
+        let decoded = self.read_entity(false);
         self.text_buf.push_str(&decoded);
     }
 
     /// Read a character reference at the cursor (which is on `&`). Advances the cursor and
     /// returns the decoded string, or the literal text if it is not a valid reference.
-    fn read_entity(&mut self) -> String {
+    fn read_entity(&mut self, in_attribute: bool) -> String {
         debug_assert_eq!(self.peek_at(0), Some(b'&'));
         let amp_start = self.pos;
         self.pos += 1; // consume '&'
@@ -613,27 +614,10 @@ impl<'a> Parser<'a> {
             };
         }
 
-        // Named reference: read ASCII alphanumerics.
-        let name_start = self.pos;
-        while let Some(c) = self.peek_at(0) {
-            if c.is_ascii_alphanumeric() {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if self.pos == name_start {
-            return self.literal_from(amp_start);
-        }
-        let name = std::str::from_utf8(&self.input[name_start..self.pos]).unwrap_or("");
-        if let Some(replacement) = named_entity(name) {
-            // Consume an optional trailing semicolon.
-            if self.peek_at(0) == Some(b';') {
-                self.pos += 1;
-            }
-            replacement.to_string()
+        if let Some((len, replacement)) = entities::lookup(&self.input[self.pos..], in_attribute) {
+            self.pos += len;
+            replacement.to_owned()
         } else {
-            // Unknown entity: pass through literally (the '&' + name we consumed).
             self.literal_from(amp_start)
         }
     }
@@ -1073,7 +1057,7 @@ impl<'a> Parser<'a> {
             }
             if rcdata && self.peek_at(0) == Some(b'&') {
                 content.push_str(std::str::from_utf8(&self.input[seg..self.pos]).unwrap_or(""));
-                let decoded = self.read_entity();
+                let decoded = self.read_entity(false);
                 content.push_str(&decoded);
                 seg = self.pos;
             } else {
@@ -1318,7 +1302,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if c == b'&' {
-                out.push_str(&self.read_entity());
+                out.push_str(&self.read_entity(true));
             } else {
                 let start = self.pos;
                 while self.pos < self.input.len()
@@ -1340,298 +1324,6 @@ fn is_tag_name_start(c: u8) -> bool {
 
 fn is_tag_name_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'-' || c == b':' || c == b'_'
-}
-
-/// Decode a named character reference. Returns `None` for unknown names.
-///
-/// Covers the comprehensive HTML5 named character reference set: core, Latin-1
-/// supplement (accented letters, typography, currency), mathematical operators,
-/// Greek letters, arrows, and miscellaneous symbols. Unknown names return `None`
-/// so the tokenizer can pass them through literally.
-fn named_entity(name: &str) -> Option<&'static str> {
-    Some(match name {
-        // --- Core ---
-        "amp" => "&",
-        "lt" => "<",
-        "gt" => ">",
-        "quot" => "\"",
-        "apos" => "'",
-        "nbsp" => "\u{00A0}",
-
-        // --- Latin-1 punctuation & symbols ---
-        "iexcl" => "\u{00A1}",
-        "cent" => "\u{00A2}",
-        "pound" => "\u{00A3}",
-        "curren" => "\u{00A4}",
-        "yen" => "\u{00A5}",
-        "brvbar" => "\u{00A6}",
-        "sect" => "\u{00A7}",
-        "uml" => "\u{00A8}",
-        "copy" => "\u{00A9}",
-        "ordf" => "\u{00AA}",
-        "laquo" => "\u{00AB}",
-        "not" => "\u{00AC}",
-        "shy" => "\u{00AD}",
-        "reg" => "\u{00AE}",
-        "macr" => "\u{00AF}",
-        "deg" => "\u{00B0}",
-        "plusmn" => "\u{00B1}",
-        "sup2" => "\u{00B2}",
-        "sup3" => "\u{00B3}",
-        "acute" => "\u{00B4}",
-        "micro" => "\u{00B5}",
-        "para" => "\u{00B6}",
-        "middot" => "\u{00B7}",
-        "cedil" => "\u{00B8}",
-        "sup1" => "\u{00B9}",
-        "ordm" => "\u{00BA}",
-        "raquo" => "\u{00BB}",
-        "frac14" => "\u{00BC}",
-        "frac12" => "\u{00BD}",
-        "frac34" => "\u{00BE}",
-        "iquest" => "\u{00BF}",
-        "times" => "\u{00D7}",
-        "divide" => "\u{00F7}",
-
-        // --- Latin-1 accented letters (uppercase) ---
-        "Agrave" => "\u{00C0}",
-        "Aacute" => "\u{00C1}",
-        "Acirc" => "\u{00C2}",
-        "Atilde" => "\u{00C3}",
-        "Auml" => "\u{00C4}",
-        "Aring" => "\u{00C5}",
-        "AElig" => "\u{00C6}",
-        "Ccedil" => "\u{00C7}",
-        "Egrave" => "\u{00C8}",
-        "Eacute" => "\u{00C9}",
-        "Ecirc" => "\u{00CA}",
-        "Euml" => "\u{00CB}",
-        "Igrave" => "\u{00CC}",
-        "Iacute" => "\u{00CD}",
-        "Icirc" => "\u{00CE}",
-        "Iuml" => "\u{00CF}",
-        "ETH" => "\u{00D0}",
-        "Ntilde" => "\u{00D1}",
-        "Ograve" => "\u{00D2}",
-        "Oacute" => "\u{00D3}",
-        "Ocirc" => "\u{00D4}",
-        "Otilde" => "\u{00D5}",
-        "Ouml" => "\u{00D6}",
-        "Oslash" => "\u{00D8}",
-        "Ugrave" => "\u{00D9}",
-        "Uacute" => "\u{00DA}",
-        "Ucirc" => "\u{00DB}",
-        "Uuml" => "\u{00DC}",
-        "Yacute" => "\u{00DD}",
-        "THORN" => "\u{00DE}",
-        "szlig" => "\u{00DF}",
-
-        // --- Latin-1 accented letters (lowercase) ---
-        "agrave" => "\u{00E0}",
-        "aacute" => "\u{00E1}",
-        "acirc" => "\u{00E2}",
-        "atilde" => "\u{00E3}",
-        "auml" => "\u{00E4}",
-        "aring" => "\u{00E5}",
-        "aelig" => "\u{00E6}",
-        "ccedil" => "\u{00E7}",
-        "egrave" => "\u{00E8}",
-        "eacute" => "\u{00E9}",
-        "ecirc" => "\u{00EA}",
-        "euml" => "\u{00EB}",
-        "igrave" => "\u{00EC}",
-        "iacute" => "\u{00ED}",
-        "icirc" => "\u{00EE}",
-        "iuml" => "\u{00EF}",
-        "eth" => "\u{00F0}",
-        "ntilde" => "\u{00F1}",
-        "ograve" => "\u{00F2}",
-        "oacute" => "\u{00F3}",
-        "ocirc" => "\u{00F4}",
-        "otilde" => "\u{00F5}",
-        "ouml" => "\u{00F6}",
-        "oslash" => "\u{00F8}",
-        "ugrave" => "\u{00F9}",
-        "uacute" => "\u{00FA}",
-        "ucirc" => "\u{00FB}",
-        "uuml" => "\u{00FC}",
-        "yacute" => "\u{00FD}",
-        "thorn" => "\u{00FE}",
-        "yuml" => "\u{00FF}",
-
-        // --- Latin Extended / letterlike ---
-        "OElig" => "\u{0152}",
-        "oelig" => "\u{0153}",
-        "Scaron" => "\u{0160}",
-        "scaron" => "\u{0161}",
-        "Yuml" => "\u{0178}",
-        "fnof" => "\u{0192}",
-        "circ" => "\u{02C6}",
-        "tilde" => "\u{02DC}",
-
-        // --- Greek (uppercase) ---
-        "Alpha" => "\u{0391}",
-        "Beta" => "\u{0392}",
-        "Gamma" => "\u{0393}",
-        "Delta" => "\u{0394}",
-        "Epsilon" => "\u{0395}",
-        "Zeta" => "\u{0396}",
-        "Eta" => "\u{0397}",
-        "Theta" => "\u{0398}",
-        "Iota" => "\u{0399}",
-        "Kappa" => "\u{039A}",
-        "Lambda" => "\u{039B}",
-        "Mu" => "\u{039C}",
-        "Nu" => "\u{039D}",
-        "Xi" => "\u{039E}",
-        "Omicron" => "\u{039F}",
-        "Pi" => "\u{03A0}",
-        "Rho" => "\u{03A1}",
-        "Sigma" => "\u{03A3}",
-        "Tau" => "\u{03A4}",
-        "Upsilon" => "\u{03A5}",
-        "Phi" => "\u{03A6}",
-        "Chi" => "\u{03A7}",
-        "Psi" => "\u{03A8}",
-        "Omega" => "\u{03A9}",
-
-        // --- Greek (lowercase) ---
-        "alpha" => "\u{03B1}",
-        "beta" => "\u{03B2}",
-        "gamma" => "\u{03B3}",
-        "delta" => "\u{03B4}",
-        "epsilon" => "\u{03B5}",
-        "zeta" => "\u{03B6}",
-        "eta" => "\u{03B7}",
-        "theta" => "\u{03B8}",
-        "iota" => "\u{03B9}",
-        "kappa" => "\u{03BA}",
-        "lambda" => "\u{03BB}",
-        "mu" => "\u{03BC}",
-        "nu" => "\u{03BD}",
-        "xi" => "\u{03BE}",
-        "omicron" => "\u{03BF}",
-        "pi" => "\u{03C0}",
-        "rho" => "\u{03C1}",
-        "sigmaf" => "\u{03C2}",
-        "sigma" => "\u{03C3}",
-        "tau" => "\u{03C4}",
-        "upsilon" => "\u{03C5}",
-        "phi" => "\u{03C6}",
-        "chi" => "\u{03C7}",
-        "psi" => "\u{03C8}",
-        "omega" => "\u{03C9}",
-        "thetasym" => "\u{03D1}",
-        "upsih" => "\u{03D2}",
-        "piv" => "\u{03D6}",
-
-        // --- General punctuation / typography ---
-        "ensp" => "\u{2002}",
-        "emsp" => "\u{2003}",
-        "thinsp" => "\u{2009}",
-        "zwnj" => "\u{200C}",
-        "zwj" => "\u{200D}",
-        "lrm" => "\u{200E}",
-        "rlm" => "\u{200F}",
-        "ndash" => "\u{2013}",
-        "mdash" => "\u{2014}",
-        "lsquo" => "\u{2018}",
-        "rsquo" => "\u{2019}",
-        "sbquo" => "\u{201A}",
-        "ldquo" => "\u{201C}",
-        "rdquo" => "\u{201D}",
-        "bdquo" => "\u{201E}",
-        "dagger" => "\u{2020}",
-        "Dagger" => "\u{2021}",
-        "bull" => "\u{2022}",
-        "hellip" => "\u{2026}",
-        "permil" => "\u{2030}",
-        "prime" => "\u{2032}",
-        "Prime" => "\u{2033}",
-        "lsaquo" => "\u{2039}",
-        "rsaquo" => "\u{203A}",
-        "oline" => "\u{203E}",
-        "frasl" => "\u{2044}",
-        "euro" => "\u{20AC}",
-
-        // --- Letterlike symbols ---
-        "weierp" => "\u{2118}",
-        "image" => "\u{2111}",
-        "real" => "\u{211C}",
-        "trade" => "\u{2122}",
-        "alefsym" => "\u{2135}",
-
-        // --- Arrows ---
-        "larr" => "\u{2190}",
-        "uarr" => "\u{2191}",
-        "rarr" => "\u{2192}",
-        "darr" => "\u{2193}",
-        "harr" => "\u{2194}",
-        "crarr" => "\u{21B5}",
-        "lArr" => "\u{21D0}",
-        "uArr" => "\u{21D1}",
-        "rArr" => "\u{21D2}",
-        "dArr" => "\u{21D3}",
-        "hArr" => "\u{21D4}",
-
-        // --- Mathematical operators ---
-        "forall" => "\u{2200}",
-        "part" => "\u{2202}",
-        "exist" => "\u{2203}",
-        "empty" => "\u{2205}",
-        "nabla" => "\u{2207}",
-        "isin" => "\u{2208}",
-        "notin" => "\u{2209}",
-        "ni" => "\u{220B}",
-        "prod" => "\u{220F}",
-        "sum" => "\u{2211}",
-        "minus" => "\u{2212}",
-        "lowast" => "\u{2217}",
-        "radic" => "\u{221A}",
-        "prop" => "\u{221D}",
-        "infin" => "\u{221E}",
-        "ang" => "\u{2220}",
-        "and" => "\u{2227}",
-        "or" => "\u{2228}",
-        "cap" => "\u{2229}",
-        "cup" => "\u{222A}",
-        "int" => "\u{222B}",
-        "there4" => "\u{2234}",
-        "sim" => "\u{223C}",
-        "cong" => "\u{2245}",
-        "asymp" => "\u{2248}",
-        "ne" => "\u{2260}",
-        "equiv" => "\u{2261}",
-        "le" => "\u{2264}",
-        "ge" => "\u{2265}",
-        "sub" => "\u{2282}",
-        "sup" => "\u{2283}",
-        "nsub" => "\u{2284}",
-        "sube" => "\u{2286}",
-        "supe" => "\u{2287}",
-        "oplus" => "\u{2295}",
-        "otimes" => "\u{2297}",
-        "perp" => "\u{22A5}",
-        "sdot" => "\u{22C5}",
-
-        // --- Miscellaneous technical ---
-        "lceil" => "\u{2308}",
-        "rceil" => "\u{2309}",
-        "lfloor" => "\u{230A}",
-        "rfloor" => "\u{230B}",
-        "lang" => "\u{2329}",
-        "rang" => "\u{232A}",
-
-        // --- Geometric / misc symbols ---
-        "loz" => "\u{25CA}",
-        "spades" => "\u{2660}",
-        "clubs" => "\u{2663}",
-        "hearts" => "\u{2665}",
-        "diams" => "\u{2666}",
-        "star" => "\u{2606}",
-
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
@@ -1752,11 +1444,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_references_use_the_longest_match_and_respect_attribute_boundaries() {
+        let doc = parse(
+            r#"<textarea title='&AMP &AMP1 &notit; &copy= &copy;X &copy!' data-x=&ampX>&AMP &notin; &notit; &apos &copy= &AMp;</textarea>"#,
+        );
+        let area = children(&doc, body_of(&doc))[0];
+        let NodeData::Element(el) = &doc.get(area).data else {
+            panic!("expected textarea")
+        };
+        assert_eq!(el.attrs["title"], "& &AMP1 &notit; &copy= ©X ©!");
+        assert_eq!(el.attrs["data-x"], "&ampX");
+        assert_eq!(
+            text_of(&doc, children(&doc, area)[0]),
+            Some("& ∉ ¬it; &apos ©= &AMp;")
+        );
+    }
+
+    #[test]
     fn unknown_entity_passes_through() {
-        let doc = parse("<p>5 &notreal; x</p>");
+        let doc = parse("<p>5 &unknown; x</p>");
         let p = children(&doc, body_of(&doc))[0];
         let t = children(&doc, p)[0];
-        assert_eq!(text_of(&doc, t), Some("5 &notreal; x"));
+        assert_eq!(text_of(&doc, t), Some("5 &unknown; x"));
     }
 
     #[test]

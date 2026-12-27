@@ -4820,6 +4820,21 @@ mod tests {
     }
 
     #[test]
+    fn named_references_in_html_and_inner_html_use_the_same_context_rules() {
+        let doc = html::parse(
+            r#"<p title="&AMPx &AMP= &AMP!">&AMP</p>
+               <script>
+                 const p = document.querySelector('p');
+                 console.log(p.textContent, p.title);
+                 p.innerHTML = '<span title="&notit; &notin;">&notit; &notin; &NotEqualTilde;</span>';
+                 console.log(p.textContent, p.firstChild.title);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(console, ["& &AMPx &AMP= &!", "¬it; ∉ ≂\u{338} &notit; ∉"]);
+    }
+
+    #[test]
     fn runs_inline_scripts_and_captures_console() {
         let doc =
             html::parse(r#"<html><body><script>console.log("hi", 6*7)</script></body></html>"#);
