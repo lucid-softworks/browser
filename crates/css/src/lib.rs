@@ -326,6 +326,75 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
     })
 }
 
+/// Check the outer grammar of one media query. A parenthesized condition
+/// may be unknown without making the whole query syntactically invalid.
+pub fn valid_media_query_structure(query: &str) -> bool {
+    let normalized = query
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['\r', '\n', '\t', '\x0c'], " ")
+        .replace(")and ", ") and ")
+        .replace(")or ", ") or ");
+    let words = split_top_level(&normalized, ' ');
+    let mut tokens = words.iter().map(String::as_str).filter(|s| !s.is_empty());
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let modifier = matches!(first, "not" | "only");
+    let head = if modifier {
+        tokens.next().unwrap_or_default()
+    } else {
+        first
+    };
+    let condition = |s: &str| s.contains('(') && s.ends_with(')');
+    let typed = !condition(head);
+    if typed {
+        if head.is_empty()
+            || matches!(head, "only" | "not" | "and" | "or")
+            || !head.starts_with(|c: char| c.is_alphabetic() || matches!(c, '-' | '_' | '\\'))
+        {
+            return false;
+        }
+    } else if modifier {
+        // "not (condition)" is a complete media condition. "only" requires a type.
+        return first == "not" && tokens.next().is_none();
+    }
+    let mut join = typed.then_some("and");
+    while let Some(op) = tokens.next() {
+        if !matches!(op, "and" | "or") || join.is_some_and(|j| j != op) {
+            return false;
+        }
+        let mut term = tokens.next().unwrap_or_default();
+        if typed && term == "not" {
+            term = tokens.next().unwrap_or_default();
+            return condition(term) && tokens.next().is_none();
+        }
+        if !condition(term) {
+            return false;
+        }
+        join = Some(op);
+    }
+    true
+}
+
+/// Invalid members of a media list recover independently as the never-matching query.
+pub fn recover_media_query_list(input: &str) -> String {
+    if input.trim().is_empty() {
+        return input.to_owned();
+    }
+    split_top_level(input, ',')
+        .into_iter()
+        .map(|part| {
+            if valid_media_query_structure(&part) {
+                part
+            } else {
+                "not all".into()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Split a declaration value on top-level commas (ignoring commas inside `(...)` or strings).
 fn split_top_level_commas(s: &str) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();

@@ -1858,6 +1858,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_media_modifiers_recover_one_query_at_a_time() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+              @media screen, only (orientation), print {}
+              @media only screen and (orientation: portrait) { #box { width: 42px } }
+              @media only (orientation: portrait) { #box { width: 80px } }
+            </style><div id="box"></div>"#,
+            "browser_media_modifiers.html",
+            320,
+            600,
+        );
+        assert_eq!(e.console_eval(r#"
+            const rules = document.querySelector('style').sheet.cssRules;
+            [rules[0].media.mediaText, rules[1].conditionText, rules[2].conditionText,
+             matchMedia('only (orientation: portrait)').matches,
+             matchMedia('only screen and (orientation: portrait)').matches,
+             matchMedia('not not (width), screen').media,
+             matchMedia('not (orientation: landscape)').matches,
+             box.getBoundingClientRect().width].join('|')
+        "#), "screen, not all, print|only screen and (orientation: portrait)|not all|false|true|not all, screen|true|42");
+    }
+
+    #[test]
     fn matchmedia_prefers_color_scheme_tracks_os_appearance() {
         // A page with a script so the engine keeps a live JS Session we can console_eval against.
         let html = "<html><body><script>window.__ready = true;</script></body></html>";
