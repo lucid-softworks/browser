@@ -74,6 +74,29 @@ impl ElementData {
     pub fn id(&self) -> Option<&str> {
         self.attrs.get("id").map(String::as_str)
     }
+    /// Return the stylesheet URL and whether it belongs to an alternate style set.
+    /// An alternate sheet without a title does not define a selectable set.
+    pub fn stylesheet_link(&self) -> Option<(&str, bool)> {
+        if !self.tag.eq_ignore_ascii_case("link") || self.attrs.contains_key("disabled") {
+            return None;
+        }
+        let mut rel = self.attrs.get("rel")?.split_ascii_whitespace();
+        let alternate = rel.clone().any(|r| r.eq_ignore_ascii_case("alternate"));
+        if !rel.any(|r| r.eq_ignore_ascii_case("stylesheet"))
+            || alternate && self.attrs.get("title").is_none_or(String::is_empty)
+            || self
+                .attrs
+                .get("type")
+                .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css"))
+        {
+            return None;
+        }
+        self.attrs
+            .get("href")
+            .map(String::as_str)
+            .filter(|href| !href.trim().is_empty())
+            .map(|href| (href, alternate))
+    }
     /// Whitespace-separated class list.
     pub fn classes(&self) -> impl Iterator<Item = &str> {
         self.attrs
