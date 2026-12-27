@@ -2784,6 +2784,31 @@ mod tests {
     }
 
     #[test]
+    fn responsive_frame_constrains_its_viewport_without_scaling_the_height() {
+        for display in ["inline", "block"] {
+            let mut doc = dom::Document::new();
+            let host = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, host, "style", "width:416px");
+            let frame = doc.append_element(host, "iframe");
+            set_attr(&mut doc, frame, "width", "0");
+            set_attr(&mut doc, frame, "height", "544");
+            set_attr(
+                &mut doc,
+                frame,
+                "style",
+                &format!("display:{display};width:0;border:0;min-width:100%!important"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 1280., 800., &Stub, &HashMap::new(), None);
+            let rect = find_box(&tree, &|b| b.node == Some(frame))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((rect.width, rect.height), (416., 544.), "{display}");
+        }
+    }
+
+    #[test]
     fn flex_item_reserves_space_for_wrapped_svg() {
         for nested in [false, true] {
             let mut doc = dom::Document::new();

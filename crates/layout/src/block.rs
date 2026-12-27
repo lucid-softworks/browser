@@ -1145,6 +1145,17 @@ fn resolve_replaced_percentages(
         boxx.dimensions.content.height =
             (containing.height * pct + cs.height_pct_offset - edges).max(0.0);
     }
+    // An embedded document has an independent viewport. Data visualizations
+    // often use width=0 with min-width:100% so the frame can shrink to its
+    // container. Resolve that minimum before starting the child realm.
+    if boxx.style.is_iframe {
+        boxx.dimensions.content.width = clamp_width(
+            boxx,
+            boxx.dimensions.content.width,
+            containing.width,
+            styles,
+        );
+    }
     // Transfer a resolved dimension through the intrinsic ratio only when
     // the other dimension is auto (including an indefinite percentage).
     if let Some(ratio) = boxx.style.auto_image_ratio {

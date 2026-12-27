@@ -700,7 +700,9 @@ pub(crate) fn build_replaced_or_control(
                 }
             }
         };
-        if cw <= 0.0 || ch <= 0.0 {
+        // A percentage minimum can give a zero-width frame a real viewport
+        // once its containing block is known.
+        if (cw <= 0.0 && !(is_frame && cs.min_width.is_some())) || ch <= 0.0 {
             // No drawable bitmap and no explicit size. For <img> with alt text, lay out a small
             // box containing the alt string so a broken image isn't a 0×0 nothing.
             if is_img {
