@@ -6521,6 +6521,33 @@ mod tests {
     }
 
     #[test]
+    fn header_link_click_commits_a_deferred_client_side_route() {
+        let mut e = load_rendered(
+            r#"<header><a id="route" href="/series/rfc/" style="position:absolute;right:0;top:120px;width:160px;height:48px">
+            <span style="display:block;height:100%">What is an RFC?</span></a></header>
+            <script>
+              document.querySelector('header').addEventListener('click', event => {
+                const link = event.target.closest('a');
+                event.preventDefault();
+                setTimeout(() => history.pushState({}, '', link.href), 0);
+              });
+            </script>"#,
+            "browser_header_route.html",
+            1280,
+            800,
+        );
+        e.track_history(0, 1);
+        let href = e.link_at(1274., 144.).unwrap();
+        assert!(href.ends_with("/series/rfc/"));
+        assert_eq!(e.link_at(1200., 144.).as_ref(), Some(&href));
+        assert!(e.dispatch_click(1200., 144.));
+        assert!(e.take_navigation_request().is_none());
+        e.tick();
+        assert_eq!(e.console_eval("location.href"), href);
+        assert_eq!(e.take_history_changes(), vec![(href, false)]);
+    }
+
+    #[test]
     fn link_at_returns_resolved_url_for_anchor_text() {
         // A page with a single anchor. The engine needs a font to lay text out; if none is
         // available in this environment, skip (layout produces no text boxes).
