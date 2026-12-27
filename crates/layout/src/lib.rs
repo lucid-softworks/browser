@@ -4402,6 +4402,9 @@ mod tests {
         let nav = doc.append_element(doc.root(), "div");
         set_attr(&mut doc, nav, "style", "font-size:10px;text-align:center");
         for label in ["ab", "cd"] {
+            if label == "cd" {
+                doc.append_child(nav, dom::NodeData::Text(" ".into()));
+            }
             let span = doc.append_element(nav, "span");
             set_attr(&mut doc, span, "style", "padding:0 8px");
             let link = doc.append_element(span, "a");

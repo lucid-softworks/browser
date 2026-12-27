@@ -1027,6 +1027,19 @@ pub(crate) fn build_box(
             }
             let collapsed = collapse_whitespace(text);
             if collapsed.is_empty() {
+                // Preserve a separator between inline runs without generating
+                // an anonymous line box for indentation between blocks.
+                let mut previous = out.last_mut();
+                while let Some(b) = previous {
+                    match &mut b.content {
+                        BoxContent::Inline => previous = b.children.last_mut(),
+                        BoxContent::Text(t) if !text.is_empty() && !t.ends_with(' ') => {
+                            t.push(' ');
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
                 return;
             }
             // Text nodes inherit paint info from the nearest element ancestor; the cascade

@@ -304,7 +304,7 @@ fn intrinsic_line_width(
                 fam,
             );
             // Break-spaces segments already include their separating whitespace.
-            let sp = if i == 0 || w.style.white_space == style::WhiteSpace::BreakSpaces {
+            let sp = if i == 0 || !w.leads_space {
                 0.0
             } else {
                 run_width(

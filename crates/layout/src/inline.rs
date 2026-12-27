@@ -563,6 +563,8 @@ pub(crate) fn tb_text(b: &LayoutBox) -> String {
 /// A single word with its paint style, ready for line breaking.
 pub(crate) struct InlineWord {
     pub(crate) text: String,
+    pub(crate) leads_space: bool,
+    ends_space: bool,
     pub(crate) style: PaintStyle,
     /// The DOM node of the source text box this word came from. Carried for parity with
     /// `InlineItem::Word`; the intrinsic-sizing path that builds `InlineWord`s doesn't read it.
@@ -787,7 +789,15 @@ pub(crate) fn collect_inline_items(
                     // splits (leading/trailing/consecutive separators) are dropped, like
                     // `split_whitespace`.
                     let start = out.len();
-                    let follows_atomic = matches!(out.last(), Some(InlineItem::Atomic(_)));
+                    // A text-node boundary (for example a comment) is not whitespace.
+                    let separated = text.starts_with(is_breaking_space)
+                        || matches!(
+                            out.last(),
+                            Some(InlineItem::Word {
+                                ends_space: true,
+                                ..
+                            })
+                        );
                     for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
                         // A word is the atomic unit the line-filling loop wraps between, so any
                         // break opportunity *inside* it has to be expressed by emitting several
@@ -802,10 +812,7 @@ pub(crate) fn collect_inline_items(
                                 text: seg.to_string(),
                                 style: child.style.clone(),
                                 node,
-                                leads_space: i == 0
-                                    && (!follows_atomic
-                                        || out.len() != start
-                                        || text.starts_with(is_breaking_space)),
+                                leads_space: i == 0 && (separated || out.len() != start),
                                 ends_space: false,
                                 leading: 0.,
                                 trailing: 0.,
@@ -981,6 +988,8 @@ pub(crate) fn collect_inline_words(
                 if child.style.white_space == style::WhiteSpace::BreakSpaces {
                     for segment in crate::linebreak::break_spaces(text, child.style.word_break) {
                         out.push(InlineWord {
+                            leads_space: false,
+                            ends_space: false,
                             text: segment.to_owned(),
                             style: child.style.clone(),
                             node: child.node,
@@ -992,14 +1001,25 @@ pub(crate) fn collect_inline_words(
                 // can actually be put on a line: for ideographic text that is one character, not
                 // the whole run. Sizing that consults min-content (grid, flex, tables) depends on
                 // this matching.
+                let start = out.len();
+                let separated =
+                    text.starts_with(is_breaking_space) || out.last().is_some_and(|w| w.ends_space);
                 for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
-                    for seg in crate::linebreak::segments(word, child.style.word_break) {
+                    for (i, seg) in crate::linebreak::segments(word, child.style.word_break)
+                        .into_iter()
+                        .enumerate()
+                    {
                         out.push(InlineWord {
+                            leads_space: i == 0 && (separated || out.len() != start),
+                            ends_space: false,
                             text: seg.to_string(),
                             style: child.style.clone(),
                             node: child.node,
                         });
                     }
+                }
+                if let Some(last) = out[start..].last_mut() {
+                    last.ends_space = text.ends_with(is_breaking_space);
                 }
             }
             BoxContent::Inline | BoxContent::Block | BoxContent::Anonymous if descend(child) => {
