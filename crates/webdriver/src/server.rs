@@ -50,6 +50,10 @@ struct Session {
     order: Vec<String>,
     /// Next window-handle ordinal.
     next_window: u64,
+    /// Live child realm generations, outermost first. An empty path selects the window.
+    frames: Vec<u64>,
+    closed_window: bool,
+
     /// Script timeout in ms, from `Set Timeouts` (default 30s, per the WebDriver default).
     script_timeout_ms: u64,
 }
@@ -75,6 +79,70 @@ fn window_engine(width: u32, height: u32, scale: f32) -> Result<engine::Engine, 
 }
 
 impl Session {
+    fn eval(&mut self, source: &str) -> Result<String, WdError> {
+        match self.frames.last() {
+            Some(&generation) => self
+                .engine
+                .webdriver_frame_eval(generation, source)
+                .ok_or_else(WdError::no_such_window),
+            None => Ok(self.engine.console_eval(source)),
+        }
+    }
+
+    // Each realm has its own element table starting at zero. Keep their wire IDs disjoint.
+    fn local_handle<'a>(&self, id: &'a str) -> Result<&'a str, WdError> {
+        let local = match self.frames.last() {
+            Some(frame) => id
+                .strip_prefix(&format!("{frame}-"))
+                .ok_or_else(WdError::no_such_element)?,
+            None => id,
+        };
+        if local.is_empty() || !local.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(WdError::no_such_element());
+        }
+        Ok(local)
+    }
+
+    fn map_elements(&self, value: &mut Json, outgoing: bool) -> Result<(), WdError> {
+        match value {
+            Json::Obj(o) if o.len() == 1 && o.contains_key(ELEMENT_KEY) => {
+                if let Some(Json::Str(id)) = o.get_mut(ELEMENT_KEY) {
+                    if outgoing {
+                        if let Some(frame) = self.frames.last() {
+                            *id = format!("{frame}-{id}");
+                        }
+                    } else {
+                        *id = self.local_handle(id)?.to_string();
+                    }
+                }
+            }
+            Json::Obj(o) => {
+                for v in o.values_mut() {
+                    self.map_elements(v, outgoing)?;
+                }
+            }
+            Json::Arr(a) => {
+                for v in a {
+                    self.map_elements(v, outgoing)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn script_args(&self, args: &mut [Json]) -> Result<String, WdError> {
+        for arg in args.iter_mut() {
+            self.map_elements(arg, false)?;
+        }
+        Ok(build_args_js(args))
+    }
+
+    fn output(&self, mut value: Json) -> WdResult {
+        self.map_elements(&mut value, true)?;
+        Ok(value)
+    }
+
     fn record_navigation(&mut self, url: String, replace: bool) {
         if replace {
             self.history[self.history_index] = url.clone();
@@ -108,12 +176,16 @@ impl Session {
     /// Make `target` the current window, parking the previously-current one. `Err` if no such window.
     fn switch_to(&mut self, target: &str) -> Result<(), WdError> {
         if self.handle == target {
+            self.frames.clear();
+            self.closed_window = false;
             return Ok(());
         }
         let park = self
             .parked
             .remove(target)
             .ok_or_else(WdError::no_such_window)?;
+        self.frames.clear();
+        self.closed_window = false;
         let prev_engine = std::mem::replace(&mut self.engine, park.engine);
         let prev_url = std::mem::replace(&mut self.url, park.url);
         let prev_history = std::mem::replace(&mut self.history, park.history);
@@ -133,6 +205,8 @@ impl Session {
     /// Close the current window and switch to a surviving window (the most recently created).
     /// Returns the remaining handles. If it was the last window, the session is left empty.
     fn close_current(&mut self) -> Vec<String> {
+        self.closed_window = true;
+        self.frames.clear();
         self.order.retain(|h| h != &self.handle);
         if let Some(next) = self.order.last().cloned() {
             if let Some(park) = self.parked.remove(&next) {
@@ -429,12 +503,14 @@ fn dispatch(method: &str, path: &str, body: &str, sessions: &Mutex<Sessions>) ->
         ("POST", ["session", id, "actions"]) => perform_actions(id, body, sessions),
         ("DELETE", ["session", id, "actions"]) => with_session(id, sessions, |_| Ok(Json::Null)),
 
-        // Frame switching is not modeled yet; accept and stay on the top-level context so tests that
-        // only touch the top document keep working (frame-targeted ones will misbehave, not 404).
-        ("POST", ["session", id, "frame"]) => with_session(id, sessions, |_| Ok(Json::Null)),
-        ("POST", ["session", id, "frame", "parent"]) => {
-            with_session(id, sessions, |_| Ok(Json::Null))
-        }
+        ("POST", ["session", id, "frame"]) => switch_frame(id, body, sessions),
+        ("POST", ["session", id, "frame", "parent"]) => with_session(id, sessions, |s| {
+            if s.closed_window {
+                return Err(WdError::no_such_window());
+            }
+            s.frames.pop();
+            Ok(Json::Null)
+        }),
 
         // Cookies: delegate to the shared net jar so document.cookie <-> WD cookies are consistent.
         ("GET", ["session", id, "cookie"]) => get_all_cookies_cmd(id, sessions),
@@ -445,6 +521,53 @@ fn dispatch(method: &str, path: &str, body: &str, sessions: &Mutex<Sessions>) ->
 
         _ => Err(WdError::unknown_command()),
     }
+}
+
+fn switch_frame(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
+    use engine::{WebDriverFrame as Frame, WebDriverFrameError as Error};
+    let parsed = parse(body).unwrap_or(Json::Null);
+    let id_value = parsed
+        .get("id")
+        .ok_or_else(|| WdError::invalid_argument("missing frame id"))?;
+    with_session(id, sessions, |s| {
+        if s.closed_window {
+            return Err(WdError::no_such_window());
+        }
+        let target = match id_value {
+            Json::Null => {
+                s.frames.clear();
+                return Ok(Json::Null);
+            }
+            Json::Num(n) if n.fract() == 0. && (0.0..=65535.0).contains(n) => {
+                Frame::Index(*n as u16)
+            }
+            Json::Obj(o) => {
+                let eid = o
+                    .get(ELEMENT_KEY)
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| WdError::invalid_argument("expected frame element"))?;
+                Frame::Element(s.local_handle(eid).ok().and_then(|v| v.parse().ok()))
+            }
+            _ => {
+                return Err(WdError::invalid_argument(
+                    "expected null, frame index or element",
+                ))
+            }
+        };
+        let child = s
+            .engine
+            .webdriver_frame(s.frames.last().copied(), target)
+            .map_err(|err| match err {
+                Error::NoSuchWindow => WdError::no_such_window(),
+                Error::NoSuchFrame => WdError::new(404, "no such frame", "Frame not found"),
+                Error::NoSuchElement => WdError::no_such_element(),
+                Error::StaleElement => {
+                    WdError::new(404, "stale element reference", "Frame element is detached")
+                }
+            })?;
+        s.frames.push(child);
+        Ok(Json::Null)
+    })
 }
 
 /// Run `f` with the named session locked, mapping a missing id to `invalid session id`.
@@ -525,6 +648,9 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         parked: HashMap::new(),
         order: vec![handle],
         next_window: 1,
+        frames: Vec::new(),
+        closed_window: false,
+
         script_timeout_ms: 30_000,
     };
     sessions.lock().unwrap().map.insert(id.clone(), session);
@@ -721,6 +847,7 @@ fn navigate(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
 /// Load a top-level document and wait for its initial event-loop work to settle.
 fn load_and_wait(session: &mut Session, url: &str, timeout: Duration) {
+    session.frames.clear();
     session
         .engine
         .track_history(session.history_index, session.history.len());
@@ -796,7 +923,7 @@ fn get_title(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
 fn get_source(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
     with_session(id, sessions, |s| {
-        let html = s.engine.console_eval("document.documentElement.outerHTML");
+        let html = s.eval("document.documentElement.outerHTML")?;
         Ok(Json::Str(html))
     })
 }
@@ -904,19 +1031,18 @@ fn execute_sync(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         .and_then(|v| v.as_str())
         .ok_or_else(|| WdError::invalid_argument("missing script"))?
         .to_string();
-    let args = parsed
+    let mut args = parsed
         .get("args")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let args_js = build_args_js(&args);
-
     with_session(id, sessions, |s| {
+        let args_js = s.script_args(&mut args)?;
         // Run the user script as a function body, serialize the result to JSON.
         let wrapped = format!(
             "{SERIALIZE_PREAMBLE}\n(function(){{ try {{ var __r = (function(){{ {script} \n}}).apply(null, {args_js}); return window.__wd_serialize(__r); }} catch(e) {{ return '__WD_ERR__' + (e && e.message ? e.message : String(e)); }} }})()"
         );
-        let raw = s.engine.console_eval(&wrapped);
+        let raw = s.eval(&wrapped)?;
         // A synchronous script's return value is captured above, but it may have queued tasks that a
         // live event loop would then run — most importantly `window.postMessage`, which delivers on a
         // task. WPT's testdriver delivers action/test-completion results by having wptrunner
@@ -926,7 +1052,7 @@ fn execute_sync(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         for _ in 0..5 {
             s.engine.tick();
         }
-        decode_eval_result(&raw)
+        s.output(decode_eval_result(&raw)?)
     })
 }
 
@@ -942,13 +1068,8 @@ fn execute_async(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    // The async script's last argument is the completion callback we inject.
-    // Append a placeholder we replace with our resolver below.
-    args.push(Json::Null);
-    let head_args: Vec<Json> = args[..args.len() - 1].to_vec();
-    let head_args_js = build_args_js(&head_args);
-
     with_session(id, sessions, |s| {
+        let head_args_js = s.script_args(&mut args)?;
         // Install the result holders + the resolver callback, then run the script with it appended.
         let setup = format!(
             r#"{SERIALIZE_PREAMBLE}
@@ -961,7 +1082,7 @@ window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_e
 }})();
 "#
         );
-        let _ = s.engine.console_eval(&setup);
+        let _ = s.eval(&setup)?;
 
         // Tick the event loop until the callback fires or we hit the session's script timeout.
         let timeout = Duration::from_millis(s.script_timeout_ms);
@@ -972,7 +1093,7 @@ window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_e
             if s.engine.script_execution_stopped() {
                 return Err(WdError::script_timeout());
             }
-            if s.engine.console_eval("window.__wd_async_done || 0") == "1" {
+            if s.eval("window.__wd_async_done || 0")? == "1" {
                 break;
             }
             if start.elapsed() > timeout {
@@ -984,11 +1105,11 @@ window.__wd_async_done = 0; window.__wd_async_result = null; window.__wd_async_e
             std::thread::sleep(Duration::from_millis(3));
         }
 
-        let err = s.engine.console_eval("window.__wd_async_err");
+        let err = s.eval("window.__wd_async_err")?;
         if err != "null" && !err.is_empty() && err != "undefined" {
             return Err(WdError::javascript_error(err));
         }
-        let raw = s.engine.console_eval("window.__wd_async_result");
+        let raw = s.eval("window.__wd_async_result")?;
         // `raw` is already a JSON string produced by __wd_serialize.
         parse(&raw).ok_or_else(|| WdError::javascript_error("bad async result"))
     })
@@ -1042,13 +1163,13 @@ fn find_element(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
     let find_expr = element_find_expr(using, value, false)?;
     with_session(id, sessions, |s| {
-        let raw = s.engine.console_eval(&find_expr);
+        let raw = s.eval(&find_expr)?;
         let v = parse(&raw)
             .ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))?;
         if v == Json::Null {
             return Err(WdError::no_such_element());
         }
-        Ok(v)
+        s.output(v)
     })
 }
 
@@ -1065,8 +1186,11 @@ fn find_elements(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
     let find_expr = element_find_expr(using, value, true)?;
     with_session(id, sessions, |s| {
-        let raw = s.engine.console_eval(&find_expr);
-        parse(&raw).ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))
+        let raw = s.eval(&find_expr)?;
+        s.output(
+            parse(&raw)
+                .ok_or_else(|| WdError::javascript_error(format!("bad find result: {raw}")))?,
+        )
     })
 }
 
@@ -1116,13 +1240,13 @@ fn handle_node_js(eid: &str) -> Result<String, WdError> {
 /// Run an eval that reads a string property from the resolved element. Returns `no such element`
 /// if the handle does not resolve to a live node.
 fn element_eval(id: &str, eid: &str, expr_on_node: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let node = handle_node_js(eid)?;
-    // `__n` is the node; if null → sentinel; else evaluate expr and JSON-stringify it.
-    let wrapped = format!(
-        "(function(){{ var __n = {node}; if (!__n) return '__WD_NOELEM__'; try {{ var __v = (function(__el){{ return ({expr_on_node}); }})(__n); return JSON.stringify(__v === undefined ? null : __v); }} catch(e){{ return '__WD_ERR__' + (e && e.message ? e.message : String(e)); }} }})()"
-    );
     with_session(id, sessions, |s| {
-        let raw = s.engine.console_eval(&wrapped);
+        let node = handle_node_js(s.local_handle(eid)?)?;
+        // `__n` is the node; if null → sentinel; else evaluate expr and JSON-stringify it.
+        let wrapped = format!(
+            "(function(){{ var __n = {node}; if (!__n) return '__WD_NOELEM__'; try {{ var __v = (function(__el){{ return ({expr_on_node}); }})(__n); return JSON.stringify(__v === undefined ? null : __v); }} catch(e){{ return '__WD_ERR__' + (e && e.message ? e.message : String(e)); }} }})()"
+        );
+        let raw = s.eval(&wrapped)?;
         if raw == "__WD_NOELEM__" {
             return Err(WdError::no_such_element());
         }
@@ -1255,14 +1379,15 @@ fn perform_actions(id: &str, body: &str, sessions: &Mutex<Sessions>) -> WdResult
 }
 
 fn element_click(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let handle = eid
-        .parse::<usize>()
-        .map_err(|_| WdError::no_such_element())?;
     with_session(id, sessions, |s| {
+        let handle = s
+            .local_handle(eid)?
+            .parse::<usize>()
+            .map_err(|_| WdError::no_such_element())?;
         let _ = s.engine.render();
         let r = s
             .engine
-            .webdriver_first_rect(handle)
+            .webdriver_rect_in(&s.frames, handle)
             .ok_or_else(WdError::no_such_element)?;
         // WebDriver's in-view center is based on the first client rectangle.
         let left = r.x.max(0.);
@@ -1306,12 +1431,22 @@ fn element_value(id: &str, eid: &str, body: &str, sessions: &Mutex<Sessions>) ->
         .chars()
         .map(webdriver_key)
         .collect::<Result<Vec<_>, _>>()?;
-    let node = handle_node_js(eid)?;
-    let expr = format!(
-        "(function(){{ var n = {node}; return n ? String(n.__node) : '__WD_NOELEM__'; }})()"
-    );
     with_session(id, sessions, |s| {
-        let raw = s.engine.console_eval(&expr);
+        let node = handle_node_js(s.local_handle(eid)?)?;
+        // Keyboard focus is currently owned by the top-level renderer. Never forward a
+        // child-local node ID into its document.
+        if !s.frames.is_empty() {
+            return Err(WdError::new(
+                500,
+                "unsupported operation",
+                "Sending keys into a frame is not supported",
+            ));
+        }
+        let expr = format!(
+            "(function(){{ var n = {node}; return n ? String(n.__node) : '__WD_NOELEM__'; }})()"
+        );
+
+        let raw = s.eval(&expr)?;
         if raw == "__WD_NOELEM__" {
             return Err(WdError::no_such_element());
         }
@@ -1393,25 +1528,20 @@ fn screenshot(id: &str, sessions: &Mutex<Sessions>) -> WdResult {
 
 /// Best-effort element screenshot: full-page render cropped to the element's rect.
 fn element_screenshot(id: &str, eid: &str, sessions: &Mutex<Sessions>) -> WdResult {
-    let node = handle_node_js(eid)?;
-    let rect_expr = format!(
-        "(function(){{ var __n = {node}; if (!__n) return '__WD_NOELEM__'; var r = __n.getBoundingClientRect(); return JSON.stringify({{x: r.left, y: r.top, width: r.width, height: r.height}}); }})()"
-    );
     with_session(id, sessions, |s| {
+        let handle = s
+            .local_handle(eid)?
+            .parse()
+            .map_err(|_| WdError::no_such_element())?;
         let _ = s.engine.render();
-        let raw = s.engine.console_eval(&rect_expr);
-        if raw == "__WD_NOELEM__" {
-            return Err(WdError::no_such_element());
-        }
-        let r = parse(&raw).ok_or_else(|| WdError::javascript_error("bad rect"))?;
-        let rx =
-            (r.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) * s.scale as f64).max(0.0) as u32;
-        let ry =
-            (r.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) * s.scale as f64).max(0.0) as u32;
-        let rw = (r.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0) * s.scale as f64).max(1.0)
-            as u32;
-        let rh = (r.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0) * s.scale as f64).max(1.0)
-            as u32;
+        let r = s
+            .engine
+            .webdriver_rect_in(&s.frames, handle)
+            .ok_or_else(WdError::no_such_element)?;
+        let rx = (r.x * s.scale).max(0.) as u32;
+        let ry = (r.y * s.scale).max(0.) as u32;
+        let rw = (r.width * s.scale).max(1.) as u32;
+        let rh = (r.height * s.scale).max(1.) as u32;
 
         let fb = s.engine.render();
         let (fw, fh, stride) = (fb.width, fb.height, fb.stride);

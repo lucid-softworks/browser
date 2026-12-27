@@ -23,6 +23,24 @@ impl Engine {
         }
     }
 
+    pub fn webdriver_frame(
+        &self,
+        parent: Option<u64>,
+        target: WebDriverFrame,
+    ) -> Result<u64, WebDriverFrameError> {
+        self.session
+            .as_ref()
+            .ok_or(WebDriverFrameError::NoSuchWindow)?
+            .webdriver_frame(parent, target)
+    }
+
+    pub fn webdriver_frame_eval(&mut self, frame: u64, source: &str) -> Option<String> {
+        let (display, snapshot, console) =
+            self.session.as_ref()?.webdriver_frame_eval(frame, source)?;
+        self.adopt_session_result(snapshot, console);
+        Some(display)
+    }
+
     /// First viewport-relative client rect of a WebDriver element in CSS pixels.
     pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
         self.session.as_ref()?.webdriver_first_rect(handle)

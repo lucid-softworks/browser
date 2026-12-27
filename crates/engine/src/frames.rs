@@ -25,6 +25,38 @@ fn image_key(doc: &dom::Document) -> u64 {
 }
 
 impl Engine {
+    /// Map a frame-local WebDriver client rectangle into the window viewport for hit testing.
+    pub fn webdriver_rect_in(&self, frames: &[u64], handle: usize) -> Option<layout::Rect> {
+        let rect = self
+            .session
+            .as_ref()?
+            .webdriver_rect_in(frames.last().copied(), handle)?;
+        self.window_rect(frames, rect)
+    }
+
+    fn window_rect(&self, frames: &[u64], rect: layout::Rect) -> Option<layout::Rect> {
+        let Some((&generation, remaining)) = frames.split_first() else {
+            return Some(rect);
+        };
+        let (node, frame) = self
+            .frame_renderers
+            .iter()
+            .find(|(_, f)| f.generation == generation)?;
+        let child = &frame.engine;
+        let local = child.window_rect(remaining, rect)?;
+        let mut boxes = HashMap::new();
+        collect_content_rects(&self.layout_cache.as_ref()?.root, &mut boxes);
+        let content = boxes.get(&node.0)?;
+        let sx = content.width / child.vp_w as f32 / self.scale;
+        let sy = content.height / child.vp_h as f32 / self.scale;
+        Some(layout::Rect {
+            x: content.x / self.scale + local.x * sx,
+            y: (content.y - self.scroll_y) / self.scale + local.y * sy,
+            width: local.width * sx,
+            height: local.height * sy,
+        })
+    }
+
     /// Descend through the painted content boxes. Border and padding still
     /// belong to the embedding document. Return viewport CSS pixels in the
     /// innermost frame, whose bitmap may be scaled to fit the replaced box.

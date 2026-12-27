@@ -40,7 +40,7 @@ fn operation(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
                     let doc = state.doc.borrow();
                     let node = doc.get(n);
                     stack.extend(node.children.iter().rev().copied());
-                    matches!(&node.data,dom::NodeData::Element(e) if e.tag=="iframe")
+                    matches!(&node.data,dom::NodeData::Element(e) if matches!(e.tag.as_str(), "iframe" | "frame"))
                 };
                 if is_frame {
                     let el = creation::document::wrap(ctx, n)?;
@@ -50,10 +50,10 @@ fn operation(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
         }
         "__loadStaticFrames" => {
             let doc = global(ctx, "document")?;
-            for tag in ["iframe", "object"] {
+            for tag in ["iframe", "frame", "object"] {
                 for el in by_tag(ctx, &doc, tag)? {
-                    if tag == "iframe" || attr(ctx, &el, "data")?.boolean_value(ctx) {
-                        navigation::load(ctx, &el, "navigate", tag == "iframe")?;
+                    if tag != "object" || attr(ctx, &el, "data")?.boolean_value(ctx) {
+                        navigation::load(ctx, &el, "navigate", tag != "object")?;
                     }
                 }
             }
