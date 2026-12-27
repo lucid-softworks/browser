@@ -328,6 +328,10 @@ pub(crate) fn layout_grid(
             || style_of(child, styles).is_some_and(|s| s.width_max_content);
         let min = if definite {
             intrinsic_width(child, styles, measurer)
+        } else if style_of(child, styles).is_some_and(is_flex_row) {
+            // Text alone misses replaced flex items. Use the row's min-content
+            // contributions, including definite image widths and flex bases.
+            intrinsic_width_for(child, styles, measurer, true)
         } else {
             crate::table::cell_min_content_width(child, styles, measurer)
         };

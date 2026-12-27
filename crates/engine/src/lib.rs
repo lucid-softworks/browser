@@ -3807,6 +3807,37 @@ mod tests {
     }
 
     #[test]
+    fn auto_grid_column_reserves_the_image_width_of_a_flex_item() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                header { display:grid; width:940px; margin:auto; grid-template-columns:auto 1fr auto auto }
+                a { display:flex }
+                .search { width:300px; padding-left:60px }
+                .toggle { margin:5px }
+            </style>
+            <header>
+                <a><img width="110" height="46" src="data:image/svg+xml,%3Csvg%20viewBox=%220%200%20220%2092%22%3E%3C/svg%3E"></a>
+                <span>Tagline</span>
+                <div class="search"></div>
+                <img class="toggle" width="28" height="28" src="data:image/svg+xml,%3Csvg%20viewBox=%220%200%2028%2028%22%3E%3C/svg%3E">
+            </header>"#,
+            "browser-grid-flex-logo.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('a,img,span,.search,.toggle'),el=>{
+                    const r=el.getBoundingClientRect();
+                    return [r.x,r.width].join();
+                }).join('|')"#
+            ),
+            "170,110|170,110|280,432|712,360|1077,28"
+        );
+    }
+
+    #[test]
     fn automatic_minimum_keeps_the_center_grid_track() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
