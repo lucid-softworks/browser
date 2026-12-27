@@ -3479,6 +3479,22 @@ mod tests {
     }
 
     #[test]
+    fn percentage_grid_rows_resolve_after_intrinsic_height_without_resizing_the_grid() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main{display:grid;grid-template-rows:60%;font:25px/1 sans-serif}
+            section{display:grid;grid-template-rows:100px 140%;padding:5px;border:10px solid;font:25px/1 sans-serif}
+            section div{grid-row:2}
+            </style><main><div>X</div></main><section><div>X</div></section>
+            <main style="grid-template-rows:auto 60%"><div>X</div><div>X<br>X</div></main>"#,
+            "browser_grid_percentage_intrinsic.html",
+            400,
+            500,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main,section'), grid => [grid.offsetHeight,grid.firstChild.offsetHeight,getComputedStyle(grid).gridTemplateRows].join()).join('|')"), "25,15,15px|155,175,100px 175px|75,30,30px 45px");
+    }
+
+    #[test]
     fn grid_auto_margins_absorb_remaining_inline_space() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
