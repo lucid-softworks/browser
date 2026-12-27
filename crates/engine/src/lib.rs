@@ -3663,6 +3663,23 @@ mod tests {
     }
 
     #[test]
+    fn grid_area_copies_only_omitted_named_lines() {
+        let mut e = load_rendered("<div></div>", "grid-placement.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const s=document.querySelector('div').style;
+            s.gridArea='North / 2 / span 1 South';
+            const log=[s.gridRowStart,s.gridColumnStart,s.gridRowEnd,s.gridColumnEnd];
+            s.gridRow='West'; s.gridColumn='+4 i / 2 Last span';
+            s.gridColumn='0 / 7';
+            return log.concat([s.gridRowEnd,s.gridRow,s.gridColumnStart,s.gridColumnEnd]).join('|');
+        })()"#
+            ),
+            "North|2|span South|auto|West|West|4 i|span 2 Last"
+        );
+    }
+    #[test]
     fn grid_tracks_update_after_inserting_and_removing_an_overlapping_item() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
