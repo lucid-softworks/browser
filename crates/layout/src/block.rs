@@ -185,13 +185,29 @@ pub(crate) fn resolve_margin_percentages(
     boxx: &mut LayoutBox,
     cs: &style::ComputedStyle,
     width: f32,
+    measurer: &dyn TextMeasurer,
 ) {
+    let ch = cs
+        .margin_math
+        .as_ref()
+        .filter(|m| m.uses_ch)
+        .map(|_| {
+            measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref()) as f64
+        })
+        .filter(|&w| w > 0.);
     let m = &mut boxx.dimensions.margin;
-    for (edge, pct) in [&mut m.top, &mut m.right, &mut m.bottom, &mut m.left]
+    for (idx, (edge, pct)) in [&mut m.top, &mut m.right, &mut m.bottom, &mut m.left]
         .into_iter()
         .zip(cs.margin_pct)
+        .enumerate()
     {
-        if let Some(pct) = pct {
+        if let Some(value) = cs
+            .margin_math
+            .as_ref()
+            .and_then(|m| m.resolve(idx, width, ch))
+        {
+            *edge = value;
+        } else if let Some(pct) = pct {
             *edge = width * (pct / 100.);
         }
     }
@@ -647,7 +663,7 @@ pub(crate) fn layout_block_children(
         }
 
         if let Some(cs) = style_of(child, styles) {
-            resolve_margin_percentages(child, cs, content.width);
+            resolve_margin_percentages(child, cs, content.width, measurer);
         }
         let float = float_of(child, styles);
         let clear = clear_of(child, styles);

@@ -40,8 +40,9 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
 }
 pub(crate) use flex::*;
 pub use geometry::{
-    client_rects, document_scroll_height, node_rects, offset_fixed_boxes, position_control_caret,
-    translate_layout_subtree, viewport_fixed_paths, ClientRects, HitRegions,
+    client_rects, collect_used_geometry, document_scroll_height, node_rects, offset_fixed_boxes,
+    position_control_caret, translate_layout_subtree, viewport_fixed_paths, ClientRects,
+    HitRegions,
 };
 pub use grid::resolve_unmeasured_grid_tracks;
 pub(crate) use grid::*;

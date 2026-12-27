@@ -438,6 +438,7 @@ pub struct ComputedStyle {
     pub margin_ch: [f32; 4],
     /// Percentage points, in top, right, bottom, left order.
     pub margin_pct: [Option<f32>; 4],
+    pub margin_math: Option<Box<math::MarginExpressions>>,
     /// `height` as a fraction; resolved against the containing block's (definite) content height.
     pub height_pct: Option<f32>,
     /// Pixel term of a percentage-based calc() height.

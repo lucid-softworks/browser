@@ -2348,6 +2348,11 @@ pub(crate) fn apply_declaration(
             style.left = parse_length_fs(val, style.font_size);
             style.left_spec = parse_inset_value(val, style.font_size);
         }
+        "rotate" | "transition-delay" => {
+            if let Some(value) = crate::math::dimension(prop, val) {
+                style.extra_properties.insert(prop.into(), value);
+            }
+        }
         "scale" => {
             if let Some(value) = crate::math::computed_number(val) {
                 style.extra_properties.insert("scale".into(), value);
@@ -2359,6 +2364,14 @@ pub(crate) fn apply_declaration(
             let v = val.trim().to_ascii_lowercase();
             if v == "auto" {
                 style.z_index = None;
+            } else if v.contains('(') {
+                if let Some(n) = crate::math::number(&v) {
+                    style.z_index = Some(if n.fract() == -0.5 {
+                        n.ceil()
+                    } else {
+                        n.round()
+                    } as i32);
+                }
             } else if let Ok(n) = v.parse::<i32>() {
                 style.z_index = Some(n);
             } else if let Ok(n) = v.parse::<i64>() {
@@ -2723,6 +2736,20 @@ pub(crate) fn apply_declaration(
 
         // --- Box model: margin ---
         "margin" => {
+            if math::has_step(&val.to_ascii_lowercase()) {
+                let parts = tokenize_paren_aware(val);
+                if let Some(t) = parts.first() {
+                    let r = parts.get(1).unwrap_or(t);
+                    let b = parts.get(2).unwrap_or(t);
+                    let l = parts.get(3).unwrap_or(r);
+                    set_margin_side(style, EdgeSide::Top, 0, t);
+                    set_margin_side(style, EdgeSide::Right, 1, r);
+                    set_margin_side(style, EdgeSide::Bottom, 2, b);
+                    set_margin_side(style, EdgeSide::Left, 3, l);
+                }
+                return;
+            }
+            style.margin_math = None;
             let (e, auto) = parse_margin_shorthand(val, style.font_size);
             style.margin = e;
             style.margin_auto = auto;

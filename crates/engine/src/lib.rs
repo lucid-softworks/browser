@@ -494,6 +494,26 @@ mod tests {
     }
 
     #[test]
+    fn stepped_math_resolves_dimensions_and_negative_operands() {
+        let mut e=load_rendered("<main style='width:75px'><div style='margin-left:round(23px,10px);scale:mod(-18,5);z-index:round(-1.5)'></div></main>", "stepped.html", 320,200);
+        assert_eq!(
+            e.console_eval(
+                r#"const el=document.querySelector('div');
+            const cs=getComputedStyle(el);
+            const values=[cs.marginLeft,cs.scale,cs.zIndex];
+            el.style.width='round(up, 21px, 10px)';
+            el.style.width='round(1px, 2s)';
+            values.push(getComputedStyle(el).width);
+            el.style.scale='rem(-18,5)';
+            el.style.marginLeft='round(10%,5px)';
+            values.push(getComputedStyle(el).scale,getComputedStyle(el).marginLeft);
+            values.join('|')"#
+            ),
+            "20px|2|-1|30px|-3|10px"
+        );
+    }
+
+    #[test]
     fn title_inside_body_is_metadata_by_default() {
         let mut e = load_rendered(
             "<body><header><title>Page name</title></header><h1>Visible</h1></body>",

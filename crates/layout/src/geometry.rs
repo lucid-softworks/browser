@@ -1,6 +1,29 @@
 use crate::{LayoutBox, Rect};
 use std::collections::HashMap;
 
+/// Gather used margins and measured grid tracks for CSSOM in one traversal.
+pub fn collect_used_geometry(
+    b: &LayoutBox,
+    out: &mut HashMap<usize, [f32; 4]>,
+    tracks: &mut HashMap<usize, [Vec<f32>; 2]>,
+    inv: f32,
+) {
+    if let (Some(node), Some(grid)) = (b.node, &b.grid_geometry) {
+        tracks.insert(
+            node.0,
+            grid.tracks
+                .each_ref()
+                .map(|axis| axis.iter().map(|size| size * inv).collect()),
+        );
+    }
+    if let (Some(node), Some(margins)) = (b.node, b.used_margins) {
+        out.entry(node.0).or_insert(margins);
+    }
+    for c in &b.children {
+        collect_used_geometry(c, out, tracks, inv);
+    }
+}
+
 /// Move only the caret, leaving the original text runs intact for shaping and hit testing.
 /// Layout emits the focused control's caret after its value, which is also the fallback
 /// when no selection is available or the offset is past the last rendered character.

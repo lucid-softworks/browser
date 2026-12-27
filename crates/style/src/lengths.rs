@@ -369,6 +369,9 @@ pub(crate) fn parse_length_fs(val: &str, font_size: f32) -> Option<f32> {
     if v.is_empty() || v == "auto" {
         return None;
     }
+    if math::has_step(&v) {
+        return math::Metrics::current(font_size).length(&v, None);
+    }
     if has_math_func(&v) {
         return eval_length(&v, font_size);
     }
@@ -391,6 +394,7 @@ pub(crate) fn parse_length_fs(val: &str, font_size: f32) -> Option<f32> {
     } else if v.ends_with(|c: char| c.is_ascii_alphabetic()) {
         let number = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
         viewport_length(number.trim_end().parse().ok()?, &v[number.len()..])
+            .or_else(|| math::Metrics::current(font_size).length(&v, None))
     } else {
         v.parse::<f32>().ok()
     }
@@ -530,6 +534,25 @@ pub(crate) fn set_margin_side(style: &mut ComputedStyle, side: EdgeSide, idx: us
     let ch = ch_count(val);
     style.margin_ch[idx] = ch.unwrap_or(0.);
     style.margin_pct[idx] = parse_percent(val);
+    let lower = val.to_ascii_lowercase();
+    if (lower.contains('%') || lower.contains("ch")) && math::has_step(&lower) {
+        let metrics = math::Metrics::current(style.font_size);
+        let expressions = style.margin_math.get_or_insert_with(|| {
+            Box::new(math::MarginExpressions {
+                uses_ch: false,
+                values: Default::default(),
+                metrics,
+            })
+        });
+        expressions.uses_ch |= lower.contains("ch");
+        expressions.values[idx] = Some(val.to_owned());
+        style.margin_auto[idx] = false;
+        set_edge(&mut style.margin, side, "0", style.font_size);
+        return;
+    }
+    if let Some(expressions) = &mut style.margin_math {
+        expressions.values[idx] = None;
+    }
     if ch.is_some() || style.margin_pct[idx].is_some() {
         style.margin_auto[idx] = false;
         set_edge(&mut style.margin, side, "0", style.font_size);
@@ -548,6 +571,10 @@ pub(crate) fn parse_margin_shorthand(val: &str, font_size: f32) -> (Edges, [bool
     let one = |t: &str| -> (f32, bool) {
         if t.eq_ignore_ascii_case("auto") {
             (0.0, true)
+        } else if ch_count(t).is_some() {
+            // Layout adds the measured zero advance for this component.
+            // Do not also add the parser's half-em estimate.
+            (0., false)
         } else {
             (parse_edge_length(t, font_size).unwrap_or(0.0), false)
         }
