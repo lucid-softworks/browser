@@ -13,6 +13,9 @@ pub(crate) use pixels::Readbacks;
 struct State {
     m: Matrix,
     width: f64,
+    cap: &'static str,
+    join: &'static str,
+    miter_limit: f64,
     alpha: f64,
     dash: Vec<f64>,
     dash_offset: f64,
@@ -32,6 +35,9 @@ impl Default for State {
         Self {
             m: Matrix::default(),
             width: 1.,
+            cap: "butt",
+            join: "miter",
+            miter_limit: 10.,
             alpha: 1.,
             dash: vec![],
             dash_offset: 0.,
@@ -89,6 +95,9 @@ fn get(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str) -> Js {
         "shadowOffsetY" => Num(s.shadow[1]),
         "lineDashOffset" => Num(s.dash_offset),
         "lineWidth" => Num(s.width),
+        "lineCap" => Value::str(s.cap),
+        "lineJoin" => Value::str(s.join),
+        "miterLimit" => Num(s.miter_limit),
         "globalAlpha" => Num(s.alpha),
         "textAlign" => Value::str(&*s.align),
         "textBaseline" => Value::str(&*s.baseline),
@@ -101,6 +110,18 @@ fn set(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, v: &Value) -> Js {
         "fillStyle" | "strokeStyle" => {
             let styles = ctx.member_get(obj, "__paint")?;
             ctx.member_set(&styles, op, v.clone())?;
+        }
+        "lineCap" | "lineJoin" => {
+            let text = ctx.coerce_string(v)?;
+            let mut drawing = d.borrow_mut();
+            let (field, options) = if op == "lineCap" {
+                (&mut drawing.state.cap, ["round", "square", "butt"])
+            } else {
+                (&mut drawing.state.join, ["round", "miter", "bevel"])
+            };
+            if let Some(name) = options.into_iter().find(|&name| name == text.as_ref()) {
+                *field = name;
+            }
         }
         "shadowColor" | "font" | "textAlign" | "textBaseline" => {
             let text = ctx.coerce_string(v)?;
@@ -131,6 +152,7 @@ fn set(ctx: &mut Ctx, obj: &Value, d: &Shared, op: &str, v: &Value) -> Js {
                 "shadowOffsetY" => s.shadow[1] = n,
                 "lineDashOffset" => s.dash_offset = n,
                 "lineWidth" if n > 0. => s.width = n,
+                "miterLimit" if n > 0. => s.miter_limit = n,
                 "globalAlpha" if (0.0..=1.0).contains(&n) => s.alpha = n,
                 _ => {}
             }
@@ -219,9 +241,6 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
         ctx,
         &[
             ("canvas", el.clone()),
-            ("lineCap", Value::str("butt")),
-            ("lineJoin", Value::str("miter")),
-            ("miterLimit", Num(10.)),
             ("direction", Value::str("ltr")),
             ("globalCompositeOperation", Value::str("source-over")),
             ("imageSmoothingEnabled", Bool(true)),
@@ -250,6 +269,9 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool) -> Js {
         "fillStyle",
         "strokeStyle",
         "lineWidth",
+        "lineCap",
+        "lineJoin",
+        "miterLimit",
         "globalAlpha",
         "textAlign",
         "textBaseline",

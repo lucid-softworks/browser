@@ -79,10 +79,6 @@ impl Path {
             self.lines.push(std::mem::take(&mut self.current));
         }
     }
-    pub fn snapshot(&mut self) -> Lines {
-        self.flush();
-        self.lines.clone()
-    }
     fn add(&mut self, m: Matrix, x: f64, y: f64) {
         self.current.push(m.apply(x, y));
         self.pen = [x, y];
@@ -129,6 +125,61 @@ impl Path {
             self.add(m, axis(0), axis(1));
         }
     }
+    fn round_rect(&mut self, m: Matrix, [x, y, w, h]: Rect, mut radii: [Point; 4]) {
+        // Reduce all radii together until each pair fits its shared edge.
+        let mut scale = 1f64;
+        for (i, edge) in [w.abs(), h.abs(), w.abs(), h.abs()].into_iter().enumerate() {
+            let sum = radii[i][i % 2] + radii[(i + 1) % 4][i % 2];
+            if sum > edge {
+                scale = scale.min(edge / sum);
+            }
+        }
+        for r in &mut radii {
+            r[0] *= scale * w.signum();
+            r[1] *= scale * h.signum();
+        }
+        self.flush();
+        self.add(m, x + radii[0][0], y);
+        // Signed radii reflect each corner and preserve winding when an
+        // axis runs backwards. Reuse the path's elliptical arc flattening.
+        let quarter = TAU / 4.;
+        for (i, [cx, cy], dx, dy) in [
+            (1, [x + w, y], -1., 1.),
+            (2, [x + w, y + h], -1., -1.),
+            (3, [x, y + h], 1., -1.),
+            (0, [x, y], 1., 1.),
+        ] {
+            let [rx, ry] = radii[i];
+            if rx == 0. && ry == 0. {
+                self.add(m, cx, cy);
+            } else {
+                let start = (i as f64 - 2.) * quarter;
+                self.ellipse(
+                    m,
+                    [
+                        cx + rx * dx,
+                        cy + ry * dy,
+                        rx,
+                        ry,
+                        0.,
+                        start,
+                        start + quarter,
+                    ],
+                    false,
+                );
+            }
+        }
+        // Close the outline exactly despite trigonometric rounding, then
+        // start a separate subpath at the unrounded origin.
+        let first = self.current[0];
+        *self.current.last_mut().unwrap() = first;
+        // Coincident corners on zero-width or zero-height rectangles
+        // contribute no stroke and must not introduce isolated dots.
+        self.current.dedup();
+        self.flush();
+        self.start = [x, y];
+        self.add(m, x, y);
+    }
     fn ellipse(&mut self, m: Matrix, [x, y, rx, ry, rotation, start, end]: [f64; 7], ccw: bool) {
         let mut span = end - start;
         if ccw && span > 0. {
@@ -143,6 +194,74 @@ impl Path {
             self.add(m, x + ex * cr - ey * sr, y + ex * sr + ey * cr);
         }
     }
+}
+fn radius(ctx: &mut Ctx, value: &Value) -> Js<Point> {
+    if value.as_obj().is_none() {
+        return if matches!(value, Undefined | Null) {
+            Ok([0.; 2])
+        } else {
+            Ok([ctx.coerce_number(value)?; 2])
+        };
+    }
+    let mut point = [0.; 2];
+    for (axis, key) in point.iter_mut().zip(["x", "y"]) {
+        let v = ctx.member_get(value, key)?;
+        if !matches!(v, Undefined) {
+            *axis = ctx.coerce_number(&v)?;
+        }
+    }
+    Ok(point)
+}
+
+/// A single number or DOMPointInit, or a sequence using CSS corner order.
+/// Iterator methods and dictionary getters may re-enter the drawing context.
+fn corners(ctx: &mut Ctx, value: &Value) -> Js<Option<[Point; 4]>> {
+    let mut points = [[0.; 2]; 4];
+    let mut count = 0;
+    let iterator = if value.as_obj().is_some() {
+        let symbol = global(ctx, "Symbol")?;
+        let key = ctx.member_get(&symbol, "iterator")?;
+        collections::reflect(ctx, "get", &[value.clone(), key])?
+    } else {
+        Undefined
+    };
+    if matches!(iterator, Undefined | Null) {
+        points.fill(radius(ctx, value)?);
+    } else {
+        let it = ctx.invoke(iterator, value.clone(), &[])?;
+        let next = ctx.member_get(&it, "next")?;
+        loop {
+            let result = ctx.invoke(next.clone(), it.clone(), &[])?;
+            if result.as_obj().is_none() {
+                return Err(ctx.make_error("TypeError", "Expected an iterator result"));
+            }
+            if ctx.member_get(&result, "done")?.boolean_value(ctx) {
+                break;
+            }
+            if count == 4 {
+                return Err(ctx.make_error("RangeError", "Expected at most four radii"));
+            }
+            let item = ctx.member_get(&result, "value")?;
+            points[count] = radius(ctx, &item)?;
+            count += 1;
+        }
+        match count {
+            0 => return Err(ctx.make_error("RangeError", "Expected at least one radius")),
+            1 => points = [points[0]; 4],
+            2 => points = [points[0], points[1], points[0], points[1]],
+            3 => points[3] = points[1],
+            _ => {}
+        }
+    }
+    for n in points.iter().flatten() {
+        if !n.is_finite() {
+            return Ok(None);
+        }
+        if *n < 0. {
+            return Err(ctx.make_error("RangeError", "Negative corner radius"));
+        }
+    }
+    Ok(Some(points))
 }
 pub(super) const METHODS: &[(&str, usize)] = &[
     ("translate", 2),
@@ -204,6 +323,17 @@ pub(super) fn apply(ctx: &mut Ctx, data: &Shared, op: &str, args: &[Value]) -> J
         _ => false,
     };
     let [a, b, c, d, e, f, _] = v;
+    if op == "roundRect" {
+        let rect = [a, b, c, d];
+        if rect.iter().all(|n| n.is_finite()) {
+            if let Some(radii) = corners(ctx, arg(args, 4))? {
+                let mut drawing = data.borrow_mut();
+                let m = drawing.state.m;
+                drawing.path.round_rect(m, rect, radii);
+            }
+        }
+        return Ok(Undefined);
+    }
     if op == "clip" {
         let m = data.borrow().state.m;
         if let Some(lines) = path2d::transformed(ctx, arg(args, 0), m) {
@@ -250,7 +380,7 @@ pub(super) fn apply(ctx: &mut Ctx, data: &Shared, op: &str, args: &[Value]) -> J
                 path.add(m, c, d);
             }
         }
-        "rect" | "roundRect" => {
+        "rect" => {
             path.flush();
             for [x, y] in [[a, b], [a + c, b], [a + c, b + d], [a, b + d], [a, b]] {
                 path.add(m, x, y)

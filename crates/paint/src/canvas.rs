@@ -877,7 +877,11 @@ pub fn rasterize_canvas_from(
                 let polys = read_polylines(cmd, "polylines");
                 for poly in &polys {
                     if dash.is_empty() {
-                        stroke_polyline(&mut cnv, poly, width, &paint);
+                        let round = cmd.get("lineCap").is_some_and(|v| v.as_str() == "round");
+                        stroke_polyline(&mut cnv, poly, width, &paint, round);
+                        if let Some(limit) = cmd.get("miterLimit") {
+                            stroke_miters(&mut cnv, poly, width, limit.num() as f32, &paint);
+                        }
                     } else {
                         stroke_polyline_dashed(&mut cnv, poly, width, &paint, &dash, dash_off);
                     }
@@ -1110,7 +1114,7 @@ fn stroke_polyline_dashed(
 ) {
     let total: f32 = dash.iter().sum();
     if total <= 1e-3 {
-        stroke_polyline(cnv, pts, width, paint);
+        stroke_polyline(cnv, pts, width, paint, false);
         return;
     }
     // Fast-forward to where the (wrapped) dash offset lands: `seg` = current pattern index, `rem` =
@@ -1146,7 +1150,7 @@ fn stroke_polyline_dashed(
                 let y0 = ay + uy * pos;
                 let x1 = ax + ux * (pos + step);
                 let y1 = ay + uy * (pos + step);
-                stroke_polyline(cnv, &[(x0, y0), (x1, y1)], width, paint);
+                stroke_polyline(cnv, &[(x0, y0), (x1, y1)], width, paint, false);
             }
             pos += step;
             rem -= step;
@@ -1310,11 +1314,46 @@ fn point_in_poly(pts: &[(f32, f32)], px: f32, py: f32) -> bool {
     inside
 }
 
+/// Fill the outside wedge between adjacent stroke segments. At a
+/// closed path's first point, the incoming edge is the final segment.
+fn stroke_miters(cnv: &mut Canvas, pts: &[(f32, f32)], width: f32, limit: f32, paint: &Paint) {
+    if pts.len() < 3 {
+        return;
+    }
+    let first = usize::from(pts.first() != pts.last());
+    for i in first..pts.len() - 1 {
+        let a = pts[if i == 0 { pts.len() - 2 } else { i - 1 }];
+        let b = pts[i];
+        let c = pts[i + 1];
+        let (ux, uy) = (b.0 - a.0, b.1 - a.1);
+        let (vx, vy) = (c.0 - b.0, c.1 - b.1);
+        let (lu, lv) = (ux.hypot(uy), vx.hypot(vy));
+        let turn = ux * vy - uy * vx;
+        if lu <= 1e-4 || lv <= 1e-4 || turn == 0. {
+            continue;
+        }
+        let side = turn.signum() * width / 2.;
+        let n = (side * uy / lu, -side * ux / lu);
+        let m = (side * vy / lv, -side * vx / lv);
+        let from = (b.0 + n.0, b.1 + n.1);
+        let to = (b.0 + m.0, b.1 + m.1);
+        let denom = 1. + (ux * vx + uy * vy) / (lu * lv);
+        // The squared miter ratio is 2 / (1 + cos(turn)).
+        if denom > 0. && 2. <= limit * limit * denom {
+            let tip = (b.0 + (n.0 + m.0) / denom, b.1 + (n.1 + m.1) / denom);
+            fill_polygon_pts(cnv, &[b, from, tip, to], paint);
+        } else {
+            fill_polygon_pts(cnv, &[b, from, to], paint);
+        }
+    }
+}
+
 /// Draw a polyline as a series of thick segments, each a filled quad of width `width` centered on
-/// the segment (square joins/caps — approximate).
-fn stroke_polyline(cnv: &mut Canvas, pts: &[(f32, f32)], width: f32, paint: &Paint) {
+/// the segment. Only the outer ends of an open subpath take caps.
+fn stroke_polyline(cnv: &mut Canvas, pts: &[(f32, f32)], width: f32, paint: &Paint, round: bool) {
     let hw = (width.max(0.1)) / 2.0;
-    for seg in pts.windows(2) {
+    let round = round && pts.first() != pts.last();
+    for (i, seg) in pts.windows(2).enumerate() {
         let (ax, ay) = seg[0];
         let (bx, by) = seg[1];
         let dx = bx - ax;
@@ -1340,7 +1379,28 @@ fn stroke_polyline(cnv: &mut Canvas, pts: &[(f32, f32)], width: f32, paint: &Pai
             (bx - nx, by - ny),
             (ax - nx, ay - ny),
         ];
-        fill_polygon_pts(cnv, &quad, paint);
+        if round && (i == 0 || i + 2 == pts.len()) {
+            // Include both semicircles in the segment polygon so translucent
+            // strokes are painted only once at the cap boundaries.
+            let mut outline = Vec::with_capacity(50);
+            let arc = |outline: &mut Vec<(f32, f32)>, x: f32, y: f32, sign: f32| {
+                for j in 1..24 {
+                    let (s, c) = (std::f32::consts::PI * j as f32 / 24.).sin_cos();
+                    outline.push((x + sign * (nx * c + ny * s), y + sign * (ny * c - nx * s)));
+                }
+            };
+            outline.extend([quad[0], quad[1]]);
+            if i + 2 == pts.len() {
+                arc(&mut outline, bx, by, 1.);
+            }
+            outline.extend([quad[2], quad[3]]);
+            if i == 0 {
+                arc(&mut outline, ax, ay, -1.);
+            }
+            fill_polygon_pts(cnv, &outline, paint);
+        } else {
+            fill_polygon_pts(cnv, &quad, paint);
+        }
     }
 }
 
