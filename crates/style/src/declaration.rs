@@ -1289,6 +1289,14 @@ pub(crate) fn presentational_hints(
     }
 
     match tag.as_str() {
+        "svg" => {
+            // SVG viewport attributes are presentation hints, overridden by author CSS.
+            for name in ["width", "height"] {
+                if let Some(value) = attr(name) {
+                    out.push((name.into(), value));
+                }
+            }
+        }
         "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             if let Some(a) = attr("align").map(|a| a.to_ascii_lowercase()) {
                 if matches!(a.as_str(), "left" | "center" | "right") {

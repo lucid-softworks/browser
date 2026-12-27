@@ -1072,9 +1072,9 @@ fn resolve_replaced_percentages(
     if let Some(ratio) = boxx.style.auto_image_ratio {
         let rect = &mut boxx.dimensions.content;
         let definite_height = cs.height_pct.is_some() && containing.height > 0.;
-        if cs.width_pct.is_some() && !definite_height {
+        if cs.width_pct.is_some() && cs.height.is_none() && !definite_height {
             rect.height = rect.width / ratio;
-        } else if cs.width_pct.is_none() && definite_height {
+        } else if cs.width_pct.is_none() && cs.width.is_none() && definite_height {
             rect.width = rect.height * ratio;
         }
     }

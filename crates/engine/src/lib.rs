@@ -4008,10 +4008,37 @@ mod tests {
     }
 
     #[test]
+    fn inline_svg_defaults_and_percentage_dimensions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div style="width:400px;height:300px">
+                <svg></svg>
+                <svg style="width:100px"></svg>
+                <svg height="80"></svg>
+                <div><svg height="160" viewBox="0 0 100 200" style="height:50%"></svg></div>
+                <svg width="25%" viewBox="0 0 100 200"></svg>
+                <svg height="50%" viewBox="0 0 100 200"></svg>
+                <svg width="25%" height="50%" style="width:120px" viewBox="0 0 100 200"></svg>
+            </div>"#,
+            "browser_inline_svg_sizing.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('svg'), s => {
+                    const r = s.getBoundingClientRect();
+                    return r.width + 'x' + r.height;
+                }).join(',')"#
+            ),
+            "300x150,100x150,300x80,80x160,100x200,75x150,120x150"
+        );
+    }
+
+    #[test]
     fn synchronous_svg_geometry_tracks_live_dimensions() {
         let mut e = load_rendered(
             r#"<html><body>
-            <svg id="mark" width="93" height="20" viewBox="0 0 93 20"></svg>
+            <div style="width:360px"><svg id="mark" width="93" height="20" viewBox="0 0 93 20"></svg></div>
             <script>var mark = document.getElementById("mark");</script>
         </body></html>"#,
             "browser_svg_geometry.html",
@@ -4037,7 +4064,7 @@ mod tests {
             [initial,changed,fromViewBox,size()].join(',')
         "#
             ),
-            "93x20,120x20,60x30,40x20"
+            "93x20,120x20,360x180,40x20"
         );
         e.render();
         assert_eq!(e.console_eval("size()"), "40x20");

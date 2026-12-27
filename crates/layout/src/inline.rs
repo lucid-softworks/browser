@@ -880,6 +880,20 @@ pub(crate) fn collect_inline_items(
                 crate::block::size_replaced_viewport(&mut child, containing, styles);
                 if !child.style.is_iframe {
                     if let Some(cs) = style_of(&child, styles) {
+                        // A ratio-only inline SVG takes the available width. A percentage
+                        // height with an indefinite containing height behaves as auto.
+                        if child.style.svg_ratio_only
+                            && cs.width.is_none()
+                            && cs.width_pct.is_none()
+                            && cs.height.is_none()
+                            && (cs.height_pct.is_none() || cb_height <= 0.)
+                            && cb_width < f32::MAX
+                        {
+                            if let Some(ratio) = child.style.auto_image_ratio {
+                                child.dimensions.content.width = cb_width;
+                                child.dimensions.content.height = cb_width / ratio;
+                            }
+                        }
                         // Unlike intrinsic measurement, line construction knows the
                         // actual containing width. Resolve it before wrapping the line.
                         if let Some(width) = resolved_width(&child, styles, cb_width)
