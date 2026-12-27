@@ -293,6 +293,11 @@ pub(crate) fn oklch_to_srgb(l: f32, c: f32, h: f32) -> (u8, u8, u8) {
 /// OKLab (L 0..1, a, b) → sRGB 8-bit. Uses the standard OKLab→linear-sRGB matrices, then the
 /// sRGB transfer function, clamped to [0, 255].
 pub(crate) fn oklab_to_srgb(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
+    let [r, g, b] = oklab_to_linear(l, a, b).map(srgb_encode);
+    (r, g, b)
+}
+
+pub(crate) fn oklab_to_linear(l: f32, a: f32, b: f32) -> [f32; 3] {
     // OKLab → LMS' (cube of intermediate).
     let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
     let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
@@ -307,18 +312,24 @@ pub(crate) fn oklab_to_srgb(l: f32, a: f32, b: f32) -> (u8, u8, u8) {
     let lg = -1.268_438 * lc + 2.609_757_4 * mc - 0.341_319_38 * sc;
     let lb = -0.004_196_086 * lc - 0.703_418_6 * mc + 1.707_614_7 * sc;
 
-    (srgb_encode(lr), srgb_encode(lg), srgb_encode(lb))
+    [lr, lg, lb]
 }
 
 /// Linear sRGB component (0..1, may be out of range) → gamma-encoded 8-bit, clamped.
 pub(crate) fn srgb_encode(c: f32) -> u8 {
-    let c = c.clamp(0.0, 1.0);
+    (srgb_transfer(c.clamp(0., 1.)) * 255.).round() as u8
+}
+
+/// Extended sRGB retains negative and out-of-gamut values during conversion.
+pub(crate) fn srgb_transfer(c: f32) -> f32 {
+    let sign = c.signum();
+    let c = c.abs();
     let v = if c <= 0.003_130_8 {
         12.92 * c
     } else {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
-    (v * 255.0).round().clamp(0.0, 255.0) as u8
+    sign * v
 }
 
 pub(crate) fn parse_named_color(lower: &str) -> Option<(u8, u8, u8)> {
