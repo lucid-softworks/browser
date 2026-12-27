@@ -545,9 +545,7 @@ fn agent() -> &'static ureq::Agent {
         // so that document.cookie and HTTP requests share the same jar. We intentionally do NOT
         // call .cookie_store(...) here; we inject the Cookie header and parse Set-Cookie ourselves.
         // Test-driving env knobs (no effect on normal browsing):
-        //  - `WPT_INSECURE_TLS=1`: accept any server certificate. The WebDriver server sets this so
-        //    `.https` WPT tests load over TLS against `wpt serve`'s self-signed cert without needing
-        //    the checkout's CA path (matches the `acceptInsecureCerts` capability it advertises).
+        //  - `WPT_INSECURE_TLS=1`: explicitly opt in to accepting any server certificate.
         //  - `WPT_CA_FILE`: trust a specific extra CA (the WPT `tools/certs/cacert.pem`).
         if let Some(cfg) = wpt_tls_config().or_else(issuers::config) {
             builder = builder.tls_config(std::sync::Arc::new(cfg));
