@@ -3300,6 +3300,13 @@ mod tests {
                     var span = accessor(HTMLTableCellElement, "colSpan").set;
                     var div = document.createElement("div");
                     r.push("div:" + refuses(function () { span.call(div, 3); }) + ":" + div.hasAttribute("colspan"));
+                    var original = Object.getPrototypeOf(HTMLDivElement.prototype);
+                    try {
+                        Object.setPrototypeOf(HTMLDivElement.prototype, HTMLTableCellElement.prototype);
+                        if (!refuses(function () { span.call(div, 3); }) || div.hasAttribute("colspan")) return "forged interface";
+                    } finally {
+                        Object.setPrototypeOf(HTMLDivElement.prototype, original);
+                    }
                     var row = document.createElement("tr");
                     ["td", "th"].forEach(function (tag) { span.call(row.appendChild(document.createElement(tag)), 3); });
                     r.push(row.innerHTML);
