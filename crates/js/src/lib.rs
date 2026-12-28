@@ -1521,6 +1521,32 @@ mod tests {
     }
 
     #[test]
+    fn screen_orientation_accepts_and_removes_viewport_change_listeners() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            const orientation=screen.orientation;
+            const changes=[];
+            function changed(e){changes.push(e.target===orientation)}
+            for(const [object,event] of [[visualViewport,'resize'],[orientation,'change'],[window,'focus']]){
+                object.addEventListener(event,changed);
+            }
+            orientation.dispatchEvent(new Event('change'));
+            orientation.removeEventListener('change',changed);
+            orientation.dispatchEvent(new Event('change'));
+            [orientation instanceof ScreenOrientation, orientation instanceof EventTarget,
+             orientation===screen.orientation, orientation.type, orientation.angle,
+             changes.length, changes[0]].join()
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true,true,true,landscape-primary,0,1,true")
+        );
+    }
+
+    #[test]
     fn visual_viewport_tracks_desktop_size_and_dispatches_resize() {
         let (session, _, outputs) = Session::new(
             html::parse("<body></body>"),
