@@ -285,6 +285,16 @@ pub(crate) fn set_pending_scroll(y: f32) {
 pub fn take_pending_navigation() -> Option<(String, bool)> {
     with_data(|d| d.navigation.take())
 }
+/// Do not overwrite an outstanding navigation or start another during shutdown.
+pub fn queue_stopped_link(url: String) -> bool {
+    with_data(|d| {
+        if d.shutdown || d.navigation.is_some() || !d.execution.is_cancelled() {
+            return false;
+        }
+        d.navigation = Some((url, false));
+        true
+    })
+}
 /// Let a navigation already requested by a load handler take precedence.
 pub fn queue_document_refresh(url: String) {
     with_data(|d| {
