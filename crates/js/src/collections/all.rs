@@ -77,7 +77,18 @@ pub(super) fn named(ctx: &mut Ctx, id: NodeId, key: &str) -> Js {
 }
 
 pub(super) fn lookup(ctx: &mut Ctx, id: NodeId, arg: Option<&Value>, named_only: bool) -> Js {
-    let Some(arg) = arg else { return Ok(Null) };
+    // item() and the legacy caller take an optional argument. namedItem()
+    // requires a DOMString and converts explicit undefined to "undefined".
+    let Some(arg) = arg else {
+        return if named_only {
+            Err(ctx.make_error("TypeError", "namedItem requires a name"))
+        } else {
+            Ok(Null)
+        };
+    };
+    if !named_only && matches!(arg, Undefined) {
+        return Ok(Null);
+    }
     let key = ctx.coerce_string(arg)?;
     if !named_only {
         if let Some(i) = index(&key) {

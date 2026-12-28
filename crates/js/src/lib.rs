@@ -8927,6 +8927,11 @@ mod tests {
             ];
             second.remove();
             checks.push(matches.length === 1, all('match') === result, all.match === result);
+            result.id = "undefined";
+            checks.push(all.item.length === 0, all.item(undefined) === null,
+                all(undefined) === null, all.namedItem(undefined) === result);
+            try { all.namedItem(); checks.push(false); }
+            catch (err) { checks.push(err instanceof TypeError); }
             checks.map((ok,i)=>ok ? '' : i+'!').join('')
         "#,
         );

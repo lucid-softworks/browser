@@ -320,7 +320,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         }
         for (op, n) in [
             ("length", 0),
-            ("item", 1),
+            ("item", if class == "HTMLAllCollection" { 0 } else { 1 }),
             if html {
                 ("namedItem", 1)
             } else {
