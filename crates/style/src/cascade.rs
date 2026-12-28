@@ -1376,6 +1376,7 @@ pub(crate) fn compute_element_style<'a>(
                 colors.remove(property);
             }
             if property == "fill" {
+                style.extra_properties.remove("fill");
                 style.svg_fill_current = false;
             } else {
                 style.svg_stroke_current = false;

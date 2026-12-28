@@ -6066,6 +6066,19 @@ mod tests {
     }
 
     #[test]
+    fn wide_inline_svg_keeps_its_aspect_ratio_at_the_raster_limit() {
+        let e = load_rendered(
+            r#"<body style="margin:0;background:black"><svg width="5208" height="256" viewBox="0 0 5208 256" style="display:block"><rect width="5208" height="256" fill="white"/></svg>"#,
+            "wide-inline-svg.html",
+            320,
+            320,
+        );
+        for y in [4, 128, 250] {
+            assert_eq!(px_at(&e, 100, y), (255, 255, 255));
+        }
+    }
+
+    #[test]
     fn inline_svg_defaults_and_percentage_dimensions() {
         let mut e = load_rendered(
             r#"<!doctype html><div style="width:400px;height:300px">
