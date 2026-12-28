@@ -212,6 +212,28 @@ fn source_method(ctx: &mut Ctx, source: Value, op: &str, args: &[Value]) -> Js {
     if matches!(record, Undefined) || !flag(ctx, &record, "source")? {
         return Err(ctx.make_error("TypeError", "Illegal invocation"));
     }
+    if matches!(op, "setLiveSeekableRange" | "clearLiveSeekableRange") {
+        let range = if op == "setLiveSeekableRange" {
+            let start = ctx.coerce_number(arg(args, 0))?;
+            let end = ctx.coerce_number(arg(args, 1))?;
+            if !start.is_finite() || !end.is_finite() {
+                return Err(ctx.make_error("TypeError", "Expected finite times"));
+            }
+            Some((start, end))
+        } else {
+            None
+        };
+        if &*field(ctx, &source, "readyState")? != "open" {
+            return Err(invalid(ctx));
+        }
+        if range.is_some_and(|(start, end)| start < 0. || end < start) {
+            return Err(ctx.make_error("TypeError", "Invalid live seekable range"));
+        }
+        let video = ctx.member_get(&record, "video")?;
+        let shared = stream(ctx, &video)?.ok_or_else(|| invalid(ctx))?;
+        shared.lock().unwrap().live_seekable = range;
+        return Ok(Undefined);
+    }
     let video = ctx.member_get(&record, "video")?;
     if !video.boolean_value(ctx) {
         return Err(invalid(ctx));
@@ -497,6 +519,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             ("addSourceBuffer", 1),
             ("removeSourceBuffer", 1),
             ("endOfStream", 0),
+            ("setLiveSeekableRange", 2),
+            ("clearLiveSeekableRange", 0),
         ],
         source_method,
     )?;

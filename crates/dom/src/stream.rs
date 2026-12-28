@@ -30,6 +30,7 @@ pub struct Stream {
     pub played: Vec<(f64, f64)>,
     pub samples: VecDeque<Sample>,
     pub position: f64,
+    pub live_seekable: Option<(f64, f64)>,
     pub ranges: Vec<(f64, f64)>,
     pub width: u32,
     pub height: u32,

@@ -5281,6 +5281,40 @@ mod tests {
     }
 
     #[test]
+    fn media_source_live_seekable_range_is_independent_of_buffered() {
+        let mut e = load_rendered(
+            r#"<video></video><script>
+        var v=document.querySelector("video"),m=new MediaSource(),log=[];
+        function check(fn){try{fn();log.push("ok")}catch(e){log.push(e.name)}}
+        check(()=>m.clearLiveSeekableRange());
+        v.src=URL.createObjectURL(m);
+        m.addEventListener("sourceopen",()=>{
+            m.setLiveSeekableRange(10,60);
+            log.push(v.seekable.length);
+            m.duration=Infinity;
+            for(let args of [[-1,10],[30,29],[0,Infinity],[NaN,2],[1]])check(()=>m.setLiveSeekableRange(...args));
+            let saved=v.seekable;
+            m.clearLiveSeekableRange();
+            log.push(saved.start(0),saved.end(0),v.seekable.length,v.buffered.length);
+            m.setLiveSeekableRange(20,20);
+            log.push(v.seekable.start(0));
+            m.duration=42;
+            log.push(v.seekable.start(0),v.seekable.end(0));
+            m.endOfStream();
+            check(()=>m.setLiveSeekableRange(0,1));
+        });
+        </script>"#,
+            "browser_live_seekable.html",
+            80,
+            80,
+        );
+        for _ in 0..4 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("log.join()"),"InvalidStateError,0,TypeError,TypeError,TypeError,TypeError,TypeError,10,60,0,0,20,0,42,InvalidStateError");
+    }
+
+    #[test]
     fn media_source_type_support() {
         let mut e = load_rendered("<video></video>", "browser_mse_types.html", 80, 80);
         assert_eq!(
