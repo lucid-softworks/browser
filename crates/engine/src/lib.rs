@@ -8599,6 +8599,35 @@ mod tests {
     }
 
     #[test]
+    fn property_rule_descriptors_preserve_specified_values_and_validate_initials() {
+        let doc = html::parse(
+            r#"<style>
+                @property --CaSe { initial-value: green; syntax: '<color>'; inherits: false; }
+                @property --bad { syntax: '<length>'; initial-value: 0px; initial-value: red; }
+                @property --defaults { inherits: 'false'; syntax: invalid; }
+            </style><div id="test"></div>
+            <script>
+            const rules = document.styleSheets[0].cssRules;
+            const rule = [...rules][0];
+            console.log(rules.length, rule instanceof CSSPropertyRule, rule instanceof CSSRule, rule.type);
+            console.log(rule.name, rule.syntax, rule.inherits, rule.initialValue);
+            console.log(rule.cssText, getComputedStyle(document.getElementById("test")).getPropertyValue(rule.name));
+            console.log(rules[1].cssText, rules[1].initialValue === null);
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "2 true true 0",
+                "--CaSe <color> false green",
+                r#"@property --CaSe { syntax: "<color>"; inherits: false; initial-value: green; } rgb(0, 128, 0)"#,
+                r#"@property --defaults { syntax: "*"; inherits: true; } true"#,
+            ]
+        );
+    }
+
+    #[test]
     fn position_try_rule_exposes_live_filtered_descriptors() {
         let doc = html::parse(
             r#"<style>@position-try --move { left: anchor(right); color:red; }</style>

@@ -76,6 +76,9 @@ fn readonly(ctx: &mut Ctx) -> Js {
     )?)
 }
 pub(crate) fn kebab(key: &str) -> String {
+    if key.starts_with("--") {
+        return key.to_owned();
+    }
     if key.contains('-') {
         return key.to_ascii_lowercase();
     }
@@ -146,7 +149,11 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             ctx.member_get(&list, "length")
         }
         "getPropertyValue" => {
-            let key = ctx.coerce_string(arg)?.to_ascii_lowercase();
+            let key = ctx.coerce_string(arg)?;
+            if key.starts_with("--") {
+                return get(ctx, &bag, &key);
+            }
+            let key = key.to_ascii_lowercase();
             get(ctx, &bag, &key)
         }
         "getPropertyPriority" | "cssText" => Ok(Value::str("")),

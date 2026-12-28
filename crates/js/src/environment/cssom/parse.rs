@@ -2,6 +2,7 @@
 use super::syntax::{find, quoted, unescape};
 pub(super) struct Rule<'a> {
     pub kind: String,
+    pub property: Option<css::PropertyRule>,
     pub prelude: &'a str,
     pub body: &'a str,
 }
@@ -115,7 +116,20 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
             }
             "style".into()
         };
+        let property = if kind == "@property" {
+            if !block || !super::selector::dashed_ident(prelude) {
+                continue;
+            }
+            let raw = css::parse_property_body(prelude, &css::strip_comments(body));
+            let Some(rule) = style::property_descriptors(&raw) else {
+                continue;
+            };
+            Some(rule)
+        } else {
+            None
+        };
         result.push(Rule {
+            property,
             kind,
             prelude,
             body,

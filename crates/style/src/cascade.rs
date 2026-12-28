@@ -90,9 +90,13 @@ fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> S
             .iter()
             .filter(|s| media_applies(s.owner_media.as_deref()))
         {
-            for pr in &sheet.property_rules {
+            for pr in sheet
+                .property_rules
+                .iter()
+                .filter_map(computed_registration)
+            {
                 reg.retain(|r| r.name != pr.name);
-                reg.push(pr.clone());
+                reg.push(pr);
             }
         }
         REGISTERED_PROPERTIES.with(|c| *c.borrow_mut() = reg);
@@ -386,9 +390,13 @@ pub fn cascade_subtree(
             .iter()
             .filter(|s| media_applies(s.owner_media.as_deref()))
         {
-            for pr in &sheet.property_rules {
+            for pr in sheet
+                .property_rules
+                .iter()
+                .filter_map(computed_registration)
+            {
                 reg.retain(|r| r.name != pr.name);
-                reg.push(pr.clone());
+                reg.push(pr);
             }
         }
         REGISTERED_PROPERTIES.with(|c| *c.borrow_mut() = reg);
@@ -1589,7 +1597,14 @@ pub(crate) fn compute_element_style<'a>(
             for pr in c.borrow().iter() {
                 // Non-inherited properties reset even when the registration
                 // has no initial value. Other missing entries are seeded.
+                // A non-universal registration with no initial value must
+                // remove an invalid declaration so var() can use its fallback.
+                let invalid = declared_here.contains(pr.name.as_str())
+                    && vars
+                        .get(&pr.name)
+                        .is_some_and(|v| !property::specified_value(pr, v));
                 if (!pr.inherits && !declared_here.contains(pr.name.as_str()))
+                    || invalid
                     || !vars.contains_key(&pr.name)
                 {
                     update_custom_property(&mut vars, &pr.name, pr.initial_value.as_ref());

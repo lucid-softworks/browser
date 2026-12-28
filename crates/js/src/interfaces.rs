@@ -48,6 +48,7 @@ const CSS_INTERFACES: &[(&str, Option<&str>)] = &[
     ("CSSContainerRule", Some("CSSConditionRule")),
     ("CSSImportRule", Some("CSSRule")),
     ("CSSFontFaceRule", Some("CSSRule")),
+    ("CSSPropertyRule", Some("CSSRule")),
     ("CSSPositionTryRule", Some("CSSRule")),
     ("CSSPositionTryDescriptors", Some("CSSStyleDeclaration")),
     ("CSSCounterStyleRule", Some("CSSRule")),
