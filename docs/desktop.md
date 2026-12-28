@@ -33,6 +33,30 @@ The release executable is `target/release/browser` on Linux/macOS and
 .\scripts\run-browser.ps1 --url https://example.com
 ```
 
+### Page loading
+
+Each desktop tab prepares one fresh JavaScript environment in the background when
+the tab opens and after navigation. Preparation runs browser code only. The next
+page gets its own document, URL, cookies and settings when it starts. The spare
+thread and its heap expire after 30 seconds of inactivity, so a navigation after
+a long pause may spend more time on setup.
+
+For small HTML pages with inline styles, the worker can publish a frame from the
+parsed document while scripts run. The page may change as scripts and resources
+finish. Frame availability measures CPU rendering and excludes display presentation.
+
+### Inspect requests
+
+Press **F12** and choose **Network**. Each tab keeps its latest 256 requests for the
+current page, even while the panel is closed. Reload starts a fresh capture. Filter by
+URL, method, status code or content type. Select a row to see its URL, timing, error
+category and available response headers. Choose **Response** to read up to 16 KiB of decoded text or a hexadecimal preview of
+the first 256 bytes of binary data. Previews never execute page code or repeat a request.
+The panel omits Set-Cookie.
+
+The waterfall shows when each request started relative to navigation and how long it
+took. Size counts decoded body bytes. Widen the window to show all columns.
+
 ### User agent
 
 Untitled Browser sends a platform-specific desktop string with an `UntitledBrowser/<version>`
@@ -88,8 +112,7 @@ To test without installing Rust, download a build from
 
 1. Open the newest successful **push to main** run.
 2. Under **Artifacts**, download `untitled-browser-macos-arm64` for an Apple Silicon Mac
-   (M1 or later), or `untitled-browser-macos-x86_64` for an Intel Mac. GitHub requires you to sign in
-   to download Actions artifacts. Both require macOS 13 or newer.
+   (M1 or later) running macOS 13 or newer. GitHub requires you to sign in to download Actions artifacts.
 3. Extract the artifact ZIP, open its `.dmg`, and drag **Untitled Browser.app** onto **Applications**.
    The installer window places Untitled Browser on the left and Applications on the right, with a drag arrow.
 4. Eject the disk image and open Untitled Browser from Applications. To update, quit Untitled Browser and
@@ -127,8 +150,8 @@ Omit this flag during ordinary interactive browsing so the UI never waits for a 
 
 ## Validation and scope
 
-`.github/workflows/desktop.yml` runs workspace tests on Windows, Linux, Apple Silicon macOS,
-and Intel macOS for PRs that change workspace inputs or the workflow itself. PR runs do
+`.github/workflows/desktop.yml` runs workspace tests on Windows, Linux and Apple Silicon Macs
+for PRs that change workspace inputs or the workflow itself. PR runs do
 not produce desktop packages. To build a package before merging, manually run the Desktop
 workflow on the branch.
 

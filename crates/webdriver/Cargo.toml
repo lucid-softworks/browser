@@ -4,12 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+experimental-webgl = ["engine/experimental-webgl"]
+
 [dependencies]
 browser-identity = { path = "../identity" }
 engine = { path = "../engine" }
 net = { path = "../net" }
 base64 = "0.23"
 image = "0.25"
+serde_json = "1"
+tungstenite = "0.30"
+uuid = { version = "1", features = ["v4"] }
 
 [lints]
 workspace = true

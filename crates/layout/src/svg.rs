@@ -1,5 +1,7 @@
 //! Shared SVG sizing and attribute parsing for layout and rasterization.
 
+pub mod geometry;
+
 /// Parse a whitespace/comma separated number list (used by transforms, points, viewBox).
 pub fn parse_numbers(s: &str) -> Vec<f32> {
     let mut out = Vec::new();
@@ -57,6 +59,17 @@ pub fn parse_len(s: &str) -> Option<f32> {
     let s = s.trim();
     let s = s.strip_suffix("px").unwrap_or(s);
     s.trim().parse::<f32>().ok()
+}
+
+/// A pair of definite lengths takes precedence. If either is missing or
+/// relative, only the viewBox can supply the natural aspect ratio.
+pub fn intrinsic_ratio(el: &dom::ElementData) -> Option<f32> {
+    let length = |name| attr(el, name).and_then(parse_len);
+    if let (Some(w), Some(h)) = (length("width"), length("height")) {
+        return (w > 0. && h > 0.).then_some(w / h);
+    }
+    let vb = parse_numbers(attr(el, "viewbox")?);
+    (vb.len() == 4 && vb[2] > 0. && vb[3] > 0.).then(|| vb[2] / vb[3])
 }
 
 /// Compute an inline `<svg>`'s intrinsic pixel size from `width`/`height` attrs, else the `viewBox`

@@ -31,6 +31,10 @@ fn message(status: u16, category: &str) -> (&'static str, &'static str) {
             "Invalid address",
             "Check the address for missing or mistyped characters.",
         ),
+        (_, "certificate") => (
+            "Certificate error",
+            "The browser couldn’t verify this site’s certificate. Check your device’s date and time or contact the site owner.",
+        ),
         (_, "dns") => (
             "Site not found",
             "Check the spelling of the site address and your internet connection.",
@@ -204,6 +208,14 @@ pub(super) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_failure_has_its_own_explanation() {
+        let (title, detail) = message(0, "certificate");
+        assert_eq!(title, "Certificate error");
+        assert!(detail.contains("verify"));
+        assert_ne!(title, message(0, "connection").0);
+    }
 
     #[test]
     fn retry_is_one_shot_and_replaces_history() {

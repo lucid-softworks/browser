@@ -111,6 +111,24 @@ fn encode_cp(enc: &str, cp: u32) -> Result<Vec<u8>, u32> {
             if cp == 0xE5E5 {
                 return Err(cp);
             }
+            // GB18030-2022 reassigned 18 pairs to standardized characters.
+            // The encoder must still accept their old private-use aliases.
+            let cp = match cp {
+                0xE78E => 0xFE12,
+                0xE78F => 0xFE11,
+                0xE78D | 0xE790..=0xE796 => 0xFE10 + (cp - 0xE78D),
+                0xE81E => 0x9FB4,
+                0xE826 => 0x9FB5,
+                0xE82B => 0x9FB6,
+                0xE82C => 0x9FB7,
+                0xE832 => 0x9FB8,
+                0xE843 => 0x9FB9,
+                0xE854 => 0x9FBA,
+                0xE864 => 0x9FBB,
+                // The ranges algorithm reserves pointer 7457 for U+E7C7.
+                0xE7C7 => return Ok(vec![0x81, 0x35, 0xF4, 0x37]),
+                _ => cp,
+            };
             if let Some(p) = lookup_u16(GB18030, cp) {
                 let lead = p / 190 + 0x81;
                 let mut trail = p % 190;
@@ -255,6 +273,9 @@ mod tests {
             ("windows-1252", "\u{2020}", "%86"),
             ("iso-2022-jp", "\u{0e}A", "%26%2365533%3BA"),
             ("iso-2022-jp", "\u{203e}\\", "%1B(J~%1B(B\\"),
+            ("gb18030", "\u{e7c7}", "%815%F47"),
+            ("gb18030", "\u{e78e}\u{fe12}", "%A6%DA%A6%DA"),
+            ("gb18030", "\u{e864}\u{9fbb}", "%FE%A0%FE%A0"),
             ("gb18030", "\u{e5e5}", "%26%2358853%3B"),
             ("shift_jis", "\u{2212}", "%81|"),
             ("iso-8859-2", "\u{a2}", "%26%23162%3B"),

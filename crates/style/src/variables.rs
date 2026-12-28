@@ -1,6 +1,22 @@
 use crate::*;
 use std::collections::HashMap;
 
+pub(crate) fn update_custom_property(
+    vars: &mut std::sync::Arc<HashMap<String, String>>,
+    name: &str,
+    value: Option<&String>,
+) {
+    if vars.get(name) == value {
+        return;
+    }
+    let vars = std::sync::Arc::make_mut(vars);
+    if let Some(value) = value {
+        vars.insert(name.to_owned(), value.clone());
+    } else {
+        vars.remove(name);
+    }
+}
+
 /// An explicit initial value masks inherited values. Registered properties
 /// with an initial value are seeded after the declarations have cascaded.
 pub(crate) fn set_custom_property(vars: &mut HashMap<String, String>, name: &str, value: &str) {
@@ -25,7 +41,7 @@ pub(crate) fn element_vars(
         if entry.compiled.pseudo_element.is_some() {
             continue;
         }
-        if !complex_matches(doc, node_id, &entry.compiled.selector) {
+        if !index.matches(doc, node_id, entry) {
             continue;
         }
         let origin = if entry.origin == 0 { 0 } else { 2 };
@@ -52,75 +68,180 @@ pub(crate) fn element_vars(
     vars
 }
 
-/// Resolve `var(--name, fallback)` references in `value` against `vars`, recursively (vars can
-/// reference vars). Bounded against cyclic references by a recursion-depth cap.
-pub(crate) fn resolve_vars(value: &str, vars: &HashMap<String, String>) -> String {
-    resolve_vars_depth(value, vars, 0)
+mod conditional;
+
+type Supports = fn(&str, &str) -> bool;
+thread_local! {
+    static SUPPORTS: std::cell::Cell<Option<Supports>> = const {std::cell::Cell::new(None)};
+}
+/// Use CSSOM's declaration grammar for supports() without a dependency on the script engine.
+pub fn set_supports_declaration(check: Supports) {
+    SUPPORTS.set(Some(check));
 }
 
-pub(crate) const VAR_MAX_DEPTH: usize = 32;
+#[derive(Clone, Copy)]
+pub(crate) struct Environment<'a> {
+    vars: &'a HashMap<String, String>,
+    parent: Option<&'a HashMap<String, String>>,
+    element: Option<&'a dom::ElementData>,
+    font_size: f32,
+}
 
-pub(crate) fn resolve_vars_depth(
+impl<'a> Environment<'a> {
+    pub(crate) fn element(
+        vars: &'a HashMap<String, String>,
+        parent: &'a HashMap<String, String>,
+        element: &'a dom::ElementData,
+        font_size: f32,
+    ) -> Self {
+        Self {
+            vars,
+            parent: Some(parent),
+            element: Some(element),
+            font_size,
+        }
+    }
+    pub(crate) fn custom(self, name: &'a str, value: &str) -> Option<String> {
+        resolve_vars_depth(value, self, &mut vec![name], 0).ok()
+    }
+
+    pub(crate) fn declaration(self, prop: &str, value: &str) -> String {
+        match resolve_vars_depth(value, self, &mut Vec::new(), 0) {
+            Ok(value) => value,
+            Err(_) if prop == "color" => "unset".into(),
+            Err(_) => String::new(),
+        }
+    }
+}
+
+pub(crate) fn resolve_declaration_value(
+    prop: &str,
     value: &str,
     vars: &HashMap<String, String>,
-    depth: usize,
 ) -> String {
-    if depth >= VAR_MAX_DEPTH || !value.contains("var(") {
-        return value.to_string();
+    Environment {
+        vars,
+        parent: None,
+        element: None,
+        font_size: 16.,
     }
-    let chars: Vec<char> = value.chars().collect();
-    let mut out = String::with_capacity(value.len());
-    let mut i = 0;
-    while i < chars.len() {
-        // Detect `var(` at a token boundary.
-        if chars[i] == 'v'
-            && chars[i..].len() >= 4
-            && chars[i + 1] == 'a'
-            && chars[i + 2] == 'r'
-            && chars[i + 3] == '('
-        {
-            // Find the matching close paren for this `var(`.
-            let args_start = i + 4;
-            let mut j = args_start;
-            let mut pdepth = 1i32;
-            while j < chars.len() && pdepth > 0 {
-                match chars[j] {
-                    '(' => pdepth += 1,
-                    ')' => pdepth -= 1,
-                    _ => {}
-                }
-                if pdepth == 0 {
-                    break;
-                }
-                j += 1;
-            }
-            // chars[j] is the matching ')'.
-            let args: String = chars[args_start..j].iter().collect();
-            let replacement = resolve_one_var(&args, vars, depth);
-            out.push_str(&replacement);
-            i = j + 1; // skip past ')'
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
+    .declaration(prop, value)
 }
 
-/// Resolve the args of a single `var(...)`: `--name` or `--name, fallback`. Returns the
-/// resolved (and recursively var-expanded) value, or the (expanded) fallback, or empty.
-pub(crate) fn resolve_one_var(args: &str, vars: &HashMap<String, String>, depth: usize) -> String {
-    // Split into name and optional fallback at the first top-level comma.
+pub(crate) fn resolve_vars(value: &str, vars: &HashMap<String, String>) -> String {
+    resolve_declaration_value("", value, vars)
+}
+
+const VAR_MAX_DEPTH: usize = 32;
+
+fn ident(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
+}
+
+/// Keep the active variable stack across conditions and selected branches. Quoted
+/// functions and non-selected branches must never introduce dependencies.
+fn resolve_vars_depth<'a>(
+    value: &str,
+    env: Environment<'a>,
+    active: &mut Vec<&'a str>,
+    depth: usize,
+) -> Result<String, usize> {
+    if !value.contains("var(") && !value.contains("if(") {
+        return Ok(value.to_owned());
+    }
+    if depth >= VAR_MAX_DEPTH {
+        return Err(active.len());
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.char_indices().peekable();
+    let mut quote = None;
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            if let Some((_, next)) = chars.next() {
+                out.push(next)
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == c {
+                quote = None
+            }
+            out.push(c);
+            continue;
+        }
+        if matches!(c, '"' | '\'') {
+            quote = Some(c)
+        }
+        let rest = &value[i..];
+        let conditional = rest.starts_with("if(");
+        if (!conditional && !rest.starts_with("var(")) || value[..i].ends_with(ident) {
+            out.push(c);
+            continue;
+        }
+        let start = i + if conditional { 3 } else { 4 };
+        let mut level = 0;
+        let mut end = None;
+        while let Some((j, ch)) = chars.next() {
+            if ch == '\\' {
+                chars.next();
+                continue;
+            }
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => level += 1,
+                ')' => {
+                    level -= 1;
+                    if level == 0 {
+                        end = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let args = &value[start..end.ok_or(active.len())?];
+        let replacement = if conditional {
+            conditional::choose(args, env, active, depth + 1)?
+        } else {
+            resolve_one_var(args, env, active, depth)?
+        };
+        if conditional && out.ends_with(ident) && replacement.starts_with(ident) {
+            out.push_str("/**/")
+        }
+        out.push_str(&replacement);
+    }
+    Ok(out)
+}
+
+fn resolve_one_var<'a>(
+    args: &str,
+    env: Environment<'a>,
+    active: &mut Vec<&'a str>,
+    depth: usize,
+) -> Result<String, usize> {
     let (name, fallback) = split_first_comma(args);
-    let name = name.trim();
-    if let Some(v) = vars.get(name) {
-        // The looked-up value may itself contain var() references.
-        return resolve_vars_depth(v, vars, depth + 1);
+    if let Some((key, value)) = env.vars.get_key_value(name.trim()) {
+        if let Some(start) = active.iter().position(|&k| k == key) {
+            return Err(start);
+        }
+        active.push(key);
+        let result = resolve_vars_depth(value, env, active, depth + 1);
+        active.pop();
+        match result {
+            Ok(resolved) => return Ok(resolved),
+            Err(start) if start < active.len() => return Err(start),
+            Err(_) => {}
+        }
     }
-    match fallback {
-        Some(fb) => resolve_vars_depth(fb.trim(), vars, depth + 1),
-        None => String::new(),
-    }
+    let fallback = fallback.ok_or(active.len())?;
+    resolve_vars_depth(fallback.trim(), env, active, depth + 1)
 }
 
 /// Split `s` at the first top-level comma (not inside nested parens). Returns `(before, after)`.

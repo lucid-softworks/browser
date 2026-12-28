@@ -4,6 +4,7 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         ComputedStyle {
             extra_properties: Default::default(),
+            position_tries: None,
             // Initial text color: black on a light canvas, or a light grey when the root opted into
             // a dark `color-scheme` (resolved before the cascade — see `root_used_scheme_dark`). The
             // root inherits this, so every box gets themed default text unless author CSS overrides.
@@ -22,6 +23,7 @@ impl Default for ComputedStyle {
             svg_fill_current: false,
             svg_stroke_current: false,
             color_explicit: false,
+            color_alpha: 255,
             color_is_system: false,
             bg_is_system: false,
             border_is_system: false,
@@ -29,10 +31,13 @@ impl Default for ComputedStyle {
             font_family: None,
             font_weight: 400.,
             italic: false,
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
             display_none: false,
             display_block: false,
+            static_position_block: false,
             display: Display::Inline,
+            display_detail: None,
+            box_parent_display: Display::Inline,
             box_sizing: BoxSizing::ContentBox,
             position: Position::Static,
             float: Float::None,
@@ -48,6 +53,11 @@ impl Default for ComputedStyle {
             z_index: None,
             width: None,
             width_pct: None,
+            width_pct_offset: 0.,
+            width_ch: None,
+            margin_ch: [0.; 4],
+            margin_pct: [None; 4],
+            margin_math: None,
             aspect_ratio_set: false,
             aspect_ratio: None,
             aspect_ratio_auto: false,
@@ -55,6 +65,8 @@ impl Default for ComputedStyle {
             height_pct_offset: 0.,
             height: None,
             width_authored: false,
+            width_min_content: false,
+            width_max_content: false,
             height_authored: false,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
@@ -69,6 +81,7 @@ impl Default for ComputedStyle {
             quirky_margin_bottom: false,
             margin_auto: [false; 4],
             padding: Edges::default(),
+            padding_pct: Edges::default(),
             border: Edges::default(),
             border_colors: None,
             border_color: (0, 0, 0), // initial border-color is currentColor (black)
@@ -100,6 +113,7 @@ impl Default for ComputedStyle {
             break_after_column: false,
             column_span_all: false,
             caption_side_bottom: false,
+            grid_lanes: false,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
             grid_areas: None,
@@ -130,10 +144,13 @@ impl Default for ComputedStyle {
             background_position: (BgLen::Pct(0.0), BgLen::Pct(0.0)),
             box_shadows: Vec::new(),
             transform: None,
+            transform_percent: [0.; 4],
             transform_origin: (0.5, 0.5),
             mask_image: None,
             mask_gradient: None,
             content: None,
+            placeholder_color: None,
+            first_letter: None,
             before: None,
             after: None,
             color_scheme: ColorScheme::Normal,
@@ -166,6 +183,20 @@ pub(crate) fn px(v: f32) -> String {
     format!("{}px", num(v))
 }
 
+fn size_value(length: Option<f32>, fraction: Option<f32>, offset: f32) -> String {
+    if let Some(length) = length {
+        px(length)
+    } else if let Some(p) = fraction.filter(|_| offset == 0.) {
+        format!("{}%", num(p * 100.))
+    } else {
+        "auto".into()
+    }
+}
+
+fn margin_value(length: f32, percent: Option<f32>) -> String {
+    percent.map_or_else(|| px(length), |p| format!("{}%", num(p)))
+}
+
 /// Format a CSS-px length the same way the CSSOM resolved-value serializer does (`<n>px`, trimming
 /// trailing zeros). Public so consumers (e.g. the JS `getComputedStyle` layer feeding engine-pushed
 /// used values) serialize insets/margins identically to the in-crate paths.
@@ -185,11 +216,8 @@ pub(crate) fn alpha_str(a: u8) -> String {
         let scale = 10f32.powi(places as i32);
         let d = (a as f32 / 255.0 * scale).round() / scale;
         if (d * 255.0).round() as u8 == a {
-            let mut s = format!("{:.*}", places as usize, d);
-            while s.ends_with('0') {
-                s.pop();
-            }
-            return s;
+            // Display uses the shortest decimal and leaves no trailing point for zero.
+            return d.to_string();
         }
     }
     format!("{}", a as f32 / 255.0)
@@ -205,6 +233,20 @@ pub(crate) fn rgba_str((r, g, b): (u8, u8, u8), a: u8) -> String {
 }
 
 impl ComputedStyle {
+    /// Resolve a live presentation attribute in this element's cascaded variable environment.
+    pub fn resolve_presentation_value(&self, name: &str, value: &str) -> String {
+        variables::resolve_declaration_value(name, value, &self.custom_props)
+    }
+
+    /// Resolve the specified width before box-sizing adjustments, using the
+    /// containing block as the basis for percentages and mixed lengths.
+    pub fn resolve_width(&self, basis: f32) -> Option<f32> {
+        self.width.or_else(|| {
+            self.width_pct
+                .map(|p| (basis * p + self.width_pct_offset).max(0.))
+        })
+    }
+
     /// Binary fallback for renderers without a variable font.
     pub fn is_bold(&self) -> bool {
         self.font_weight >= 600.
@@ -222,7 +264,7 @@ impl ComputedStyle {
     /// Map a CSS *logical* longhand (`block-size`, `margin-inline-start`, …) to the physical property
     /// it resolves to for this element's writing mode + direction. Returns `None` for non-logical
     /// names. Logical *shorthands* (`margin-block`, `padding-inline`, …) are intentionally not mapped.
-    fn physical_for_logical(&self, name: &str) -> Option<String> {
+    pub(crate) fn physical_for_logical(&self, name: &str) -> Option<String> {
         let (block_start, inline_start) = self.writing_mode.start_edges(self.direction);
         let opp = |e: EdgeSide| match e {
             EdgeSide::Top => EdgeSide::Bottom,
@@ -264,6 +306,10 @@ impl ComputedStyle {
             "margin-block-end" => format!("margin-{}", side(be)),
             "margin-inline-start" => format!("margin-{}", side(is)),
             "margin-inline-end" => format!("margin-{}", side(ie)),
+            "scroll-padding-block-start" => format!("scroll-padding-{}", side(bs)),
+            "scroll-padding-block-end" => format!("scroll-padding-{}", side(be)),
+            "scroll-padding-inline-start" => format!("scroll-padding-{}", side(is)),
+            "scroll-padding-inline-end" => format!("scroll-padding-{}", side(ie)),
             "padding-block-start" => format!("padding-{}", side(bs)),
             "padding-block-end" => format!("padding-{}", side(be)),
             "padding-inline-start" => format!("padding-{}", side(is)),
@@ -311,6 +357,10 @@ impl ComputedStyle {
             }
         }
         self.get_property(name)
+    }
+
+    pub fn object_position(&self) -> Option<(BgLen, BgLen)> {
+        parse_position(self.extra_properties.get("object-position")?)
     }
 
     pub fn get_property(&self, name: &str) -> String {
@@ -375,10 +425,15 @@ impl ComputedStyle {
             return value.clone();
         }
         let extra_initial = match name.as_str() {
+            "cursor" => Some("auto"),
+            "math-depth" => Some("0"),
+            "math-style" => Some("normal"),
             "hanging-punctuation"
             | "hyphens"
             | "text-fit"
             | "text-group-align"
+            | "filter"
+            | "backdrop-filter"
             | "word-space-transform" => Some("none"),
             "hyphenate-character"
             | "hyphenate-limit-chars"
@@ -395,6 +450,9 @@ impl ComputedStyle {
             | "text-spacing-trim" => Some("normal"),
             "tab-size" => Some("8"),
             "text-align-all" => Some("start"),
+            "shape-outside" => Some("none"),
+            "object-fit" => Some("fill"),
+            "object-position" => Some("50% 50%"),
             "text-overflow" => Some("clip"),
             "text-indent" | "word-spacing" => Some("0px"),
             "text-wrap" | "text-wrap-mode" => Some("wrap"),
@@ -423,14 +481,20 @@ impl ComputedStyle {
         }
         match name.as_str() {
             // --- display / box model mode ---
+            "display" if self.display != Display::None && self.display_detail.is_some() => {
+                self.display_detail.unwrap_or_default().into()
+            }
             "display" => match self.display {
                 Display::None => "none",
+                Display::Contents => "contents",
                 Display::Block => "block",
                 Display::Inline => "inline",
                 Display::InlineBlock => "inline-block",
                 Display::Flex => "flex",
                 Display::InlineFlex => "inline-flex",
+                Display::Grid if self.grid_lanes => "grid-lanes",
                 Display::Grid => "grid",
+                Display::InlineGrid if self.grid_lanes => "inline-grid-lanes",
                 Display::InlineGrid => "inline-grid",
                 Display::Table => "table",
                 Display::TableRow => "table-row",
@@ -443,6 +507,8 @@ impl ComputedStyle {
                 Display::TableColumnGroup => "table-column-group",
             }
             .to_string(),
+            "position-area" | "position-try-fallbacks" | "anchor-name" => "none".into(),
+            "position-anchor" => "auto".into(),
             "position" => match self.position {
                 Position::Static => "static",
                 Position::Relative => "relative",
@@ -461,7 +527,7 @@ impl ComputedStyle {
             },
 
             // --- color / paint ---
-            "color" => rgb_str(self.color),
+            "color" => rgba_str(self.color, self.color_alpha),
             "background-color" => match self.background_color {
                 Some(c) => rgba_str(c, self.background_alpha),
                 None => "rgba(0, 0, 0, 0)".to_string(), // CSS transparent
@@ -517,6 +583,8 @@ impl ComputedStyle {
             "font-variant-emoji" if crate::forced_colors_active() => {
                 if self.font_variant_emoji_emoji { "emoji" } else { "text" }.to_string()
             }
+            "column-count" => self.column_count.map_or_else(|| "auto".into(), |n| n.to_string()),
+            "transform" => self.transform.map_or_else(String::new, |m| format!("matrix({})", m.map(num).join(", "))),
             "opacity" => num(self.opacity),
             "border-radius" => self
                 .border_radius_pct
@@ -526,9 +594,9 @@ impl ComputedStyle {
             // --- typography ---
             "font-family" => self.font_family.clone().unwrap_or_default(),
             "font-size" => px(self.font_size),
+            "font-variant-caps" | "font-stretch" => "normal".into(),
             "font-weight" => self.font_weight.to_string(),
             "font-style" => if self.italic { "italic" } else { "normal" }.to_string(),
-            // `unicode-bidi` is not modeled beyond its initial value; report the initial keyword.
             "unicode-bidi" => "normal".to_string(),
             "direction" => match self.direction {
                 Direction::Ltr => "ltr".to_string(),
@@ -540,8 +608,11 @@ impl ComputedStyle {
                 WritingMode::VerticalLr => "vertical-lr".to_string(),
             },
             "text-align" => match self.text_align {
+                TextAlign::Start => "start",
+                TextAlign::End => "end",
                 TextAlign::Left => "left",
                 TextAlign::Center => "center",
+                TextAlign::LegacyCenter => "-webkit-center",
                 TextAlign::Right => "right",
             }
             .to_string(),
@@ -550,6 +621,7 @@ impl ComputedStyle {
                 TextTransform::Uppercase => "uppercase",
                 TextTransform::Lowercase => "lowercase",
                 TextTransform::Capitalize => "capitalize",
+                TextTransform::MathAuto => "math-auto",
             }
             .to_string(),
             "letter-spacing" => {
@@ -568,6 +640,7 @@ impl ComputedStyle {
                 WhiteSpace::Nowrap => "nowrap",
                 WhiteSpace::Pre => "pre",
                 WhiteSpace::PreWrap => "pre-wrap",
+                WhiteSpace::BreakSpaces => "break-spaces",
                 WhiteSpace::PreLine => "pre-line",
             }
             .to_string(),
@@ -596,11 +669,11 @@ impl ComputedStyle {
                 if self.underline {
                     parts.push("underline");
                 }
-                if self.line_through {
-                    parts.push("line-through");
-                }
                 if self.overline {
                     parts.push("overline");
+                }
+                if self.line_through {
+                    parts.push("line-through");
                 }
                 if parts.is_empty() {
                     "none".to_string()
@@ -619,8 +692,8 @@ impl ComputedStyle {
             .to_string(),
 
             // --- sizing ---
-            "width" => self.width.map(px).unwrap_or_else(|| "auto".to_string()),
-            "height" => self.height.map(px).unwrap_or_else(|| "auto".to_string()),
+            "width" => size_value(self.width, self.width_pct, self.width_pct_offset),
+            "height" => size_value(self.height, self.height_pct, self.height_pct_offset),
             "min-width" => self.min_width.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
             "min-height" => self.min_height.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
             "max-width" => self.max_width.map(size_constraint_str).unwrap_or_else(|| "none".to_string()),
@@ -638,13 +711,16 @@ impl ComputedStyle {
                 self.bottom.map(px).unwrap_or_else(|| "auto".to_string()),
                 self.left.map(px).unwrap_or_else(|| "auto".to_string()),
             ),
+            "image-resolution" => "1dppx".into(),
+            "transition-delay" => "0s".into(),
+            "scale" | "rotate" => "none".into(),
             "z-index" => self.z_index.map(|z| z.to_string()).unwrap_or_else(|| "auto".to_string()),
 
             // --- margin ---
-            "margin-top" => px(self.margin.top),
-            "margin-right" => px(self.margin.right),
-            "margin-bottom" => px(self.margin.bottom),
-            "margin-left" => px(self.margin.left),
+            "margin-top" => margin_value(self.margin.top, self.margin_pct[0]),
+            "margin-right" => margin_value(self.margin.right, self.margin_pct[1]),
+            "margin-bottom" => margin_value(self.margin.bottom, self.margin_pct[2]),
+            "margin-left" => margin_value(self.margin.left, self.margin_pct[3]),
             "margin" => edges_str(self.margin),
 
             // --- padding ---
@@ -652,6 +728,7 @@ impl ComputedStyle {
             "padding-right" => px(self.padding.right),
             "padding-bottom" => px(self.padding.bottom),
             "padding-left" => px(self.padding.left),
+            name if name.starts_with("scroll-padding") => self.scroll_padding(name),
             "padding" => edges_str(self.padding),
 
             // --- border widths ---
@@ -768,12 +845,15 @@ impl ComputedStyle {
                         .join(", ")
                 }
             }
-            "font" => format!(
-                "{} {} / {} sans-serif",
-                if self.italic { "italic" } else { "normal" },
-                px(self.font_size),
-                match self.line_height { Some(v) => px(v), None => "normal".to_string() },
-            ),
+            "font" => FontShorthand {
+                style: self.get_property("font-style"),
+                caps: self.get_property("font-variant-caps"),
+                weight: if self.font_weight == 400. { "normal".into() } else { self.get_property("font-weight") },
+                stretch: self.get_property("font-stretch"),
+                size: px(self.font_size),
+                line_height: self.get_property("line-height"),
+                family: self.font_family.clone().unwrap_or_else(|| "sans-serif".into()),
+            }.serialize(),
 
             // Anything else this struct does not model: report empty so feature detection sees
             // "unsupported/untracked" (which is the correct, honest answer for those callers).
@@ -852,6 +932,10 @@ impl ComputedStyle {
         const NAMES: &[&str] = &[
             "display",
             "position",
+            "anchor-name",
+            "position-anchor",
+            "position-area",
+            "position-try-fallbacks",
             "overlay",
             "contain-intrinsic-size",
             "contain-intrinsic-width",
@@ -859,6 +943,7 @@ impl ComputedStyle {
             "contain-intrinsic-inline-size",
             "contain-intrinsic-block-size",
             "color",
+            "cursor",
             "background-color",
             "border-color",
             "border-top-color",
@@ -877,6 +962,9 @@ impl ComputedStyle {
             "letter-spacing",
             "word-spacing",
             "text-indent",
+            "shape-outside",
+            "object-fit",
+            "object-position",
             "text-overflow",
             "tab-size",
             "hyphens",
@@ -968,6 +1056,14 @@ impl ComputedStyle {
             "margin-block-end",
             "margin-inline-start",
             "margin-inline-end",
+            "scroll-padding-top",
+            "scroll-padding-right",
+            "scroll-padding-bottom",
+            "scroll-padding-left",
+            "scroll-padding-block-start",
+            "scroll-padding-block-end",
+            "scroll-padding-inline-start",
+            "scroll-padding-inline-end",
             "padding-block-start",
             "padding-block-end",
             "padding-inline-start",

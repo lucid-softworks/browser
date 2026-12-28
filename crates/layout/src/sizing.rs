@@ -8,6 +8,10 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ctx<'a> {
     pub(crate) flex_probes: &'a std::cell::RefCell<HashMap<dom::NodeId, FlexProbe>>,
+    /// A temporary flex measurement needs item extents but discards descendant positions.
+    pub(crate) measuring_flex: bool,
+    /// Logical axes for anonymous line boxes and out-of-flow static positions.
+    pub(crate) parent_flow: (style::WritingMode, style::Direction),
     pub(crate) positioned: Rect,
     /// Nearest size query container's content height, falling back to the viewport.
     pub(crate) query_height: f32,
@@ -23,6 +27,9 @@ impl Ctx<'_> {
         parent: &LayoutBox,
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     ) -> Self {
+        if let Some(cs) = style_of(parent, styles) {
+            self.parent_flow = (cs.writing_mode, cs.direction);
+        }
         if style_of(parent, styles)
             .and_then(|s| s.extra_properties.get("container-type"))
             .is_some_and(|v| v == "size")
@@ -38,9 +45,8 @@ pub(crate) fn explicit_width(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
-    boxx.node
-        .and_then(|n| styles.get(&n))
-        .and_then(|cs| cs.width)
+    boxx.measured_ch_width
+        .or_else(|| style_of(boxx, styles).and_then(|cs| cs.width))
 }
 
 /// The used content width: an explicit px `width`, or a percentage `width` resolved against the
@@ -50,10 +56,8 @@ pub(crate) fn resolved_width(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     cb_width: f32,
 ) -> Option<f32> {
-    boxx.node.and_then(|n| styles.get(&n)).and_then(|cs| {
-        cs.width
-            .or_else(|| cs.width_pct.map(|p| (cb_width * p).max(0.0)))
-    })
+    boxx.measured_ch_width
+        .or_else(|| style_of(boxx, styles).and_then(|cs| cs.resolve_width(cb_width)))
 }
 
 /// The explicit content height set on a box's node (if any).
@@ -61,9 +65,7 @@ pub(crate) fn explicit_height(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<f32> {
-    boxx.node
-        .and_then(|n| styles.get(&n))
-        .and_then(|cs| cs.height)
+    style_of(boxx, styles).and_then(|cs| cs.height)
 }
 
 /// The box's `box-sizing` (content-box for anonymous / style-less boxes).
@@ -71,8 +73,7 @@ pub(crate) fn box_sizing_of(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> style::BoxSizing {
-    boxx.node
-        .and_then(|n| styles.get(&n))
+    style_of(boxx, styles)
         .map(|cs| cs.box_sizing)
         .unwrap_or_default()
 }
@@ -82,7 +83,11 @@ pub(crate) fn style_of<'a>(
     boxx: &LayoutBox,
     styles: &'a HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<&'a style::ComputedStyle> {
-    boxx.node.and_then(|n| styles.get(&n))
+    match boxx.generated_pseudo {
+        Some(GeneratedPseudo::Before(id)) => styles.get(&id)?.before.as_deref(),
+        Some(GeneratedPseudo::After(id)) => styles.get(&id)?.after.as_deref(),
+        None => boxx.node.and_then(|n| styles.get(&n)),
+    }
 }
 
 /// Clamp a used content `width` to the box's `[min-width, max-width]` (resolved against the
@@ -114,6 +119,24 @@ pub(crate) fn clamp_width(
     w.max(0.0)
 }
 
+/// Transfer a definite content width through the preferred aspect ratio.
+/// An authored ratio uses the sizing box, while an intrinsic one uses content.
+pub(crate) fn ratio_content_height(
+    cs: &style::ComputedStyle,
+    content_width: f32,
+    horizontal_edges: f32,
+    vertical_edges: f32,
+) -> Option<f32> {
+    let ratio = cs.aspect_ratio.filter(|ratio| *ratio > 0.)?;
+    Some(
+        if cs.box_sizing == style::BoxSizing::BorderBox && !cs.aspect_ratio_auto {
+            ((content_width + horizontal_edges) / ratio - vertical_edges).max(0.)
+        } else {
+            (content_width / ratio).max(0.)
+        },
+    )
+}
+
 /// Clamp a used content `height` to the box's `[min-height, max-height]` (resolved against the
 /// containing block height `cb_height`). Percentages of an indefinite container height resolve
 /// against `cb_height` (which may be 0 → percentage min/max effectively unset).
@@ -134,10 +157,15 @@ pub(crate) fn clamp_height(
         0.0
     };
     let mut h = height;
-    if let Some(max) = cs.max_height {
+    // An indefinite block size cannot resolve a percentage constraint.
+    // Keep absolute limits even when the percentage basis is unavailable.
+    let applicable = |limit: &style::SizeConstraint| {
+        cb_height > 0. || matches!(limit, style::SizeConstraint::Px(_))
+    };
+    if let Some(max) = cs.max_height.filter(applicable) {
         h = h.min(max.resolve(cb_height) - edges);
     }
-    if let Some(min) = cs.min_height {
+    if let Some(min) = cs.min_height.filter(applicable) {
         h = h.max(min.resolve(cb_height) - edges);
     }
     h.max(0.0)
@@ -160,6 +188,18 @@ pub(crate) fn display_of(
             } else if cs.display == style::Display::Inline && cs.display_block {
                 // Legacy flag set without the enum being updated.
                 style::Display::Block
+            } else if boxx.style.is_single_line_input {
+                // The outer display participates in its parent's formatting
+                // context. The editor itself always lays out one inline line.
+                match cs.display {
+                    style::Display::Flex | style::Display::Grid => style::Display::Block,
+                    // The editor is an atomic inline even with display:inline. Flattening
+                    // it into its parent would discard its size, background and clipping.
+                    style::Display::Inline
+                    | style::Display::InlineFlex
+                    | style::Display::InlineGrid => style::Display::InlineBlock,
+                    _ => cs.display,
+                }
             } else {
                 cs.display
             }
@@ -293,8 +333,11 @@ pub(crate) fn text_align_of(
     node: Option<dom::NodeId>,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> TextAlignLocal {
-    match node.and_then(|n| styles.get(&n)).map(|cs| cs.text_align) {
-        Some(style::TextAlign::Center) => TextAlignLocal::Center,
+    match node
+        .and_then(|n| styles.get(&n))
+        .map(|cs| cs.text_align.resolve(cs.direction))
+    {
+        Some(style::TextAlign::Center | style::TextAlign::LegacyCenter) => TextAlignLocal::Center,
         Some(style::TextAlign::Right) => TextAlignLocal::Right,
         _ => TextAlignLocal::Left,
     }

@@ -128,3 +128,78 @@ fn session_window_size_is_seeded_into_page_js() {
     navigate(port, &sid, "wd_viewport_resized.html");
     assert_window_size(port, &sid, 500, 400);
 }
+
+#[test]
+fn window_rect_validates_before_moving_or_resizing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
+    let response = value(&body);
+    let sid = response.get("sessionId").unwrap().as_str().unwrap();
+    let path = format!("/session/{sid}/window/rect");
+    let set = |input| request(port, "POST", &path, Some(input));
+    let (status, body) = set(r#"{"x":-10.5,"y":29.75,"width":501.9,"height":389}"#);
+    assert_eq!(status, 200);
+    let original = parse(r#"{"x":-10,"y":29,"width":501,"height":389}"#).unwrap();
+    assert_eq!(value(&body), original);
+    for invalid in [
+        "",
+        "null",
+        "false",
+        "[]",
+        "{",
+        "{} extra",
+        r#"{"width":01}"#,
+        r#"{"width":640,"height":"480"}"#,
+        r#"{"height":480,"x":true}"#,
+        r#"{"width":-0.1}"#,
+        r#"{"x":28,"height":2147483648}"#,
+        r#"{"width":1e999}"#,
+        r#"{"x":-2147483649}"#,
+        r#"{"y":2147483648}"#,
+    ] {
+        let (status, body) = set(invalid);
+        assert_eq!(status, 400, "{invalid}: {body}");
+        assert_eq!(
+            value(&body).get("error").unwrap().as_str(),
+            Some("invalid argument")
+        );
+        assert_eq!(value(&request(port, "GET", &path, None).1), original);
+    }
+    assert_window_size(port, sid, 501, 389);
+    let (status, body) = set(r#"{"x":-2147483648,"y":2147483647,"width":null}"#);
+    assert_eq!(status, 200);
+    let moved = parse(r#"{"x":-2147483648,"y":2147483647,"width":501,"height":389}"#).unwrap();
+    assert_eq!(value(&body), moved);
+    assert_eq!(value(&request(port, "GET", &path, None).1), moved);
+    assert_window_size(port, sid, 501, 389);
+
+    let (status, body) = request(
+        port,
+        "POST",
+        &format!("/session/{sid}/execute/sync"),
+        Some(
+            r#"{"script":"return [screenX,screenLeft,screenY,screenTop,screen.availLeft,screen.availTop]"}"#,
+        ),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        value(&body),
+        parse("[-2147483648,-2147483648,2147483647,2147483647,0,0]").unwrap()
+    );
+
+    let window = format!("/session/{sid}/window");
+    let first = value(&request(port, "GET", &window, None).1);
+    let next = value(&request(port, "POST", &format!("{window}/new"), Some("{}")).1);
+    let switch = |handle: &Json| {
+        let body = format!(r#"{{"handle":{handle}}}"#);
+        assert_eq!(request(port, "POST", &window, Some(&body)).0, 200);
+    };
+    switch(next.get("handle").unwrap());
+    assert_eq!(set(r#"{"width":640,"x":42}"#).0, 200);
+    assert_window_size(port, sid, 640, 389);
+    switch(&first);
+    assert_eq!(value(&request(port, "GET", &path, None).1), moved);
+    assert_window_size(port, sid, 501, 389);
+}
