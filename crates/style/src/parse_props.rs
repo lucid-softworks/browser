@@ -998,6 +998,42 @@ pub(crate) fn tokenize_paren_aware(s: &str) -> Vec<String> {
     out
 }
 
+/// For an axis-angle rotation CSSOM exposes the full column-major matrix.
+/// The affine painter can use its projection onto the element's z=0 plane.
+pub(crate) fn rotation_3d(value: &str, font_size: f32) -> Option<[f64; 16]> {
+    let (name, args) = value.split_once('(')?;
+    if !name.eq_ignore_ascii_case("rotate3d") {
+        return None;
+    }
+    let args = split_top_commas(args.strip_suffix(')')?);
+    let [x, y, z, angle] = args.as_slice() else {
+        return None;
+    };
+    let metrics = math::Metrics::current(font_size);
+    let axis = |s: &str| metrics.number(s, None);
+    let (x, y, z) = (axis(x)?, axis(y)?, axis(z)?);
+    let n = x.hypot(y).hypot(z);
+    let math::Quantity::Angle(angle) = math::parse(angle, metrics)? else {
+        return None;
+    };
+    if n == 0. {
+        return Some([
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+        ]);
+    }
+    let (x, y, z) = (x / n, y / n, z / n);
+    let (s, c) = angle.sin_cos();
+    let d = 1. - c;
+    #[rustfmt::skip]
+    let matrix=[
+        c+x*x*d, y*x*d+z*s, z*x*d-y*s, 0.,
+        x*y*d-z*s, c+y*y*d, z*y*d+x*s, 0.,
+        x*z*d+y*s, y*z*d-x*s, c+z*z*d, 0.,
+        0.,0.,0.,1.,
+    ];
+    Some(matrix)
+}
+
 /// Parse a `transform` value (a space-separated list of functions) into a composed 2D affine
 /// `[a b c d e f]` (column-major-ish: x'=a*x+c*y+e, y'=b*x+d*y+f). Supported: `translate`,
 /// `translateX`/`Y`, `scale`/`X`/`Y`, `rotate`, `matrix`. `skewX`/`skewY` are best-effort
@@ -1135,6 +1171,11 @@ pub(crate) fn transform_arg(a: &str, font_size: f32) -> Option<f32> {
     let t = a.trim();
     if t.ends_with('%') {
         return Some(0.0);
+    }
+    if t.contains('(') {
+        if let Some(n) = math::Metrics::current(font_size).number(t, None) {
+            return Some(n as f32);
+        }
     }
     parse_length_fs(t, font_size).or_else(|| t.parse::<f32>().ok())
 }
