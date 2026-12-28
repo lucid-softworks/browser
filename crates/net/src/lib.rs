@@ -1399,7 +1399,7 @@ fn request_streaming_inner(
     let method_uc = method.to_ascii_uppercase();
 
     if native_ipfs::selected(url) {
-        return native_ipfs::fetch(&method_uc, url, kind, on_chunk);
+        return native_ipfs::fetch(&method_uc, url, kind, &mut |chunk| on_chunk(chunk, None));
     }
 
     // HSTS: force https for any http URL whose host is pinned (documents AND subresources), so a
