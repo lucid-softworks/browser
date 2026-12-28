@@ -8013,6 +8013,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the live MariaDB homepage and the default script budget"]
+    fn mariadb_startup_leaves_search_and_navigation_interactive() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://mariadb.org/"), 0);
+        e.render();
+        let title = e.console_eval("document.title");
+        assert!(!e.script_execution_stopped(), "{title}");
+        assert!(title.contains("MariaDB"), "{title}");
+        let ready = e.console_eval(
+            r#"
+            (() => {
+                function hittable(el) {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 &&
+                        el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+                }
+                return Array.from(document.querySelectorAll('input[type="search"]')).some(hittable)
+                    && Array.from(document.querySelectorAll('nav a[href]')).some(a =>
+                        a.textContent.trim() === 'Documentation' && hittable(a));
+            })()
+        "#,
+        );
+        assert!(!e.script_execution_stopped(), "{ready}");
+        assert_eq!(ready, "true");
+    }
+
+    #[test]
     fn header_link_click_commits_a_deferred_client_side_route() {
         let mut e = load_rendered(
             r#"<header><a id="route" href="/series/rfc/" style="position:absolute;right:0;top:120px;width:160px;height:48px">
