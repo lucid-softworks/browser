@@ -216,6 +216,7 @@ pub(crate) fn drain_event_loop(
     }
 
     crate::iframe::begin_frame_drain(scope);
+    crate::worker::begin_drain(scope);
     // Reset the per-drain interval-fired set, then fire lifecycle events
     // (readystatechange/DOMContentLoaded/load) — idempotent, so re-running on a tick costs nothing.
     call_global_fn(scope, "__beginDrain", &[]);

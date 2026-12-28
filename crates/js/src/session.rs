@@ -1181,6 +1181,7 @@ pub(crate) fn session_thread_main(
         // Load drain done; switch the timer clock to real time so subsequent ticks/events run
         // setInterval/setTimeout/rAF over actual elapsed time.
         call_global_fn(scope, "__enterRealtime", &[]);
+        crate::worker::enter_realtime(scope);
 
         // Send the initial snapshot back to Session::new's caller.
         let _ = init_tx.send((shared.borrow().clone(), results));
