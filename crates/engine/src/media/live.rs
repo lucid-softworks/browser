@@ -191,7 +191,7 @@ mod tests {
         let mut live = Live::new(Default::default(), None);
         let frame = live.decode(&sample).expect("first keyframe");
         assert!(frame.rgba[0] > 245);
-        std::sync::Arc::make_mut(&mut sample.data)[5] ^= 1;
+        Arc::make_mut(&mut sample.data)[5] ^= 1;
         assert!(
             live.decode(&sample).is_none(),
             "unvalidated SPS must still fail"
