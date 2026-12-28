@@ -8,6 +8,10 @@ fn call(ctx: &mut Ctx, obj: &Value, key: &str, args: &[Value]) -> Js {
     ctx.invoke(f, obj.clone(), args)
 }
 fn global(ctx: &mut Ctx, key: &str, args: &[Value]) -> Js {
+    if key.starts_with("__") {
+        let f = host_get(ctx, key);
+        return ctx.invoke(f, Value::Undefined, args);
+    }
     call(ctx, &ctx.global_this(), key, args)
 }
 fn doc(ctx: &mut Ctx) -> Js {
@@ -45,7 +49,7 @@ fn stream(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         html.push_str(&ctx.coerce_string(v)?);
     }
     let g = ctx.global_this();
-    let insertion = ctx.member_get(&g, "__scriptInsertionPoint")?;
+    let insertion = host_get(ctx, "__scriptInsertionPoint");
     let point = if insertion.is_callable() {
         ctx.invoke(insertion, g.clone(), &[])?
     } else {
@@ -69,7 +73,7 @@ fn stream(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let tmp = call(ctx, &document, "createElement", &[Value::str("div")])?;
     ctx.member_set(&tmp, "innerHTML", Value::str(html))?;
     let id = ctx.member_get(&tmp, "__node")?;
-    let allow = ctx.member_get(&g, "__scriptAllowWritten")?;
+    let allow = host_get(ctx, "__scriptAllowWritten");
     if allow.is_callable() {
         ctx.invoke(allow, g, std::slice::from_ref(&id))?;
     }
@@ -262,7 +266,7 @@ fn transfer(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         }
         ctx.invoke(clone, node.clone(), &[Bool(deep)])?
     };
-    let hook = ctx.member_get(&ctx.global_this(), "__ceOnImport")?;
+    let hook = host_get(ctx, "__ceOnImport");
     if copy.boolean_value(ctx) && hook.is_callable() {
         let n = ctx.member_get(&copy, "__node")?;
         ctx.invoke(hook, ctx.global_this(), &[n])?;
@@ -282,7 +286,11 @@ pub(super) fn install(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
         ("__coerceNodeForRealm", 1, &g),
     ] {
         let f = ctx.new_native_fn(op, n, Rc::new(move |ctx, _, args| transfer(ctx, op, args)));
-        wrappers::hidden(ctx, target, op, f)?;
+        if op.starts_with("__") {
+            set_host_value(ctx, op, f)?;
+        } else {
+            wrappers::hidden(ctx, target, op, f)?;
+        }
     }
     for op in ["__getAttr", "__setAttr", "__removeAttr"] {
         let f = ctx.new_native_fn(

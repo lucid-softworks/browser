@@ -298,7 +298,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             Rc::new(move |ctx, _, args| make(ctx, class, html, args)),
         );
         if !factory.is_empty() {
-            wrappers::hidden(ctx, &g, factory, f)?;
+            set_host_value(ctx, factory, f)?;
         }
         for (op, n) in [
             ("length", 0),

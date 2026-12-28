@@ -4,7 +4,11 @@ use super::*;
 
 fn call(ctx: &mut Ctx, key: &str, args: &[Value]) -> Result<Value, Value> {
     let global = ctx.global_this();
-    let f = ctx.member_get(&global, key)?;
+    let f = if key.starts_with("__") {
+        host_get(ctx, key)
+    } else {
+        ctx.member_get(&global, key)?
+    };
     ctx.invoke(f, Value::Undefined, args)
 }
 
@@ -126,7 +130,7 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                 match name {
                     "ownerDocument" => {
                         let global = ctx.global_this();
-                        let resolve = ctx.member_get(&global, "__ownerDocumentOf")?;
+                        let resolve = host_get(ctx, "__ownerDocumentOf");
                         if resolve.is_callable() {
                             ctx.invoke(resolve, Value::Undefined, &[obj])
                         } else {
@@ -220,7 +224,7 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                         }
                         "innerHTML" => {
                             call(ctx, "__setInnerHTML", &[n.clone(), value])?;
-                            let hook = ctx.member_get(&ctx.global_this(), "__scriptMarkInert")?;
+                            let hook = host_get(ctx, "__scriptMarkInert");
                             if hook.is_callable() {
                                 ctx.invoke(hook, Value::Undefined, std::slice::from_ref(&n))?;
                             }

@@ -1726,16 +1726,11 @@ pub(crate) fn prim_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRetur
     let raw = arg_str(scope, &args, 0);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
-        let global = scope.global_this();
-        let key = "__pageURL";
-        let base = scope
-            .member_get(&global, key)
-            .ok()
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        match base {
-            Some(b) if !b.is_empty() => wurl::resolve(&raw, &b).unwrap_or_else(|| raw.clone()),
-            _ => raw.clone(),
+        let base = host_state(scope).page_url.borrow().clone();
+        if base.is_empty() {
+            raw.clone()
+        } else {
+            wurl::resolve(&raw, &base).unwrap_or_else(|| raw.clone())
         }
     };
     if local_file_blocked(scope, &resolved) {
@@ -1769,16 +1764,11 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
-        let global = scope.global_this();
-        let key = "__pageURL";
-        let base = scope
-            .member_get(&global, key)
-            .ok()
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        match base {
-            Some(b) if !b.is_empty() => wurl::resolve(&raw, &b).unwrap_or_else(|| raw.clone()),
-            _ => raw.clone(),
+        let base = host_state(scope).page_url.borrow().clone();
+        if base.is_empty() {
+            raw.clone()
+        } else {
+            wurl::resolve(&raw, &base).unwrap_or_else(|| raw.clone())
         }
     };
     if local_file_blocked(scope, &resolved) {
@@ -1814,16 +1804,11 @@ pub(crate) fn prim_start_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut Nativ
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
-        let global = scope.global_this();
-        let key = "__pageURL";
-        let base = scope
-            .member_get(&global, key)
-            .ok()
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        match base {
-            Some(b) if !b.is_empty() => wurl::resolve(&raw, &b).unwrap_or_else(|| raw.clone()),
-            _ => raw.clone(),
+        let base = host_state(scope).page_url.borrow().clone();
+        if base.is_empty() {
+            raw.clone()
+        } else {
+            wurl::resolve(&raw, &base).unwrap_or_else(|| raw.clone())
         }
     };
 
@@ -1865,16 +1850,11 @@ pub(crate) fn prim_ws_connect(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     let raw = arg_str(scope, &args, 0);
     // Resolve against the page URL when present (so a relative ws path works), like fetch.
     let resolved = {
-        let global = scope.global_this();
-        let key = "__pageURL";
-        let base = scope
-            .member_get(&global, key)
-            .ok()
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        match base {
-            Some(b) if !b.is_empty() => wurl::resolve(&raw, &b).unwrap_or_else(|| raw.clone()),
-            _ => raw.clone(),
+        let base = host_state(scope).page_url.borrow().clone();
+        if base.is_empty() {
+            raw.clone()
+        } else {
+            wurl::resolve(&raw, &base).unwrap_or_else(|| raw.clone())
         }
     };
 
@@ -1929,7 +1909,7 @@ pub(crate) fn prim_ws_close(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
 pub(crate) fn set_fn(
     scope: &mut Ctx,
     target: &Value,
-    name: &str,
+    name: &'static str,
     cb: fn(&mut Ctx, NativeArgs, &mut NativeReturn),
 ) {
     let global = scope.global_this();
@@ -1951,9 +1931,15 @@ pub(crate) fn set_fn(
             rv.finish()
         }),
     );
-    scope
-        .member_set(target, name, func)
-        .unwrap_or_else(|_| panic!("native function installation"));
+    if name.starts_with("__") {
+        // Host primitives stay in host-only realm storage, out of the page global's reach.
+        set_host_value(scope, name, func)
+            .unwrap_or_else(|_| panic!("native function installation"));
+    } else {
+        scope
+            .member_set(target, name, func)
+            .unwrap_or_else(|_| panic!("native function installation"));
+    }
 }
 
 /// Install the `__consoleLog` native sink. The native `console` object calls
@@ -1961,7 +1947,7 @@ pub(crate) fn set_fn(
 pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<(), Value> {
     set_fn(scope, global, "__consoleLog", prim_console_log);
     let console = Value::Obj(scope.new_object());
-    let log = scope.member_get(global, "__consoleLog")?;
+    let log = host_get(scope, "__consoleLog");
     for method in [
         "log",
         "info",
@@ -2474,7 +2460,7 @@ mod lumen_tests {
                 var OriginalArray = Array;
                 var bodyId = document.body.__node;
                 globalThis.Array = function () { throw new Error('replaced Array'); };
-                var children = __children(bodyId);
+                var children = hostTestBridge.__children(bodyId);
                 globalThis.Array = OriginalArray;
                 console.log(OriginalArray.isArray(children), children.length);
             "#
@@ -2492,8 +2478,8 @@ mod lumen_tests {
             vec![r#"
                 var buffer = new ArrayBuffer(4);
                 var view = new Uint8Array(buffer);
-                console.log(__detachArrayBuffer({byteLength: 4}));
-                console.log(__detachArrayBuffer(buffer), buffer.byteLength, view.length);
+                console.log(hostTestBridge.__detachArrayBuffer({byteLength: 4}));
+                console.log(hostTestBridge.__detachArrayBuffer(buffer), buffer.byteLength, view.length);
             "#
             .to_string()],
             "https://example.test/",

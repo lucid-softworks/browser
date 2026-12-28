@@ -1338,9 +1338,9 @@ mod tests {
             vec![r#"
             var input = document.getElementById('f'), values = [];
             input.addEventListener('change', () => values.push(input.value));
-            __handleKeyInput(input.__node, 'a', 'KeyA');
-            __handleKeyInput(input.__node, 'Enter', 'Enter');
-            __handleKeyInput(input.__node, 'Enter', 'Enter');
+            hostTestBridge.__handleKeyInput(input.__node, 'a', 'KeyA');
+            hostTestBridge.__handleKeyInput(input.__node, 'Enter', 'Enter');
+            hostTestBridge.__handleKeyInput(input.__node, 'Enter', 'Enter');
             values.join('|')
         "#
             .into()],
@@ -1623,7 +1623,7 @@ mod tests {
             var b = document.getElementById('b'), log = [];
             ['mousedown', 'mouseup', 'click'].forEach(type => b.addEventListener(type,
                 e => log.push([e.type, e.button, e.buttons, e.which].join(':'))));
-            ['mousedown', 'mouseup', 'click'].forEach(type => __dispatchSyntheticEvent(b.__node, type, {button:0}));
+            ['mousedown', 'mouseup', 'click'].forEach(type => hostTestBridge.__dispatchSyntheticEvent(b.__node, type, {button:0}));
             log.join('|')
         "#.into()], "https://example.com/");
         assert_eq!(out[0].error, None, "{:?}", out[0]);
@@ -2468,14 +2468,14 @@ mod tests {
                     step("fragment", function () { var f = document.createDocumentFragment(); f.appendChild(kept); box.appendChild(f); }, "IMG");
                     step("range", function () { var g = document.createRange(); g.selectNodeContents(box); g.deleteContents(); }, "none");
 
-                    var before = __documentNamesVersion();
+                    var before = hostTestBridge.__documentNamesVersion();
                     for (var i = 0; i < 50; i++) {
                       var row = document.createElement("div"); row.id = "row" + i;
                       row.innerHTML = "<img src=a.png><form></form><a name=pay>x</a>";
                       box.appendChild(row);
                     }
                     box.replaceChildren();
-                    r.push("unnamed rows scan nothing:" + (__documentNamesVersion() === before));
+                    r.push("unnamed rows scan nothing:" + (hostTestBridge.__documentNamesVersion() === before));
                     r.join("|")"#
                 .to_string()],
             "https://example.com/",
@@ -3794,7 +3794,7 @@ mod tests {
                 ctx.fillRect(0,0,2,1);
                 ctx.restore();
                 const data = ctx.getImageData(0,0,4,1).data;
-                JSON.stringify([ctx.globalCompositeOperation, Array.from(data), __canvasLists()]);
+                JSON.stringify([ctx.globalCompositeOperation, Array.from(data), hostTestBridge.__canvasLists()]);
             "#
             .replace("MODE", mode);
             let (_, out) = run_with_dom(
@@ -3844,7 +3844,7 @@ mod tests {
             var id = ctx.createImageData(2, 2);
             for (var i = 0; i < id.data.length; i += 4) { id.data[i] = 255; id.data[i+3] = 255; }
             ctx.putImageData(id, 5, 5);
-            JSON.stringify((globalThis.__canvasLists||function(){return[]})());
+            JSON.stringify((hostTestBridge.__canvasLists||function(){return[]})());
         "#;
         let (_doc, out) = run_with_dom(doc, vec![src.to_string()], "https://example.com/");
         assert_eq!(out[0].error, None, "{:?}", out[0]);
@@ -3883,7 +3883,7 @@ mod tests {
             c.fill(copy);
             c.clip(p);
             c.fill();
-            JSON.stringify(__canvasLists());
+            JSON.stringify(hostTestBridge.__canvasLists());
         "#;
         let (_, out) = run_with_dom(
             html::parse("<canvas></canvas>"),
@@ -5960,11 +5960,11 @@ mod tests {
                     if(e.type === cancel) e.preventDefault();
                 });
             });
-            __handleKeyInput(input.__node, 'a', 'KeyA');
+            hostTestBridge.__handleKeyInput(input.__node, 'a', 'KeyA');
             cancel = 'keypress';
-            __handleKeyInput(input.__node, 'Enter', 'Enter');
+            hostTestBridge.__handleKeyInput(input.__node, 'Enter', 'Enter');
             cancel = 'keydown';
-            __handleKeyInput(input.__node, 'b', 'KeyB');
+            hostTestBridge.__handleKeyInput(input.__node, 'b', 'KeyB');
             input.value + '|' + events.join(',')
         "#.into()], "https://example.com/");
         assert_eq!(out[0].error, None, "{:?}", out[0]);
@@ -6446,7 +6446,7 @@ mod tests {
               d.style.cssText = 'position:absolute; top:7px;';
               document.body.appendChild(d);
               // Re-run the named-global install (the env install ran before this script created #widget).
-              __installNamedGlobals();
+              hostTestBridge.__installNamedGlobals();
               var byName = (typeof widget === 'object' && widget !== null) ? widget.id : '(none)';
               var top = getComputedStyle(widget).top;
               byName + ',' + top
@@ -6990,7 +6990,7 @@ mod tests {
                listenerCount++; validEvent = validEvent && event instanceof Event && \
                  event.target === ws && event.currentTarget === ws && event.data === 'hello'; \
              }); \
-             __wsDeliver(ws.__wsid, 1, 'hello'); \
+             hostTestBridge.__wsDeliver(ws.__wsid, 1, 'hello'); \
              [onCount, listenerCount, validEvent].join(',')",
         );
         assert_eq!(out.error, None, "{out:?}");
@@ -7730,10 +7730,10 @@ mod tests {
             };
             document.cookie='a=1';
             cookieStore.set('b','2');
-            globalThis.__startFetch=()=>123;
+            hostTestBridge.__startFetch =()=>123;
             fetch('/test');
-            __setCookie('a=3');
-            __resolveFetch(123,JSON.stringify({ok:true,status:200,body:''}));
+            hostTestBridge.__setCookie('a=3');
+            hostTestBridge.__resolveFetch(123,JSON.stringify({ok:true,status:200,body:''}));
             cookieStore.get({url:'/other'}).catch(e=>document.body.setAttribute('data-error',e.name));
         "#.into()],"https://x/");
         assert_eq!(out[0].error, None);
@@ -8157,8 +8157,8 @@ mod tests {
             let entry;
             const io = new IntersectionObserver(entries => { entry = entries[0] });
             io.observe(document.body);
-            const item = __observedTargets()[0];
-            __deliverObservations([{...item, x:1,y:2,width:40,height:20,rootW:320,rootH:200,
+            const item = hostTestBridge.__observedTargets()[0];
+            hostTestBridge.__deliverObservations([{...item, x:1,y:2,width:40,height:20,rootW:320,rootH:200,
                 isIntersecting:true, ix:1,iy:2,iw:20,ih:20,intersectionRatio:0.5}]);
             io.disconnect();
             illegal && branded && "isIntersecting" in proto &&
@@ -8266,7 +8266,7 @@ mod tests {
             doc,
             vec![r#"
             const log = [];
-            __recordResourceTiming("first", "css");
+            hostTestBridge.__recordResourceTiming("first", "css");
             const po = new PerformanceObserver(function(list, observer) {
                 const e = list.getEntries()[0];
                 log.push([this === po, observer === po, e.name,
@@ -8275,7 +8275,7 @@ mod tests {
                 document.body.setAttribute("log", log.join("|"));
             });
             po.observe({type:"resource", buffered:true});
-            __recordResourceTiming("second", "css");
+            hostTestBridge.__recordResourceTiming("second", "css");
             performance.clearResourceTimings();
             log.push("sync");
         "#
@@ -8299,7 +8299,7 @@ mod tests {
             "https://example.com/",
             "var po = new PerformanceObserver(function(){}); \
              po.observe({type:'resource', buffered:true}); \
-             globalThis.__recordResourceTiming('https://example.com/r.png', 'css'); \
+             hostTestBridge.__recordResourceTiming('https://example.com/r.png', 'css'); \
              var e = performance.getEntriesByType('resource'); \
              [e.length, e[0] && e[0].name, e[0] && e[0].entryType, \
               PerformanceObserver.supportedEntryTypes.indexOf('resource') >= 0].join('|')",
@@ -9376,9 +9376,9 @@ mod tests {
         modules.insert(
             entry.clone(),
             r#"
-            const req = globalThis.__request("GET", "file:///etc/passwd", "", "{}");
-            const fetched = globalThis.__fetch("file:///etc/passwd");
-            const started = globalThis.__startFetch("GET", "file:///etc/passwd", "", "{}");
+            const req = hostTestBridge.__request("GET", "file:///etc/passwd", "", "{}");
+            const fetched = hostTestBridge.__fetch("file:///etc/passwd");
+            const started = hostTestBridge.__startFetch("GET", "file:///etc/passwd", "", "{}");
             console.log(JSON.stringify([
                 typeof globalThis.__request, typeof globalThis.__fetch, typeof globalThis.__startFetch,
                 req, fetched, started
@@ -9417,7 +9417,7 @@ mod tests {
         assert!(
             console
                 .iter()
-                .any(|l| l == r#"["function","function","function",null,null,null]"#),
+                .any(|l| l == r#"["undefined","undefined","undefined",null,null,null]"#),
             "console was {console:?}"
         );
         assert!(
@@ -9439,7 +9439,7 @@ mod tests {
         let mut modules = std::collections::HashMap::new();
         modules.insert(
             entry.clone(),
-            r#"console.log("req=" + globalThis.__request("GET", "file:///tmp/data.txt", "", "{}"));"#
+            r#"console.log("req=" + hostTestBridge.__request("GET", "file:///tmp/data.txt", "", "{}"));"#
                 .to_string(),
         );
 
@@ -11869,7 +11869,7 @@ mod tests {
         let (doc, _) = doc_with_body("");
         let (_,out)=run_with_dom(doc,vec![r#"
             const sent = [];
-            globalThis.__startFetch = function(method, url, body, headers) {
+            hostTestBridge.__startFetch = function(method, url, body, headers) {
                 sent.push([method, url, body, JSON.parse(headers)["x-test"]].join("|"));
                 return sent.length;
             };
@@ -11896,7 +11896,7 @@ mod tests {
             doc,
             vec![r#"
             const sent = [];
-            globalThis.__startFetch = function(method, url, body, headers) {
+            hostTestBridge.__startFetch = function(method, url, body, headers) {
                 sent.push([method, body, JSON.parse(headers)["x-test"]].join(":"));
                 return sent.length;
             };
@@ -11999,12 +11999,12 @@ mod tests {
         let out = env_eval(
             "https://x/",
             r#"
-            let calls=0;globalThis.__startFetch=()=>++calls;
+            let calls=0;hostTestBridge.__startFetch =()=>++calls;
             const x=new XMLHttpRequest();let loads=[];
             x.onload=()=>loads.push(x.responseText);
             x.open('GET','/one');x.send();x.open('GET','/two');x.send();
-            __resolveFetch(1,JSON.stringify({body:'old'}));
-            __resolveFetch(2,JSON.stringify({body:'new'}));
+            hostTestBridge.__resolveFetch(1,JSON.stringify({body:'old'}));
+            hostTestBridge.__resolveFetch(2,JSON.stringify({body:'new'}));
             [x.status,loads.join()].join('|')
         "#,
         );
@@ -13196,11 +13196,11 @@ mod tests {
             const log = [];
             if (!proto.addEventListener) proto.addEventListener = () => {};
             const onChange = event => log.push(event.matches);
-            __viewportChanged(300, 600, 1);
+            hostTestBridge.__viewportChanged(300, 600, 1);
             proto.addEventListener.call(query, 'change', onChange);
-            __viewportChanged(900, 600, 1);
+            hostTestBridge.__viewportChanged(900, 600, 1);
             proto.removeListener.call(query, onChange);
-            __viewportChanged(300, 600, 1);
+            hostTestBridge.__viewportChanged(300, 600, 1);
             !('addEventListener' in {}) && proto === MediaQueryList.prototype &&
                 proto === Object.getPrototypeOf(matchMedia("print")) &&
                 query instanceof EventTarget && log.join(',') === 'true'
@@ -13215,14 +13215,14 @@ mod tests {
         let out = env_eval(
             "https://example.test/",
             r#"
-            __viewportChanged(400,800,1);
+            hostTestBridge.__viewportChanged(400,800,1);
             const log=[], q=matchMedia("print, only screen and (min-width: 40em) and (min-resolution:192dpi)");
             function second(e){log.push(e.target===q)}
             q.addListener(function(e){log.push(e.matches);q.removeEventListener('change',second)});
             q.addListener(second);
-            __viewportChanged(800,400,2);
-            __viewportChanged(801,400,2);
-            __viewportChanged(801,400,1);
+            hostTestBridge.__viewportChanged(800,400,2);
+            hostTestBridge.__viewportChanged(801,400,2);
+            hostTestBridge.__viewportChanged(801,400,1);
             log.push(q.matches,outerWidth,matchMedia("not screen and (orientation: portrait)").matches);
             log.join('|')
         "#,
@@ -13280,7 +13280,7 @@ mod tests {
             .unwrap();
         let result = eval_source(
             ctx,
-            &format!("__finishImage({}); probeFailed", id.0),
+            &format!("hostTestBridge.__finishImage({}); probeFailed", id.0),
             "finish-image",
         );
         assert_eq!(result.value.as_deref(), Some("true"));
@@ -13899,6 +13899,84 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("NotFoundError|8"));
+    }
+
+    #[test]
+    fn page_globals_cannot_shadow_host_network_primitives() {
+        // Writing __request/__fetch/__startFetch/__pageURL on globalThis must not affect the
+        // browser's own transport or relative-URL resolution (they use host storage + page_url).
+        let entry = "https://x/app.js".to_string();
+        let mut modules = std::collections::HashMap::new();
+        modules.insert(
+            entry.clone(),
+            r#"
+            globalThis.__request = () => "spoof";
+            globalThis.__fetch = () => "spoof";
+            globalThis.__startFetch = () => 1;
+            globalThis.__pageURL = "https://evil.test/";
+            fetch("relative.json").then(r => r.text()).then(t => console.log("got:" + t));
+        "#
+            .to_string(),
+        );
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec = seen.clone();
+        let request_fetcher: crate::RequestFetcher = Arc::new(move |_m, u, _b, _h| {
+            rec.lock().unwrap().push(u.to_string());
+            Some(
+                r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/relative.json","contentType":"text/plain","body":"real"}"#
+                    .to_string(),
+            )
+        });
+
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_modules(
+            doc,
+            "https://x/",
+            vec![entry],
+            modules,
+            no_fetch(),
+            request_fetcher,
+            noop_cookie_get(),
+            noop_cookie_set(),
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert!(
+            console.iter().any(|l| l == "got:real"),
+            "console was {console:?}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &["https://x/relative.json".to_string()],
+            "page-spoofed base or primitive was used"
+        );
+    }
+
+    #[test]
+    fn internal_host_primitives_are_not_on_the_page_global() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+            console.log(JSON.stringify(Object.getOwnPropertyNames(globalThis).filter(k => k.startsWith("__")).sort()));
+            console.log(typeof globalThis.__fetch, typeof globalThis.__request, typeof globalThis.__startFetch);
+        "#
+            .into()],
+            "https://example.test/",
+        );
+        let console = all_console(&out);
+        assert!(out.iter().all(|o| o.error.is_none()), "errors: {out:?}");
+        assert_eq!(
+            console.first().map(String::as_str),
+            Some("[]"),
+            "console was {console:?}"
+        );
+        assert_eq!(
+            console.get(1).map(String::as_str),
+            Some("undefined undefined undefined"),
+            "console was {console:?}"
+        );
     }
 
     #[test]

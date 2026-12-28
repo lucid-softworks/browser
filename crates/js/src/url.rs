@@ -350,7 +350,7 @@ pub(super) fn parse(ctx: &mut Ctx, args: &[Value], document: bool) -> Js<Option<
         }
     };
     if document {
-        if let Value::Str(enc) = ctx.member_get(&ctx.global_this(), "__documentCharset")? {
+        if let Value::Str(enc) = host_get(ctx, "__documentCharset") {
             return Ok(Url::parse_in_document(&input, base.as_ref(), &enc).ok());
         }
     }

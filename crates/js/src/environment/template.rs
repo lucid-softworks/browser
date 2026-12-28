@@ -162,7 +162,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         1,
         Rc::new(|ctx, _, args| owner(ctx, arg(args, 0))),
     );
-    hidden(ctx, &g, "__ownerDocumentOf", get)?;
+    set_host_value(ctx, "__ownerDocumentOf", get)?;
     let f = ctx.new_native_fn("__adoptOnInsert", 1, Rc::new(adopt));
-    hidden(ctx, &g, "__adoptOnInsert", f)
+    set_host_value(ctx, "__adoptOnInsert", f)
 }

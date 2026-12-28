@@ -162,7 +162,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     for name in ["__framesByNode", "__openedWindowsById"] {
         let map = ctx.new_object_with_proto(&Null);
-        hidden(ctx, &g, name, map)?;
+        set_host_value(ctx, name, map)?;
     }
     methods(
         ctx,

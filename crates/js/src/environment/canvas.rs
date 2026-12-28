@@ -381,7 +381,7 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool, opts: &Value) -> Js {
         let mut all = global(ctx, "__canvases")?;
         if !all.boolean_value(ctx) {
             all = ctx.make_array(vec![]);
-            ctx.member_set(&ctx.global_this(), "__canvases", all.clone())?;
+            set_host_value(ctx, "__canvases", all.clone())?;
         }
         invoke(ctx, &all, "push", std::slice::from_ref(&obj))?;
     }
@@ -490,7 +490,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         hidden(ctx, &proto, op, f)?;
     }
     let f = ctx.new_native_fn("__canvasLists", 0, Rc::new(lists));
-    ctx.member_set(&ctx.global_this(), "__canvasLists", f)?;
+    set_host_value(ctx, "__canvasLists", f)?;
     offscreen::install(ctx)?;
     bitmap::install(ctx)
 }

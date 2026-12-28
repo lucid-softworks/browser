@@ -5,7 +5,7 @@ use creation::document::wrap;
 use dom::{NodeData, NodeId};
 
 pub(crate) fn scoped(ctx: &mut Ctx, root: NodeId, ids: Vec<NodeId>) -> Js<Vec<NodeId>> {
-    let shadows = ctx.member_get(&ctx.global_this(), "__shadowRootIds")?;
+    let shadows = host_get(ctx, "__shadowRootIds");
     if matches!(shadows, Undefined | Null) {
         return Ok(ids);
     }
@@ -345,7 +345,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         0,
         Rc::new(|ctx, _, _| window_names(ctx)),
     );
-    ctx.member_set(&ctx.global_this(), "__installNamedGlobals", f)?;
+    set_host_value(ctx, "__installNamedGlobals", f)?;
     let g = ctx.global_this();
     let doc = ctx.member_get(&g, "document")?;
     ctx.set_realm_value_for_host(&g, "collections.document", doc.clone());
@@ -399,7 +399,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     }
     ctx.set_realm_resource_for_host(&g, Rc::new(Named::default()));
     let f = ctx.new_native_fn("__documentNamedInvalidate", 0, Rc::new(invalidate));
-    wrappers::hidden(ctx, &g, "__documentNamedInvalidate", f)?;
+    set_host_value(ctx, "__documentNamedInvalidate", f)?;
     invalidate(ctx, Undefined, &[])?;
     Ok(())
 }

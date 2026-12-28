@@ -186,7 +186,7 @@ impl Dispatch<'_> {
         let s = self.state;
         s.phase.set(phase);
         ctx.member_set(&self.bag, "currentTarget", target.clone())?;
-        let owner = ctx.member_get(target, "__listeners")?;
+        let owner = handlers::slot_get(ctx, target, "__listeners")?;
         if let Some(list) = registry(ctx, &owner, false) {
             // Snapshot registrations, not JS callbacks. Removal during dispatch
             // invalidates an entry even if the same function is registered again.
@@ -370,7 +370,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             op,
             n,
             Rc::new(move |ctx, obj, args| {
-                let owner = ctx.member_get(&obj, "__listeners")?;
+                let owner = handlers::slot_get(ctx, &obj, "__listeners")?;
                 if owner.as_obj().is_none() {
                     return Err(ctx.make_error("TypeError", "Illegal invocation"));
                 }
@@ -389,7 +389,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         2,
         Rc::new(|ctx, _, args| dispatch(ctx, arg(args, 0), arg(args, 1))),
     );
-    wrappers::hidden(ctx, &g, "__dispatchEventObject", direct)?;
+    set_host_value(ctx, "__dispatchEventObject", direct)?;
     Ok(())
 }
 pub(crate) fn observes_load(ctx: &Ctx) -> bool {

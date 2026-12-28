@@ -254,5 +254,5 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             Ok(Undefined)
         }),
     );
-    hidden(ctx, &ctx.global_this(), "__aomNoteAttrChange", f)
+    set_host_value(ctx, "__aomNoteAttrChange", f)
 }

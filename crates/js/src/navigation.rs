@@ -87,8 +87,7 @@ fn install_relation(
             {
                 return Ok(obj);
             }
-            let global = ctx.global_this();
-            let wrap = ctx.member_get(&global, "__wrapNode")?;
+            let wrap = host_get(ctx, "__wrapNode");
             ctx.invoke(wrap, Value::Undefined, &[Value::Num(target.0 as f64)])
         }),
     );

@@ -450,7 +450,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             1,
             Rc::new(move |ctx, _, args| walk(ctx, arg(args, 0), key == "__ceOnInsert")),
         );
-        hidden(ctx, &g, key, f)?;
+        set_host_value(ctx, key, f)?;
     }
     let f = ctx.new_native_fn(
         "__ceNoteAttrChange",
@@ -464,5 +464,5 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             Ok(Undefined)
         }),
     );
-    hidden(ctx, &g, "__ceNoteAttrChange", f)
+    set_host_value(ctx, "__ceNoteAttrChange", f)
 }

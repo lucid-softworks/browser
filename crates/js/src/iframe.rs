@@ -7,8 +7,8 @@ use std::sync::mpsc::Receiver;
 use crate::primitives::{arg_str, js_str, set_fn};
 use crate::{
     deliver_fetch_completion, deliver_ws_event, eval_source, host_state,
-    install_browser_environment, register_host_state, run_due_timers, with_realm, Ctx,
-    FetchCompletion, HostState, NativeArgs, NativeReturn, Realm, SharedDoc, Value, ValueExt,
+    install_browser_environment, register_host_state, run_due_timers, set_host_value, with_realm,
+    Ctx, FetchCompletion, HostState, NativeArgs, NativeReturn, Realm, SharedDoc, Value, ValueExt,
     WsEvent,
 };
 
@@ -727,14 +727,15 @@ fn build_browsing_context(
     let initialized = with_realm(scope, &ctx_global, move |ctx| {
         let _host = child_host.enter();
         let global = ctx.global_this();
+        let frame_name_value = js_str(ctx, &frame_name);
+        let _ = ctx.member_set(&global, "name", frame_name_value);
         for (key, value) in [
-            ("name", js_str(ctx, &frame_name)),
             ("__navType", js_str(ctx, &nav_type)),
             ("__hadPreviousDoc", Value::Bool(had_prev)),
             ("__redirectCount", Value::Num(redirect_count)),
             ("__opaqueOrigin", Value::Bool(opaque_origin)),
         ] {
-            let _ = ctx.member_set(&global, key, value);
+            let _ = set_host_value(ctx, key, value);
         }
         if let Err(error) = install_browser_environment(ctx, &frame_url) {
             host_state(ctx).console.borrow_mut().push(error.into());
@@ -748,7 +749,7 @@ fn build_browsing_context(
         }
         if let Some(charset) = frame_charset {
             let charset = js_str(ctx, &charset);
-            let _ = ctx.member_set(&global, "__documentCharset", charset);
+            let _ = set_host_value(ctx, "__documentCharset", charset);
         }
         if crate::messaging::install(
             ctx,
@@ -1288,9 +1289,9 @@ mod tests {
             opaque.srcdoc = '<p>opaque origin</p>';
             document.body.appendChild(opaque);
             setTimeout(function () {
-                console.log(typeof __frameGet(same.__node, 'document'));
-                console.log(typeof __frameGet(opaque.__node, 'document'));
-                console.log(__frameSet(opaque.__node, 'secret', 'changed'));
+                console.log(typeof hostTestBridge.__frameGet(same.__node, 'document'));
+                console.log(typeof hostTestBridge.__frameGet(opaque.__node, 'document'));
+                console.log(hostTestBridge.__frameSet(opaque.__node, 'secret', 'changed'));
                 console.log(opaque.contentDocument === null);
             }, 0);
         "#
@@ -1329,7 +1330,7 @@ mod retirement_tests {
         for iteration in 0..6 {
             let loaded = eval_source(
                 ctx,
-                "if (!f.isConnected) document.body.appendChild(f); __iframeLoad(f.__node, 'about:blank', '<body>first<script type=module>export const cycle = {document}; globalThis.saved = () => cycle;</script></body>');",
+                "if (!f.isConnected) document.body.appendChild(f); hostTestBridge.__iframeLoad(f.__node, 'about:blank', '<body>first<script type=module>export const cycle = {document}; globalThis.saved = () => cycle;</script></body>');",
                 "load",
             );
             assert_eq!(
@@ -1338,9 +1339,13 @@ mod retirement_tests {
                 "load {iteration}: {loaded:?}"
             );
             assert_eq!(
-                eval_source(ctx, "typeof __frameGet(f.__node, 'saved')", "module")
-                    .value
-                    .as_deref(),
+                eval_source(
+                    ctx,
+                    "typeof hostTestBridge.__frameGet(f.__node, 'saved')",
+                    "module"
+                )
+                .value
+                .as_deref(),
                 Some("function")
             );
             let old = with_frames(ctx, |r, ctx| {
@@ -1352,7 +1357,7 @@ mod retirement_tests {
             });
             let replaced = eval_source(
                 ctx,
-                "__iframeLoad(f.__node, 'about:blank', '<body>second</body>');",
+                "hostTestBridge.__iframeLoad(f.__node, 'about:blank', '<body>second</body>');",
                 "replace",
             );
             assert_eq!(

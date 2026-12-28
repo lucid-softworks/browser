@@ -93,7 +93,7 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let names = ctx
         .realm_value_for_host(&global, "browser.names")
         .unwrap_or(Undefined);
-    let shadows = ctx.member_get(&global, "__shadowRootIds")?;
+    let shadows = host_get(ctx, "__shadowRootIds");
     let state = host_state(ctx);
     let mut stack = state
         .doc
@@ -182,9 +182,9 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     })
 }
 
-pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
+pub(super) fn install(ctx: &mut Ctx, _global: &Value) -> Result<(), Value> {
     let f = ctx.new_native_fn("__cmpDocPos", 2, Rc::new(position));
-    wrappers::hidden(ctx, global, "__cmpDocPos", f)?;
+    set_host_value(ctx, "__cmpDocPos", f)?;
     for name in [
         "__tagIds",
         "__tagIdsNS",
@@ -196,7 +196,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             if name == "__tagIdsNS" { 3 } else { 2 },
             Rc::new(move |ctx, _, args| descendants(ctx, name, args)),
         );
-        wrappers::hidden(ctx, global, name, f)?;
+        set_host_value(ctx, name, f)?;
     }
     Ok(())
 }
