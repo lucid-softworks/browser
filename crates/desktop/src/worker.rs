@@ -536,7 +536,11 @@ impl Tab {
         self.engine.prepare_navigation();
     }
 
-    fn follow_page_navigation(&mut self, activated_mail: Option<&str>) {
+    fn follow_page_navigation(&mut self, shutdown: &AtomicBool, activated_mail: Option<&str>) {
+        // A load or tick can finish with a pending refresh after the tab closes.
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
         // One request per event-loop turn keeps a redirecting page from starving commands.
         if let Some((url, replace)) = self.engine.take_navigation_request() {
             if url
@@ -596,11 +600,16 @@ impl Tab {
                 } else {
                     Duration::from_millis(250)
                 };
-            match receiver.receive(delay.saturating_sub(last_tick.elapsed())) {
+            let message = receiver.receive(delay.saturating_sub(last_tick.elapsed()));
+            // Close can be queued behind a navigation while receive is waiting.
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            match message {
                 Some(Message::Command(Command::Close)) => break,
                 Some(Message::Barrier(reply)) => {
                     self.engine.tick();
-                    self.follow_page_navigation(None);
+                    self.follow_page_navigation(shutdown, None);
                     self.publish(true);
                     last_tick = Instant::now();
                     let _ = reply.send(());
@@ -615,7 +624,7 @@ impl Tab {
                     };
                     self.handle(command);
                     if let Some(mail) = link.filter(|url| url.starts_with("mailto:")) {
-                        self.follow_page_navigation(Some(&mail));
+                        self.follow_page_navigation(shutdown, Some(&mail));
                     }
                 }
                 None => {}
@@ -635,7 +644,7 @@ impl Tab {
                     }
                 }
             }
-            self.follow_page_navigation(None);
+            self.follow_page_navigation(shutdown, None);
         }
     }
 
@@ -818,6 +827,50 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("worker did not publish expected state");
+    }
+
+    #[test]
+    fn close_during_load_cancels_pending_refresh() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
+        let mailbox = worker.mailbox.clone();
+        let commands = Arc::downgrade(&worker.commands);
+        assert!(worker.send(Command::Navigate(url.clone())));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (socket, _) = server.accept().unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            drop(server);
+            tx.send(socket).unwrap();
+        });
+        let mut socket = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        // Close before releasing the first response. Even an unreachable
+        // refresh destination would increment document_id if followed.
+        drop(worker);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
+             <title>First</title><meta http-equiv=refresh content='0;url=/next'>"
+        )
+        .unwrap();
+        drop(socket);
+        let start = Instant::now();
+        while commands.strong_count() != 0 {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mailbox = mailbox.lock().unwrap();
+        let snapshot = mailbox.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.url, url);
+        assert_eq!(snapshot.title, "First");
+        assert_eq!(snapshot.document_id, 1);
     }
 
     #[test]

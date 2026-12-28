@@ -78,6 +78,7 @@ fn gateway_navigation() {
 
     let port = std::env::var("GATEWAY_WORKER_TEST").unwrap();
     let mut tab = Tab::new(Default::default(), Arc::new(|| {}), false);
+    let shutdown = AtomicBool::new(false);
     tab.engine.set_viewport(480, 320, 1.);
     tab.navigate("alice.eth/start".into(), true);
     assert_eq!(tab.snapshot.url, "alice.eth/docs/?v=1#intro");
@@ -100,7 +101,7 @@ fn gateway_navigation() {
     }
     tab.engine
         .console_eval("document.querySelector('a').click()");
-    tab.follow_page_navigation(None);
+    tab.follow_page_navigation(&shutdown, None);
     assert_eq!(tab.snapshot.url, "alice.eth/docs/next");
     tab.handle(Command::Back);
     assert_eq!(tab.snapshot.url, "alice.eth/docs/?v=1#intro");
@@ -122,7 +123,7 @@ fn gateway_navigation() {
     assert_eq!(tab.snapshot.url, format!("ipfs://{cid}/walk"));
     let document = tab.snapshot.document_id;
     tab.engine.console_eval("location.hash = 'details'");
-    tab.follow_page_navigation(None);
+    tab.follow_page_navigation(&shutdown, None);
     assert_eq!(tab.snapshot.url, format!("ipfs://{cid}/walk#details"));
     assert_eq!(tab.snapshot.document_id, document);
     tab.handle(Command::Back);
