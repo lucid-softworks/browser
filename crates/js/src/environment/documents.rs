@@ -394,16 +394,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let proto = prototype(ctx, "Document")?;
     // The initial document is bound before its interface exists. Relocate
     // those early descriptors so prototype inspection and overrides work.
-    for key in [
-        "open",
-        "close",
-        "write",
-        "writeln",
-        "cookie",
-        "getElementsByTagName",
-        "getElementsByTagNameNS",
-        "getElementsByClassName",
-    ] {
+    // Collection queries are already installed directly on Document.prototype.
+    for key in ["open", "close", "write", "writeln", "cookie"] {
         let args = [doc.clone(), Value::str(key)];
         let desc = collections::reflect(ctx, "getOwnPropertyDescriptor", &args)?;
         collections::reflect(
