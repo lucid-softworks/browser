@@ -629,6 +629,34 @@ mod tests {
     }
 
     #[test]
+    fn structured_clone_copies_data_from_custom_class_instances() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            class LocationData {
+                constructor(path) { this.path = path; }
+                get inherited() { throw new Error("prototype getter invoked"); }
+                describe() { return this.path; }
+            }
+            const locationData = new LocationData("/workspace");
+            const copy = structuredClone({ items: [locationData], active: locationData });
+            let rejected = false;
+            locationData.callback = () => {};
+            try { structuredClone(locationData); }
+            catch (e) { rejected = e.name === "DataCloneError"; }
+            [copy.active.path, copy.active === copy.items[0], copy.active !== locationData,
+             Object.getPrototypeOf(copy.active) === Object.prototype,
+             !("describe" in copy.active), rejected].join("|")
+            "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("/workspace|true|true|true|true|true")
+        );
+    }
+
+    #[test]
     fn clone_preserves_buffer_aliases_and_defers_transfer_until_success() {
         let out = env_eval(
             "https://example.com/",
@@ -1718,6 +1746,38 @@ mod tests {
         assert_eq!(
             out[0].value.as_deref(),
             Some("ei_full:3:5|ei_tight:1:1|ei_surr:2:4|ei_nofit:0:0|dec:hé|bad:\u{fffd}|bom:A|ibom:2|fatal:true|stream:0:é")
+        );
+    }
+
+    #[test]
+    fn borrowed_document_queries_and_traversal_use_the_parsed_tree() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const inert = document.createElement("template").content.ownerDocument;
+                const parsed = new DOMParser().parseFromString(
+                    "<body><main class='box'>Loading</main></body>", "text/html"
+                );
+                const body = inert.getElementsByTagName.call(parsed, "body")[0];
+                const list = inert.getElementsByClassName.call(parsed, "box");
+                const main = inert.querySelector.call(parsed, "main");
+                const it = inert.createNodeIterator.call(parsed, body, NodeFilter.SHOW_ELEMENT);
+                const walker = parsed.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+                const first = it.nextNode(), next = it.nextNode();
+                const copy = main.cloneNode(true);
+                body.appendChild(copy);
+                [body === parsed.body, first === body, next === main, list.length,
+                    walker.nextNode().data, document.querySelector("main") === null,
+                    inert.querySelectorAll("main").length].join("|")
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|2|Loading|true|0")
         );
     }
 
@@ -7119,6 +7179,75 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_channels_share_an_origin_with_unsandboxed_srcdoc_only() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const incoming = new BroadcastChannel("events");
+                const messages = [];
+                incoming.onmessage = e => {
+                    messages.push(e.origin + ':' + e.data);
+                    document.body.setAttribute("data-messages", messages.join());
+                };
+                for (const name of ["same", "opaque"]) {
+                    const iframe = document.createElement("iframe");
+                    if (name === "opaque") iframe.setAttribute("sandbox", "allow-scripts");
+                    iframe.srcdoc = "<script>new BroadcastChannel('events').postMessage('" + name + "')<" + "/script>";
+                    document.body.appendChild(iframe);
+                }
+            "#.into()],
+            "https://example.test/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "data-messages").as_deref(),
+            Some("https://example.test:same")
+        );
+    }
+
+    #[test]
+    fn broadcast_channel_queues_independent_messages_and_honors_close() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const sender = new BroadcastChannel("demo");
+                const first = new BroadcastChannel("demo");
+                const last = new BroadcastChannel("demo");
+                const closed = new BroadcastChannel("demo");
+                const unrelated = new BroadcastChannel("another");
+                const log = [];
+                const b = document.body;
+                const unexpected = () => b.setAttribute("data-wrong", "yes");
+                sender.onmessage = unrelated.onmessage = closed.onmessage = unexpected;
+                first.onmessage = e => { log.push(e.origin, e.data.n); e.data.n = 9; };
+                last.addEventListener("message", e => {
+                    log.push(e.data.n, e.target === last, last instanceof EventTarget);
+                    b.setAttribute("data-log", log.join());
+                });
+                const payload = {n: 1};
+                sender.postMessage(payload);
+                payload.n = 2;
+                closed.close();
+                closed.close();
+                try { closed.postMessage(null); } catch(e) { log.push(e.name); }
+                try { sender.postMessage(() => 1); } catch(e) { log.push(e.name); }
+                log.push(sender.name);
+                sender.close();
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(attr_of(&doc, body, "data-wrong"), None);
+        assert_eq!(
+            attr_of(&doc, body, "data-log").as_deref(),
+            Some("InvalidStateError,DataCloneError,demo,https://example.com,1,1,true,true")
+        );
+    }
+
+    #[test]
     fn message_channel_entangled_ports_deliver_both_ways() {
         // A MessageChannel's two ports are entangled: postMessage on one delivers a `message` event
         // on the other (after the event-loop turn), in both directions. Assigning onmessage starts
@@ -11183,6 +11312,40 @@ mod tests {
     }
 
     #[test]
+    fn starting_a_worker_preserves_pending_page_microtasks() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const page = document.body;
+                let phase = 'creating';
+                (async () => {
+                    await 0;
+                    page.setAttribute('data-page', phase + ':' + typeof document);
+                })();
+                const src = "onmessage = e => postMessage(e.data + ':' + typeof document)";
+                const url = URL.createObjectURL(new Blob([src]));
+                const worker = new Worker(url);
+                URL.revokeObjectURL(url);
+                worker.onmessage = e => page.setAttribute('data-worker', e.data);
+                worker.postMessage('started');
+                phase = 'ready';
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(
+            attr_of(&doc, body, "data-page").as_deref(),
+            Some("ready:object")
+        );
+        assert_eq!(
+            attr_of(&doc, body, "data-worker").as_deref(),
+            Some("started:undefined")
+        );
+    }
+
+    #[test]
     fn worker_object_urls_preserve_origin_until_revoked() {
         let (doc, body) = doc_with_body("");
         let (doc, out) = run_with_dom(
@@ -11211,6 +11374,38 @@ mod tests {
         assert_eq!(
             attr_of(&doc, body, "data-opaque").as_deref(),
             Some("null|null|data:")
+        );
+    }
+
+    #[test]
+    fn worker_schedulers_do_not_select_document_mutation_observers() {
+        let (doc, body) = doc_with_body("");
+        let (doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                const src = `
+                    function schedule(callback) {
+                        if (typeof MutationObserver !== "function") {
+                            Promise.resolve().then(callback);
+                            return;
+                        }
+                        const node = document.createTextNode("before");
+                        new MutationObserver(callback).observe(node, {characterData: true});
+                        node.data = "after";
+                    }
+                    schedule(() => postMessage([typeof document, typeof MutationRecord]));
+                `;
+                const worker = new Worker(URL.createObjectURL(new Blob([src])));
+                worker.onmessage = e => document.body.setAttribute("data-reply",
+                    [typeof MutationObserver, typeof MutationRecord, ...e.data].join());
+            "#
+            .into()],
+            "https://example.test/",
+        );
+        assert_eq!(out[0].error, None, "{out:?}");
+        assert_eq!(
+            attr_of(&doc, body, "data-reply").as_deref(),
+            Some("function,function,undefined,undefined")
         );
     }
 

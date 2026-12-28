@@ -251,8 +251,7 @@ pub(crate) fn register_worker_natives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__runWorkerScript", prim_run_worker_script);
 }
 
-/// `__workerCreate(id, scriptURL) -> bool`. Build a new worker context (full browser env + worker
-/// overlay), store it as a realm, and run its top-level script (the overlay fetches + runs it).
+/// Create the worker realm and arrange for its script to run before incoming messages.
 fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u32;
     let script_url = arg_str(scope, &args, 1);
@@ -317,6 +316,8 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
             &[
                 "window",
                 "document",
+                "MutationObserver",
+                "MutationRecord",
                 "webkitURL",
                 "MediaSource",
                 "SourceBuffer",
@@ -328,7 +329,27 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
         {
             return false;
         }
-        // Top-level code may immediately reply or create a nested worker.
+        // A worker script performs its own microtask checkpoint. Running it
+        // in the constructor would drain the creator's promise jobs with
+        // worker globals, before the creator's current task has returned.
+        // Keep the already resolved blob source even if its URL is revoked.
+        let start = cscope.new_native_fn(
+            "startWorker",
+            0,
+            Rc::new(move |ctx, _, _| {
+                let href = js_str(ctx, &script_url);
+                if let Some(src) = &inline_src {
+                    let source = js_str(ctx, src);
+                    call_global_fn(ctx, "__runWorkerScript", &[source, href]);
+                } else {
+                    call_global_fn(ctx, "importScripts", &[href]);
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        if crate::timers::queue_task(cscope, start).is_err() {
+            return false;
+        }
         with_workers(cscope, |r, _scope| {
             r.borrow_mut().realms.push(WorkerRealm {
                 id,
@@ -339,12 +360,6 @@ fn prim_worker_create(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) 
                 alive: true,
             })
         });
-        if let Some(src) = inline_src {
-            let source = js_str(cscope, &src);
-            call_global_fn(cscope, "__runWorkerScript", &[source, href]);
-        } else {
-            call_global_fn(cscope, "importScripts", &[href]);
-        }
         true
     })
     .unwrap_or(false);
@@ -556,6 +571,7 @@ mod retirement_tests {
         for _ in 0..6 {
             let output = eval_source(ctx, "__workerCreate(1, 'https://example.test/worker.js', 'var held = new Array(1000).fill(42);')", "create");
             assert_eq!(output.value.as_deref(), Some("true"), "{output:?}");
+            assert!(pump_workers(ctx).0);
             let weak = with_workers(ctx, |r, ctx| {
                 let worker = r.borrow().realms.last().unwrap().context.clone();
                 let state = ctx
@@ -598,6 +614,9 @@ mod retirement_tests {
             "nested workers",
         );
         assert!(setup.error.is_none(), "{setup:?}");
+        // Run the outer startup task, then its nested worker.
+        assert!(pump_workers(ctx).0);
+        assert!(pump_workers(ctx).0);
         let states = with_workers(ctx, |r, ctx| {
             r.borrow()
                 .realms

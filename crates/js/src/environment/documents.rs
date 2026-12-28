@@ -245,7 +245,6 @@ pub(super) fn bare(ctx: &mut Ctx, mime: &str) -> Js {
     );
     ctx.define_accessor_value(&doc, "title", Some(get), Some(set), true);
     implementation(ctx, &doc)?;
-    collections::queries::install_methods(ctx, &doc, 9)?;
     methods(
         ctx,
         &doc,
@@ -376,6 +375,8 @@ fn range(ctx: &mut Ctx, doc: Value, _: &[Value]) -> Js {
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let api = wrappers::Interfaces::new(ctx)?;
     api.install(ctx, "Document", Some("Node"), false)?;
+    let proto = prototype(ctx, "Document")?;
+    collections::queries::install_methods(ctx, &proto, 9)?;
     for name in ["HTMLDocument", "XMLDocument"] {
         api.install(ctx, name, Some("Document"), false)?;
     }
