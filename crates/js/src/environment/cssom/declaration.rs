@@ -197,8 +197,13 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         0,
         Rc::new(|ctx, el, _| {
             let id = ctx.member_get(&el, "__node")?;
+            let state = reflection::wrapper_state(ctx, &el)?;
+            let cached = ctx.member_get(&state, "__styleObj")?;
+            if !matches!(cached, Undefined) {
+                return Ok(cached);
+            }
             let obj = make(ctx, Kind::Style, &[("__styleNode", id)])?;
-            hidden(ctx, &el, "__styleObj", obj.clone())?;
+            ctx.member_set(&state, "__styleObj", obj.clone())?;
             Ok(obj)
         }),
     );

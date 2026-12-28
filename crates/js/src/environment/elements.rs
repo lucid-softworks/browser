@@ -283,7 +283,10 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
     let v = arg(args, 0);
     match op {
         "click" => click(ctx, &el),
-        "checkVisibility" => visible(ctx, &el, v),
+        "checkVisibility" => {
+            aria::receiver(ctx, &el)?;
+            visible(ctx, &el, v)
+        }
         "computedStyleMap" => style_map(ctx, &el),
         "moveBefore" => invoke(ctx, &el, "insertBefore", &[v.clone(), arg(args, 1).clone()]),
         "attachInternals" => internals::attach(ctx, &el),
@@ -320,14 +323,20 @@ fn operation(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     for (kind,names) in [
         ("Element","click checkVisibility computedStyleMap moveBefore attachInternals showPopover hidePopover togglePopover matches"),
-        ("HTMLInputElement","stepUp stepDown"),
-        ("HTMLElement","setSelectionRange select pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
+        ("HTMLInputElement","stepUp stepDown setSelectionRange select"),
+        ("HTMLTextAreaElement","setSelectionRange select"),
+        ("HTMLElement","pauseAnimations unpauseAnimations setCurrentTime getCurrentTime"),
         ("HTMLMediaElement","play pause load canPlayType addTextTrack"),("HTMLAnchorElement","click"),("HTMLAreaElement","click")
     ]{
         let proto=prototype(ctx,kind)?;
         for k in names.split_whitespace(){
             let n=match k{"togglePopover"|"checkVisibility"|"matches"|"canPlayType"|"addTextTrack"=>1,"moveBefore"=>2,"setSelectionRange"=>3,_=>0};
-            let f=ctx.new_native_fn(k,n,Rc::new(move|ctx,el,args|operation(ctx,el,k,args)));
+            let f=ctx.new_native_fn(k,n,Rc::new(move|ctx,el,args|{
+                if matches!(kind, "HTMLInputElement" | "HTMLTextAreaElement") {
+                    reflection::checked_receiver(ctx, &el, kind)?;
+                }
+                operation(ctx,el,k,args)
+            }));
             hidden(ctx,&proto,k,f.clone())?;
             if k=="matches"{hidden(ctx,&proto,"webkitMatchesSelector",f)?;}
         }

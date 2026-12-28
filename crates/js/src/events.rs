@@ -320,6 +320,9 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Js<()> {
         ctx.op_state().put(Events::default());
     }
     ctx.set_realm_resource_for_host(global, Rc::new(Clock::default()));
+    if !ctx.op_state().has::<handlers::Targets>() {
+        ctx.op_state().put(handlers::Targets::default());
+    }
     let slot = ctx.new_symbol(None);
     ctx.set_realm_value_for_host(global, "events.slot", slot);
     for (key, class, name) in [

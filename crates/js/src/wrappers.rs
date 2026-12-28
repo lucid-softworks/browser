@@ -561,7 +561,9 @@ pub(super) fn initialize_deferred(
     let element = node_fields(ctx, target, id, &Value::Undefined)?;
 
     anchor(ctx, &proxy)?;
-    initialize(ctx, id, target.clone(), element).map(drop)
+    initialize(ctx, id, target.clone(), element)?;
+    let owner = ctx.member_get(target, "__listeners")?;
+    events::handlers::register_target(ctx, &proxy, owner)
 }
 fn initialize(
     ctx: &mut Ctx,
@@ -585,8 +587,7 @@ fn initialize(
         }
         None => apply_prototype(ctx, &obj, id)?,
     }
-    let registry = ctx.new_object_with_proto(&Value::Null);
-    hidden(ctx, &obj, "__listeners", registry)?;
+    events::handlers::init_listeners(ctx, &obj)?;
     hidden(ctx, &obj, "__enriched", Value::Bool(true))?;
     controls::attributes(ctx, &obj, id)?;
 
@@ -719,7 +720,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
             0,
             Rc::new(move |ctx, this, _| {
                 let global = ctx.global_this();
-                let id = ctx.member_get(&this, "__node")?;
+                let id = Value::Num(aria::receiver(ctx, &this)?.0 as f64);
                 if matches!(field, "cw" | "ch")
                     && node_id(ctx, &id).is_some_and(|n| {
                         uses_viewport_client_size(&host_state(ctx).doc.borrow(), n)

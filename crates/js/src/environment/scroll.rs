@@ -367,6 +367,7 @@ pub(crate) fn install(ctx: &mut Ctx, proto: &Value) -> Js<()> {
             k,
             if scrolling { 2 } else { 0 },
             Rc::new(move |ctx, obj, args| {
+                aria::receiver(ctx, &obj)?;
                 if scrolling {
                     scroll(ctx, obj, k, args)
                 } else {

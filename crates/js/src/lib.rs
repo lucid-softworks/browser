@@ -3585,6 +3585,58 @@ mod tests {
     }
 
     #[test]
+    fn element_members_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body><div id=a><p id=b></p></div></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+                    var a = document.getElementById("a"), b = document.getElementById("b");
+                    ["classList", "dataset", "scrollTop", "getBoundingClientRect", "onclick",
+                     "addEventListener", "ownerDocument"].forEach(function (k) {
+                        r.push(!own(a, k) && k in a);
+                    });
+                    // Listener state is per element, and handlers still run in tree order.
+                    var log = [];
+                    a.addEventListener("click", function () { log.push("a"); });
+                    b.onclick = function () { log.push("b"); };
+                    r.push(a.onclick === null && HTMLElement.prototype.hasOwnProperty("onclick"));
+                    b.click();
+                    r.push(log.join("") === "ba");
+                    // Per-element objects keep their identity and don't leak between elements.
+                    a.classList.add("x"); a.dataset.k = "v"; a.style.color = "red";
+                    r.push(a.classList === a.classList && b.className === "" && b.dataset.k === undefined);
+                    r.push(a.dataset === a.dataset && a.style === a.style && b.style.color === "");
+                    // Members only exist where the interface has them.
+                    var text = document.createTextNode("t");
+                    r.push(!("classList" in text) && !("onclick" in text) && "addEventListener" in text);
+                    r.push(!("submit" in a) && "submit" in document.createElement("form"));
+                    r.push(!("play" in a) && "play" in document.createElement("video"));
+                    // Patching the interface reaches every element, as analytics scripts expect.
+                    var click = Element.prototype.click;
+                    Element.prototype.click = function () { log.push("patched"); return click.call(this); };
+                    b.click(); Element.prototype.click = click;
+                    r.push(log.join() === "b,a,patched,b,a");
+                    try { EventTarget.prototype.addEventListener.call({}, "x", function () {}); r.push(false); }
+                    catch (e) { r.push(e instanceof TypeError); }
+                    try { Element.prototype.classList; r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    return r.indexOf(false) + "/" + r.length;
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1/17"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn parsed_html_element_reports_html_namespace_and_case() {
         // Elements that came from parsed HTML (no createElement metadata) still report the HTML
         // namespace, a lowercase localName and an uppercase tagName.
@@ -3691,6 +3743,165 @@ mod tests {
         assert_eq!(
             out.value.as_deref(),
             Some("true|true|pen|12|true|true|true|true|1|TypeError")
+        );
+    }
+
+    #[test]
+    fn listeners_work_on_non_extensible_nodes() {
+        // Nodes get their listener and handler maps on first use, which may come after a page has
+        // made the wrapper non-extensible.
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    [document.createElement("div"), document.createTextNode("t")].forEach(function (node) {
+                        Object.preventExtensions(node);
+                        var calls = [];
+                        function note(ev) { calls.push(ev.type + (ev.currentTarget === node && this === node)); }
+                        node.addEventListener("a", note);
+                        node.addEventListener("b", note, { once: true });
+                        ["a", "b", "b"].forEach(function (type) { node.dispatchEvent(new Event(type)); });
+                        node.removeEventListener("a", note);
+                        node.dispatchEvent(new Event("a"));
+                        r.push(calls.join(" "));
+                    });
+                    var el = Object.preventExtensions(document.createElement("div")), clicks = 0;
+                    function handler() { clicks++; }
+                    r.push(el.onclick === null);
+                    el.onclick = handler;
+                    el.click();
+                    r.push(el.onclick === handler && clicks === 1);
+                    el.onclick = null;
+                    el.click();
+                    r.push(el.onclick === null && clicks === 1);
+                    r.push(Object.isExtensible(el));
+                    return r.join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("atrue btrue|atrue btrue|true|true|true|false"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn listeners_are_refused_for_objects_that_inherit_from_a_target() {
+        let doc = html::parse("<html><body><i></i><i></i></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    var proto = EventTarget.prototype, onclick = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onclick");
+                    var el = document.createElement("div"), proxyCalls = 0;
+                    var proxy = new Proxy(el, {});
+                    if (!refuses(function () {
+                        proto.addEventListener.call(proxy, "x", function () { proxyCalls++; });
+                    })) return "accepted proxy";
+                    el.dispatchEvent(new Event("x"));
+                    if (proxyCalls !== 0) return "proxy registered a listener";
+                    var items = document.getElementsByTagName("i");
+                    var first = items[0], second = items[1], calls = 0;
+                    proto.addEventListener.call(second, "x", function () { calls++; });
+                    second.dispatchEvent(new Event("x"));
+                    if (calls !== 1 || first === second) return "deferred receiver";
+                    // A node without listeners, one that may have some, and targets that are no nodes.
+                    return [document.createElement("div"), document.body, new EventTarget(), window].map(function (target) {
+                        var calls = 0, heir = Object.create(target);
+                        function cb() { calls++; }
+                        var refused = refuses(function () { proto.addEventListener.call(heir, "x", cb); });
+                        target.dispatchEvent(new Event("x"));
+                        var early = calls;
+                        target.addEventListener("x", cb);
+                        refused = refused && refuses(function () { proto.removeEventListener.call(heir, "x", cb); }) &&
+                          refuses(function () { proto.dispatchEvent.call(heir, new Event("x")); });
+                        target.dispatchEvent(new Event("x"));
+                        target.removeEventListener("x", cb);
+                        return [refused, early, calls].join(":");
+                    }).concat([
+                        refuses(function () { onclick.get.call(Object.create(document.body)); }),
+                        refuses(function () { onclick.set.call(Object.create(document.body), function () {}); }) && document.body.onclick === null
+                    ]).join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true:0:1|true:0:1|true:0:1|true:0:1|true|true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn style_class_list_and_dataset_work_on_non_extensible_elements() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var el = Object.preventExtensions(document.createElement("div"));
+                    el.style.color = "red"; el.classList.add("a"); el.dataset.kind = "k";
+                    return [el.style === el.style, el.classList === el.classList, el.dataset === el.dataset,
+                      el.style.color, el.className, el.getAttribute("data-kind")].join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|red|a|k"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn element_members_refuse_receivers_of_other_interfaces() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    function get(proto, name, o) { return Object.getOwnPropertyDescriptor(proto, name).get.call(o); }
+                    var text = document.createTextNode("x"), div = document.createElement("div");
+                    var input = document.createElement("input"), sent = 0;
+                    input.type = "number"; div.value = "1"; input.value = "1";
+                    document.body.addEventListener("submit", function () { sent++; });
+                    return [
+                      refuses(function () { Element.prototype.getBoundingClientRect.call(text); }),
+                      refuses(function () { get(Element.prototype, "classList", text); }),
+                      refuses(function () { get(Element.prototype, "clientWidth", document); }),
+                      refuses(function () { HTMLInputElement.prototype.stepUp.call(div); }) && div.value === "1",
+                      refuses(function () { HTMLFormElement.prototype.requestSubmit.call(document.body.appendChild(div)); }) && sent === 0,
+                      refuses(function () { EventTarget.prototype.addEventListener.call({}, "a", function () {}); }),
+                      ["focus", "blur", "scrollIntoView", "checkVisibility"].filter(function (name) {
+                        return !refuses(function () { Element.prototype[name].call(text); });
+                      }).join(),
+                      refuses(function () { HTMLInputElement.prototype.setSelectionRange.call(div, 0, 1); }) && !("selectionStart" in div),
+                      (HTMLInputElement.prototype.stepUp.call(input), input.value)
+                    ].join("|");
+                })();
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true|true||true|2"),
+            "err: {:?}",
+            out[0].error
         );
     }
 

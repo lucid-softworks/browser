@@ -249,7 +249,45 @@ pub(crate) fn slot_set(ctx: &mut Ctx, obj: &Value, key: &str, value: Value) -> J
 /// Allocate private listener storage without shadowing inherited EventTarget methods.
 pub(crate) fn init_listeners(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     let owner = ctx.new_object_with_proto(&Null);
-    slot_set(ctx, obj, "__listeners", owner)
+    slot_set(ctx, obj, "__listeners", owner.clone())?;
+    register_target(ctx, obj, owner)
+}
+
+// Share receiver identity between same-origin realms, like the Event registry.
+// The wrapper itself traces the owner. Neither is kept alive by this table.
+#[derive(Default)]
+pub(super) struct Targets(HashMap<usize, (WeakObject, WeakObject)>);
+
+pub(crate) fn register_target(ctx: &mut Ctx, obj: &Value, owner: Value) -> Js<()> {
+    let (Some(key), Some(target), Some(registry)) = (
+        ctx.object_addr(obj),
+        WeakObject::new(obj),
+        WeakObject::new(&owner),
+    ) else {
+        return Err(ctx.make_error("TypeError", "Invalid event target"));
+    };
+    let targets = &mut ctx
+        .op_state()
+        .get_mut::<Targets>()
+        .expect("event targets")
+        .0;
+    if targets.len() >= targets.capacity() {
+        targets.retain(|_, (target, _)| target.upgrade().is_some());
+    }
+    targets.insert(key, (target, registry));
+    Ok(())
+}
+
+pub(super) fn listener_owner(ctx: &mut Ctx, obj: &Value) -> Js {
+    // Reading the slot materializes deferred collection entries. A forwarding
+    // proxy can see the same slot, but only the registered wrapper is a target.
+    let owner = slot_get(ctx, obj, "__listeners")?;
+    ctx.object_addr(obj)
+        .and_then(|key| ctx.op_state().get::<Targets>()?.0.get(&key))
+        .filter(|(target, _)| target.upgrade().is_some())
+        .and_then(|(_, registry)| registry.upgrade())
+        .filter(|registered| ctx.values_strict_equal(&owner, registered))
+        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))
 }
 
 pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
@@ -270,6 +308,11 @@ pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     Ok(())
 }
 
+fn handler_state(ctx: &mut Ctx, obj: &Value) -> Js {
+    listener_owner(ctx, obj)?;
+    reflection::wrapper_state(ctx, obj)
+}
+
 pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
     let g = ctx.global_this();
     ctx.set_realm_value_for_host(&g, "events.methods", methods);
@@ -279,7 +322,7 @@ pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
             &format!("get {key}"),
             0,
             Rc::new(move |ctx, obj, _| {
-                let handlers = slot_get(ctx, &obj, "__eventHandlers")?;
+                let handlers = handler_state(ctx, &obj)?;
                 let value = field(ctx, &handlers, key)?;
                 Ok(if value.is_callable() { value } else { Null })
             }),
@@ -288,13 +331,7 @@ pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
             &format!("set {key}"),
             1,
             Rc::new(move |ctx, obj, args| {
-                let handlers = if matches!(slot_get(ctx, &obj, "__eventHandlers")?, Undefined) {
-                    let handlers = ctx.new_object_with_proto(&Null);
-                    slot_set(ctx, &obj, "__eventHandlers", handlers.clone())?;
-                    handlers
-                } else {
-                    slot_get(ctx, &obj, "__eventHandlers")?
-                };
+                let handlers = handler_state(ctx, &obj)?;
                 let value = arg(args, 0);
                 ctx.member_set(
                     &handlers,

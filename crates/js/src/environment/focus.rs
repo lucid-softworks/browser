@@ -316,6 +316,7 @@ pub(super) fn blur(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     Ok(())
 }
 fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
+    aria::receiver(ctx, &obj)?;
     let _host = enter_host(ctx);
     let opts = arg(args, 0);
     match op {
