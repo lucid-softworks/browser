@@ -720,6 +720,45 @@ mod tests {
     }
 
     #[test]
+    fn hidden_terminal_probe_measures_preserved_characters_in_an_empty_positioned_box() {
+        let mut e = load_rendered(
+            r#"<style>
+                #helper {position:absolute;top:0;width:0}
+                #probe {position:absolute;left:-9999em;top:0;display:inline-block;visibility:hidden}
+            </style>
+            <div id="helper">
+                <div style="white-space-collapse:preserve;text-wrap-mode:nowrap;font:16px monospace">
+                    <span id="probe"></span>
+                </div>
+            </div>
+            <script>
+                function measure(ch) {
+                    const probe = document.getElementById('probe');
+                    probe.textContent = ch.repeat(32);
+                    return probe.getBoundingClientRect().width / 32;
+                }
+                const width = measure('W');
+                const space = measure(' ');
+                document.body.dataset.width = width;
+                document.body.dataset.space = space;
+            </script>"#,
+            "browser_hidden_terminal_probe.html",
+            1280,
+            800,
+        );
+        let width: f32 = e
+            .console_eval("document.body.dataset.width")
+            .parse()
+            .unwrap();
+        let space: f32 = e
+            .console_eval("document.body.dataset.space")
+            .parse()
+            .unwrap();
+        assert!(width > 0. && space > 0., "{width} {space}");
+        assert!((width - space).abs() < 0.01, "{width} {space}");
+    }
+
+    #[test]
     fn flex_calendar_inner_text_separates_rows_without_trailing_newline() {
         let mut e = load_rendered(
             "<table style='display:flex'><tbody><tr><td>S</td><td>M</td></tr><tr><td>20</td><td>21</td></tr><tr><td>27</td><td>28</td></tr></tbody></table>",

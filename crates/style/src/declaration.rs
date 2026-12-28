@@ -1738,6 +1738,17 @@ pub(crate) fn apply_declaration(
         if matches!(prop, "white-space" | "white-space-collapse") && computed == "break-spaces" {
             style.white_space = WhiteSpace::BreakSpaces;
         }
+        if prop == "white-space-collapse" {
+            let nowrap = matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
+            style.white_space = match computed.as_str() {
+                "preserve" if nowrap => WhiteSpace::Pre,
+                "preserve" => WhiteSpace::PreWrap,
+                "collapse" if nowrap => WhiteSpace::Nowrap,
+                "collapse" => WhiteSpace::Normal,
+                "preserve-breaks" => WhiteSpace::PreLine,
+                _ => style.white_space,
+            };
+        }
         if prop == "text-wrap-mode" {
             style.white_space = match (style.white_space, computed.as_str()) {
                 (WhiteSpace::Normal, "nowrap") => WhiteSpace::Nowrap,

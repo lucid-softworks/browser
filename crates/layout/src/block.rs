@@ -1669,9 +1669,18 @@ fn layout_position_candidate(
     } else {
         let intrinsic = intrinsic_width(boxx, styles, measurer);
         let own_edges = padding.left + padding.right + border.left + border.right;
-        // Never wider than the containing block's available content width.
-        let avail = (cb.width - horizontal).max(0.0);
-        (intrinsic - own_edges).max(0.0).min(avail)
+        // Shrink-to-fit cannot shrink below min-content. For unwrapped
+        // text this is the full line, even in a zero-width positioning box.
+        let preferred = (intrinsic - own_edges).max(0.);
+        if matches!(
+            cs.white_space,
+            style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+        ) {
+            preferred
+        } else {
+            let available = cb.width - horizontal;
+            preferred.min(available.max(0.))
+        }
     };
     // Clamp to min/max-width against the containing block.
     let content_width = clamp_width(boxx, content_width, cb.width, styles);
