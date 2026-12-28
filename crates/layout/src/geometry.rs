@@ -489,6 +489,7 @@ impl HitRegions {
         let mut regions = Vec::new();
         let mut pending = vec![(root, None)];
         while let Some((b, clip)) = pending.pop() {
+            let clip = b.clip_rect().map(|r| clipped(r, clip)).or(clip);
             let mut add = |id, rect| {
                 let r = clipped(rect, clip);
                 if r.width > 0. && r.height > 0. {

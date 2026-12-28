@@ -680,7 +680,7 @@ pub(crate) fn tb_text(b: &LayoutBox) -> String {
 pub(crate) struct InlineWord {
     pub(crate) text: String,
     pub(crate) leads_space: bool,
-    ends_space: bool,
+    pub(crate) ends_space: bool,
     pub(crate) style: PaintStyle,
     /// The DOM node of the source text box this word came from. Carried for parity with
     /// `InlineItem::Word`; the intrinsic-sizing path that builds `InlineWord`s doesn't read it.

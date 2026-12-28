@@ -1250,6 +1250,7 @@ pub(crate) fn compute_element_style<'a>(
     let centered_table = el.tag == "table" && parent.text_align == TextAlign::LegacyCenter;
     // Start from inherited values; non-inherited properties get reset below.
     let mut style = ComputedStyle {
+        clip_rect: None,
         extra_properties: parent.extra_properties.clone(),
         position_tries: None,
         custom_props: empty_vars(),

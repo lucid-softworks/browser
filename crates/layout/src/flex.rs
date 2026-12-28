@@ -1335,6 +1335,10 @@ pub(crate) fn nth_line_baseline(
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         out: &mut Vec<(f32, f32)>,
     ) {
+        // Absolutely positioned descendants do not participate in line boxes.
+        if is_out_of_flow(b, styles) {
+            return;
+        }
         if matches!(
             style_of(b, styles).map(|cs| cs.display),
             Some(style::Display::TableCaption)

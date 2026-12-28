@@ -474,30 +474,17 @@ impl Engine {
                     meta.final_url.clone()
                 };
 
-                // Limit the extra DOM copy and layout to small, self-styled pages.
-                // Avoid flashing unstyled content before external stylesheets.
+                // Bound the extra snapshot for desktop previews. Use the sheets
+                // collected for font discovery so linked CSS is ready before paint.
                 let preview = preview.filter(|_| {
                     looks_html
                         && !is_image
                         && !is_xml
-                        && body_size <= 64 * 1024
+                        && body_size <= 512 * 1024
                         && (meta.final_url.starts_with("https://")
                             || meta.final_url.starts_with("http://"))
-                        && collect_style_sources(&final_doc, &base)
-                            .iter()
-                            .all(|source| {
-                                matches!(source, StyleSource::Inline(css, _)
-                                if !css.contains("@import") && !css.contains("@font-face"))
-                            })
                 });
-                if preview.is_some() {
-                    self.install_partial(final_doc.clone(), &meta.final_url);
-                    let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
-                    let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
-                    self.ensure_layout(dw, dh, 0.);
-                    self.update_bg_image_bitmaps();
-                }
-
+                let previewed = preview.is_some();
                 let mut console: Vec<String> = Vec::new();
                 // Resolve the favicon URL from the parsed document (pre-script `<link rel=icon>` /
                 // origin fallback) before `final_doc` is moved into the JS session; it's fetched +
@@ -517,10 +504,30 @@ impl Engine {
                     // Load @font-face web fonts before scripts so the seed layout measures text in
                     // the right font (the inline cascade below names the family; the face is loaded
                     // here from the page's stylesheets, including external ones like WPT's ahem.css).
-                    self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
-                    let initial_rects = if preview.is_some() {
+                    let initial_rects = if previewed {
+                        let sources = collect_style_sources(&final_doc, &base);
+                        let (styles, messages) = navigation_css.collect(sources, &base);
+                        console.extend(messages);
+                        self.load_web_fonts(&styles, &base, &final_doc);
+                        self.state = LoadState::Loaded {
+                            url: meta.final_url.clone(),
+                            doc: Some(final_doc.clone()),
+                            styles,
+                            console: Vec::new(),
+                            images: HashMap::new(),
+                            image_sources: None,
+                        };
+                        self.layout_cache = None;
+                        let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
+                        let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
+                        self.ensure_layout(dw, dh, 0.);
+                        // The early frame has no background images yet. Never reuse
+                        // per-node bitmaps from the previous document.
+                        self.bg_bitmaps.clear();
+                        self.canvas_bg = None;
                         self.layout_snapshot()
                     } else {
+                        self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
                         let inline_styles = collect_inline_stylesheets(&final_doc, &base);
                         let no_images: PageImages = HashMap::new();
                         compute_initial_rects(
@@ -567,10 +574,17 @@ impl Engine {
                 // images after that (script-inserted/mutated `src` are seen). Reuse CSS fetched for font discovery.
                 let mut styles = Vec::new();
                 if let Some(d) = &doc {
-                    let sources = navigation_css.layout_sources(d, &base);
-                    let (sheets, messages) = navigation_css.collect(sources, &base);
-                    styles = sheets;
-                    console.extend(messages);
+                    if previewed {
+                        if let LoadState::Loaded { styles: early, .. } = &mut self.state {
+                            styles = std::mem::take(early);
+                        }
+                        navigation_css.refresh(d, &base, &mut styles, &mut console);
+                    } else {
+                        let sources = navigation_css.layout_sources(d, &base);
+                        let (sheets, messages) = navigation_css.collect(sources, &base);
+                        styles = sheets;
+                        console.extend(messages);
+                    }
                 }
                 self.navigation_css = Some(navigation_css);
                 let mut images = HashMap::new();

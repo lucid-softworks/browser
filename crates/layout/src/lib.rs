@@ -879,6 +879,55 @@ mod tests {
     }
 
     #[test]
+    fn generated_icon_stays_inside_an_absolute_button() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let button = doc.append_element(parent, "button");
+        set_attr(&mut doc, button, "style", "position:absolute;top:5px;right:0;width:44px;height:32px;padding:6px 12px;box-sizing:border-box");
+        let mut styles = style::cascade(&doc, &[]);
+        let mut icon = pseudo_style("Q");
+        icon.display = style::Display::InlineBlock;
+        styles.get_mut(&button).unwrap().before = Some(Box::new(icon));
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let bounds = rect_of(&tree, button);
+        let glyph = collect_text_boxes(&tree)[0].dimensions.content;
+        assert!(
+            glyph.x >= bounds.x
+                && glyph.x + glyph.width <= bounds.x + bounds.width
+                && glyph.y >= bounds.y
+                && glyph.y + glyph.height <= bounds.y + bounds.height,
+            "{glyph:?} outside {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn shrink_to_fit_includes_space_before_nested_atomic_icon() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let label = doc.append_element(parent, "span");
+        set_attr(
+            &mut doc,
+            label,
+            "style",
+            "display:inline-block;font-size:10px",
+        );
+        doc.append_child(label, dom::NodeData::Text("Menu ".into()));
+        let wrapper = doc.append_element(label, "i");
+        let icon = doc.append_element(wrapper, "span");
+        set_attr(
+            &mut doc,
+            icon,
+            "style",
+            "display:inline-block;width:12px;height:6px",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let bounds = rect_of(&tree, label);
+        assert_eq!(bounds.width, 42.);
+        assert_eq!(rect_of(&tree, icon).x - bounds.x, 30.);
+    }
+
+    #[test]
     fn shrink_to_fit_counts_only_interior_spaces_between_atomic_inlines() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");

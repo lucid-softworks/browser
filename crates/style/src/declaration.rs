@@ -3383,6 +3383,38 @@ pub(crate) fn apply_declaration(
             }
             _ => {}
         },
+        "clip" => {
+            let value = val.trim().to_ascii_lowercase();
+            match value.as_str() {
+                "auto" | "initial" | "unset" => style.clip_rect = None,
+                "inherit" => style.clip_rect.clone_from(&parent.clip_rect),
+                _ => {
+                    if let Some(args) = value
+                        .strip_prefix("rect(")
+                        .and_then(|s| s.strip_suffix(')'))
+                    {
+                        let parts: Vec<_> = if args.contains(',') {
+                            args.split(',').map(str::trim).collect()
+                        } else {
+                            args.split_whitespace().collect()
+                        };
+                        if parts.len() == 4 {
+                            let mut edges = [None; 4];
+                            for (edge, part) in edges.iter_mut().zip(parts) {
+                                if part != "auto" {
+                                    let Some(length) = parse_length_fs(part, style.font_size)
+                                    else {
+                                        return;
+                                    };
+                                    *edge = Some(length);
+                                }
+                            }
+                            style.clip_rect = Some(Box::new(edges));
+                        }
+                    }
+                }
+            }
+        }
         "visibility" => match val.trim().to_ascii_lowercase().as_str() {
             "visible" | "initial" => style.visibility = Visibility::Visible,
             "inherit" | "unset" => style.visibility = parent.visibility,
