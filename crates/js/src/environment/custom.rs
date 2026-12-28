@@ -420,11 +420,15 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     )?;
     hidden(ctx, &g, "customElements", api)?;
     let doc = global(ctx, "document")?;
+    let proto = prototype(ctx, "Document")?;
     for (key, ns) in [("createElement", false), ("createElementNS", true)] {
         let f = ctx.new_native_fn(
             key,
             if ns { 2 } else { 1 },
-            Rc::new(move |ctx, _, args| {
+            Rc::new(move |ctx, obj, args| {
+                if let Some(native) = creation::receiver_method(ctx, &obj, key)? {
+                    return ctx.invoke(native, obj, args);
+                }
                 let el = creation::create(ctx, args, ns)?;
                 let options = arg(args, if ns { 2 } else { 1 });
                 if options.as_obj().is_some() {
@@ -442,7 +446,9 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
                 Ok(el)
             }),
         );
-        ctx.member_set(&doc, key, f)?;
+        ctx.set_realm_value_for_host(&g, key, f.clone());
+        reflect(ctx, "deleteProperty", &[doc.clone(), Value::str(key)])?;
+        hidden(ctx, &proto, key, f)?;
     }
     for key in ["__ceOnImport", "__ceOnInsert"] {
         let f = ctx.new_native_fn(

@@ -69,22 +69,13 @@ fn option(s: &str) -> Option<String> {
 pub(super) fn handles(name: &str, value: &str) -> bool {
     matches!(
         name,
-        "background-image"
-            | "border-image-source"
-            | "content"
-            | "cursor"
-            | "list-style-image"
-            | "mask-image"
+        "background-image" | "border-image-source" | "content" | "list-style-image" | "mask-image"
     ) && value.split_once('(').is_some_and(|(name, _)| {
         name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set")
     }) && split(value, |c| c == ',').len() == 1
 }
 
-pub(super) fn serialize(name: &str, value: &str) -> Option<String> {
-    if name == "cursor" {
-        // Cursor images require a fallback keyword.
-        return None;
-    }
+pub(super) fn serialize(_name: &str, value: &str) -> Option<String> {
     let (_, body) = value.strip_suffix(')')?.split_once('(')?;
     let options = split(body, |c| c == ',')
         .into_iter()

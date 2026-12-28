@@ -360,7 +360,8 @@ pub(super) fn before_remove(ctx: &mut Ctx, id: NodeId) {
 
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
-    let doc = ctx.member_get(&g, "document")?;
+    let ctor = ctx.member_get(&g, "Document")?;
+    let doc = ctx.member_get(&ctor, "prototype")?;
     let weak = ctx.member_get(&g, "WeakMap")?;
     let map = ctx.construct_value(weak, &[])?;
     for (key, method) in [("traversal.get", "get"), ("traversal.set", "set")] {
