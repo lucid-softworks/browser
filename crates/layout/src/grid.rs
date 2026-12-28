@@ -299,7 +299,13 @@ pub(crate) fn layout_grid(
     // Resolve single-column contributions before sharing space with other tracks.
     let mut minima = vec![0f32; num_cols];
     let mut maxima = vec![0f32; num_cols];
-    let stretch = matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
+    // Flexible tracks consume free space before alignment. First let an
+    // adjacent auto track grow from its minimum up to max-content, so
+    // breakable text is not forced down to the longest single word.
+    let flexible = col_tracks.iter().any(
+        |track| matches!(track, style::TrackSize::Fr(f) | style::TrackSize::MinFr(_, f) if *f > 0.),
+    );
+    let stretch = !flexible && matches!(cs.justify_content_css.as_str(), "normal" | "stretch");
     // Collect each item's contribution once, after placement has created
     // implicit tracks. An intrinsic minimum may exceed a fixed maximum.
     for p in placed
@@ -769,8 +775,7 @@ fn resolve_tracks(tracks: &[style::TrackSize], avail: f32, gap: f32, minima: &[f
         share = remaining / (caps.len() - i) as f32;
         remaining = (remaining - share.min(*limit)).max(0.);
     }
-    // Auto tracks take an equal share of remaining if no fr; if fr present, auto → 0 (min-content
-    // approximated as 0 for simplicity).
+    // Stretch any remaining auto tracks only after flexible sizing.
     let auto_each = if fr_total == 0.0 && auto_count > 0 {
         remaining / auto_count as f32
     } else {

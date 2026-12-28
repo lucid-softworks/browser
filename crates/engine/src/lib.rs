@@ -4551,6 +4551,36 @@ mod tests {
     }
 
     #[test]
+    fn auto_grid_column_keeps_metadata_on_its_two_forced_lines() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; font-family:monospace; font-size:12px; line-height:16px }
+                main { display:grid; width:240px; grid-template-columns:minmax(0,1fr) auto; gap:12px }
+                #description { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+                #meta { text-align:right }
+                #reference { width:max-content; display:inline-block }
+            </style>
+            <main><div id="description">A long description that should truncate before the metadata</div>
+            <div id="meta"><span>rust</span><br>★ 1234</div></main>
+            <span id="reference">★ 1234</span>"#,
+            "browser-grid-auto-metadata.html",
+            640,
+            480,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const bounds=id=>document.getElementById(id).getBoundingClientRect();
+            const left=bounds('description'), right=bounds('meta');
+            return [right.height,Math.abs(right.width-bounds('reference').width)<0.01,
+              Math.abs(left.right+12-right.left)<0.01,Math.round(right.right)].join();
+        })()"#
+            ),
+            "32,true,true,240"
+        );
+    }
+
+    #[test]
     fn capped_grid_columns_reserve_min_content_before_expanding() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
