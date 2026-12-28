@@ -61,7 +61,9 @@ struct DecodedImage {
 
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
 
-/// Maximum number of images fetched + decoded per page; the rest are skipped.
+/// Bound external requests separately from independent inline and embedded decodes.
+const MAX_EXTERNAL_IMAGES: usize = 256;
+const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_IMAGES: usize = 24;
 /// Maximum images fetched concurrently. Kept low so a page's image burst doesn't trip a CDN's
 /// per-client rate limit (e.g. Wikimedia 429s aggressive bursts).

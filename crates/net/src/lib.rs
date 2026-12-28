@@ -1255,6 +1255,15 @@ enum RequestKind {
     Navigation(Option<std::time::Instant>),
 }
 
+// A subresource with an unresolved host should not hold the whole page
+// open for another backoff interval. Keep the retry for user navigations.
+fn retry_transport(kind: RequestKind, error: ureq::ErrorKind, has_body: bool) -> bool {
+    match kind {
+        RequestKind::Navigation(_) => !has_body,
+        _ => !matches!(error, ureq::ErrorKind::Dns),
+    }
+}
+
 /// Read a small HTTP resource, stopping at the first byte over budget.
 /// Never cache a partial response or materialize an unbounded cache hit.
 pub fn fetch_bounded_http(url: &str, limit: usize) -> Option<Vec<u8>> {
@@ -1690,7 +1699,7 @@ fn request_streaming_inner(
             // Transport/connection error (reset, timeout, DNS): a single quick retry only, so a
             // stalled resource can't multiply an 8s timeout into a minute-long page-load freeze.
             Err(e) => {
-                if !(navigation && has_body) && attempt < 1 {
+                if attempt == 0 && retry_transport(kind, e.kind(), has_body) {
                     attempt += 1;
                     std::thread::sleep(backoff(attempt).min(remaining()));
                     continue;
@@ -2587,6 +2596,20 @@ mod tests {
             transport_category(ureq::ErrorKind::ConnectionFailed, Some(&plain)),
             "connection"
         );
+    }
+
+    #[test]
+    fn unresolved_subresources_skip_transport_backoff() {
+        use ureq::ErrorKind::{ConnectionFailed, Dns};
+        assert!(!retry_transport(RequestKind::Resource, Dns, false));
+        assert!(!retry_transport(RequestKind::Bounded(4096), Dns, false));
+        assert!(retry_transport(
+            RequestKind::Resource,
+            ConnectionFailed,
+            false
+        ));
+        assert!(retry_transport(RequestKind::Navigation(None), Dns, false));
+        assert!(!retry_transport(RequestKind::Navigation(None), Dns, true));
     }
 
     #[test]

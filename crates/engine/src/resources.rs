@@ -890,7 +890,7 @@ pub(crate) fn document_looks_like_html(doc: &dom::Document) -> bool {
 
 /// Walk the DOM in document order collecting `<img>` elements with a resolvable `src`, then
 /// fetch + decode each into a [`DecodedImage`] keyed by its DOM node. Caps the number fetched
-/// ([`MAX_IMAGES`]) and skips oversized decodes ([`MAX_IMAGE_PIXELS`]). Decode/fetch failures
+/// ([`MAX_IMAGES`] and [`MAX_EXTERNAL_IMAGES`]) and skips oversized decodes ([`MAX_IMAGE_PIXELS`]). Decode/fetch failures
 /// are skipped (with a console note) and never panic. `data:` URLs are decoded inline (base64
 /// or percent-encoded); SVG payloads decode but don't raster (`image` has no SVG support).
 pub(crate) fn collect_images(
@@ -1046,17 +1046,21 @@ pub(crate) fn prepare_images(
         if shared && selected.contains(url) {
             return true;
         }
-        if slots == MAX_IMAGES {
+        let (used, limit) = if shared {
+            (selected.len(), MAX_EXTERNAL_IMAGES)
+        } else {
+            (slots, MAX_IMAGES)
+        };
+        if used == limit {
             if sources.is_empty() {
-                console.push(format!(
-                    "[skipped image (limit {MAX_IMAGES} reached): {url}]"
-                ));
+                console.push(format!("[skipped image (limit {limit} reached): {url}]"));
             }
             return false;
         }
-        slots += 1;
         if shared {
             selected.insert(url.clone());
+        } else {
+            slots += 1;
         }
         true
     });
@@ -1108,6 +1112,40 @@ pub(crate) fn prepare_images(
     ImageBatch { targets, aliases }
 }
 
+// Limit retained raster data across refreshes. Temporary decoder allocations
+// and compressed responses are separate from this budget.
+struct ImageBudget(std::sync::Mutex<usize>);
+
+impl ImageBudget {
+    fn new(images: &PageImages) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let left = images
+            .values()
+            .filter(|image| seen.insert(std::sync::Arc::as_ptr(image)))
+            .fold(MAX_IMAGE_BYTES, |left, image| {
+                left.saturating_sub(Self::bytes(image))
+            });
+        Self(left.into())
+    }
+
+    fn bytes(image: &DecodedImage) -> usize {
+        image.rgba.len()
+            + image
+                .animation
+                .as_ref()
+                .map_or(0, gif::Playback::frame_bytes)
+    }
+
+    fn retain(&self, image: DecodedImage) -> Result<DecodedImage, String> {
+        let bytes = Self::bytes(&image);
+        let mut left = self.0.lock().unwrap();
+        *left = left
+            .checked_sub(bytes)
+            .ok_or_else(|| "decoded image budget exceeded".to_string())?;
+        Ok(image)
+    }
+}
+
 pub(crate) fn load_images(
     ImageBatch { targets, aliases }: ImageBatch,
     base: &str,
@@ -1146,36 +1184,28 @@ pub(crate) fn load_images(
         .partition(|(_, url, _)| url.starts_with("data:"));
 
     let mut results: Vec<(dom::NodeId, String, Result<DecodedImage, String>)> = Vec::new();
+    let budget = ImageBudget::new(images);
     for (node, url, is_object) in data_targets {
         let r = decode_data_url(&url)
             .ok_or_else(|| "malformed data: URL".to_string())
             .and_then(|b| {
                 decode_src(&b, "", &url, is_object, base).ok_or_else(|| "decode failed".to_string())
             });
-        results.push((node, url, r));
+        results.push((node, url, r.and_then(|image| budget.retain(image))));
     }
 
     if !net_targets.is_empty() {
-        // Cap concurrency so we don't fire a whole page's images at one origin at once — bursts trip
-        // CDN rate limits (e.g. Wikimedia returns 429). At most `MAX_CONCURRENT_IMAGE_FETCHES` are
-        // in flight; each worker drains its chunk sequentially.
-        let n_threads = net_targets.len().clamp(1, MAX_CONCURRENT_IMAGE_FETCHES);
-        let chunks: Vec<Vec<(dom::NodeId, String, bool)>> = {
-            let mut cs: Vec<Vec<_>> = (0..n_threads).map(|_| Vec::new()).collect();
-            for (i, t) in net_targets.into_iter().enumerate() {
-                cs[i % n_threads].push(t);
-            }
-            cs
-        };
+        // Share work so a slow response doesn't stall a whole chunk of thumbnails.
+        let n_threads = net_targets.len().min(MAX_CONCURRENT_IMAGE_FETCHES);
+        let queue = std::sync::Mutex::new(net_targets.into_iter());
         std::thread::scope(|s| {
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .map(|chunk| {
+            let handles: Vec<_> = (0..n_threads)
+                .map(|_| {
+                    let (queue, budget) = (&queue, &budget);
                     let observer = net::NetworkObserver::current();
                     s.spawn(move || {
                         let _scope = observer.enter();
-                        chunk
-                            .into_iter()
+                        std::iter::from_fn(|| queue.lock().unwrap().next())
                             .map(|(node, url, is_object)| {
                                 let r = net::fetch(&url).and_then(|resp| {
                                     decode_src(
@@ -1187,7 +1217,7 @@ pub(crate) fn load_images(
                                     )
                                     .ok_or_else(|| "decode failed".to_string())
                                 });
-                                (node, url, r)
+                                (node, url, r.and_then(|image| budget.retain(image)))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -1867,6 +1897,57 @@ pub(crate) fn draw_run(
         }
     });
     pen
+}
+
+#[cfg(test)]
+mod image_budget_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_admits_distinct_thumbnails_and_aliases_at_capacity() {
+        let mut html = String::from("<body>");
+        for i in 0..=MAX_EXTERNAL_IMAGES {
+            html.push_str(&format!("<img src='{i}.png'>"));
+        }
+        html.push_str("<img src='0.png'>");
+        let doc = html::parse(&html);
+        let mut log = Vec::new();
+        let batch = prepare_images(
+            &doc,
+            "https://example.org/",
+            &mut log,
+            &mut ImageSources::new(),
+            &mut PageImages::new(),
+        );
+        assert!(batch.targets.len() >= 200);
+        assert_eq!(batch.targets.len(), MAX_EXTERNAL_IMAGES);
+        assert_eq!(batch.aliases.len(), 1);
+        assert_eq!(batch.aliases[0].1, batch.targets[0].0);
+        assert_eq!(log.len(), 1);
+    }
+
+    #[test]
+    fn retained_aliases_count_once_and_failed_reservations_leave_room() {
+        let image = std::sync::Arc::new(DecodedImage {
+            rgba: vec![0; 4],
+            w: 1,
+            h: 1,
+            animation: None,
+        });
+        let images = PageImages::from([
+            (dom::NodeId(1), image.clone()),
+            (dom::NodeId(2), image.clone()),
+        ]);
+        let budget = ImageBudget::new(&images);
+        assert_eq!(budget.0.into_inner().unwrap(), MAX_IMAGE_BYTES - 4);
+        let budget = ImageBudget(4.into());
+        let mut large = (*image).clone();
+        large.rgba.resize(8, 0);
+        large.w = 2;
+        assert!(budget.retain(large).is_err());
+        assert!(budget.retain((*image).clone()).is_ok());
+        assert!(budget.retain((*image).clone()).is_err());
+    }
 }
 
 #[cfg(test)]
