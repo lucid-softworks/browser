@@ -2124,12 +2124,12 @@ pub(crate) fn compute_element_style<'a>(
     }
 
     // Keep the computed value intact. Only layout knows whether preceding siblings
-    // collapse through to the body's start. Author declarations opt out even when
+    // collapse through to the start of a body or table cell. Author declarations opt out even when
     // they specify the same value as the UA rule.
     if doc.quirks_mode
         && style.margin.top > 0.
         && doc.get(node_id).parent.is_some_and(
-            |id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "body"),
+            |id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if matches!(e.tag.as_str(), "body" | "td" | "th")),
         )
     {
         style.quirky_margin_top = !matches.iter().any(|m| {

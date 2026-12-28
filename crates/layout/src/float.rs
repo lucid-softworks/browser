@@ -25,9 +25,10 @@ pub(crate) struct FloatCtx {
     right_edge: f32,
     lefts: Vec<FloatRect>,
     rights: Vec<FloatRect>,
-    /// Bottom edges of outer floats in the same formatting context. These
-    /// affect clearance, but do not contribute to this block's auto height.
-    outer_clearance: Option<(f32, f32)>,
+    /// Prefix borrowed from ancestor blocks for line wrapping and clearance.
+    /// Only locally placed floats contribute to this block's auto height.
+    inherited_left: usize,
+    inherited_right: usize,
 }
 
 impl FloatCtx {
@@ -37,20 +38,21 @@ impl FloatCtx {
             right_edge,
             lefts: Vec::new(),
             rights: Vec::new(),
-            outer_clearance: None,
+            inherited_left: 0,
+            inherited_right: 0,
         }
     }
 
-    pub(crate) fn inherit_clearance(&mut self, outer: &Self) {
-        self.outer_clearance = Some((
-            outer.clear_to(style::Clear::Left, f32::NEG_INFINITY),
-            outer.clear_to(style::Clear::Right, f32::NEG_INFINITY),
-        ));
+    pub(crate) fn inherit_floats(&mut self, outer: &Self) {
+        self.lefts.extend_from_slice(&outer.lefts);
+        self.rights.extend_from_slice(&outer.rights);
+        self.inherited_left = self.lefts.len();
+        self.inherited_right = self.rights.len();
     }
 
     /// True if no floats have been placed (the common case — lets callers skip all float work).
     pub(crate) fn is_empty(&self) -> bool {
-        self.lefts.is_empty() && self.rights.is_empty() && self.outer_clearance.is_none()
+        self.lefts.is_empty() && self.rights.is_empty()
     }
 
     /// The available horizontal band `[left, right]` for content occupying the vertical range
@@ -91,14 +93,6 @@ impl FloatCtx {
         let mut y = min_y;
         let want_left = matches!(clear, style::Clear::Left | style::Clear::Both);
         let want_right = matches!(clear, style::Clear::Right | style::Clear::Both);
-        if let Some((left, right)) = self.outer_clearance {
-            if want_left {
-                y = y.max(left);
-            }
-            if want_right {
-                y = y.max(right);
-            }
-        }
         if want_left {
             for f in &self.lefts {
                 y = y.max(f.bottom);
@@ -165,9 +159,9 @@ impl FloatCtx {
     /// The lowest bottom edge of any placed float (or `fallback` when empty) — used so a container
     /// grows tall enough to contain its floats.
     pub(crate) fn max_bottom(&self, fallback: f32) -> f32 {
-        self.lefts
+        self.lefts[self.inherited_left..]
             .iter()
-            .chain(self.rights.iter())
+            .chain(self.rights[self.inherited_right..].iter())
             .map(|f| f.bottom)
             .fold(fallback, f32::max)
     }

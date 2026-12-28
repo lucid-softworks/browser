@@ -4843,9 +4843,28 @@ mod tests {
     // --- Form-widget rendering -----------------------------------------------------------------
 
     #[test]
+    fn quirks_cell_leading_list_margin_respects_authored_spacing() {
+        for (doctype, prefix, css, expected) in [
+            ("", "", "", "3"),
+            ("", "", "margin-top:16px", "19"),
+            ("", "<div style='height:10px'></div>", "", "29"),
+            ("<!doctype html>", "", "", "19"),
+        ] {
+            let html = format!("{doctype}<table><tr><td style='padding:3px'>{prefix}<ul style='{css}'><li style='line-height:20px'>News<br><span style='font-size:9px;line-height:10px'>Updated</span></li></ul></td></tr></table>");
+            let mut e = load_rendered(&html, "quirks-list-cell.html", 400, 200);
+            assert_eq!(e.console_eval("document.querySelector('ul').getBoundingClientRect().top-document.querySelector('td').getBoundingClientRect().top"), expected, "{html}");
+            assert_eq!(
+                e.console_eval("document.querySelector('li').offsetHeight"),
+                "40"
+            );
+        }
+    }
+
+    #[test]
     fn quirks_leading_margin_only_suppresses_body_child_ua_spacing() {
         for (markup, expected) in [
             ("<header><title>T</title></header><h1>First</h1>", "8"),
+            ("<body><b><font> </font></b><h1>First</h1>", "8"),
             ("<h1 style='margin-top:13px'>First</h1>", "21"),
             (
                 "<style>h1 { margin-block-start: 14px !important }</style><h1>First</h1>",
@@ -5382,11 +5401,31 @@ mod tests {
     }
 
     #[test]
+    fn nested_definition_list_text_avoids_a_wide_float() {
+        let mut e = load_rendered(
+            "<style>body{margin:0}menu{margin-top:0}</style><div style='float:left;width:100%;height:60px'></div><menu><dl><dt><a id='news'>News</a></dt></dl></menu>",
+            "float-before-definition-list.html", 400, 200);
+        assert_eq!(
+            e.console_eval("document.querySelector('dl').getBoundingClientRect().x"),
+            "40"
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.querySelector('dl')).marginTop"),
+            "0px"
+        );
+        assert_eq!(
+            e.console_eval("document.getElementById('news').getBoundingClientRect().top >= 60"),
+            "true"
+        );
+    }
+
+    #[test]
     fn legacy_center_passes_through_blocks_but_respects_author_alignment() {
         let mut e = load_rendered(
             r#"<style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0}</style>
             <center><p><table><tr><td><span id="label">Story</span></td></tr></table></p>
             <div style="text-align:left"><table id="left"><tr><td>Left</td></tr></table></div></center>
+            <div align="center"><table id="legacy"><tr><td>Centered</td></tr></table></div>
             <div style="text-align:center"><table id="ordinary"><tr><td>Normal</td></tr></table></div>"#,
             "wrapped_center_alignment.html",
             400,
@@ -5394,6 +5433,10 @@ mod tests {
         );
         assert_eq!(
             e.console_eval("document.getElementById('label').getBoundingClientRect().left"),
+            "100"
+        );
+        assert_eq!(
+            e.console_eval("document.getElementById('legacy').getBoundingClientRect().left"),
             "100"
         );
         for id in ["left", "ordinary"] {

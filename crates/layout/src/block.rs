@@ -653,6 +653,9 @@ fn layout_block_children_with_floats(
     let mut at_start = content_offset == 0.
         && boxx.dimensions.padding.top == 0.
         && boxx.dimensions.border.top == 0.;
+    // A table cell discards leading quirky margins even inside its padding.
+    // Keep this separate from whether margins collapse through the container.
+    let mut leading = at_start || display_of(boxx, styles) == style::Display::TableCell;
     let mut pending_margin = CollapsingMargin::default();
     let mut cursor_y = collapse_anchor;
     let mut sibling_y = cursor_y;
@@ -660,7 +663,7 @@ fn layout_block_children_with_floats(
     // float-free page, in which case every helper below is a cheap no-op and the flow is unchanged.
     let mut floats = FloatCtx::new(content.x, content.x + content.width);
     if let Some(outer) = outer {
-        floats.inherit_clearance(outer);
+        floats.inherit_floats(outer);
     }
     for child in &mut boxx.children {
         if is_out_of_flow(child, styles) {
@@ -706,7 +709,7 @@ fn layout_block_children_with_floats(
         if collapsible {
             // The child still applies its own margin during positioning. Omit
             // only its contribution to the leading collapsed margin.
-            if !at_start || !style_of(child, styles).is_some_and(|s| s.quirky_margin_top) {
+            if !leading || !style_of(child, styles).is_some_and(|s| s.quirky_margin_top) {
                 pending_margin.add(child_top_margin);
             }
             cursor_y = collapse_anchor + pending_margin.value() - child_top_margin;
@@ -814,6 +817,7 @@ fn layout_block_children_with_floats(
             pending_margin.add(child.dimensions.margin.bottom);
             cursor_y = collapse_anchor + pending_margin.value();
         } else if collapsible {
+            leading = false;
             at_start = false;
             // Use the normal-flow position, not the box's final y: relative/sticky positioning may
             // have visually shifted its geometry but must not move following siblings.
@@ -821,6 +825,9 @@ fn layout_block_children_with_floats(
             pending_margin.replace(child.dimensions.margin.bottom);
             cursor_y = collapse_anchor + pending_margin.value();
         } else {
+            // Whitespace in empty inline wrappers generates no line box.
+            leading &= matches!(child.content, BoxContent::Anonymous)
+                && child.dimensions.margin_box().height == 0.;
             at_start = false;
             collapse_anchor = cursor_y + child.dimensions.margin_box().height;
             pending_margin = CollapsingMargin::default();

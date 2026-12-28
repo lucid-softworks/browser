@@ -1394,7 +1394,12 @@ pub(crate) fn presentational_hints(
         "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             if let Some(a) = attr("align").map(|a| a.to_ascii_lowercase()) {
                 if matches!(a.as_str(), "left" | "center" | "right") {
-                    out.push(("text-align".into(), a));
+                    let value = if tag == "div" && a == "center" {
+                        "-webkit-center".to_owned()
+                    } else {
+                        a
+                    };
+                    out.push(("text-align".into(), value));
                 }
             }
         }

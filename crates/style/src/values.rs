@@ -488,7 +488,7 @@ pub struct ComputedStyle {
     pub max_height: Option<SizeConstraint>,
     /// Margin thicknesses (px). Not inherited. `auto` margins resolve to 0 here; see `margin_auto`.
     pub margin: Edges,
-    /// A UA top margin eligible for suppression at the start of a quirks body.
+    /// A UA top margin eligible for suppression at the start of a quirks body or cell.
     pub quirky_margin_top: bool,
     /// A default paragraph margin that can be discarded at a quirks cell's end.
     pub quirky_margin_bottom: bool,
