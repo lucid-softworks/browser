@@ -93,6 +93,7 @@ pub struct Snapshot {
     video: Option<engine::VideoLayer>,
     pub pip: Option<engine::PictureInPictureFrame>,
     pub url: String,
+    pub gateway: Option<engine::GatewayAddress>,
     pub title: String,
     pub loading: bool,
     pub error: Option<String>,
@@ -486,6 +487,7 @@ impl Tab {
         );
         // Ignore any not-yet-published old-document logs when publishing the loading snapshot.
         self.console_count = self.engine.console_lines().len();
+        self.snapshot.gateway = engine::GatewayAddress::from_input(&url);
         self.snapshot.url = url.clone();
         self.snapshot.loading = true;
         self.snapshot.error = None;
@@ -495,6 +497,11 @@ impl Tab {
         // if neither the UI nor the mailbox still holds the old pixels.
         let previous = self.snapshot.frame.clone();
         let status = self.engine.load_page(&url, |frame| {
+            // Wait for the committed origin before showing redirected content
+            // under a decentralized address.
+            if self.snapshot.gateway.is_some() {
+                return;
+            }
             Self::store_frame(frame, &mut self.snapshot);
             self.mailbox
                 .lock()
@@ -502,7 +509,14 @@ impl Tab {
                 .snapshot = Some(self.snapshot.clone());
             (self.repaint)();
         });
-        let final_url = self.engine.current_url().unwrap_or(&url).to_owned();
+        let destination = self.engine.current_url().unwrap_or(&url);
+        let final_url = self
+            .snapshot
+            .gateway
+            .as_ref()
+            .and_then(|g| g.display(destination))
+            .unwrap_or_else(|| destination.to_owned());
+        self.snapshot.gateway = engine::GatewayAddress::from_input(&final_url);
         if new_entry {
             self.history.push(final_url.clone());
         } else {
@@ -534,7 +548,20 @@ impl Tab {
                 }
                 return;
             }
-            if engine::Engine::is_fragment_navigation(&self.snapshot.url, &url) {
+            let current = self
+                .snapshot
+                .gateway
+                .as_ref()
+                .map_or(self.snapshot.url.as_str(), |g| g.target.as_str());
+            let fragment = engine::Engine::is_fragment_navigation(current, &url);
+            let url = self
+                .snapshot
+                .gateway
+                .as_ref()
+                .and_then(|g| g.display(&url))
+                .unwrap_or(url);
+            if fragment {
+                self.snapshot.gateway = engine::GatewayAddress::from_input(&url);
                 if replace {
                     self.history.replace(url.clone());
                 } else {
@@ -549,7 +576,10 @@ impl Tab {
     }
 
     fn traverse_history_url(&mut self, url: String) {
-        if self.engine.traverse_same_document_history(&url) {
+        let gateway = engine::GatewayAddress::from_input(&url);
+        let target = gateway.as_ref().map_or(url.as_str(), |g| g.target.as_str());
+        if self.engine.traverse_same_document_history(target) {
+            self.snapshot.gateway = gateway;
             self.snapshot.url = url;
             self.publish(true);
         } else {
@@ -1083,3 +1113,6 @@ mod tests {
         panic!("worker did not return {expected:?}");
     }
 }
+
+#[cfg(test)]
+mod gateway_tests;

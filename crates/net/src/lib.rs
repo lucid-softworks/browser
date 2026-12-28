@@ -126,6 +126,7 @@ fn collect_cookies(url: &str, include_http_only: bool) -> String {
     };
     guard.retain(|c| c.expires.is_none_or(|e| e > now));
 
+    let tenant = gateway::tenant(&host);
     let mut matches: Vec<&StoredCookie> = guard
         .iter()
         .filter(|c| {
@@ -135,7 +136,7 @@ fn collect_cookies(url: &str, include_http_only: bool) -> String {
             if c.secure && !secure_ctx {
                 return false;
             }
-            let dm = if c.host_only {
+            let dm = if c.host_only || tenant {
                 host == c.domain
             } else {
                 domain_match(&host, &c.domain)
@@ -273,7 +274,7 @@ fn store_cookie(url: &str, cookie_str: &str, from_http: bool) -> bool {
     // Resolve domain. A Domain attribute that does not domain-match the request host is rejected.
     let (domain, host_only) = match domain_attr {
         Some(d) => {
-            if !domain_match(&host, &d) {
+            if !domain_match(&host, &d) || (host != d && gateway::tenant(&host)) {
                 return false;
             }
             (d, false)
@@ -528,6 +529,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+mod gateway;
+pub use gateway::GatewayAddress;
 mod issuers;
 
 /// A single shared HTTP agent: it pools TCP/TLS connections and caches DNS per host, so many
@@ -538,6 +541,7 @@ fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let mut builder = ureq::AgentBuilder::new()
+            .resolver(gateway::socket_addresses)
             .timeout_connect(std::time::Duration::from_secs(10))
             .timeout_read(std::time::Duration::from_secs(15))
             .max_idle_connections_per_host(16);
@@ -561,6 +565,7 @@ fn agent_no_redirect() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let mut builder = ureq::AgentBuilder::new()
+            .resolver(gateway::socket_addresses)
             .timeout_connect(std::time::Duration::from_secs(10))
             .timeout_read(std::time::Duration::from_secs(15))
             .max_idle_connections_per_host(16)
@@ -707,6 +712,23 @@ pub struct ResponseMeta {
 pub struct Fixup {
     pub url: String,
     pub https_defaulted: bool,
+}
+
+/// Resolve decentralized addresses before ordinary URL fixup. Never retry a
+/// gateway over cleartext or send unresolved names to DNS.
+pub fn navigation_target(input: &str) -> Result<Fixup, RequestFailure> {
+    match gateway::resolve(input.trim()) {
+        Ok(Some(gateway)) => Ok(Fixup {
+            url: gateway.target,
+            https_defaulted: false,
+        }),
+        Ok(None) => Ok(fixup_url(input)),
+        Err(()) => Err(RequestFailure {
+            status: 0,
+            category: "gateway",
+            message: "Invalid decentralized address or missing gateway configuration".into(),
+        }),
+    }
 }
 
 /// Turn user-typed address-bar text into a URL, the way a browser's "URL fixup" does — shared by
