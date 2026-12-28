@@ -80,6 +80,12 @@ fn fire(ctx: &mut Ctx, obj: &Value, kind: &str) -> Js<()> {
     invoke(ctx, obj, "dispatchEvent", &[ev])?;
     Ok(())
 }
+// Media element tasks are independent of the page's setTimeout function.
+fn schedule_media(ctx: &mut Ctx, task: Value, bindings: &[Value]) -> Js<()> {
+    let callback = bind(ctx, task, bindings)?;
+    crate::timers::queue_media(ctx, callback)
+}
+
 fn queue(ctx: &mut Ctx, obj: &Value, kind: &'static str) -> Js<()> {
     let task = ctx.new_native_fn(
         "",
@@ -89,7 +95,7 @@ fn queue(ctx: &mut Ctx, obj: &Value, kind: &'static str) -> Js<()> {
             Ok(Undefined)
         }),
     );
-    schedule(ctx, task, std::slice::from_ref(obj))
+    schedule_media(ctx, task, std::slice::from_ref(obj))
 }
 pub(crate) fn url(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
     let Some(urls) = ctx.realm_value_for_host(&ctx.global_this(), "mse.urls") else {
@@ -175,7 +181,7 @@ pub(crate) fn attach(ctx: &mut Ctx, video: &Value, id: NodeId, src: &str) -> Js<
                 Ok(Undefined)
             }),
         );
-        schedule(ctx, task, &[video.clone(), Value::str(src)])?;
+        schedule_media(ctx, task, &[video.clone(), Value::str(src)])?;
     }
     if !is_video {
         return Ok(());
@@ -232,7 +238,7 @@ pub(crate) fn attach(ctx: &mut Ctx, video: &Value, id: NodeId, src: &str) -> Js<
             Ok(Undefined)
         }),
     );
-    schedule(ctx, task, &[source, video.clone()])
+    schedule_media(ctx, task, &[source, video.clone()])
 }
 
 fn source_method(ctx: &mut Ctx, source: Value, op: &str, args: &[Value]) -> Js {
@@ -510,7 +516,7 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
             Ok(Undefined)
         }),
     );
-    schedule(ctx, task, &[b, video])?;
+    schedule_media(ctx, task, &[b, video])?;
     Ok(Undefined)
 }
 

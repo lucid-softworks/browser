@@ -24,6 +24,7 @@ fn loop_time(ctx: &mut Ctx, queue: &RefCell<Clock>) -> f64 {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     HostTask,
+    Media,
     PostedMessage,
     Timeout,
     Interval,
@@ -45,6 +46,7 @@ struct Task {
 struct Clock {
     next_id: u64,
     last_posted: bool,
+    last_media: bool,
     tasks: Vec<Task>,
     free: Vec<usize>,
     virtual_ms: f64,
@@ -79,13 +81,23 @@ impl Clock {
         } else {
             now
         };
-        // Posted messages and timers are different task sources. Alternate
-        // when both have work, so a timer backlog cannot stall a scheduler
-        // using MessageChannel, or a reposting port starve ready timers.
+        // An append must not sit behind a page's entire timer backlog.
+        // Alternate ready media tasks with other sources, preserving the
+        // independent rotation between posted messages and timers.
         let priority = |task: &Task| {
-            phase == "task"
-                && task.when <= now
-                && (task.kind == Kind::PostedMessage) != self.last_posted
+            if phase != "task" || task.when > now {
+                0
+            } else if task.kind == Kind::Media {
+                if self.last_media {
+                    1
+                } else {
+                    4
+                }
+            } else if (task.kind == Kind::PostedMessage) != self.last_posted {
+                3
+            } else {
+                2
+            }
         };
         let (index, task) = self
             .tasks
@@ -119,7 +131,10 @@ impl Clock {
             self.virtual_ms = now.max(task.when);
         }
         if phase == "task" {
-            self.last_posted = task.kind == Kind::PostedMessage;
+            self.last_media = task.kind == Kind::Media;
+            if !self.last_media {
+                self.last_posted = task.kind == Kind::PostedMessage;
+            }
         }
         if task.kind == Kind::Interval {
             self.tasks[index].fired = true;
@@ -174,6 +189,10 @@ fn roots(ctx: &Ctx) -> Value {
 /// Queue a host task alongside timers, without exposing a cancellable timer.
 pub(super) fn queue_task(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
     schedule(ctx, Kind::HostTask, &[callback]).map(|_| ())
+}
+
+pub(super) fn queue_media(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
+    schedule(ctx, Kind::Media, &[callback]).map(|_| ())
 }
 
 pub(super) fn queue_message(ctx: &mut Ctx, callback: Value) -> Result<(), Value> {
@@ -236,7 +255,10 @@ fn clear(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
         let queue = clock(ctx);
         let mut q = queue.borrow_mut();
         if let Some(i) = q.tasks.iter().position(|task| {
-            !matches!(task.kind, Kind::HostTask | Kind::PostedMessage) && task.id as f64 == id
+            !matches!(
+                task.kind,
+                Kind::HostTask | Kind::Media | Kind::PostedMessage
+            ) && task.id as f64 == id
         }) {
             let task = q.tasks.swap_remove(i);
             q.free.push(task.slot);
@@ -458,6 +480,36 @@ mod tests {
         }
         let order: Vec<_> = (0..6).map(|_| clock.due("task", 10.).unwrap().id).collect();
         assert_eq!(order, [4, 1, 5, 2, 6, 3]);
+    }
+
+    #[test]
+    fn media_tasks_keep_fifo_order_and_cannot_starve_other_sources() {
+        let mut clock = Clock::default();
+        clock.enter_realtime(0.);
+        for (slot, kind) in [
+            Kind::Timeout,
+            Kind::Timeout,
+            Kind::PostedMessage,
+            Kind::Media,
+            Kind::Media,
+            Kind::Media,
+            Kind::Media,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            clock.tasks.push(Task {
+                id: slot as u64,
+                slot,
+                argc: 0,
+                kind,
+                delay: 0.,
+                when: slot as f64,
+                fired: false,
+            });
+        }
+        let order: Vec<_> = (0..7).map(|_| clock.due("task", 6.).unwrap().id).collect();
+        assert_eq!(order, [3, 2, 4, 0, 5, 1, 6]);
     }
 
     #[test]
