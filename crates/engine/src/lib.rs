@@ -7194,6 +7194,58 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the live SourceForge homepage and the default script budget"]
+    fn sourceforge_directory_navigation_survives_page_startup() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://sourceforge.net/"), 0);
+        const DIRECTORY: &str = "https://sourceforge.net/directory/";
+        // Console evaluation drains pending tasks. Hit-test the actual first
+        // painted frame before advancing the page, as the desktop host can.
+        for _ in 0..5 {
+            e.render();
+            assert!(!e.script_execution_stopped());
+            let mut boxes = vec![&e.layout_cache.as_ref().expect("rendered page").root];
+            while let Some(b) = boxes.pop() {
+                boxes.extend(b.children.iter());
+                let r = b.dimensions.content;
+                let x = r.x + r.width / 2.;
+                let y = r.y + r.height / 2. - e.scroll_y;
+                if r.width <= 0.
+                    || r.height <= 0.
+                    || !(0.0..1280.0).contains(&x)
+                    || !(0.0..800.0).contains(&y)
+                {
+                    continue;
+                }
+                // A dialog covering the link must not count as a hit. Never
+                // click anything except the directory itself.
+                if e.link_at(x, y).as_deref() == Some(DIRECTORY) {
+                    assert!(e.take_navigation_request().is_none());
+                    e.dispatch_click(x, y);
+                    assert_eq!(
+                        e.take_navigation_request().map(|n| n.0).as_deref(),
+                        Some(DIRECTORY)
+                    );
+                    let title = e.console_eval("document.title");
+                    assert!(!e.script_execution_stopped(), "{title}");
+                    assert!(title.contains("SourceForge"), "{title}");
+                    return;
+                }
+            }
+            e.tick();
+        }
+        let target = e.console_eval(
+            r#"Array.from(document.querySelectorAll('a[href="/directory/"]'), link => {
+            const r = link.getBoundingClientRect();
+            const top = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+            return top?.closest('.cmpboxBG') ? 'consent dialog' : top?.tagName;
+        }).join(',')"#,
+        );
+        panic!("No directly clickable directory link in the viewport. Hit targets: {target}");
+    }
+
+    #[test]
     fn email_anchor_keeps_the_page_location_and_is_not_fetchable() {
         let mut e = load_rendered(
             "<a href='mailto:hello@example.test?subject=Hi'>Email</a>",
