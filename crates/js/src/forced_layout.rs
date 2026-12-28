@@ -166,6 +166,92 @@ fn font_cache() -> &'static FontCache {
     FONTS.get_or_init(|| FontCache::new(FONT_CANDIDATES, FALLBACK_CANDIDATES))
 }
 
+fn measure(
+    state: &HostState,
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    vw: f64,
+    vh: f64,
+) -> layout::LayoutBox {
+    let intrinsics: HashMap<dom::NodeId, (f32, f32)> = state
+        .image_natural
+        .borrow()
+        .iter()
+        .map(|(&k, &v)| (dom::NodeId(k), v))
+        .collect();
+    // Read the active engine's font for each layout instead of retaining another engine's
+    // override in thread-local state. A supplied font bypasses system-primary discovery.
+    let measurer = Measurer {
+        primary: crate::host_context::font(),
+        fonts: font_cache(),
+    };
+    let page = crate::host_context::page_measurer();
+    layout::layout_document(
+        doc,
+        styles,
+        vw as f32,
+        vh as f32,
+        page.as_deref()
+            .map_or(&measurer as &dyn layout::TextMeasurer, |m| m),
+        &intrinsics,
+        None,
+    )
+}
+
+/// A hidden, fixed-size block prepended to the body can measure children
+/// independently of subsequent blocks. Run the normal layout algorithm on
+/// its branch, without publishing partial geometry as a document snapshot.
+pub(super) fn isolated_size(state: &HostState, id: dom::NodeId) -> Option<(f32, f32)> {
+    crate::sync_style_context(state);
+    if state.dom_version.get() == state.rects_dom_version.get() {
+        return None;
+    }
+    let doc = state.doc.borrow();
+    if doc.len() < 1024 {
+        return None;
+    }
+    let mut root = id;
+    let mut remaining = doc.len();
+    let body = loop {
+        remaining = remaining.checked_sub(1)?;
+        let parent = doc.get(root).parent?;
+        if matches!(&doc.get(parent).data,dom::NodeData::Element(e) if e.tag=="body") {
+            break parent;
+        }
+        root = parent;
+    };
+    if doc.get(body).children.first() != Some(&root)
+        || !matches!(&doc.get(root).data,dom::NodeData::Element(e) if e.attrs.get("style").is_some_and(|s|s.contains("visibility")))
+    {
+        return None;
+    }
+    let sheets = state.author_sheets(&doc);
+    let styles = style::cascade_branch(&doc, &sheets, root)?;
+    let cs = styles.get(&root)?;
+    if cs.visibility != style::Visibility::Hidden || cs.width.is_none() || cs.height.is_none() {
+        return None;
+    }
+    // In flex/grid/table layout later siblings can affect the probe's size.
+    for n in [root, body, doc.get(body).parent?] {
+        let style = styles.get(&n)?;
+        if style.display != style::Display::Block
+            || style.position != style::Position::Static
+            || style.float != style::Float::None
+            || style.transform.is_some()
+            || style.writing_mode != style::WritingMode::HorizontalTb
+        {
+            return None;
+        }
+    }
+    if styles.get(&id)?.display_none {
+        return Some((0., 0.));
+    }
+    let (vw, vh, _) = crate::device_metrics();
+    let tree = measure(state, &doc, &styles, vw, vh);
+    let rects = layout::client_rects(&tree, &doc, &styles, 1.);
+    rects.bounds.get(&id.0).map(|r| (r.width, r.height))
+}
+
 /// If the DOM has changed since the rects in `layout_rects` were computed, recompute the box tree
 /// from the live document and refresh `layout_rects` (+ document height). Cheap no-op when clean.
 pub(crate) fn ensure_layout_fresh(state: &HostState) {
@@ -177,30 +263,8 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
     if vw <= 0.0 || vh <= 0.0 {
         return;
     }
-    let intrinsics: HashMap<dom::NodeId, (f32, f32)> = state
-        .image_natural
-        .borrow()
-        .iter()
-        .map(|(&k, &v)| (dom::NodeId(k), v))
-        .collect();
     crate::style_query::with_cascade_map(state, |doc, styles| {
-        // Read the active engine's font for each layout instead of retaining another engine's
-        // override in thread-local state. A supplied font bypasses system-primary discovery.
-        let measurer = Measurer {
-            primary: crate::host_context::font(),
-            fonts: font_cache(),
-        };
-        let page = crate::host_context::page_measurer();
-        let mut root = layout::layout_document(
-            doc,
-            styles,
-            vw as f32,
-            vh as f32,
-            page.as_deref()
-                .map_or(&measurer as &dyn layout::TextMeasurer, |m| m),
-            &intrinsics,
-            None,
-        );
+        let mut root = measure(state, doc, styles, vw, vh);
         let scroll = state.viewport_scroll_y.get();
         if scroll != 0. {
             let paths = layout::viewport_fixed_paths(&root, styles);
@@ -240,6 +304,46 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
 mod tests {
     use super::*;
     use layout::TextMeasurer;
+
+    #[test]
+    fn isolated_offset_dimensions_match_full_layout_without_overwriting_geometry() {
+        use crate::*;
+        let mut engine = lumen::Engine::new();
+        let ctx = engine.ctx();
+        let doc = html::parse(&format!(
+            r#"<html><body><div style="visibility:hidden;width:0;height:0"><div id="box" style="width:10px;padding:2px;border:1px solid"></div><table><tr><td style="display:none">x</td></tr></table></div><footer style="height:40px">after</footer>{}</body></html>"#,
+            "<aside></aside>".repeat(1100)
+        ));
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        install_host_state(ctx, state.clone());
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let read = |ctx: &mut Ctx, src: &str| eval_source(ctx, src, "<test>").value.unwrap();
+        assert_eq!(
+            read(
+                ctx,
+                r#"const box=document.getElementById("box"),cell=document.querySelector("td");[box.offsetWidth,cell.offsetHeight].join()"#
+            ),
+            "16,0"
+        );
+        assert_ne!(state.rects_dom_version.get(), state.dom_version.get());
+        assert!(state.layout_rects.borrow().is_empty());
+        assert_eq!(
+            read(ctx, "box.style.boxSizing='border-box';box.offsetWidth"),
+            "10"
+        );
+        assert_ne!(state.rects_dom_version.get(), state.dom_version.get());
+        ensure_layout_fresh(&state);
+        assert_eq!(
+            read(ctx, "[box.offsetWidth,cell.offsetHeight].join()"),
+            "10,0"
+        );
+        assert_eq!(
+            read(ctx, "document.querySelector('footer').offsetHeight"),
+            "40"
+        );
+        read(ctx, "document.body.style.display='flex'; box.offsetWidth");
+        assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
+    }
 
     fn supplied_font() -> Arc<fontdue::Font> {
         static FONT: OnceLock<Arc<fontdue::Font>> = OnceLock::new();

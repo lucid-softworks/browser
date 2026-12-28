@@ -720,6 +720,14 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     let (width, height, _) = device_metrics();
                     return Ok(Value::Num(if field == "cw" { width } else { height }));
                 }
+                if matches!(field, "ow" | "oh") {
+                    let _host = environment::enter_host(ctx);
+                    if let Some((width, height)) = node_id(ctx, &id)
+                        .and_then(|n| crate::forced_layout::isolated_size(&host_state(ctx), n))
+                    {
+                        return Ok(Value::Num(if field == "ow" { width } else { height } as f64));
+                    }
+                }
                 let metrics = ctx.member_get(&global, "__elemMetrics")?;
                 let metrics = ctx.invoke(metrics, Value::Undefined, std::slice::from_ref(&id))?;
                 let value = if metrics.as_obj().is_some() {
