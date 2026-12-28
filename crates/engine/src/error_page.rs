@@ -27,6 +27,10 @@ fn message(status: u16, category: &str) -> (&'static str, &'static str) {
             "File unavailable",
             "Check that the file still exists and that you have permission to open it.",
         ),
+        (_, "gateway") => (
+            "Cannot open decentralized address",
+            "Check the address and configure an ENS or IPFS gateway before starting Browser.",
+        ),
         (_, "url") => (
             "Invalid address",
             "Check the address for missing or mistyped characters.",

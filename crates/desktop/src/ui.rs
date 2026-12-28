@@ -516,6 +516,9 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         }
         tx.live_only();
     });
+    let gateway_status = snapshot
+        .and_then(|s| s.gateway.as_ref())
+        .map(|g| format!("Via {} · Content not independently verified", g.provider));
     let status = state
         .status
         .as_deref()
@@ -524,7 +527,7 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         .unwrap_or(if snapshot.is_some_and(|s| s.loading) {
             "Loading…"
         } else {
-            "Ready"
+            gateway_status.as_deref().unwrap_or("Ready")
         });
     let mut content = row().w_full().min_h(0.0).grow(1.0).gap(10.0);
     if state.sidebar_open {

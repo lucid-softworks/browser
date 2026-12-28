@@ -378,7 +378,10 @@ impl Engine {
 
         // URL fixup (shared with every other shell via `net::fixup_url`): a schemeless address-bar
         // entry becomes `https://…`; authority-less schemes (`about:blank`, `data:…`) pass through.
-        let fixup = net::fixup_url(url);
+        let fixup = match net::navigation_target(url) {
+            Ok(fixup) => fixup,
+            Err(error) => return self.navigation_failed(url.to_owned(), error),
+        };
         let streaming = self.frame_cb.is_some();
 
         // Keep one byte buffer for partial frames, content sniffing and final decoding.
@@ -630,20 +633,22 @@ impl Engine {
                 }
                 0
             }
-            Err(e) => {
-                self.state = LoadState::Failed {
-                    url: target,
-                    error: e,
-                    retry: false,
-                    focused: false,
-                };
-                self.layout_cache = None;
-                if self.frame_cb.is_some() {
-                    self.emit_final_frame();
-                }
-                -1
-            }
+            Err(e) => self.navigation_failed(target, e),
         }
+    }
+
+    fn navigation_failed(&mut self, url: String, error: net::RequestFailure) -> i32 {
+        self.state = LoadState::Failed {
+            url,
+            error,
+            retry: false,
+            focused: false,
+        };
+        self.layout_cache = None;
+        if self.frame_cb.is_some() {
+            self.emit_final_frame();
+        }
+        -1
     }
 
     /// Install `doc` as a PARTIAL loaded state for progressive rendering: inline `<style>`-only

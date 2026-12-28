@@ -130,6 +130,31 @@ For a local build instead:
 Install the Xcode command-line tools (`xcode-select --install`) and Rust. The shared desktop
 app is a Rust executable and uses Rune's Metal presentation.
 
+## Experimental decentralized navigation
+
+Set either gateway before starting Browser. Both are disabled by default. For example,
+with a local IPFS subdomain gateway on port 8080, use
+
+```sh
+BROWSER_IPFS_GATEWAY=http://localhost:8080 cargo run --locked -p browser-desktop -- --url ipns://docs.ipfs.tech/
+```
+
+- `BROWSER_IPFS_GATEWAY` accepts a subdomain gateway origin such as `https://dweb.link`.
+  Enter `ipfs://<CID>/path` or `ipns://<key-or-DNSLink-name>/path` in the address bar.
+  IPFS supports CIDv0 and CIDv1. IPNS keys must be libp2p-key CIDs.
+- `BROWSER_ENS_GATEWAY` accepts a suffix origin such as `https://eth.limo`.
+  Entering `alice.eth/docs/` opens `https://alice.eth.limo/docs/`. The gateway resolves ENS.
+  Explicit HTTP and HTTPS URLs keep their ordinary meaning.
+
+Use HTTPS for remote gateways. Only `localhost` accepts HTTP. Names must use ASCII DNS
+labels. Gateway operators see the requests and control the returned content. Browser
+does not verify it independently. The gateway’s HTTP(S) URL is the document origin for scripts,
+cookies and storage. The address bar and history keep the decentralized address for
+same-origin links and redirects. A **Gateway** label identifies these pages, and the
+status bar names the provider. Cross-origin redirects show the actual destination.
+This experiment covers top-level navigation.
+Use relative or HTTP(S) URLs for embedded resources.
+
 ## Headless inspection
 
 The desktop crate enables Rune's `tooling` feature, including in release builds. Rune can
