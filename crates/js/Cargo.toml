@@ -7,11 +7,25 @@ license.workspace = true
 [features]
 # Compatibility flag for callers selecting the former experimental backend.
 default = ["backend-lumen"]
+experimental-webgl = []
 backend-lumen = []
 
 [dependencies]
+# WHATWG TextDecoder label and byte decoding, private to encoding.rs.
+encoding_rs = "0.8"
+unicode-segmentation = "1.13.3"
+re_mp4 = "0.6.0"
+quick-xml = "0.41"
+browser-identity = { path = "../identity" }
+# Blob image decoding and ICC transforms stay behind canvas::bitmap.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+moxcms = "0.8"
+# Preserve four ink channels for ICC-tagged CMYK JPEGs.
+zune-jpeg = "0.5"
 # Kept behind this crate's runtime and DOM boundary.
-lumen = { path = "../../vendor/lumen", features = ["embed"] }
+lumen = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.19", features = ["embed"] }
+lumen-host = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.19" }
+lumen-web = { git = "https://github.com/lucid-softworks/lumen", tag = "v0.1.19" }
 # The real DOM, so page scripts can read and mutate the live document tree.
 dom = { path = "../dom" }
 # The cascade + CSS parser, so `getComputedStyle` can compute real values in-Session (the JS runs
@@ -29,6 +43,17 @@ layout = { path = "../layout" }
 fontdue = "0.9"
 # OS cryptographic randomness on Windows, Linux, and macOS, behind our host primitive.
 getrandom = "0.4"
+# Preserve insertion order when saving and restoring Web Storage buckets.
+indexmap = { version = "2", features = ["serde"] }
+serde_json = "1"
+# Web Crypto algorithms stay behind the webcrypto module.
+aes = { version = "0.9", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["alloc", "zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+zeroize = "1"
 # HTML parsing, so the `innerHTML` setter can build real child nodes from markup.
 html = { path = "../html" }
 # The software canvas 2D rasterizer (a leaf crate, no internal deps), so OffscreenCanvas can

@@ -49,11 +49,32 @@ pub struct Rect {
 impl Framebuffer {
     /// Allocate a fully-opaque black framebuffer of the given size.
     pub fn new(width: u32, height: u32) -> Self {
+        Self::solid(width, height, Color::rgb(0, 0, 0))
+    }
+
+    /// Allocate directly in the canvas color, avoiding a redundant opaque-black pass.
+    pub fn solid(width: u32, height: u32, color: Color) -> Self {
+        Self::solid_reusing(width, height, color, Vec::new())
+    }
+
+    /// Recycle storage only after a shell has released the previous frame.
+    /// Every byte is overwritten, including when dimensions change.
+    pub fn solid_reusing(width: u32, height: u32, color: Color, mut pixels: Vec<u8>) -> Self {
         let stride = width * 4;
-        let mut pixels = vec![0u8; (stride * height) as usize];
-        // Opaque alpha so a CGImage built from this isn't fully transparent.
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px[3] = 255;
+        let size = stride as usize * height as usize;
+        let rgba = [color.r, color.g, color.b, color.a];
+        if pixels.capacity() < size {
+            pixels = if rgba == [color.r; 4] {
+                vec![color.r; size]
+            } else {
+                rgba.repeat(size / 4)
+            };
+        } else if rgba == [color.r; 4] {
+            pixels.clear();
+            pixels.resize(size, color.r);
+        } else {
+            pixels.resize(size, 0);
+            pixels.as_chunks_mut::<4>().0.fill(rgba);
         }
         Self {
             width,
@@ -121,7 +142,18 @@ impl Framebuffer {
     /// (coverage scaled by how far inside the circle the pixel center lies). A radius of 0 is a
     /// plain [`fill_rect`](Self::fill_rect).
     pub fn fill_round_rect(&mut self, rect: Rect, radius: f32, c: Color) {
-        if radius <= 0.0 {
+        self.paint_round_rect(rect, radius, c, None);
+    }
+
+    /// Paint a uniform border without filling the interior or squaring off corners.
+    pub fn stroke_round_rect(&mut self, rect: Rect, radius: f32, width: f32, c: Color) {
+        if width > 0.0 && c.a != 0 {
+            self.paint_round_rect(rect, radius, c, Some(width));
+        }
+    }
+
+    fn paint_round_rect(&mut self, rect: Rect, radius: f32, c: Color, stroke: Option<f32>) {
+        if radius <= 0.0 && stroke.is_none() {
             self.fill_rect(rect, c);
             return;
         }
@@ -129,7 +161,7 @@ impl Framebuffer {
             .min(rect.w as f32 / 2.0)
             .min(rect.h as f32 / 2.0)
             .max(0.0);
-        if r <= 0.0 {
+        if r <= 0.0 && stroke.is_none() {
             self.fill_rect(rect, c);
             return;
         }
@@ -166,7 +198,7 @@ impl Framebuffer {
                 } else {
                     None
                 };
-                let coverage = match (cx, cy) {
+                let mut coverage = match (cx, cy) {
                     (Some(cx), Some(cy)) => {
                         // In a corner: distance from the circle center, with 1px AA falloff.
                         let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
@@ -182,6 +214,17 @@ impl Framebuffer {
                     // Straight edges / interior: fully covered.
                     _ => 255,
                 };
+                if let Some(width) = stroke {
+                    let inset = width.max(r);
+                    let dx = (px - (rect.x as f32 + rect.w as f32 * 0.5)).abs()
+                        - (rect.w as f32 * 0.5 - inset);
+                    let dy = (py - (rect.y as f32 + rect.h as f32 * 0.5)).abs()
+                        - (rect.h as f32 * 0.5 - inset);
+                    let distance =
+                        dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - (r - width).max(0.);
+                    let inner = ((0.5 - distance).clamp(0., 1.) * 255.).round() as u8;
+                    coverage = coverage.saturating_sub(inner);
+                }
                 if coverage == 0 {
                     continue;
                 }
@@ -191,6 +234,64 @@ impl Framebuffer {
                     ..c
                 };
                 blend_over(&mut self.pixels[i..i + 4], cc);
+            }
+        }
+    }
+
+    /// Paint a shadow outside the original rounded border, including when the
+    /// element itself is transparent. Both rectangles are in device pixels.
+    pub fn fill_outer_shadow(
+        &mut self,
+        core: Rect,
+        core_radius: f32,
+        border: Rect,
+        radius: f32,
+        blur: f32,
+        color: Color,
+    ) {
+        if core.w <= 0 || core.h <= 0 || color.a == 0 {
+            return;
+        }
+        // Signed distance to the rounded edge, negative inside the box.
+        fn distance(rect: Rect, radius: f32, x: f32, y: f32) -> f32 {
+            let hw = rect.w as f32 * 0.5;
+            let hh = rect.h as f32 * 0.5;
+            let r = radius.max(0.).min(hw).min(hh);
+            let dx = (x - rect.x as f32 - hw).abs() - hw + r;
+            let dy = (y - rect.y as f32 - hh).abs() - hh + r;
+            if dx > 0. && dy > 0. {
+                (dx * dx + dy * dy).sqrt() - r
+            } else {
+                dx.max(dy) - r
+            }
+        }
+        let (x0, y0, x1, y1) = self.bounds();
+        let feather = blur.max(0.5);
+        let pad = feather.ceil() as i32;
+        let right = core.x.saturating_add(core.w).saturating_add(pad).min(x1);
+        let bottom = core.y.saturating_add(core.h).saturating_add(pad).min(y1);
+        for y in core.y.saturating_sub(pad).max(y0)..bottom {
+            let py = y as f32 + 0.5;
+            for x in core.x.saturating_sub(pad).max(x0)..right {
+                let px = x as f32 + 0.5;
+                let outside = (distance(border, radius, px, py) + 0.5).clamp(0., 1.);
+                if outside == 0. {
+                    continue;
+                }
+                let edge = distance(core, core_radius, px, py);
+                let coverage = if blur <= 0. {
+                    // Subtract the covered fraction so coincident edges leave no fringe.
+                    (outside - (edge + 0.5).clamp(0., 1.)).max(0.)
+                } else {
+                    // Approximate the blur with a smooth falloff across the shadow edge.
+                    let t = (0.5 - edge / (2. * feather)).clamp(0., 1.);
+                    outside * t * t * (3. - 2. * t)
+                };
+                let a = (color.a as f32 * coverage).round() as u8;
+                if a != 0 {
+                    let i = (y as u32 * self.stride) as usize + x as usize * 4;
+                    blend_over(&mut self.pixels[i..i + 4], Color { a, ..color });
+                }
             }
         }
     }
@@ -285,6 +386,24 @@ pub struct GlyphBitmap {
 /// Abstraction over whatever turns text into pixels. Today this is backed by a reused
 /// crate; the eventual all-Rust rewrite swaps the implementation, not the callers.
 pub trait GlyphRasterizer {
+    /// Horizontal adjustment before the second glyph of an unshaped pair.
+    fn kerning(&self, _left: char, _right: char, _px: f32) -> f32 {
+        0.
+    }
+
+    /// Shape a supported run and return its width. When painting, emit glyphs at
+    /// offsets from the run's left baseline. Measurement needs no bitmaps.
+    fn shape_run(
+        &self,
+        _text: &str,
+        _px: f32,
+        _weight: f32,
+        _spacing: f32,
+        _paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
+    ) -> Option<f32> {
+        None
+    }
+
     /// Rasterize a single character at `px` pixels. Returns `None` for glyphs with no
     /// outline (e.g. space) — callers should still advance the pen by `advance`.
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap>;
@@ -294,7 +413,43 @@ pub trait GlyphRasterizer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn solid_frame_matches_clear() {
+        for color in [
+            Color::rgb(255, 255, 255),
+            Color {
+                r: 12,
+                g: 42,
+                b: 35,
+                a: 80,
+            },
+        ] {
+            let mut expected = Framebuffer::new(13, 3);
+            expected.clear(color);
+            assert_eq!(Framebuffer::solid(13, 3, color).pixels, expected.pixels);
+            let old = vec![91; 1024];
+            let ptr = old.as_ptr();
+            let reused = Framebuffer::solid_reusing(13, 3, color, old);
+            assert_eq!(reused.pixels.as_ptr(), ptr);
+            assert_eq!(reused.pixels, expected.pixels);
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn coincident_rounded_shadow_leaves_no_fringe() {
+        let mut fb = Framebuffer::new(18, 18);
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            w: 16,
+            h: 16,
+        };
+        let before = fb.pixels.clone();
+        fb.fill_outer_shadow(rect, 5., rect, 5., 0., Color::WHITE);
+        assert_eq!(fb.pixels, before);
+    }
 
     #[test]
     fn fill_rect_is_clipped_and_opaque() {

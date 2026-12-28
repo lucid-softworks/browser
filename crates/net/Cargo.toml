@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+browser-identity = { path = "../identity" }
 ureq = "2"
 # Same rustls (0.23) / webpki-roots backend ureq uses, so adding the WPT test CA to the trust store
 # (gated behind `WPT_CA_FILE`, used only by wpt-runner) doesn't pull a second TLS stack. `ring` is

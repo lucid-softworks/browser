@@ -23,6 +23,11 @@ jobs:
   # Keep this job name (`conventional-commit`) identical to its former home in ci.yml so any
   # required-status-check / branch-protection rule referencing it keeps resolving.
   conventional-commit:
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: ubuntu-latest
     steps:
       - uses: amannn/action-semantic-pull-request@v6

@@ -1,18 +1,155 @@
 use crate::*;
+use std::sync::{mpsc, Arc, Mutex};
+
+type Preload = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+type Job = (String, mpsc::Sender<Option<String>>);
+
+/// A page shares a bounded worker pool across its module hints. Dropping the
+/// registry disconnects the workers and discards any unstarted requests.
+struct Preloads {
+    fetch: Preload,
+    active: Arc<()>,
+    queue: std::cell::OnceCell<mpsc::Sender<Job>>,
+    pending: RefCell<HashMap<String, mpsc::Receiver<Option<String>>>>,
+    recent: Cell<Option<std::time::Instant>>,
+}
+
+impl Preloads {
+    fn start(&self) -> mpsc::Sender<Job> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        // Keep unused hints from retaining a page full of large responses.
+        let remaining = Arc::new(Mutex::new(64usize * 1024 * 1024));
+        for _ in 0..8 {
+            let fetch = self.fetch.clone();
+            let active = Arc::downgrade(&self.active);
+            let remaining = remaining.clone();
+            let rx = rx.clone();
+            // A failed worker spawn simply leaves fewer consumers. If none
+            // start, sends fail and imports use the ordinary fetcher.
+            let _ = std::thread::Builder::new().spawn(move || loop {
+                let job = rx.lock().unwrap().recv();
+                let Ok((url, send)) = job else {
+                    break;
+                };
+                if active.strong_count() == 0 || *remaining.lock().unwrap() == 0 {
+                    break;
+                }
+                let source = fetch(&url).filter(|s| {
+                    let mut bytes = remaining.lock().unwrap();
+                    if *bytes < s.len() {
+                        return false;
+                    }
+                    *bytes -= s.len();
+                    true
+                });
+                let _ = send.send(source);
+            });
+        }
+        tx
+    }
+}
+
+pub(crate) fn loading_modules(ctx: &mut Ctx, idle_budget: std::time::Duration) -> bool {
+    ctx.realm_resource_for_host::<ModuleRegistry>(&ctx.global_this())
+        .and_then(|r| r.preloads.as_ref()?.recent.get())
+        .is_some_and(|at| at.elapsed() < idle_budget)
+}
+
+pub(crate) fn preload_inserted(ctx: &mut Ctx, doc: &dom::Document, id: dom::NodeId) {
+    if let Some(registry) = ctx.realm_resource_for_host::<ModuleRegistry>(&ctx.global_this()) {
+        registry.preload(doc, id);
+    }
+}
 
 /// Bound on distinct fetched modules, shared by static and dynamic imports.
 pub(crate) const MODULE_CAP: usize = 800;
 
+/// Prefetched source text and the page's resolver for imports discovered by Lumen.
+pub struct ModuleSources {
+    pub sources: HashMap<String, String>,
+    pub preload: Option<Preload>,
+    pub resolve_import: Option<ImportResolver>,
+}
+
+type ImportResolver = Box<dyn Fn(&str, &str) -> Option<String> + Send>;
+
+impl From<HashMap<String, String>> for ModuleSources {
+    fn from(sources: HashMap<String, String>) -> Self {
+        Self {
+            sources,
+            preload: None,
+            resolve_import: None,
+        }
+    }
+}
+
 /// URL source cache; Lumen owns parsing, module identities, linking and evaluation.
 pub(crate) struct ModuleRegistry {
     sources: RefCell<HashMap<String, String>>,
+    resolve_import: Option<ImportResolver>,
     fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     base_url: String,
+    origin: String,
+    preloads: Option<Preloads>,
 }
 
 impl ModuleRegistry {
     fn resolve_specifier(specifier: &str, base: &str) -> String {
         wurl::resolve(specifier, base).unwrap_or_else(|| specifier.to_string())
+    }
+
+    fn preload(&self, doc: &dom::Document, id: dom::NodeId) {
+        let Some(p) = &self.preloads else { return };
+        let dom::NodeData::Element(el) = &doc.get(id).data else {
+            return;
+        };
+        if el.tag != "link"
+            || !el.attrs.get("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case("modulepreload"))
+            })
+            || el.attrs.contains_key("integrity")
+            || el
+                .attrs
+                .get("as")
+                .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("script"))
+        {
+            return;
+        }
+        let Some(url) = el
+            .attrs
+            .get("href")
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|href| wurl::resolve(href, &self.base_url))
+        else {
+            return;
+        };
+        let mut pending = p.pending.borrow_mut();
+        if pending.len() + self.sources.borrow().len() >= MODULE_CAP
+            || pending.contains_key(&url)
+            || self.sources.borrow().contains_key(&url)
+            || !url.starts_with("https://") && !url.starts_with("http://")
+            || !wurl::Url::parse(&url).is_ok_and(|u| u.origin() == self.origin)
+        {
+            return;
+        }
+        let mut root = id;
+        while let Some(parent) = doc.get(root).parent {
+            root = parent;
+        }
+        if root != doc.root() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if p.queue
+            .get_or_init(|| p.start())
+            .send((url.clone(), tx))
+            .is_ok()
+        {
+            pending.insert(url, rx);
+            p.recent.set(Some(std::time::Instant::now()));
+        }
     }
 
     fn source_for(&self, url: &str) -> Option<String> {
@@ -22,67 +159,81 @@ impl ModuleRegistry {
         if self.sources.borrow().len() >= MODULE_CAP {
             return None;
         }
-        let source = (self.fetcher)(url)?.0;
+        let prefetched = self.preloads.as_ref().and_then(|p| {
+            let rx = p.pending.borrow_mut().remove(url)?;
+            // A speculative queue must not indefinitely delay a demanded import.
+            let source = rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .ok()
+                .flatten();
+            p.recent.set(Some(std::time::Instant::now()));
+            source
+        });
+        let source = prefetched.or_else(|| (self.fetcher)(url).map(|r| r.0))?;
         self.sources
             .borrow_mut()
             .insert(url.to_string(), source.clone());
         Some(source)
     }
 
-    fn load(
-        &self,
-        specifier: &str,
-        referrer: &str,
-        attr: Option<&str>,
-    ) -> Option<(String, String)> {
+    fn load(&self, specifier: &str, referrer: &str) -> Option<(String, String)> {
         let base = if referrer.is_empty() {
             &self.base_url
         } else {
             referrer
         };
-        let key = Self::resolve_specifier(specifier, base);
-        self.source_for(&key).map(|source| {
-            let source = if attr.is_none() {
-                prepare_module_source(&source)
-            } else {
-                source
-            };
-            (key, source)
-        })
+        let key = match &self.resolve_import {
+            Some(resolve) => resolve(specifier, base)?,
+            None => Self::resolve_specifier(specifier, base),
+        };
+        self.source_for(&key).map(|source| (key, source))
     }
 }
 
-/// Lumen supplies import.meta.url; the browser also supplies the URL resolver required by HTML.
-/// Build the resolver in the global environment and capture the module URL explicitly: author
-/// bindings named `globalThis`, `URL`, or `Function` must not shadow the resolver's intrinsics.
-pub(crate) fn prepare_module_source(source: &str) -> String {
-    const PRELUDE: &str =
-        "import.meta.resolve = (function(){}).constructor('base', 'return function(specifier) { return new globalThis.URL(specifier, base).href; };')(import.meta.url);\n";
-    if source.starts_with("#!") {
-        let split = source.find('\n').unwrap_or(source.len());
-        format!("{}\n{PRELUDE}{}", &source[..split], &source[split..])
-    } else {
-        format!("{PRELUDE}{source}")
-    }
+/// Lumen captures the original module URL for each native resolver. Use the
+/// same conversions as new URL(specifier, base) without consulting page globals.
+pub(crate) fn resolve_meta(ctx: &mut Ctx, base: &str, args: &[Value]) -> Result<Value, Value> {
+    let input = args.first().cloned().unwrap_or(Value::Undefined);
+    let url = url::parse(ctx, &[input, Value::str(base)], false)?
+        .ok_or_else(|| ctx.make_error("TypeError", "Invalid URL"))?;
+    Ok(js_str(ctx, &url.href()))
 }
 
 /// Install one loader for static dependencies and later dynamic imports.
 pub(crate) fn install_module_loader(
     engine: &mut Engine,
-    sources: HashMap<String, String>,
+    modules: ModuleSources,
     fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     base_url: &str,
+    page_url: &str,
+    doc: &dom::Document,
 ) -> Rc<ModuleRegistry> {
     let registry = Rc::new(ModuleRegistry {
-        sources: RefCell::new(sources),
+        origin: wurl::Url::parse(page_url)
+            .map(|u| u.origin())
+            .unwrap_or_default(),
+        preloads: modules.preload.map(|fetch| Preloads {
+            fetch,
+            active: Default::default(),
+            queue: Default::default(),
+            pending: Default::default(),
+            recent: Default::default(),
+        }),
+        sources: RefCell::new(modules.sources),
+        resolve_import: modules.resolve_import,
         fetcher,
         base_url: base_url.to_string(),
     });
+    let mut links = Vec::new();
+    collect_by_tag(doc, doc.root(), "link", &mut links);
+    for id in links {
+        registry.preload(doc, id);
+    }
+    let ctx = engine.ctx();
+    ctx.set_realm_resource_for_host(&ctx.global_this(), registry.clone());
     let loader = registry.clone();
     engine.set_import_base(base_url);
-    engine.set_module_loader_attrs(move |specifier, referrer, attr| {
-        loader.load(specifier, referrer, attr)
-    });
+    engine.set_module_loader(move |specifier, referrer| loader.load(specifier, referrer));
     registry
 }
 
@@ -98,11 +249,9 @@ pub(crate) fn run_one_entry(
         None => Some(format!("entry module not found: {entry}")),
         Some(source) => {
             let loader = registry.clone();
-            match engine.eval_module_attrs(
-                &prepare_module_source(&source),
-                entry,
-                move |specifier, referrer, attr| loader.load(specifier, referrer, attr),
-            ) {
+            match engine.eval_module(&source, entry, move |specifier, referrer| {
+                loader.load(specifier, referrer)
+            }) {
                 Ok(lumen::Completion::Value(_)) => None,
                 Ok(lumen::Completion::Throw { name, message }) => Some(if name.is_empty() {
                     message
@@ -129,9 +278,9 @@ pub fn run_modules(
     doc: dom::Document,
     url: &str,
     entries: Vec<String>,
-    modules: HashMap<String, String>,
+    modules: impl Into<ModuleSources>,
     fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
-    request_fetcher: Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync>,
+    request_fetcher: crate::RequestFetcher,
     cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
     cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
 ) -> (dom::Document, Vec<EvalOutput>) {
@@ -143,34 +292,13 @@ pub fn run_modules(
         url,
         fetcher,
         request_fetcher,
-        Arc::new(|_, _, _| Err("no WebSocket connector".to_string())),
+        Arc::new(|_, _, _, _| Err("no WebSocket connector".to_string())),
         cookie_getter,
         cookie_setter,
         None,
     );
     drop(session);
     (snapshot, outputs)
-}
-
-/// Escape a string for embedding inside a double-quoted JS string literal.
-pub(crate) fn js_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

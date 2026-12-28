@@ -1,0 +1,54 @@
+# git-cliff configuration, used by release-plz to generate CHANGELOGs from Conventional Commits.
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+"""
+body = """
+{% if version %}\
+    {% if previous.version %}\
+        ## [{{ version | trim_start_matches(pat="v") }}](https://github.com/lucid-softworks/browser/compare/v{{ previous.version | trim_start_matches(pat="v") }}...v{{ version | trim_start_matches(pat="v") }}) - {{ timestamp | date(format="%Y-%m-%d") }}
+    {% else %}\
+        ## [{{ version | trim_start_matches(pat="v") }}](https://github.com/lucid-softworks/browser/releases/tag/v{{ version | trim_start_matches(pat="v") }}) - {{ timestamp | date(format="%Y-%m-%d") }}
+    {% endif %}\
+{% else %}\
+    ## [Unreleased]
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+    ### {{ group | upper_first }}
+    {% for commit in commits %}
+        - {% if commit.scope %}*({{ commit.scope }})* {% endif %}{{ commit.message }}\
+    {% endfor %}
+{% endfor %}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+# Only stable version tags delimit changelog sections.
+tag_pattern = "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+protect_breaking_commits = true
+filter_commits = false
+topo_order = false
+sort_commits = "newest"
+# Keep the release bump itself out of the notes. Breaking changes take priority.
+commit_parsers = [
+  { field = "breaking", pattern = "true", group = "Breaking changes" },
+  { message = "^feat", group = "Added" },
+  { message = "^fix", group = "Fixed" },
+  { message = "^perf", group = "Performance" },
+  { message = "^refactor", group = "Changed" },
+  { message = "^(docs|example)", group = "Documentation" },
+  { message = "^revert", group = "Reverted" },
+  { message = '^chore(\([^)]+\))?: release v[0-9]+\.[0-9]+\.[0-9]+', skip = true },
+  { message = "^(build|ci)", group = "Build & CI" },
+  { message = "^(chore|style)", group = "Maintenance" },
+  { message = "^(bench|test)", group = "Testing" },
+  { message = ".*", group = "Changed" },
+]

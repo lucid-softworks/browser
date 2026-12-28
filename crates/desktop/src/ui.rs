@@ -10,20 +10,44 @@ use rune::{
 
 use crate::worker::{Command, Event, Snapshot, Worker};
 
+mod chrome;
+mod network;
+mod pip;
+
 struct Tab {
     id: u64,
+    starts_here: bool,
+    search: TextEdit,
     worker: Option<Worker>,
     snapshot: Snapshot,
     pixels: Pixels,
+    pip: Option<pip::Presentation>,
     last_frame: u64,
+    network: network::Panel,
     console: Vec<String>,
     console_input: TextEdit,
     console_document_id: u64,
 }
 
 impl Tab {
+    // Only the first history entry of a shell-created tab hosts the start page.
+    fn is_start(&self, snapshot: &Snapshot) -> bool {
+        self.starts_here
+            && !snapshot.can_back
+            && matches!(snapshot.url.as_str(), "" | "about:blank")
+    }
+
+    fn display_url<'a>(&self, snapshot: &'a Snapshot) -> &'a str {
+        if self.is_start(snapshot) {
+            ""
+        } else {
+            &snapshot.url
+        }
+    }
+
     fn begin_console_document(&mut self, document_id: u64) {
         if document_id > self.console_document_id {
+            self.network.clear();
             self.console.clear();
             self.console_document_id = document_id;
         }
@@ -45,7 +69,9 @@ pub struct Browser {
     active: usize,
     next_id: u64,
     address: TextEdit,
+    sidebar_open: bool,
     console_open: bool,
+    show_network: bool,
     select: Option<engine::SelectHit>,
     waker: Option<Waker>,
     viewport: (u32, u32),
@@ -63,7 +89,9 @@ impl Browser {
             active: 0,
             next_id: 1,
             address: TextEdit::new(&url),
+            sidebar_open: true,
             console_open: false,
+            show_network: false,
             select: None,
             waker: None,
             viewport: (1100, 680),
@@ -85,32 +113,50 @@ impl Browser {
             }
         }
     }
+    fn reveal_tab(&self, tx: &mut Tx) {
+        if let Some(tab) = self.tab().filter(|_| self.sidebar_open) {
+            tx.scroll_into_view(format!("tab-{}", tab.id));
+        }
+    }
+    fn new_tab(&mut self, tx: &mut Tx) {
+        self.add_tab(String::new());
+        self.focus_address(tx);
+        self.reveal_tab(tx);
+    }
     fn add_tab(&mut self, url: String) {
-        let worker = self
-            .waker
-            .clone()
-            .and_then(|wake| match Worker::spawn(wake) {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    self.status = Some(format!("Could not open tab: {error}"));
-                    None
-                }
-            });
+        let worker =
+            self.waker
+                .clone()
+                .and_then(|wake| match Worker::spawn(wake, !rune::is_headless()) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        self.status = Some(format!("Could not open tab: {error}"));
+                        None
+                    }
+                });
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.push(Tab {
             id,
+            starts_here: url.is_empty(),
+            search: TextEdit::default(),
             worker,
             snapshot: Snapshot::default(),
             pixels: Pixels::default(),
+            pip: None,
             last_frame: 0,
+            network: Default::default(),
             console: Vec::new(),
             console_input: TextEdit::default(),
             console_document_id: 0,
         });
         self.activate(self.tabs.len() - 1);
         self.configure_active();
-        self.send(Command::Navigate(url.clone()));
+        self.send(Command::Navigate(if url.is_empty() {
+            "about:blank".into()
+        } else {
+            url.clone()
+        }));
         self.address.replace_text(url);
     }
     fn activate(&mut self, index: usize) {
@@ -122,7 +168,8 @@ impl Browser {
             }
         }
         if let Some(tab) = self.tab() {
-            self.address.replace_text(tab.snapshot.url.clone());
+            self.address
+                .replace_text(tab.display_url(&tab.snapshot).to_owned());
         }
         self.configure_active();
     }
@@ -130,7 +177,7 @@ impl Browser {
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
             self.tabs.remove(index);
             if self.tabs.is_empty() {
-                self.add_tab("about:blank".into());
+                self.add_tab(String::new());
             } else {
                 let active = if index < self.active {
                     self.active - 1
@@ -147,12 +194,15 @@ impl Browser {
             width: self.viewport.0,
             height: self.viewport.1,
             scale,
+            dark,
         });
-        self.send(Command::Appearance(dark));
         self.applied_environment = (scale, dark);
     }
     fn navigate(&mut self, tx: &mut Tx) {
         let url = self.address.text.trim().to_string();
+        self.open(url, tx);
+    }
+    fn open(&mut self, url: String, tx: &mut Tx) {
         if !url.is_empty() {
             self.select = None;
             self.status = None;
@@ -173,7 +223,7 @@ fn init() -> Browser {
         .windows(2)
         .find(|a| a[0] == "--url")
         .map(|a| a[1].clone())
-        .unwrap_or_else(|| "about:blank".into());
+        .unwrap_or_default();
     Browser::new(url, args.iter().any(|a| a == "--wait-for-page"))
 }
 
@@ -215,21 +265,33 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
                 }
             }
             if index == state.active {
-                if snapshot.url != tab.snapshot.url && !state.address.focused {
-                    state.address.replace_text(&snapshot.url);
+                if tab.display_url(&snapshot) != tab.display_url(&tab.snapshot)
+                    && !state.address.focused
+                {
+                    state.address.replace_text(tab.display_url(&snapshot));
                 }
                 tx.set_title(if snapshot.title.is_empty() {
-                    "Browser".into()
+                    browser_identity::NAME.into()
                 } else {
-                    format!("{} — Browser", snapshot.title)
+                    format!("{} — {}", snapshot.title, browser_identity::NAME)
                 });
             }
             tab.snapshot = snapshot;
             changed = true;
         }
+        pip::sync(tab, state.waker.as_ref());
+        changed |= tab.network.drain(&tab.snapshot);
         for event in events {
             match event {
+                Event::LeavePage if index == state.active && tx.focused() == Some("page") => {
+                    tx.focus("address", true);
+                }
                 Event::Clipboard(value) => tx.copy(value),
+                Event::OpenMail(url) if index == state.active => {
+                    if let Err(error) = tx.open_url(&url) {
+                        tab.record_console(tab.snapshot.document_id, error.to_string());
+                    }
+                }
                 Event::Select(hit) if index == state.active => state.select = Some(hit),
                 Event::Console { document_id, line } => tab.record_console(document_id, line),
                 _ => {}
@@ -274,134 +336,16 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
     let dark = env.system_dark;
     let theme = tok::theme(dark);
     let snapshot = state.tab().map(|tab| &tab.snapshot);
-    let mut tabs = row()
-        .key("tabs")
-        .w_full()
-        .h(38.0)
-        .gap(4.0)
-        .px(8.0)
-        .center_y()
-        .fill(theme.bg);
-    for (index, tab) in state.tabs.iter().enumerate() {
-        let id = tab.id;
-        let title = if tab.snapshot.title.is_empty() {
-            "New tab"
-        } else {
-            &tab.snapshot.title
-        };
-        tabs = tabs.child(
-            row()
-                .key(format!("tab-{id}"))
-                .h(30.0)
-                .w(180.0)
-                .min_w(70.0)
-                .radius(6.0)
-                .gap(4.0)
-                .px(6.0)
-                .center_y()
-                .fill(if index == state.active {
-                    theme.card
-                } else {
-                    theme.bg
-                })
-                .child(
-                    text(title)
-                        .key(format!("activate-{id}"))
-                        .font(type_::LABEL)
-                        .color(theme.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .role("tab")
-                        .label(title)
-                        .focusable(true)
-                        .on_press(move |s: &mut Browser| {
-                            if let Some(i) = s.tabs.iter().position(|t| t.id == id) {
-                                s.activate(i);
-                            }
-                        }),
-                )
-                .child(button(
-                    format!("close-{id}"),
-                    "×",
-                    true,
-                    dark,
-                    move |s, _| s.close_tab(id),
-                )),
-        );
-    }
-    tabs = tabs.child(button("new-tab", "+", true, dark, |s, tx| {
-        s.add_tab("about:blank".into());
-        s.focus_address(tx);
-    }));
-    let address = text_input(&state.address, type_::BODY)
-        .key("address")
-        .role("textbox")
-        .label("Address")
-        .single_line()
-        .placeholder("Enter a URL", theme.text_secondary)
-        .h(34.0)
-        .grow(1.0)
-        .min_w(80.0)
-        .px(10.0)
-        .radius(6.0)
-        .fill(theme.bg)
-        .color(theme.text)
-        .on_edit(|s: &mut Browser| &mut s.address)
-        .on_input_key(shortcuts)
-        .on_submit(|s: &mut Browser, tx| s.navigate(tx));
-    let toolbar = row()
-        .key("navigation")
-        .w_full()
-        .h(48.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .fill(theme.card)
-        .child(button(
-            "back",
-            "Back",
-            snapshot.is_some_and(|s| s.can_back),
-            dark,
-            |s, _| s.send(Command::Back),
-        ))
-        .child(button(
-            "forward",
-            "Forward",
-            snapshot.is_some_and(|s| s.can_forward),
-            dark,
-            |s, _| s.send(Command::Forward),
-        ))
-        .child(button("reload", "Reload", true, dark, |s, _| {
-            s.send(Command::Reload)
-        }))
-        .child(address)
-        .child(button("go", "Go", true, dark, |s, tx| s.navigate(tx)))
-        .child(button("console-toggle", "Console", true, dark, |s, _| {
-            s.console_open = !s.console_open
-        }));
+    let chrome = chrome::Chrome::new(dark);
     let mut page = el()
         .key("page")
         .role("document")
         .label("Web page")
         .focusable(true)
-        .w_full()
-        .grow(1.0)
         .min_h(1.0)
         .fill(rune::Color::WHITE)
-        .clip_rounded(0.0)
+        .clip_rounded(11.0)
         .ime_cursor()
-        .on_layout_tx(move |s: &mut Browser, rect, tx| {
-            let size = (
-                rect[2].round().max(1.0) as u32,
-                rect[3].round().max(1.0) as u32,
-            );
-            if size != s.viewport || s.environment.get() != s.applied_environment {
-                s.viewport = size;
-                s.configure_active();
-            }
-            tx.live_only();
-        })
         .on_drag(|s: &mut Browser, drag, tx| {
             let scale = s.environment.get().0;
             let (x, y) = (drag.x * scale, drag.y * scale);
@@ -457,14 +401,34 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
             });
         })
         .on_wheel(|s: &mut Browser, event, tx| {
-            s.send(Command::Scroll(-event.dy * s.environment.get().0));
+            let scale = s.environment.get().0;
+            s.send(Command::Wheel {
+                x: event.x * scale,
+                y: event.y * scale,
+                dy: -event.dy * scale,
+            });
             tx.live_only();
             true
         })
         .on_key(page_key);
     if let Some(tab) = state.tab() {
-        page = page.pixels(&tab.pixels);
+        page = if tab.is_start(&tab.snapshot) {
+            chrome.start_page(tab)
+        } else {
+            page.pixels(&tab.pixels)
+        };
     }
+    page = page.on_layout_tx(move |s: &mut Browser, rect, tx| {
+        let size = (
+            rect[2].round().max(1.0) as u32,
+            rect[3].round().max(1.0) as u32,
+        );
+        if size != s.viewport || s.environment.get() != s.applied_environment {
+            s.viewport = size;
+            s.configure_active();
+        }
+        tx.live_only();
+    });
     let status = state
         .status
         .as_deref()
@@ -475,6 +439,10 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         } else {
             "Ready"
         });
+    let mut content = row().w_full().min_h(0.0).grow(1.0).gap(10.0);
+    if state.sidebar_open {
+        content = content.child(chrome.sidebar(state));
+    }
     let mut root = col()
         .key("browser")
         .w_full()
@@ -487,10 +455,10 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
                 s.send(Command::Text(value.into()));
             }
         })
-        .fill(theme.bg)
-        .child(tabs)
-        .child(toolbar)
-        .child(page);
+        .gradient(chrome.top, chrome.bottom)
+        .px(8.0)
+        .child(chrome.toolbar(state))
+        .child(content.child(page.min_w(0.0).grow(1.0).h_full()));
     if let Some(select) = &state.select {
         let node_id = select.node_id;
         let mut options = row()
@@ -515,48 +483,82 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         root = root.child(options);
     }
     if let Some(tab) = state.tab().filter(|_| state.console_open) {
-        let output = tab
-            .console
-            .iter()
-            .rev()
-            .take(6)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        root = root.child(
-            col()
-                .key("console")
-                .w_full()
-                .h(160.0)
-                .padding(8.0)
-                .gap(6.0)
-                .fill(theme.card)
-                .child(
-                    text(output)
-                        .key("console-output")
-                        .font(type_::LABEL)
-                        .color(theme.text)
-                        .grow(1.0),
-                )
-                .child(
-                    text_input(&tab.console_input, type_::BODY)
-                        .key("console-input")
-                        .single_line()
-                        .label("JavaScript console")
-                        .h(30.0)
-                        .w_full()
-                        .fill(theme.bg)
-                        .color(theme.text)
-                        .on_edit(|s: &mut Browser| &mut s.tabs[s.active].console_input)
-                        .on_input_key(shortcuts)
-                        .on_submit(|s: &mut Browser, _| {
-                            let code = s.tabs[s.active].console_input.text.clone();
-                            s.send(Command::Eval(code));
-                            s.tabs[s.active].console_input.replace_text("");
-                        }),
-                ),
-        );
+        let tabs = row()
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .fill(theme.card)
+            .child(
+                button("tools-console", "Console", true, dark, |s, _| {
+                    s.show_network = false
+                })
+                .fill(if state.show_network {
+                    theme.card
+                } else {
+                    theme.control_off
+                }),
+            )
+            .child(
+                button("tools-network", "Network", true, dark, |s, _| {
+                    s.show_network = true
+                })
+                .fill(if state.show_network {
+                    theme.control_off
+                } else {
+                    theme.card
+                }),
+            );
+        if state.show_network {
+            root = root.child(tab.network.view(
+                tabs,
+                dark,
+                state.viewport.0 + if state.sidebar_open { 216 } else { 0 },
+            ));
+        } else {
+            root = root.child(tabs);
+            let output = tab
+                .console
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            root = root.child(
+                col()
+                    .key("console")
+                    .w_full()
+                    .h(160.0)
+                    .padding(8.0)
+                    .gap(6.0)
+                    .fill(theme.card)
+                    .child(
+                        text(output)
+                            .key("console-output")
+                            .font(type_::LABEL)
+                            .color(theme.text)
+                            .grow(1.0),
+                    )
+                    .child(
+                        text_input(&tab.console_input, type_::BODY)
+                            .key("console-input")
+                            .single_line()
+                            .label("JavaScript console")
+                            .h(30.0)
+                            .w_full()
+                            .fill(theme.bg)
+                            .color(theme.text)
+                            .on_edit(|s: &mut Browser| &mut s.tabs[s.active].console_input)
+                            .on_input_key(shortcuts)
+                            .on_submit(|s: &mut Browser, _| {
+                                let code = s.tabs[s.active].console_input.text.clone();
+                                s.send(Command::Eval(code));
+                                s.tabs[s.active].console_input.replace_text("");
+                            }),
+                    ),
+            );
+        }
     }
     root.child(
         text(status)
@@ -575,13 +577,13 @@ fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if event.is_command('t') {
-        state.add_tab("about:blank".into());
-        state.focus_address(tx);
+        state.new_tab(tx);
         return true;
     }
     if event.is_command('w') {
         if let Some(id) = state.tab().map(|t| t.id) {
             state.close_tab(id);
+            state.reveal_tab(tx);
         }
         return true;
     }
@@ -600,6 +602,7 @@ fn shortcuts(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
             1
         };
         state.activate((state.active + step) % state.tabs.len());
+        state.reveal_tab(tx);
         return true;
     }
     // macOS Option+Arrow belongs to word editing. Browser history uses Command+brackets
@@ -650,6 +653,12 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts(state, event, tx) {
         return true;
     }
+    if matches!(event.key, Key::Tab) && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt {
+        state.send(Command::Tab {
+            backward: event.mods.shift,
+        });
+        return true;
+    }
     if event.is_command('c') {
         state.send(Command::CopySelection);
         return true;
@@ -679,7 +688,8 @@ fn page_key(state: &mut Browser, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::PageDown => "PageDown",
         _ => return false,
     };
-    if !state.tab().is_some_and(|t| t.snapshot.text_focus) {
+    // Enter also activates a focused button. The engine ignores it without a target.
+    if !matches!(event.key, Key::Enter) && !state.tab().is_some_and(|t| t.snapshot.text_focus) {
         let dy = match event.key {
             Key::Down => 40.0,
             Key::Up => -40.0,
@@ -715,7 +725,7 @@ pub fn app() -> rune::App<Browser> {
         poll: Some(poll),
         on_key: Some(shortcuts),
         min_size: Some((640.0, 400.0)),
-        ..AppSpec::new("Browser", (1120.0, 800.0), init, view)
+        ..AppSpec::new(browser_identity::NAME, (1120.0, 800.0), init, view)
     })
     .chrome(rune::Chrome {
         full_size_content: false,

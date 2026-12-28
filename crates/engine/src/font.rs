@@ -1,8 +1,11 @@
-//! A [`paint::GlyphRasterizer`] backed by `fontdue` plus a system TTF.
-//!
-//! `fontdue` is a reused crate (pure-Rust TrueType rasterization). It sits behind the
-//! `GlyphRasterizer` trait so the eventual hand-written rasterizer is a drop-in swap —
-//! nothing outside this file knows fontdue exists.
+//! Font matching, metrics and rasterization. Keep both font libraries behind
+//! the same GlyphRasterizer boundary so layout and painting agree on advances.
+
+mod arabic;
+mod metrics;
+pub(crate) mod script;
+mod variable;
+use variable::OutlineFont;
 
 use paint::{GlyphBitmap, GlyphRasterizer};
 
@@ -64,13 +67,57 @@ const FALLBACK_CANDIDATES: &[&str] = &[
 
 #[cfg(target_os = "linux")]
 const FALLBACK_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "truetype/noto/NotoSans-Regular.ttf",
+    "noto/NotoSans-Regular.ttf",
+    "opentype/noto/NotoSansCJK-Regular.ttc",
+    "truetype/noto/NotoSansCJK-Regular.ttc",
+    "opentype/noto-cjk/NotoSansCJK-VF.otf.ttc",
+    "noto-cjk/NotoSansCJK-Regular.ttc",
+    "NotoSansCJK-Regular.ttc",
+    "NotoSansCJK-VF.otf.ttc",
+    "truetype/dejavu/DejaVuSans.ttf",
+    "TTF/DejaVuSans.ttf",
 ];
+
+#[cfg(target_os = "linux")]
+fn fallback_paths() -> Vec<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    let home = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")));
+    let dirs = env::var_os("XDG_DATA_DIRS").unwrap_or_default();
+    linux_fallback_paths(home.into_iter().chain(env::split_paths(&dirs)).chain([
+        PathBuf::from("/usr/local/share"),
+        PathBuf::from("/usr/share"),
+    ]))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fallback_paths(
+    roots: impl Iterator<Item = std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for root in roots.filter(|p| p.is_absolute()) {
+        for name in FALLBACK_CANDIDATES {
+            let path = root.join("fonts").join(name);
+            if let Ok(path) = path.canonicalize() {
+                if path.is_file() && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fallback_paths() -> Vec<std::path::PathBuf> {
+    FALLBACK_CANDIDATES
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+}
 
 #[cfg(target_os = "windows")]
 const FALLBACK_CANDIDATES: &[&str] = &[
@@ -86,23 +133,47 @@ const FALLBACK_CANDIDATES: &[&str] = &[];
 
 /// The shared, lazily-loaded fallback font chain (parsed once for the whole process). Web-font
 /// faces and the system font both consult it for glyphs they lack.
-fn fallback_fonts() -> &'static [fontdue::Font] {
+fn fallback_fonts() -> &'static [Face] {
     use std::sync::OnceLock;
-    static FONTS: OnceLock<Vec<fontdue::Font>> = OnceLock::new();
+    static FONTS: OnceLock<Vec<Face>> = OnceLock::new();
     FONTS.get_or_init(|| {
-        FALLBACK_CANDIDATES
-            .iter()
+        fallback_paths()
+            .into_iter()
             .filter_map(|path| std::fs::read(path).ok())
-            .filter_map(|bytes| {
-                fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
-            })
+            .filter_map(Face::load)
             .collect()
     })
 }
 
+struct Face {
+    base: std::sync::Arc<fontdue::Font>,
+    variable: Option<std::sync::Arc<OutlineFont>>,
+    outline: Option<std::sync::Arc<OutlineFont>>,
+}
+
+impl Face {
+    fn load(bytes: Vec<u8>) -> Option<Self> {
+        let base =
+            fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default()).ok()?;
+        let outline = OutlineFont::new(bytes).map(std::sync::Arc::new);
+        Some(Self {
+            outline: outline.clone(),
+            base: std::sync::Arc::new(base),
+            variable: outline.filter(|font| font.has_weight_axis()),
+        })
+    }
+    fn lookup_glyph_index(&self, ch: char) -> u16 {
+        self.base.lookup_glyph_index(ch)
+    }
+}
+
 #[derive(Clone)]
 pub struct SystemFont {
-    font: std::sync::Arc<fontdue::Font>,
+    font: std::sync::Arc<Face>,
+    ranges: Vec<(u32, u32)>,
+    subsets: Vec<Self>,
+    weight_range: (u16, u16),
+    variants: Vec<Self>,
 }
 
 /// The set of fonts available while measuring/painting a page: the system fallback face plus any
@@ -117,30 +188,87 @@ pub(crate) struct Fonts<'a> {
 }
 
 impl<'a> Fonts<'a> {
+    pub(crate) fn web_face(&self, family: Option<&str>) -> Option<&'a SystemFont> {
+        self.family(family).map(|f| f.for_weight(400.))
+    }
+
+    fn family(&self, family: Option<&str>) -> Option<&'a SystemFont> {
+        family?.split(',').find_map(|fam| {
+            let name = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+            self.faces.get(&name)
+        })
+    }
+
+    pub(crate) fn x_height(
+        &self,
+        family: Option<&str>,
+        weight: f32,
+        fallback: &SystemFont,
+        px: f32,
+    ) -> f32 {
+        let font = self
+            .family(family)
+            .map_or(fallback, |face| face.for_weight(weight));
+        let bounds = font.font_for('x').base.metrics('x', px).bounds;
+        let height = bounds.ymin + bounds.height;
+        if height > 0. {
+            height
+        } else {
+            px * 0.5
+        }
+    }
+
     /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
     /// names a loaded `@font-face` web font, else the system font.
-    pub(crate) fn pick(&self, family: Option<&str>) -> &'a dyn GlyphRasterizer {
-        if let Some(list) = family {
-            for fam in list.split(',') {
-                let name = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-                if let Some(face) = self.faces.get(&name) {
-                    return face;
-                }
-            }
+    pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
+        let web = self.family(family).map(|f| f.for_weight(weight));
+        // Some minimal systems supply only a proportional face. Honor the
+        // generic monospace request there too, using the zero advance (1ch).
+        let fixed_pitch = web.is_none()
+            && family.is_some_and(|list| {
+                list.split(',')
+                    .any(|name| name.trim().eq_ignore_ascii_case("monospace"))
+            })
+            && self.system.advance('i', 16.) != self.system.advance('W', 16.);
+        RunFont {
+            fixed_pitch,
+            fallback: web.map_or(self.system, |face| face as &dyn GlyphRasterizer),
+            web,
+            coords: Default::default(),
+            weight,
         }
-        self.system
     }
 }
 
 impl SystemFont {
+    pub(crate) fn install_js_font(&self) {
+        js::set_parsed_font(self.font.base.clone());
+    }
+
+    pub(crate) fn normal_line_height(&self, px: f32) -> f32 {
+        // Use the face's ascent, descent and line gap. Keep the previous fallback
+        // for fonts without usable horizontal metrics.
+        self.font
+            .base
+            .horizontal_line_metrics(px)
+            .map(|metrics| metrics.new_line_size)
+            .filter(|height| height.is_finite() && *height > 0.)
+            .map(|height| height.round().max(1.))
+            .unwrap_or(px * 1.3)
+    }
+
     /// Load the first available system font. Returns `None` if none could be read/parsed.
     pub fn load() -> Option<Self> {
         for path in FONT_CANDIDATES {
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
-            if let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()) {
+            if let Some(font) = Face::load(bytes) {
                 return Some(Self {
+                    ranges: vec![],
+                    subsets: vec![],
+                    weight_range: (400, 400),
+                    variants: vec![],
                     font: std::sync::Arc::new(font),
                 });
             }
@@ -158,19 +286,98 @@ impl SystemFont {
         } else {
             bytes
         };
-        fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
-            .ok()
-            .map(|font| Self {
-                font: std::sync::Arc::new(font),
+        Face::load(bytes).map(|font| Self {
+            ranges: vec![],
+            subsets: vec![],
+            weight_range: (400, 400),
+            variants: vec![],
+            font: std::sync::Arc::new(font),
+        })
+    }
+
+    pub(crate) fn variant(&self, range: (u16, u16)) -> Option<&Self> {
+        std::iter::once(self)
+            .chain(&self.variants)
+            .find(|face| face.weight_range == range)
+    }
+
+    pub(crate) fn insert_variant(&mut self, face: Self) {
+        if self.weight_range == face.weight_range {
+            self.add_subset(face);
+        } else if let Some(v) = self
+            .variants
+            .iter_mut()
+            .find(|v| v.weight_range == face.weight_range)
+        {
+            v.add_subset(face);
+        } else {
+            self.variants.push(face);
+        }
+    }
+
+    pub(crate) fn with_weight(mut self, range: (u16, u16)) -> Self {
+        self.weight_range = range;
+        self
+    }
+
+    fn for_weight(&self, weight: f32) -> &Self {
+        // CSS Fonts: 400..500 searches up to 500, then down, then above
+        // 500. Outside that interval prefer the side away from normal.
+        let w = weight.round().clamp(1., 1000.) as u16;
+        std::iter::once(self)
+            .chain(&self.variants)
+            .min_by_key(|f| {
+                let (lo, hi) = f.weight_range;
+                let candidate = w.clamp(lo, hi);
+                let rank = if w < 400 {
+                    u8::from(candidate > w)
+                } else if w > 500 {
+                    u8::from(candidate < w)
+                } else if candidate > 500 {
+                    2
+                } else {
+                    u8::from(candidate < w)
+                };
+                (rank, w.abs_diff(candidate))
+            })
+            .unwrap()
+    }
+
+    pub(crate) fn has_subset(&self, ranges: &[(u32, u32)]) -> bool {
+        self.ranges == ranges || self.subsets.iter().any(|face| face.ranges == ranges)
+    }
+
+    pub(crate) fn with_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
+        self.ranges = ranges;
+        self
+    }
+
+    pub(crate) fn add_subset(&mut self, other: Self) {
+        self.subsets.push(other);
+    }
+
+    fn matching_face(&self, ch: char) -> Option<&Self> {
+        // Later overlapping ranges take precedence, provided the face actually has the glyph.
+        self.subsets
+            .iter()
+            .rev()
+            .chain(std::iter::once(self))
+            .find(|face| {
+                (face.ranges.is_empty()
+                    || face
+                        .ranges
+                        .iter()
+                        .any(|&(a, b)| (a..=b).contains(&(ch as u32))))
+                    && face.font.lookup_glyph_index(ch) != 0
             })
     }
 
     /// Pick the font to draw `ch` with: this face if it has the glyph, otherwise the first fallback
     /// font that does (so non-Latin text falls back to a broad-coverage face). Falls back to this
     /// face when nothing has the glyph (it then renders `.notdef`).
-    fn font_for(&self, ch: char) -> &fontdue::Font {
-        if self.font.lookup_glyph_index(ch) != 0 {
-            return &self.font;
+    fn font_for(&self, ch: char) -> &Face {
+        if let Some(face) = self.matching_face(ch) {
+            return &face.font;
         }
         for f in fallback_fonts() {
             if f.lookup_glyph_index(ch) != 0 {
@@ -182,8 +389,32 @@ impl SystemFont {
 }
 
 impl GlyphRasterizer for SystemFont {
+    fn kerning(&self, left: char, right: char, px: f32) -> f32 {
+        let face = self.font_for(left);
+        if face.variable.is_some() || !std::ptr::eq(face, self.font_for(right)) {
+            return 0.;
+        }
+        face.base.horizontal_kern(left, right, px).unwrap_or(0.)
+    }
+
+    fn shape_run(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        spacing: f32,
+        paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
+    ) -> Option<f32> {
+        arabic::shape(self, text, px, weight, spacing, paint)
+    }
+
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
-        let (m, coverage) = self.font_for(ch).rasterize(ch, px);
+        let face = self.font_for(ch);
+        // Variable CFF2 collections can have valid cmap entries but no static outlines.
+        if let Some(font) = &face.variable {
+            return font.rasterize(face.lookup_glyph_index(ch), px, 400., &Default::default());
+        }
+        let (m, coverage) = face.base.rasterize(ch, px);
         if m.width == 0 || m.height == 0 {
             return None;
         }
@@ -200,6 +431,196 @@ impl GlyphRasterizer for SystemFont {
     }
 
     fn advance(&self, ch: char, px: f32) -> f32 {
-        self.font_for(ch).metrics(ch, px).advance_width
+        let face = self.font_for(ch);
+        if let Some(font) = &face.variable {
+            return font.advance(face.lookup_glyph_index(ch), px, 400., &Default::default());
+        }
+        face.base.metrics(ch, px).advance_width
     }
+}
+
+/// A run borrows its font family. Weight never mutates shared font state.
+pub(crate) struct RunFont<'a> {
+    fixed_pitch: bool,
+    fallback: &'a dyn GlyphRasterizer,
+    web: Option<&'a SystemFont>,
+    coords: variable::Coordinates,
+    weight: f32,
+}
+
+impl RunFont<'_> {
+    pub(crate) fn web_font(&self) -> Option<&SystemFont> {
+        self.web
+    }
+    pub(crate) fn synthetic_bold(&self) -> bool {
+        self.weight >= 600.
+            && !self
+                .web
+                .is_some_and(|f| f.font.variable.is_some() || f.weight_range.0 >= 600)
+    }
+
+    fn variable_glyph(&self, ch: char) -> Option<(&OutlineFont, u16)> {
+        let face = self.web?.font_for(ch);
+        Some((face.variable.as_ref()?, face.lookup_glyph_index(ch)))
+    }
+}
+
+impl GlyphRasterizer for RunFont<'_> {
+    fn kerning(&self, left: char, right: char, px: f32) -> f32 {
+        if self.fixed_pitch {
+            return 0.;
+        }
+        self.fallback.kerning(left, right, px)
+    }
+
+    fn shape_run(
+        &self,
+        text: &str,
+        px: f32,
+        _weight: f32,
+        spacing: f32,
+        paint: Option<&mut dyn FnMut(f32, f32, GlyphBitmap)>,
+    ) -> Option<f32> {
+        self.fallback
+            .shape_run(text, px, self.weight, spacing, paint)
+    }
+
+    fn advance(&self, ch: char, px: f32) -> f32 {
+        if let Some((font, id)) = self.variable_glyph(ch) {
+            return font.advance(id, px, self.weight, &self.coords);
+        }
+        let advance = self.fallback.advance(ch, px);
+        if self.fixed_pitch && advance > 0. {
+            self.fallback.advance('0', px)
+        } else {
+            advance
+        }
+    }
+
+    fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+        if let Some((font, id)) = self.variable_glyph(ch) {
+            return font.rasterize(id, px, self.weight, &self.coords);
+        }
+        let mut glyph = self.fallback.rasterize(ch, px)?;
+        if self.fixed_pitch && glyph.advance > 0. {
+            let cell = self.fallback.advance('0', px);
+            glyph.left += ((cell - glyph.advance) / 2.).round() as i32;
+            glyph.advance = cell;
+        }
+        Some(glyph)
+    }
+}
+
+#[test]
+fn monospace_fallback_uses_the_same_cell_for_measurement_and_paint() {
+    struct Proportional;
+    impl GlyphRasterizer for Proportional {
+        fn advance(&self, c: char, _: f32) -> f32 {
+            match c {
+                'i' => 4.,
+                'W' => 14.,
+                _ => 10.,
+            }
+        }
+        fn rasterize(&self, c: char, px: f32) -> Option<GlyphBitmap> {
+            Some(GlyphBitmap {
+                width: 1,
+                height: 1,
+                left: 0,
+                top: 0,
+                advance: self.advance(c, px),
+                coverage: vec![255],
+            })
+        }
+    }
+    let fonts = Fonts {
+        system: &Proportional,
+        faces: &Default::default(),
+    };
+    let mono = fonts.pick(Some("Missing, monospace"), 400.);
+    for c in ['i', 'W', '…', ' '] {
+        assert_eq!(mono.advance(c, 16.), 10.);
+        assert_eq!(mono.rasterize(c, 16.).unwrap().advance, 10.);
+    }
+    assert_eq!(fonts.pick(None, 400.).advance('i', 16.), 4.);
+    assert_eq!(fonts.pick(Some("sans-serif"), 400.).advance('W', 16.), 14.);
+}
+
+#[test]
+fn static_weights_keep_independent_subsets_and_css_fallback_order() {
+    let Some(font) = SystemFont::load() else {
+        return;
+    };
+    let mut family = font.clone().with_weight((100, 100));
+    for w in [300, 500, 700] {
+        family.insert_variant(font.clone().with_weight((w, w)));
+    }
+    family.insert_variant(font.with_weight((700, 700)).with_ranges(vec![(32, 127)]));
+    assert_eq!(family.for_weight(400.).weight_range, (500, 500));
+    assert_eq!(family.for_weight(350.).weight_range, (300, 300));
+    assert_eq!(family.for_weight(600.).weight_range, (700, 700));
+    assert!(family.for_weight(700.).has_subset(&[(32, 127)]));
+    assert!(!family.for_weight(300.).has_subset(&[(32, 127)]));
+}
+
+#[test]
+fn font_subsets_constrain_glyph_selection() {
+    let Some(font) = SystemFont::load() else {
+        return;
+    };
+    let mut family = font.clone().with_ranges(vec![(0x400, 0x4ff)]);
+    assert!(family.matching_face('A').is_none());
+    family.add_subset(font.with_ranges(vec![(0, 255)]));
+    assert!(family.has_subset(&[(0, 255)]));
+    assert!(std::ptr::eq(
+        family.matching_face('A').unwrap(),
+        &family.subsets[0]
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fallback_search_preserves_data_directory_order_and_deduplicates_files() {
+    let root = std::env::temp_dir().join(format!("browser-fallback-{}", std::process::id()));
+    let user = root.join("user");
+    let system = root.join("system");
+    let first = user.join("fonts/NotoSansCJK-Regular.ttc");
+    let second = system.join("fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc");
+    for file in [&first, &second] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, []).unwrap();
+    }
+    let paths = linux_fallback_paths([user.clone(), system, user].into_iter());
+    assert_eq!(
+        paths,
+        [
+            first.canonicalize().unwrap(),
+            second.canonicalize().unwrap()
+        ]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn noto_cjk_collection_supplies_distinct_measurable_glyphs() {
+    // Distribution fonts are optional. Exercise the real CFF2 collection when installed.
+    let installed = std::env::var_os("XDG_DATA_DIRS").is_some_and(|dirs| {
+        std::env::split_paths(&dirs).any(|dir| {
+            dir.join("fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc")
+                .is_file()
+        })
+    });
+    if !installed {
+        return;
+    }
+    let font =
+        SystemFont::from_bytes(include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec())
+            .unwrap();
+    let first = font.rasterize('文', 20.).unwrap();
+    let second = font.rasterize('档', 20.).unwrap();
+    assert_ne!(first.coverage, second.coverage);
+    assert!(first.coverage.iter().any(|&alpha| alpha > 0));
+    assert_eq!(first.advance, font.advance('文', 20.));
+    assert_eq!(first.advance, 20.);
 }

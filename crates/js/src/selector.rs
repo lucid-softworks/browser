@@ -25,6 +25,7 @@ pub(crate) struct Compound {
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<AttrCond>,
+    nth_child: Vec<style::NthArg>,
     any: bool,
 }
 
@@ -53,6 +54,19 @@ impl Compound {
             if !attr_cond_matches(e, a) {
                 return false;
             }
+        }
+        if !self.nth_child.is_empty() {
+            // Positions count element siblings only, including the candidate itself.
+            let index = doc.get(node).parent.map_or(1, |parent| {
+                1 + doc
+                    .get(parent)
+                    .children
+                    .iter()
+                    .take_while(|&&id| id != node)
+                    .filter(|&&id| matches!(doc.get(id).data, dom::NodeData::Element(_)))
+                    .count() as i32
+            });
+            return self.nth_child.iter().all(|arg| arg.matches(index));
         }
         true
     }
@@ -270,8 +284,11 @@ pub(crate) fn parse_compound(s: &str) -> Option<Compound> {
                 if i < bytes.len() && bytes[i] == ':' {
                     i += 1;
                 }
+                let pseudo_start = i;
                 while i < bytes.len() && !matches!(bytes[i], '.' | '#' | '[' | ':') {
                     if bytes[i] == '(' {
+                        let name: String = bytes[pseudo_start..i].iter().collect();
+                        let start = i + 1;
                         let mut depth = 1;
                         i += 1;
                         while i < bytes.len() && depth > 0 {
@@ -281,6 +298,13 @@ pub(crate) fn parse_compound(s: &str) -> Option<Compound> {
                                 _ => {}
                             }
                             i += 1;
+                        }
+                        if name.eq_ignore_ascii_case("nth-child") {
+                            if depth != 0 {
+                                return None;
+                            }
+                            let arg: String = bytes[start..i - 1].iter().collect();
+                            c.nth_child.push(style::parse_nth(&arg)?);
                         }
                     } else {
                         i += 1;
@@ -373,9 +397,9 @@ pub(crate) fn parse_complex(s: &str) -> Option<Vec<(Combinator, Compound)>> {
             }
             continue;
         }
-        if ch == '[' {
+        if matches!(ch, '[' | '(') {
             bracket_depth += 1;
-        } else if ch == ']' && bracket_depth > 0 {
+        } else if matches!(ch, ']' | ')') && bracket_depth > 0 {
             bracket_depth -= 1;
         }
         if bracket_depth == 0 && (matches!(ch, '>' | '+' | '~') || ch.is_whitespace()) {
@@ -402,8 +426,8 @@ pub(crate) fn parse_complex(s: &str) -> Option<Vec<(Combinator, Compound)>> {
     }
     let parts: Vec<(Combinator, Compound)> = segments
         .iter()
-        .filter_map(|(c, s)| parse_compound(s).map(|cp| (*c, cp)))
-        .collect();
+        .map(|(c, s)| parse_compound(s).map(|cp| (*c, cp)))
+        .collect::<Option<_>>()?;
     if parts.is_empty() {
         None
     } else {
@@ -464,30 +488,7 @@ pub(crate) fn matches_complex(
 
 /// Collect every node matching any of the comma-separated selector groups, document order.
 pub(crate) fn query_selector_all(doc: &dom::Document, sel: &str) -> Vec<dom::NodeId> {
-    let groups: Vec<Vec<(Combinator, Compound)>> =
-        sel.split(',').filter_map(parse_complex).collect();
-    if groups.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    fn walk(
-        doc: &dom::Document,
-        node: dom::NodeId,
-        groups: &[Vec<(Combinator, Compound)>],
-        out: &mut Vec<dom::NodeId>,
-    ) {
-        if matches!(doc.get(node).data, dom::NodeData::Element(_))
-            && groups.iter().any(|g| matches_complex(doc, node, g))
-        {
-            out.push(node);
-        }
-        let children = doc.get(node).children.clone();
-        for child in children {
-            walk(doc, child, groups, out);
-        }
-    }
-    walk(doc, doc.root(), &groups, &mut out);
-    out
+    query_within(doc, doc.root(), sel)
 }
 
 /// Like [`query_selector_all`] but scoped to the subtree under `root` (excluding `root` itself).
@@ -509,13 +510,11 @@ pub(crate) fn query_within(doc: &dom::Document, root: dom::NodeId, sel: &str) ->
         {
             out.push(node);
         }
-        let children = doc.get(node).children.clone();
-        for child in children {
+        for &child in &doc.get(node).children {
             walk(doc, child, groups, out);
         }
     }
-    let children = doc.get(root).children.clone();
-    for child in children {
+    for &child in &doc.get(root).children {
         walk(doc, child, &groups, &mut out);
     }
     out
@@ -533,8 +532,7 @@ pub(crate) fn collect_by_class(
             out.push(root);
         }
     }
-    let children = doc.get(root).children.clone();
-    for child in children {
+    for &child in &doc.get(root).children {
         collect_by_class(doc, child, wanted, out);
     }
 }

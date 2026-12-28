@@ -222,7 +222,7 @@ fn push_text(doc: &dom::Document, map: &Styles, id: dom::NodeId, raw: &str, out:
                 }
             }
         }
-        WhiteSpace::Pre | WhiteSpace::PreWrap => {
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => {
             // Spaces and tabs are preserved; CR / CRLF normalize to a single LF.
             let mut chars = transformed.chars().peekable();
             while let Some(c) = chars.next() {
@@ -260,6 +260,9 @@ fn push_text(doc: &dom::Document, map: &Styles, id: dom::NodeId, raw: &str, out:
 fn apply_text_transform(s: &str, t: TextTransform) -> String {
     match t {
         TextTransform::None => s.to_string(),
+        TextTransform::MathAuto => {
+            style::math_auto(s).map_or_else(|| s.to_owned(), |c| c.to_string())
+        }
         TextTransform::Uppercase => s.to_uppercase(),
         TextTransform::Lowercase => s.to_lowercase(),
         TextTransform::Capitalize => {
@@ -432,9 +435,13 @@ fn collect_element(
 
     // Table cell: separate from the following cell in its row with a tab.
     if matches!(display, Display::TableCell) {
+        // Each cell trims collapsible whitespace independently. A zero-count
+        // break bounds whitespace without emitting a newline or losing tabs.
+        out.push(Tok::Break(0));
         for &c in &children {
             collect(doc, map, c, out);
         }
+        out.push(Tok::Break(0));
         if !top_level && !is_last_table_cell(doc, map, id) {
             out.push(Tok::Char('\t'));
         }
@@ -487,13 +494,37 @@ fn is_last_table_cell(doc: &dom::Document, map: &Styles, id: dom::NodeId) -> boo
     }
 }
 
+/// A blockified row group has its own anonymous table for its rows.
+fn row_container(doc: &dom::Document, map: &Styles, id: dom::NodeId) -> bool {
+    let display = display_of(map, id);
+    if display == Display::Table {
+        return true;
+    }
+    let node = doc.get(id);
+    // Flex and grid blockify their row-group children before innerText
+    // runs. The rows still share an anonymous table inside that block.
+    let group = matches!(
+        display,
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+    ) || display == Display::Block
+        && matches!(&node.data,dom::NodeData::Element(e)
+            if e.namespace.is_none() && matches!(e.tag.as_str(),"tbody"|"thead"|"tfoot"));
+    group
+        && node.parent.is_some_and(|p| {
+            matches!(
+                display_of(map, p),
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            )
+        })
+}
+
 /// Whether `id` (a table-row) is the last table-row box in its nearest enclosing table.
 fn is_last_table_row(doc: &dom::Document, map: &Styles, id: dom::NodeId) -> bool {
     // Find the nearest ancestor table box.
     let mut table = None;
     let mut cur = doc.get(id).parent;
     while let Some(n) = cur {
-        if matches!(display_of(map, n), Display::Table) {
+        if row_container(doc, map, n) {
             table = Some(n);
             break;
         }
@@ -517,9 +548,7 @@ fn collect_rows(doc: &dom::Document, map: &Styles, node: dom::NodeId, rows: &mut
         let d = display_of(map, c);
         if matches!(d, Display::TableRow) {
             rows.push(c);
-        } else if matches!(d, Display::Table) {
-            // a nested table — its rows belong to it, not us
-        } else {
+        } else if !row_container(doc, map, c) {
             collect_rows(doc, map, c, rows);
         }
     }

@@ -1,6 +1,20 @@
 use crate::*;
 
 impl Engine {
+    /// Receive ordered pushState and replaceState edits for the host's session history.
+    pub fn track_history(&self, index: usize, length: usize) {
+        self.js_context.track_history(index, length);
+    }
+    pub fn take_history_changes(&mut self) -> Vec<(String, bool)> {
+        let changes = self.js_context.take_history_changes();
+        if let Some((href, _)) = changes.last() {
+            if let LoadState::Loaded { url, .. } = &mut self.state {
+                url.clone_from(href);
+            }
+        }
+        changes
+    }
+
     /// Whether two URL spellings identify different fragments of the same document.
     /// Normalize first: Windows file paths and JS URL serialization use different separators.
     pub fn is_fragment_navigation(from: &str, to: &str) -> bool {
@@ -15,18 +29,27 @@ impl Engine {
     /// The host owns its history and loads the destination after the event has completed.
     pub fn take_navigation_request(&mut self) -> Option<(String, bool)> {
         let _host = self.js_context.enter();
+        if let LoadState::Failed { url, retry, .. } = &mut self.state {
+            return std::mem::take(retry).then(|| (url.clone(), true));
+        }
         js::take_pending_navigation()
     }
 
     /// Traverse a fragment history entry in the existing JS realm. Return false when the host
     /// must load another document instead. Preserves application state and notifies hash routers.
     pub fn traverse_same_document_history(&mut self, url: &str) -> bool {
+        self.traverse_history_entry(url, 0)
+    }
+
+    /// Use the traversal direction to disambiguate adjacent entries with identical URLs.
+    pub fn traverse_history_entry(&mut self, url: &str, delta: isize) -> bool {
         // The live realm owns the current fragment; the last fetched URL may predate it.
-        // __traverseFragmentHistory normalizes the target and rejects other documents.
-        if self.session.is_none() {
+        let Some(session) = &self.session else {
             return false;
-        }
-        if self.console_eval(&format!("__traverseFragmentHistory({})", json_str(url))) != "true" {
+        };
+        let (changed, snapshot, console) = session.traverse_history_entry(url, delta);
+        self.adopt_session_result(snapshot, console);
+        if !changed {
             return false;
         }
         if let LoadState::Loaded { url: current, .. } = &mut self.state {
@@ -41,27 +64,38 @@ impl Engine {
     /// Coordinate mapping mirrors `render`/`paint_box`: page content is painted at
     /// `(left, header_h - scroll_y)`, so we invert that to get layout coordinates. Returns `None`
     /// when there's no cached layout, no DOM, no box hit, no enclosing link, or the href can't be
-    /// resolved to a fetchable absolute URL (in-page `#frag` / `javascript:` are rejected by
-    /// `resolve_url`).
+    /// resolved to a fetchable URL or an external mail link.
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
         // SAME constants as render/paint_box (no engine inset).
         let left = 0.0;
         let header_h = 0.0;
 
         let cache = self.layout_cache.as_ref()?;
-        let (doc, page_url) = match &self.state {
-            LoadState::Loaded {
-                doc: Some(d), url, ..
-            } => (d, url),
-            _ => return None,
-        };
-
         // Device pixels -> layout coordinates.
         let lx = x - left;
         let ly = y - (header_h - self.scroll_y);
 
         // Find the deepest box containing the point that carries a DOM node.
-        let node = deepest_node_at(&cache.root, lx, ly)?;
+        self.link_for_node(deepest_node_at(&cache.root, lx, ly)?)
+    }
+
+    /// The link eligible for activation by pressing Enter.
+    pub fn focused_link(&self) -> Option<String> {
+        self.link_for_node(dom::NodeId(self.js_context.focus_id()?))
+    }
+
+    fn link_for_node(&self, node: dom::NodeId) -> Option<String> {
+        let LoadState::Loaded {
+            doc: Some(doc),
+            url: page_url,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        if node.0 >= doc.len() {
+            return None;
+        }
 
         // Walk up the DOM to the nearest ancestor-or-self <a> with a non-empty href.
         let mut cur = Some(node);
@@ -70,6 +104,15 @@ impl Engine {
                 if el.tag.eq_ignore_ascii_case("a") {
                     if let Some(href) = el.attrs.get("href") {
                         if !href.trim().is_empty() {
+                            if href
+                                .trim()
+                                .get(..7)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+                            {
+                                return wurl::Url::parse(href.trim())
+                                    .ok()
+                                    .map(|url| url.href().to_owned());
+                            }
                             return resolve_url(page_url, href);
                         }
                     }
@@ -80,52 +123,200 @@ impl Engine {
         None
     }
 
-    /// Dispatch a synthetic `click` (device pixel coords, viewport-relative) into the live page
-    /// JS: hit-tests the cached layout for the deepest node, fires the page's `click` handlers
-    /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated
-    /// snapshot and invalidates the layout cache. Returns `true` if a re-render is warranted.
+    /// A stopped script realm cannot run activation behavior. Only follow
+    /// ordinary links that the current tab can handle without another target.
+    fn stopped_link(&self, node: dom::NodeId) -> Option<String> {
+        let LoadState::Loaded {
+            doc: Some(doc),
+            url,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        let mut cur = Some(node);
+        let mut link = None;
+        while let Some(id) = cur {
+            let n = doc.get(id);
+            cur = n.parent;
+            let dom::NodeData::Element(el) = &n.data else {
+                continue;
+            };
+            if el.attrs.contains_key("inert")
+                || el
+                    .attrs
+                    .get("contenteditable")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+            {
+                return None;
+            }
+            if link.is_some() {
+                continue;
+            }
+            match el.tag.as_str() {
+                "button" | "input" | "select" | "textarea" | "label" | "summary" | "iframe" => {
+                    return None
+                }
+                "audio" | "video" if el.attrs.contains_key("controls") => return None,
+                "a" => link = Some(el),
+                _ => {}
+            }
+        }
+        let link = link?;
+        if link.attrs.contains_key("download") || link.attrs.contains_key("disabled") {
+            return None;
+        }
+        let target = link
+            .attrs
+            .get("target")
+            .map(String::as_str)
+            .or_else(|| base_attribute(doc, "target"))
+            .unwrap_or_default();
+        if !target.is_empty() && !target.eq_ignore_ascii_case("_self") {
+            return None;
+        }
+        let href = link.attrs.get("href")?;
+        let dest = resolve_url(&base_url(doc, url), href)?;
+        if dest.starts_with("file:") && !url.starts_with("file:") {
+            return None;
+        }
+        Some(dest)
+    }
+
+    // Text fragments retain their DOM node for selection. Mouse events
+    // over a painted label target its enclosing element, just like elementFromPoint.
+    pub(crate) fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
+        let root = &self.layout_cache.as_ref()?.root;
+        let mut id = deepest_node_at(root, x, y + self.scroll_y)?;
+        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+            return None;
+        };
+        while !matches!(doc.get(id).data, dom::NodeData::Element(_)) {
+            id = doc.get(id).parent?;
+        }
+        Some(id)
+    }
+
+    /// Scroll the innermost movable container under the pointer, chaining to the
+    /// viewport at its limits. Coordinates and delta are in device pixels.
+    pub fn scroll_at(&mut self, x: f32, y: f32, dy: f32) {
+        if !dy.is_finite() || dy == 0.0 {
+            return;
+        }
+        // Input can arrive in batches before the next paint.
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        let _host = self.js_context.enter();
+        let mut ids = Vec::new();
+        if let (Some(target), Some(cache), LoadState::Loaded { doc: Some(doc), .. }) = (
+            self.mouse_target(x, y),
+            self.layout_cache.as_ref(),
+            &self.state,
+        ) {
+            let mut cur = Some(target);
+            while let Some(id) = cur {
+                let node = doc.get(id);
+                if matches!(&node.data,dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("body") || el.tag.eq_ignore_ascii_case("html"))
+                {
+                    break;
+                }
+                if cache.styles.get(&id).is_some_and(|style| {
+                    style.overflow_scrollport
+                        && matches!(style.get_property("overflow-y").as_str(), "auto" | "scroll")
+                }) {
+                    ids.push(id.0);
+                }
+                cur = node.parent;
+            }
+        }
+        if let Some(session) = self.session.as_ref().filter(|_| !ids.is_empty()) {
+            let (moved, mut snapshot, lines) = session.scroll_elements(&ids, dy / self.scale);
+            if moved {
+                snapshot.prune_invalid();
+                if let LoadState::Loaded { doc, console, .. } = &mut self.state {
+                    *doc = Some(snapshot);
+                    console.extend(lines);
+                    self.layout_cache = None;
+                }
+                return;
+            }
+        }
+        self.scroll_by(dy);
+    }
+
     /// Dispatch a raw mouse event of `kind` (e.g. "mousedown", "mouseup", "dblclick",
     /// "contextmenu") to the node under `(x, y)` (device px), with bubbling — no focus/toggle/submit
     /// side effects (those are `dispatch_click`'s job). Returns whether a re-render is warranted.
     pub fn dispatch_mouse(&mut self, kind: &str, x: f32, y: f32) -> bool {
-        let node = match self.layout_cache.as_ref() {
-            Some(cache) => match deepest_node_at(&cache.root, x, y + self.scroll_y) {
-                Some(n) => n,
-                None => return false,
-            },
-            None => return false,
-        };
-        let session = match &self.session {
-            Some(s) => s,
-            None => return false,
-        };
-        let cx = (x / self.scale) as f64;
-        let cy = (y / self.scale) as f64;
-        let (mut snapshot, console) = session.dispatch_event(node.0, kind, cx, cy);
-        snapshot.prune_invalid();
-        if let LoadState::Loaded {
-            doc, console: c, ..
-        } = &mut self.state
-        {
-            *doc = Some(snapshot);
-            c.extend(console);
-            self.layout_cache = None;
-            true
-        } else {
-            false
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
         }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse(kind, Some(generation), node, cx, cy);
+        }
+        let Some(node) = self.mouse_target(x, y) else {
+            return false;
+        };
+        self.send_mouse(
+            kind,
+            None,
+            node,
+            (x / self.scale).into(),
+            (y / self.scale).into(),
+        )
     }
 
+    fn send_mouse(
+        &mut self,
+        kind: &str,
+        frame: Option<u64>,
+        node: dom::NodeId,
+        cx: f64,
+        cy: f64,
+    ) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let (mut snapshot, lines) = session.dispatch_mouse_in(frame, node.0, kind, cx, cy);
+        snapshot.prune_invalid();
+        if let LoadState::Loaded { doc, console, .. } = &mut self.state {
+            *doc = Some(snapshot);
+            console.extend(lines);
+            self.layout_cache = None;
+            return true;
+        }
+        false
+    }
+
+    /// Dispatch a synthetic `click` (device pixel coords, viewport-relative) into the live page
+    /// JS: hit-tests the cached layout for the deepest node, fires the page's `click` handlers
+    /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated
+    /// snapshot and invalidates the layout cache. Returns `true` if a re-render is warranted.
     pub fn dispatch_click(&mut self, x: f32, y: f32) -> bool {
         let _host = self.js_context.enter();
+        if let LoadState::Failed { retry, .. } = &mut self.state {
+            let button = error_page::button(self.vp_w as f32, self.vp_h as f32);
+            let (x, y) = (x / self.scale, y / self.scale);
+            let hit = x >= button.x
+                && x < button.x + button.width
+                && y >= button.y
+                && y < button.y + button.height;
+            *retry |= hit;
+            return hit;
+        }
+        // A preceding mouseup can invalidate layout in the same input batch.
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse("click", Some(generation), node, cx, cy);
+        }
         // Hit-test in layout (document) coordinates: header_h = 0, left = 0, so add scroll_y.
-        let node = match self.layout_cache.as_ref() {
-            Some(cache) => match deepest_node_at(&cache.root, x, y + self.scroll_y) {
-                Some(n) => n,
-                None => return false,
-            },
-            None => return false,
+        let Some(node) = self.mouse_target(x, y) else {
+            return false;
         };
+        self.sync_script_focus();
         let session = match &self.session {
             Some(s) => s,
             None => return false,
@@ -133,13 +324,29 @@ impl Engine {
         // clientX/clientY are logical (CSS) px relative to the viewport.
         let cx = (x / self.scale) as f64;
         let cy = (y / self.scale) as f64;
+        // A stopped realm cannot deliver events or run activation behavior. Only
+        // fall back for a subsequent click, never for one that ran a handler.
+        if session.execution_stopped() {
+            let Some(url) = self.stopped_link(node) else {
+                return false;
+            };
+            return js::queue_stopped_link(url);
+        }
         let (mut snapshot, mut console) = session.dispatch_event(node.0, "click", cx, cy);
         snapshot.prune_invalid();
 
         // New text focus: the nearest ancestor-or-self of the hit node that is an editable text
         // field (text-like <input> / <textarea>), else clear focus. Computed against the new
         // snapshot so the node ids are valid in the doc we're about to store.
-        let new_focus = editable_text_ancestor(&snapshot, node);
+        // A click handler can move focus itself. Its events have already run.
+        let script_focus = self.js_context.focus_id().map(dom::NodeId);
+        let new_focus = if script_focus != self.focused_node {
+            self.focused_node = script_focus;
+            self.focus_value = script_focus.and_then(|id| node_value(&snapshot, id));
+            script_focus
+        } else {
+            editable_text_ancestor(&snapshot, node)
+        };
         js::set_interaction_state(self.hovered_node.map(|n| n.0), new_focus.map(|n| n.0));
         let session = self.session.as_ref().unwrap();
 
@@ -408,6 +615,13 @@ impl Engine {
     /// one, adopts the updated snapshot, and invalidates the layout cache. Returns `true` if the
     /// hovered node changed (a re-render may be warranted); `false` (cheap no-op) if unchanged.
     pub fn dispatch_move(&mut self, x: f32, y: f32) -> bool {
+        if self.layout_cache.is_none() && !self.frame_renderers.is_empty() {
+            self.render();
+        }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse("mousemove", Some(generation), node, cx, cy);
+        }
+        self.sync_script_focus();
         let _host = self.js_context.enter();
         let node = match self.layout_cache.as_ref() {
             Some(cache) => deepest_node_at(&cache.root, x, y + self.scroll_y),
@@ -473,6 +687,7 @@ impl Engine {
     /// Focus an editable text field without generating a pointer click. Used by keyboard
     /// automation; subsequent keys follow the same path as the native desktop shell.
     pub fn focus_text_field(&mut self, node_id: usize) -> bool {
+        self.sync_script_focus();
         let _host = self.js_context.enter();
         let node = dom::NodeId(node_id);
         let valid = matches!(&self.state, LoadState::Loaded { doc: Some(d), .. }
@@ -521,22 +736,73 @@ impl Engine {
         true
     }
 
-    /// Deliver a physical key press to the focused text field, if any. Routes through the live JS
-    /// session (fires keydown → value mutation + input → keyup), adopts the updated DOM snapshot,
-    /// and invalidates the layout cache. Returns `true` if a focused field consumed the key (a
-    /// re-render is warranted), `false` if there was no focused field or no session.
+    pub(crate) fn sync_script_focus(&mut self) {
+        let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
+            return;
+        };
+        let next = self
+            .js_context
+            .focus_id()
+            .filter(|&id| id < doc.len())
+            .map(dom::NodeId);
+        if self.focused_node != next {
+            self.focused_node = next;
+            self.focus_value = next
+                .filter(|&n| is_editable_text_field(doc, n))
+                .and_then(|n| node_value(doc, n));
+            self.layout_cache = None;
+        }
+    }
+
+    /// Deliver a physical key press. Tab may start at the document without a focused control.
     pub fn dispatch_key(&mut self, key: &str, code: &str) -> bool {
+        self.dispatch_key_input(key, code, KeyInput::default())
+    }
+
+    /// False hands focus back to the shell at the edge of the document.
+    pub fn dispatch_tab(&mut self, backward: bool) -> bool {
+        self.dispatch_key_input(
+            "Tab",
+            "Tab",
+            KeyInput {
+                shift: backward,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn dispatch_key_input(&mut self, key: &str, code: &str, input: KeyInput) -> bool {
+        if let LoadState::Failed { retry, focused, .. } = &mut self.state {
+            if input.action == KeyAction::Up {
+                return false;
+            }
+            if key == "Tab" {
+                *focused = !*focused;
+                return *focused;
+            }
+            if *focused && matches!(key, "Enter" | " ") {
+                *retry = true;
+                return true;
+            }
+            return false;
+        }
+        self.sync_script_focus();
+        if key == "Tab" {
+            self.prepare_script_layout();
+        }
         let node = match self.focused_node {
             Some(n) => n,
+            None if key == "Tab" || input.action != KeyAction::Press => dom::NodeId(0),
             None => return false,
         };
         let session = match &self.session {
             Some(s) => s,
             None => return false,
         };
-        let (mut snapshot, console) = session.dispatch_key(node.0, key, code);
+        let (mut snapshot, console, leave_page) =
+            session.dispatch_key_input(node.0, key, code, input);
         snapshot.prune_invalid();
-        if key == "Enter" {
+        if key == "Enter" && input.action != KeyAction::Up && node.0 != 0 {
             self.focus_value = node_value(&snapshot, node);
         }
 
@@ -547,7 +813,11 @@ impl Engine {
             *doc = Some(snapshot);
             c.extend(console);
             self.layout_cache = None;
-            true
+            if key == "Tab" {
+                self.sync_script_focus();
+                self.apply_pending_scroll();
+            }
+            !leave_page
         } else {
             false
         }
@@ -557,7 +827,7 @@ impl Engine {
     /// focused in the live document. The platform layer can use this to decide whether to forward
     /// key events to the page (vs. treating them as browser shortcuts).
     pub fn has_text_focus(&self) -> bool {
-        let node = match self.focused_node {
+        let node = match self.js_context.focus_id().map(dom::NodeId) {
             Some(n) => n,
             None => return false,
         };
@@ -566,6 +836,16 @@ impl Engine {
                 node.0 < d.len() && is_editable_text_field(d, node)
             }
             _ => false,
+        }
+    }
+
+    fn prepare_script_layout(&mut self) {
+        if self.session.is_some() {
+            let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
+            let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
+            if self.ensure_layout(dw, dh, 0.0) {
+                self.push_layout_rects();
+            }
         }
     }
 
@@ -578,28 +858,33 @@ impl Engine {
         // …) which are served from the engine-pushed `layout_rects`. Headless drivers (e.g. the WPT
         // runner) never call `render()`, so without this the rect table would stay empty and those
         // reads return 0/null. Cheap when the cache is already valid (`ensure_layout` → false, no push).
-        if self.session.is_some() {
-            let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
-            let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-            if self.ensure_layout(dw, dh, 0.0) {
-                self.push_layout_rects();
-            }
-        }
+        self.prepare_script_layout();
+        let mut dirty = self.advance_videos(Instant::now());
+        dirty |= self.deliver_stylesheet_events();
         let session = match &self.session {
             Some(s) => s,
-            None => return false,
+            None => return dirty,
         };
         // `None` => nothing was due this tick; cheap no-op (no snapshot clone, no re-render).
-        let mut dirty = false;
         if let Some((mut snapshot, console)) = session.tick() {
             snapshot.prune_invalid();
             if let LoadState::Loaded {
                 doc, console: c, ..
             } = &mut self.state
             {
+                // Scheduler tasks can run without changing the document.
+                // Still paint canvas and selection updates, but keep layout
+                // when the DOM is shared and no control needs a caret update.
+                if self.focused_node.is_some_and(|id| {
+                    id.0 < snapshot.len() && is_editable_text_field(&snapshot, id)
+                }) || !doc
+                    .as_ref()
+                    .is_some_and(|old| old.shares_snapshot(&snapshot))
+                {
+                    self.layout_cache = None;
+                }
                 *doc = Some(snapshot);
                 c.extend(console);
-                self.layout_cache = None;
                 dirty = true;
             }
         }

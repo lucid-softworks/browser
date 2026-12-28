@@ -33,7 +33,10 @@ pub(crate) fn arg_node(scope: &mut Ctx, args: &NativeArgs, i: i32) -> Option<dom
 // Lumen represents lone UTF-16 surrogate units using the private-use scalar range
 // U+10F800..U+10FFFF. Real scalars in that range are represented as two encoded units.
 // Decode at the Rust boundary exactly as UTF-16 lossy conversion did for the old VM.
-fn decode_lumen_string(s: &str) -> String {
+pub(crate) fn decode_lumen_string(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
     if !s
         .chars()
         .any(|c| (0x10f800..=0x10ffff).contains(&(c as u32)))
@@ -53,6 +56,9 @@ fn decode_lumen_string(s: &str) -> String {
 }
 
 fn encode_lumen_string(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
     let mut encoded = String::with_capacity(s.len());
     for c in s.chars() {
         if (0x10f800..=0x10ffff).contains(&(c as u32)) {
@@ -71,19 +77,10 @@ pub(crate) fn js_str(_scope: &mut Ctx, s: &str) -> Value {
     Value::from_string(encode_lumen_string(s))
 }
 
-/// Construct arrays through the realm's captured intrinsic constructor, never page replacements.
+/// Allocate a packed array in the active realm without consulting page code
+/// or converting every index into a property name.
 fn js_array(scope: &mut Ctx, elements: Vec<Value>) -> Value {
-    let global = scope.global_this();
-    let ctor = scope
-        .realm_value_for_host(&global, "browser.array")
-        .expect("Array intrinsic");
-    let array = scope
-        .construct_value(ctor, &[Value::Num(elements.len() as f64)])
-        .unwrap_or_else(|_| panic!("Array construction"));
-    for (i, value) in elements.into_iter().enumerate() {
-        let _ = scope.member_set(&array, &i.to_string(), value);
-    }
-    array
+    scope.make_array(elements)
 }
 
 pub(crate) fn js_id_array(scope: &mut Ctx, ids: &[dom::NodeId]) -> Value {
@@ -106,7 +103,7 @@ pub(crate) fn js_str_array(scope: &mut Ctx, items: &[String]) -> Value {
 // ---------------------------------------------------------------------------------------------
 // Native primitive callbacks. These are bare functions (callbacks receive the realm context); they
 // recover the shared DOM + console from the context slot via `host_state(scope)`. The JS
-// bootstrap (DOCUMENT_BOOTSTRAP) builds `document`/element objects on top of these.
+// native wrapper registry builds `document`/element objects on top of these.
 // ---------------------------------------------------------------------------------------------
 
 /// `__consoleLog(...args)` — push a space-joined line into the shared console buffer.
@@ -129,7 +126,12 @@ pub(crate) fn prim_create_element(scope: &mut Ctx, args: NativeArgs, rv: &mut Na
             value: None,
             tag,
             attrs: Default::default(),
-            namespace: None,
+            namespace: match args.get(1) {
+                Value::Str(ns) if !ns.is_empty() && &*ns != "http://www.w3.org/1999/xhtml" => {
+                    Some(ns.to_string())
+                }
+                _ => None,
+            },
         }),
         None,
     );
@@ -272,7 +274,7 @@ pub(crate) fn prim_pi_target(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeR
 
 /// Deep/shallow clone of `id` in the arena. The clone is parentless. Element attributes are copied;
 /// with `deep`, children are recursively cloned and appended. Returns the new node id (or the
-/// original `id` if it's out of range). `__nsMeta` is copied JS-side by the wrapper.
+/// original `id` if it's out of range). Namespace metadata is copied by the wrapper.
 pub(crate) fn clone_node_arena(
     doc: &mut dom::Document,
     id: dom::NodeId,
@@ -280,6 +282,13 @@ pub(crate) fn clone_node_arena(
 ) -> dom::NodeId {
     let data = doc.get(id).data.clone();
     let new_id = doc.alloc(data, None);
+    doc.get_mut(new_id).is_value = doc.get(id).is_value.clone();
+    doc.get_mut(new_id).selectedness = doc.get(id).selectedness;
+    doc.get_mut(new_id).option_dirty = doc.get(id).option_dirty;
+    // The live value and dirty value flag were cloned with ElementData.
+    // Checkedness and indeterminateness are independent of attributes too.
+    doc.get_mut(new_id).checkedness = doc.get(id).checkedness;
+    doc.get_mut(new_id).indeterminate = doc.get(id).indeterminate;
     if deep {
         let kids = doc.get(id).children.clone();
         for child in kids {
@@ -328,7 +337,7 @@ fn prim_input_value(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let state = host_state(scope);
     let value = node
         .and_then(|node| match &state.doc.borrow().get(node).data {
-            dom::NodeData::Element(element) => element.current_value().map(str::to_owned),
+            dom::NodeData::Element(element) => Some(environment::input::value(element)),
             _ => None,
         })
         .unwrap_or_default();
@@ -391,12 +400,79 @@ pub(crate) fn document_base_url(doc: &dom::Document, page_url: &str) -> String {
     }
 }
 
+#[derive(PartialEq)]
+struct SheetSource {
+    css: Rc<str>,
+    base: String,
+    media: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct LinkedCss {
+    sources: Vec<SheetSource>,
+    data_names: std::cell::OnceCell<Option<std::collections::HashSet<String>>>,
+    parsed: Rc<[css::Stylesheet]>,
+    // Cache completed MIME rejections without letting them select a style set.
+    links: HashMap<dom::NodeId, (String, Option<Rc<str>>)>,
+    imports: HashMap<String, Rc<str>>,
+}
+
+impl LinkedCss {
+    /// Index possible references once per parsed sheet set. Overcounting is
+    /// safe: selectors, generated content and typed attr() must all invalidate.
+    pub(crate) fn references_data(&self, name: &str) -> bool {
+        let names = self.data_names.get_or_init(|| {
+            let mut names = std::collections::HashSet::new();
+            let mut record = |source: &str| {
+                // Escapes can spell any attribute name. Avoid a second CSS
+                // tokenizer and fall back to normal invalidation in that case.
+                if source.contains('\\') {
+                    return None;
+                }
+                let text = source.to_ascii_lowercase();
+                for word in
+                    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                {
+                    if word.starts_with("data-") {
+                        names.insert(word.to_owned());
+                    }
+                }
+                Some(())
+            };
+            for sheet in self.parsed.iter() {
+                for rule in &sheet.rules {
+                    for selector in &rule.selectors {
+                        for attr in selector.split('[').skip(1) {
+                            record(attr.split(['=', ']']).next().unwrap_or_default())?;
+                        }
+                    }
+                    for (_, value) in &rule.declarations {
+                        if value.contains("attr(") {
+                            record(value)?;
+                        }
+                    }
+                }
+                for rule in &sheet.position_try_rules {
+                    for (_, value) in &rule.declarations {
+                        if value.contains("attr(") {
+                            record(value)?;
+                        }
+                    }
+                }
+            }
+            Some(names)
+        });
+        names.as_ref().is_none_or(|set| set.contains(name))
+    }
+}
+
 /// Collect applicable inline and linked author stylesheets in document order, preserving bases.
 pub(crate) fn collect_author_sheets(
     doc: &dom::Document,
     fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
     page_url: &str,
-) -> Vec<css::Stylesheet> {
+    linked: &mut LinkedCss,
+) -> Rc<[css::Stylesheet]> {
     // Resolve the document base URL (honoring `<base href>`) and publish it so the cascade resolves
     // relative `url(...)` in inline `style=""` attributes (which have no stylesheet of their own).
     let doc_base = document_base_url(doc, page_url);
@@ -409,10 +485,12 @@ pub(crate) fn collect_author_sheets(
     /// One author stylesheet in document order. `seq` is the node id (arena nodes are allocated in
     /// creation order), which determines the preferred set independent of final tree order. `base` is
     /// the URL relative `url(...)`s in this sheet resolve against (the sheet's own URL).
+    #[derive(Clone)]
     struct SheetEntry {
+        media: Option<String>,
         title: Option<String>,
         alternate: bool,
-        css: String,
+        css: Rc<str>,
         seq: usize,
         base: String,
     }
@@ -420,7 +498,7 @@ pub(crate) fn collect_author_sheets(
         doc: &dom::Document,
         id: dom::NodeId,
         out: &mut Vec<SheetEntry>,
-        fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
+        load: &mut impl FnMut(dom::NodeId, &str) -> Option<Rc<str>>,
         doc_base: &str,
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
@@ -434,9 +512,10 @@ pub(crate) fn collect_author_sheets(
                     .cloned()
                     .unwrap_or_else(|| doc_base.to_string());
                 out.push(SheetEntry {
+                    media: e.attrs.get("media").cloned(),
                     title: e.attrs.get("title").cloned(),
                     alternate: false,
-                    css: text_content(doc, id),
+                    css: text_content(doc, id).into(),
                     seq: id.0,
                     base,
                 });
@@ -446,40 +525,39 @@ pub(crate) fn collect_author_sheets(
                 // An enabled (no `disabled` attribute) stylesheet `<link>` contributes its fetched CSS
                 // to the cascade so `getComputedStyle` reflects `<link>` styles. `data:` URLs are
                 // decoded inline; others go through the host fetcher (warmed by the cascade fetch).
-                let rels: Vec<&str> = e
-                    .attrs
-                    .get("rel")
-                    .map(|s| s.as_str())
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .collect();
-                let is_stylesheet = rels.iter().any(|r| r.eq_ignore_ascii_case("stylesheet"));
-                let is_alternate = rels.iter().any(|r| r.eq_ignore_ascii_case("alternate"));
-                let disabled = e.attrs.contains_key("disabled");
-                if is_stylesheet && !disabled {
-                    if let Some(href) = e.attrs.get("href") {
-                        let resolved = join_url(doc_base, href);
-                        if let Some(css) = fetch_link_css(&resolved, fetcher) {
-                            // The link sheet's rules resolve against the link's own (absolute) URL.
-                            out.push(SheetEntry {
-                                title: e.attrs.get("title").cloned(),
-                                alternate: is_alternate,
-                                css,
-                                seq: id.0,
-                                base: resolved,
-                            });
-                        }
+                if let Some((href, alternate)) = e.stylesheet_link() {
+                    let resolved = join_url(doc_base, href);
+                    if let Some(css) = load(id, &resolved) {
+                        out.push(SheetEntry {
+                            media: e.attrs.get("media").cloned(),
+                            title: e.attrs.get("title").cloned(),
+                            alternate,
+                            css,
+                            seq: id.0,
+                            base: resolved,
+                        });
                     }
                 }
                 return;
             }
         }
         for &child in &doc.get(id).children {
-            walk(doc, child, out, fetcher, doc_base);
+            walk(doc, child, out, load, doc_base);
         }
     }
     let mut entries: Vec<SheetEntry> = Vec::new();
-    walk(doc, doc.root(), &mut entries, fetcher, &doc_base);
+    // Rebuild the active set so removed or disabled links release their bodies.
+    // A different document base or href must load the newly resolved URL.
+    let mut previous = std::mem::take(linked);
+    let mut load = |id: dom::NodeId, url: &str| {
+        let css = match previous.links.remove(&id) {
+            Some((old_url, css)) if old_url == url => css,
+            _ => fetch_link_response(url, fetcher)?.map(Rc::from),
+        };
+        linked.links.insert(id, (url.to_owned(), css.clone()));
+        css
+    };
+    walk(doc, doc.root(), &mut entries, &mut load, &doc_base);
 
     // The "preferred style sheet set" name: the title of the first non-alternate sheet with a
     // non-empty title. Sheets with no/empty title are persistent (always apply); a non-empty title
@@ -493,22 +571,95 @@ pub(crate) fn collect_author_sheets(
 
     // Parse each applicable sheet against its own base, in document order (the cascade applies sheets
     // in order, so per-sheet parsing preserves the previous concatenated order while keeping bases).
-    let mut sheets: Vec<css::Stylesheet> = Vec::new();
-    for e in &entries {
+    // Include imported sheets before their owner, just as painting does. Keep
+    // the owner metadata, but resolve nested URLs against the imported file.
+    fn expand(
+        entry: SheetEntry,
+        seen: &mut std::collections::HashSet<String>,
+        load: &mut impl FnMut(&str) -> Option<Rc<str>>,
+        out: &mut Vec<SheetEntry>,
+    ) {
+        if entry.css.contains('@') {
+            for spec in css::extract_imports(&entry.css) {
+                let url = join_url(&entry.base, &spec);
+                if !seen.insert(url.clone()) {
+                    continue;
+                }
+                if let Some(css) = load(&url) {
+                    expand(
+                        SheetEntry {
+                            base: url,
+                            css,
+                            ..entry.clone()
+                        },
+                        seen,
+                        load,
+                        out,
+                    );
+                }
+            }
+        }
+        out.push(entry);
+    }
+    let mut remaining = 100usize;
+    let mut load_import = |url: &str| {
+        remaining = remaining.checked_sub(1)?;
+        if let Some(text) = linked.imports.get(url) {
+            return Some(Rc::clone(text));
+        }
+        let text: Rc<str> = previous
+            .imports
+            .remove(url)
+            .or_else(|| fetch_link_css(url, fetcher).map(Rc::from))?;
+        linked.imports.insert(url.to_owned(), Rc::clone(&text));
+        Some(text)
+    };
+    // Imports belong to the same style set as their owner. Resolve them once
+    // in source order before selecting the active set, as for linked sheets.
+    let mut ordered = Vec::new();
+    for entry in &entries {
+        if !entry.css.contains('@') {
+            ordered.push(entry.clone());
+            continue;
+        }
+        let mut seen = std::collections::HashSet::from([entry.base.clone()]);
+        expand(entry.clone(), &mut seen, &mut load_import, &mut ordered);
+    }
+    // Recheck imports and style-set selection first. Only retain the last
+    // active sequence, so editing a sheet cannot grow a history of parse trees.
+    for e in ordered {
         let applies = e.alternate
             || match e.title.as_deref() {
                 None | Some("") => true,
                 Some(t) => Some(t) == preferred,
             };
         if applies && !e.css.trim().is_empty() {
-            if e.base.is_empty() {
-                sheets.push(css::parse(&e.css));
-            } else {
-                sheets.push(css::parse_with_base(&e.css, &e.base));
-            }
+            linked.sources.push(SheetSource {
+                css: e.css,
+                base: e.base,
+                media: e.media,
+            });
         }
     }
-    sheets
+    linked.parsed = if linked.sources == previous.sources {
+        linked.data_names = previous.data_names;
+        previous.parsed
+    } else {
+        linked
+            .sources
+            .iter()
+            .map(|source| {
+                let mut sheet = if source.base.is_empty() {
+                    css::parse(&source.css)
+                } else {
+                    css::parse_with_base(&source.css, &source.base)
+                };
+                sheet.owner_media.clone_from(&source.media);
+                sheet
+            })
+            .collect()
+    };
+    Rc::clone(&linked.parsed)
 }
 
 /// Fetch the CSS text behind a stylesheet `<link href>`. `data:` URLs are decoded directly (the
@@ -517,13 +668,22 @@ pub(crate) fn fetch_link_css(
     href: &str,
     fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
 ) -> Option<String> {
+    fetch_link_response(href, fetcher).flatten()
+}
+
+/// A missing response can be retried. A completed response can still lack
+/// usable CSS if its MIME type disallows it.
+fn fetch_link_response(
+    href: &str,
+    fetcher: &Rc<dyn Fn(&str) -> Option<(String, String)>>,
+) -> Option<Option<String>> {
     if let Some(rest) = href.strip_prefix("data:") {
         let comma = rest.find(',')?;
         let (meta, data) = (&rest[..comma], &rest[comma + 1..]);
         if meta.trim_end().ends_with(";base64") {
             return None; // base64 data: stylesheets are rare; not decoded here
         }
-        return Some(percent_decode_str(data));
+        return Some(Some(percent_decode_str(data)));
     }
     let (body, ctype) = fetcher(href)?;
     // A linked stylesheet whose response declares a non-`text/css` type isn't a CSS resource and
@@ -534,11 +694,7 @@ pub(crate) fn fetch_link_css(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if essence.is_empty() || essence == "text/css" {
-        Some(body)
-    } else {
-        None
-    }
+    Some((essence.is_empty() || essence == "text/css").then_some(body))
 }
 
 /// Minimal percent-decoding for `data:` URL bodies (`%XX` → byte; other chars pass through).
@@ -562,54 +718,6 @@ pub(crate) fn percent_decode_str(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Directory where `localStorage` buckets persist (one JSON file per origin).
-pub(crate) fn storage_dir() -> std::path::PathBuf {
-    // Headless test runs and separate browser profiles must not share user data.
-    if let Some(directory) = std::env::var_os("BROWSER_STORAGE_DIR") {
-        return std::path::PathBuf::from(directory);
-    }
-    let base = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".imlunahey-browser").join("localstorage")
-}
-
-/// Map a storage key (an origin like `https://example.com`) to a safe filename.
-pub(crate) fn storage_path(key: &str) -> std::path::PathBuf {
-    let safe: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = if safe.is_empty() {
-        "default".to_string()
-    } else {
-        safe
-    };
-    storage_dir().join(format!("{}.json", &safe[..safe.len().min(180)]))
-}
-
-/// `__storageLoad(key) -> string` — the persisted JSON for `key`, or `""`.
-pub(crate) fn prim_storage_load(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let key = arg_str(scope, &args, 0);
-    let content = std::fs::read_to_string(storage_path(&key)).unwrap_or_default();
-    let s = js_str(scope, &content);
-    rv.set(s);
-}
-
-/// `__storageSave(key, json)` — persist `json` for `key` (localStorage write-through).
-pub(crate) fn prim_storage_save(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let key = arg_str(scope, &args, 0);
-    let json = arg_str(scope, &args, 1);
-    let _ = std::fs::create_dir_all(storage_dir());
-    let _ = std::fs::write(storage_path(&key), json);
-}
-
 /// `__cookie()` -> string — current document.cookie value for the page URL (from the host jar).
 pub(crate) fn prim_cookie(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     let state = host_state(scope);
@@ -626,76 +734,25 @@ pub(crate) fn prim_set_cookie(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nativ
     let _ = (state.cookie_setter)(&url, &v);
 }
 
-/// `__scrollY() -> number` — the page's current vertical scroll offset (CSS px), so `window.scrollY`
-/// / `pageYOffset` / `scrollingElement.scrollTop` report the real position the engine is showing.
-pub(crate) fn prim_scroll_y(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let y = host_state(scope).viewport_scroll_y.get();
-    rv.set(Value::Num(y as f64));
-}
-
-/// `__prefersDark() -> boolean` — whether the effective OS appearance is Dark, read live from the
-/// session host flag the engine sets (`set_color_scheme_dark`). Drives the JS `matchMedia`
-/// `prefers-color-scheme` feature so it tracks the real macOS Light/Dark setting.
-pub(crate) fn prim_prefers_dark(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set(Value::Bool(color_scheme_dark()));
-}
-
-/// `__scrollSet(y)` — request a scroll to document `y` (CSS px); clamped to >= 0.
-pub(crate) fn prim_scroll_set(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let y = args.get(0).number_value(scope).unwrap_or(0.0);
-    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
-    set_pending_scroll(y.round() as f32);
-}
-
-pub(crate) fn prim_navigate(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let url = arg_str(scope, &args, 0);
-    let replace = arg_str(scope, &args, 1) == "true";
-    set_pending_navigation(url, replace);
-}
-pub(crate) fn prim_focused_node(_scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    rv.set_double(focused_node().map_or(-1.0, |id| id as f64));
-}
-
-/// `__scrollIntoView(id)` — request a scroll so node `id`'s top is near the viewport top.
-pub(crate) fn prim_scroll_into_view(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let id = args.get(0).number_value(scope).unwrap_or(-1.0);
-    if !id.is_finite() || id < 0.0 {
+/// Removed dialogs lose modality and removed popovers stay closed on reinsertion.
+fn clear_removed_top_layer(state: &HostState, child: dom::NodeId) {
+    let mut doc = state.doc.borrow_mut();
+    if doc.open_popovers.is_empty() && doc.modal_dialogs.is_empty() {
         return;
     }
-    let target = host_state(scope)
-        .layout_rects
-        .borrow()
-        .get(&(id as usize))
-        .map(|&(_, y, _, _)| (y - 8.0).max(0.0)); // small margin above the element
-    if let Some(t) = target {
-        set_pending_scroll(t.round());
+    let open = doc.open_popovers.clone();
+    let dialogs = doc.modal_dialogs.clone();
+    for &id in open.iter().chain(dialogs.iter()) {
+        let mut node = Some(id);
+        while let Some(n) = node {
+            if n == child {
+                std::sync::Arc::make_mut(&mut doc.open_popovers).shift_remove(&id);
+                std::sync::Arc::make_mut(&mut doc.modal_dialogs).shift_remove(&id);
+                break;
+            }
+            node = doc.get(n).parent;
+        }
     }
-}
-
-/// Fill bytes using the platform CSPRNG; never substitute predictable randomness.
-pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), getrandom::Error> {
-    getrandom::fill(buf)
-}
-
-/// `__cryptoRandom(n) -> [byte, ...]` — `n` real random bytes (for `crypto.getRandomValues`/UUID).
-pub(crate) fn prim_crypto_random(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let n = args.get(0).number_value(scope).unwrap_or(0.0);
-    let n = if n.is_finite() && n > 0.0 {
-        (n as usize).min(1 << 20)
-    } else {
-        0
-    };
-    let mut buf = vec![0u8; n];
-    if fill_random(&mut buf).is_err() {
-        // The JS boundary turns failure into OperationError without exposing any bytes.
-        rv.set_null();
-        return;
-    }
-    let arr = js_array(
-        scope,
-        buf.into_iter().map(|b| Value::Num(b as f64)).collect(),
-    );
-    rv.set(arr);
 }
 
 /// `__appendChild(parentId, childId)` — reparent child under parent.
@@ -704,7 +761,13 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let child = arg_node(scope, &args, 1);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent.is_some() {
+            environment::ranges::live::removing(scope, child);
+            crate::traversal::before_remove(scope, child);
+            clear_removed_top_layer(&state, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
+        state.note_document_names(child);
         let old_parent = {
             let mut d = state.doc.borrow_mut();
             let old_parent = d.get(child).parent;
@@ -713,8 +776,10 @@ pub(crate) fn prim_append_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
             }
             d.get_mut(child).parent = Some(parent);
             d.get_mut(parent).children.push(child);
+            environment::elements::controls::inserted(&mut d, child);
             old_parent
         };
+        environment::ranges::live::inserted(scope, child);
         if state.observers_active.get() {
             // A move is a removal from the old parent + an addition to the new one.
             if let Some(old_parent) = old_parent {
@@ -749,7 +814,13 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
     let ref_node = arg_node(scope, &args, 2);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent.is_some() {
+            environment::ranges::live::removing(scope, child);
+            crate::traversal::before_remove(scope, child);
+            clear_removed_top_layer(&state, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
+        state.note_document_names(child);
         let old_parent = {
             let mut d = state.doc.borrow_mut();
             let old_parent = d.get(child).parent;
@@ -762,8 +833,10 @@ pub(crate) fn prim_insert_before(scope: &mut Ctx, args: NativeArgs, _rv: &mut Na
                 Some(i) => d.get_mut(parent).children.insert(i, child),
                 None => d.get_mut(parent).children.push(child),
             }
+            environment::elements::controls::inserted(&mut d, child);
             old_parent
         };
+        environment::ranges::live::inserted(scope, child);
         if state.observers_active.get() {
             if let Some(old) = old_parent {
                 if old != parent {
@@ -795,7 +868,13 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
     let child = arg_node(scope, &args, 1);
     let state = host_state(scope);
     if let (Some(parent), Some(child)) = (parent, child) {
+        if state.doc.borrow().get(child).parent == Some(parent) {
+            environment::ranges::live::removing(scope, child);
+            crate::traversal::before_remove(scope, child);
+            clear_removed_top_layer(&state, child);
+        }
         state.bump_dom_version(); // invalidate getComputedStyle cache
+        state.note_document_names(child);
         let removed = {
             let mut d = state.doc.borrow_mut();
             let was_child = d.get(parent).children.contains(&child);
@@ -815,6 +894,7 @@ pub(crate) fn prim_remove_child(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nat
                 added: Vec::new(),
                 removed: vec![child],
             });
+            environment::custom::disconnect(scope, child);
         }
     }
 }
@@ -872,30 +952,34 @@ pub(crate) fn prim_namespace_uri(scope: &mut Ctx, args: NativeArgs, rv: &mut Nat
     }
 }
 
+pub(crate) fn node_type(data: &dom::NodeData) -> i32 {
+    match data {
+        dom::NodeData::Element(_) => 1,
+        dom::NodeData::Text(_) => 3,
+        dom::NodeData::Cdata(_) => 4,
+        dom::NodeData::Comment(_) => 8,
+        dom::NodeData::Document => 9,
+        dom::NodeData::DocumentFragment => 11,
+        dom::NodeData::ProcessingInstruction(_) => 7,
+        dom::NodeData::DocumentType(_) => 10,
+    }
+}
+
 /// `__nodeType(id) -> 1 | 3 | 8 | 9`
 pub(crate) fn prim_node_type(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let node = arg_node(scope, &args, 0);
     let state = host_state(scope);
     let ty = node
-        .map(|n| match &state.doc.borrow().get(n).data {
-            dom::NodeData::Element(_) => 1,
-            dom::NodeData::Text(_) => 3,
-            dom::NodeData::Cdata(_) => 4,
-            dom::NodeData::Comment(_) => 8,
-            dom::NodeData::Document => 9,
-            dom::NodeData::DocumentFragment => 11,
-            dom::NodeData::ProcessingInstruction(_) => 7,
-            dom::NodeData::DocumentType(_) => 10,
-        })
+        .map(|n| node_type(&state.doc.borrow().get(n).data))
         .unwrap_or(1);
     rv.set_int32(ty);
 }
 
-/// `__rect(id) -> { x, y, width, height, top, left, right, bottom } | null`
+/// `__rect(id[, scrollX, scrollY]) -> { x, y, width, height, top, left, right, bottom } | null`
 ///
 /// Looks `id` up in the engine-pushed `layout_rects`. The stored rect is document-absolute
-/// (top-origin, CSS px); this returns it **viewport-relative** by subtracting `viewport_scroll_y`
-/// vertically (there is no horizontal scroll, so `left == x_abs`). Returns `null` when the node has
+/// (top-origin, CSS px). Optional ancestor scroll totals replace the translations in the
+/// snapshot before converting to viewport coordinates. Returns `null` when the node has
 /// no laid-out box (detached / display:none / before the first push), so the JS wrapper can fall
 /// back to a zero-rect rather than throw.
 pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
@@ -912,9 +996,26 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
         }
     };
     let scroll_y = state.viewport_scroll_y.get();
-    // Viewport-relative: subtract scroll (vertical only; no horizontal scroll tracked).
-    let left = ax;
-    let top = ay - scroll_y;
+    let mut left = ax;
+    let mut top = ay - scroll_y;
+    if args.length() >= 3 {
+        left -= args.get(1).number_value(scope).unwrap_or_default() as f32;
+        top -= args.get(2).number_value(scope).unwrap_or_default() as f32;
+        // A forced layout clears applied_scroll, whereas a painted snapshot
+        // already includes translations from each scrolled ancestor.
+        let applied = state.applied_scroll.borrow();
+        if !applied.is_empty() {
+            let doc = state.doc.borrow();
+            let mut parent = node.and_then(|n| doc.get(n).parent);
+            while let Some(p) = parent {
+                if let Some(&(x, y)) = applied.get(&p.0) {
+                    left += x;
+                    top += y;
+                }
+                parent = doc.get(p).parent;
+            }
+        }
+    }
     let obj = Value::Obj(scope.new_object());
     let mut put = |k: &str, v: f32| {
         let key = k;
@@ -932,8 +1033,6 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
     rv.set(obj);
 }
 
-/// Minimal standard-base64 encoder (no deps): RGBA pixel blocks are bridged to JS as a base64
-/// string which JS decodes with the built-in `atob`. Used by `__canvasPixels` for `getImageData`.
 pub(crate) fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -958,101 +1057,33 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// `__canvasPixels(id, sx, sy, sw, sh) -> { w, h, b64 } | null`
-///
-/// Read a sub-rect of a `<canvas>`'s (or `<img>`'s) rasterized RGBA pixels, pushed back by the
-/// engine after it rasterized the display list. Returns the clipped width/height plus a base64
-/// string of `w*h*4` RGBA bytes (out-of-bounds pixels are transparent). `null` if no pixels exist
-/// yet for that node (canvas not rendered — `getImageData` then returns a zeroed buffer). Reflects
-/// the PREVIOUS frame's pixels (a one-render lag).
-pub(crate) fn prim_canvas_pixels(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let id = args.get(0).number_value(scope).unwrap_or(-1.0);
-    let sx = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
-    let sy = args.get(2).number_value(scope).unwrap_or(0.0) as i64;
-    let sw = (args.get(3).number_value(scope).unwrap_or(0.0) as i64).max(0);
-    let sh = (args.get(4).number_value(scope).unwrap_or(0.0) as i64).max(0);
-    if id < 0.0 || sw == 0 || sh == 0 {
-        rv.set_null();
+fn prim_media_playing(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
+    let Some(id) = arg_node(scope, &args, 0) else {
         return;
-    }
+    };
+    let playing = arg_str(scope, &args, 1) == "true";
     let state = host_state(scope);
-    let map = state.canvas_pixels.borrow();
-    let (cw, ch, px) = match map.get(&(id as usize)) {
-        Some(v) => v,
-        None => {
-            rv.set_null();
-            return;
-        }
-    };
-    let cw = *cw as i64;
-    let ch = *ch as i64;
-    // Copy the requested sub-rect, filling out-of-bounds with transparent black.
-    let mut out = vec![0u8; (sw * sh * 4) as usize];
-    for row in 0..sh {
-        let srcy = sy + row;
-        if srcy < 0 || srcy >= ch {
-            continue;
-        }
-        for col in 0..sw {
-            let srcx = sx + col;
-            if srcx < 0 || srcx >= cw {
-                continue;
-            }
-            let si = ((srcy * cw + srcx) * 4) as usize;
-            let di = ((row * sw + col) * 4) as usize;
-            out[di..di + 4].copy_from_slice(&px[si..si + 4]);
-        }
+    let mut doc = state.doc.borrow_mut();
+    if matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "video")
+        && doc.media_playing.get(&id) != Some(&playing)
+    {
+        Arc::make_mut(&mut doc.media_playing).insert(id, playing);
+        state.bump_dom_version();
     }
-    let obj = Value::Obj(scope.new_object());
-    let put_num = |scope: &mut Ctx, obj: &Value, k: &str, v: f64| {
-        let key = k;
-        let val = Value::Num(v);
-        let _ = scope.member_set(obj, key, val);
-    };
-    put_num(scope, &obj, "w", sw as f64);
-    put_num(scope, &obj, "h", sh as f64);
-    let b64 = base64_encode(&out);
-    let key = "b64";
-    let val = js_str(scope, &b64);
-    let _ = scope.member_set(&obj, key, val);
-    rv.set(obj);
 }
 
-/// `__rasterizeCanvas(commandsJson, width, height) -> string | null`
-///
-/// Synchronously rasterize a SINGLE canvas's 2D display list into straight-alpha RGBA8 pixels
-/// (`width*height*4` bytes) and return them base64-encoded (JS decodes with `atob`). Returns `null`
-/// if the JSON cannot be parsed into a canvas list. This powers `OffscreenCanvas` operations that
-/// must read pixels back in-Session (getImageData / convertToBlob / transferToImageBitmap) without a
-/// round-trip through the engine.
-///
-/// `commandsJson` is the SAME shape `__canvasLists()` produces for one canvas — a one-element JSON
-/// array `[{id,width,height,commands:[...]}]` — so the JS side can reuse its existing serializer.
-/// `width`/`height` are passed for the caller's convenience but the bitmap size is taken from the
-/// parsed canvas list entry (its `width`/`height`), matching `parse_canvas_lists`.
-///
-/// NOTE: text glyphs and `drawImage`-from-node are NOT rendered here yet — there is no system font
-/// or decoded-source map available in-Session, so `font = None` and an empty `sources` map are used.
-/// Those ops are simply skipped (acceptable for offscreen for now).
-pub(crate) fn prim_rasterize_canvas(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let json = arg_str(scope, &args, 0);
-    let _width = args.get(1).number_value(scope).unwrap_or(0.0);
-    let _height = args.get(2).number_value(scope).unwrap_or(0.0);
-    let lists = paint::canvas::parse_canvas_lists(&json);
-    let cv = match lists.first() {
-        Some(cv) => cv,
-        None => {
-            rv.set_null();
-            return;
-        }
+/// Register a newly constructed image without exposing a synthetic attribute.
+pub(crate) fn prim_register_image(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
+    let Some(id) = arg_node(scope, &args, 0) else {
+        return;
     };
-    // No system font / drawImage sources in-Session: text + drawImage-from-node are skipped.
-    let sources: std::collections::HashMap<usize, (&[u8], u32, u32)> =
-        std::collections::HashMap::new();
-    let img = paint::canvas::rasterize_canvas(cv, None, &sources);
-    let b64 = base64_encode(&img.rgba);
-    let val = js_str(scope, &b64);
-    rv.set(val);
+    let state = host_state(scope);
+    let mut doc = state.doc.borrow_mut();
+    if matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "img") {
+        Arc::make_mut(&mut doc.constructed_images)
+            .entry(id)
+            .or_insert(0);
+    }
 }
 
 /// `__naturalSize(id) -> { w, h }`
@@ -1074,6 +1105,9 @@ pub(crate) fn prim_natural_size(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     };
     put("w", w);
     put("h", h);
+    if let Some(rev) = node.and_then(|id| state.doc.borrow().constructed_images.get(&id).copied()) {
+        let _ = scope.member_set(&obj, "request", Value::Num(rev as f64));
+    }
     rv.set(obj);
 }
 
@@ -1096,13 +1130,36 @@ pub(crate) fn prim_detach_array_buffer(scope: &mut Ctx, args: NativeArgs, rv: &m
     rv.set(Value::Bool(detached));
 }
 
-/// `__elemMetrics(id) -> { ow, oh, ot, ol, sw, sh } | null`
+/// CSSOM View measures scrollable overflow from the start of each flow
+/// axis. Flex reversals flip the main and cross axes independently.
+fn reversed_scroll_axes(style: &style::ComputedStyle) -> (bool, bool) {
+    use style::{Display, EdgeSide, FlexDirection, FlexWrap, WritingMode};
+    let (block, inline) = style.writing_mode.start_edges(style.direction);
+    let mut leftward = matches!(block, EdgeSide::Right) || matches!(inline, EdgeSide::Right);
+    let mut upward = matches!(block, EdgeSide::Bottom) || matches!(inline, EdgeSide::Bottom);
+    if matches!(style.display, Display::Flex | Display::InlineFlex) {
+        let row = matches!(
+            style.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
+        let horizontal = row == (style.writing_mode == WritingMode::HorizontalTb);
+        let main = matches!(
+            style.flex_direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        let cross = style.flex_wrap == FlexWrap::WrapReverse;
+        leftward ^= if horizontal { main } else { cross };
+        upward ^= if horizontal { cross } else { main };
+    }
+    (leftward, upward)
+}
+
+/// `__elemMetrics(id) -> { ow, oh, ot, ol, op, sw, sh } | null`
 ///
 /// Box metrics for `offsetWidth/Height/Top/Left`, `clientWidth/Height`, `scrollWidth/Height`:
 /// - `ow`/`oh` = border-box width/height (offsetWidth/Height; clientWidth/Height ≈ same — we do
 ///   not subtract borders/scrollbars).
-/// - `ot`/`ol` = document-absolute top/left (offsetTop/Left — a simplification; real offsetTop is
-///   relative to `offsetParent`, but we report absolute coordinates).
+/// - `ot`/`ol` = layout offsets, `op` = offset parent node id or -1.
 /// - `sw`/`sh` = the union of the element's client box and laid-out descendant border boxes.
 ///   The document root / `<html>` / `<body>` use the full document height.
 /// Returns `null` when the node has no laid-out box.
@@ -1117,10 +1174,12 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
     let client_box = node.and_then(|n| {
         rect.map(|(_, _, w, h)| {
             with_cascade_map(&state, |_doc, map| {
-                map.get(&n).map_or((w, h), |cs| {
+                map.get(&n).map_or((w, h, 0., 0.), |cs| {
                     (
                         (w - cs.border.left - cs.border.right).max(0.0).round(),
                         (h - cs.border.top - cs.border.bottom).max(0.0).round(),
+                        cs.border.left,
+                        cs.border.top,
                     )
                 })
             })
@@ -1133,7 +1192,8 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             // a border box from the cascade so reads like `clientHeight` reflect explicit sizes.
             match node.and_then(|n| {
                 with_cascade_map(&state, |_doc, map| {
-                    map.get(&n).map(|cs| {
+                    // Hidden elements generate no boxes, regardless of padding and borders.
+                    map.get(&n).filter(|cs| !cs.display_none).map(|cs| {
                         let bw = cs.width.unwrap_or(0.0)
                             + cs.padding.left
                             + cs.padding.right
@@ -1170,58 +1230,147 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
             }
         })
         .unwrap_or(false);
+    let (client_w, client_h, client_left, client_top) = client_box.unwrap_or((w, h, 0., 0.));
     let (sw, sh) = if is_root {
         // Viewport width ≈ the root border-box width here; full document height for scrollHeight.
         (w, state.doc_height.get().max(h))
     } else {
-        // CSSOM View's scrolling area includes positive overflow from descendants. Walk the DOM
-        // ancestry for every laid-out rect so nested boxes contribute even though the layout table
-        // is flat by node id here. Negative overflow does not extend the start edge.
+        // Count a clipping box itself, then propagate only the axes on which
+        // its descendants can still contribute to the owner's scrolling area.
         let rects = state.layout_rects.borrow();
-        let doc = state.doc.borrow();
-        let mut right = ax + client_box.map(|v| v.0).unwrap_or(w);
-        let mut bottom = ay + client_box.map(|v| v.1).unwrap_or(h);
+        // The scrolling area starts at the padding edge, inside the owner's borders.
+        let left = ax + client_left;
+        let top = ay + client_top;
+        let mut width = client_w;
+        let mut height = client_h;
         if let Some(owner) = node {
-            for (&id, &(rx, ry, rw, rh)) in rects.iter() {
-                let mut cur = if id < doc.len() {
-                    doc.get(dom::NodeId(id)).parent
-                } else {
-                    None
-                };
-                let mut descendant = false;
-                while let Some(parent) = cur {
-                    if parent == owner {
-                        descendant = true;
-                        break;
+            // Undo only this owner's visual translation. Pending JS writes have
+            // not moved the rects yet, and outer offsets cancel against ax/ay.
+            let (dx, dy) = state
+                .applied_scroll
+                .borrow()
+                .get(&owner.0)
+                .copied()
+                .unwrap_or_default();
+            with_cascade_map(&state, |doc, map| {
+                let container = map.get(&owner);
+                let (leftward, upward) = container.map(reversed_scroll_axes).unwrap_or_default();
+                // Vertical block layout already positions block children from the
+                // appropriate physical edges. Projecting again counts margins twice.
+                let vertical_blocks = container.is_some_and(|s| {
+                    s.writing_mode != style::WritingMode::HorizontalTb
+                        && matches!(
+                            s.display,
+                            style::Display::Block | style::Display::InlineBlock
+                        )
+                });
+                let padding = container.map(|s| s.padding).unwrap_or_default();
+                let mut pending = vec![(owner, true, true, left + client_w, top + client_h)];
+                while let Some((parent, x, y, origin_x, origin_y)) = pending.pop() {
+                    for &child in &doc.get(parent).children {
+                        let mut axes = (x, y);
+                        let (mut start_x, mut start_y) = (origin_x, origin_y);
+                        if let Some(&(rx, ry, rw, rh)) = rects.get(&child.0) {
+                            let (rx, ry) = (rx + dx, ry + dy);
+                            // Flow layout places margin boxes from the physical
+                            // left/top. For reversed axes, project that same
+                            // flow offset from the opposite padding and margin
+                            // edges. Keep the resulting origin for the subtree,
+                            // so descendants contribute their actual near edge.
+                            // Positioned boxes already have physical offsets.
+                            if parent == owner && (leftward || upward) {
+                                if let Some(child_style) = map.get(&child).filter(|s| {
+                                    !(vertical_blocks && s.display == style::Display::Block)
+                                        && !matches!(
+                                            s.position,
+                                            style::Position::Absolute | style::Position::Fixed
+                                        )
+                                }) {
+                                    let m = child_style.margin;
+                                    if leftward {
+                                        let offset = rx - left - padding.left - m.left;
+                                        start_x = rx + rw + offset + padding.right + m.right;
+                                    }
+                                    if upward {
+                                        let offset = ry - top - padding.top - m.top;
+                                        start_y = ry + rh + offset + padding.bottom + m.bottom;
+                                    }
+                                }
+                            }
+                            if x {
+                                width = width.max(if leftward {
+                                    start_x - rx
+                                } else {
+                                    rx + rw - left
+                                });
+                            }
+                            if y {
+                                height =
+                                    height.max(if upward { start_y - ry } else { ry + rh - top });
+                            }
+                            if let Some(style) = map.get(&child) {
+                                let clips = |axis: &str| {
+                                    matches!(
+                                        style.extra_properties.get(axis).map(String::as_str),
+                                        Some("hidden" | "clip" | "scroll" | "auto")
+                                    )
+                                };
+                                axes = (x && !clips("overflow-x"), y && !clips("overflow-y"));
+                            }
+                        }
+                        if (axes.0 || axes.1) && !doc.get(child).children.is_empty() {
+                            pending.push((child, axes.0, axes.1, start_x, start_y));
+                        }
                     }
-                    cur = doc.get(parent).parent;
                 }
-                if descendant {
-                    right = right.max(rx + rw);
-                    bottom = bottom.max(ry + rh);
-                }
-            }
+            });
         }
-        ((right - ax).max(w), (bottom - ay).max(h))
+        (width, height)
     };
     // `offsetTop`/`offsetLeft` are relative to the offsetParent — the nearest positioned ancestor
     // (per CSSOM-View): subtract its border-box origin and its top/left border widths
     // (clientTop/clientLeft). With no positioned ancestor we keep document-absolute coordinates
     // (offsetParent ≈ body at the origin), preserving prior behavior. `ax`/`ay` are the node's
     // document-absolute border-box origin (CSS px), the same space `layout_rects` stores.
+    let mut offset_parent = None;
     let (ol, ot) = {
         let rects = state.layout_rects.borrow();
         with_cascade_map(&state, |doc, map| {
-            let mut cur = node.and_then(|n| doc.get(n).parent);
+            let position = node.and_then(|n| map.get(&n)).map(|cs| cs.position);
+            let mut cur = node
+                .filter(|_| rect.is_some() && !is_root)
+                .and_then(|n| doc.get(n).parent);
+            let fixed = position == Some(style::Position::Fixed);
             let mut positioned = None;
+            // Client rects include visual scroll translations. Undo them through
+            // the offset parent itself. Higher ancestors move both origins alike.
+            let applied = state.applied_scroll.borrow();
+            let (mut layout_x, mut layout_y) = (ax, ay);
             while let Some(p) = cur {
+                if let Some(&(dx, dy)) = applied.get(&p.0) {
+                    layout_x += dx;
+                    layout_y += dy;
+                }
                 if matches!(doc.get(p).data, dom::NodeData::Element(_))
-                    && map
-                        .get(&p)
-                        .map(|cs| cs.position != style::Position::Static)
-                        .unwrap_or(false)
+                    && map.get(&p).is_some_and(|cs| {
+                        cs.transform.is_some()
+                            || (!fixed && cs.position != style::Position::Static)
+                            || (position == Some(style::Position::Static)
+                                && matches!(&doc.get(p).data, dom::NodeData::Element(el)
+                                    if matches!(el.tag.as_str(), "td" | "th" | "table")))
+                    })
+                    && rects.contains_key(&p.0)
                 {
+                    offset_parent = Some(p);
                     positioned = Some(p);
+                    break;
+                }
+                // A static body is the fallback parent, but its margins
+                // do not shift the document coordinate origin.
+                if !fixed
+                    && matches!(&doc.get(p).data, dom::NodeData::Element(el) if el.tag == "body")
+                {
+                    offset_parent = Some(p);
                     break;
                 }
                 cur = doc.get(p).parent;
@@ -1232,44 +1381,34 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
                         .get(&p)
                         .map(|cs| (cs.border.left, cs.border.top))
                         .unwrap_or((0.0, 0.0));
-                    (ax - px - bl, ay - py - bt)
+                    (layout_x - px - bl, layout_y - py - bt)
                 }
-                None => (ax, ay),
+                None => (layout_x, layout_y),
             }
         })
     };
-    let (client_left, client_top) = node.filter(|_| rect.is_some()).map_or((0.0, 0.0), |n| {
-        with_cascade_map(&state, |_doc, map| {
-            map.get(&n).map_or((0.0, 0.0), |cs| {
-                (cs.border.left.round(), cs.border.top.round())
-            })
-        })
-    });
     let obj = Value::Obj(scope.new_object());
     let mut put = |k: &str, v: f32| {
         let key = k;
         let val = Value::Num(v as f64);
         let _ = scope.member_set(&obj, key, val);
     };
-    // For the document root (`<html>`/`<body>`/Document), `clientWidth`/`clientHeight` are the
-    // viewport's content box — approximated by the laid-out border box (`w`/`h`) — rather than the
-    // cascade `width`/`height` (which are `auto` → 0 for an unsized root). Without this,
-    // `documentElement.clientWidth` would read 0 and break viewport-bounds math (CSSOM-View tests).
-    let (cw, ch) = if is_root {
-        (w, h)
-    } else {
-        client_box.unwrap_or((w, h))
-    };
+    // Viewport client sizes are handled by the native getters before layout.
     put("ow", w);
     put("oh", h);
-    put("cw", cw);
-    put("ch", ch);
-    put("cl", client_left);
-    put("ct", client_top);
+    put("cw", client_w);
+    put("ch", client_h);
+    put("cl", client_left.round());
+    put("ct", client_top.round());
     put("ot", ot);
     put("ol", ol);
     put("sw", sw.round());
     put("sh", sh.round());
+    let _ = scope.member_set(
+        &obj,
+        "op",
+        Value::Num(offset_parent.map_or(-1.0, |p| p.0 as f64)),
+    );
     rv.set(obj);
 }
 
@@ -1291,19 +1430,23 @@ pub(crate) fn prim_set_text_content(scope: &mut Ctx, args: NativeArgs, _rv: &mut
     let state = host_state(scope);
     if let Some(n) = node {
         state.bump_dom_version(); // invalidate getComputedStyle cache
-                                  // For Text/Comment nodes, setting textContent/data is a `characterData` mutation; capture
+                                  // For CharacterData nodes, setting textContent/data is a `characterData` mutation; capture
                                   // the old string value first (for `characterDataOldValue`). For elements it replaces the
                                   // subtree (we don't emit a childList record for that simplification).
         let char_old = if state.observers_active.get() {
             match &state.doc.borrow().get(n).data {
                 dom::NodeData::Text(t) => Some(("characterData", t.clone())),
                 dom::NodeData::Comment(c) => Some(("characterData", c.clone())),
+                dom::NodeData::ProcessingInstruction(pi) => {
+                    Some(("characterData", pi.data.clone()))
+                }
                 _ => None,
             }
         } else {
             None
         };
         crate::iframe::detach_subtree(scope, n, false);
+        state.note_document_names(n);
         set_text_content(&mut state.doc.borrow_mut(), n, &text);
         if let Some((_, old)) = char_old {
             state.record_mutation(MutationRec {
@@ -1348,7 +1491,17 @@ pub(crate) fn prim_set_inner_html(scope: &mut Ctx, args: NativeArgs, _rv: &mut N
     if let Some(n) = node {
         crate::iframe::detach_subtree(scope, n, false);
         state.bump_dom_version(); // invalidate getComputedStyle cache (subtree replaced)
-        set_inner_html(&mut state.doc.borrow_mut(), n, &html);
+        state.note_document_names(n);
+        let mut doc = state.doc.borrow_mut();
+        set_inner_html(&mut doc, n, &html);
+        // The last selected option in the entire inserted fragment wins.
+        for child in doc.get(n).children.clone().into_iter().rev() {
+            if environment::elements::controls::inserted(&mut doc, child) {
+                break;
+            }
+        }
+        drop(doc);
+        state.note_document_names(n);
     }
 }
 
@@ -1363,6 +1516,9 @@ pub(crate) fn prim_parse_html_sections(scope: &mut Ctx, args: NativeArgs, _rv: &
     let state = host_state(scope);
     state.bump_dom_version();
     parse_html_into_sections(&mut state.doc.borrow_mut(), head, body, &html);
+    for section in [head, body].into_iter().flatten() {
+        state.note_document_names(section);
+    }
 }
 
 /// `__innerText(id) -> string` — the `innerText`/`outerText` getter (rendered-text algorithm).
@@ -1370,11 +1526,7 @@ pub(crate) fn prim_inner_text(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     let node = arg_node(scope, &args, 0);
     let state = host_state(scope);
     // innerText/outerText are HTMLElement-only; leave the return value `undefined` for SVG/MathML.
-    let s = node.and_then(|n| {
-        with_cascade_map(&state, |doc, map| {
-            inner_text::is_html_element(doc, n).then(|| inner_text::inner_text(doc, map, n))
-        })
-    });
+    let s = node.and_then(|n| crate::style_query::rendered_text(&state, n));
     if let Some(s) = s {
         let v = js_str(scope, &s);
         rv.set(v);
@@ -1392,6 +1544,7 @@ pub(crate) fn prim_set_inner_text(scope: &mut Ctx, args: NativeArgs, _rv: &mut N
             return;
         }
         state.bump_dom_version(); // invalidate getComputedStyle cache (subtree replaced)
+        state.note_document_names(n);
         inner_text::set_inner_text(&mut state.doc.borrow_mut(), n, &text);
     }
 }
@@ -1407,6 +1560,7 @@ pub(crate) fn prim_set_outer_text(scope: &mut Ctx, args: NativeArgs, rv: &mut Na
         Some(n) if !inner_text::is_html_element(&state.doc.borrow(), n) => true,
         Some(n) => {
             state.bump_dom_version();
+            state.note_document_names(n);
             inner_text::set_outer_text(&mut state.doc.borrow_mut(), n, &text)
         }
         None => false,
@@ -1423,6 +1577,16 @@ pub(crate) fn prim_get_element_by_id(scope: &mut Ctx, args: NativeArgs, rv: &mut
         find_by_id(&d, d.root(), &id)
     };
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
+}
+
+fn prim_element_matches(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
+    let node = arg_node(scope, &args, 0);
+    let selectors = arg_str(scope, &args, 1);
+    let state = host_state(scope);
+    match node.and_then(|id| style::element_matches(&state.doc.borrow(), id, &selectors)) {
+        Some(matched) => rv.set_bool(matched),
+        None => rv.set_null(),
+    }
 }
 
 /// `__querySelectorAll(sel) -> [id...]`
@@ -1555,13 +1719,6 @@ pub(crate) fn prim_head_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeRe
     rv.set_double(found.map(|n| n.0 as f64).unwrap_or(-1.0));
 }
 
-/// `__rootId() -> id` (the Document root node)
-pub(crate) fn prim_root_id(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let state = host_state(scope);
-    let root = state.doc.borrow().root();
-    rv.set_double(root.0 as f64);
-}
-
 /// `__titleText() -> string`
 pub(crate) fn prim_title_text(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
     let state = host_state(scope);
@@ -1571,21 +1728,13 @@ pub(crate) fn prim_title_text(scope: &mut Ctx, _args: NativeArgs, rv: &mut Nativ
             .map(|n| text_content(&d, n))
             .unwrap_or_default()
     };
+    let s = s.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
     let v = js_str(scope, &s);
     rv.set(v);
 }
 
-/// Append `"key":"<escaped value>"` to a JSON object body, with a trailing comma.
-fn json_field(out: &mut String, key: &str, value: &str) {
-    out.push('"');
-    out.push_str(key);
-    out.push_str("\":");
-    json_escape_into(value, out);
-    out.push(',');
-}
-
 /// Append a JSON string literal (with surrounding quotes) for `s` to `out`.
-fn json_escape_into(s: &str, out: &mut String) {
+pub(crate) fn json_escape_into(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -1599,126 +1748,6 @@ fn json_escape_into(s: &str, out: &mut String) {
         }
     }
     out.push('"');
-}
-
-/// Serialize a parsed URL into the component record the JS `URL`/`parseURL` layer expects.
-fn url_to_record(u: &wurl::Url) -> String {
-    let mut s = String::from("{");
-    json_field(&mut s, "href", &u.href());
-    json_field(&mut s, "protocol", &format!("{}:", u.scheme()));
-    json_field(&mut s, "username", u.username());
-    json_field(&mut s, "password", u.password());
-    json_field(&mut s, "host", &u.host_str());
-    json_field(&mut s, "hostname", &u.hostname());
-    json_field(&mut s, "port", &u.port_str());
-    json_field(&mut s, "pathname", &u.path_str());
-    json_field(&mut s, "search", &u.query_str());
-    json_field(&mut s, "hash", &u.fragment_str());
-    json_field(&mut s, "origin", &u.origin());
-    s.push_str(&format!("\"opaque\":{}", u.cannot_be_a_base()));
-    s.push('}');
-    s
-}
-
-/// `__urlParse(input, base|null) -> recordJSON | null`. WHATWG URL parsing via our spec-compliant
-/// parser ([`wurl`]). Returns the component record as JSON, or null on a parse failure
-/// (the JS `URL` constructor then throws).
-pub(crate) fn prim_url_parse(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    use wurl::Url;
-    let input = arg_str(scope, &args, 0);
-    let base_arg = args.get(1);
-    // Optional 3rd arg: the document's character encoding (for query encoding in non-UTF-8 docs).
-    let enc = args.get(2);
-    let enc = if enc.is_string() {
-        Some(enc.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    let base_str = if base_arg.is_string() {
-        Some(base_arg.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    let base = base_str.as_deref().and_then(|b| Url::parse(b).ok());
-    let parsed = match (&base_str, &base) {
-        // A base was given but didn't parse -> failure.
-        (Some(_), None) => Err(()),
-        _ => match &enc {
-            Some(e) => Url::parse_in_document(&input, base.as_ref(), e),
-            None => match base.as_ref() {
-                Some(b) => Url::parse_with_base(&input, b),
-                None => Url::parse(&input),
-            },
-        },
-    };
-    match parsed {
-        Ok(u) => {
-            let rec = url_to_record(&u);
-            let v = js_str(scope, &rec);
-            rv.set(v);
-        }
-        Err(_) => rv.set_null(),
-    }
-}
-
-/// `__urlSet(href, prop, value) -> recordJSON | null`. Apply a WHATWG URL setter (protocol/username/
-/// password/host/hostname/port/pathname/search/hash) to an already-valid `href` and reserialize.
-/// Returns the updated record, or null if `href` itself doesn't parse. Invalid setter values are
-/// ignored (no-op) exactly as the URL setters specify.
-pub(crate) fn prim_url_set(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    use wurl::Url;
-    let href = arg_str(scope, &args, 0);
-    let prop = arg_str(scope, &args, 1);
-    // Pass the raw value: the parser-based setters strip ASCII tab/newline inside the basic parser
-    // (so a value like "\n\n\t" for `port` is non-empty here, runs through the parser to an empty
-    // buffer, and leaves the port unchanged — rather than being treated as the empty string), and
-    // username/password percent-encode tab/newline (%09/%0A/%0D).
-    let value = arg_str(scope, &args, 2);
-    let mut u = match Url::parse(&href) {
-        Ok(u) => u,
-        Err(_) => {
-            rv.set_null();
-            return;
-        }
-    };
-    // The href setter signals an invalid value (which the JS layer turns into a throw) by failing.
-    if prop == "href" && Url::parse(&value).is_err() {
-        rv.set_null();
-        return;
-    }
-    u.set(&prop, &value);
-    let rec = url_to_record(&u);
-    let v = js_str(scope, &rec);
-    rv.set(v);
-}
-
-/// `__formDecode(s) -> string`. application/x-www-form-urlencoded decode: `+` -> space, percent-decode
-/// each valid `%XX`, then UTF-8 decode with replacement (invalid byte sequences -> U+FFFD). Done in
-/// Rust so invalid UTF-8 (e.g. `%FE%FF`) yields replacement characters, matching the URL standard.
-pub(crate) fn prim_form_decode(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let s = arg_str(scope, &args, 0);
-    let b = s.as_bytes();
-    let mut bytes: Vec<u8> = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'+' {
-            bytes.push(b' ');
-            i += 1;
-        } else if b[i] == b'%'
-            && i + 2 < b.len()
-            && b[i + 1].is_ascii_hexdigit()
-            && b[i + 2].is_ascii_hexdigit()
-        {
-            bytes.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(0));
-            i += 3;
-        } else {
-            bytes.push(b[i]);
-            i += 1;
-        }
-    }
-    let decoded = String::from_utf8_lossy(&bytes);
-    let v = js_str(scope, &decoded);
-    rv.set(v);
 }
 
 /// `__fetch(url) -> string | null`
@@ -1765,7 +1794,9 @@ pub(crate) fn prim_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRetur
 pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let method = arg_str(scope, &args, 0);
     let raw = arg_str(scope, &args, 1);
-    let body = arg_str(scope, &args, 2);
+    let body = scope
+        .typed_array_bytes(&args.get(2))
+        .unwrap_or_else(|| arg_str(scope, &args, 2).into_bytes());
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
@@ -1784,7 +1815,7 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
     let envelope = (host_state(scope).request_fetcher)(&method, &resolved, &body, &headers_json);
     match envelope {
         Some(s) => {
-            let v = js_str(scope, &s);
+            let v = js_str(scope, &s.into_json());
             rv.set(v);
         }
         None => rv.set_null(),
@@ -1804,7 +1835,9 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
 pub(crate) fn prim_start_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
     let method = arg_str(scope, &args, 0);
     let raw = arg_str(scope, &args, 1);
-    let body = arg_str(scope, &args, 2);
+    let body = scope
+        .typed_array_bytes(&args.get(2))
+        .unwrap_or_else(|| arg_str(scope, &args, 2).into_bytes());
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
@@ -1843,7 +1876,7 @@ pub(crate) fn prim_start_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut Nativ
     rv.set(Value::Num(id as f64));
 }
 
-/// `__wsConnect(url) -> id (number)`
+/// `__wsConnect(url, protocols) -> id (number)`
 ///
 /// Backs `new WebSocket(url)`. Allocates a socket id, then asks the host `ws_connector` to spawn a
 /// background socket thread (which runs `net::ws_run`). On success the per-socket outgoing sender is
@@ -1870,7 +1903,9 @@ pub(crate) fn prim_ws_connect(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     let state = host_state(scope);
     let id = state.next_ws_id.fetch_add(1, Ordering::Relaxed);
     let evt_tx = state.ws_evt_tx.clone();
-    match (state.ws_connector)(resolved, id, evt_tx) {
+    let protocols = arg_str(scope, &args, 1);
+    state.ws_connecting.borrow_mut().insert(id);
+    match (state.ws_connector)(resolved, protocols, id, evt_tx) {
         Ok(out_tx) => {
             state.ws_senders.borrow_mut().insert(id, out_tx);
         }
@@ -1909,7 +1944,7 @@ pub(crate) fn prim_ws_close(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
 }
 
 // ---------------------------------------------------------------------------------------------
-// Installation: register native primitives + evaluate the JS bootstrap onto a fresh context.
+// Installation: register native primitives on a fresh context.
 // ---------------------------------------------------------------------------------------------
 
 /// Define a native function on `target` under `name`.
@@ -1919,12 +1954,20 @@ pub(crate) fn set_fn(
     name: &str,
     cb: fn(&mut Ctx, NativeArgs, &mut NativeReturn),
 ) {
-    let host_context = crate::HostContext::current();
+    let global = scope.global_this();
+    if scope
+        .realm_resource_for_host::<HostContext>(&global)
+        .is_none()
+    {
+        scope.set_realm_resource_for_host(&global, Rc::new(HostContext::current()));
+    }
     let func = scope.new_native_fn(
         name,
         0,
         Rc::new(move |scope, _this, args| {
-            let _host = host_context.enter();
+            let _host = scope
+                .realm_resource_for_host::<HostContext>(&scope.global_this())
+                .map(|host| host.enter());
             let mut rv = NativeReturn::default();
             cb(scope, NativeArgs::new(args), &mut rv);
             rv.finish()
@@ -1935,118 +1978,58 @@ pub(crate) fn set_fn(
         .unwrap_or_else(|_| panic!("native function installation"));
 }
 
-/// Install the `__consoleLog` native sink. The JS `console` object (built in the bootstrap) calls
+/// Install the `__consoleLog` native sink. The native `console` object calls
 /// it. On the no-DOM `Runtime::eval` path it is the only thing installed besides timers.
-pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) {
+pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<(), Value> {
     set_fn(scope, global, "__consoleLog", prim_console_log);
-    // A minimal `console` whose methods all funnel into `__consoleLog`. (The browser-env bootstrap
-    // does not touch console; this is the canonical one used everywhere.)
-    let src = r#"
-    (function () {
-      function log() { __consoleLog.apply(null, Array.prototype.slice.call(arguments)); }
-      globalThis.console = { log: log, info: log, warn: log, error: log, debug: log,
-        trace: log, dir: log, table: log, group: log, groupEnd: function(){}, groupCollapsed: log,
-        assert: function(c){ if(!c){ log.apply(null, Array.prototype.slice.call(arguments,1)); } },
-        count: function(){}, time: function(){}, timeEnd: function(){} };
-    })();
-    "#;
-    eval_internal(scope, src, "<console>");
-}
-
-/// `__observersActive(bool)` — JS sets this true when the first `MutationObserver` is registered
-/// and false when the last disconnects. Gates whether the mutation primitives record anything.
-/// `__commitSelection(startEl, startOff, endEl, endOff)` — record the active programmatic text
-/// selection (boundary *elements* + char offsets, document order) so the engine can paint the
-/// `::selection` highlight. Called by `getSelection()` mutators. Any missing/invalid boundary clears
-/// the selection.
-pub(crate) fn prim_commit_selection(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let sel = match (arg_node(scope, &args, 0), arg_node(scope, &args, 2)) {
-        (Some(s), Some(e)) => {
-            let so = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u32;
-            let eo = args.get(3).number_value(scope).unwrap_or(0.0).max(0.0) as u32;
-            Some((s.0, so, e.0, eo))
-        }
-        _ => None,
-    };
-    crate::set_active_selection(sel);
-}
-
-/// `__clearHighlights()` — drop all CSS Custom Highlight registrations (the JS worker rebuilds them
-/// from scratch on every `CSS.highlights`/`Highlight` change).
-pub(crate) fn prim_clear_highlights(_scope: &mut Ctx, _args: NativeArgs, _rv: &mut NativeReturn) {
-    crate::clear_active_highlights();
-}
-
-/// `__addHighlight(name, nodeId)` — register that `nodeId` is covered by the highlight `name`
-/// (its `::highlight(name)` pseudo applies). Called once per node in each registered highlight's
-/// ranges.
-pub(crate) fn prim_add_highlight(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let name = arg_str(scope, &args, 0);
-    if let Some(node) = arg_node(scope, &args, 1) {
-        if !name.is_empty() {
-            crate::add_active_highlight(node.0, name);
-        }
+    let console = Value::Obj(scope.new_object());
+    let log = scope.member_get(global, "__consoleLog")?;
+    for method in [
+        "log",
+        "info",
+        "warn",
+        "error",
+        "debug",
+        "trace",
+        "dir",
+        "table",
+        "group",
+        "groupCollapsed",
+    ] {
+        scope.member_set(&console, method, log.clone())?;
     }
-}
-
-pub(crate) fn prim_observers_active(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeReturn) {
-    let active = args.get(0).boolean_value(scope);
-    let state = host_state(scope);
-    state.observers_active.set(active);
-    if !active {
-        // No observers left: drop any pending records so they don't leak into a later session.
-        state.mutations.borrow_mut().clear();
+    set_fn(scope, &console, "clear", |scope, _, _| {
+        host_state(scope).console.borrow_mut().clear();
+    });
+    for method in ["groupEnd", "count", "time", "timeEnd"] {
+        set_fn(scope, &console, method, |_, _, _| {});
     }
-}
-
-/// `__drainMutations() -> string` — returns the queued mutation records as a JSON array and
-/// clears the queue. Each record: `{kind,target,attr,oldValue,added:[ids],removed:[ids]}`.
-pub(crate) fn prim_drain_mutations(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let state = host_state(scope);
-    let recs = std::mem::take(&mut *state.mutations.borrow_mut());
-    let mut json = String::from("[");
-    for (i, r) in recs.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        json.push_str("{\"kind\":");
-        json.push_str(&js_string_literal(r.kind));
-        json.push_str(",\"target\":");
-        json.push_str(&r.target.0.to_string());
-        json.push_str(",\"attr\":");
-        match &r.attr_name {
-            Some(a) => json.push_str(&js_string_literal(a)),
-            None => json.push_str("null"),
-        }
-        json.push_str(",\"oldValue\":");
-        match &r.old_value {
-            Some(v) => json.push_str(&js_string_literal(v)),
-            None => json.push_str("null"),
-        }
-        json.push_str(",\"added\":[");
-        for (j, id) in r.added.iter().enumerate() {
-            if j > 0 {
-                json.push(',');
+    let assert = scope.new_native_fn(
+        "assert",
+        1,
+        Rc::new(|scope, _, args| {
+            if !args
+                .first()
+                .is_some_and(|condition| condition.boolean_value(scope))
+            {
+                let mut rv = NativeReturn::default();
+                prim_console_log(
+                    scope,
+                    NativeArgs::new(args.get(1..).unwrap_or_default()),
+                    &mut rv,
+                );
+                return rv.finish();
             }
-            json.push_str(&id.0.to_string());
-        }
-        json.push_str("],\"removed\":[");
-        for (j, id) in r.removed.iter().enumerate() {
-            if j > 0 {
-                json.push(',');
-            }
-            json.push_str(&id.0.to_string());
-        }
-        json.push_str("]}");
-    }
-    json.push(']');
-    let s = js_str(scope, &json);
-    rv.set(s);
+            Ok(Value::Undefined)
+        }),
+    );
+    scope.member_set(&console, "assert", assert)?;
+    scope.member_set(global, "console", console)
 }
 
 /// Canonicalize numeric tokens while retaining quoted text and identifier boundaries.
 /// Work on bytes because the syntax being recognized is ASCII; non-ASCII bytes are copied verbatim.
-fn normalize_css_numbers(input: &str) -> String {
+pub(crate) fn normalize_css_numbers(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2113,15 +2096,11 @@ fn normalize_css_numbers(input: &str) -> String {
     String::from_utf8(out).expect("CSS numeric normalization preserves UTF-8")
 }
 
-fn prim_normalize_css_numbers(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn) {
-    let input = arg_str(scope, &args, 0);
-    let normalized = normalize_css_numbers(&input);
-    rv.set(js_str(scope, &normalized));
-}
-
-fn prim_monotonic_now(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
-    let elapsed = host_state(scope).clock_origin.elapsed().as_secs_f64() * 1000.0;
-    rv.set(Value::Num(elapsed));
+/// `__documentNamesVersion()` — see `HostState::document_names_version`.
+fn prim_document_names_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
+    rv.set(Value::Num(
+        host_state(scope).document_names_version.get() as f64
+    ));
 }
 
 fn prim_dom_version(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeReturn) {
@@ -2163,7 +2142,7 @@ fn prim_cached_node_ids(scope: &mut Ctx, _args: NativeArgs, rv: &mut NativeRetur
 }
 
 /// Install the node-id DOM primitives onto `globalThis`.
-pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
+pub(crate) fn install_wrapper_gc(scope: &mut Ctx, global: &Value) {
     let state = host_state(scope);
     scope.set_gc_groups_for_host(
         global,
@@ -2184,20 +2163,26 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
             groups.into_values().collect()
         }),
     );
+}
+
+pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
+    install_wrapper_gc(scope, global);
     set_fn(scope, global, "__cachedNode", prim_cached_node);
     set_fn(scope, global, "__cacheNode", prim_cache_node);
     set_fn(scope, global, "__cachedNodeIds", prim_cached_node_ids);
-    set_fn(scope, global, "__monotonicNow", prim_monotonic_now);
     set_fn(scope, global, "__domVersion", prim_dom_version);
+    set_fn(
+        scope,
+        global,
+        "__documentNamesVersion",
+        prim_document_names_version,
+    );
     set_fn(scope, global, "__inputValue", prim_input_value);
     set_fn(scope, global, "__setInputValue", prim_set_input_value);
     if scope
-        .realm_value_for_host(global, "browser.array")
+        .realm_value_for_host(global, "browser.detach")
         .is_none()
     {
-        let array = scope
-            .member_get(global, "Array")
-            .unwrap_or_else(|_| panic!("Array intrinsic"));
         let harness = scope
             .member_get(global, "$262")
             .unwrap_or_else(|_| panic!("Lumen host intrinsic"));
@@ -2222,7 +2207,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         let array_buffer_byte_length = scope
             .member_get(&desc, "get")
             .unwrap_or_else(|_| panic!("ArrayBuffer getter"));
-        scope.set_realm_value_for_host(global, "browser.array", array);
         scope.set_realm_value_for_host(global, "browser.detach", detach);
         scope.set_realm_value_for_host(
             global,
@@ -2230,12 +2214,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
             array_buffer_byte_length,
         );
     }
-    set_fn(
-        scope,
-        global,
-        "__normalizeCssNumbers",
-        prim_normalize_css_numbers,
-    );
     set_fn(scope, global, "__createElement", prim_create_element);
     set_fn(scope, global, "__createText", prim_create_text);
     set_fn(scope, global, "__createComment", prim_create_comment);
@@ -2271,17 +2249,8 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__setAttr", prim_set_attr);
     set_fn(scope, global, "__removeAttr", prim_remove_attr);
     set_fn(scope, global, "__attrNames", prim_attr_names);
-    set_fn(scope, global, "__storageLoad", prim_storage_load);
-    set_fn(scope, global, "__storageSave", prim_storage_save);
     set_fn(scope, global, "__cookie", prim_cookie);
     set_fn(scope, global, "__setCookie", prim_set_cookie);
-    set_fn(scope, global, "__cryptoRandom", prim_crypto_random);
-    set_fn(scope, global, "__scrollY", prim_scroll_y);
-    set_fn(scope, global, "__prefersDark", prim_prefers_dark);
-    set_fn(scope, global, "__scrollSet", prim_scroll_set);
-    set_fn(scope, global, "__navigate", prim_navigate);
-    set_fn(scope, global, "__focusedNode", prim_focused_node);
-    set_fn(scope, global, "__scrollIntoView", prim_scroll_into_view);
     set_fn(scope, global, "__appendChild", prim_append_child);
     set_fn(scope, global, "__insertBefore", prim_insert_before);
     set_fn(scope, global, "__removeChild", prim_remove_child);
@@ -2291,6 +2260,8 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__namespaceUri", prim_namespace_uri);
     set_fn(scope, global, "__nodeType", prim_node_type);
     set_fn(scope, global, "__rect", prim_rect);
+    set_fn(scope, global, "__mediaPlaying", prim_media_playing);
+    set_fn(scope, global, "__registerImage", prim_register_image);
     set_fn(scope, global, "__naturalSize", prim_natural_size);
     set_fn(
         scope,
@@ -2298,8 +2269,6 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
         "__detachArrayBuffer",
         prim_detach_array_buffer,
     );
-    set_fn(scope, global, "__canvasPixels", prim_canvas_pixels);
-    set_fn(scope, global, "__rasterizeCanvas", prim_rasterize_canvas);
     set_fn(scope, global, "__elemMetrics", prim_elem_metrics);
     set_fn(scope, global, "__textContent", prim_text_content);
     set_fn(scope, global, "__setTextContent", prim_set_text_content);
@@ -2316,6 +2285,7 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__setInnerText", prim_set_inner_text);
     set_fn(scope, global, "__setOuterText", prim_set_outer_text);
     set_fn(scope, global, "__getElementById", prim_get_element_by_id);
+    set_fn(scope, global, "__elementMatches", prim_element_matches);
     set_fn(scope, global, "__querySelectorAll", prim_query_selector_all);
     set_fn(
         scope,
@@ -2350,22 +2320,13 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     set_fn(scope, global, "__documentRootId", prim_document_root_id);
     set_fn(scope, global, "__bodyId", prim_body_id);
     set_fn(scope, global, "__headId", prim_head_id);
-    set_fn(scope, global, "__rootId", prim_root_id);
     set_fn(scope, global, "__titleText", prim_title_text);
-    set_fn(scope, global, "__urlParse", prim_url_parse);
-    set_fn(scope, global, "__urlSet", prim_url_set);
-    set_fn(scope, global, "__formDecode", prim_form_decode);
     set_fn(scope, global, "__fetch", prim_fetch);
     set_fn(scope, global, "__request", prim_request);
     set_fn(scope, global, "__startFetch", prim_start_fetch);
     set_fn(scope, global, "__wsConnect", prim_ws_connect);
     set_fn(scope, global, "__wsSend", prim_ws_send);
     set_fn(scope, global, "__wsClose", prim_ws_close);
-    set_fn(scope, global, "__observersActive", prim_observers_active);
-    set_fn(scope, global, "__commitSelection", prim_commit_selection);
-    set_fn(scope, global, "__clearHighlights", prim_clear_highlights);
-    set_fn(scope, global, "__addHighlight", prim_add_highlight);
-    set_fn(scope, global, "__drainMutations", prim_drain_mutations);
     set_fn(
         scope,
         global,
@@ -2385,6 +2346,89 @@ pub(crate) fn install_dom_primitives(scope: &mut Ctx, global: &Value) {
     // Iframe browsing-context bridge natives (load a frame document into its own context, post
     // across the frame<->parent boundary). Installed on every context so nested iframes work.
     crate::register_iframe_natives(scope, global);
+}
+
+pub(super) fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &c in input.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let v = val(c)?;
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn install_base64(ctx: &mut Ctx) -> Result<(), Value> {
+    let g = ctx.global_this();
+    let api = wrappers::Interfaces::new(ctx)?;
+    for (name, encode) in [("btoa", true), ("atob", false)] {
+        let f = ctx.new_native_fn(
+            name,
+            1,
+            Rc::new(move |ctx, _, args| {
+                let Some(arg) = args.first() else {
+                    return Err(ctx.make_error("TypeError", "Expected a string"));
+                };
+                let text = ctx.coerce_string(arg)?;
+                let result = if encode {
+                    text.chars()
+                        .map(|c| u8::try_from(c).ok())
+                        .collect::<Option<Vec<_>>>()
+                        .map(|data| base64_encode(&data))
+                } else {
+                    // HTML forgiving-base64 removes only ASCII whitespace and permits omitted padding.
+                    let cleaned: String =
+                        text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                    let payload = if cleaned.len().is_multiple_of(4) {
+                        cleaned
+                            .strip_suffix("==")
+                            .or_else(|| cleaned.strip_suffix('='))
+                            .unwrap_or(&cleaned)
+                    } else {
+                        &cleaned
+                    };
+                    if payload.len() % 4 == 1 || payload.contains('=') {
+                        None
+                    } else {
+                        base64_decode(payload)
+                            .map(|bytes| bytes.into_iter().map(char::from).collect())
+                    }
+                };
+                if let Some(s) = result {
+                    return Ok(Value::str(s));
+                }
+                let ctor = ctx.member_get(&ctx.global_this(), "DOMException")?;
+                Err(ctx.construct_value(
+                    ctor,
+                    &[
+                        Value::str("Invalid character"),
+                        Value::str("InvalidCharacterError"),
+                    ],
+                )?)
+            }),
+        );
+        api.builtin(ctx, &g, name, f)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2422,6 +2466,26 @@ mod lumen_tests {
             output[0].console,
             ["\u{10f800}\u{10ffff}\u{1f600}", "#%F4%8F%BF%BF"]
         );
+    }
+
+    #[test]
+    fn dom_array_allocation_preserves_constructor_interruption() {
+        let control = ExecutionControl::default();
+        let mut engine = controlled_engine(&control);
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        let ctor = ctx.member_get(&ctx.global_this(), "Array").ok().unwrap();
+        let output = run_operation(ctx, |ctx| {
+            control.cancel();
+            // The old host path called this constructor and panicked on interruption.
+            assert!(ctx.construct_value(ctor, &[Value::Num(1.0)]).is_err());
+            Ok(js_id_array(ctx, &[dom::NodeId(0)]))
+        });
+        assert_eq!(output.error.as_deref(), Some(EXECUTION_STOPPED));
+        assert!(output.value.is_none());
     }
 
     #[test]

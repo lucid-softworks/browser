@@ -44,7 +44,7 @@ done < <(printf '%s\n' "$dependencies" | awk 'NR > 1 {print $1}')
 
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
-IMAGE_NAME="Browser-${VERSION}-macos-${ARCH}-${BUILD_SHA:0:7}.dmg"
+IMAGE_NAME="untitled-browser-${VERSION}-macos-${ARCH}-${BUILD_SHA:0:7}.dmg"
 [[ ! -e "$OUTPUT_DIR/$IMAGE_NAME" ]] || {
     echo "Refusing to replace existing image: $OUTPUT_DIR/$IMAGE_NAME" >&2; exit 1;
 }
@@ -58,10 +58,10 @@ cleanup() {
     rm -rf "$STAGING"
 }
 trap cleanup EXIT
-CONTENTS="$STAGING/volume/Browser.app/Contents"
+CONTENTS="$STAGING/volume/Untitled Browser.app/Contents"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
-cp "$BINARY" "$CONTENTS/MacOS/Browser"
-chmod 755 "$CONTENTS/MacOS/Browser"
+cp "$BINARY" "$CONTENTS/MacOS/Untitled Browser"
+chmod 755 "$CONTENTS/MacOS/Untitled Browser"
 cp "$ROOT/LICENSE" "$CONTENTS/Resources/LICENSE.txt"
 cp "$ROOT/crates/desktop/assets/Inter-LICENSE.txt" "$CONTENTS/Resources/Inter-LICENSE.txt"
 cp "$ROOT/crates/desktop/macos/Info.plist" "$CONTENTS/Info.plist"
@@ -70,31 +70,31 @@ cp "$ROOT/crates/desktop/macos/Info.plist" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :BrowserBuildCommit $BUILD_SHA" "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
-codesign --force --deep --sign - --timestamp=none "$STAGING/volume/Browser.app"
-codesign --verify --deep --strict --verbose=2 "$STAGING/volume/Browser.app"
+codesign --force --deep --sign - --timestamp=none "$STAGING/volume/Untitled Browser.app"
+codesign --verify --deep --strict --verbose=2 "$STAGING/volume/Untitled Browser.app"
 # Rune's tooling-enabled --help exits before creating a native window. Run the bundled
 # executable to catch loader/signature problems that static bundle checks cannot detect.
-if ! "$CONTENTS/MacOS/Browser" --help > "$STAGING/launch-help.txt" 2>&1; then
+if ! "$CONTENTS/MacOS/Untitled Browser" --help > "$STAGING/launch-help.txt" 2>&1; then
     cat "$STAGING/launch-help.txt" >&2
     echo "The packaged executable failed its command-line launch check." >&2
     exit 1
 fi
 ln -s /Applications "$STAGING/volume/Applications"
 cat > "$STAGING/volume/.Read Me.txt" <<INSTALL_NOTES
-Browser $VERSION ($ARCH), commit $BUILD_SHA
+Untitled Browser $VERSION ($ARCH), commit $BUILD_SHA
 
-Drag Browser.app to Applications, then eject this disk image.
+Drag Untitled Browser.app to Applications, then eject this disk image.
 Requires macOS 13 or later.
 
 This testing build is ad-hoc signed, not Developer ID signed or notarized.
 macOS may block its first launch. Only if you trust this download, use
 System Settings > Privacy & Security > Open Anyway after attempting to open it.
 
-The application and bundled-font licenses are inside Browser.app/Contents/Resources.
+The application and bundled-font licenses are inside Untitled Browser.app/Contents/Resources.
 INSTALL_NOTES
 # Set Finder metadata on the actual volume so background aliases have its real identity.
 : "${DMG_LAYOUT_PYTHON:?Set DMG_LAYOUT_PYTHON to Python with macos-dmg-requirements.txt installed}"
-hdiutil create -volname "Browser $VERSION" -srcfolder "$STAGING/volume" \
+hdiutil create -volname "Untitled Browser $VERSION" -srcfolder "$STAGING/volume" \
     -format UDRW -fs HFS+ "$STAGING/writable.dmg"
 mkdir -p "$MOUNT"
 hdiutil attach -nobrowse -mountpoint "$MOUNT" "$STAGING/writable.dmg"
@@ -112,13 +112,13 @@ hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT" "$STAGING/$IMAGE_NAME"
 MOUNTED=1
 "$DMG_LAYOUT_PYTHON" "$ROOT/scripts/dmg-layout.py" --verify-only "$MOUNT"
 [[ "$(readlink "$MOUNT/Applications")" == /Applications ]]
-[[ -s "$MOUNT/Browser.app/Contents/_CodeSignature/CodeResources" ]]
-plutil -lint "$MOUNT/Browser.app/Contents/Info.plist"
-codesign --verify --deep --strict --verbose=2 "$MOUNT/Browser.app"
+[[ -s "$MOUNT/Untitled Browser.app/Contents/_CodeSignature/CodeResources" ]]
+plutil -lint "$MOUNT/Untitled Browser.app/Contents/Info.plist"
+codesign --verify --deep --strict --verbose=2 "$MOUNT/Untitled Browser.app"
 mkdir -p "$STAGING/installed"
-ditto "$MOUNT/Browser.app" "$STAGING/installed/Browser.app"
-codesign --verify --deep --strict --verbose=2 "$STAGING/installed/Browser.app"
-"$STAGING/installed/Browser.app/Contents/MacOS/Browser" --help > "$STAGING/installed-help.txt" 2>&1
+ditto "$MOUNT/Untitled Browser.app" "$STAGING/installed/Untitled Browser.app"
+codesign --verify --deep --strict --verbose=2 "$STAGING/installed/Untitled Browser.app"
+"$STAGING/installed/Untitled Browser.app/Contents/MacOS/Untitled Browser" --help > "$STAGING/installed-help.txt" 2>&1
 hdiutil detach "$MOUNT"
 MOUNTED=0
 mv "$STAGING/$IMAGE_NAME" "$OUTPUT_DIR/$IMAGE_NAME"

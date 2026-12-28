@@ -26,8 +26,8 @@ impl Runtime {
         let state = HostState::new(Rc::new(RefCell::new(dom::Document::new())));
         install_host_state(scope, state);
         let global = scope.global_this();
-        install_console_sink(scope, &global);
-        eval_internal(scope, TIMERS_BOOTSTRAP, "<timers>");
+        install_console_sink(scope, &global).unwrap_or_else(|_| panic!("console installation"));
+        timers::install(scope).unwrap_or_else(|_| panic!("timer installation"));
         Runtime {
             engine,
             host_context: HostContext::current(),
@@ -117,7 +117,22 @@ pub fn run_with_dom(
                 let mut engine = controlled_engine(&execution);
                 let scope = engine.ctx();
                 install_host_state(scope, HostState::new(Rc::clone(&shared)));
-                install_browser_environment(scope, &url);
+                if let Err(reason) = install_browser_environment(engine.ctx(), &url) {
+                    let error = if execution.is_cancelled() {
+                        crate::execution::EXECUTION_STOPPED
+                    } else {
+                        reason
+                    };
+                    let _ = tx.send((
+                        shared.borrow().clone(),
+                        vec![EvalOutput {
+                            error: Some(error.to_string()),
+                            ..EvalOutput::default()
+                        }],
+                    ));
+                    return;
+                }
+                let scope = engine.ctx();
                 let page_realm = crate::realms::Realm::current(scope)
                     .unwrap_or_else(|_| panic!("page realm must be available"));
                 crate::set_page_context(scope, page_realm);
@@ -200,6 +215,31 @@ pub(crate) fn drain_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spent_load_budget_leaves_timers_for_live_turns() {
+        use crate::eval_loop::{LoadStart, RenderTurns};
+        use std::time::{Duration, Instant};
+
+        let mut rt = Runtime::new();
+        let mut results = [
+            rt.eval("var count = 0; setTimeout(() => count++, 0); setTimeout(() => count++, 0);")
+        ];
+        assert!(results[0].error.is_none());
+        let ctx = rt.engine.ctx();
+        ctx.op_state()
+            .put(LoadStart(Instant::now() - Duration::from_secs(16)));
+        drain_runtime(&mut rt.engine, &mut results, None, None);
+        assert_eq!(rt.eval("count").value.as_deref(), Some("0"));
+
+        let ctx = rt.engine.ctx();
+        call_global_fn(ctx, "__enterRealtime", &[]);
+        ctx.op_state().put(RenderTurns);
+        for expected in ["1", "2"] {
+            assert!(drain_runtime(&mut rt.engine, &mut results, None, None));
+            assert_eq!(rt.eval("count").value.as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn lexical_bindings_persist_between_scripts() {

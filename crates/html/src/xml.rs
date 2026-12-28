@@ -40,9 +40,11 @@ pub fn parse_xml(src: &str) -> Document {
             continue;
         }
         if p.starts_with(b"<!--") {
-            let start = p.i + 4;
+            // In `<!-->` the > starts the comment body, so the opening dashes
+            // must not be mistaken for part of the terminator.
+            p.i += 4;
             let end = p.find(b"-->").unwrap_or(p.b.len());
-            let text = p.slice(start, end);
+            let text = p.slice(p.i, end);
             let parent = *open.last().unwrap_or(&root);
             doc.append_child(parent, NodeData::Comment(text));
             p.i = (end + 3).min(p.b.len());
@@ -341,6 +343,16 @@ const _ASSERT_NS: &[&str] = &[SVG_NS, XHTML_NS];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_terminator_must_start_after_the_opener() {
+        let doc = parse_xml("<root><!-->title</-->body</root>");
+        let root = first_elem(&doc, doc.root());
+        let children = &doc.get(root).children;
+        assert_eq!(children.len(), 2);
+        assert!(matches!(&doc.get(children[0]).data, NodeData::Comment(t) if t == ">title</"));
+        assert!(matches!(&doc.get(children[1]).data, NodeData::Text(t) if t == "body"));
+    }
 
     fn first_elem(doc: &Document, parent: NodeId) -> NodeId {
         for &c in &doc.get(parent).children {

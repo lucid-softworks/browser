@@ -125,13 +125,26 @@ pub(crate) fn segments(run: &str, mode: style::WordBreak) -> Vec<&str> {
     if !may_have_break {
         return vec![run];
     }
+    split_at_opportunities(run, |prev, next| can_break_between(prev, next, mode))
+}
+
+/// The first space stays with its preceding word. Each subsequent preserved
+/// space may occupy a line of its own, even at the end of the run.
+pub(crate) fn break_spaces(run: &str, mode: style::WordBreak) -> Vec<&str> {
+    split_at_opportunities(run, |prev, next| {
+        matches!(prev, ' ' | '\t')
+            || (!matches!(next, ' ' | '\t') && can_break_between(prev, next, mode))
+    })
+}
+
+fn split_at_opportunities(run: &str, can_break: impl Fn(char, char) -> bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut prev: Option<char> = None;
     for (i, cluster) in crate::text_units::grapheme_indices(run) {
         let c = cluster.chars().next().expect("nonempty grapheme");
         if let Some(p) = prev {
-            if can_break_between(p, c, mode) {
+            if can_break(p, c) {
                 out.push(&run[start..i]);
                 start = i;
             }

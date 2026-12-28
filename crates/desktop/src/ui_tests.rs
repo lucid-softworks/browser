@@ -156,6 +156,22 @@ fn address_submission_loads_a_page_and_updates_navigation_controls() {
 }
 
 #[test]
+fn tab_moves_through_page_controls_before_leaving_the_page() {
+    let page = Page::new();
+    let mut runtime = runtime(1.0);
+    navigate(&mut runtime, &page);
+    key(&mut runtime, Key::Tab);
+    assert_eq!(
+        evaluate(&mut runtime, "document.activeElement.id"),
+        "button"
+    );
+    key(&mut runtime, Key::Tab);
+    assert_eq!(evaluate(&mut runtime, "document.activeElement.id"), "entry");
+    key(&mut runtime, Key::Tab);
+    assert!(runtime.state.address.focused);
+}
+
+#[test]
 fn page_pointer_and_keyboard_callbacks_use_hidpi_coordinates() {
     let page = Page::new();
     let mut runtime = runtime(2.0);
@@ -329,4 +345,137 @@ fn browser_shortcuts_preserve_platform_word_editing() {
     assert_eq!(runtime.state.address.text, "one two");
     assert_eq!(runtime.state.address.focus, 4);
     assert_eq!(runtime.state.tab().unwrap().snapshot.url, page.url);
+}
+
+#[test]
+fn collapsed_sidebar_returns_space_to_the_page_and_keeps_new_tab_available() {
+    let mut runtime = runtime(1.0);
+    let width = runtime.state.viewport.0;
+    click(&mut runtime, "sidebar-toggle");
+    assert!(runtime.find("tabs").is_none());
+    assert!(runtime.state.viewport.0 > width);
+    click(&mut runtime, "new-tab");
+    assert!(runtime.state.address.focused);
+    assert_eq!(runtime.state.tabs.len(), 2);
+    click(&mut runtime, "sidebar-toggle");
+    assert_eq!(runtime.state.viewport.0, width);
+    click(&mut runtime, "activate-1");
+    assert_eq!(runtime.state.active, 0);
+}
+
+#[test]
+fn overflowing_sidebar_reveals_the_active_tab_at_minimum_window_size() {
+    let mut runtime = app()
+        .init(|| Browser::new("about:blank".into(), true))
+        .headless_runtime((640.0, 400.0), Env::new(true, 1.0));
+    settle(&mut runtime);
+    for _ in 0..9 {
+        click(&mut runtime, "new-tab");
+    }
+    let (list, _) = runtime.presented("tabs").unwrap();
+    let (tab, _) = runtime.presented("tab-10").unwrap();
+    assert!(
+        tab[1] + tab[3] <= list[1] + list[3] + 1.0,
+        "{tab:?} outside {list:?}"
+    );
+    runtime.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.active, 0);
+    let (first, _) = runtime.presented("tab-1").unwrap();
+    assert!(first[1] >= list[1] - 1.0);
+}
+
+#[test]
+fn new_tab_search_is_local_to_each_tab_and_history_restores_it() {
+    let mut runtime = runtime(1.0);
+    assert!(runtime.find("start-search").is_none());
+    click(&mut runtime, "new-tab");
+    let id = runtime.state.tab().unwrap().id;
+    assert!(runtime.state.address.text.is_empty());
+    click(&mut runtime, "start-search");
+    key(&mut runtime, Key::Enter);
+    assert!(!runtime.state.tab().unwrap().snapshot.can_back);
+    runtime.paste("two words");
+    settle(&mut runtime);
+    assert_eq!(runtime.state.tab().unwrap().search.text, "two words");
+    click(&mut runtime, "new-tab");
+    assert!(runtime.state.tab().unwrap().search.text.is_empty());
+    click(&mut runtime, &format!("activate-{id}"));
+    let page = Page::new();
+    navigate(&mut runtime, &page);
+    assert!(runtime.find("start-search").is_none());
+    click(&mut runtime, "back");
+    assert!(runtime.find("start-search").is_some());
+    assert_eq!(runtime.state.tab().unwrap().search.text, "two words");
+    assert!(runtime.state.address.text.is_empty());
+    click(&mut runtime, "forward");
+    assert_eq!(runtime.state.address.text, page.url);
+}
+
+#[test]
+fn start_controls_fit_the_minimum_desktop_window() {
+    for dark in [false, true] {
+        let mut runtime = app()
+            .init(|| Browser::new(String::new(), true))
+            .headless_runtime((640.0, 400.0), Env::new(dark, 1.0));
+        settle(&mut runtime);
+        for key in [
+            "start-search",
+            "shortcut-Google",
+            "shortcut-Wikipedia",
+            "shortcut-GitHub",
+            "shortcut-YouTube",
+        ] {
+            let (x, y) = runtime.find(key).unwrap();
+            assert!(
+                (224.0..632.0).contains(&x) && (52.0..376.0).contains(&y),
+                "{key} at {x}, {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn network_panel_filters_selects_and_isolates_tabs_and_reloads() {
+    let mut runtime = runtime(1.0);
+    let page = Page::new();
+    navigate(&mut runtime, &page);
+    let first = runtime.state.tabs[0].id;
+    key(&mut runtime, Key::Function(12));
+    click(&mut runtime, "tools-network");
+    click(&mut runtime, "request-0");
+    assert!(runtime.find("network-details").is_some());
+    click(&mut runtime, "network-response");
+    let body = runtime
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("response-body"))
+        .unwrap()
+        .text
+        .unwrap();
+    assert!(body.contains("<title>Portable input fixture</title>"));
+    click(&mut runtime, "network-headers");
+    assert!(runtime.find("response-body").is_none());
+    click(&mut runtime, "network-filter");
+    runtime.paste("no such request");
+    settle(&mut runtime);
+    assert!(runtime.find("request-0").is_none());
+    assert!(runtime.find("network-details").is_none());
+    click(&mut runtime, "new-tab");
+    assert!(runtime.find("request-0").is_some());
+    click(&mut runtime, "network-clear");
+    assert!(runtime.find("request-0").is_none());
+    runtime.state.send(Command::Reload);
+    settle(&mut runtime);
+    assert!(runtime.find("request-0").is_some());
+    click(&mut runtime, &format!("activate-{first}"));
+    assert!(runtime.find("request-0").is_none());
+    click(&mut runtime, "tools-console");
+    assert!(runtime.find("console-input").is_some());
 }

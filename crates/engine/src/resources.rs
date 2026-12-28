@@ -22,8 +22,11 @@ pub fn extract_visible_text(doc: &dom::Document) -> String {
 /// files); the rest are skipped with a note. Sized to accommodate `@import` manifests (a single
 /// `<link>` can pull in many component CSS files) while still capping runaway / cyclic imports.
 pub(crate) const MAX_EXTERNAL_STYLESHEETS: usize = 100;
-/// Maximum number of external scripts fetched per page; the rest are skipped with a note.
-pub(crate) const MAX_EXTERNAL_SCRIPTS: usize = 24;
+/// Split bundles can put the startup script after more than a hundred small chunks.
+/// Bound request count separately from the aggregate external source size.
+pub(crate) const MAX_EXTERNAL_SCRIPTS: usize = 256;
+/// Preserve the previous worst-case source budget (24 scripts of 32 MiB each).
+pub(crate) const MAX_EXTERNAL_SCRIPT_BYTES: usize = 768 * 1024 * 1024;
 /// Skip fetched script bodies larger than this (mirrors the inline-script cap). Large SPA
 /// frameworks ship multi-MB bundles (e.g. youtube's main app bundle is ~10.5 MB), so the cap is
 /// generous; script execution runs on a dedicated session thread.
@@ -33,25 +36,23 @@ pub(crate) const MAX_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
 /// external `<link rel=stylesheet href>` whose `href` resolved to an absolute URL.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StyleSource {
-    Inline(String),
-    External(String),
+    Inline(String, Option<String>),
+    External(String, Option<String>),
 }
 
-/// Build the host `request_fetcher` capability passed into the JS runtime: it backs the rewritten
-/// JS `fetch()` (arbitrary method + headers + body). Given `(method, resolved_url, body,
-/// headers_json)` it parses the headers JSON object, issues the request via [`net::request`], and
-/// returns a JSON *envelope* string the JS side parses into a `Response`. Returns `None` on
-/// transport error (→ `fetch` rejects with `TypeError`). Runs on the JS worker thread; blocking is
-/// fine there.
-pub(crate) fn build_request_fetcher(
-) -> std::sync::Arc<dyn Fn(&str, &str, &str, &str) -> Option<String> + Send + Sync> {
-    std::sync::Arc::new(|method: &str, url: &str, body: &str, headers_json: &str| {
+/// Fetch on the request thread and transfer ownership of the HTTP response to JS.
+pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
+    let observer = net::NetworkObserver::current();
+    std::sync::Arc::new(move |method, url, body, headers_json| {
+        let _scope = observer.enter();
+        if url
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        {
+            return data_response(method, url).map(Into::into);
+        }
         let mut headers = parse_headers_json(headers_json);
-        let body_opt: Option<&[u8]> = if body.is_empty() {
-            None
-        } else {
-            Some(body.as_bytes())
-        };
+        let body_opt: Option<&[u8]> = if body.is_empty() { None } else { Some(body) };
         // The CORS layer follows redirects itself (per-hop CORS checks), so it marks requests that
         // must NOT be auto-followed with an internal `X-Lucid-No-Redirect` sentinel. Strip it here so
         // it never reaches the network, and use it to disable redirect-following for that request.
@@ -75,24 +76,53 @@ pub(crate) fn build_request_fetcher(
             follow_redirects: !no_redirect && !method.eq_ignore_ascii_case("OPTIONS"),
             credentials: !no_credentials && !method.eq_ignore_ascii_case("OPTIONS"),
         };
-        let resp = net::request_ext(method, url, body_opt, &headers, opts).ok()?;
-        let ok = (200..300).contains(&resp.status);
+        // The transport forwards custom headers on redirects. Never forward
+        // a frame referrer to an unexamined target (including a downgrade).
+        let resp = if opts.follow_redirects
+            && method == "GET"
+            && matches!(headers.as_slice(),[(name,_)] if name.eq_ignore_ascii_case("referer"))
+        {
+            let first = net::request_ext(
+                method,
+                url,
+                body_opt,
+                &headers,
+                net::RequestOpts {
+                    follow_redirects: false,
+                    ..opts
+                },
+            )
+            .ok()?;
+            if let Some((_, location)) = first.headers.iter().find(|(k, _)| {
+                k.eq_ignore_ascii_case("location")
+                    && matches!(first.status, 301 | 302 | 303 | 307 | 308)
+            }) {
+                let next = wurl::resolve(location, url)?;
+                if !matches!(wurl::Url::parse(&next).ok()?.scheme(), "http" | "https") {
+                    return None;
+                }
+                net::request_ext("GET", &next, None, &[], opts).ok()?
+            } else {
+                first
+            }
+        } else {
+            net::request_ext(method, url, body_opt, &headers, opts).ok()?
+        };
+
         // The server's verbatim reason phrase; fall back to a synthesized one only when absent.
         let status_text = if resp.status_text.is_empty() {
             reason_phrase(resp.status).to_string()
         } else {
             resp.status_text.clone()
         };
-        let body_str = String::from_utf8_lossy(&resp.body);
-        Some(build_response_envelope(
-            ok,
-            resp.status,
-            &status_text,
-            &resp.final_url,
-            &resp.content_type,
-            &resp.headers,
-            &body_str,
-        ))
+        Some(js::FetchResponse::Http {
+            status: resp.status,
+            status_text,
+            url: resp.final_url,
+            content_type: resp.content_type,
+            headers: resp.headers,
+            body: resp.body,
+        })
     })
 }
 
@@ -120,6 +150,7 @@ pub(crate) fn build_cookie_setter() -> std::sync::Arc<dyn Fn(&str, &str) -> bool
 pub(crate) type WsConnector = std::sync::Arc<
     dyn Fn(
             String,
+            String,
             u64,
             std::sync::mpsc::Sender<(u64, u8, String)>,
         ) -> Result<std::sync::mpsc::Sender<(u8, String)>, String>
@@ -130,6 +161,7 @@ pub(crate) type WsConnector = std::sync::Arc<
 pub(crate) fn build_ws_connector() -> WsConnector {
     std::sync::Arc::new(
         |url: String,
+         protocols: String,
          id: u64,
          evt_tx: std::sync::mpsc::Sender<(u64, u8, String)>|
          -> Result<std::sync::mpsc::Sender<(u8, String)>, String> {
@@ -138,7 +170,7 @@ pub(crate) fn build_ws_connector() -> WsConnector {
             std::thread::Builder::new()
                 .name("ws".to_string())
                 .spawn(move || {
-                    net::ws_run(url, id, evt_tx, out_rx);
+                    net::ws_run_with_protocols(url, protocols, id, evt_tx, out_rx);
                 })
                 .map_err(|e| format!("could not start WebSocket thread: {e}"))?;
             Ok(out_tx)
@@ -254,6 +286,31 @@ pub(crate) fn json_escape(s: &str, out: &mut String) {
     }
 }
 
+pub(crate) fn append_base64(data: &[u8], out: &mut String) {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out.reserve(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(A[(n >> 18 & 63) as usize] as char);
+        out.push(A[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            A[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            A[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+}
+
 /// Build the JSON response envelope the JS `fetch()` parses into a `Response`. `headers` is the full
 /// response header block (lowercased names, combined values); it is emitted as a `headers` array of
 /// `[name, value]` pairs so the JS side can populate `Response.headers` / XHR `getResponseHeader`
@@ -265,7 +322,7 @@ pub(crate) fn build_response_envelope(
     url: &str,
     content_type: &str,
     headers: &[(String, String)],
-    body: &str,
+    body: &[u8],
 ) -> String {
     let mut s = String::with_capacity(body.len() + 256);
     s.push_str("{\"ok\":");
@@ -290,7 +347,14 @@ pub(crate) fn build_response_envelope(
         s.push(']');
     }
     s.push_str("],\"body\":\"");
-    json_escape(body, &mut s);
+    // Keep the text field for XHR and frame/script consumers. Fetch only needs
+    // a separate byte representation when UTF-8 decoding would lose data.
+    let text = String::from_utf8_lossy(body);
+    json_escape(&text, &mut s);
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        s.push_str("\",\"bodyBase64\":\"");
+        append_base64(body, &mut s);
+    }
     s.push_str("\"}");
     s
 }
@@ -338,26 +402,78 @@ pub fn resolve_url(base: &str, href: &str) -> Option<String> {
     }
 }
 
-/// Determine the page's base URL: the response's `final_url`, overridden by the `href` of the
-/// first `<base href>` element (resolved against `final_url`) if one is present.
-pub fn base_url(doc: &dom::Document, final_url: &str) -> String {
-    fn find_base(doc: &dom::Document, id: dom::NodeId) -> Option<String> {
-        if let dom::NodeData::Element(e) = &doc.get(id).data {
-            if e.tag == "base" {
-                if let Some(href) = e.attrs.get("href") {
-                    return Some(href.clone());
+/// Immediate HTTP(S) redirects only. A delayed refresh requires a timer,
+/// and a reload without a new target must not spin the host's load loop.
+pub(crate) fn immediate_refresh(doc: &dom::Document, base: &str, current: &str) -> Option<String> {
+    let mut stack = vec![doc.root()];
+    while let Some(id) = stack.pop() {
+        let node = doc.get(id);
+        if let dom::NodeData::Element(el) = &node.data {
+            if matches!(el.tag.as_str(), "template" | "noscript") {
+                continue;
+            }
+            if el.tag == "meta"
+                && el
+                    .attrs
+                    .get("http-equiv")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+            {
+                if let Some(target) = el
+                    .attrs
+                    .get("content")
+                    .and_then(|v| refresh_target(v, base))
+                {
+                    return (target != current).then_some(target);
                 }
             }
         }
-        for &child in &doc.get(id).children {
-            if let Some(h) = find_base(doc, child) {
-                return Some(h);
+        stack.extend(node.children.iter().rev().copied());
+    }
+    None
+}
+
+fn refresh_target(content: &str, base: &str) -> Option<String> {
+    let (delay, rest) = content.split_once([';', ','])?;
+    let delay = delay.trim();
+    if delay.is_empty() || !delay.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let mut raw = rest.trim();
+    if let Some(value) = raw
+        .get(..3)
+        .filter(|s| s.eq_ignore_ascii_case("url"))
+        .and_then(|_| raw[3..].trim_start().strip_prefix('='))
+    {
+        raw = value.trim_start();
+    }
+    if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
+        raw = raw[1..].split(quote).next()?;
+    }
+    resolve_url(base, raw).filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+}
+
+/// Each base attribute uses the first element that specifies it in document order.
+pub(crate) fn base_attribute<'a>(doc: &'a dom::Document, name: &str) -> Option<&'a str> {
+    let mut nodes = vec![doc.root()];
+    while let Some(id) = nodes.pop() {
+        let node = doc.get(id);
+        if let dom::NodeData::Element(e) = &node.data {
+            if e.tag == "base" {
+                if let Some(value) = e.attrs.get(name) {
+                    return Some(value);
+                }
             }
         }
-        None
+        nodes.extend(node.children.iter().rev().copied());
     }
-    match find_base(doc, doc.root()) {
-        Some(href) => resolve_url(final_url, &href).unwrap_or_else(|| final_url.to_string()),
+    None
+}
+
+/// Determine the page's base URL: the response's `final_url`, overridden by the `href` of the
+/// first `<base href>` element (resolved against `final_url`) if one is present.
+pub fn base_url(doc: &dom::Document, final_url: &str) -> String {
+    match base_attribute(doc, "href") {
+        Some(href) => resolve_url(final_url, href).unwrap_or_else(|| final_url.to_string()),
         None => final_url.to_string(),
     }
 }
@@ -397,23 +513,37 @@ pub(crate) fn raw_text_content(doc: &dom::Document, id: dom::NodeId) -> String {
 }
 
 pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource> {
-    fn walk(doc: &dom::Document, id: dom::NodeId, base: &str, out: &mut Vec<StyleSource>) {
+    style_sources_with_links(doc, base, |_, _, _| {})
+}
+
+pub(crate) fn style_sources_with_links(
+    doc: &dom::Document,
+    base: &str,
+    mut link: impl FnMut(dom::NodeId, &str, &str),
+) -> Vec<StyleSource> {
+    fn walk(
+        doc: &dom::Document,
+        id: dom::NodeId,
+        base: &str,
+        out: &mut Vec<StyleSource>,
+        link: &mut impl FnMut(dom::NodeId, &str, &str),
+    ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             match e.tag.as_str() {
                 "style" => {
-                    out.push(StyleSource::Inline(raw_text_content(doc, id)));
+                    out.push(StyleSource::Inline(
+                        raw_text_content(doc, id),
+                        e.attrs.get("media").cloned(),
+                    ));
                     return;
                 }
                 "link" => {
-                    let rel = e.attrs.get("rel").map(String::as_str).unwrap_or("");
-                    let is_sheet = rel
-                        .split_whitespace()
-                        .any(|t| t.eq_ignore_ascii_case("stylesheet"));
-                    if is_sheet {
-                        if let Some(href) = e.attrs.get("href") {
-                            if let Some(abs) = resolve_url(base, href) {
-                                out.push(StyleSource::External(abs));
+                    if let Some((href, _)) = e.stylesheet_link() {
+                        if let Some(abs) = resolve_url(base, href) {
+                            if !abs.starts_with("data:") {
+                                link(id, href, &abs);
                             }
+                            out.push(StyleSource::External(abs, e.attrs.get("media").cloned()));
                         }
                     }
                     return;
@@ -422,11 +552,11 @@ pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource
             }
         }
         for &child in &doc.get(id).children {
-            walk(doc, child, base, out);
+            walk(doc, child, base, out, link);
         }
     }
     let mut out = Vec::new();
-    walk(doc, doc.root(), base, &mut out);
+    walk(doc, doc.root(), base, &mut out, &mut link);
     out
 }
 
@@ -436,32 +566,243 @@ pub fn collect_style_sources(doc: &dom::Document, base: &str) -> Vec<StyleSource
 /// sequential. The cascade order UA < these (DOM order) < inline `style=""` is preserved
 /// because this list is interleaved by document position.
 pub fn collect_stylesheets(doc: &dom::Document, base: &str) -> (Vec<css::Stylesheet>, Vec<String>) {
-    let mut sheets = Vec::new();
-    let mut console = Vec::new();
-    let mut fetched = 0usize;
-    // URLs already fetched (across all sources) so a file imported twice isn't refetched, and
-    // import cycles terminate.
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for source in collect_style_sources(doc, base) {
-        match source {
-            StyleSource::Inline(src) => {
-                // Inline `<style>` may itself `@import` (rare, but cheap): resolve those against
-                // the page/base URL, recursively pulling them in BEFORE the inline body's rules.
-                process_css_text(
-                    &src,
-                    base,
-                    &mut sheets,
-                    &mut console,
-                    &mut fetched,
-                    &mut seen,
-                );
-            }
-            StyleSource::External(url) => {
-                fetch_css(&url, &mut sheets, &mut console, &mut fetched, &mut seen);
-            }
+    NavigationCss::default().collect(collect_style_sources(doc, base), base)
+}
+
+/// Reuse downloaded styles across font discovery, navigation and later stylesheet edits.
+/// Each pass walks the current sources with its own import cycle guard and limit.
+#[derive(Default)]
+pub(crate) struct NavigationCss {
+    sources: Vec<StyleSource>,
+    base: String,
+    bodies: HashMap<String, std::sync::Arc<str>>,
+    // Resource bytes are shared, but each link has its own load lifecycle.
+    delivered: HashMap<dom::NodeId, (String, String)>,
+    pending: Vec<(dom::NodeId, String, String)>,
+}
+
+/// Share downloaded bytes by URL, but keep import deduplication and cycle
+/// detection scoped to the enclosing media list.
+#[derive(Default)]
+struct SheetVisits {
+    media: Option<String>,
+    seen: std::collections::HashSet<(String, Option<String>)>,
+}
+
+// Keep import discovery, fetch limits, and diagnostics on the navigation
+// thread. Only the independent, CPU-bound body parses run in parallel.
+const PARALLEL_SHEET_BYTES: usize = 32 * 1024;
+type ParseJob = Box<dyn FnOnce() + Send>;
+
+struct SheetParsers<'scope, 'env> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    limit: usize,
+    workers: Vec<std::sync::mpsc::SyncSender<ParseJob>>,
+    sheets: Vec<css::Stylesheet>,
+    pending: Vec<(usize, std::sync::mpsc::Receiver<css::Stylesheet>)>,
+}
+
+impl<'scope, 'env> SheetParsers<'scope, 'env> {
+    fn new(scope: &'scope std::thread::Scope<'scope, 'env>) -> Self {
+        Self {
+            scope,
+            limit: std::thread::available_parallelism().map_or(0, |n| (n.get() - 1).min(3)),
+            workers: vec![],
+            sheets: vec![],
+            pending: vec![],
         }
     }
-    (sheets, console)
+
+    fn push(&mut self, text: &str, base: &str, media: &Option<String>) {
+        if text.len() >= PARALLEL_SHEET_BYTES && self.limit > 0 {
+            // One queued body per worker at most. If all queues are full,
+            // parse on the caller instead of accumulating unbounded copies.
+            if self.workers.len() < self.limit {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<ParseJob>(1);
+                if std::thread::Builder::new()
+                    .spawn_scoped(self.scope, move || {
+                        for parse in rx {
+                            parse();
+                        }
+                    })
+                    .is_ok()
+                {
+                    self.workers.push(tx);
+                } else {
+                    self.limit = self.workers.len();
+                }
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let body = text.to_owned();
+            let url = base.to_owned();
+            let mut job: ParseJob = Box::new(move || {
+                let _ = tx.send(css::parse_with_base(&body, &url));
+            });
+            // A newly started worker should receive this job even if an older worker has freed its queue slot.
+            for worker in self.workers.iter().rev() {
+                match worker.try_send(job) {
+                    Ok(()) => {
+                        self.pending.push((self.sheets.len(), rx));
+                        self.sheets.push(css::Stylesheet {
+                            owner_media: media.clone(),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                    Err(
+                        std::sync::mpsc::TrySendError::Full(task)
+                        | std::sync::mpsc::TrySendError::Disconnected(task),
+                    ) => job = task,
+                }
+            }
+        }
+        let mut sheet = css::parse_with_base(text, base);
+        sheet.owner_media.clone_from(media);
+        self.sheets.push(sheet);
+    }
+
+    fn finish(mut self) -> Vec<css::Stylesheet> {
+        drop(self.workers);
+        for (i, result) in self.pending {
+            let mut sheet = result.recv().expect("stylesheet parser stopped");
+            sheet.owner_media = self.sheets[i].owner_media.take();
+            self.sheets[i] = sheet;
+        }
+        self.sheets
+    }
+}
+
+impl NavigationCss {
+    pub(crate) fn refresh(
+        &mut self,
+        doc: &dom::Document,
+        base: &str,
+        styles: &mut Vec<css::Stylesheet>,
+        console: &mut Vec<String>,
+    ) {
+        let sources = self.layout_sources(doc, base);
+        if self.base != base || self.sources != sources {
+            let (updated, messages) = self.collect(sources, base);
+            *styles = updated;
+            console.extend(messages);
+        }
+    }
+
+    pub(crate) fn layout_sources(&mut self, doc: &dom::Document, base: &str) -> Vec<StyleSource> {
+        self.pending.clear();
+        let mut active = std::collections::HashSet::new();
+        let sources = style_sources_with_links(doc, base, |id, href, url| {
+            active.insert(id);
+            if !self
+                .delivered
+                .get(&id)
+                .is_some_and(|(old_href, old_url)| old_href == href && old_url == url)
+            {
+                self.pending.push((id, href.to_owned(), url.to_owned()));
+            }
+        });
+        self.delivered.retain(|id, _| active.contains(id));
+        sources
+    }
+
+    pub(crate) fn take_events(&mut self) -> Vec<(usize, String, bool)> {
+        self.pending
+            .drain(..)
+            .map(|(id, href, url)| {
+                let ok = self.bodies.contains_key(&url);
+                self.delivered.insert(id, (href.clone(), url));
+                (id.0, href, ok)
+            })
+            .collect()
+    }
+
+    pub(crate) fn collect(
+        &mut self,
+        sources: Vec<StyleSource>,
+        base: &str,
+    ) -> (Vec<css::Stylesheet>, Vec<String>) {
+        let mut console = Vec::new();
+        let mut visits = SheetVisits::default();
+        let sheets = std::thread::scope(|scope| {
+            let mut sheets = SheetParsers::new(scope);
+            for source in &sources {
+                match source {
+                    StyleSource::Inline(src, media) => {
+                        visits.media.clone_from(media);
+                        self.process_css_text(src, base, &mut sheets, &mut console, &mut visits);
+                    }
+                    StyleSource::External(url, media) => {
+                        visits.media.clone_from(media);
+                        self.fetch_css(url, &mut sheets, &mut console, &mut visits);
+                    }
+                }
+            }
+            sheets.finish()
+        });
+        self.sources = sources;
+        self.base = base.to_owned();
+        self.bodies
+            .retain(|url, _| visits.seen.iter().any(|(u, _)| u == url));
+        (sheets, console)
+    }
+
+    /// Parse `text` (a CSS body fetched/found at URL `base_url`) and append its stylesheet to
+    /// `sheets`, but FIRST follow each top-level `@import`: resolve the specifier against `base_url`,
+    /// recursively fetch+process it, and include its rules before `text`'s own (CSS precedence:
+    /// imported styles come first / lower precedence, in import order). `visits` tracks the
+    /// global file count cap and dedup.
+    fn process_css_text(
+        &mut self,
+        text: &str,
+        base_url: &str,
+        sheets: &mut SheetParsers<'_, '_>,
+        console: &mut Vec<String>,
+        visits: &mut SheetVisits,
+    ) {
+        for spec in css::extract_imports(text) {
+            match resolve_url(base_url, &spec) {
+                Some(abs) => self.fetch_css(&abs, sheets, console, visits),
+                None => console.push(format!("[skipped @import (unresolvable): {spec}]")),
+            }
+        }
+        sheets.push(text, base_url, &visits.media);
+    }
+
+    /// Fetch the external CSS at absolute URL `url`, then process it (following its own `@import`s).
+    /// Dedups against `visits` and enforces the [`MAX_EXTERNAL_STYLESHEETS`] fetch cap. A failed fetch
+    /// is a console note, not a panic.
+    fn fetch_css(
+        &mut self,
+        url: &str,
+        sheets: &mut SheetParsers<'_, '_>,
+        console: &mut Vec<String>,
+        visits: &mut SheetVisits,
+    ) {
+        if !visits.seen.insert((url.to_string(), visits.media.clone())) {
+            return; // already fetched (dedup / cycle guard)
+        }
+        if visits.seen.len() > MAX_EXTERNAL_STYLESHEETS {
+            console.push(format!(
+                "[skipped stylesheet (limit {MAX_EXTERNAL_STYLESHEETS} reached): {url}]"
+            ));
+            return;
+        }
+        let text = if let Some(text) = self.bodies.get(url) {
+            std::sync::Arc::clone(text)
+        } else {
+            let resp = match net::fetch(url) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    console.push(format!("[failed to load stylesheet: {url} — {e}]"));
+                    return;
+                }
+            };
+            let text: std::sync::Arc<str> = String::from_utf8_lossy(&resp.body).as_ref().into();
+            self.bodies.insert(url.to_owned(), text.clone());
+            text
+        };
+        self.process_css_text(&text, url, sheets, console, visits);
+    }
 }
 
 /// Collect ONLY inline `<style>` stylesheets, parsed directly — NO `<link>`/`@import` network
@@ -474,7 +815,9 @@ pub(crate) fn collect_inline_stylesheets(doc: &dom::Document, base: &str) -> Vec
         if let dom::NodeData::Element(e) = &doc.get(id).data {
             if e.tag == "style" {
                 // Inline `<style>` resolves relative `url(...)` against the document base URL.
-                out.push(css::parse_with_base(&raw_text_content(doc, id), base));
+                let mut sheet = css::parse_with_base(&raw_text_content(doc, id), base);
+                sheet.owner_media = e.attrs.get("media").cloned();
+                out.push(sheet);
                 return; // a <style>'s text body isn't markup
             }
         }
@@ -504,58 +847,6 @@ pub(crate) fn document_looks_like_html(doc: &dom::Document) -> bool {
     walk(doc, doc.root())
 }
 
-/// Parse `text` (a CSS body fetched/found at URL `base_url`) and append its stylesheet to
-/// `sheets`, but FIRST follow each top-level `@import`: resolve the specifier against `base_url`,
-/// recursively fetch+process it, and include its rules before `text`'s own (CSS precedence:
-/// imported styles come first / lower precedence, in import order). `fetched`/`seen` track the
-/// global file count cap and dedup.
-pub(crate) fn process_css_text(
-    text: &str,
-    base_url: &str,
-    sheets: &mut Vec<css::Stylesheet>,
-    console: &mut Vec<String>,
-    fetched: &mut usize,
-    seen: &mut std::collections::HashSet<String>,
-) {
-    for spec in css::extract_imports(text) {
-        match resolve_url(base_url, &spec) {
-            Some(abs) => fetch_css(&abs, sheets, console, fetched, seen),
-            None => console.push(format!("[skipped @import (unresolvable): {spec}]")),
-        }
-    }
-    sheets.push(css::parse_with_base(text, base_url));
-}
-
-/// Fetch the external CSS at absolute URL `url`, then process it (following its own `@import`s).
-/// Dedups against `seen` and enforces the [`MAX_EXTERNAL_STYLESHEETS`] fetch cap. A failed fetch
-/// is a console note, not a panic.
-pub(crate) fn fetch_css(
-    url: &str,
-    sheets: &mut Vec<css::Stylesheet>,
-    console: &mut Vec<String>,
-    fetched: &mut usize,
-    seen: &mut std::collections::HashSet<String>,
-) {
-    if !seen.insert(url.to_string()) {
-        return; // already fetched (dedup / cycle guard)
-    }
-    if *fetched >= MAX_EXTERNAL_STYLESHEETS {
-        console.push(format!(
-            "[skipped stylesheet (limit {MAX_EXTERNAL_STYLESHEETS} reached): {url}]"
-        ));
-        return;
-    }
-    *fetched += 1;
-    match net::fetch(url) {
-        Ok(resp) => {
-            let text = String::from_utf8_lossy(&resp.body).into_owned();
-            // Resolve this file's own `@import`s relative to the URL it was fetched under.
-            process_css_text(&text, url, sheets, console, fetched, seen);
-        }
-        Err(e) => console.push(format!("[failed to load stylesheet: {url} — {e}]")),
-    }
-}
-
 /// Walk the DOM in document order collecting `<img>` elements with a resolvable `src`, then
 /// fetch + decode each into a [`DecodedImage`] keyed by its DOM node. Caps the number fetched
 /// ([`MAX_IMAGES`]) and skips oversized decodes ([`MAX_IMAGE_PIXELS`]). Decode/fetch failures
@@ -565,7 +856,33 @@ pub(crate) fn collect_images(
     doc: &dom::Document,
     base: &str,
     console: &mut Vec<String>,
-) -> HashMap<dom::NodeId, DecodedImage> {
+) -> PageImages {
+    let mut images = HashMap::new();
+    refresh_images(doc, base, console, &mut ImageSources::new(), &mut images);
+    images
+}
+
+#[derive(Default)]
+pub(crate) struct ImageSources {
+    active: HashMap<dom::NodeId, (String, bool)>,
+    // Once a request has participated in the document walk, removing its
+    // element must release the bitmap. A new src can start a detached load.
+    connected_revision: HashMap<dom::NodeId, u64>,
+}
+
+impl ImageSources {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+pub(crate) fn refresh_images(
+    doc: &dom::Document,
+    base: &str,
+    console: &mut Vec<String>,
+    sources: &mut ImageSources,
+    images: &mut PageImages,
+) {
     // Gather (node, absolute-url) pairs in document order.
     fn walk(
         doc: &dom::Document,
@@ -574,14 +891,23 @@ pub(crate) fn collect_images(
         out: &mut Vec<(dom::NodeId, String, bool)>,
     ) {
         if let dom::NodeData::Element(e) = &doc.get(id).data {
-            // `<img src>`, and `<object data>` / `<embed src>` (an SVG document context that, unlike
+            // Selected image candidates, and `<object data>` / `<embed src>` (an SVG document context that, unlike
             // an image, loads its external resources — tracked by the `is_object` flag).
             let (attr_url, is_object) = if e.tag.eq_ignore_ascii_case("img") {
-                (e.attrs.get("src"), false)
+                (html::image_source(e, style::viewport_metrics()), false)
+            } else if e.tag.eq_ignore_ascii_case("video") {
+                // A poster is an image request. Never send the video source to the decoder.
+                (
+                    e.attrs
+                        .get("poster")
+                        .map(String::as_str)
+                        .filter(|url| !url.trim().is_empty()),
+                    false,
+                )
             } else if e.tag.eq_ignore_ascii_case("object") {
-                (e.attrs.get("data"), true)
+                (e.attrs.get("data").map(String::as_str), true)
             } else if e.tag.eq_ignore_ascii_case("embed") {
-                (e.attrs.get("src"), true)
+                (e.attrs.get("src").map(String::as_str), true)
             } else {
                 (None, false)
             };
@@ -600,13 +926,119 @@ pub(crate) fn collect_images(
     }
     let mut targets = Vec::new();
     walk(doc, doc.root(), base, &mut targets);
-    if targets.len() > MAX_IMAGES {
-        for (_, url, _) in targets.drain(MAX_IMAGES..) {
-            console.push(format!(
-                "[skipped image (limit {MAX_IMAGES} reached): {url}]"
-            ));
+    // Include explicitly constructed images, but leave inert DOM fragments
+    // alone. An image that was subsequently inserted is already in the walk.
+    let connected: std::collections::HashSet<_> = targets.iter().map(|t| t.0).collect();
+    for (&id, &revision) in doc.constructed_images.iter() {
+        if connected.contains(&id) {
+            sources.connected_revision.insert(id, revision);
+            continue;
+        }
+        if sources.connected_revision.get(&id) == Some(&revision) {
+            continue;
+        }
+        let dom::NodeData::Element(el) = &doc.get(id).data else {
+            continue;
+        };
+        let Some(src) = html::image_source(el, style::viewport_metrics()) else {
+            continue;
+        };
+        if src.starts_with("data:") {
+            targets.push((id, src.to_owned(), false));
+        } else if let Some(url) = resolve_url(base, src) {
+            targets.push((id, url, false));
         }
     }
+    // Within each priority, keep unchanged decoded requests ahead of new ones.
+    // Otherwise inserting images earlier in the DOM can erase visible bitmaps.
+    // Stable sorting preserves document order among equally ranked requests.
+    let sources = &mut sources.active;
+    if targets.len() > MAX_IMAGES {
+        targets.sort_by_key(|(id, url, object)| {
+            let dom::NodeData::Element(el) = &doc.get(*id).data else {
+                return (1, true);
+            };
+            let priority = match el.attrs.get("fetchpriority") {
+                Some(p) if p.eq_ignore_ascii_case("high") => 0,
+                Some(p) if p.eq_ignore_ascii_case("low") => 2,
+                _ => 1,
+            };
+            let loaded = images.contains_key(id)
+                && sources
+                    .get(id)
+                    .is_some_and(|(old, kind)| old == url && kind == object);
+            (priority, !loaded)
+        });
+    }
+    // Multiple img elements can share one external resource, even when a
+    // duplicate occurs after the budget fills. Inline data and embedded
+    // document contexts retain their independent decode slots.
+    let mut selected = std::collections::HashSet::new();
+    let mut slots = 0;
+    targets.retain(|(_, url, object)| {
+        let shared = !object && !url.starts_with("data:");
+        if shared && selected.contains(url) {
+            return true;
+        }
+        if slots == MAX_IMAGES {
+            if sources.is_empty() {
+                console.push(format!(
+                    "[skipped image (limit {MAX_IMAGES} reached): {url}]"
+                ));
+            }
+            return false;
+        }
+        slots += 1;
+        if shared {
+            selected.insert(url.clone());
+        }
+        true
+    });
+    if targets.len() == sources.len()
+        && targets.iter().all(|(id, url, object)| {
+            sources
+                .get(id)
+                .is_some_and(|(old, kind)| old == url && kind == object)
+        })
+    {
+        return;
+    }
+    // Keep failed attempts too, so unrelated layout changes don't retry broken URLs.
+    // Remove only managed entries: the same bitmap table also holds child frames.
+    let next: HashMap<_, _> = targets
+        .iter()
+        .map(|(id, url, object)| (*id, (url.clone(), *object)))
+        .collect();
+    for (id, old) in sources.iter() {
+        if next.get(id) != Some(old) {
+            images.remove(id);
+        }
+    }
+    // Prefer an unchanged node as the owner, including a previous
+    // failed attempt. Otherwise the first requester performs the fetch.
+    let mut owners = HashMap::new();
+    targets.retain(|(id, url, object)| {
+        if sources.get(id) != next.get(id) {
+            return true;
+        }
+        if !object && !url.starts_with("data:") {
+            owners.insert(url.clone(), *id);
+        }
+        false
+    });
+    let mut aliases = Vec::new();
+    targets.retain(|(id, url, object)| {
+        if *object || url.starts_with("data:") {
+            return true;
+        }
+        let owner = *owners.entry(url.clone()).or_insert(*id);
+        if owner == *id {
+            return true;
+        }
+        aliases.push((*id, owner));
+        false
+    });
+    *sources = next;
 
     // An object/embed SVG (vs a raster/img source) is decoded with its background applied.
     fn decode_src(
@@ -661,7 +1093,9 @@ pub(crate) fn collect_images(
             let handles: Vec<_> = chunks
                 .into_iter()
                 .map(|chunk| {
+                    let observer = net::NetworkObserver::current();
                     s.spawn(move || {
+                        let _scope = observer.enter();
                         chunk
                             .into_iter()
                             .map(|(node, url, is_object)| {
@@ -687,11 +1121,10 @@ pub(crate) fn collect_images(
         });
     }
 
-    let mut images = HashMap::new();
     for (node, url, r) in results {
         match r {
             Ok(img) => {
-                images.insert(node, img);
+                images.insert(node, img.into());
             }
             Err(e) => {
                 let label = if url.starts_with("data:") {
@@ -703,7 +1136,11 @@ pub(crate) fn collect_images(
             }
         }
     }
-    images
+    for (node, owner) in aliases {
+        if let Some(bitmap) = images.get(&owner).cloned() {
+            images.insert(node, bitmap);
+        }
+    }
 }
 
 /// Decode raster image bytes into straight-alpha RGBA8. Returns `None` on decode failure or if
@@ -760,6 +1197,24 @@ pub(crate) fn url_has_xml_extension(url: &str) -> bool {
     [".svg", ".xhtml", ".xml", ".xht"]
         .iter()
         .any(|ext| path.ends_with(ext))
+}
+
+/// Append the response as a single text node. Parsing it as markup would
+/// interpret tags and entities and lose a leading newline inside the pre.
+pub(crate) fn plain_text_document(bytes: &[u8]) -> dom::Document {
+    let mut doc = html::parse(
+        r#"<!doctype html><html><head></head><body><pre style="white-space:pre-wrap;overflow-wrap:break-word;font:13px monospace"></pre></body></html>"#,
+    );
+    let pre = (0..doc.len())
+        .map(dom::NodeId)
+        .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag == "pre"))
+        .expect("plain text viewer has a pre");
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let text = String::from_utf8_lossy(bytes)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    doc.append_child(pre, dom::NodeData::Text(text));
+    doc
 }
 
 /// A minimal generated document that displays `url` as a centered image on a neutral backdrop —
@@ -860,6 +1315,17 @@ pub(crate) fn fetch_favicon(url: &str, font: Option<&SystemFont>) -> Option<Deco
 /// threaded into the off-main-thread image fetch). `ctype` is the response content-type (may be
 /// empty for `data:` URLs), `url` the source URL (for the `.svg` extension hint).
 pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<DecodedImage> {
+    Some(decode_image_source(bytes, ctype, url)?.bitmap)
+}
+
+/// The bitmap is a bounded sample. Its rounded dimensions need not have
+/// the intrinsic aspect ratio used by CSS to size a vector background.
+pub(crate) struct ImageSource {
+    pub(crate) bitmap: DecodedImage,
+    pub(crate) ratio: Option<f32>,
+}
+
+pub(crate) fn decode_image_source(bytes: &[u8], ctype: &str, url: &str) -> Option<ImageSource> {
     let ct = ctype.to_ascii_lowercase();
     let path = url
         .split(['?', '#'])
@@ -869,7 +1335,11 @@ pub(crate) fn decode_any_image(bytes: &[u8], ctype: &str, url: &str) -> Option<D
     if is_svg_source(&ct, &path, bytes) {
         decode_svg_image(bytes)
     } else {
-        decode_image(bytes)
+        let bitmap = decode_image(bytes)?;
+        Some(ImageSource {
+            ratio: Some(bitmap.w as f32 / bitmap.h.max(1) as f32),
+            bitmap,
+        })
     }
 }
 
@@ -915,19 +1385,29 @@ fn decode_svg_sized(
     Some(crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None))
 }
 
+/// Bound raster memory while preserving the aspect ratio used by image layout.
+fn svg_bitmap_size(width: f32, height: f32) -> (u32, u32) {
+    const LIMIT: u32 = 1024;
+    let scale = (LIMIT as f32 / width.max(height)).min(1.);
+    let pixels = |length: f32| ((length * scale).round() as u32).clamp(1, LIMIT);
+    (pixels(width), pixels(height))
+}
+
 /// Parse standalone SVG markup and rasterize it at its intrinsic size (from width/height/viewBox),
 /// clamped so a missing/huge size can't blow up memory. For `<img src="*.svg">`.
-fn decode_svg_image(bytes: &[u8]) -> Option<DecodedImage> {
+fn decode_svg_image(bytes: &[u8]) -> Option<ImageSource> {
     let markup = String::from_utf8_lossy(bytes);
     let doc = html::parse(&markup);
     let svg_id = find_svg_root(&doc, doc.root())?;
-    let (iw, ih) = match &doc.get(svg_id).data {
-        dom::NodeData::Element(e) => crate::svg::intrinsic_size(e),
-        _ => return None,
+    let dom::NodeData::Element(el) = &doc.get(svg_id).data else {
+        return None;
     };
-    let w = (iw.round() as u32).clamp(1, 1024);
-    let h = (ih.round() as u32).clamp(1, 1024);
-    Some(crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None))
+    let (iw, ih) = crate::svg::intrinsic_size(el);
+    let (w, h) = svg_bitmap_size(iw, ih);
+    Some(ImageSource {
+        ratio: crate::svg::intrinsic_ratio(el),
+        bitmap: crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None),
+    })
 }
 
 /// Parse standalone SVG markup for an `<object>`/`<embed>` (a document context, unlike `<img>`):
@@ -942,8 +1422,7 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
         dom::NodeData::Element(e) => crate::svg::intrinsic_size(e),
         _ => return None,
     };
-    let w = (iw.round() as u32).clamp(1, 1024);
-    let h = (ih.round() as u32).clamp(1, 1024);
+    let (w, h) = svg_bitmap_size(iw, ih);
     let fg = crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None);
 
     // Inline stylesheet → the SVG root's background. We don't run a full cascade here; scan the
@@ -1123,6 +1602,63 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
     Some(DecodedImage { rgba, w, h })
 }
 
+/// The fragment is outside the payload and
+/// percent escapes are decoded before interpreting a final base64 marker.
+pub(crate) fn data_payload(url: &str) -> Option<(&str, Vec<u8>)> {
+    let url = url.split('#').next()?;
+    let (meta, payload) = url.get(5..)?.split_once(',')?;
+    let mut meta = meta.trim();
+    let mut bytes = percent_decode(payload);
+    if let Some((mime, encoding)) = meta.rsplit_once(';') {
+        if encoding.trim().eq_ignore_ascii_case("base64") {
+            meta = mime.trim_end();
+            bytes.retain(|b| !b.is_ascii_whitespace());
+            let encoded = std::str::from_utf8(&bytes).ok()?;
+            let unpadded = if encoded.len() % 4 == 0 {
+                encoded
+                    .strip_suffix("==")
+                    .or_else(|| encoded.strip_suffix('='))
+                    .unwrap_or(encoded)
+            } else {
+                encoded
+            };
+            if unpadded.len() % 4 == 1
+                || !unpadded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            {
+                return None;
+            }
+            bytes = base64_decode(unpadded)?;
+        }
+    }
+    Some((meta, bytes))
+}
+
+fn data_response(method: &str, url: &str) -> Option<String> {
+    let url = url.split('#').next()?;
+    let (meta, mut bytes) = data_payload(url)?;
+    let mime = if meta.starts_with(';') {
+        format!("text/plain{meta}")
+    } else if meta.contains('/') && !meta.contains(['\r', '\n']) {
+        meta.to_owned()
+    } else {
+        "text/plain;charset=US-ASCII".to_owned()
+    };
+    if method == "HEAD" {
+        bytes.clear();
+    }
+    Some(build_response_envelope(
+        true,
+        200,
+        "OK",
+        url,
+        &mime,
+        &[],
+        &bytes,
+    ))
+}
+
 /// Decode a `data:[<mediatype>][;base64],<data>` URL into its raw bytes. Returns `None` if it
 /// isn't a well-formed data URL. (SVG data URLs decode fine here but won't raster — `image`
 /// has no SVG support — and are dropped at the `decode_image` step.)
@@ -1222,4 +1758,61 @@ pub(crate) fn draw_run(
         );
     }
     end
+}
+
+#[cfg(test)]
+mod sheet_parser_tests {
+    use super::*;
+
+    #[test]
+    fn large_sheets_preserve_import_order_media_and_base_on_refresh() {
+        let mut css = NavigationCss::default();
+        let base = "https://example.test/page";
+        let pad = format!("/*{}*/", "x".repeat(PARALLEL_SHEET_BYTES));
+        let url = "https://example.test/css/a.css";
+        let child = "https://example.test/css/b.css";
+        css.bodies.insert(
+            url.into(),
+            format!("@import 'b.css';{pad}.a{{color:red}}").into(),
+        );
+        css.bodies.insert(
+            child.into(),
+            format!("@import 'a.css';{pad}.b{{color:blue}}").into(),
+        );
+        for last in [".last", ".changed"] {
+            let (sheets, notes) = css.collect(
+                vec![
+                    StyleSource::Inline(".first{color:green}".into(), None),
+                    StyleSource::External(url.into(), Some("screen".into())),
+                    StyleSource::Inline(
+                        format!("@import 'css/b.css';{pad}{last}{{color:red}}"),
+                        Some("print".into()),
+                    ),
+                ],
+                base,
+            );
+            assert!(notes.is_empty(), "{notes:?}");
+            let order: Vec<_> = sheets
+                .iter()
+                .map(|s| {
+                    (
+                        s.rules[0].selectors[0].as_str(),
+                        s.owner_media.as_deref(),
+                        s.rules[0].base_url.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    (".first", None, Some(base)),
+                    (".b", Some("screen"), Some(child)),
+                    (".a", Some("screen"), Some(url)),
+                    (".a", Some("print"), Some(url)),
+                    (".b", Some("print"), Some(child)),
+                    (last, Some("print"), Some(base)),
+                ]
+            );
+        }
+    }
 }

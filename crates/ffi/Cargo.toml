@@ -6,7 +6,7 @@ license.workspace = true
 
 [lib]
 name = "browser_ffi"
-# staticlib for linking into the Swift binary; cdylib is handy for quick ad-hoc loading.
+# staticlib for embedding the engine; cdylib is handy for quick ad-hoc loading.
 crate-type = ["staticlib", "cdylib"]
 
 [dependencies]

@@ -6,14 +6,64 @@
 //! gracefully (including any balanced `{ … }` block) without emitting bogus rules, and
 //! malformed input never panics.
 
+/// Only these properties are descriptors in a named `@position-try` block.
+pub fn position_try_descriptor(name: &str) -> bool {
+    matches!(
+        name,
+        "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-block"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "margin-inline"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "inset"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset-block"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "inset-inline"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "block-size"
+            | "min-block-size"
+            | "max-block-size"
+            | "inline-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "place-self"
+            | "align-self"
+            | "justify-self"
+            | "position-anchor"
+            | "position-area"
+    )
+}
+
 /// A parsed CSS stylesheet: an ordered list of rules, plus the structured at-rules the cascade
 /// needs (registered custom properties from `@property`, and namespace prefix bindings from
 /// `@namespace`).
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
+    /// Media list on the owning HTML style or link element, independent of nested @media.
+    pub owner_media: Option<String>,
     pub rules: Vec<Rule>,
     /// `@property --name { … }` registrations, in source order.
     pub property_rules: Vec<PropertyRule>,
+    /// Named descriptors for position-try-fallbacks, in source order.
+    pub position_try_rules: Vec<PositionTryRule>,
     /// `@namespace [prefix] url(...)` bindings, in source order. An empty `prefix` is the default
     /// namespace.
     pub namespace_rules: Vec<NamespaceRule>,
@@ -27,12 +77,24 @@ pub struct Stylesheet {
 pub struct FontFaceRule {
     /// The `font-family` descriptor, with surrounding quotes stripped (e.g. `Ahem`).
     pub family: String,
+    /// Inclusive declared weight range. An omitted descriptor means normal.
+    pub weight: Option<(u16, u16)>,
+    /// Slanted faces are fallback candidates for upright text.
+    pub slanted: bool,
+    /// Inclusive unicode-range intervals. Empty means unrestricted coverage.
+    pub unicode_ranges: Vec<(u32, u32)>,
     /// The `src` URLs in declared order (each `url(...)` token; `local(...)` and `format(...)` are
     /// dropped). The engine tries them in turn and uses the first it can fetch and parse.
     pub src: Vec<String>,
     /// The absolute URL of the stylesheet this rule came from, to resolve relative `src` URLs
     /// (per CSS, against the stylesheet, not the document). `None` for sheets parsed via [`parse`].
     pub base_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PositionTryRule {
+    pub name: String,
+    pub declarations: Vec<(String, String)>,
 }
 
 /// A registered custom property from an `@property` rule.
@@ -42,9 +104,9 @@ pub struct PropertyRule {
     pub name: String,
     /// The declared `syntax` string with surrounding quotes stripped (e.g. `<length>`, `*`).
     pub syntax: String,
-    /// The `inherits` flag (defaults to false if absent / unparseable).
+    /// The `inherits` flag (defaults to true if absent / unparseable).
     pub inherits: bool,
-    /// The `initial-value`, if declared. `None` when omitted (only valid for the `*` syntax).
+    /// The `initial-value`, if declared. `None` when omitted.
     pub initial_value: Option<String>,
 }
 
@@ -101,28 +163,20 @@ fn parse_inner(css: &str, base_url: Option<&str>) -> Stylesheet {
             rule.base_url = Some(base.to_string());
         }
     }
-    let (property_rules, namespace_rules, mut font_face_rules) = extract_top_level_at_rules(&bytes);
-    for ff in &mut font_face_rules {
+    let mut sheet = Stylesheet {
+        rules,
+        ..Default::default()
+    };
+    extract_top_level_at_rules(&bytes, &mut sheet);
+    for ff in &mut sheet.font_face_rules {
         ff.base_url = base_url.map(|b| b.to_string());
     }
-    Stylesheet {
-        rules,
-        property_rules,
-        namespace_rules,
-        font_face_rules,
-    }
+    sheet
 }
 
-/// Scan the (comment-stripped) source for the `@property` and `@namespace` at-rules the cascade
-/// needs. These are top-level (not nested in `@media`/etc.) in practice; a flat scan is sufficient
-/// for the CSSOM tests. Returns `(property_rules, namespace_rules)` in source order.
-fn extract_top_level_at_rules(
-    bytes: &[char],
-) -> (Vec<PropertyRule>, Vec<NamespaceRule>, Vec<FontFaceRule>) {
+/// Scan the comment-stripped source for structured top-level at-rules.
+fn extract_top_level_at_rules(bytes: &[char], sheet: &mut Stylesheet) {
     let end = bytes.len();
-    let mut props = Vec::new();
-    let mut namespaces = Vec::new();
-    let mut font_faces = Vec::new();
     let mut pos = 0usize;
     while pos < end {
         match bytes[pos] {
@@ -143,7 +197,7 @@ fn extract_top_level_at_rules(
                 if name == "namespace" && bytes[prelude_end] == ';' {
                     let prelude: String = bytes[i..prelude_end].iter().collect();
                     if let Some(ns) = parse_namespace_prelude(prelude.trim()) {
-                        namespaces.push(ns);
+                        sheet.namespace_rules.push(ns);
                     }
                     pos = prelude_end + 1;
                     continue;
@@ -160,12 +214,28 @@ fn extract_top_level_at_rules(
                     let pname = prelude.trim().to_string();
                     if pname.starts_with("--") {
                         let body: String = bytes[body_start..body_end].iter().collect();
-                        props.push(parse_property_body(&pname, &body));
+                        sheet
+                            .property_rules
+                            .push(parse_property_body(&pname, &body));
+                    }
+                } else if name == "position-try" {
+                    let prelude: String = bytes[i..prelude_end].iter().collect();
+                    let name = prelude.trim();
+                    if name.starts_with("--") && name.len() > 2 {
+                        let body: String = bytes[body_start..body_end].iter().collect();
+                        let declarations = parse_declarations(&body)
+                            .into_iter()
+                            .filter(|(prop, _)| position_try_descriptor(prop))
+                            .collect();
+                        sheet.position_try_rules.push(PositionTryRule {
+                            name: name.to_string(),
+                            declarations,
+                        });
                     }
                 } else if name == "font-face" {
                     let body: String = bytes[body_start..body_end].iter().collect();
                     if let Some(ff) = parse_font_face_body(&body) {
-                        font_faces.push(ff);
+                        sheet.font_face_rules.push(ff);
                     }
                 }
                 pos = if body_end < end {
@@ -174,13 +244,122 @@ fn extract_top_level_at_rules(
                     body_end
                 };
             }
+            '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
             '{' => pos = scan_balanced_block_end(bytes, pos + 1, end).saturating_add(1),
             _ => pos += 1,
         }
     }
-    (props, namespaces, font_faces)
+}
+
+fn unicode_range(value: &str) -> Option<(u32, u32)> {
+    let s = value
+        .trim()
+        .strip_prefix("U+")
+        .or_else(|| value.trim().strip_prefix("u+"))?;
+    let hex = |v: &str| {
+        if v.len() > 6 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(v, 16).ok()
+    };
+    let (lo, hi) = if let Some((a, b)) = s.split_once('-') {
+        (hex(a)?, hex(b)?)
+    } else {
+        let prefix = s.trim_end_matches('?');
+        if prefix.contains('?') || s.len() > 6 {
+            return None;
+        }
+        (hex(&s.replace('?', "0"))?, hex(&s.replace('?', "f"))?)
+    };
+    (lo <= hi && hi <= 0x10ffff).then_some((lo, hi))
+}
+
+fn unicode_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
+    // Comments may separate the tokens of a range. Literal whitespace
+    // within a range is invalid and must survive comment removal.
+    strip_comments_inner(value, true)
+        .split(',')
+        .map(unicode_range)
+        .collect()
+}
+
+/// CSSOM serialization of an entire @font-face unicode-range descriptor.
+/// Reject the declaration atomically if any interval is malformed.
+pub fn serialize_unicode_ranges(value: &str) -> Option<String> {
+    let ranges = unicode_ranges(value)?;
+    Some(
+        ranges
+            .into_iter()
+            .map(|(lo, hi)| {
+                if lo == hi {
+                    format!("U+{lo:X}")
+                } else {
+                    format!("U+{lo:X}-{hi:X}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+pub fn face_weight(value: &str) -> Option<(u16, u16)> {
+    let parse = |word: &str| match word.to_ascii_lowercase().as_str() {
+        "normal" => Some(400),
+        "bold" => Some(700),
+        _ => word.parse::<u16>().ok().filter(|n| (1..=1000).contains(n)),
+    };
+    let mut words = value.split_whitespace();
+    let a = parse(words.next()?)?;
+    let b = match words.next() {
+        Some(w) => parse(w)?,
+        None => a,
+    };
+    words.next().is_none().then_some((a.min(b), a.max(b)))
+}
+
+#[test]
+fn font_face_weight_descriptors() {
+    let rule = parse_font_face_body(
+        "font-family: Demo; font-weight: 300 750; font-style: italic; src: url(a.ttf)",
+    )
+    .unwrap();
+    assert_eq!(rule.weight, Some((300, 750)));
+    assert!(rule.slanted);
+    assert_eq!(face_weight("bold"), Some((700, 700)));
+    assert_eq!(face_weight("1001"), None);
+}
+
+#[test]
+fn font_face_unicode_intervals() {
+    let f =
+        parse_font_face_body("font-family:test;src:url(a);unicode-range:U+??, u+2000-206F,U+FFFD")
+            .unwrap();
+    assert_eq!(f.unicode_ranges, [(0, 255), (8192, 8303), (65533, 65533)]);
+    for bad in ["U+?1", "U+110000", "U+bb-aa", "U+", "U+1234567"] {
+        assert_eq!(unicode_range(bad), None);
+    }
+}
+
+/// Ordered URL candidates shared by @font-face and the FontFace constructor.
+pub fn font_sources(v: &str) -> Vec<String> {
+    let mut src = Vec::new();
+    // Split the comma-separated source list and keep each `url(...)`'s target.
+    for part in split_top_level_commas(v) {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("url(") {
+            if let Some(idx) = rest.find(')') {
+                if let Some(u) = strip_url_or_string(&format!("url({}", &rest[..=idx])) {
+                    if !u.is_empty() {
+                        src.push(u);
+                    }
+                }
+            }
+        }
+    }
+
+    src
 }
 
 /// Parse an `@font-face` descriptor body into a [`FontFaceRule`]. Requires a `font-family` and at
@@ -188,9 +367,28 @@ fn extract_top_level_at_rules(
 /// `src` are ignored — only the fetchable `url(...)` sources are kept, in declared order.
 fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
     let mut family: Option<String> = None;
+    let mut weight = None;
+    let mut slanted = false;
+    let mut unicode_ranges = Vec::new();
     let mut src: Vec<String> = Vec::new();
     for (k, v) in parse_declarations(body) {
         match k.as_str() {
+            "font-weight" => {
+                if let Some(parsed) = face_weight(&v) {
+                    weight = Some(parsed);
+                }
+            }
+            "font-style" => {
+                slanted = matches!(
+                    v.to_ascii_lowercase().split_whitespace().next(),
+                    Some("italic" | "oblique")
+                );
+            }
+            "unicode-range" => {
+                if let Some(ranges) = self::unicode_ranges(&v) {
+                    unicode_ranges = ranges;
+                }
+            }
             "font-family" => {
                 // Strip one layer of surrounding quotes; keep the raw family name otherwise.
                 let t = v.trim();
@@ -203,22 +401,7 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
                     family = Some(unq.to_string());
                 }
             }
-            "src" => {
-                // Split the comma-separated source list and keep each `url(...)`'s target.
-                for part in split_top_level_commas(&v) {
-                    let part = part.trim();
-                    if let Some(rest) = part.strip_prefix("url(") {
-                        if let Some(idx) = rest.find(')') {
-                            if let Some(u) = strip_url_or_string(&format!("url({}", &rest[..=idx]))
-                            {
-                                if !u.is_empty() {
-                                    src.push(u);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            "src" => src.extend(font_sources(&v)),
             _ => {}
         }
     }
@@ -227,10 +410,82 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
         return None;
     }
     Some(FontFaceRule {
+        weight,
+        slanted,
+        unicode_ranges,
         family,
         src,
         base_url: None,
     })
+}
+
+/// Check the outer grammar of one media query. A parenthesized condition
+/// may be unknown without making the whole query syntactically invalid.
+pub fn valid_media_query_structure(query: &str) -> bool {
+    let normalized = query
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['\r', '\n', '\t', '\x0c'], " ")
+        .replace(")and ", ") and ")
+        .replace(")or ", ") or ");
+    let words = split_top_level(&normalized, ' ');
+    let mut tokens = words.iter().map(String::as_str).filter(|s| !s.is_empty());
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let modifier = matches!(first, "not" | "only");
+    let head = if modifier {
+        tokens.next().unwrap_or_default()
+    } else {
+        first
+    };
+    let condition = |s: &str| s.contains('(') && s.ends_with(')');
+    let typed = !condition(head);
+    if typed {
+        if head.is_empty()
+            || matches!(head, "only" | "not" | "and" | "or")
+            || !head.starts_with(|c: char| c.is_alphabetic() || matches!(c, '-' | '_' | '\\'))
+        {
+            return false;
+        }
+    } else if modifier {
+        // "not (condition)" is a complete media condition. "only" requires a type.
+        return first == "not" && tokens.next().is_none();
+    }
+    let mut join = typed.then_some("and");
+    while let Some(op) = tokens.next() {
+        if !matches!(op, "and" | "or") || join.is_some_and(|j| j != op) {
+            return false;
+        }
+        let mut term = tokens.next().unwrap_or_default();
+        if typed && term == "not" {
+            term = tokens.next().unwrap_or_default();
+            return condition(term) && tokens.next().is_none();
+        }
+        if !condition(term) {
+            return false;
+        }
+        join = Some(op);
+    }
+    true
+}
+
+/// Invalid members of a media list recover independently as the never-matching query.
+pub fn recover_media_query_list(input: &str) -> String {
+    if input.trim().is_empty() {
+        return input.to_owned();
+    }
+    split_top_level(input, ',')
+        .into_iter()
+        .map(|part| {
+            if valid_media_query_structure(&part) {
+                part
+            } else {
+                "not all".into()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Split a declaration value on top-level commas (ignoring commas inside `(...)` or strings).
@@ -316,23 +571,25 @@ fn strip_url_or_string(s: &str) -> Option<String> {
 }
 
 /// Parse the descriptor body of an `@property --x { … }` rule.
-fn parse_property_body(name: &str, body: &str) -> PropertyRule {
+pub fn parse_property_body(name: &str, body: &str) -> PropertyRule {
     let mut rule = PropertyRule {
         name: name.to_string(),
-        ..Default::default()
+        inherits: true,
+        syntax: "*".into(),
+        initial_value: None,
     };
     for (k, v) in parse_declarations(body) {
         match k.as_str() {
             "syntax" => {
                 let v = v.trim();
-                let v = v
-                    .strip_prefix('"')
-                    .and_then(|r| r.strip_suffix('"'))
-                    .or_else(|| v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-                    .unwrap_or(v);
-                rule.syntax = v.trim().to_string();
+                if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                    if let Some(s) = v[1..].strip_suffix(q) {
+                        rule.syntax = s.into();
+                    }
+                }
             }
-            "inherits" => rule.inherits = v.trim().eq_ignore_ascii_case("true"),
+            "inherits" if v.eq_ignore_ascii_case("true") => rule.inherits = true,
+            "inherits" if v.eq_ignore_ascii_case("false") => rule.inherits = false,
             "initial-value" => rule.initial_value = Some(v.trim().to_string()),
             _ => {}
         }
@@ -557,6 +814,78 @@ fn parse_rule_body(
     flush_decls!();
 }
 
+/// Evaluate vendor declaration tests without assuming support for arbitrary
+/// prefixed properties. Leave other conditions to the existing permissive
+/// fallback. A known false conjunct still rules out the entire condition.
+fn supports_condition(prelude: &str) -> bool {
+    fn trim(mut s: &[char]) -> &[char] {
+        while s.first().is_some_and(|c| c.is_whitespace()) {
+            s = &s[1..];
+        }
+        s
+    }
+    fn evaluate(input: &[char], depth: usize) -> Option<bool> {
+        if depth >= 64 {
+            return None;
+        }
+        let mut rest = trim(input);
+        if rest.starts_with(&['n', 'o', 't']) && rest.get(3)?.is_whitespace() {
+            return evaluate(&rest[3..], depth + 1).map(|v| !v);
+        }
+        if !rest.starts_with(&['(']) {
+            let colon = rest.iter().position(|c| *c == ':')?;
+            let name: String = rest[..colon].iter().collect();
+            let name = name.trim();
+            if !name.starts_with('-') || name.starts_with("--") {
+                return None;
+            }
+            return Some(matches!(
+                name,
+                "-webkit-line-clamp"
+                    | "-webkit-mask"
+                    | "-webkit-mask-image"
+                    | "-webkit-tap-highlight-color"
+                    | "-webkit-text-emphasis-color"
+            ));
+        }
+        let mut result = None;
+        let mut operator: Option<bool> = None;
+        loop {
+            if rest.first() != Some(&'(') {
+                return None;
+            }
+            let end = skip_balanced(rest, 0, rest.len(), '(', ')');
+            if end < 2 || rest[end - 1] != ')' {
+                return None;
+            }
+            let term = evaluate(&rest[1..end - 1], depth + 1);
+            result = match operator {
+                None => term,
+                Some(and) if result == Some(!and) || term == Some(!and) => Some(!and),
+                Some(and) if result.is_some() && term.is_some() => Some(and),
+                _ => None,
+            };
+            rest = trim(&rest[end..]);
+            if rest.is_empty() {
+                return result;
+            }
+            let (and, len) = if rest.starts_with(&['a', 'n', 'd']) {
+                (true, 3)
+            } else if rest.starts_with(&['o', 'r']) {
+                (false, 2)
+            } else {
+                return None;
+            };
+            if operator.is_some_and(|previous| previous != and) {
+                return None;
+            }
+            operator = Some(and);
+            rest = trim(&rest[len..]);
+        }
+    }
+    evaluate(&prelude.to_ascii_lowercase().chars().collect::<Vec<_>>(), 0).unwrap_or(true)
+}
+
 /// Handle an at-rule nested inside a rule body. `@media`/`@supports` blocks are unwrapped: their
 /// inner content is parsed as a rule body against `parent_selectors`, with `@media` extending the
 /// media context. Other at-rules are consumed/skipped. Returns the position past the at-rule.
@@ -624,7 +953,7 @@ fn parse_nested_at_rule(
                 out,
             );
         }
-        "supports" => {
+        "supports" if supports_condition(prelude) => {
             parse_rule_body(
                 bytes,
                 body_start,
@@ -648,6 +977,7 @@ fn scan_to_decl_or_block(bytes: &[char], mut pos: usize, end: usize) -> usize {
             ';' | '{' | '}' => return pos,
             '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
             '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
             _ => pos += 1,
@@ -893,6 +1223,7 @@ fn parse_at_rule(
             let combined = combine_query(container, &cond);
             parse_rules(bytes, body_start, body_end, media, Some(&combined), out);
         }
+        "supports" if !supports_condition(prelude) => {}
         "supports" | "layer" => {
             // Unwrap: parse the inner content as normal rules, preserving media/container context.
             parse_rules(bytes, body_start, body_end, media, container, out);
@@ -914,6 +1245,7 @@ fn scan_to_block_or_semi(bytes: &[char], mut pos: usize, end: usize) -> usize {
             '{' | ';' | '}' => return pos,
             '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
             '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
             _ => pos += 1,
@@ -942,6 +1274,7 @@ fn scan_balanced_block_end(bytes: &[char], mut pos: usize, end: usize) -> usize 
             }
             '(' => pos = skip_balanced(bytes, pos, end, '(', ')'),
             '[' => pos = skip_balanced(bytes, pos, end, '[', ']'),
+            '\\' => pos = (pos + 2).min(end),
             '"' => pos = skip_string(bytes, pos, end, '"'),
             '\'' => pos = skip_string(bytes, pos, end, '\''),
             _ => pos += 1,
@@ -956,7 +1289,9 @@ fn skip_balanced(bytes: &[char], mut pos: usize, end: usize, open: char, close: 
     let mut depth = 0usize;
     while pos < end {
         let c = bytes[pos];
-        if c == open {
+        if c == '\\' {
+            pos = (pos + 2).min(end);
+        } else if c == open {
             depth += 1;
             pos += 1;
         } else if c == close {
@@ -988,7 +1323,7 @@ fn skip_string(bytes: &[char], pos: usize, end: usize, quote: char) -> usize {
             return i;
         }
         if c == '\\' {
-            i += 2;
+            i = (i + 2).min(end);
             continue;
         }
         if c == quote {
@@ -1019,7 +1354,8 @@ pub fn parse_declarations(s: &str) -> Vec<(String, String)> {
                 raw.to_ascii_lowercase()
             };
             let val = chunk[idx + 1..].trim().to_string();
-            if !prop.is_empty() && !val.is_empty() {
+            // An empty custom property is defined and suppresses var() fallbacks.
+            if !prop.is_empty() && (!val.is_empty() || prop.starts_with("--")) {
                 out.push((prop, val));
             }
         }
@@ -1028,7 +1364,7 @@ pub fn parse_declarations(s: &str) -> Vec<(String, String)> {
 }
 
 /// Split `s` on top-level occurrences of `sep` (not inside `(…)`, `[…]`, or string literals).
-fn split_top_level(s: &str, sep: char) -> Vec<String> {
+pub fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -1048,6 +1384,10 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
             i += 1;
             continue;
         }
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
         match c {
             '"' | '\'' => quote = Some(c),
             '(' | '[' => depth += 1,
@@ -1065,7 +1405,7 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
 }
 
 /// Find the index (in chars-as-bytes terms via char_indices) of the first top-level `sep`.
-fn find_top_level(s: &str, sep: char) -> Option<usize> {
+pub fn find_top_level(s: &str, sep: char) -> Option<usize> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut prev_backslash = false;
@@ -1105,30 +1445,99 @@ fn parse_selector_list(s: &str) -> Vec<String> {
 }
 
 /// Strip `/* ... */` comments. Unterminated comments swallow the rest of the input.
-fn strip_comments(css: &str) -> String {
-    let chars: Vec<char> = css.chars().collect();
-    let mut out = String::with_capacity(css.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            // Find the terminating `*/`.
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            // Skip the closing `*/` if present.
-            i = (i + 2).min(chars.len());
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
+pub fn strip_comments(css: &str) -> std::borrow::Cow<'_, str> {
+    strip_comments_inner(css, false)
+}
+
+fn strip_comments_inner(css: &str, unicode_range: bool) -> std::borrow::Cow<'_, str> {
+    if !css.contains("/*") {
+        return std::borrow::Cow::Borrowed(css);
     }
-    out
+    let mut out = String::with_capacity(css.len());
+    let mut quote = None;
+    let mut chars = css.chars().peekable();
+    let mut brackets = 0usize;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            out.extend(chars.next());
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '"' | '\'' => quote = Some(c),
+                '[' => brackets += 1,
+                ']' => brackets = brackets.saturating_sub(1),
+                '/' if chars.next_if_eq(&'*').is_some() => {
+                    while let Some(ch) = chars.next() {
+                        if ch == '*' && chars.next_if_eq(&'/').is_some() {
+                            break;
+                        }
+                    }
+                    // Comments separate adjacent identifiers, e.g. trans/**/parent.
+                    // Preserve that boundary without adding a descendant combinator
+                    // between a selector and an adjacent class or pseudo-class.
+                    let ident = |ch: char| {
+                        ch.is_alphanumeric() || matches!(ch, '-' | '_' | '\\') || !ch.is_ascii()
+                    };
+                    if brackets > 0
+                        || (out.ends_with(ident)
+                            && chars.peek().copied().is_some_and(ident)
+                            && !(unicode_range && chars.peek() == Some(&'-')))
+                    {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_backslash_at_eof_preserves_unterminated_declarations() {
+        for value in [r"ident\", r#""text\"#, r"'text\"] {
+            let sheet = parse(&format!("a {{ content: {value}"));
+            assert_eq!(
+                sheet.rules[0].declarations,
+                [("content".into(), value.into())]
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_delimiters_do_not_swallow_later_utility_rules() {
+        let selector = r".bg-\[url\(\'data\:image\/svg\+xml\;x\,y\'\)\]";
+        let sheet = parse(&format!(
+            "@layer utilities {{ {selector} {{color:blue}} .text-white {{color:white}} }} .after {{display:flex}}"
+        ));
+        assert_eq!(sheet.rules.len(), 3);
+        assert_eq!(sheet.rules[0].selectors, [selector]);
+        assert_eq!(sheet.rules[1].selectors, [".text-white"]);
+        assert_eq!(sheet.rules[2].selectors, [".after"]);
+    }
+
+    #[test]
+    fn escaped_punctuation_survives_balanced_and_nested_selectors() {
+        let sheet = parse(
+            r".outer { &.x\;y { color:red } } :is(.a\), .b) { width: 2px } .x\{y { height: 4px }",
+        );
+        assert_eq!(sheet.rules.len(), 3);
+        assert_eq!(sheet.rules[0].selectors, [r".outer.x\;y"]);
+        assert_eq!(sheet.rules[1].selectors, [r":is(.a\), .b)"]);
+        assert_eq!(sheet.rules[2].selectors, [r".x\{y"]);
+    }
 
     #[test]
     fn empty_parse_has_no_rules() {
@@ -1318,6 +1727,25 @@ mod tests {
             sheet.rules[1].declarations,
             vec![("color".to_string(), "blue".to_string())]
         );
+    }
+
+    #[test]
+    fn unsupported_prefixed_declarations_gate_nested_and_top_level_rules() {
+        let sheet = parse(
+            r#"
+        @supports ((-webkit-text-fill-color:transparent) and ((-webkit-background-clip:text) or (background-clip:text))) { .no {color:red} }
+        .input { @supports (-unknown-x: on) {color:red} }
+        @supports not (-unknown-x: on) { .fallback {color:green} }
+        @supports (-unknown-x: on) or (display:grid) { .grid {display:grid} }
+        @supports (-webkit-line-clamp:2) { .clamp {display:block} }
+        "#,
+        );
+        let selectors: Vec<_> = sheet
+            .rules
+            .iter()
+            .flat_map(|r| r.selectors.iter().map(String::as_str))
+            .collect();
+        assert_eq!(selectors, [".fallback", ".grid", ".clamp"]);
     }
 
     #[test]

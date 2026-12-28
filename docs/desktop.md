@@ -1,12 +1,10 @@
-# Desktop browser
+# Untitled Browser desktop
 
 The `browser-desktop` crate provides one Rust desktop shell for Windows, Linux, and macOS.
 [Rune](https://github.com/anomalyco/rune) owns its window, controls, text input, and GPU
 presentation. The browser's existing Rust engine renders page content; Lumen runs page
 JavaScript. Rune is contained within the desktop crate so another toolkit can replace it
 without changing the browser engine.
-
-The original Swift/AppKit shell remains available on macOS via `scripts/build.sh`.
 
 ## Build and launch
 
@@ -35,6 +33,42 @@ The release executable is `target/release/browser` on Linux/macOS and
 .\scripts\run-browser.ps1 --url https://example.com
 ```
 
+### Page loading
+
+Each desktop tab prepares one fresh JavaScript environment in the background when
+the tab opens and after navigation. Preparation runs browser code only. The next
+page gets its own document, URL, cookies and settings when it starts. The spare
+thread and its heap expire after 30 seconds of inactivity, so a navigation after
+a long pause may spend more time on setup.
+
+For small HTML pages with inline styles, the worker can publish a frame from the
+parsed document while scripts run. The page may change as scripts and resources
+finish. Frame availability measures CPU rendering and excludes display presentation.
+
+### Inspect requests
+
+Press **F12** and choose **Network**. Each tab keeps its latest 256 requests for the
+current page, even while the panel is closed. Reload starts a fresh capture. Filter by
+URL, method, status code or content type. Select a row to see its URL, timing, error
+category and available response headers. Choose **Response** to read up to 16 KiB of decoded text or a hexadecimal preview of
+the first 256 bytes of binary data. Previews never execute page code or repeat a request.
+The panel omits Set-Cookie.
+
+The waterfall shows when each request started relative to navigation and how long it
+took. Size counts decoded body bytes. Widen the window to show all columns.
+
+### User agent
+
+Untitled Browser sends a platform-specific desktop string with an `UntitledBrowser/<version>`
+product token and Chrome compatibility tokens. HTTP, WebSocket handshakes and
+`navigator.userAgent` share the same default.
+
+For compatibility testing, set `UNTITLED_BROWSER_USER_AGENT` before launching the desktop app
+or WebDriver. For example, on Linux or macOS run
+`UNTITLED_BROWSER_USER_AGENT='Example/1.0' ./scripts/run-browser.sh`.
+The override accepts nonempty printable ASCII and leaves `navigator.platform` unchanged.
+An explicit request header still takes precedence for that request.
+
 ### Windows
 
 Install Rust's default **MSVC** toolchain and the **Desktop development with C++** workload
@@ -59,7 +93,14 @@ Fedora uses `libxkbcommon-devel` and `wayland-devel`; Arch uses `libxkbcommon` a
 Run the window from an X11 or Wayland desktop session. Rune presents through Vulkan, so
 install the Vulkan driver appropriate to your GPU, or Mesa's software Vulkan driver.
 The desktop app bundles Inter as its default page font. Installed fonts still provide
-fallback glyphs; DejaVu Sans also supports the standalone engine test suite.
+fallback glyphs. DejaVu Sans also supports the standalone engine test suite.
+
+For Chinese, Japanese and Korean text, install Noto Sans CJK (Debian/Ubuntu
+`fonts-noto-cjk`). Untitled Browser also looks for `NotoSansCJK-Regular.ttc` and
+`NotoSansCJK-VF.otf.ttc` under `$XDG_DATA_HOME/fonts` (default `~/.local/share/fonts`).
+For a Nix package containing `share/fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc`,
+include its `share` directory in `XDG_DATA_DIRS` when launching Untitled Browser.
+Restart Untitled Browser after adding fonts.
 
 A missing `DISPLAY` and `WAYLAND_DISPLAY` means there is no desktop for a window. SSH,
 containers, and CI can still run the headless tools below when a Vulkan adapter is available.
@@ -69,13 +110,12 @@ containers, and CI can still run the headless tools below when a Vulkan adapter 
 To test without installing Rust, download a build from
 [Desktop Actions on main](https://github.com/lucid-softworks/browser/actions/workflows/desktop.yml?query=branch%3Amain):
 
-1. Open the newest successful **push to main** run. PR runs contain unmerged code.
-2. Under **Artifacts**, download `browser-macos-arm64` for an Apple Silicon Mac
-   (M1 or later), or `browser-macos-x86_64` for an Intel Mac. GitHub requires you to sign in
-   to download Actions artifacts. Both require macOS 13 or newer.
-3. Extract the artifact ZIP, open its `.dmg`, and drag **Browser.app** onto **Applications**.
-   The installer window places Browser on the left and Applications on the right, with a drag arrow.
-4. Eject the disk image and open Browser from Applications. To update, quit Browser and
+1. Open the newest successful **push to main** run.
+2. Under **Artifacts**, download `untitled-browser-macos-arm64` for an Apple Silicon Mac
+   (M1 or later) running macOS 13 or newer. GitHub requires you to sign in to download Actions artifacts.
+3. Extract the artifact ZIP, open its `.dmg`, and drag **Untitled Browser.app** onto **Applications**.
+   The installer window places Untitled Browser on the left and Applications on the right, with a drag arrow.
+4. Eject the disk image and open Untitled Browser from Applications. To update, quit Untitled Browser and
    replace the existing app with the newer build.
 
 These are ad-hoc signed development builds, **not Apple-notarized releases**. If macOS blocks
@@ -88,9 +128,7 @@ included beside the DMG. Artifacts are retained for 30 days; every push to `main
 For a local build instead:
 
 Install the Xcode command-line tools (`xcode-select --install`) and Rust. The shared desktop
-app is a Rust executable and uses Rune's Metal presentation. It does not require building
-the separate Swift shell. The Swift shell's existing app-bundle and signing workflow remains
-separate.
+app is a Rust executable and uses Rune's Metal presentation.
 
 ## Headless inspection
 
@@ -112,18 +150,16 @@ Omit this flag during ordinary interactive browsing so the UI never waits for a 
 
 ## Validation and scope
 
-`.github/workflows/desktop.yml` checks, tests, and builds the desktop package on Windows,
-Linux, Apple Silicon macOS, and Intel macOS. It runs on PRs, every push to `main`, version tags,
-and manual dispatch. Workspace tests and release packaging run in parallel on each platform.
+`.github/workflows/desktop.yml` runs workspace tests on Windows, Linux and Apple Silicon Macs
+for PRs that change workspace inputs or the workflow itself. PR runs do
+not produce desktop packages. To build a package before merging, manually run the Desktop
+workflow on the branch.
+
+On pushes to `main`, tagged releases and manual runs, packaging runs alongside tests on
+each platform using the release profile with optimization level 3 and thin LTO.
 Check both jobs before using a build, since an artifact can be uploaded while tests are still
 running. macOS jobs create and verify an app bundle and a drag-to-Applications
 DMG. Windows and Linux jobs upload portable executables.
-
-macOS PR installers use the release profile without link-time optimization. The workspace
-and Lumen use optimization level 1. Other dependencies, including the graphics and image
-libraries, use level 0 to reduce compilation time. These previews can be larger and slower.
-Use a manual build of the same commit for performance measurements.
-Manual, main and tagged builds retain optimization level 3 and thin LTO.
 
 These build checks do not replace manual checks of windowing, GPU drivers, input methods, and display scaling on each
 OS. macOS packaging verifies the executable architecture, bundle metadata, ad-hoc signature,
@@ -136,12 +172,11 @@ Each artifact includes the browser MIT license and the bundled Inter font's SIL 
 License (`Inter-LICENSE.txt`). Retain those license files when redistributing the binary.
 Font provenance is recorded in `crates/desktop/assets/README.md`.
 
-The shared shell uses the same engine and its existing web-platform limitations as the
-Swift app. JavaScript execution has a 20-second deadline, including timer and promise
+JavaScript execution has a 20-second deadline, including timer and promise
 callbacks. Closing a tab interrupts its running JavaScript without blocking the desktop UI.
 After a deadline, reload the page to resume scripting; the last rendered document remains
 visible. Native host operations use their own timeouts, and JavaScript heap-byte limits
-are not yet available. See the [Lumen patch notes](../vendor/lumen/README.browser.md).
+are not yet available. See the [engine memory model](development.md#memory-model).
 
 Engine-only builds can omit the desktop toolkit and its system libraries:
 

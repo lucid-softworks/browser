@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run live website journeys against Browser's WebDriver (Python standard library only)."""
+"""Run live website journeys against Untitled Browser's WebDriver (Python standard library only)."""
 
 import argparse
 import base64
@@ -230,7 +230,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--site", action="append", help="Site ID; repeat to select several (default: all)")
     parser.add_argument("--webdriver", type=Path, default=ROOT / "target/debug/webdriver",
-                        help="Path to Browser's WebDriver binary")
+                        help="Path to Untitled Browser's WebDriver binary")
     parser.add_argument("--output", type=Path, default=ROOT / "target/site-results",
                         help="New output directory (must not already exist)")
     parser.add_argument("--timeout", type=positive, default=180, help="Journey deadline per site in seconds")

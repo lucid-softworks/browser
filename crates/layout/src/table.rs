@@ -91,28 +91,63 @@ pub(crate) fn collect_table_rows(
 
     // Drain the table's children so we can move cells out by value.
     let children = std::mem::take(&mut table.children);
+    // Direct cells and ordinary content need an anonymous row. Each run
+    // of non-cell siblings within that row shares one anonymous cell.
+    let mut row = Vec::new();
+    let mut loose = Vec::new();
+    let flush_cell = |row: &mut Vec<LayoutBox>, loose: &mut Vec<LayoutBox>| {
+        if !loose.is_empty() {
+            row.push(make_anonymous(std::mem::take(loose)));
+        }
+    };
     for child in children {
-        let d = style_of(&child, styles).map(|cs| cs.display);
+        let d = display_of(&child, styles);
         match d {
-            Some(style::Display::TableRow) => {
+            style::Display::TableCell => {
+                flush_cell(&mut row, &mut loose);
+                row.push(child);
+                continue;
+            }
+            style::Display::TableRow
+            | style::Display::TableHeaderGroup
+            | style::Display::TableFooterGroup
+            | style::Display::TableRowGroup
+            | style::Display::TableCaption
+            | style::Display::TableColumn
+            | style::Display::TableColumnGroup => {}
+            _ => {
+                if !is_out_of_flow(&child, styles)
+                    && !matches!(&child.content,BoxContent::Text(text) if text.chars().all(|c| c.is_ascii_whitespace()))
+                {
+                    loose.push(child);
+                }
+                continue;
+            }
+        }
+        flush_cell(&mut row, &mut loose);
+        if !row.is_empty() {
+            bodies.push(std::mem::take(&mut row));
+        }
+        match d {
+            style::Display::TableRow => {
                 bodies.push(extract_cells(child, styles));
             }
-            Some(style::Display::TableHeaderGroup) => {
+            style::Display::TableHeaderGroup => {
                 collect_group_rows(child, styles, &mut headers);
             }
-            Some(style::Display::TableFooterGroup) => {
+            style::Display::TableFooterGroup => {
                 collect_group_rows(child, styles, &mut footers);
             }
-            Some(style::Display::TableRowGroup) => {
+            style::Display::TableRowGroup => {
                 collect_group_rows(child, styles, &mut bodies);
             }
-            // Caption / column(-group) / stray content: ignored here (captions handled separately,
-            // columns don't produce rows). Anonymous or text boxes directly under a table are
-            // dropped (they have no place in the row/cell grid).
             _ => {}
         }
     }
-
+    flush_cell(&mut row, &mut loose);
+    if !row.is_empty() {
+        bodies.push(row);
+    }
     let mut rows = headers;
     rows.append(&mut bodies);
     rows.append(&mut footers);
@@ -204,24 +239,132 @@ pub(crate) fn extract_cells(
         .collect()
 }
 
+/// A percentage-sized nested table still needs room for each unbreakable
+/// descendant and the intervening cell edges. Walk once without recursively
+/// running the full table sizing algorithm for every nested table.
+fn nested_table_floor(
+    table: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let mut pending = vec![(table, 0.0f32)];
+    let mut floor = 0.0f32;
+    while let Some((item, mut edges)) = pending.pop() {
+        if is_out_of_flow(item, styles) {
+            continue;
+        }
+        if matches!(item.content, BoxContent::Block) && explicit_width(item, styles).is_some() {
+            floor = floor.max(edges + intrinsic_width(item, styles, measurer));
+            continue;
+        }
+        if let BoxContent::Text(text) = &item.content {
+            let s = &item.style;
+            for word in text.split_whitespace() {
+                for segment in crate::linebreak::segments(word, s.word_break) {
+                    floor = floor.max(
+                        edges
+                            + run_width(
+                                measurer,
+                                segment,
+                                s.font_size,
+                                s.font_weight,
+                                s.letter_spacing,
+                                s.font_family.as_deref(),
+                            ),
+                    );
+                }
+            }
+            continue;
+        }
+        if let Some(s) = style_of(item, styles) {
+            if matches!(s.display, style::Display::Table | style::Display::TableCell) {
+                let p = item.dimensions.padding;
+                let b = item.dimensions.border;
+                edges += p.left + p.right + b.left + b.right;
+                if s.display == style::Display::Table
+                    && s.border_collapse != style::BorderCollapse::Collapse
+                {
+                    edges += 2. * s.border_spacing.max(0.);
+                }
+                floor = floor.max(edges);
+            }
+        }
+        pending.extend(item.children.iter().map(|c| (c, edges)));
+    }
+    floor
+}
+
 /// The min-content width (px) of a cell: the widest single unbreakable word in its content
 /// (so a column never gets narrower than its longest word), plus the cell's own horizontal
 /// padding/border. Used as the lower bound for auto column sizing.
-pub(crate) fn cell_min_content_width(boxx: &LayoutBox, measurer: &dyn TextMeasurer) -> f32 {
+pub(crate) fn cell_min_content_width(
+    boxx: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
     let mut words: Vec<InlineWord> = Vec::new();
-    collect_inline_words(&boxx.children, &mut words);
+    collect_inline_words(&boxx.children, &mut words, &|child| {
+        !is_out_of_flow(child, styles) && display_of(child, styles) != style::Display::Table
+    });
     let mut max_word = 0.0f32;
     for w in &words {
-        for token in w.text.split_whitespace() {
-            let ww = run_width(
+        let measure = |token: &str| {
+            run_width(
                 measurer,
                 token,
                 w.style.font_size,
-                w.style.bold,
+                w.style.font_weight,
                 w.style.letter_spacing,
                 w.style.font_family.as_deref(),
-            );
-            max_word = max_word.max(ww);
+            )
+        };
+        if w.style.white_space == style::WhiteSpace::BreakSpaces {
+            max_word = max_word.max(measure(&w.text));
+        } else {
+            for token in w.text.split_whitespace() {
+                max_word = max_word.max(measure(token));
+            }
+        }
+    }
+    // A nowrap inline formatting context has no soft breaks between words.
+    // Measure it as a unit, including headings nested inside a cell.
+    let nowrap_width = |b: &LayoutBox, cell: bool| {
+        if b.style.white_space == style::WhiteSpace::Nowrap
+            && b.children
+                .iter()
+                .all(|c| matches!(c.content, BoxContent::Inline | BoxContent::Text(_)))
+            && explicit_width(b, styles).is_none()
+        {
+            let width = intrinsic_width(b, styles, measurer);
+            if !cell {
+                return width;
+            }
+            let p = b.dimensions.padding;
+            let border = b.dimensions.border;
+            width - p.left - p.right - border.left - border.right
+        } else {
+            0.
+        }
+    };
+    max_word = max_word.max(nowrap_width(boxx, true));
+    // A fixed-width block (including a nested table) cannot wrap like text.
+    let mut pending = vec![boxx.children.as_slice()];
+    while let Some(children) = pending.pop() {
+        for child in children {
+            if is_out_of_flow(child, styles) {
+                continue;
+            }
+            if display_of(child, styles) == style::Display::Table {
+                max_word = max_word.max(nested_table_floor(child, styles, measurer));
+                continue;
+            }
+            if matches!(child.content, BoxContent::Block) && explicit_width(child, styles).is_some()
+            {
+                max_word = max_word.max(intrinsic_width(child, styles, measurer));
+            } else if !child.children.is_empty() {
+                max_word = max_word.max(nowrap_width(child, false));
+                pending.push(&child.children);
+            }
         }
     }
     let p = boxx.dimensions.padding;
@@ -244,6 +387,116 @@ fn caption_subtree_width(
         })
 }
 
+fn position_cells(row_cells: Vec<Vec<LayoutBox>>) -> (Vec<TableCell>, usize) {
+    // --- 2. Assign cells to grid positions honoring colspan/rowspan via an occupancy grid. ---
+    let mut cells: Vec<TableCell> = Vec::new();
+    // occupied[(row, col)] -> covered by a spanning cell.
+    let mut occupied: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let mut col_count = 0usize;
+    for (r, cells_in_row) in row_cells.into_iter().enumerate() {
+        let mut c = 0usize;
+        for cell in cells_in_row {
+            // Skip columns already covered by a rowspan from an earlier row.
+            while occupied.contains(&(r, c)) {
+                c += 1;
+            }
+            let colspan = table_span(&cell, "colspan");
+            let rowspan = table_span(&cell, "rowspan");
+            for dr in 0..rowspan {
+                for dc in 0..colspan {
+                    occupied.insert((r + dr, c + dc));
+                }
+            }
+            col_count = col_count.max(c + colspan);
+            cells.push(TableCell {
+                boxx: cell,
+                col: c,
+                row: r,
+                colspan,
+                rowspan,
+            });
+            c += colspan;
+        }
+    }
+
+    (cells, col_count)
+}
+
+fn column_widths(
+    cells: &[TableCell],
+    col_count: usize,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> (Vec<f32>, Vec<f32>) {
+    // A definite cell width (including an HTML width hint) is a minimum in
+    // automatic table layout. Let the table overflow before shrinking below it.
+    let minimum = |cell: &LayoutBox| {
+        let content = cell_min_content_width(cell, styles, measurer);
+        let Some(width) = explicit_width(cell, styles) else {
+            return content;
+        };
+        let edges = if style_of(cell, styles)
+            .is_some_and(|s| s.box_sizing == style::BoxSizing::BorderBox)
+        {
+            0.
+        } else {
+            let d = cell.dimensions;
+            d.padding.left + d.padding.right + d.border.left + d.border.right
+        };
+        content.max(width + edges)
+    };
+    // --- 3. Column widths (auto layout). ---
+    // Per-column min-content and preferred (max-content) widths from single-column cells.
+    let mut col_min = vec![0.0f32; col_count];
+    let mut col_pref = vec![0.0f32; col_count];
+    for cell in cells {
+        if cell.colspan == 1 {
+            let c = cell.col;
+            col_min[c] = col_min[c].max(minimum(&cell.boxx));
+            col_pref[c] = col_pref[c].max(intrinsic_width(&cell.boxx, styles, measurer));
+        }
+    }
+    // Spanning cells: ensure the spanned columns together are wide enough for the cell's content.
+    for cell in cells {
+        if cell.colspan > 1 {
+            let start = cell.col;
+            let end = (start + cell.colspan).min(col_count);
+            let span_min: f32 = col_min[start..end].iter().sum();
+            let span_pref: f32 = col_pref[start..end].iter().sum();
+            let need_min = minimum(&cell.boxx);
+            let need_pref = intrinsic_width(&cell.boxx, styles, measurer);
+            let n = (end - start) as f32;
+            if need_min > span_min && n > 0.0 {
+                let add = (need_min - span_min) / n;
+                for w in &mut col_min[start..end] {
+                    *w += add;
+                }
+            }
+            if need_pref > span_pref && n > 0.0 {
+                let add = (need_pref - span_pref) / n;
+                for w in &mut col_pref[start..end] {
+                    *w += add;
+                }
+            }
+        }
+    }
+
+    (col_min, col_pref)
+}
+
+/// Row groups used as independent items need the same column and span
+/// accounting as the final table layout. Preserve the original tree for it.
+pub(crate) fn row_group_width(
+    group: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+) -> f32 {
+    let rows = collect_table_rows(&mut group.clone(), styles);
+    let (cells, count) = position_cells(rows);
+    let (min, pref) = column_widths(&cells, count, styles, measurer);
+    min.into_iter().zip(pref).map(|(a, b)| a.max(b)).sum()
+}
+
 /// Lay out a `display: table` box as a grid of cells. The box's content rect (x/y/width) is already
 /// positioned by `layout_block`; this fills in cell geometry and returns the table's content height.
 ///
@@ -262,6 +515,7 @@ pub(crate) fn layout_table(
     ctx: Ctx,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
+    block_width: Option<f32>,
 ) -> f32 {
     // We need the document only for colspan/rowspan attributes; thread it via a thread-local-free
     // approach: those attrs were already validated into the style cascade? No — read from the DOM.
@@ -316,36 +570,7 @@ pub(crate) fn layout_table(
     let col_attr_widths = collect_col_widths(boxx, styles);
     let row_cells = collect_table_rows(boxx, styles);
 
-    // --- 2. Assign cells to grid positions honoring colspan/rowspan via an occupancy grid. ---
-    let mut cells: Vec<TableCell> = Vec::new();
-    // occupied[(row, col)] -> covered by a spanning cell.
-    let mut occupied: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
-    let mut col_count = 0usize;
-    for (r, cells_in_row) in row_cells.into_iter().enumerate() {
-        let mut c = 0usize;
-        for cell in cells_in_row {
-            // Skip columns already covered by a rowspan from an earlier row.
-            while occupied.contains(&(r, c)) {
-                c += 1;
-            }
-            let colspan = table_span(&cell, "colspan");
-            let rowspan = table_span(&cell, "rowspan");
-            for dr in 0..rowspan {
-                for dc in 0..colspan {
-                    occupied.insert((r + dr, c + dc));
-                }
-            }
-            col_count = col_count.max(c + colspan);
-            cells.push(TableCell {
-                boxx: cell,
-                col: c,
-                row: r,
-                colspan,
-                rowspan,
-            });
-            c += colspan;
-        }
-    }
+    let (mut cells, col_count) = position_cells(row_cells);
     let num_rows = cells.iter().map(|c| c.row + c.rowspan).max().unwrap_or(0);
     if col_count == 0 || cells.is_empty() {
         // Empty table: lay out any captions and report their height.
@@ -354,41 +579,7 @@ pub(crate) fn layout_table(
         return h;
     }
 
-    // --- 3. Column widths (auto layout). ---
-    // Per-column min-content and preferred (max-content) widths from single-column cells.
-    let mut col_min = vec![0.0f32; col_count];
-    let mut col_pref = vec![0.0f32; col_count];
-    for cell in &cells {
-        if cell.colspan == 1 {
-            let c = cell.col;
-            col_min[c] = col_min[c].max(cell_min_content_width(&cell.boxx, measurer));
-            col_pref[c] = col_pref[c].max(intrinsic_width(&cell.boxx, styles, measurer));
-        }
-    }
-    // Spanning cells: ensure the spanned columns together are wide enough for the cell's content.
-    for cell in &cells {
-        if cell.colspan > 1 {
-            let start = cell.col;
-            let end = (start + cell.colspan).min(col_count);
-            let span_min: f32 = col_min[start..end].iter().sum();
-            let span_pref: f32 = col_pref[start..end].iter().sum();
-            let need_min = cell_min_content_width(&cell.boxx, measurer);
-            let need_pref = intrinsic_width(&cell.boxx, styles, measurer);
-            let n = (end - start) as f32;
-            if need_min > span_min && n > 0.0 {
-                let add = (need_min - span_min) / n;
-                for w in &mut col_min[start..end] {
-                    *w += add;
-                }
-            }
-            if need_pref > span_pref && n > 0.0 {
-                let add = (need_pref - span_pref) / n;
-                for w in &mut col_pref[start..end] {
-                    *w += add;
-                }
-            }
-        }
-    }
+    let (col_min, mut col_pref) = column_widths(&cells, col_count, styles, measurer);
     // Apply explicit `<col>`/`<colgroup>` widths as another minimum contribution. A cell's own
     // specified width can be larger and must not be overwritten by a narrower column declaration.
     for c in 0..col_count {
@@ -419,7 +610,30 @@ pub(crate) fn layout_table(
         None if table_cs.width_pct.is_some() => avail.max(sum_min),
         None => sum_pref.min(avail),
     };
-    if target > sum_pref && sum_pref > 0.0 {
+    // When every column has a percentage, distribute the available width
+    // in that ratio, including any leftover space. Keep intrinsic sizing
+    // for mixed columns or when a minimum makes that split infeasible.
+    let mut percentages = vec![0.0f32; col_count];
+    for cell in &cells {
+        if cell.colspan != 1 {
+            continue;
+        }
+        if let Some(s) = style_of(&cell.boxx, styles) {
+            if s.width_pct_offset == 0.0 {
+                percentages[cell.col] = percentages[cell.col].max(s.width_pct.unwrap_or_default());
+            }
+        }
+    }
+    let total = percentages.iter().sum::<f32>();
+    if percentages
+        .iter()
+        .zip(&col_min)
+        .all(|(&pct, &min)| pct > 0.0 && target * (pct / total) >= min)
+    {
+        for (width, pct) in col_w.iter_mut().zip(percentages) {
+            *width = target * (pct / total);
+        }
+    } else if target > sum_pref && sum_pref > 0.0 {
         // Grow columns proportionally to fill the target width.
         let extra = target - sum_pref;
         for c in 0..col_count {
@@ -460,7 +674,21 @@ pub(crate) fn layout_table(
     }
     col_x[col_count] = x; // right edge incl. trailing spacing
     let cols_only: f32 = col_w.iter().sum();
-    let table_width: f32 = (cols_only + h_spacing_total).max(content.width);
+    // For an auto table in block flow, the initial block width was a budget,
+    // not a minimum. Resolve auto margins before positioning captions and cells.
+    let mut table_width = (cols_only + h_spacing_total).max(content.width);
+    if let Some(available) = block_width {
+        if table_cs.width.is_none() && table_cs.width_pct.is_none() {
+            let d = boxx.dimensions;
+            let edges = d.border.left + d.border.right + d.padding.left + d.padding.right;
+            let minimum = clamp_width(boxx, 0., available, styles).max(caption_min - edges);
+            table_width = (cols_only + h_spacing_total).max(minimum);
+            resolve_block_margins(boxx, styles, available, table_width, true);
+            content.x += boxx.dimensions.margin.left - d.margin.left;
+            content.width = table_width;
+            boxx.dimensions.content = content;
+        }
+    }
 
     // --- Captions: `caption-side: bottom` ones go below the grid, the rest above. ---
     let (mut bottom_captions, mut top_captions): (Vec<LayoutBox>, Vec<LayoutBox>) =
@@ -575,10 +803,22 @@ pub(crate) fn layout_table(
             width: cw,
             height: ch,
         };
-        // Re-lay the content into the (now taller) cell box. vertical-align defaults to top, so
-        // content starts at the cell's content-box top (a documented simplification — middle/bottom
-        // are not implemented).
-        layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer);
+        // Align the contents within the final row allocation. The cell's
+        // border, background and hit area still span the whole track.
+        let laid = layout_flex_item_contents(&mut cell.boxx, ctx, styles, measurer);
+        let spare = (ch - laid).max(0.);
+        let offset = match cell.boxx.style.vertical_align {
+            style::VerticalAlign::Middle => spare / 2.,
+            style::VerticalAlign::Bottom => spare,
+            _ => 0.,
+        };
+        if offset > 0. {
+            for child in &mut cell.boxx.children {
+                if !is_out_of_flow(child, styles) {
+                    shift_subtree(child, 0., offset);
+                }
+            }
+        }
     }
 
     // The table box is at least as wide as its columns. Record the used width.

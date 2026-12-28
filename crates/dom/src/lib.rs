@@ -5,6 +5,7 @@
 //! Phase 0: just the data model. The HTML tree builder (in the `html` crate) populates it.
 
 use indexmap::IndexMap;
+use std::sync::Arc;
 
 /// Element attributes, preserving insertion order (the DOM exposes attributes in source / set
 /// order via `element.attributes`, `getAttributeNames()`, etc.).
@@ -33,8 +34,7 @@ pub enum NodeData {
     /// A `<!DOCTYPE ...>` node (nodeType 10). Carries the name and the (usually empty) public/system
     /// identifiers. Not rendered; present so `document.doctype` and the ChildNode mixin work.
     DocumentType(DoctypeData),
-    /// A processing instruction `<?target data?>` (nodeType 7). Created via
-    /// `document.createProcessingInstruction`; not produced by the HTML parser.
+    /// A processing instruction `<?target data?>` (nodeType 7).
     ProcessingInstruction(ProcessingInstructionData),
 }
 
@@ -64,7 +64,64 @@ pub struct ElementData {
     pub namespace: Option<String>,
 }
 
+/// Script preparation uses the same classification for parser-inserted
+/// elements, dynamically inserted elements and child documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptType {
+    Classic,
+    Module,
+    ImportMap,
+    Data,
+}
+
+impl ScriptType {
+    /// Classify an ASCII-lowercased script type or MIME essence.
+    pub fn from_label(kind: &str) -> Self {
+        match kind {
+            "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript" => ScriptType::Classic,
+            "module" => ScriptType::Module,
+            "importmap" => ScriptType::ImportMap,
+            _ => ScriptType::Data,
+        }
+    }
+}
+
 impl ElementData {
+    pub fn script_type(&self) -> ScriptType {
+        // Only a literally empty type gets the classic default. An explicit
+        // type, even whitespace, takes precedence over the legacy language.
+        let kind = match self.attrs.get("type") {
+            Some(raw) if raw.is_empty() => return ScriptType::Classic,
+            Some(raw) => raw.trim_ascii().to_ascii_lowercase(),
+            None => {
+                if self.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
+                    return ScriptType::Classic;
+                }
+                let Some(language) = self.attrs.get("language").filter(|s| !s.is_empty()) else {
+                    return ScriptType::Classic;
+                };
+                // The language token is prefixed as-is, without trimming.
+                format!("text/{}", language.to_ascii_lowercase())
+            }
+        };
+        ScriptType::from_label(&kind)
+    }
+
     pub fn current_value(&self) -> Option<&str> {
         self.value
             .as_deref()
@@ -72,6 +129,29 @@ impl ElementData {
     }
     pub fn id(&self) -> Option<&str> {
         self.attrs.get("id").map(String::as_str)
+    }
+    /// Return the stylesheet URL and whether it belongs to an alternate style set.
+    /// An alternate sheet without a title does not define a selectable set.
+    pub fn stylesheet_link(&self) -> Option<(&str, bool)> {
+        if !self.tag.eq_ignore_ascii_case("link") || self.attrs.contains_key("disabled") {
+            return None;
+        }
+        let mut rel = self.attrs.get("rel")?.split_ascii_whitespace();
+        let alternate = rel.clone().any(|r| r.eq_ignore_ascii_case("alternate"));
+        if !rel.any(|r| r.eq_ignore_ascii_case("stylesheet"))
+            || alternate && self.attrs.get("title").is_none_or(String::is_empty)
+            || self
+                .attrs
+                .get("type")
+                .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css"))
+        {
+            return None;
+        }
+        self.attrs
+            .get("href")
+            .map(String::as_str)
+            .filter(|href| !href.trim().is_empty())
+            .map(|href| (href, alternate))
     }
     /// Whitespace-separated class list.
     pub fn classes(&self) -> impl Iterator<Item = &str> {
@@ -86,19 +166,57 @@ impl ElementData {
 #[derive(Debug, Clone)]
 pub struct Node {
     pub data: NodeData,
+    /// HTML custom element identity is fixed on creation. Mutating the
+    /// content attribute afterwards must not change upgrade or clone behavior.
+    pub is_value: Option<Box<str>>,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
+    /// Rendered under its host, but excluded from the host's light DOM.
+    pub is_shadow_root: bool,
+    /// None follows the checked attribute. Some records dirty checkedness,
+    /// including an explicit false on an initially unchecked control.
+    pub checkedness: Option<bool>,
+    pub indeterminate: bool,
+    /// Current option selectedness, independent of its default attribute.
+    pub selectedness: Option<bool>,
+    pub option_dirty: bool,
+    /// Length constraints apply only after a user edit, not a value setter.
+    pub value_user_edited: bool,
 }
+
+// Structural sharing keeps a render snapshot proportional to the number of pages,
+// even when a long-lived script has detached many subtrees. Node IDs never move.
+const PAGE_SIZE: usize = 128;
+mod select;
+pub mod stream;
 
 /// An arena of nodes. Node 0 is always the [`NodeData::Document`] root.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
-    nodes: Vec<Node>,
+    /// Set by the HTML parser. Editing the doctype later cannot change the mode.
+    pub quirks_mode: bool,
+    /// Encoding selected when parsing a byte stream, independent of later meta edits.
+    pub source_encoding: Option<&'static str>,
+    /// Image constructor nodes can request a resource before insertion. The
+    /// revision distinguishes consecutive assignments, even to the same URL.
+    pub constructed_images: Arc<IndexMap<NodeId, u64>>,
+    /// Elements currently in the popover showing state.
+    pub open_popovers: Arc<indexmap::IndexSet<NodeId>>,
+    /// Dialogs currently shown with showModal(), excluding modeless open dialogs.
+    pub modal_dialogs: Arc<indexmap::IndexSet<NodeId>>,
+    /// Explicit video play/pause requests, separate from content attributes.
+    pub media_playing: Arc<IndexMap<NodeId, bool>>,
+    pub media_streams: Arc<IndexMap<NodeId, Arc<std::sync::Mutex<stream::Stream>>>>,
+    /// Native window support and the selected video for this document.
+    pub picture_in_picture_enabled: bool,
+    pub picture_in_picture: Option<(NodeId, u64)>,
+    pages: Vec<Arc<Vec<Node>>>,
+    len: usize,
 }
 
 impl Document {
     pub fn new() -> Self {
-        let mut doc = Document { nodes: Vec::new() };
+        let mut doc = Self::default();
         doc.alloc(NodeData::Document, None);
         doc
     }
@@ -109,15 +227,33 @@ impl Document {
     }
 
     pub fn get(&self, id: NodeId) -> &Node {
-        &self.nodes[id.0]
+        &self.pages[id.0 / PAGE_SIZE][id.0 % PAGE_SIZE]
     }
 
     pub fn get_mut(&mut self, id: NodeId) -> &mut Node {
-        &mut self.nodes[id.0]
+        &mut Arc::make_mut(&mut self.pages[id.0 / PAGE_SIZE])[id.0 % PAGE_SIZE]
     }
 
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.len
+    }
+
+    /// A cheap sufficient check for unchanged snapshots. All node writes
+    /// go through copy-on-write pages, including writes to detached nodes.
+    pub fn shares_snapshot(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self.quirks_mode == other.quirks_mode
+            && self.source_encoding == other.source_encoding
+            && self.picture_in_picture == other.picture_in_picture
+            && self.picture_in_picture_enabled == other.picture_in_picture_enabled
+            && Arc::ptr_eq(&self.constructed_images, &other.constructed_images)
+            && Arc::ptr_eq(&self.media_playing, &other.media_playing)
+            && Arc::ptr_eq(&self.media_streams, &other.media_streams)
+            && self
+                .pages
+                .iter()
+                .zip(&other.pages)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     /// Drop any child/parent references that point outside the arena. Page JS (via the engine's
@@ -125,36 +261,62 @@ impl Document {
     /// list; walking it later would panic with an out-of-bounds index. Call this once after
     /// scripts run, before layout/paint, so the renderer only ever sees valid ids. O(nodes).
     pub fn prune_invalid(&mut self) {
-        let len = self.nodes.len();
-        for node in &mut self.nodes {
-            node.children.retain(|c| c.0 < len);
-            if let Some(p) = node.parent {
-                if p.0 >= len {
-                    node.parent = None;
+        let len = self.len;
+        for page in &mut self.pages {
+            // Scanning a valid shared page must not trigger a copy.
+            if page.iter().any(|node| {
+                node.parent.is_some_and(|p| p.0 >= len) || node.children.iter().any(|c| c.0 >= len)
+            }) {
+                for node in Arc::make_mut(page) {
+                    node.children.retain(|c| c.0 < len);
+                    node.parent = node.parent.filter(|p| p.0 < len);
                 }
             }
         }
     }
 
+    pub fn input_checked(&self, id: NodeId) -> bool {
+        let node = self.get(id);
+        node.checkedness.unwrap_or_else(
+            || matches!(&node.data, NodeData::Element(e) if e.attrs.contains_key("checked")),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.len == 0
     }
 
     /// Allocate a node (without linking it as anyone's child) and return its id.
     pub fn alloc(&mut self, data: NodeData, parent: Option<NodeId>) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(Node {
+        let id = NodeId(self.len);
+        if self.len.is_multiple_of(PAGE_SIZE) {
+            self.pages.push(Arc::new(Vec::new()));
+        }
+        Arc::make_mut(self.pages.last_mut().unwrap()).push(Node {
+            is_value: match &data {
+                NodeData::Element(e) if e.namespace.is_none() => {
+                    e.attrs.get("is").map(|v| v.as_str().into())
+                }
+                _ => None,
+            },
             data,
             parent,
             children: Vec::new(),
+            is_shadow_root: false,
+            checkedness: None,
+            indeterminate: false,
+            selectedness: None,
+            option_dirty: false,
+            value_user_edited: false,
         });
+        self.len += 1;
         id
     }
 
     /// Allocate `data` as a child of `parent`, linking both directions.
     pub fn append_child(&mut self, parent: NodeId, data: NodeData) -> NodeId {
         let id = self.alloc(data, Some(parent));
-        self.nodes[parent.0].children.push(id);
+        self.get_mut(parent).children.push(id);
         id
     }
 
@@ -175,6 +337,32 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshots_share_unchanged_pages_and_isolate_mutations() {
+        let mut doc = Document::new();
+        for _ in 0..PAGE_SIZE * 2 {
+            doc.append_element(doc.root(), "div");
+        }
+        let mut snapshot = doc.clone();
+        snapshot.prune_invalid();
+        assert!(snapshot.shares_snapshot(&doc));
+        let mut edited = snapshot.clone();
+        edited.get_mut(NodeId(PAGE_SIZE)).parent = None;
+        assert!(!edited.shares_snapshot(&doc));
+        let mut requested = doc.clone();
+        Arc::make_mut(&mut requested.constructed_images).insert(NodeId(1), 1);
+        assert!(!requested.shares_snapshot(&doc));
+        assert!(Arc::ptr_eq(&snapshot.pages[0], &doc.pages[0]));
+        let appended = doc.append_element(doc.root(), "p");
+        assert_eq!(snapshot.len(), appended.0);
+        assert_eq!(snapshot.get(snapshot.root()).children.len(), PAGE_SIZE * 2);
+        assert!(Arc::ptr_eq(&snapshot.pages[1], &doc.pages[1]));
+        snapshot.get_mut(NodeId(PAGE_SIZE)).parent = Some(appended);
+        snapshot.prune_invalid();
+        assert_eq!(snapshot.get(NodeId(PAGE_SIZE)).parent, None);
+        assert_eq!(doc.get(NodeId(PAGE_SIZE)).parent, Some(doc.root()));
+    }
 
     #[test]
     fn builds_a_small_tree() {

@@ -2,8 +2,8 @@ use crate::*;
 
 /// Decide whether a rule with the given raw `@media` query applies at the assumed desktop
 /// viewport ([`assumed_viewport_width()`]). `None` (no media) always applies. We parse the
-/// common Tailwind shapes: `screen`/`all` match, `print` does not, and single
-/// `min-width`/`max-width` px thresholds are compared against the assumed width. Multiple
+/// common Tailwind shapes: `screen`/`all` match, `print` does not, and
+/// width and height constraints use the current viewport. Multiple
 /// `and`-joined conditions must all pass. Unrecognized features are treated as matching
 /// (best-effort, so we don't drop rules we can't fully parse).
 pub(crate) fn media_applies(media: Option<&str>) -> bool {
@@ -15,14 +15,49 @@ pub(crate) fn media_applies(media: Option<&str>) -> bool {
         return true;
     }
     // A comma-separated media query list matches if ANY component matches.
-    query.split(',').any(media_component_matches)
+    // Commas inside min(), max() and clamp() belong to the length.
+    let mut rest = query;
+    loop {
+        let (component, next) = split_first_comma(rest);
+        if media_component_matches(component) {
+            return true;
+        }
+        let Some(next) = next else { return false };
+        rest = next;
+    }
 }
 
 pub(crate) fn media_component_matches(component: &str) -> bool {
-    let lower = component.trim().to_ascii_lowercase();
+    // CSS allows line breaks, tabs and form feeds on either side of "and".
+    let mut lower = component.trim().to_ascii_lowercase();
+    if lower.contains(['\n', '\r', '\t', '\x0c']) {
+        lower = lower.replace(['\n', '\r', '\t', '\x0c'], " ");
+    }
+    // A closing parenthesis terminates a CSS token, so minifiers can
+    // omit whitespace before the next conjunction.
+    if lower.contains(")and ") {
+        lower = lower.replace(")and ", ") and ");
+    }
+    if lower
+        .split_whitespace()
+        .any(|word| matches!(word, "only" | "not"))
+        && !css::valid_media_query_structure(&lower)
+    {
+        return false;
+    }
+    // The leading modifier negates the entire conjunction, not just
+    // the media type. Comma-separated alternatives are handled above.
+    if let Some(query) = lower.strip_prefix("not ") {
+        return !media_conjunction_matches(query.trim_start());
+    }
+    media_conjunction_matches(&lower)
+}
+
+fn media_conjunction_matches(lower: &str) -> bool {
     // Split on `and`; each part is a media type or a `(feature: value)` condition.
     for raw in lower.split(" and ") {
         let part = raw.trim();
+        let part = part.strip_prefix("only ").unwrap_or(part).trim_start();
         if part.is_empty() {
             continue;
         }
@@ -30,7 +65,7 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
         if part == "screen" || part == "all" {
             continue;
         }
-        if part == "print" {
+        if matches!(part, "print" | "speech") {
             return false;
         }
         // Feature conditions like `(min-width: 768px)`.
@@ -39,28 +74,40 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                 let feature = feature.trim();
                 let value = value.trim();
                 match feature {
-                    "min-width" => {
+                    // Use the same CSS pixel viewport dimensions for device queries
+                    // as the JS matchMedia implementation.
+                    "device-width" | "device-height" => {
+                        let actual = if feature == "device-width" {
+                            assumed_viewport_width()
+                        } else {
+                            assumed_viewport_height()
+                        };
+                        if length_px(value) != Some(actual) {
+                            return false;
+                        }
+                    }
+                    "min-width" | "min-device-width" => {
                         if let Some(px) = length_px(value) {
                             if assumed_viewport_width() < px {
                                 return false;
                             }
                         }
                     }
-                    "max-width" => {
+                    "max-width" | "max-device-width" => {
                         if let Some(px) = length_px(value) {
                             if assumed_viewport_width() > px {
                                 return false;
                             }
                         }
                     }
-                    "min-height" => {
+                    "min-height" | "min-device-height" => {
                         if let Some(px) = length_px(value) {
                             if assumed_viewport_height() < px {
                                 return false;
                             }
                         }
                     }
-                    "max-height" => {
+                    "max-height" | "max-device-height" => {
                         if let Some(px) = length_px(value) {
                             if assumed_viewport_height() > px {
                                 return false;
@@ -94,8 +141,19 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                             return false;
                         }
                     }
-                    // Real OS appearance: `dark` rules apply only in Dark mode, `light` only in
-                    // Light. This is what actually restyles most dark-mode-aware sites.
+                    // The proprietary IE media feature is unsupported, including
+                    // when it is an alternative to a standard forced-colors test.
+                    "-ms-high-contrast" => return false,
+                    "forced-colors" => {
+                        let expected = if forced_colors_active() {
+                            "active"
+                        } else {
+                            "none"
+                        };
+                        if value != expected {
+                            return false;
+                        }
+                    }
                     "prefers-color-scheme" => {
                         let dark = color_scheme_dark();
                         if (value == "dark" && !dark) || (value == "light" && dark) {
@@ -105,16 +163,72 @@ pub(crate) fn media_component_matches(component: &str) -> bool {
                     // Unrecognized features (other prefers-*, hover, …): treat as matching.
                     _ => {}
                 }
+            } else if inner.trim() == "-ms-high-contrast" {
+                return false;
+            } else if inner.trim() == "forced-colors" {
+                if !forced_colors_active() {
+                    return false;
+                }
+            } else if viewport_range_matches(inner) == Some(false) {
+                return false;
             }
             continue;
         }
-        // Bare `not`/`only` prefixes or unknown tokens: be permissive (treat as matching),
-        // except an explicit leading `not` which we honor crudely.
+        // A modifier in the middle of a conjunction is invalid.
         if part.starts_with("not ") {
             return false;
         }
     }
     true
+}
+
+/// Split off one comparison without treating the equals sign in <= or >= as a second operator.
+pub(crate) fn split_comparison(input: &str) -> Option<(&str, &str, &str)> {
+    let pos = input.find(['<', '>', '='])?;
+    let (left, rest) = input.split_at(pos);
+    let len = if rest.starts_with("<=") || rest.starts_with(">=") {
+        2
+    } else {
+        1
+    };
+    Some((left.trim(), &rest[..len], rest[len..].trim()))
+}
+
+/// Recognize dimension comparisons in either order and bounded ranges such as
+/// `400px < width <= 60em`. Leave unrelated features to the existing fallback.
+fn viewport_range_matches(input: &str) -> Option<bool> {
+    fn dimension(name: &str) -> Option<f32> {
+        match name {
+            "width" | "device-width" => Some(assumed_viewport_width()),
+            "height" | "device-height" => Some(assumed_viewport_height()),
+            _ => None,
+        }
+    }
+    fn compare(left: f32, op: &str, right: f32) -> bool {
+        match op {
+            "<" => left < right,
+            "<=" => left <= right,
+            "=" => left == right,
+            ">=" => left >= right,
+            ">" => left > right,
+            _ => false,
+        }
+    }
+    let (left, op, right) = split_comparison(input)?;
+    if let Some(value) = dimension(left) {
+        return Some(length_px(right).is_some_and(|px| compare(value, op, px)));
+    }
+    if let Some((middle, second, end)) = split_comparison(right) {
+        let value = dimension(middle)?;
+        return Some(
+            op != "="
+                && op.as_bytes()[0] == second.as_bytes()[0]
+                && length_px(left).is_some_and(|px| compare(px, op, value))
+                && length_px(end).is_some_and(|px| compare(value, second, px)),
+        );
+    }
+    let value = dimension(right)?;
+    Some(length_px(left).is_some_and(|px| compare(px, op, value)))
 }
 
 /// Decide whether a rule with the given raw `@container` condition applies, evaluated against an
@@ -203,6 +317,9 @@ pub(crate) fn container_feature_matches(inner: &str) -> bool {
 /// Parse a media-query length to px. Supports `px`, `rem`/`em` (×16), bare numbers (px).
 pub(crate) fn length_px(value: &str) -> Option<f32> {
     let v = value.trim().to_ascii_lowercase();
+    if has_math_func(&v) && !v.contains('%') {
+        return eval_length(&v, 16.);
+    }
     if let Some(n) = v.strip_suffix("px") {
         n.trim().parse::<f32>().ok()
     } else if let Some(n) = v.strip_suffix("rem") {
@@ -265,4 +382,86 @@ pub(crate) fn is_block_tag(tag: &str) -> bool {
             | "address"
             | "hr"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_media_conditions_use_the_same_breakpoints_as_spaces() {
+        let saved = viewport_metrics();
+        let query = "only screen\nand (min-width : 300px)\r\nand\t(max-width : 750px)";
+        for width in [299., 300., 750., 751., 1280.] {
+            set_viewport_metrics(width, 800., 1.);
+            assert_eq!(media_applies(Some(query)), (300.0..=750.0).contains(&width));
+            assert!(media_applies(Some(
+                "print, screen\x0cand\t(min-height: 800px)"
+            )));
+        }
+        set_viewport_metrics(saved.0, saved.1, saved.2);
+    }
+
+    #[test]
+    fn compact_media_conjunctions_keep_mobile_rules_off_desktop() {
+        let saved = viewport_metrics();
+        let query = "(max-width:599.98px)and (orientation:portrait),(max-width:959.98px)AND (orientation:landscape)";
+        for (w, h, expected) in [
+            (1280., 800., false),
+            (800., 600., true),
+            (700., 900., false),
+            (390., 800., true),
+        ] {
+            set_viewport_metrics(w, h, 1.);
+            assert_eq!(media_applies(Some(query)), expected);
+        }
+        set_viewport_metrics(saved.0, saved.1, saved.2);
+    }
+
+    #[test]
+    fn viewport_ranges_follow_resize() {
+        let saved = viewport_metrics();
+        let doc = html::parse("<button>Menu</button>");
+        let sheet = css::parse(
+            "button { display:block } @media (width >= 800px) { button { display:none } }",
+        );
+        for width in [390., 799., 800., 1120., 390.] {
+            set_viewport_metrics(width, 600., 1.);
+            let styles = cascade(&doc, std::slice::from_ref(&sheet));
+            let button = styles.iter().find(|(id,_)| matches!(&doc.get(**id).data, dom::NodeData::Element(e) if e.tag == "button")).unwrap().1;
+            assert_eq!(button.display_none, width >= 800.);
+            assert_eq!(media_applies(Some("(50em < width)")), width > 800.);
+            assert_eq!(
+                media_applies(Some("(390px <= width < 800px)")),
+                width < 800.
+            );
+            assert_eq!(
+                media_applies(Some("(1120px >= width > 799px)")),
+                width >= 800.
+            );
+            assert!(media_applies(Some("(height=600px)")));
+            assert!(!media_applies(Some("(height>600px)")));
+            assert!(!media_applies(Some("(400px < height > 500px)")));
+        }
+        set_viewport_metrics(saved.0, saved.1, saved.2);
+    }
+
+    #[test]
+    fn legacy_device_features_follow_css_screen_dimensions() {
+        let saved = viewport_metrics();
+        set_viewport_metrics(1280., 800., 2.);
+        let mobile = "only screen and (min-device-width: 300px) and (max-device-width: 750px)";
+        assert!(!media_applies(Some(mobile)));
+        assert!(media_applies(Some(
+            "(device-width:1280px) and (device-height:800px)"
+        )));
+        assert!(!media_applies(Some("(device-width:2560px)")));
+        assert!(!media_applies(Some("(max-device-height:799px)")));
+        assert!(!media_applies(Some("(min-device-height:801px)")));
+        assert!(media_applies(Some("(700px < device-height <= 800px)")));
+        assert!(!media_applies(Some("(device-width < 1000px)")));
+        set_viewport_metrics(750., 600., 1.);
+        assert!(media_applies(Some(mobile)));
+        set_viewport_metrics(saved.0, saved.1, saved.2);
+    }
 }
