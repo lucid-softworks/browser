@@ -245,7 +245,6 @@ pub(super) fn bare(ctx: &mut Ctx, mime: &str) -> Js {
     );
     ctx.define_accessor_value(&doc, "title", Some(get), Some(set), true);
     implementation(ctx, &doc)?;
-    collections::queries::install_methods(ctx, &doc, 9)?;
     methods(
         ctx,
         &doc,
@@ -376,6 +375,8 @@ fn range(ctx: &mut Ctx, doc: Value, _: &[Value]) -> Js {
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let api = wrappers::Interfaces::new(ctx)?;
     api.install(ctx, "Document", Some("Node"), false)?;
+    let proto = prototype(ctx, "Document")?;
+    collections::queries::install_methods(ctx, &proto, 9)?;
     for name in ["HTMLDocument", "XMLDocument"] {
         api.install(ctx, name, Some("Document"), false)?;
     }
@@ -391,6 +392,27 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let f = ctx.new_native_fn("getElementsByName", 1, Rc::new(by_name));
     hidden(ctx, &doc, "getElementsByName", f)?;
     let proto = prototype(ctx, "Document")?;
+    // The initial document is bound before its interface exists. Relocate
+    // those early descriptors so prototype inspection and overrides work.
+    for key in [
+        "open",
+        "close",
+        "write",
+        "writeln",
+        "cookie",
+        "getElementsByTagName",
+        "getElementsByTagNameNS",
+        "getElementsByClassName",
+    ] {
+        let args = [doc.clone(), Value::str(key)];
+        let desc = collections::reflect(ctx, "getOwnPropertyDescriptor", &args)?;
+        collections::reflect(
+            ctx,
+            "defineProperty",
+            &[proto.clone(), Value::str(key), desc],
+        )?;
+        collections::reflect(ctx, "deleteProperty", &args)?;
+    }
     let f = ctx.new_native_fn("createRange", 0, Rc::new(range));
     hidden(ctx, &proto, "createRange", f)?;
     for (op, n) in [

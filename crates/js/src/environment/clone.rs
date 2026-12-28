@@ -142,13 +142,15 @@ impl Graph {
                     let ty = ctx.member_get(&v, "type")?;
                     invoke(ctx, &v, "slice", &[Num(0.), size, ty])?
                 } else {
+                    // Ordinary class instances serialize their enumerable own data
+                    // into plain objects, without their prototype or its methods.
                     let proto = ctx.prototype_of(&v);
                     let out = if class == "Array" {
                         let n = ctx.member_get(&v, "length")?;
                         make(ctx, "Array", &[n])?
                     } else if matches!(proto, Null)
                         || ctx.values_strict_equal(&proto, &root(ctx, "clone.plain"))
-                        || class == "Object" && matches!(ctx.prototype_of(&proto), Null)
+                        || class == "Object"
                     {
                         Value::Obj(ctx.new_object())
                     } else {

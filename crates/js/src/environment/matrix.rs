@@ -1,6 +1,7 @@
 //! DOMMatrix and DOMMatrixReadOnly share their column-major component store.
 //! Whether a matrix is 2D depends on how it was created and modified.
 use super::*;
+pub(crate) mod coordinates;
 pub(super) mod dictionary;
 mod stringifier;
 mod transform;

@@ -123,6 +123,66 @@ impl Engine {
         None
     }
 
+    /// A stopped script realm cannot run activation behavior. Only follow
+    /// ordinary links that the current tab can handle without another target.
+    fn stopped_link(&self, node: dom::NodeId) -> Option<String> {
+        let LoadState::Loaded {
+            doc: Some(doc),
+            url,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        let mut cur = Some(node);
+        let mut link = None;
+        while let Some(id) = cur {
+            let n = doc.get(id);
+            cur = n.parent;
+            let dom::NodeData::Element(el) = &n.data else {
+                continue;
+            };
+            if el.attrs.contains_key("inert")
+                || el
+                    .attrs
+                    .get("contenteditable")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+            {
+                return None;
+            }
+            if link.is_some() {
+                continue;
+            }
+            match el.tag.as_str() {
+                "button" | "input" | "select" | "textarea" | "label" | "summary" | "iframe" => {
+                    return None
+                }
+                "audio" | "video" if el.attrs.contains_key("controls") => return None,
+                "a" => link = Some(el),
+                _ => {}
+            }
+        }
+        let link = link?;
+        if link.attrs.contains_key("download") || link.attrs.contains_key("disabled") {
+            return None;
+        }
+        let target = link
+            .attrs
+            .get("target")
+            .map(String::as_str)
+            .or_else(|| base_attribute(doc, "target"))
+            .unwrap_or_default();
+        if !target.is_empty() && !target.eq_ignore_ascii_case("_self") {
+            return None;
+        }
+        let href = link.attrs.get("href")?;
+        let dest = resolve_url(&base_url(doc, url), href)?;
+        if dest.starts_with("file:") && !url.starts_with("file:") {
+            return None;
+        }
+        Some(dest)
+    }
+
     // Text fragments retain their DOM node for selection. Mouse events
     // over a painted label target its enclosing element, just like elementFromPoint.
     pub(crate) fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
@@ -264,6 +324,14 @@ impl Engine {
         // clientX/clientY are logical (CSS) px relative to the viewport.
         let cx = (x / self.scale) as f64;
         let cy = (y / self.scale) as f64;
+        // A stopped realm cannot deliver events or run activation behavior. Only
+        // fall back for a subsequent click, never for one that ran a handler.
+        if session.execution_stopped() {
+            let Some(url) = self.stopped_link(node) else {
+                return false;
+            };
+            return js::queue_stopped_link(url);
+        }
         let (mut snapshot, mut console) = session.dispatch_event(node.0, "click", cx, cy);
         snapshot.prune_invalid();
 
@@ -807,10 +875,11 @@ impl Engine {
                 // Scheduler tasks can run without changing the document.
                 // Still paint canvas and selection updates, but keep layout
                 // when the DOM is shared and no control needs a caret update.
-                if self.focused_node.is_some()
-                    || !doc
-                        .as_ref()
-                        .is_some_and(|old| old.shares_snapshot(&snapshot))
+                if self.focused_node.is_some_and(|id| {
+                    id.0 < snapshot.len() && is_editable_text_field(&snapshot, id)
+                }) || !doc
+                    .as_ref()
+                    .is_some_and(|old| old.shares_snapshot(&snapshot))
                 {
                     self.layout_cache = None;
                 }

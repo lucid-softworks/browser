@@ -49,46 +49,7 @@ fn dispatch(ctx: &mut Ctx, name: &str, obj: Value, list: Value) {
         timers::report(ctx, &err);
     }
 }
-fn fonts(ctx: &mut Ctx) -> Js<()> {
-    let doc = global(ctx, "document")?;
-    let fonts = object(
-        ctx,
-        &[
-            ("status", Value::str("loaded")),
-            ("size", Num(0.)),
-            ("onloading", Null),
-            ("onloadingdone", Null),
-            ("onloadingerror", Null),
-        ],
-    )?;
-    let ready = promise(ctx, Ok(fonts.clone()))?;
-    ctx.member_set(&fonts, "ready", ready)?;
-    noop(
-        ctx,
-        &fonts,
-        "add clear forEach addEventListener removeEventListener",
-    )?;
-    methods(
-        ctx,
-        &fonts,
-        &[
-            ("load", 0),
-            ("check", 0),
-            ("delete", 0),
-            ("has", 0),
-            ("dispatchEvent", 0),
-        ],
-        |ctx, _, op, _| {
-            if op == "load" {
-                let list = ctx.make_array(vec![]);
-                promise(ctx, Ok(list))
-            } else {
-                Ok(Bool(op == "check"))
-            }
-        },
-    )?;
-    hidden(ctx, &doc, "fonts", fonts)
-}
+mod fonts;
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     ctx.set_realm_resource_for_host(&g, Rc::new(Registry::default()));
@@ -149,7 +110,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             hidden(ctx, &p, op, f)?;
         }
     }
-    fonts(ctx)?;
+    fonts::install(ctx)?;
     mutation::install(ctx, &g)?;
     geometry::install(ctx, &g)
 }

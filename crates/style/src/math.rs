@@ -1,5 +1,7 @@
 //! Dimension checking and evaluation of CSS arithmetic. Percentages remain
 //! separate until layout supplies the percentage basis.
+mod scale;
+pub use scale::scale;
 pub fn numeric(s: &str) -> Option<(f64, &str)> {
     let bytes = s.as_bytes();
     let mut i = usize::from(s.starts_with(['+', '-']));
@@ -388,6 +390,20 @@ impl Parser<'_> {
             }
             self.rest = self.rest.trim_start().strip_prefix(')')?;
             result
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(name, _)| matches!(*name, "asin" | "acos" | "atan"))
+        {
+            self.rest = inner;
+            let Quantity::Scalar(arg) = self.expr(0, depth + 1)? else {
+                return None;
+            };
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            Quantity::Angle(match name {
+                "asin" => arg.asin(),
+                "acos" => arg.acos(),
+                _ => arg.atan(),
+            })
         } else if let Some(inner) = s.strip_prefix("atan2(") {
             use Quantity::*;
             self.rest = inner;
@@ -690,14 +706,6 @@ impl Metrics {
         };
         Some(n)
     }
-    pub(crate) fn computed_number(self, s: &str, basis: Option<f32>) -> Option<String> {
-        let n = self.number(s, basis)?;
-        Some(fmt(if n.is_nan() {
-            0.
-        } else {
-            n.clamp(f32::MIN as f64, f32::MAX as f64)
-        }))
-    }
 }
 pub fn compute(s: &str, metrics: Metrics) -> Option<String> {
     let (x, p) = match parse(s, metrics)? {
@@ -807,6 +815,12 @@ fn progress_is_a_typed_number() {
     assert_eq!(number("progress(1deg, 0s, 2deg)"), None);
     assert_eq!(number("progress(1, 0, 2, 3)"), None);
 }
+pub fn has_inverse_trig(v: &str) -> bool {
+    ["asin(", "acos(", "atan(", "atan2("]
+        .iter()
+        .any(|f| v.contains(f))
+}
+
 pub fn has_sign(v: &str) -> bool {
     v.contains("abs(") || v.contains("sign(")
 }
