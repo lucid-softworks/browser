@@ -324,6 +324,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         vertical_align: cs.vertical_align,
         white_space: cs.white_space,
         word_break: cs.word_break,
+        emergency_wrap: cs
+            .extra_properties
+            .get("overflow-wrap")
+            .is_some_and(|value| matches!(value.as_str(), "break-word" | "anywhere"))
+            || cs
+                .extra_properties
+                .get("word-break")
+                .is_some_and(|value| value == "break-word"),
         opacity: cs.opacity,
         visible: cs.visibility == style::Visibility::Visible,
         pointer_events_none: cs
@@ -1021,6 +1029,22 @@ pub(crate) fn build_box(
             if ws.preserves_spaces() {
                 push_pre_text(doc, id, text, styles, out);
                 return;
+            }
+            // Do not turn indentation into a line box. Keep just the
+            // pending separator when whitespace follows an atomic inline.
+            if !text.is_empty() && text.as_bytes().iter().all(u8::is_ascii_whitespace) {
+                if let Some(prev) = out.last_mut().filter(|b| {
+                    matches!(b.content, BoxContent::Image(_) | BoxContent::Widget(_))
+                        || matches!(
+                            display_of(b, styles),
+                            style::Display::InlineBlock
+                                | style::Display::InlineFlex
+                                | style::Display::InlineGrid
+                        )
+                }) {
+                    prev.trailing_space = true;
+                    return;
+                }
             }
             let collapsed = collapse_whitespace(text);
             if collapsed.is_empty() {

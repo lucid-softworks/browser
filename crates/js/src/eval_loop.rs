@@ -241,6 +241,10 @@ pub(crate) fn drain_event_loop(
     let mut budget = idle_budget;
     let mut iterations = 0usize;
     let mut did_work = false;
+    // One socket budget per interactive turn, including the final sweep.
+    // A timer that schedules another timer may otherwise consume a new
+    // batch on every pass through this loop before the host can paint.
+    let mut ws_evt_rx = ws_evt_rx;
     // Outstanding async fetches across all dedicated workers (updated each pass by pump_workers); the
     // loop stays alive on the network budget while either the page or a worker has requests pending.
     let mut worker_in_flight = 0usize;
@@ -265,6 +269,9 @@ pub(crate) fn drain_event_loop(
         // long-lived, so this never gates the loop (no `in_flight`); events simply arrive within
         // ~one drain pass. A delivered handler may queue microtasks, so checkpoint after.
         if deliver_ws_events(scope, ws_evt_rx) {
+            if render_turn {
+                ws_evt_rx = None;
+            }
             did_work = true;
             microtask_checkpoint(scope);
         }
@@ -571,7 +578,11 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
         Some(rx) => rx,
         None => return false,
     };
-    let mut any = false;
+    // An active socket can refill the queue faster than handlers drain it.
+    // Let live tabs paint between bursts, leaving remaining events in order.
+    let interactive = scope.op_state().has::<RenderTurns>();
+    let start = std::time::Instant::now();
+    let mut delivered = 0;
     while let Ok((id, kind, payload)) = rx.try_recv() {
         // On close, drop the outgoing sender for this id (the socket thread is finishing).
         if kind == 3 {
@@ -580,9 +591,15 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
             }
         }
         deliver_ws_event(scope, id, kind, &payload);
-        any = true;
+        microtask_checkpoint(scope);
+        delivered += 1;
+        if interactive
+            && (delivered >= 64 || start.elapsed() >= std::time::Duration::from_millis(4))
+        {
+            break;
+        }
     }
-    any
+    delivered > 0
 }
 
 /// Dispatch one WebSocket event to JS by calling `__wsDeliver(id, kind, payload)` with the payload

@@ -5034,6 +5034,64 @@ mod tests {
     }
 
     #[test]
+    fn live_chat_aligns_badges_and_prefers_real_word_breaks() {
+        let mut e = load_rendered(
+            r#"<style>
+                main {width:180px; overflow:hidden; font: 14px/20px sans-serif; overflow-wrap:break-word}
+                i {display:inline-block; width:12px; height:12px; vertical-align:middle}
+                .big {width:28px; height:28px} .bottom {vertical-align:bottom}
+            </style><main></main>"#,
+            "chat-inline-badges.html",
+            320,
+            420,
+        );
+        e.console_eval(r#"
+            const chat = document.querySelector('main');
+            chat.innerHTML = '<div id="row"><i id="small"></i><i id="adjacent"></i> <i id="gap"></i> Sam: <i id="large" class="big"></i><i id="bottom" class="bottom"></i></div>' +
+                '<div id="long">Sam: <span id="word">' + 'W'.repeat(50) + '</span></div>';
+        "#);
+        e.tick();
+        e.render();
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const box = id => document.getElementById(id).getBoundingClientRect();
+            const center = id => box(id).y + box(id).height / 2;
+            return [Math.abs(center('small') - center('large')) < 0.1,
+                box('bottom').bottom === box('row').bottom,
+                box('adjacent').left === box('small').right,
+                box('gap').left > box('adjacent').right,
+                box('word').top >= box('long').top + 19].join();
+        })()"#
+            ),
+            "true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn incoming_long_messages_wrap_inside_a_clipped_column() {
+        let mut e = load_rendered(
+            r#"<style>
+            main { width:100px; overflow:hidden; line-height:20px; font-size:16px }
+            .wrap { overflow-wrap:break-word } .preserve { word-wrap:anywhere; white-space:pre-wrap }
+            .single { white-space:nowrap } i { display:inline-block; width:16px; height:12px }
+            </style><main><div class="wrap"></div><div class="preserve"></div>
+            <div class="wrap single"></div><div></div></main>"#,
+            "browser_message_wrapping.html",
+            340,
+            420,
+        );
+        e.console_eval(
+            r#"for (const row of document.querySelectorAll('main div')) {
+             row.innerHTML = '<i></i><span>ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789</span>'
+        }"#,
+        );
+        e.tick();
+        e.render();
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main div'), row => row.getBoundingClientRect().height > 40).join()"), "true,true,false,false");
+    }
+
+    #[test]
     fn atomic_navigation_includes_margins_and_respects_nowrap() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

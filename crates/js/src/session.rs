@@ -1523,6 +1523,11 @@ mod session_tests {
             rx.try_recv().unwrap(),
             ("wss://example.org/404".into(), String::new())
         );
+        // A render turn can yield after any socket event. Allow one turn per
+        // queued event (open, message, close, error, close) before reading.
+        for _ in 0..5 {
+            s.eval_full("void 0".into());
+        }
         let (out, _, _) = s.eval_full("result".into());
         assert_eq!(
             out.value.as_deref(),
