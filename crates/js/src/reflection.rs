@@ -131,6 +131,19 @@ fn receiver(ctx: &mut Ctx, obj: &Value) -> Js<dom::NodeId> {
         .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))
 }
 
+pub(crate) fn checked_receiver(ctx: &mut Ctx, obj: &Value, class: &str) -> Js<dom::NodeId> {
+    let id = receiver(ctx, obj)?;
+    if ctx.has_own_value(obj, &Value::str("__node"))?
+        && matches!(&host_state(ctx).doc.borrow().get(id).data, dom::NodeData::Element(e)
+            if class == "Element" || (e.namespace.as_deref().unwrap_or(HTML) == HTML
+                && (class == "HTMLElement" || wrappers::html_interface(&e.tag) == class)))
+    {
+        Ok(id)
+    } else {
+        Err(ctx.make_error("TypeError", "Illegal invocation"))
+    }
+}
+
 pub(super) fn root(ctx: &Ctx, key: &str) -> Value {
     ctx.realm_value_for_host(&ctx.global_this(), key)
         .expect("HTML reflection intrinsic")
@@ -200,8 +213,8 @@ pub(crate) fn option_text(ctx: &mut Ctx, id: dom::NodeId) -> Js {
     ))
 }
 
-fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
-    let id = receiver(ctx, &obj)?;
+fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str) -> Js {
+    let id = checked_receiver(ctx, &obj, class)?;
     let raw = match &host_state(ctx).doc.borrow().get(id).data {
         dom::NodeData::Element(el) => el.attrs.get(attr).cloned(),
         _ => None,
@@ -316,8 +329,8 @@ fn get(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr) -> Js {
     })
 }
 
-fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js {
-    let id = receiver(ctx, &obj)?;
+fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, class: &str, v: &Value) -> Js {
+    let id = checked_receiver(ctx, &obj, class)?;
     let string = |ctx: &mut Ctx| {
         ctx.coerce_string(v)
             .map(|s| primitives::decode_lumen_string(&s))
@@ -370,7 +383,7 @@ fn set(ctx: &mut Ctx, obj: Value, Attr(name, attr, kind): Attr, v: &Value) -> Js
                 return Ok(Undefined);
             }
             let value = string(ctx)?;
-            let href = get(ctx, obj.clone(), Attr("href", "href", Url))?;
+            let href = get(ctx, obj.clone(), Attr("href", "href", Url), class)?;
             let Ok(mut url) = wurl::Url::parse(&href.to_rust_string_lossy(ctx)) else {
                 return Ok(Undefined);
             };
@@ -463,62 +476,43 @@ fn index_error(ctx: &mut Ctx) -> Js {
     )?)
 }
 
-fn accessors(ctx: &Ctx, spec: Attr) -> (Value, Value) {
+fn accessors(ctx: &Ctx, spec: Attr, class: &'static str) -> (Value, Value) {
     let name = spec.0;
     let getter = ctx.new_native_fn(
         &format!("get {name}"),
         0,
-        Rc::new(move |ctx, obj, _| get(ctx, obj, spec)),
+        Rc::new(move |ctx, obj, _| get(ctx, obj, spec, class)),
     );
     let setter = ctx.new_native_fn(
         &format!("set {name}"),
         1,
-        Rc::new(move |ctx, obj, args| set(ctx, obj, spec, args.first().unwrap_or(&Undefined))),
+        Rc::new(move |ctx, obj, args| {
+            set(ctx, obj, spec, class, args.first().unwrap_or(&Undefined))
+        }),
     );
     (getter, setter)
 }
 
-pub(super) fn apply_html(ctx: &mut Ctx, obj: &Value, tag: &str) -> Js {
-    if matches!(tag, "script" | "iframe") {
-        // These interfaces share reflected accessors on their prototype.
-        return Ok(Undefined);
+// Store lazy per-wrapper state off the JS object, including for sealed nodes.
+pub(crate) fn wrapper_state(ctx: &mut Ctx, obj: &Value) -> Js {
+    let map = root(ctx, "browser.wrapperState");
+    let state = ctx.invoke(
+        root(ctx, "nonce.get"),
+        map.clone(),
+        std::slice::from_ref(obj),
+    )?;
+    if !matches!(state, Undefined) {
+        return Ok(state);
     }
-    let specs = table::attributes(tag);
-    if specs.is_empty() {
-        return Ok(Undefined);
-    }
-    let cache = root(ctx, "reflection.accessors");
-    for &spec in specs {
-        let name = spec.0;
-        // The form control bindings already own live value/selection accessors.
-        if ctx.has_own_value(obj, &Value::str(name))? {
-            continue;
-        }
-        let key = format!("{tag}.{name}");
-        let pair = ctx.member_get(&cache, &key)?;
-        let (get, set) = if matches!(pair, Undefined) {
-            let (get, set) = accessors(ctx, spec);
-            let pair = ctx.make_array(vec![get.clone(), set.clone()]);
-            ctx.member_set(&cache, &key, pair)?;
-            (get, set)
-        } else {
-            (ctx.member_get(&pair, "0")?, ctx.member_get(&pair, "1")?)
-        };
-        ctx.define_accessor_value(
-            obj,
-            name,
-            Some(get),
-            (!matches!(spec.2, Natural)).then_some(set),
-            true,
-        );
-    }
-    Ok(Undefined)
+    let state = ctx.new_object_with_proto(&Null);
+    ctx.invoke(root(ctx, "nonce.set"), map, &[obj.clone(), state.clone()])?;
+    Ok(state)
 }
 
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Js<()> {
-    let cache = ctx.new_object_with_proto(&Null);
-    ctx.set_realm_value_for_host(global, "reflection.accessors", cache);
     let weak = ctx.member_get(global, "WeakMap")?;
+    let state = ctx.construct_value(weak.clone(), &[])?;
+    ctx.set_realm_value_for_host(global, "browser.wrapperState", state);
     let map = ctx.construct_value(weak, &[])?;
     for (key, method) in [("nonce.get", "get"), ("nonce.set", "set")] {
         let f = ctx.member_get(&map, method)?;
@@ -537,15 +531,29 @@ pub(super) fn globals(ctx: &mut Ctx, element: &Value, html: &Value) -> Js<()> {
         let method = ctx.member_get(element, name)?;
         ctx.set_realm_value_for_host(&global, key, method);
     }
-    for (tag, class) in [
-        ("script", "HTMLScriptElement"),
-        ("iframe", "HTMLIFrameElement"),
+    // One representative per interface. Sibling tags such as td and th
+    // share the same prototype and attribute schema.
+    for tag in [
+        "a", "q", "data", "time", "br", "hr", "pre", "ol", "ul", "li", "dl", "menu", "dir", "form",
+        "fieldset", "legend", "caption", "label", "input", "button", "select", "optgroup",
+        "option", "textarea", "output", "map", "slot", "progress", "meter", "img", "iframe",
+        "embed", "object", "param", "video", "audio", "source", "track", "canvas", "area", "base",
+        "link", "meta", "style", "script", "ins", "details", "dialog", "table", "col", "tbody",
+        "tr", "td", "marquee", "frame", "font",
     ] {
+        let class = wrappers::html_interface(tag);
+        debug_assert_ne!(class, "HTMLElement");
         let ctor = ctx.member_get(&global, class)?;
         let proto = ctx.member_get(&ctor, "prototype")?;
         for &spec in table::attributes(tag) {
-            let (get, set) = accessors(ctx, spec);
-            ctx.define_accessor_value(&proto, spec.0, Some(get), Some(set), true);
+            let (get, set) = accessors(ctx, spec, class);
+            ctx.define_accessor_value(
+                &proto,
+                spec.0,
+                Some(get),
+                (!matches!(spec.2, Natural)).then_some(set),
+                true,
+            );
         }
     }
     let template = ctx.member_get(&global, "HTMLTemplateElement")?;
@@ -560,15 +568,15 @@ pub(super) fn globals(ctx: &mut Ctx, element: &Value, html: &Value) -> Js<()> {
         Attr("shadowRootClonable", "shadowrootclonable", Flag),
         Attr("shadowRootSerializable", "shadowrootserializable", Flag),
     ] {
-        let (get, set) = accessors(ctx, spec);
+        let (get, set) = accessors(ctx, spec, "HTMLTemplateElement");
         ctx.define_accessor_value(&template, spec.0, Some(get), Some(set), true);
     }
     for &spec in table::GLOBALS {
-        let target = match spec.0 {
-            "nonce" | "autofocus" | "tabIndex" => element,
-            _ => html,
+        let (target, class) = match spec.0 {
+            "nonce" | "autofocus" | "tabIndex" => (element, "Element"),
+            _ => (html, "HTMLElement"),
         };
-        let (get, set) = accessors(ctx, spec);
+        let (get, set) = accessors(ctx, spec, class);
         ctx.define_accessor_value(target, spec.0, Some(get), Some(set), true);
     }
     Ok(())

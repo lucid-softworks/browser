@@ -50,17 +50,19 @@ fn resolve_id(ctx: &mut Ctx, root: NodeId, token: &str) -> Js<Option<Value>> {
     Ok(None)
 }
 fn state(ctx: &mut Ctx, obj: &Value, key: &str) -> Js {
-    let value = ctx.member_get(obj, key)?;
+    let bag = reflection::wrapper_state(ctx, obj)?;
+    let value = ctx.member_get(&bag, key)?;
     if value.as_obj().is_some() {
         return Ok(value);
     }
     let table = ctx.new_object_with_proto(&Null);
-    hidden(ctx, obj, key, table.clone())?;
+    ctx.member_set(&bag, key, table.clone())?;
     Ok(table)
 }
 fn clear(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<()> {
+    let bag = reflection::wrapper_state(ctx, obj)?;
     for name in ["__aomRefs", "__aomCache"] {
-        let map = ctx.member_get(obj, name)?;
+        let map = ctx.member_get(&bag, name)?;
         if map.as_obj().is_some() {
             collections::reflect(ctx, "deleteProperty", &[map, Value::str(key)])?;
         }

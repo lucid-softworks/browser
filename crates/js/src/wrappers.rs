@@ -65,6 +65,7 @@ const HTML_INTERFACES: &[&str] = &[
     "HTMLProgressElement",
     "HTMLMeterElement",
     "HTMLModElement",
+    "HTMLFrameElement",
     "HTMLFontElement",
     "HTMLDirectoryElement",
     "HTMLMarqueeElement",
@@ -72,6 +73,10 @@ const HTML_INTERFACES: &[&str] = &[
 
 pub(crate) fn html_interface(tag: &str) -> &'static str {
     match tag {
+        "frame" => "HTMLFrameElement",
+        "font" => "HTMLFontElement",
+        "dir" => "HTMLDirectoryElement",
+        "marquee" => "HTMLMarqueeElement",
         "base" => "HTMLBaseElement",
         "param" => "HTMLParamElement",
         "blockquote" | "q" => "HTMLQuoteElement",
@@ -325,6 +330,9 @@ impl Interfaces {
             Value::str(name),
             &self.readonly,
         )?;
+        if let Some(prototypes) = ctx.realm_value_for_host(&self.global, "browser.prototypes") {
+            ctx.member_set(&prototypes, name, proto)?;
+        }
         Ok(ctor)
     }
 }
@@ -360,15 +368,11 @@ fn apply_prototype(ctx: &mut Ctx, wrapper: &Value, id: dom::NodeId) -> Result<()
 }
 
 fn set_interface(ctx: &mut Ctx, wrapper: &Value, name: &str) -> Result<(), Value> {
-    let global = ctx.global_this();
-    let ctor = ctx.member_get(&global, name)?;
-    if ctor.is_callable() {
-        let proto = ctx.member_get(&ctor, "prototype")?;
-        if proto.as_obj().is_some() {
-            if let Some(set) = ctx.realm_value_for_host(&global, "browser.setPrototype") {
-                ctx.invoke(set, Value::Undefined, &[wrapper.clone(), proto])?;
-            }
-        }
+    let prototypes = collections::root(ctx, "browser.prototypes");
+    let proto = ctx.member_get(&prototypes, name)?;
+    if proto.as_obj().is_some() {
+        let set = collections::root(ctx, "browser.setPrototype");
+        ctx.invoke(set, Value::Undefined, &[wrapper.clone(), proto])?;
     }
     Ok(())
 }
@@ -578,7 +582,6 @@ fn initialize(
         Some(ElementName::Html(tag)) => {
             set_interface(ctx, &obj, html_interface(&tag))?;
             controls::init(ctx, &obj, &tag)?;
-            reflection::apply_html(ctx, &obj, &tag)?;
         }
         None => apply_prototype(ctx, &obj, id)?,
     }
@@ -590,6 +593,8 @@ fn initialize(
     Ok(obj)
 }
 pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
+    let prototypes = ctx.new_object_with_proto(&Value::Null);
+    ctx.set_realm_value_for_host(global, "browser.prototypes", prototypes);
     let object = ctx.member_get(global, "Object")?;
     let define = ctx.member_get(&object, "defineProperty")?;
     ctx.set_realm_value_for_host(global, "browser.defineProperty", define);
