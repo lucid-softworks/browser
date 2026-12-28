@@ -1,0 +1,48 @@
+# Checking video source replacement with TLA+
+
+[MediaDelivery.tla](MediaDelivery.tla) models the request and picture slots in
+[delivery.rs](../../crates/engine/src/media/delivery.rs). Can an old decode
+overwrite the replacement? Can the final request get stranded when several
+source changes share one wake?
+
+Run from the repository root with Nix and nixpkgs available. With TLC on
+your PATH, omit `nix shell nixpkgs#tlaplus -c`. The temporary directory
+keeps TLC output and experiments out of the checkout.
+
+```sh
+work=$(mktemp -d)
+cp docs/tla/MediaDelivery.* "$work/"
+cd "$work"
+nix shell nixpkgs#tlaplus -c tlc MediaDelivery
+```
+
+TLC 2.19 explored 55 distinct states. Both properties passed.
+
+- **NoStaleFrame** checks that any picture shown belongs to the selected
+  source. No scheduling assumption is needed for this safety check.
+- **EventuallyShown** checks that once replacements stop, the final source
+  eventually stays on screen. Weak fairness means continuously enabled
+  operations eventually run, including finishing a decode and polling.
+
+## Try breaking it
+
+In the temporary copy, try each change independently.
+
+1. Set `CheckPending = FALSE` in the cfg file and rerun TLC. This removes
+   the effect of `if slot.request.is_some() { continue; }` in `run`.
+   The worker takes A, the page requests B, the worker publishes A and
+   the page polls A. Clearing the ready slot in `sync` alone is insufficient.
+2. Restore `TRUE`. In `Send`, replace `wake' = TRUE` with
+   `wake' = (worker = "idle")` and rerun TLC. Now a busy worker can miss
+   the wake for B. It discards A and sleeps with B pending. TLC reports
+   a temporal violation ending in stuttering, meaning the state can stay
+   unchanged forever.
+
+## Scope
+
+One page repeatedly switches one node between two distinct media sources.
+A second selection of A counts as the same media. Each request that the
+worker takes produces one successful decode. The model omits playback ticks
+(which could wake a sleeping worker), pause, removal, failures, navigation,
+audio and compositor feeds. It checks the modeled protocol. Rust tests
+still need to check lock boundaries, source identity and actual rendering.
