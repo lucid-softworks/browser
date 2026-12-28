@@ -18,8 +18,10 @@ impl Realm {
     /// Discard browsing/worker activity, then let GC reclaim the realm once escaped
     /// functions and DOM wrappers no longer reference it.
     pub fn retire(self, scope: &mut Ctx) {
+        crate::environment::locks::retire(scope, &self.global);
         crate::iframe::retire_children(scope, &self.global);
         crate::worker::retire_children(scope, &self.global);
+        crate::environment::service::retire_children(scope, &self.global);
         scope.retire_realm_for_host(&self.global);
     }
 
@@ -172,7 +174,7 @@ mod retirement_tests {
             ctx,
             HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
         );
-        install_browser_environment(ctx, "https://example.test/");
+        install_browser_environment(ctx, "https://example.test/").unwrap();
         engine
     }
 
@@ -190,7 +192,7 @@ mod retirement_tests {
             let weak = Rc::downgrade(&state);
             register_host_state(ctx, &child.global, state);
             with_realm(ctx, &child, |ctx| {
-                install_browser_environment(ctx, "about:blank");
+                install_browser_environment(ctx, "about:blank").unwrap();
                 let result = eval_source(ctx, "function tag(s) { return s; } tag`retired template`; var cycle = new Map(); cycle.set(cycle, document); Promise.resolve(document);", "retired allocations");
                 assert!(result.error.is_none(), "{result:?}");
             })
@@ -222,7 +224,7 @@ mod retirement_tests {
         let weak = Rc::downgrade(&state);
         register_host_state(ctx, &child.global, state);
         let callback = with_realm(ctx, &child, |ctx| {
-            install_browser_environment(ctx, "about:blank");
+            install_browser_environment(ctx, "about:blank").unwrap();
             eval_value(ctx, "(function(){ return document.body.textContent; })")
                 .unwrap_or_else(|_| panic!("child function"))
         })

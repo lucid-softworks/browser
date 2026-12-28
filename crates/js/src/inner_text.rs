@@ -222,7 +222,7 @@ fn push_text(doc: &dom::Document, map: &Styles, id: dom::NodeId, raw: &str, out:
                 }
             }
         }
-        WhiteSpace::Pre | WhiteSpace::PreWrap => {
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => {
             // Spaces and tabs are preserved; CR / CRLF normalize to a single LF.
             let mut chars = transformed.chars().peekable();
             while let Some(c) = chars.next() {
@@ -260,6 +260,9 @@ fn push_text(doc: &dom::Document, map: &Styles, id: dom::NodeId, raw: &str, out:
 fn apply_text_transform(s: &str, t: TextTransform) -> String {
     match t {
         TextTransform::None => s.to_string(),
+        TextTransform::MathAuto => {
+            style::math_auto(s).map_or_else(|| s.to_owned(), |c| c.to_string())
+        }
         TextTransform::Uppercase => s.to_uppercase(),
         TextTransform::Lowercase => s.to_lowercase(),
         TextTransform::Capitalize => {
@@ -493,18 +496,26 @@ fn is_last_table_cell(doc: &dom::Document, map: &Styles, id: dom::NodeId) -> boo
 
 /// A blockified row group has its own anonymous table for its rows.
 fn row_container(doc: &dom::Document, map: &Styles, id: dom::NodeId) -> bool {
-    match display_of(map, id) {
-        Display::Table => true,
-        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
-            doc.get(id).parent.is_some_and(|p| {
-                matches!(
-                    display_of(map, p),
-                    Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
-                )
-            })
-        }
-        _ => false,
+    let display = display_of(map, id);
+    if display == Display::Table {
+        return true;
     }
+    let node = doc.get(id);
+    // Flex and grid blockify their row-group children before innerText
+    // runs. The rows still share an anonymous table inside that block.
+    let group = matches!(
+        display,
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+    ) || display == Display::Block
+        && matches!(&node.data,dom::NodeData::Element(e)
+            if e.namespace.is_none() && matches!(e.tag.as_str(),"tbody"|"thead"|"tfoot"));
+    group
+        && node.parent.is_some_and(|p| {
+            matches!(
+                display_of(map, p),
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            )
+        })
 }
 
 /// Whether `id` (a table-row) is the last table-row box in its nearest enclosing table.

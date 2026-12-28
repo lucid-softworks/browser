@@ -45,9 +45,7 @@ jobs:
           chmod +x artifacts/untitled-browser-linux/browser
           tar -C artifacts/untitled-browser-linux -czf dist/untitled-browser-linux.tar.gz browser LICENSE Inter-LICENSE.txt
           (cd artifacts/untitled-browser-windows && zip ../../dist/untitled-browser-windows.zip browser.exe LICENSE Inter-LICENSE.txt)
-          for arch in arm64 x86_64; do
-            mv "artifacts/untitled-browser-macos-$arch/"*.dmg{,.sha256} dist/
-          done
+          mv artifacts/untitled-browser-macos-arm64/*.dmg{,.sha256} dist/
       - name: Publish GitHub release
         uses: softprops/action-gh-release@aa9b70174f03a7f4ac043d379809f662e5231d03 # v3
         with:

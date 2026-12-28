@@ -3,9 +3,10 @@ PYTHONPATH=wpt wpt/_venv3/bin/python tools/wpt/test_lucid.py
 """
 
 import importlib.util
+import sys
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 import tools.localpaths  # noqa: F401  Set up upstream wptrunner's imports.
 
@@ -49,6 +50,46 @@ class PortAnnouncementTests(unittest.TestCase):
         self.browser.init_deadline = float("inf")
         with self.assertRaises(RuntimeError):
             _ = self.browser.port
+
+
+class PytestShutdownTests(unittest.TestCase):
+    def setUp(self):
+        self.executor = lucid.LucidPytestExecutor(
+            Mock(), Mock(pac=None, capabilities=None), Mock(), "webdriver", [], "linux",
+            timeout_multiplier=0.25,
+        )
+        self.test = Mock(timeout=25, abs_path="test.py")
+
+    def test_output_precedes_result(self):
+        def pytest(path, timeout):
+            print("report")
+            print("warning", file=sys.stderr)
+            return ("OK", None), [("example", "PASS", None, None)]
+
+        queue = Mock()
+        with patch.object(lucid.PytestExecutor, "do_pytest", side_effect=pytest) as run, \
+             patch("sys.stdout", lucid.LoggingWrapper(queue)), \
+             patch("sys.stderr", lucid.LoggingWrapper(queue)):
+            result = self.executor.do_test(self.test)
+
+        run.assert_called_once_with("test.py", 6.25 + self.executor.extra_timeout)
+        queue.put.assert_not_called()
+        self.assertEqual(self.executor.logger.info.call_args_list,
+                         [call("STDOUT: report"), call("STDERR: warning")])
+        self.assertEqual(result, (self.test.make_result.return_value,
+                                  [self.test.make_subtest_result.return_value]))
+
+    def test_expired_pytest_cannot_hold_worker_open(self):
+        previous_tempdir = lucid.tempfile.tempdir
+        self.executor.extra_timeout = 0
+        self.test.timeout = 0
+        with patch.object(lucid.threading, "Thread") as worker:
+            result = self.executor.do_test(self.test)
+        self.assertEqual(lucid.tempfile.tempdir, previous_tempdir)
+        self.assertTrue(worker.call_args.kwargs["daemon"])
+        worker.return_value.start.assert_called_once_with()
+        self.test.make_result.assert_called_once_with("EXTERNAL-TIMEOUT", None)
+        self.assertEqual(result, (self.test.make_result.return_value, []))
 
 
 if __name__ == "__main__":

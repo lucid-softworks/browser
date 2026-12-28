@@ -12,6 +12,7 @@ name = "browser"
 path = "src/main.rs"
 
 [dependencies]
+maudio = "0.1.16"
 browser-identity = { path = "../identity" }
 engine = { path = "../engine" }
 # The reusable window/input/GPU toolkit stays behind this desktop-shell boundary.

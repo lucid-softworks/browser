@@ -1,6 +1,20 @@
 use crate::*;
 
 impl Engine {
+    /// Receive ordered pushState and replaceState edits for the host's session history.
+    pub fn track_history(&self, index: usize, length: usize) {
+        self.js_context.track_history(index, length);
+    }
+    pub fn take_history_changes(&mut self) -> Vec<(String, bool)> {
+        let changes = self.js_context.take_history_changes();
+        if let Some((href, _)) = changes.last() {
+            if let LoadState::Loaded { url, .. } = &mut self.state {
+                url.clone_from(href);
+            }
+        }
+        changes
+    }
+
     /// Whether two URL spellings identify different fragments of the same document.
     /// Normalize first: Windows file paths and JS URL serialization use different separators.
     pub fn is_fragment_navigation(from: &str, to: &str) -> bool {
@@ -24,12 +38,18 @@ impl Engine {
     /// Traverse a fragment history entry in the existing JS realm. Return false when the host
     /// must load another document instead. Preserves application state and notifies hash routers.
     pub fn traverse_same_document_history(&mut self, url: &str) -> bool {
+        self.traverse_history_entry(url, 0)
+    }
+
+    /// Use the traversal direction to disambiguate adjacent entries with identical URLs.
+    pub fn traverse_history_entry(&mut self, url: &str, delta: isize) -> bool {
         // The live realm owns the current fragment; the last fetched URL may predate it.
-        // __traverseFragmentHistory normalizes the target and rejects other documents.
-        if self.session.is_none() {
+        let Some(session) = &self.session else {
             return false;
-        }
-        if self.console_eval(&format!("__traverseFragmentHistory({})", json_str(url))) != "true" {
+        };
+        let (changed, snapshot, console) = session.traverse_history_entry(url, delta);
+        self.adopt_session_result(snapshot, console);
+        if !changed {
             return false;
         }
         if let LoadState::Loaded { url: current, .. } = &mut self.state {
@@ -103,9 +123,69 @@ impl Engine {
         None
     }
 
+    /// A stopped script realm cannot run activation behavior. Only follow
+    /// ordinary links that the current tab can handle without another target.
+    fn stopped_link(&self, node: dom::NodeId) -> Option<String> {
+        let LoadState::Loaded {
+            doc: Some(doc),
+            url,
+            ..
+        } = &self.state
+        else {
+            return None;
+        };
+        let mut cur = Some(node);
+        let mut link = None;
+        while let Some(id) = cur {
+            let n = doc.get(id);
+            cur = n.parent;
+            let dom::NodeData::Element(el) = &n.data else {
+                continue;
+            };
+            if el.attrs.contains_key("inert")
+                || el
+                    .attrs
+                    .get("contenteditable")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+            {
+                return None;
+            }
+            if link.is_some() {
+                continue;
+            }
+            match el.tag.as_str() {
+                "button" | "input" | "select" | "textarea" | "label" | "summary" | "iframe" => {
+                    return None
+                }
+                "audio" | "video" if el.attrs.contains_key("controls") => return None,
+                "a" => link = Some(el),
+                _ => {}
+            }
+        }
+        let link = link?;
+        if link.attrs.contains_key("download") || link.attrs.contains_key("disabled") {
+            return None;
+        }
+        let target = link
+            .attrs
+            .get("target")
+            .map(String::as_str)
+            .or_else(|| base_attribute(doc, "target"))
+            .unwrap_or_default();
+        if !target.is_empty() && !target.eq_ignore_ascii_case("_self") {
+            return None;
+        }
+        let href = link.attrs.get("href")?;
+        let dest = resolve_url(&base_url(doc, url), href)?;
+        if dest.starts_with("file:") && !url.starts_with("file:") {
+            return None;
+        }
+        Some(dest)
+    }
+
     // Text fragments retain their DOM node for selection. Mouse events
     // over a painted label target its enclosing element, just like elementFromPoint.
-    fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
+    pub(crate) fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
         let root = &self.layout_cache.as_ref()?.root;
         let mut id = deepest_node_at(root, x, y + self.scroll_y)?;
         let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
@@ -165,38 +245,54 @@ impl Engine {
         self.scroll_by(dy);
     }
 
-    /// Dispatch a synthetic `click` (device pixel coords, viewport-relative) into the live page
-    /// JS: hit-tests the cached layout for the deepest node, fires the page's `click` handlers
-    /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated
-    /// snapshot and invalidates the layout cache. Returns `true` if a re-render is warranted.
     /// Dispatch a raw mouse event of `kind` (e.g. "mousedown", "mouseup", "dblclick",
     /// "contextmenu") to the node under `(x, y)` (device px), with bubbling — no focus/toggle/submit
     /// side effects (those are `dispatch_click`'s job). Returns whether a re-render is warranted.
     pub fn dispatch_mouse(&mut self, kind: &str, x: f32, y: f32) -> bool {
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse(kind, Some(generation), node, cx, cy);
+        }
         let Some(node) = self.mouse_target(x, y) else {
             return false;
         };
-        let session = match &self.session {
-            Some(s) => s,
-            None => return false,
-        };
-        let cx = (x / self.scale) as f64;
-        let cy = (y / self.scale) as f64;
-        let (mut snapshot, console) = session.dispatch_event(node.0, kind, cx, cy);
-        snapshot.prune_invalid();
-        if let LoadState::Loaded {
-            doc, console: c, ..
-        } = &mut self.state
-        {
-            *doc = Some(snapshot);
-            c.extend(console);
-            self.layout_cache = None;
-            true
-        } else {
-            false
-        }
+        self.send_mouse(
+            kind,
+            None,
+            node,
+            (x / self.scale).into(),
+            (y / self.scale).into(),
+        )
     }
 
+    fn send_mouse(
+        &mut self,
+        kind: &str,
+        frame: Option<u64>,
+        node: dom::NodeId,
+        cx: f64,
+        cy: f64,
+    ) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let (mut snapshot, lines) = session.dispatch_mouse_in(frame, node.0, kind, cx, cy);
+        snapshot.prune_invalid();
+        if let LoadState::Loaded { doc, console, .. } = &mut self.state {
+            *doc = Some(snapshot);
+            console.extend(lines);
+            self.layout_cache = None;
+            return true;
+        }
+        false
+    }
+
+    /// Dispatch a synthetic `click` (device pixel coords, viewport-relative) into the live page
+    /// JS: hit-tests the cached layout for the deepest node, fires the page's `click` handlers
+    /// (with bubbling) in the persistent runtime, then replaces the rendered DOM with the updated
+    /// snapshot and invalidates the layout cache. Returns `true` if a re-render is warranted.
     pub fn dispatch_click(&mut self, x: f32, y: f32) -> bool {
         let _host = self.js_context.enter();
         if let LoadState::Failed { retry, .. } = &mut self.state {
@@ -208,6 +304,13 @@ impl Engine {
                 && y < button.y + button.height;
             *retry |= hit;
             return hit;
+        }
+        // A preceding mouseup can invalidate layout in the same input batch.
+        if self.layout_cache.is_none() && self.session.is_some() {
+            self.render();
+        }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse("click", Some(generation), node, cx, cy);
         }
         // Hit-test in layout (document) coordinates: header_h = 0, left = 0, so add scroll_y.
         let Some(node) = self.mouse_target(x, y) else {
@@ -221,6 +324,14 @@ impl Engine {
         // clientX/clientY are logical (CSS) px relative to the viewport.
         let cx = (x / self.scale) as f64;
         let cy = (y / self.scale) as f64;
+        // A stopped realm cannot deliver events or run activation behavior. Only
+        // fall back for a subsequent click, never for one that ran a handler.
+        if session.execution_stopped() {
+            let Some(url) = self.stopped_link(node) else {
+                return false;
+            };
+            return js::queue_stopped_link(url);
+        }
         let (mut snapshot, mut console) = session.dispatch_event(node.0, "click", cx, cy);
         snapshot.prune_invalid();
 
@@ -504,6 +615,12 @@ impl Engine {
     /// one, adopts the updated snapshot, and invalidates the layout cache. Returns `true` if the
     /// hovered node changed (a re-render may be warranted); `false` (cheap no-op) if unchanged.
     pub fn dispatch_move(&mut self, x: f32, y: f32) -> bool {
+        if self.layout_cache.is_none() && !self.frame_renderers.is_empty() {
+            self.render();
+        }
+        if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
+            return self.send_mouse("mousemove", Some(generation), node, cx, cy);
+        }
         self.sync_script_focus();
         let _host = self.js_context.enter();
         let node = match self.layout_cache.as_ref() {
@@ -639,16 +756,26 @@ impl Engine {
 
     /// Deliver a physical key press. Tab may start at the document without a focused control.
     pub fn dispatch_key(&mut self, key: &str, code: &str) -> bool {
-        self.dispatch_key_inner(key, code, false)
+        self.dispatch_key_input(key, code, KeyInput::default())
     }
 
     /// False hands focus back to the shell at the edge of the document.
     pub fn dispatch_tab(&mut self, backward: bool) -> bool {
-        self.dispatch_key_inner("Tab", "Tab", backward)
+        self.dispatch_key_input(
+            "Tab",
+            "Tab",
+            KeyInput {
+                shift: backward,
+                ..Default::default()
+            },
+        )
     }
 
-    fn dispatch_key_inner(&mut self, key: &str, code: &str, shift: bool) -> bool {
+    pub fn dispatch_key_input(&mut self, key: &str, code: &str, input: KeyInput) -> bool {
         if let LoadState::Failed { retry, focused, .. } = &mut self.state {
+            if input.action == KeyAction::Up {
+                return false;
+            }
             if key == "Tab" {
                 *focused = !*focused;
                 return *focused;
@@ -665,7 +792,7 @@ impl Engine {
         }
         let node = match self.focused_node {
             Some(n) => n,
-            None if key == "Tab" => dom::NodeId(0),
+            None if key == "Tab" || input.action != KeyAction::Press => dom::NodeId(0),
             None => return false,
         };
         let session = match &self.session {
@@ -673,9 +800,9 @@ impl Engine {
             None => return false,
         };
         let (mut snapshot, console, leave_page) =
-            session.dispatch_key_with_shift(node.0, key, code, shift);
+            session.dispatch_key_input(node.0, key, code, input);
         snapshot.prune_invalid();
-        if key == "Enter" {
+        if key == "Enter" && input.action != KeyAction::Up && node.0 != 0 {
             self.focus_value = node_value(&snapshot, node);
         }
 
@@ -732,21 +859,32 @@ impl Engine {
         // runner) never call `render()`, so without this the rect table would stay empty and those
         // reads return 0/null. Cheap when the cache is already valid (`ensure_layout` → false, no push).
         self.prepare_script_layout();
+        let mut dirty = self.advance_videos(Instant::now());
+        dirty |= self.deliver_stylesheet_events();
         let session = match &self.session {
             Some(s) => s,
-            None => return false,
+            None => return dirty,
         };
         // `None` => nothing was due this tick; cheap no-op (no snapshot clone, no re-render).
-        let mut dirty = false;
         if let Some((mut snapshot, console)) = session.tick() {
             snapshot.prune_invalid();
             if let LoadState::Loaded {
                 doc, console: c, ..
             } = &mut self.state
             {
+                // Scheduler tasks can run without changing the document.
+                // Still paint canvas and selection updates, but keep layout
+                // when the DOM is shared and no control needs a caret update.
+                if self.focused_node.is_some_and(|id| {
+                    id.0 < snapshot.len() && is_editable_text_field(&snapshot, id)
+                }) || !doc
+                    .as_ref()
+                    .is_some_and(|old| old.shares_snapshot(&snapshot))
+                {
+                    self.layout_cache = None;
+                }
                 *doc = Some(snapshot);
                 c.extend(console);
-                self.layout_cache = None;
                 dirty = true;
             }
         }

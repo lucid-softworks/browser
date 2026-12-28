@@ -94,6 +94,8 @@ fi
 
 # 4. Run. The webdriver binary disables the net disk-cache itself (automation must not serve stale
 #    resources). `--no-pause-after-test` keeps it non-interactive.
+# Trust the local WPT server without disabling certificate validation for other sites.
+export WPT_CA_FILE="${WPT_CA_FILE:-$WPT/tools/certs/cacert.pem}"
 cd "$WPT"
 exec python3 ./wpt run \
   --webdriver-binary="$WD" \
