@@ -125,6 +125,7 @@ impl Live {
             self.config = sample.config.clone();
         }
         let (decoder, info, length) = self.codec.as_mut()?;
+        let mut parameter_sets = None;
         for nal in parse_avcc(&sample.data, *length) {
             match nal.nal_unit_type {
                 NalUnitType::Slice | NalUnitType::SliceIdr => {
@@ -132,7 +133,22 @@ impl Live {
                         return None;
                     }
                 }
-                NalUnitType::Sps | NalUnitType::Pps => return None,
+                NalUnitType::Sps | NalUnitType::Pps => {
+                    // Live remuxers can retain parameter sets ahead of an IDR.
+                    // Ignore only repeats of the validated decoder configuration.
+                    // Never feed a replacement SPS/PPS around configure's limits.
+                    let avc = parameter_sets
+                        .get_or_insert_with(|| parse_avcc_config(&sample.config).ok())
+                        .as_ref()?;
+                    let sets = if nal.nal_unit_type == NalUnitType::Sps {
+                        &avc.sps_nals
+                    } else {
+                        &avc.pps_nals
+                    };
+                    if !sets.iter().any(|set| set.rbsp == nal.rbsp) {
+                        return None;
+                    }
+                }
                 _ => {}
             }
         }
@@ -141,5 +157,44 @@ impl Live {
             return None;
         }
         rgb(frame, info.full_range, info.matrix == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_keyframes_may_repeat_the_validated_parameter_sets() {
+        let bytes = include_bytes!("../../tests/fixtures/red-blue-fragmented.mp4");
+        let movie = re_mp4::Mp4::read_bytes(bytes).unwrap();
+        let track = movie.tracks().values().next().unwrap();
+        let config = track.raw_codec_config(&movie).unwrap();
+        // Simulate a live remuxer retaining Annex B SPS/PPS before each IDR.
+        // The fixture has one of each, and uses four-byte sample NAL lengths.
+        let mut data = Vec::new();
+        let mut rest = &config[6..];
+        for _ in 0..2 {
+            let size = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+            data.extend((size as u32).to_be_bytes());
+            data.extend(&rest[2..2 + size]);
+            rest = rest.get(3 + size..).unwrap_or_default();
+        }
+        data.extend(&bytes[track.samples[0].byte_range()]);
+        let mut sample = Sample {
+            config: config.into(),
+            data,
+            pts: 0.,
+            duration: 1.,
+            sync: true,
+        };
+        let mut live = Live::new(Default::default(), None);
+        let frame = live.decode(&sample).expect("first keyframe");
+        assert!(frame.rgba[0] > 245);
+        sample.data[5] ^= 1;
+        assert!(
+            live.decode(&sample).is_none(),
+            "unvalidated SPS must still fail"
+        );
     }
 }
