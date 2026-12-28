@@ -3462,7 +3462,8 @@ mod tests {
     #[test]
     fn template_content_inherits_members_that_act_on_the_template_children() {
         // The content fragment is not made by wrap, and its children are kept on the template.
-        let doc = html::parse("<html><body><template><p>a</p>b</template></body></html>");
+        let doc =
+            html::parse("<html><body><i></i><template><p>a</p>b</template><b></b></body></html>");
         let (_d, out) = run_with_dom(
             doc,
             vec![r##"
@@ -3471,6 +3472,9 @@ mod tests {
                     function inherited(name) {
                         return (Object.getOwnPropertyDescriptor(Node.prototype, name) ||
                             Object.getOwnPropertyDescriptor(DocumentFragment.prototype, name)).get.call(content);
+                    }
+                    for (const key of ["parentNode", "parentElement", "previousSibling", "nextSibling"]) {
+                        if (inherited(key) !== null) return key;
                     }
                     var r = [inherited("nodeType") === 11 && inherited("nodeName") === "#document-fragment"];
                     r.push(inherited("childNodes").length === 2 && inherited("textContent") === "ab");
