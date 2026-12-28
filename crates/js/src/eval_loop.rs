@@ -235,6 +235,8 @@ pub(crate) fn drain_event_loop(
     let idle_budget = std::time::Duration::from_millis(3000);
     let network_budget = std::time::Duration::from_millis(15000);
     let mut budget = idle_budget;
+    // Reserve half the 12ms task window for non-network work on each pass.
+    let fetch_budget = render_turn.then_some(std::time::Duration::from_millis(6));
     let mut iterations = 0usize;
     let mut did_work = false;
     // Outstanding async fetches across all dedicated workers (updated each pass by pump_workers); the
@@ -249,7 +251,7 @@ pub(crate) fn drain_event_loop(
         }
         // Pull any completed background fetches and settle their JS promises, then run a microtask
         // checkpoint so the `.then` chains progress within this same drain.
-        if resolve_completed_fetches(scope, fetch_rx) {
+        if resolve_completed_fetches(scope, fetch_rx, fetch_budget) {
             did_work = true;
             microtask_checkpoint(scope);
         }
@@ -369,7 +371,7 @@ pub(crate) fn drain_event_loop(
 
     // One final sweep: settle any completions that landed after the loop's last check, then run a
     // microtask checkpoint so their `.then` chains progress before we snapshot.
-    if resolve_completed_fetches(scope, fetch_rx) {
+    if resolve_completed_fetches(scope, fetch_rx, fetch_budget) {
         did_work = true;
         microtask_checkpoint(scope);
     }
@@ -483,21 +485,29 @@ pub(crate) fn run_due_timers(scope: &mut Ctx) -> bool {
     timers::run_phase(scope, "")
 }
 
-/// Drain all currently-available background fetch completions (non-blocking `try_recv`) and settle
+/// Drain available background fetch completions (non-blocking `try_recv`) and settle
 /// each one's JS promise. Returns whether any completion was delivered. No-op when `fetch_rx` is
 /// `None` (the no-DOM / eval paths that never start async fetches).
 pub(crate) fn resolve_completed_fetches(
     scope: &mut Ctx,
     fetch_rx: Option<&Receiver<FetchCompletion>>,
+    budget: Option<std::time::Duration>,
 ) -> bool {
     let rx = match fetch_rx {
         Some(rx) => rx,
         None => return false,
     };
+    // Building a Response decodes its body. A service worker precaching a
+    // large application can keep this queue full for seconds. Leave time
+    // for the promise checkpoint and rendering, then resume in FIFO order.
+    let start = std::time::Instant::now();
     let mut any = false;
     while let Ok(completion) = rx.try_recv() {
         deliver_fetch_completion(scope, completion);
         any = true;
+        if budget.is_some_and(|limit| start.elapsed() >= limit) {
+            break;
+        }
     }
     any
 }
@@ -557,4 +567,23 @@ pub(crate) fn deliver_ws_event(scope: &mut Ctx, id: u64, kind: u8, payload: &str
         "__wsDeliver",
         &[Value::Num(id as f64), Value::Num(kind as f64), payload],
     );
+}
+
+#[test]
+fn a_fetch_sweep_leaves_later_responses_queued_when_the_frame_budget_expires() {
+    let mut engine = lumen::Engine::new();
+    let ctx = engine.ctx();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for id in 1..=3 {
+        tx.send((id, None)).unwrap();
+    }
+    // A live turn always makes progress, even with no time left.
+    assert!(resolve_completed_fetches(
+        ctx,
+        Some(&rx),
+        Some(std::time::Duration::ZERO)
+    ));
+    assert_eq!(rx.try_recv().unwrap().0, 2);
+    assert!(resolve_completed_fetches(ctx, Some(&rx), None));
+    assert!(!resolve_completed_fetches(ctx, Some(&rx), None));
 }

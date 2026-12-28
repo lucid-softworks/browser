@@ -7056,6 +7056,27 @@ mod tests {
     }
 
     #[test]
+    fn focused_button_keeps_layout_across_non_mutating_tasks() {
+        let mut e = load_rendered(
+            r#"<body><button id="item">Open</button><script>
+                item.focus();
+                function next() { requestAnimationFrame(next); }
+                next();
+            </script></body>"#,
+            "browser_button_layout.html",
+            320,
+            180,
+        );
+        e.tick();
+        assert!(e.focused_node.is_some());
+        // Mark the existing layout with spare capacity so a rebuild is observable.
+        e.layout_cache.as_mut().unwrap().styles.reserve(1024);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(e.tick());
+        assert!(e.layout_cache.as_ref().unwrap().styles.capacity() >= 1024);
+    }
+
+    #[test]
     fn focused_input_caret_tracks_selection_without_moving_value_text() {
         fn geometry(e: &mut Engine, start: usize, end: usize, direction: &str) -> (f32, f32, f32) {
             e.console_eval(&format!(

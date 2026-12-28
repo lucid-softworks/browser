@@ -807,10 +807,11 @@ impl Engine {
                 // Scheduler tasks can run without changing the document.
                 // Still paint canvas and selection updates, but keep layout
                 // when the DOM is shared and no control needs a caret update.
-                if self.focused_node.is_some()
-                    || !doc
-                        .as_ref()
-                        .is_some_and(|old| old.shares_snapshot(&snapshot))
+                if self.focused_node.is_some_and(|id| {
+                    id.0 < snapshot.len() && is_editable_text_field(&snapshot, id)
+                }) || !doc
+                    .as_ref()
+                    .is_some_and(|old| old.shares_snapshot(&snapshot))
                 {
                     self.layout_cache = None;
                 }
