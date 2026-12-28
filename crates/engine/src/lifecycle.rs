@@ -881,9 +881,14 @@ impl Engine {
             // size at line ~315 — consistent with the layout viewport.
             let vw = (dw as f32 / self.scale).max(1.0);
             let vh = ((page_max_y - header_h) / self.scale).max(1.0);
-            let measurer = FontMeasurer {
+            let page = self.js_context.page_measurer();
+            let fallback = FontMeasurer {
                 font,
                 faces: self.active_fonts.as_ref().unwrap_or(&self.font_faces),
+            };
+            let measurer: &dyn layout::TextMeasurer = match page.as_deref() {
+                Some(m) => m,
+                None => &fallback,
             };
             let mut intrinsic_sizes: HashMap<dom::NodeId, (f32, f32)> = images
                 .iter()
@@ -903,7 +908,7 @@ impl Engine {
                 &computed,
                 vw,
                 vh,
-                &measurer,
+                measurer,
                 &intrinsic_sizes,
                 self.focused_node,
             );
@@ -912,7 +917,7 @@ impl Engine {
                 .filter(|id| id.0 < d.len() && is_editable_text_field(d, *id))
             {
                 if let Some(offset) = self.session.as_ref().and_then(|s| s.caret_offset(id)) {
-                    layout::position_control_caret(&mut root, d, id, offset, &measurer);
+                    layout::position_control_caret(&mut root, d, id, offset, measurer);
                 }
             }
             // CSS px → device px: bake the backing scale into the box tree so every downstream

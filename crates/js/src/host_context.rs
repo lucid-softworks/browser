@@ -124,6 +124,15 @@ impl HostContext {
         data.revision += 1;
     }
 
+    /// Share the current document's measurements with the host layout pass.
+    pub fn page_measurer(&self) -> Option<Arc<dyn layout::TextMeasurer + Send + Sync>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .page_measurer
+            .clone()
+    }
+
     /// A child document shares browser settings and cancellation, but owns its viewport and outputs.
     pub(crate) fn child_viewport(&self, width: u32, height: u32) -> Self {
         let child = Self::default();
