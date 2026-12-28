@@ -32,7 +32,17 @@ fn storage_path(key: &str) -> std::path::PathBuf {
     } else {
         safe
     };
-    storage_dir().join(format!("{}.json", &safe[..safe.len().min(180)]))
+    // Truncation would merge distinct origins with long shared DNS prefixes.
+    if safe.len() > 180 {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        let mut filename = String::from("long-");
+        for byte in Sha256::digest(key.as_bytes()) {
+            write!(filename, "{byte:02x}").unwrap();
+        }
+        return storage_dir().join(filename + ".json");
+    }
+    storage_dir().join(format!("{safe}.json"))
 }
 
 #[derive(Default)]
@@ -271,6 +281,15 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_gateway_origins_are_distinct() {
+        let prefix = format!("https://{}", ("a".repeat(60) + ".").repeat(3));
+        assert_ne!(
+            storage_path(&format!("{prefix}alice.eth.example")),
+            storage_path(&format!("{prefix}bob.eth.example"))
+        );
+    }
 
     #[test]
     fn prewarmed_storage_uses_the_destination_origin() {

@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use font::Fonts;
 pub use font::SystemFont;
-pub use net::{NetworkObserver, NetworkRequest, NetworkScope};
+pub use net::{GatewayAddress, NetworkObserver, NetworkRequest, NetworkScope};
 pub use paint::Framebuffer;
 use paint::{Color, GlyphRasterizer, Rect};
 
