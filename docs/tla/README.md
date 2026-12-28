@@ -1,9 +1,4 @@
-# Checking video source replacement with TLA+
-
-[MediaDelivery.tla](MediaDelivery.tla) models the request and picture slots in
-[delivery.rs](../../crates/engine/src/media/delivery.rs). Can an old decode
-overwrite the replacement? Can the final request get stranded when several
-source changes share one wake?
+# Browser concurrency models
 
 Run from the repository root with Nix and nixpkgs available. With TLC on
 your PATH, omit `nix shell nixpkgs#tlaplus -c`. The temporary directory
@@ -11,10 +6,43 @@ keeps TLC output and experiments out of the checkout.
 
 ```sh
 work=$(mktemp -d)
-cp docs/tla/MediaDelivery.* "$work/"
+cp docs/tla/*.tla docs/tla/*.cfg "$work/"
 cd "$work"
+nix shell nixpkgs#tlaplus -c tlc NavigationCancellation
 nix shell nixpkgs#tlaplus -c tlc MediaDelivery
 ```
+
+## Navigation cancellation
+
+[NavigationCancellation.tla](NavigationCancellation.tla) follows one turn of
+[the desktop worker](../../crates/desktop/src/worker.rs). The worker has
+entered its loop and a navigation command is waiting. Closing the tab sets
+the shutdown flag and queues Close. The model records the document ID at
+shutdown. No later navigation decision should increment it.
+
+TLC 2.19 checked 11 distinct states. In the temporary cfg file, turn off
+one check at a time and rerun TLC to reproduce the two failure paths.
+
+- With `CheckFollow = FALSE`, the worker starts a load, the tab closes,
+  and the response queues a meta refresh. Following it starts document 2.
+  The Rust test `close_during_load_cancels_pending_refresh` reproduces
+  this order by withholding a local HTTP response until the worker's
+  window-side owner has been dropped.
+- With `CheckDispatch = FALSE`, the tab closes while the worker is waiting
+  to receive a command. A navigation ahead of Close in the queue starts
+  document 1 after shutdown.
+
+The model treats the shutdown check as the decision to start a navigation.
+It assumes the worker sees the flag and combines the decision and document
+increment into one step. It does not model memory ordering, abort ongoing
+network I/O, or cover a second navigation replacing the first in an open tab.
+
+## Video source replacement
+
+[MediaDelivery.tla](MediaDelivery.tla) models the request and picture slots in
+[delivery.rs](../../crates/engine/src/media/delivery.rs). Can an old decode
+overwrite the replacement? Can the final request get stranded when several
+source changes share one wake?
 
 TLC 2.19 explored 55 distinct states. Both properties passed.
 
@@ -24,7 +52,7 @@ TLC 2.19 explored 55 distinct states. Both properties passed.
   eventually stays on screen. Weak fairness means continuously enabled
   operations eventually run, including finishing a decode and polling.
 
-## Try breaking it
+### Try breaking it
 
 In the temporary copy, try each change independently.
 
@@ -38,7 +66,7 @@ In the temporary copy, try each change independently.
    a temporal violation ending in stuttering, meaning the state can stay
    unchanged forever.
 
-## Scope
+### Scope
 
 One page repeatedly switches one node between two distinct media sources.
 A second selection of A counts as the same media. Each request that the
