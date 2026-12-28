@@ -269,6 +269,17 @@ fn install_reflections(ctx: &mut Ctx) -> Js<()> {
             )?;
         }
     }
+    // SVGFilterPrimitiveStandardAttributes is a mixin. Light sources and
+    // component-transfer functions do not define a primitive subregion.
+    const PRIMITIVES: &str = "feblend fecolormatrix fecomponenttransfer fecomposite \
+        feconvolvematrix fediffuselighting fedisplacementmap fedropshadow feflood \
+        fegaussianblur feimage femerge femorphology feoffset fespecularlighting \
+        fetile feturbulence";
+    for tag in PRIMITIVES.split_whitespace() {
+        let interface = interface(tag).expect("SVG filter primitive");
+        reflected(ctx, interface, "x y", Length("0%"))?;
+        reflected(ctx, interface, "width height", Length("100%"))?;
+    }
     const UNITS: &str = "userSpaceOnUse objectBoundingBox";
     for (tags, names, keywords, default) in [
         (

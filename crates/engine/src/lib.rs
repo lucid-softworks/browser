@@ -6345,6 +6345,34 @@ mod tests {
     }
 
     #[test]
+    fn animated_svg_lengths_restore_initial_units_without_rewriting_attributes() {
+        let doc = html::parse(
+            r#"<script>
+            const svg=tag=>document.createElementNS("http://www.w3.org/2000/svg",tag);
+            const circle=svg("circle"), cx=circle.cx;
+            circle.setAttribute("cx","8px");
+            console.log(cx.baseVal.value,cx.animVal.valueAsString);
+            circle.setAttribute("cx","8%\u00a0");
+            console.log(cx.baseVal.value);
+            circle.setAttribute("cx","foobar");
+            console.log(cx.baseVal.value,cx.animVal.valueAsString,circle.getAttribute("cx"));
+            const blur=svg("feGaussianBlur"),width=blur.width;
+            blur.setAttribute("width","42");
+            console.log(width.baseVal.valueAsString);
+            blur.setAttribute("width","4oops");
+            console.log(width.baseVal.valueAsString,width.animVal.unitType,width.baseVal.valueInSpecifiedUnits);
+            blur.removeAttribute("width");
+            console.log(width.animVal.valueAsString,blur.x.baseVal.valueAsString);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["8 8px", "0", "0 0 foobar", "42", "100% 2 100", "100% 0%"]
+        );
+    }
+
+    #[test]
     fn svg_local_paint_overrides_inherited_css_but_yields_to_author_rules() {
         let e = load_rendered(
             r##"<style>body{margin:0;fill:currentColor;stroke:blue;color:black}
