@@ -87,14 +87,11 @@ pub(crate) fn resolve_content_attr(content: &str, el: &dom::ElementData) -> Stri
 }
 
 /// Parse a `min-width`/`max-width`/`min-height`/`max-height` value. `none`/`auto`/empty → `None`
-/// (no constraint). Supports px (and pt/unitless via [`parse_length`]) and `%`.
-pub(crate) fn parse_size_constraint(val: &str) -> Option<SizeConstraint> {
+/// (no constraint). Resolve font-relative lengths against the element and retain percentages.
+pub(crate) fn parse_size_constraint(val: &str, font_size: f32) -> Option<SizeConstraint> {
     let v = val.trim().to_ascii_lowercase();
     if v.is_empty() || v == "none" || v == "auto" {
         return None;
-    }
-    if has_math_func(&v) {
-        return eval_length(&v, 16.0).map(SizeConstraint::Px);
     }
     if let Some(p) = v.strip_suffix('%') {
         return p
@@ -103,7 +100,7 @@ pub(crate) fn parse_size_constraint(val: &str) -> Option<SizeConstraint> {
             .ok()
             .map(|x| SizeConstraint::Pct(x / 100.0));
     }
-    parse_length(val).map(SizeConstraint::Px)
+    parse_length_fs(val, font_size).map(SizeConstraint::Px)
 }
 
 /// Parse an `inset` shorthand of 1–4 values into per-side `Option<f32>` (auto → None).

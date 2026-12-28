@@ -1313,6 +1313,14 @@ fn decode_svg_sized(
     Some(crate::svg::rasterize_svg(&doc, svg_id, w, h, font, None))
 }
 
+/// Bound raster memory while preserving the aspect ratio used by image layout.
+fn svg_bitmap_size(width: f32, height: f32) -> (u32, u32) {
+    const LIMIT: u32 = 1024;
+    let scale = (LIMIT as f32 / width.max(height)).min(1.);
+    let pixels = |length: f32| ((length * scale).round() as u32).clamp(1, LIMIT);
+    (pixels(width), pixels(height))
+}
+
 /// Parse standalone SVG markup and rasterize it at its intrinsic size (from width/height/viewBox),
 /// clamped so a missing/huge size can't blow up memory. For `<img src="*.svg">`.
 fn decode_svg_image(bytes: &[u8]) -> Option<ImageSource> {
@@ -1323,8 +1331,7 @@ fn decode_svg_image(bytes: &[u8]) -> Option<ImageSource> {
         return None;
     };
     let (iw, ih) = crate::svg::intrinsic_size(el);
-    let w = (iw.round() as u32).clamp(1, 1024);
-    let h = (ih.round() as u32).clamp(1, 1024);
+    let (w, h) = svg_bitmap_size(iw, ih);
     Some(ImageSource {
         ratio: crate::svg::intrinsic_ratio(el),
         bitmap: crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None),
@@ -1343,8 +1350,7 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
         dom::NodeData::Element(e) => crate::svg::intrinsic_size(e),
         _ => return None,
     };
-    let w = (iw.round() as u32).clamp(1, 1024);
-    let h = (ih.round() as u32).clamp(1, 1024);
+    let (w, h) = svg_bitmap_size(iw, ih);
     let fg = crate::svg::rasterize_svg(&doc, svg_id, w, h, None, None);
 
     // Inline stylesheet → the SVG root's background. We don't run a full cascade here; scan the
