@@ -873,7 +873,14 @@ pub(crate) fn start_session(
             paint();
         }
     }
-    let (entries, module_sources, mod_notes) = build_module_graph(&doc, base);
+    let (entries, mut module_sources, mod_notes) = build_module_graph(&doc, base);
+    let preload_observer = net::NetworkObserver::current();
+    module_sources.preload = Some(std::sync::Arc::new(move |url| {
+        let _scope = preload_observer.enter();
+        let r = net::fetch(url).ok()?;
+        ((200..300).contains(&r.status) && r.body.len() <= MAX_MODULE_BYTES)
+            .then(|| String::from_utf8_lossy(&r.body).into_owned())
+    }));
     notes.extend(mod_notes);
 
     // Note: we previously short-circuited to `(None, …)` when a page had no scripts. That left
