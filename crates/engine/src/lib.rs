@@ -11,7 +11,7 @@ mod font;
 mod frames;
 mod media;
 pub use media::audio::{AudioOutput, OpenAudio};
-pub use media::PictureInPictureFrame;
+pub use media::{PictureInPictureFrame, VideoLayer};
 mod svg;
 mod woff2;
 
@@ -94,6 +94,9 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
+    // Inline SVG pixels and masks depend on the styled tree and device sizes.
+    // A layout can be built for script geometry before its first paint.
+    bitmaps_ready: bool,
     /// Last viewport offset sent to the script worker for these document rects, in CSS px.
     script_scroll_y: f32,
     /// Paths to outermost viewport-fixed boxes in the cached tree.
@@ -249,6 +252,7 @@ pub struct Engine {
     canvas_bg: Option<(dom::NodeId, DecodedImage)>,
     navigation_css: Option<NavigationCss>,
     videos: media::Videos,
+    video_waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     background_media: bool,
     open_audio: Option<OpenAudio>,
     picture_in_picture_enabled: bool,
@@ -5750,6 +5754,10 @@ mod tests {
             80,
         );
         e.enable_background_media();
+        let (wake, ready) = std::sync::mpsc::channel();
+        e.set_video_waker(std::sync::Arc::new(move || {
+            let _ = wake.send(());
+        }));
         e.console_eval("v.play()");
         e.render();
         let start = Instant::now();
@@ -5762,6 +5770,20 @@ mod tests {
         assert!(!e.videos.resized());
         assert!(px_at(&e, 8, 8).1 < 10);
         assert_eq!(px_at(&e, 17, 8), (255, 255, 255));
+
+        // While script or layout blocks the page thread, the decoder can
+        // wake the host and replace just the video pixels on the same page.
+        let mut layer = e.take_video_layer().expect("visible video");
+        let page = e.take_framebuffer().unwrap();
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let next = layer.refresh(&page.pixels).unwrap();
+        let offset = 8 * page.stride as usize + 8 * 4;
+        assert!(page.pixels[offset] > 245);
+        assert!(next[offset + 2] > 245);
+        assert_eq!(&next[offset + 9 * 4..offset + 10 * 4], &[255; 4]);
+        assert!(layer.refresh(&next).is_none());
     }
 
     #[test]
@@ -7204,6 +7226,24 @@ mod tests {
             400,
         );
         assert_eq!(e.console_eval("[first,second].map(n=>{let r=n.getBoundingClientRect();return [r.width,r.height].join()}).join('|')"),"18,18|20,20");
+    }
+
+    #[test]
+    fn inline_svg_reuses_painted_pixels_until_layout_changes() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><svg width="20" height="20"><rect width="20" height="20" fill="red"/></svg><svg style="display:none"></svg>"#,
+            "svg-video-repaint.html",
+            80,
+            80,
+        );
+        assert_eq!(e.svg_bitmaps.len(), 1);
+        let stored = e.svg_bitmaps.values().next().unwrap().rgba.as_ptr();
+        e.render();
+        assert_eq!(e.svg_bitmaps.values().next().unwrap().rgba.as_ptr(), stored);
+        assert_eq!(px_at(&e, 10, 10), (255, 0, 0));
+        e.console_eval("document.querySelector('rect').setAttribute('fill','blue')");
+        e.render();
+        assert_eq!(px_at(&e, 10, 10), (0, 0, 255));
     }
 
     #[test]
@@ -10329,6 +10369,7 @@ mod tests {
             28.0,
             300.0,
             &images,
+            &mut None,
             &no_canvas,
             &no_canvas,
             &no_canvas,
@@ -10395,6 +10436,7 @@ mod tests {
                 0.0,
                 200.0,
                 &imgs,
+                &mut None,
                 &no_canvas,
                 &no_canvas,
                 &no_canvas,
@@ -10479,6 +10521,7 @@ mod tests {
             0.0,
             h as f32,
             &imgs,
+            &mut None,
             &no_canvas,
             &no_canvas,
             &no_canvas,

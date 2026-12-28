@@ -5,15 +5,16 @@ use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 #[derive(Default)]
-struct Exchange {
+pub(super) struct Exchange {
     request: Option<Vec<Source>>,
     ready: Option<PageImages>,
     audio: bool,
+    pub(super) feed: Option<super::layer::Feed>,
 }
 
 pub(super) struct Worker {
     sources: Vec<Source>,
-    exchange: Arc<Mutex<Exchange>>,
+    pub(super) exchange: Arc<Mutex<Exchange>>,
     wake: mpsc::SyncSender<()>,
     starting: bool,
     pub(super) resized: bool,
@@ -62,6 +63,7 @@ impl Worker {
         self.sources = sources;
         self.starting = true;
         let mut slot = self.exchange.lock().unwrap();
+        slot.feed = None;
         slot.request = Some(self.sources.clone());
         slot.ready = None;
         slot.audio = false;
@@ -107,16 +109,18 @@ impl Worker {
 fn run(events: mpsc::Receiver<()>, exchange: Arc<Mutex<Exchange>>, open: Option<audio::OpenAudio>) {
     let mut players = Players::default();
     let mut playing = false;
+    let mut last = Instant::now();
     loop {
         if playing {
             if let Err(mpsc::RecvTimeoutError::Disconnected) =
-                events.recv_timeout(Duration::from_millis(16))
+                events.recv_timeout(Duration::from_millis(8).saturating_sub(last.elapsed()))
             {
                 break;
             }
         } else if events.recv().is_err() {
             break;
         }
+        last = Instant::now();
         let request = exchange.lock().unwrap().request.take();
         let sync = request.is_some();
         if let Some(sources) = request {
@@ -136,7 +140,13 @@ fn run(events: mpsc::Receiver<()>, exchange: Arc<Mutex<Exchange>>, open: Option<
             .values()
             .any(|p| p.last.is_some() && p.live.as_ref().is_some_and(|l| l.audio.active()));
         if changed || sync {
-            slot.ready = Some(players.frames().map(|(id, f)| (id, f.clone())).collect());
+            let frames: PageImages = players.frames().map(|(id, f)| (id, f.clone())).collect();
+            let wake = slot.feed.as_mut().and_then(|feed| feed.update(&frames));
+            slot.ready = Some(frames);
+            drop(slot);
+            if let Some(wake) = wake {
+                wake();
+            }
         }
     }
 }

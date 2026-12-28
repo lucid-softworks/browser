@@ -12,7 +12,7 @@ pub(super) struct Live {
     config: Arc<[u8]>,
     next: usize,
     generation: u64,
-    pending: Vec<Picture>,
+    pending: Vec<(f64, Frame, bool, bool)>,
 }
 
 impl Live {
@@ -97,8 +97,8 @@ impl Live {
         drop(s);
         self.audio.advance(&audio, end)?;
         for sample in &batch {
-            let picture = self.decode(sample)?;
-            self.pending.push((sample.pts, Arc::new(picture)));
+            let (frame, full, hd) = self.decode(sample)?;
+            self.pending.push((sample.pts, frame, full, hd));
             self.next += 1;
         }
         self.pending.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -113,13 +113,15 @@ impl Live {
         if count == 0 {
             return Some(false);
         }
-        let frame = self.pending.drain(..count).next_back()?;
+        // Decode every reference, but convert only the picture that will
+        // actually be displayed after reordering and catching up.
+        let (pts, frame, full, hd) = self.pending.drain(..count).next_back()?;
         frames.clear();
-        frames.push(frame);
+        frames.push((pts, Arc::new(rgb(frame, full, hd)?)));
         Some(true)
     }
 
-    fn decode(&mut self, sample: &Sample) -> Option<DecodedImage> {
+    fn decode(&mut self, sample: &Sample) -> Option<(Frame, bool, bool)> {
         if self.codec.is_none() || self.config != sample.config {
             self.codec = Some(configure(&sample.config, 1, PAGE_PIXELS)?);
             self.config = sample.config.clone();
@@ -156,7 +158,7 @@ impl Live {
         if (frame.width, frame.height) != (info.width, info.height) {
             return None;
         }
-        rgb(frame, info.full_range, info.matrix == 1)
+        Some((frame, info.full_range, info.matrix == 1))
     }
 }
 
@@ -189,7 +191,8 @@ mod tests {
             sync: true,
         };
         let mut live = Live::new(Default::default(), None);
-        let frame = live.decode(&sample).expect("first keyframe");
+        let (frame, full, hd) = live.decode(&sample).expect("first keyframe");
+        let frame = rgb(frame, full, hd).unwrap();
         assert!(frame.rgba[0] > 245);
         Arc::make_mut(&mut sample.data)[5] ^= 1;
         assert!(

@@ -15,6 +15,7 @@ pub(crate) fn paint_box(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -35,6 +36,7 @@ pub(crate) fn paint_box(
         clip_top,
         clip_bottom,
         images,
+        video,
         canvas_bitmaps,
         svg_bitmaps,
         mask_bitmaps,
@@ -349,6 +351,7 @@ pub(crate) fn paint_box_opacity(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -1057,7 +1060,9 @@ pub(crate) fn paint_box_opacity(
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
                         if opacity >= 0.999 {
-                            fb.blit_rgba(target, &img.rgba, img.w, img.h);
+                            if !video.as_mut().is_some_and(|v| v.reserve(fb, *node, target)) {
+                                fb.blit_rgba(target, &img.rgba, img.w, img.h);
+                            }
                         } else {
                             let mut scaled = img.rgba.clone();
                             for px in scaled.as_chunks_mut::<4>().0 {
@@ -1155,6 +1160,7 @@ pub(crate) fn paint_box_opacity(
             clip_top,
             clip_bottom,
             images,
+            video,
             canvas_bitmaps,
             svg_bitmaps,
             mask_bitmaps,
@@ -1305,7 +1311,7 @@ fn save_rounded_corners(fb: &Framebuffer, r: Rect, radius: f32) -> Vec<(usize, [
 }
 
 /// Intersect an optional existing clip rect with `r` (both device px) for nested overflow clipping.
-fn intersect_clip(prev: Option<Rect>, r: Rect) -> Rect {
+pub(crate) fn intersect_clip(prev: Option<Rect>, r: Rect) -> Rect {
     match prev {
         None => r,
         Some(p) => {
