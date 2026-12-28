@@ -4618,6 +4618,52 @@ mod tests {
     }
 
     #[test]
+    fn nested_inline_margins_separate_adjacent_links() {
+        let mut doc = dom::Document::new();
+        let nav = doc.append_element(doc.root(), "div");
+        let wrapper = doc.append_element(nav, "b");
+        set_attr(&mut doc, wrapper, "style", "margin-right:5px");
+        for parent in [wrapper, nav] {
+            let link = doc.append_element(parent, "a");
+            set_attr(&mut doc, link, "style", "margin-left:3px");
+            doc.append_child(link, dom::NodeData::Text("link".into()));
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let words = collect_text_box_list(&tree);
+        let first = words[0].dimensions.content;
+        assert_eq!(words[1].dimensions.content.x - first.x - first.width, 8.);
+    }
+
+    #[test]
+    fn table_keeps_row_heights_and_grows_the_auto_column() {
+        let mut doc = dom::Document::new();
+        let table = doc.append_element(doc.root(), "table");
+        set_attr(&mut doc, table, "style", "width:300px;border-spacing:0");
+        let body = doc.append_element(table, "tbody");
+        let mut cells = Vec::new();
+        for height in [40, 10, 30, 5] {
+            let row = doc.append_element(body, "tr");
+            set_attr(&mut doc, row, "style", &format!("height:{height}px"));
+            if height < 20 {
+                continue;
+            }
+            for width in ["24px", "auto"] {
+                let cell = doc.append_element(row, "td");
+                set_attr(&mut doc, cell, "style", &format!("width:{width};padding:0"));
+                doc.append_child(cell, dom::NodeData::Text("x".into()));
+                cells.push(cell);
+            }
+        }
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 400., 200., &Stub, &HashMap::new(), None);
+        let first = rect_of(&tree, cells[0]);
+        assert_eq!(rect_of(&tree, cells[1]).x - first.x, 24.);
+        assert_eq!(rect_of(&tree, cells[2]).y - first.y, 50.);
+        assert_eq!(rect_of(&tree, table).height, 85.);
+    }
+
+    #[test]
     fn nested_inline_padding_advances_and_wraps_with_its_contents() {
         let mut doc = dom::Document::new();
         let nav = doc.append_element(doc.root(), "div");
