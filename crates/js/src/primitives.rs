@@ -15,6 +15,22 @@ pub(crate) fn arg_str(scope: &mut Ctx, args: &NativeArgs, i: i32) -> String {
     render_value(scope, args.get(i))
 }
 
+/// Whether the realm's page is itself a `file:` document. Read from the rust-side `page_url`
+/// (not the script-writable `__pageURL` global), so page scripts cannot spoof the initiator.
+pub(crate) fn page_is_file(scope: &mut Ctx) -> bool {
+    let state = host_state(scope);
+    let page = state.page_url.borrow();
+    wurl::Url::parse(page.as_str()).is_ok_and(|u| u.scheme() == "file")
+}
+
+/// Whether `target` is a local-scheme URL this realm may not request. Per the Fetch spec's
+/// local-scheme rule, `file:` targets are only reachable from a `file:` initiator; for any other
+/// initiator `origin()` is `None`, which would otherwise treat the request as same-origin and let
+/// a remote page read local files.
+pub(crate) fn local_file_blocked(scope: &mut Ctx, target: &str) -> bool {
+    !page_is_file(scope) && wurl::Url::parse(target).is_ok_and(|u| u.scheme() == "file")
+}
+
 pub(crate) fn arg_node(scope: &mut Ctx, args: &NativeArgs, i: i32) -> Option<dom::NodeId> {
     if i >= args.length() {
         return None;
@@ -1761,18 +1777,17 @@ pub(crate) fn prim_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRetur
     let raw = arg_str(scope, &args, 0);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
-        let global = scope.global_this();
-        let key = "__pageURL";
-        let base = scope
-            .member_get(&global, key)
-            .ok()
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        match base {
-            Some(b) if !b.is_empty() => wurl::resolve(&raw, &b).unwrap_or_else(|| raw.clone()),
-            _ => raw.clone(),
+        let base = host_state(scope).page_url.borrow().clone();
+        if base.is_empty() {
+            raw.clone()
+        } else {
+            wurl::resolve(&raw, &base).unwrap_or_else(|| raw.clone())
         }
     };
+    if local_file_blocked(scope, &resolved) {
+        rv.set_null();
+        return;
+    }
     let body = (host_state(scope).fetcher)(&resolved).map(|(b, _)| b);
     match body {
         Some(s) => {
@@ -1800,18 +1815,17 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
-        let global = scope.global_this();
-        let key = "__pageURL";
-        let base = scope
-            .member_get(&global, key)
-            .ok()
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        match base {
-            Some(b) if !b.is_empty() => wurl::resolve(&raw, &b).unwrap_or_else(|| raw.clone()),
-            _ => raw.clone(),
+        let base = host_state(scope).page_url.borrow().clone();
+        if base.is_empty() {
+            raw.clone()
+        } else {
+            wurl::resolve(&raw, &base).unwrap_or_else(|| raw.clone())
         }
     };
+    if local_file_blocked(scope, &resolved) {
+        rv.set_null();
+        return;
+    }
     let envelope = (host_state(scope).request_fetcher)(&method, &resolved, &body, &headers_json);
     match envelope {
         Some(s) => {
@@ -1841,18 +1855,18 @@ pub(crate) fn prim_start_fetch(scope: &mut Ctx, args: NativeArgs, rv: &mut Nativ
     let headers_json = arg_str(scope, &args, 3);
     // Resolve against the page URL when present (so relative URLs work like other fetches).
     let resolved = {
-        let global = scope.global_this();
-        let key = "__pageURL";
-        let base = scope
-            .member_get(&global, key)
-            .ok()
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        match base {
-            Some(b) if !b.is_empty() => wurl::resolve(&raw, &b).unwrap_or_else(|| raw.clone()),
-            _ => raw.clone(),
+        let base = host_state(scope).page_url.borrow().clone();
+        if base.is_empty() {
+            raw.clone()
+        } else {
+            wurl::resolve(&raw, &base).unwrap_or_else(|| raw.clone())
         }
     };
+
+    if local_file_blocked(scope, &resolved) {
+        rv.set_null();
+        return;
+    }
 
     let state = host_state(scope);
     let id = state.next_fetch_id.fetch_add(1, Ordering::Relaxed);
@@ -1887,16 +1901,11 @@ pub(crate) fn prim_ws_connect(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
     let raw = arg_str(scope, &args, 0);
     // Resolve against the page URL when present (so a relative ws path works), like fetch.
     let resolved = {
-        let global = scope.global_this();
-        let key = "__pageURL";
-        let base = scope
-            .member_get(&global, key)
-            .ok()
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope));
-        match base {
-            Some(b) if !b.is_empty() => wurl::resolve(&raw, &b).unwrap_or_else(|| raw.clone()),
-            _ => raw.clone(),
+        let base = host_state(scope).page_url.borrow().clone();
+        if base.is_empty() {
+            raw.clone()
+        } else {
+            wurl::resolve(&raw, &base).unwrap_or_else(|| raw.clone())
         }
     };
 
@@ -1951,7 +1960,7 @@ pub(crate) fn prim_ws_close(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
 pub(crate) fn set_fn(
     scope: &mut Ctx,
     target: &Value,
-    name: &str,
+    name: &'static str,
     cb: fn(&mut Ctx, NativeArgs, &mut NativeReturn),
 ) {
     let global = scope.global_this();
@@ -1973,9 +1982,15 @@ pub(crate) fn set_fn(
             rv.finish()
         }),
     );
-    scope
-        .member_set(target, name, func)
-        .unwrap_or_else(|_| panic!("native function installation"));
+    if name.starts_with("__") {
+        // Host primitives stay in host-only realm storage, out of the page global's reach.
+        set_host_value(scope, name, func)
+            .unwrap_or_else(|_| panic!("native function installation"));
+    } else {
+        scope
+            .member_set(target, name, func)
+            .unwrap_or_else(|_| panic!("native function installation"));
+    }
 }
 
 /// Install the `__consoleLog` native sink. The native `console` object calls
@@ -1983,7 +1998,7 @@ pub(crate) fn set_fn(
 pub(crate) fn install_console_sink(scope: &mut Ctx, global: &Value) -> Result<(), Value> {
     set_fn(scope, global, "__consoleLog", prim_console_log);
     let console = Value::Obj(scope.new_object());
-    let log = scope.member_get(global, "__consoleLog")?;
+    let log = host_get(scope, "__consoleLog");
     for method in [
         "log",
         "info",
@@ -2496,7 +2511,7 @@ mod lumen_tests {
                 var OriginalArray = Array;
                 var bodyId = document.body.__node;
                 globalThis.Array = function () { throw new Error('replaced Array'); };
-                var children = __children(bodyId);
+                var children = hostTestBridge.__children(bodyId);
                 globalThis.Array = OriginalArray;
                 console.log(OriginalArray.isArray(children), children.length);
             "#
@@ -2514,8 +2529,8 @@ mod lumen_tests {
             vec![r#"
                 var buffer = new ArrayBuffer(4);
                 var view = new Uint8Array(buffer);
-                console.log(__detachArrayBuffer({byteLength: 4}));
-                console.log(__detachArrayBuffer(buffer), buffer.byteLength, view.length);
+                console.log(hostTestBridge.__detachArrayBuffer({byteLength: 4}));
+                console.log(hostTestBridge.__detachArrayBuffer(buffer), buffer.byteLength, view.length);
             "#
             .to_string()],
             "https://example.test/",

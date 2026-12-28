@@ -16,14 +16,20 @@ fn number(n: NodeId) -> Value {
 fn optional(n: Option<NodeId>) -> Value {
     n.map_or(Num(-1.), number)
 }
+fn host_or_global(ctx: &mut Ctx, g: &Value, name: &str) -> Js {
+    if name.starts_with("__") {
+        return Ok(host_get(ctx, name));
+    }
+    ctx.member_get(g, name)
+}
 fn call(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js {
     let g = ctx.global_this();
-    let f = ctx.member_get(&g, name)?;
+    let f = host_or_global(ctx, &g, name)?;
     ctx.invoke(f, g, args)
 }
 fn notify(ctx: &mut Ctx, name: &str, args: &[Value]) -> Js<()> {
     let g = ctx.global_this();
-    let f = ctx.member_get(&g, name)?;
+    let f = host_or_global(ctx, &g, name)?;
     if f.is_callable() {
         ctx.invoke(f, g, args)?;
     }
@@ -184,7 +190,7 @@ fn insert(ctx: &mut Ctx, p: NodeId, n: NodeId, before: Option<NodeId>) -> Js<()>
         "__scriptOnInsert",
     ] {
         let g = ctx.global_this();
-        let f = ctx.member_get(&g, hook)?;
+        let f = host_or_global(ctx, &g, hook)?;
         if !f.is_callable() {
             continue;
         }
@@ -492,7 +498,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             n,
             Rc::new(move |ctx, _, args| helper(ctx, name, args)),
         );
-        wrappers::hidden(ctx, &g, name, f)?;
+        set_host_value(ctx, name, f)?;
     }
     let string = ctx.member_get(&g, "String")?;
     let proto = ctx.member_get(&string, "prototype")?;

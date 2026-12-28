@@ -192,6 +192,10 @@ impl Interfaces {
         name: &str,
         value: Value,
     ) -> Result<(), Value> {
+        if name.starts_with("__") && ctx.values_strict_equal(obj, &self.global) {
+            // Internal host entries never belong on the page global.
+            return set_host_value(ctx, name, value);
+        }
         self.property(ctx, obj, Value::str(name), value, &self.builtin)
     }
 
@@ -608,7 +612,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             },
         ),
     );
-    hidden(ctx, global, "__nodeFor", lookup)?;
+    set_host_value(ctx, "__nodeFor", lookup)?;
     let document = ctx.member_get(global, "document")?;
     let weak = lumen::embed::WeakObject::new(&document).unwrap();
     host_state(ctx)
@@ -638,9 +642,9 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
             Ok(obj.clone())
         }),
     );
-    hidden(ctx, global, "__canonNode", canon)?;
-    let cached = ctx.member_get(global, "__cachedNode")?;
-    hidden(ctx, global, "__nodeById", cached)?;
+    set_host_value(ctx, "__canonNode", canon)?;
+    let cached = host_get(ctx, "__cachedNode");
+    set_host_value(ctx, "__nodeById", cached)?;
     Ok(())
 }
 
@@ -733,7 +737,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                         return Ok(Value::Num(if field == "ow" { width } else { height } as f64));
                     }
                 }
-                let metrics = ctx.member_get(&global, "__elemMetrics")?;
+                let metrics = host_get(ctx, "__elemMetrics");
                 let metrics = ctx.invoke(metrics, Value::Undefined, std::slice::from_ref(&id))?;
                 let value = if metrics.as_obj().is_some() {
                     ctx.member_get(&metrics, field)?
@@ -746,7 +750,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     if value.as_num_opt().unwrap_or(-1.) < 0. {
                         return Ok(Value::Null);
                     }
-                    let wrap = ctx.member_get(&global, "__nodeFor")?;
+                    let wrap = host_get(ctx, "__nodeFor");
                     return ctx.invoke(wrap, Value::Undefined, &[value]);
                 }
                 if matches!(field, "ot" | "ol") {
@@ -754,7 +758,7 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                 }
                 if value.as_num_opt() == Some(0.) && matches!(field, "ow" | "sw" | "oh" | "sh") {
                     for key in ["__documentElementId", "__bodyId"] {
-                        let root = ctx.member_get(&global, key)?;
+                        let root = host_get(ctx, key);
                         if ctx.invoke(root, Value::Undefined, &[])?.as_num_opt() == id.as_num_opt()
                         {
                             let size = ctx.member_get(

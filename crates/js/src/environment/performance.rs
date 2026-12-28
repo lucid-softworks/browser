@@ -121,7 +121,6 @@ fn common(ctx: &mut Ctx, obj: &Value, name: Value, kind: &str, initiator: Value)
     json(ctx, obj, false)
 }
 fn navigation(ctx: &mut Ctx, perf: &Value, origin: f64, href: &str) -> Js<()> {
-    let g = ctx.global_this();
     let https = href.starts_with("https:");
     let ty = match global(ctx, "__navType")? {
         Value::Str(v) if !v.is_empty() => v.to_string(),
@@ -214,9 +213,9 @@ fn navigation(ctx: &mut Ctx, perf: &Value, origin: f64, href: &str) -> Js<()> {
     )?;
     fields(ctx, &entry, ["connectEnd", "requestStart"], offset + 0.2)?;
     fields(ctx, &entry, INTERACTIVE.into_iter().chain(COMPLETE), 0.)?;
-    ctx.member_set(&g, "__navEntry", entry.clone())?;
+    set_host_value(ctx, "__navEntry", entry.clone())?;
     let list = ctx.make_array(vec![entry]);
-    ctx.member_set(&g, "__resourceEntries", list)
+    set_host_value(ctx, "__resourceEntries", list)
 }
 fn finalize(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     let perf = root(ctx, "performance.instance");
@@ -292,7 +291,7 @@ fn operation(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
                 keep.push(entry);
             }
             let list = ctx.make_array(keep);
-            ctx.member_set(&ctx.global_this(), "__resourceEntries", list)?;
+            set_host_value(ctx, "__resourceEntries", list)?;
             Ok(Undefined)
         }
         "toJSON" => {
@@ -451,7 +450,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     ctx.member_set(&perf, "memory", memory)?;
 
     let f = ctx.new_native_fn("__finalizeNavTiming", 1, Rc::new(finalize));
-    ctx.member_set(&g, "__finalizeNavTiming", f)?;
+    set_host_value(ctx, "__finalizeNavTiming", f)?;
     observer::install(ctx, &g)?;
     resource::install(ctx, &g)?;
     scheduling::install(ctx, &g)

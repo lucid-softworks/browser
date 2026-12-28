@@ -37,7 +37,7 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
             system: self.font,
             faces: self.faces,
         }
-        .web_face(family)
+        .family_face(family)
         .unwrap_or(self.font)
         .normal_line_height(px)
     }
@@ -724,19 +724,17 @@ pub(crate) fn collect_mask_targets(
     }
 }
 
-/// Collect (node, box dimensions, BgImage) for every box carrying a `background-image: url(...)`.
-pub(crate) fn collect_bg_targets(
-    b: &layout::LayoutBox,
-    out: &mut Vec<(dom::NodeId, layout::Dimensions, style::BgImage)>,
-) {
+/// Each box paints its layers together, with the first CSS image on top.
+pub(crate) type BackgroundTarget = (dom::NodeId, layout::Dimensions, Vec<style::BgImage>);
+pub(crate) fn collect_bg_targets(b: &layout::LayoutBox, out: &mut Vec<BackgroundTarget>) {
     if let Some(node) = b.node {
         if let Some(bg) = b
             .style
             .extras
             .as_deref()
-            .and_then(|e| e.background_image.clone())
+            .filter(|e| !e.background_images.is_empty())
         {
-            out.push((node, b.dimensions, bg));
+            out.push((node, b.dimensions, bg.background_images.clone()));
         }
     }
     for c in &b.children {
@@ -823,6 +821,48 @@ pub(crate) fn bg_offset(pos: style::BgLen, box_extent: f32, tile: f32) -> f32 {
     }
 }
 
+/// Draw back to front into one straight-alpha bitmap. A failed fetch
+/// leaves the layers above and below it intact.
+pub(crate) fn compose_layers(
+    sources: &HashMap<String, ImageSource>,
+    w: u32,
+    h: u32,
+    border: layout::Edges,
+    layers: &[style::BgImage],
+) -> Option<DecodedImage> {
+    let mut available = layers
+        .iter()
+        .rev()
+        .filter_map(|layer| Some((sources.get(&layer.url)?, layer)));
+    let (source, back) = available.next()?;
+    let mut result = compose_background(source, w, h, border, back);
+    for (source, layer) in available {
+        paint_background_layer(&mut result, source, border, layer);
+    }
+    Some(result)
+}
+
+fn composite_pixel(dst: &mut [u8], src: &[u8], lighten: bool) {
+    if src[3] == 0 {
+        return;
+    }
+    if dst[3] == 0 || (src[3] == 255 && !lighten) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let sa = src[3] as u32;
+    let da = dst[3] as u32;
+    let a = sa * 255 + da * (255 - sa);
+    for i in 0..3 {
+        let s = src[i] as u32;
+        let d = dst[i] as u32;
+        let blend = if lighten { s.max(d) } else { s };
+        let color = s * sa * (255 - da) + blend * sa * da + d * da * (255 - sa);
+        dst[i] = ((color + a / 2) / a) as u8;
+    }
+    dst[3] = ((a + 127) / 255) as u8;
+}
+
 /// Compose a `box_w`×`box_h` RGBA bitmap with `src` placed per `background-size`/`-repeat`/
 /// `-position`. Pixels outside the placed/tiled image stay transparent (so the box's background
 /// color shows through when the painter blits this source-over). Nearest-neighbour sampling.
@@ -833,16 +873,28 @@ pub(crate) fn compose_background(
     border: layout::Edges,
     bg: &style::BgImage,
 ) -> DecodedImage {
+    let w = box_w.clamp(1, 8192);
+    let h = box_h.clamp(1, 8192);
+    let mut image = DecodedImage {
+        rgba: vec![0; w as usize * h as usize * 4],
+        w,
+        h,
+    };
+    paint_background_layer(&mut image, source, border, bg);
+    image
+}
+
+fn paint_background_layer(
+    image: &mut DecodedImage,
+    source: &ImageSource,
+    border: layout::Edges,
+    bg: &style::BgImage,
+) {
+    let (box_w, box_h) = (image.w, image.h);
+    let out = &mut image.rgba;
     let src = &source.bitmap;
-    let box_w = box_w.clamp(1, 8192);
-    let box_h = box_h.clamp(1, 8192);
-    let mut out = vec![0u8; (box_w as usize) * (box_h as usize) * 4];
     if src.w == 0 || src.h == 0 {
-        return DecodedImage {
-            rgba: out,
-            w: box_w,
-            h: box_h,
-        };
+        return;
     }
     // The bitmap covers the border box, but default background-origin
     // resolves size and position against the padding box.
@@ -850,11 +902,7 @@ pub(crate) fn compose_background(
     let height = (box_h as f32 - border.top - border.bottom).round().max(0.) as u32;
     let (tw, th) = bg_tile_size(source, width, height, bg.size.clone());
     if tw < 1.0 || th < 1.0 {
-        return DecodedImage {
-            rgba: out,
-            w: box_w,
-            h: box_h,
-        };
+        return;
     }
     let (off_x, off_y) = (
         border.left + bg_offset(bg.position.0, width as f32, tw),
@@ -885,13 +933,8 @@ pub(crate) fn compose_background(
             let sx = (((tx / tw) * src.w as f32) as u32).min(src.w - 1);
             let si = ((sy * src.w + sx) * 4) as usize;
             let di = ((oy * box_w + ox) * 4) as usize;
-            out[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+            composite_pixel(&mut out[di..di + 4], &src.rgba[si..si + 4], bg.lighten);
         }
-    }
-    DecodedImage {
-        rgba: out,
-        w: box_w,
-        h: box_h,
     }
 }
 
@@ -1250,6 +1293,7 @@ mod background_tests {
         let styles = style::cascade(&doc, &[]);
         let cs = &styles[&node];
         let bg = BgImage {
+            lighten: false,
             url: String::new(),
             size: cs.background_size.clone(),
             repeat: cs.background_repeat,
@@ -1273,6 +1317,7 @@ mod background_tests {
     #[test]
     fn svg_cover_retains_partial_dimensions_ratio_beyond_raster_limits() {
         let bg = BgImage {
+            lighten: false,
             url: String::new(),
             size: BgSize::Cover,
             repeat: BgRepeat::NoRepeat,
@@ -1312,6 +1357,7 @@ mod background_tests {
         </svg>"#;
         let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
         let bg = BgImage {
+            lighten: false,
             url: String::new(),
             size: BgSize::Cover,
             repeat: BgRepeat::NoRepeat,

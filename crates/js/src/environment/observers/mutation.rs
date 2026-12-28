@@ -231,9 +231,9 @@ fn schedule(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
     }
     Ok(Undefined)
 }
-pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
+pub(super) fn install(ctx: &mut Ctx, _g: &Value) -> Js<()> {
     let f = ctx.new_native_fn("__deliverMutations", 0, Rc::new(deliver));
-    hidden(ctx, g, "__deliverMutations", f)?;
+    set_host_value(ctx, "__deliverMutations", f)?;
     let f = ctx.new_native_fn("__scheduleMODelivery", 0, Rc::new(schedule));
-    hidden(ctx, g, "__scheduleMODelivery", f)
+    set_host_value(ctx, "__scheduleMODelivery", f)
 }

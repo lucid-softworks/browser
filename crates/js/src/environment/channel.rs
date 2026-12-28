@@ -50,6 +50,14 @@ fn worker(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
     let base = ctx.member_get(&location, "href")?;
     let href = resolve(ctx, url, &base)
         .map_err(|_| exception(ctx, "SyntaxError", "Failed to resolve worker script URL."))?;
+    let name = match arg(args, 1) {
+        Null | Undefined => Value::str(""),
+        options if options.as_obj().is_some() => match ctx.member_get(options, "name")? {
+            Undefined => Value::str(""),
+            value => Value::str(ctx.coerce_string(&value)?),
+        },
+        _ => return Err(ctx.make_error("TypeError", "Worker options must be a dictionary")),
+    };
     events::handlers::target(ctx, obj)?;
     for key in ["onmessage", "onmessageerror", "onerror"] {
         ctx.member_set(obj, key, Null)?;
@@ -64,7 +72,7 @@ fn worker(ctx: &mut Ctx, obj: &Value, args: &[Value]) -> Js {
     let ok = call(
         ctx,
         "__workerCreate",
-        &[Num(id), Value::str(href.clone()), source],
+        &[Num(id), Value::str(href.clone()), source, name],
     )?;
     if !ok.boolean_value(ctx) {
         let task = ctx.new_native_fn(
@@ -160,7 +168,10 @@ fn operation(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             let data = clone::message(ctx, arg(args, 0).clone())?;
             let ports = ports(ctx, arg(args, 1))?;
             let task = ctx.new_native_fn("", 2, Rc::new(receive));
-            schedule(ctx, task, &[other, data, ports])?;
+            // Posted messages are browser tasks, independent of a page's
+            // setTimeout override or clearTimeout calls.
+            let callback = bind(ctx, task, &[other, data, ports])?;
+            timers::queue_message(ctx, callback)?;
             Ok(Undefined)
         }
     }
@@ -198,15 +209,9 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     broadcast::install(ctx)?;
     let g = ctx.global_this();
     let api = wrappers::Interfaces::new(ctx)?;
-    for (name, parent) in [
-        ("WorkerGlobalScope", Some("EventTarget")),
-        ("DedicatedWorkerGlobalScope", Some("WorkerGlobalScope")),
-        ("WorkerNavigator", None),
-        ("WorkerLocation", None),
-        ("MessagePort", Some("EventTarget")),
-    ] {
-        api.install(ctx, name, parent, false)?;
-    }
+    // Worker-only interfaces are installed in the worker realm. Exposing
+    // them on Window makes loaders treat the document URL as a worker script.
+    api.install(ctx, "MessagePort", Some("EventTarget"), false)?;
     let registry = ctx.new_object_with_proto(&Null);
     ctx.member_set(&registry, "next", Num(0.))?;
     ctx.set_realm_value_for_host(&g, "worker.instances", registry);
@@ -216,7 +221,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let p = ctx.member_get(&ctor, "prototype")?;
     methods(ctx, &p, &[("postMessage", 2), ("terminate", 0)], control)?;
     let f = ctx.new_native_fn("__workerDeliver", 2, Rc::new(deliver));
-    hidden(ctx, &g, "__workerDeliver", f)?;
+    set_host_value(ctx, "__workerDeliver", f)?;
     let ctor = global(ctx, "MessagePort")?;
     let p = ctx.member_get(&ctor, "prototype")?;
     methods(

@@ -54,7 +54,9 @@ fn connected(ctx: &mut Ctx, node: &Value) -> bool {
 }
 
 fn element(ctx: &mut Ctx, handle: usize) -> Result<Value, WebDriverShadowError> {
-    let handles = global(ctx, "__wd_elements").map_err(|_| NoSuchElement)?;
+    let handles = ctx
+        .member_get(&ctx.global_this(), "__wd_elements")
+        .map_err(|_| NoSuchElement)?;
     let node = ctx
         .member_get(&handles, &handle.to_string())
         .map_err(|_| NoSuchElement)?;
@@ -99,7 +101,9 @@ pub(super) fn resolve(
         }
         WebDriverShadow::ContextArgument { handle, frame } => {
             let error = if frame { NoSuchFrame } else { NoSuchWindow };
-            let handles = global(ctx, "__wd_elements").map_err(|_| NoSuchWindow)?;
+            let handles = ctx
+                .member_get(&ctx.global_this(), "__wd_elements")
+                .map_err(|_| NoSuchWindow)?;
             let value = ctx
                 .member_get(&handles, &handle.to_string())
                 .map_err(|_| NoSuchWindow)?;
@@ -141,7 +145,9 @@ pub(super) fn resolve(
 fn register(ctx: &mut Ctx, element: Value) -> Result<u64, WebDriverShadowError> {
     // Share the realm's existing element table with script results and
     // document searches, including their object-identity semantics.
-    let handles = global(ctx, "__wd_elements").map_err(|_| NoSuchElement)?;
+    let handles = ctx
+        .member_get(&ctx.global_this(), "__wd_elements")
+        .map_err(|_| NoSuchElement)?;
     let len = ctx
         .member_get(&handles, "length")
         .map_err(|_| NoSuchElement)?
@@ -238,7 +244,11 @@ fn encode(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
 
 fn prepare(ctx: &mut Ctx) -> Result<(), Value> {
     let window = ctx.global_this();
-    if global(ctx, "__wd_elements")?.as_obj().is_none() {
+    if ctx
+        .member_get(&ctx.global_this(), "__wd_elements")?
+        .as_obj()
+        .is_none()
+    {
         let handles = ctx.make_array(Vec::new());
         wrappers::hidden(ctx, &window, "__wd_elements", handles)?;
     }

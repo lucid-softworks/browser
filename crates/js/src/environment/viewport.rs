@@ -382,7 +382,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let f = ctx.new_native_fn("matchMedia", 1, Rc::new(match_media));
     ctx.member_set(g, "matchMedia", f)?;
     let f = ctx.new_native_fn("__mediaChanged", 0, Rc::new(changed));
-    hidden(ctx, g, "__mediaChanged", f)?;
+    set_host_value(ctx, "__mediaChanged", f)?;
     let f = ctx.new_native_fn("__viewportChanged", 3, Rc::new(resize));
-    hidden(ctx, g, "__viewportChanged", f)
+    set_host_value(ctx, "__viewportChanged", f)
 }

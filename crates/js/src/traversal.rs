@@ -46,7 +46,7 @@ fn wrap(ctx: &mut Ctx, id: NodeId) -> Js {
     {
         return Ok(obj);
     }
-    let f = ctx.member_get(&ctx.global_this(), "__nodeFor")?;
+    let f = host_get(ctx, "__nodeFor");
     ctx.invoke(f, Undefined, &[Num(id.0 as f64)])
 }
 fn unsigned(ctx: &mut Ctx, v: Value) -> Js<u32> {

@@ -324,6 +324,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         vertical_align: cs.vertical_align,
         white_space: cs.white_space,
         word_break: cs.word_break,
+        emergency_wrap: cs
+            .extra_properties
+            .get("overflow-wrap")
+            .is_some_and(|value| matches!(value.as_str(), "break-word" | "anywhere"))
+            || cs
+                .extra_properties
+                .get("word-break")
+                .is_some_and(|value| value == "break-word"),
         opacity: cs.opacity,
         visible: cs.visibility == style::Visibility::Visible,
         pointer_events_none: cs
@@ -371,12 +379,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 border_radius_pct: cs.border_radius_pct,
                 mask_image: cs.mask_image.clone(),
                 mask_gradient: cs.mask_gradient.clone(),
-                background_image: cs.background_image_url.as_ref().map(|url| style::BgImage {
-                    url: url.clone(),
-                    size: cs.background_size.clone(),
-                    repeat: cs.background_repeat,
-                    position: cs.background_position,
-                }),
+                background_images: cs.background_images(),
             }))
         } else {
             None
@@ -985,7 +988,7 @@ pub(crate) fn build_pseudo_box(
 /// Resolve character lengths after font selection, including controls that
 /// return before the ordinary element box is built.
 fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dyn TextMeasurer) {
-    if cs.width_ch.is_some() || cs.margin_ch != [0.; 4] {
+    if cs.width_ch.is_some() || cs.max_width_ch.is_some() || cs.margin_ch != [0.; 4] {
         let advance =
             measurer.text_width("0", cs.font_size, cs.font_weight, cs.font_family.as_deref());
         let ch = if advance > 0. {
@@ -994,6 +997,7 @@ fn apply_ch_lengths(bx: &mut LayoutBox, cs: &style::ComputedStyle, measurer: &dy
             cs.font_size * 0.5
         };
         bx.measured_ch_width = cs.width_ch.map(|n| n * ch);
+        bx.measured_ch_max_width = cs.max_width_ch.map(|n| n * ch);
         let [t, r, b, l] = cs.margin_ch;
         bx.dimensions.margin.top += t * ch;
         bx.dimensions.margin.right += r * ch;
@@ -1025,6 +1029,22 @@ pub(crate) fn build_box(
             if ws.preserves_spaces() {
                 push_pre_text(doc, id, text, styles, out);
                 return;
+            }
+            // Do not turn indentation into a line box. Keep just the
+            // pending separator when whitespace follows an atomic inline.
+            if !text.is_empty() && text.as_bytes().iter().all(u8::is_ascii_whitespace) {
+                if let Some(prev) = out.last_mut().filter(|b| {
+                    matches!(b.content, BoxContent::Image(_) | BoxContent::Widget(_))
+                        || matches!(
+                            display_of(b, styles),
+                            style::Display::InlineBlock
+                                | style::Display::InlineFlex
+                                | style::Display::InlineGrid
+                        )
+                }) {
+                    prev.trailing_space = true;
+                    return;
+                }
             }
             let collapsed = collapse_whitespace(text);
             if collapsed.is_empty() {

@@ -340,7 +340,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         ("__deliverObservations", 1, deliver),
     ] {
         let f = ctx.new_native_fn(name, n, Rc::new(f));
-        hidden(ctx, g, name, f)?;
+        set_host_value(ctx, name, f)?;
     }
     Ok(())
 }
