@@ -142,7 +142,7 @@ mod tests {
             cid::multihash::Multihash::from_bytes(&name.to_bytes()).unwrap(),
         );
         let read = |address: &str| {
-            get(address, Some(dir.path()), id, "/", None).map(|f| (f.root, f.bytes))
+            get(false, address, Some(dir.path()), id, "/", None).map(|f| (f.root, f.bytes))
         };
         let peer = |seq| {
             let value = Record::new(

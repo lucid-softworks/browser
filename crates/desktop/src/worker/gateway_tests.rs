@@ -163,12 +163,16 @@ fn native_site_reloads_offline_and_fails_closed_on_corruption() {
         let cache = dir.join("ipfs-v1");
         std::fs::create_dir(&cache).unwrap();
         std::fs::write(
-            cache.join("07.block"),
+            cache.join("bafybeiahx4tp5ntoyazy2brcr6obl7nayaibjz5oyvioduizxp2z4c42zy.block"),
             include_bytes!("../../tests/fixtures/ipfs/directory.dag-pb"),
         )
         .unwrap();
-        std::fs::write(cache.join("3d.block"),r#"<!doctype html><title>Field notes</title><h1>Coastal walks</h1><script src="site.js"></script>"#).unwrap();
-        std::fs::write(cache.join("3f.block"), r#"document.title="Verified site";"#).unwrap();
+        std::fs::write(cache.join("bafkreih52rdy2yl72u7bsrc4tffgseyjmy6dtnczyygbthllqeksyhm5ea.block"),r#"<!doctype html><title>Field notes</title><h1>Coastal walks</h1><script src="site.js"></script>"#).unwrap();
+        std::fs::write(
+            cache.join("bafkreif7pf4ioj5n7xp5bipka67eashdty2a2xxokk4aeoaeai3pfdpqki.block"),
+            r#"document.title="Verified site";"#,
+        )
+        .unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -200,7 +204,11 @@ fn native_site_reloads_offline_and_fails_closed_on_corruption() {
     tab.handle(Command::Reload);
     assert_eq!(tab.snapshot.title, "Verified site");
     let cache = std::path::PathBuf::from(std::env::var_os("NATIVE_IPFS_WORKER_TEST").unwrap());
-    std::fs::write(cache.join("3d.block"), b"<title>Not verified</title>").unwrap();
+    std::fs::write(
+        cache.join("bafkreih52rdy2yl72u7bsrc4tffgseyjmy6dtnczyygbthllqeksyhm5ea.block"),
+        b"<title>Not verified</title>",
+    )
+    .unwrap();
     tab.handle(Command::Reload);
     assert!(!tab.snapshot.verified_ipfs);
     assert!(tab.snapshot.error.is_some());

@@ -1,4 +1,4 @@
-//! Read-only Bitswap 1.2. One pinned peer, no discovery, listener or block serving.
+//! Read-only Bitswap 1.2. One authenticated connection per request.
 //! Wire format: https://specs.ipfs.tech/bitswap-protocol/
 use crate::{Error, Result, MAX_BLOCK};
 use cid::Cid;
@@ -74,11 +74,11 @@ async fn send(stream: &mut Stream, message: impl Message) -> Result<()> {
     stream.flush().await.map_err(|_| Error::Peer)
 }
 
-async fn receive<M: Message + Default>(stream: &mut Stream) -> Result<M> {
+async fn receive<M: Message + Default>(stream: &mut Stream, limit: usize) -> Result<M> {
     let len = aio::read_usize(&mut *stream)
         .await
         .map_err(|_| Error::Peer)?;
-    if len > MAX_MESSAGE {
+    if len > limit {
         return Err(Error::Limit);
     }
     let mut buf = vec![0; len];
@@ -130,9 +130,9 @@ pub(super) async fn exchange<M: Message + Default>(
             if sender != peer {
                 return Err(Error::Peer);
             }
-            receive(&mut stream).await
+            receive(&mut stream, MAX_MESSAGE).await
         } else {
-            receive(&mut outgoing).await
+            receive(&mut outgoing, 64 * 1024).await
         }
     };
     let drive = async move {
@@ -169,7 +169,7 @@ pub(super) async fn fetch(address: &str, cid: &Cid) -> Result<Vec<u8>> {
         return Err(Error::Limit);
     }
     let expected = [cid.version() as u8, cid.codec() as u8, 0x12, 32];
-    if block.prefix != expected {
+    if block.prefix != expected || !crate::verified(cid, &block.data) {
         return Err(Error::Integrity);
     }
     Ok(block.data)
@@ -184,7 +184,7 @@ pub(crate) mod tests {
         time::{Duration, Instant},
     };
 
-    fn cid(data: &[u8]) -> Cid {
+    pub(crate) fn cid(data: &[u8]) -> Cid {
         Cid::new_v1(
             crate::RAW,
             cid::multihash::Multihash::wrap(0x12, &Sha256::digest(data)).unwrap(),
@@ -228,7 +228,7 @@ pub(crate) mod tests {
                 let mut tx = Some(tx);
                 tokio::spawn(async move {
                     let (remote, mut stream) = incoming.next().await.unwrap();
-                    let req = receive(&mut stream).await.unwrap();
+                    let req = receive(&mut stream, MAX_MESSAGE).await.unwrap();
                     let mut reply = if protocol == PROTOCOL {
                         control.open_stream(remote, PROTOCOL).await.unwrap()
                     } else {
@@ -264,6 +264,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let read = |peer: &str| {
             get(
+                false,
                 peer,
                 Some(dir.path()),
                 root,

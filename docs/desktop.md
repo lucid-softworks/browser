@@ -168,10 +168,16 @@ BROWSER_IPFS_PEER=/ip4/127.0.0.1/tcp/4001/p2p/PEER_ID cargo run --locked -p brow
 
 The peer sees your network address and the names and block identifiers you request.
 Browser uses a fresh identity for each connection, opens no listener, serves no
-blocks and follows no peer referrals. There is no automatic gateway fallback.
+blocks and contacts only the configured peer by default. There is no automatic gateway fallback.
 Unset `BROWSER_IPFS_PEER` to return to configured gateways. Bare ENS names still
 use their separately configured gateway.
 
+- Set `BROWSER_IPFS_DISCOVERY=1` to allow one-hop provider discovery. If the
+  configured peer cannot supply a block, Browser asks it for providers over
+  Kademlia and tries up to four public TCP addresses on ports 1024 and above.
+  These peers can see your IP address and requested block IDs. Browser may
+  reuse a provider for subsequent blocks of that file. IPNS lookups still go
+  only to the configured peer. Offline mode always disables discovery.
 - **Verified IPFS** means Browser checked the document’s blocks against the requested
   CID. It does not authenticate the author or verify external HTTP(S) resources.
   Browser supports SHA-256 raw blocks and UnixFS files and directories, including
@@ -186,8 +192,8 @@ use their separately configured gateway.
 - Set `BROWSER_IPFS_PEER=offline` to use cached blocks and unexpired signed records
   without contacting a peer. This affects IPFS and IPNS only. External URLs can
   still use the network. Browser rechecks cached data on every read. The cache
-  under `NET_CACHE_DIR` has 64 replaceable block slots (128 MiB maximum) and up to
-  256 signed records. Sites can be evicted, including when two blocks share a slot.
+  under `NET_CACHE_DIR` holds up to 1,024 blocks (128 MiB total) and 256 signed
+  records. Browser evicts the oldest stored blocks first when space runs out.
   Set `NET_CACHE_DIR=off` to disable disk caching.
 
 ## Headless inspection

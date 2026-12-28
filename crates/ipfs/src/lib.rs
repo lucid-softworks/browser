@@ -1,6 +1,7 @@
 //! Verified, read-only retrieval of immutable IPFS content from an explicit peer.
 mod bitswap;
 mod ipns;
+mod routing;
 
 use cid::Cid;
 use rust_unixfs::{
@@ -41,15 +42,48 @@ pub struct File {
 struct Reader<'a> {
     peer: &'a str,
     cache: Option<&'a Path>,
+    discovery: bool,
+    provider: Option<String>,
     left: usize,
     deadline: Instant,
 }
 
-// Fixed slots bound disk usage to 128 MiB without scanning a shared cache or
-// maintaining an eviction index. Collisions are misses, never trusted hits.
 fn slot(dir: &Path, cid: &Cid) -> PathBuf {
-    dir.join("ipfs-v1")
-        .join(format!("{:02x}.block", cid.hash().digest()[0] % 64))
+    dir.join("ipfs-v1").join(format!("{cid}.block"))
+}
+
+// Serialize eviction and atomic replacement across concurrent resource loads.
+fn cache_block(path: &Path, data: &[u8], budget: u64) -> std::io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut entries = Vec::new();
+    let mut size = data.len() as u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let other = entry.path();
+        if other == path
+            || other.extension().is_none_or(|ext| ext != "block")
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        entries.push((meta.modified()?, other, meta.len()));
+        size = size.saturating_add(meta.len());
+    }
+    entries.sort_unstable();
+    let mut count = entries.len();
+    for (_, old, len) in entries {
+        if count < 1024 && size <= budget {
+            break;
+        }
+        std::fs::remove_file(old)?;
+        size -= len;
+        count -= 1;
+    }
+    store(path, data)
 }
 
 fn store(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -92,12 +126,13 @@ impl Reader<'_> {
         if self.peer == "offline" {
             return Err(Error::Missing);
         }
-        let data = bitswap::fetch(self.peer, cid).await?;
-        if !verified(cid, &data) {
-            return Err(Error::Integrity);
-        }
+        let data = if self.discovery {
+            routing::fetch(self.peer, &mut self.provider, cid).await?
+        } else {
+            bitswap::fetch(self.peer, cid).await?
+        };
         if let Some(path) = path {
-            let _ = store(&path, &data);
+            let _ = cache_block(&path, &data, 128 * 1024 * 1024);
         }
         Ok(data)
     }
@@ -185,6 +220,7 @@ impl Reader<'_> {
 
 /// Fetch a complete resource before exposing any bytes to the renderer.
 pub fn get(
+    discovery: bool,
     peer: &str,
     cache: Option<&Path>,
     root: Cid,
@@ -196,6 +232,8 @@ pub fn get(
     let mut reader = Reader {
         peer,
         cache,
+        discovery,
+        provider: None,
         left: MAX_BLOCKS,
         deadline,
     };
@@ -216,6 +254,29 @@ mod tests {
     use rust_unixfs::file::adder::{Chunker, FileAdder};
 
     #[test]
+    fn colliding_digest_prefixes_coexist_until_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = [None; 64];
+        for n in 0..=64u8 {
+            let data = [n];
+            let id = bitswap::tests::cid(&data);
+            let path = slot(dir.path(), &id);
+            let prefix = usize::from(id.hash().digest()[0] % 64);
+            if let Some(previous) = first[prefix] {
+                let old = slot(dir.path(), &previous);
+                cache_block(&old, &[0], 2).unwrap();
+                cache_block(&path, &data, 2).unwrap();
+                assert!(old.exists() && path.exists());
+                cache_block(&path, &data, 1).unwrap();
+                assert!(!old.exists() && path.exists());
+                return;
+            }
+            first[prefix] = Some(id);
+        }
+        unreachable!()
+    }
+
+    #[test]
     fn multi_block_file_requires_every_verified_leaf() {
         let dir = tempfile::tempdir().unwrap();
         let mut adder = FileAdder::builder().with_chunker(Chunker::Size(16)).build();
@@ -234,7 +295,7 @@ mod tests {
             store(&slot(dir.path(), id), data).unwrap();
         }
         let read =
-            |deadline| get("offline", Some(dir.path()), root, "/", deadline).map(|f| f.bytes);
+            |deadline| get(true, "offline", Some(dir.path()), root, "/", deadline).map(|f| f.bytes);
         assert_eq!(read(None).unwrap(), content);
         assert_eq!(read(Some(Instant::now())), Err(Error::Timeout));
         std::fs::remove_file(slot(dir.path(), &blocks[1].0)).unwrap();

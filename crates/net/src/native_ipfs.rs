@@ -72,6 +72,7 @@ pub(super) fn fetch(
     let root = url.hostname().parse().map_err(|_| failure())?;
     let path = url.path_str();
     let file = browser_ipfs::get(
+        std::env::var("BROWSER_IPFS_DISCOVERY").as_deref() == Ok("1"),
         peer().ok_or_else(failure)?,
         cache_dir().as_deref(),
         root,
