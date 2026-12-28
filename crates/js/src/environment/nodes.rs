@@ -148,9 +148,9 @@ fn method(ctx: &mut Ctx, obj: Value, op: &'static str, args: &[Value]) -> Js {
 }
 fn navigation(ctx: &mut Ctx, proto: &Value, element: bool) {
     let names = if element {
-        "children firstElementChild lastElementChild childElementCount nextElementSibling previousElementSibling"
+        "tagName children firstElementChild lastElementChild childElementCount nextElementSibling previousElementSibling"
     } else {
-        "firstChild lastChild nextSibling previousSibling parentNode childNodes"
+        "firstChild lastChild nextSibling previousSibling parentNode parentElement childNodes"
     };
     for key in names.split_whitespace() {
         let get = ctx.new_native_fn(

@@ -403,6 +403,8 @@ pub struct ComputedStyle {
     /// Whether this element participates in block flow (`display: block`) vs inline.
     /// Derived from [`display`](Self::display); kept for existing readers.
     pub display_block: bool,
+    /// Hypothetical outer display for absolute positioning, before blockification.
+    pub static_position_block: bool,
     /// The full display mode. Drives layout dispatch.
     pub display: Display,
     /// Canonical display spelling when the formatting context alone loses information.
@@ -859,7 +861,7 @@ pub enum BgLen {
 }
 
 /// `background-size`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum BgSize {
     /// Natural image size (`auto` / unset).
     #[default]
@@ -870,6 +872,25 @@ pub enum BgSize {
     Contain,
     /// Explicit per-axis size (px / percentage / `auto`).
     Exact(BgLen, BgLen),
+    /// Comparisons involving percentages need the final positioning area.
+    Calculated(std::sync::Arc<CalculatedBgSize>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalculatedBgSize {
+    pub(crate) metrics: crate::math::Metrics,
+    pub(crate) axes: [String; 2],
+}
+
+impl CalculatedBgSize {
+    pub fn resolve(&self, width: f32, height: f32) -> (Option<f32>, Option<f32>) {
+        let axis = |token: &str, basis| match token {
+            "auto" => None,
+            "0" => Some(0.),
+            _ => self.metrics.length(token, Some(basis)).map(|v| v.max(0.)),
+        };
+        (axis(&self.axes[0], width), axis(&self.axes[1], height))
+    }
 }
 
 /// `background-repeat`.
@@ -922,6 +943,37 @@ pub enum TextTransform {
     Uppercase,
     Lowercase,
     Capitalize,
+    MathAuto,
+}
+
+/// CSS math-auto substitutes just a single character, never part of a
+/// multi-letter identifier. The Greek capital theta symbol occupies the
+/// gap at U+03A2, and italic h lives in Letterlike Symbols.
+pub fn math_auto(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    char::from_u32(match c {
+        'h' => 0x210e,
+        'A'..='Z' => 0x1d434 + (c as u32 - 'A' as u32),
+        'a'..='z' => 0x1d44e + (c as u32 - 'a' as u32),
+        'ı' => 0x1d6a4,
+        'ȷ' => 0x1d6a5,
+        'Α'..='Ρ' | 'Σ'..='Ω' => 0x1d6e2 + (c as u32 - 0x391),
+        'ϴ' => 0x1d6f3,
+        '∇' => 0x1d6fb,
+        'α'..='ω' => 0x1d6fc + (c as u32 - 0x3b1),
+        '∂' => 0x1d715,
+        'ϵ' => 0x1d716,
+        'ϑ' => 0x1d717,
+        'ϰ' => 0x1d718,
+        'ϕ' => 0x1d719,
+        'ϱ' => 0x1d71a,
+        'ϖ' => 0x1d71b,
+        _ => return None,
+    })
 }
 
 /// CSS `white-space` processing mode. Inherits. Controls whitespace collapsing and whether the

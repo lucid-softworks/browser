@@ -1,17 +1,25 @@
-//! CSS Color interpolation in HSL. Preserve missing channels until the colors
+//! CSS Color interpolation in HSL and OKLCH. Preserve missing channels until the colors
 //! are paired, and postpone conversion to paint bytes until after mixing.
 use crate::*;
 
 type Rgb = (u8, u8, u8);
 #[derive(Clone, Copy)]
-struct Hsl {
+struct Polar {
+    space: Space,
     h: Option<f32>,
-    s: Option<f32>,
+    // Saturation in HSL, chroma in OKLCH.
+    c: Option<f32>,
     l: Option<f32>,
     a: Option<f32>,
 }
 
-impl Hsl {
+#[derive(Clone, Copy, PartialEq)]
+enum Space {
+    Hsl,
+    Oklch,
+}
+
+impl Polar {
     fn from_rgb(c: Rgba) -> Self {
         Self::from_srgb(
             [c.r, c.g, c.b].map(|v| v as f32 / 255.),
@@ -44,16 +52,68 @@ impl Hsl {
             h = h.map(|h| (h + 180.).rem_euclid(360.));
         }
         Self {
+            space: Space::Hsl,
             h,
-            s: Some(s),
+            c: Some(s),
             l: Some(l),
             a: alpha,
         }
     }
+    fn in_space(self, space: Space) -> Self {
+        if self.space == space {
+            return self;
+        }
+        if space == Space::Hsl {
+            let mut hsl = Self::from_srgb(self.rgb(), self.a);
+            if self.h.is_none() {
+                hsl.h = None;
+            }
+            if self.c.is_none() {
+                hsl.c = None;
+            }
+            if self.l.is_none() {
+                hsl.l = None;
+            }
+            return hsl;
+        }
+        // Extended sRGB → linear RGB → OKLab. Retain floating-point
+        // channels until the final paint conversion, including gamut excess.
+        let [r, g, b] = self.rgb().map(|x| {
+            if x.abs() <= 0.04045 {
+                x / 12.92
+            } else {
+                x.signum() * ((x.abs() + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+        let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+        let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+        let light = 0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s;
+        let a = 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s;
+        let b = 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s;
+        let chroma = a.hypot(b);
+        Self {
+            space,
+            h: (chroma > 0.000_004).then(|| b.atan2(a).to_degrees().rem_euclid(360.)),
+            c: self.c.map(|_| chroma),
+            l: self.l.map(|_| light),
+            a: self.a,
+        }
+    }
     fn rgb(self) -> [f32; 3] {
+        if self.space == Space::Oklch {
+            let angle = self.h.unwrap_or_default().to_radians();
+            let chroma = self.c.unwrap_or_default();
+            return oklab_to_linear(
+                self.l.unwrap_or_default(),
+                chroma * angle.cos(),
+                chroma * angle.sin(),
+            )
+            .map(srgb_transfer);
+        }
         hsl_to_srgb(
             self.h.unwrap_or_default(),
-            self.s.unwrap_or_default(),
+            self.c.unwrap_or_default(),
             self.l.unwrap_or_default(),
         )
     }
@@ -72,7 +132,16 @@ impl Hsl {
             Some(1.) => String::new(),
             Some(a) => format!(" / {}", num(a)),
         };
-        if self.h.is_none() || self.s.is_none() || self.l.is_none() || self.a.is_none() {
+        if self.space == Space::Oklch {
+            let channel = |n: Option<f32>| n.map_or_else(|| "none".into(), num);
+            return format!(
+                "oklch({} {} {}{alpha})",
+                channel(self.l),
+                channel(self.c),
+                channel(self.h)
+            );
+        }
+        if self.h.is_none() || self.c.is_none() || self.l.is_none() || self.a.is_none() {
             // Express the fraction as percentage points with enough guard
             // digits to round-trip even very large out-of-gamut saturations.
             let percent = |v: Option<f32>| {
@@ -85,7 +154,7 @@ impl Hsl {
                 )
             };
             let h = self.h.map_or_else(|| "none".into(), num);
-            return format!("hsl({h} {} {}{alpha})", percent(self.s), percent(self.l));
+            return format!("hsl({h} {} {}{alpha})", percent(self.c), percent(self.l));
         }
         if computed {
             let [r, g, b] = self.rgb().map(num);
@@ -105,7 +174,7 @@ fn component(value: &str, parser: impl FnOnce(&str) -> Option<f32>) -> Option<Op
     }
 }
 
-fn parse_hsl(body: &str) -> Option<Hsl> {
+fn parse_hsl(body: &str) -> Option<Polar> {
     let normalized = body.replace(',', " ").replace('/', " / ");
     let parts: Vec<_> = normalized.split_ascii_whitespace().collect();
     let [h, s, l, rest @ ..] = parts.as_slice() else {
@@ -123,9 +192,10 @@ fn parse_hsl(body: &str) -> Option<Hsl> {
             Some((v.strip_suffix('%').unwrap_or(v).parse::<f32>().ok()? / 100.).clamp(0., 1.))
         })
     };
-    Some(Hsl {
+    Some(Polar {
+        space: Space::Hsl,
         h: component(h, parse_number)?.map(|h| h.rem_euclid(360.)),
-        s: if body.contains("none") {
+        c: if body.contains("none") {
             component(s, |v| {
                 Some(v.strip_suffix('%').unwrap_or(v).parse::<f32>().ok()? / 100.)
             })?
@@ -137,8 +207,35 @@ fn parse_hsl(body: &str) -> Option<Hsl> {
     })
 }
 
+fn parse_oklch(body: &str) -> Option<Polar> {
+    let normalized = body.replace('/', " / ");
+    let parts: Vec<_> = normalized.split_ascii_whitespace().collect();
+    let [l, c, h, rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let a = match rest {
+        [] => Some(1.),
+        ["/", v] => component(v, parse_percent_or_unit)?.map(|n| n.clamp(0., 1.)),
+        _ => return None,
+    };
+    let c = component(c, |s| {
+        parse_percent(s)
+            .map(|v| v * 0.004)
+            .or_else(|| s.parse().ok())
+    })?
+    .map(|v| v.max(0.));
+    let h = component(h, parse_angle_deg)?.map(|v| v.rem_euclid(360.));
+    Some(Polar {
+        space: Space::Oklch,
+        l: component(l, parse_percent_or_unit)?.map(|v| v.clamp(0., 1.)),
+        c,
+        h: if c == Some(0.) { None } else { h },
+        a,
+    })
+}
+
 struct Stop {
-    color: Hsl,
+    color: Polar,
     text: String,
     weight: Option<f32>,
     calculation: Option<String>,
@@ -146,7 +243,7 @@ struct Stop {
 
 // Conversion precedes interpolation. Fill absent channels with zero only
 // for the conversion itself, then restore missing analogous channels.
-fn wide_stop(value: &str) -> Option<(Hsl, String)> {
+fn wide_stop(value: &str) -> Option<(Polar, String)> {
     let (space, body) = value.strip_suffix(')')?.split_once('(')?;
     let parts = body.split_ascii_whitespace().collect::<Vec<_>>();
     match parts.as_slice() {
@@ -203,12 +300,12 @@ fn wide_stop(value: &str) -> Option<(Hsl, String)> {
                     0.071_955_39 * x - 0.228_976_76 * y + 1.405_386 * z,
                 ]
             };
-            let mut c = Hsl::from_srgb(color.map(srgb_transfer), Some(1.));
+            let mut c = Polar::from_srgb(color.map(srgb_transfer), Some(1.));
             if missing_l {
                 c.l = None;
             }
             if missing_a && (polar || missing_b) {
-                c.s = None;
+                c.c = None;
             }
             if (polar && missing_b) || (a == 0. && b == 0.) {
                 c.h = None;
@@ -237,9 +334,9 @@ fn wide_stop(value: &str) -> Option<(Hsl, String)> {
                 ]
                 .map(srgb_transfer);
             }
-            let mut c = Hsl::from_srgb(rgb, Some(1.));
+            let mut c = Polar::from_srgb(rgb, Some(1.));
             if channels.iter().all(Option::is_none) {
-                c.s = None;
+                c.c = None;
                 c.l = None;
             }
             Some((c, value.into()))
@@ -272,9 +369,9 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
     };
     let (color, text) = if let Some([r, g, b, a]) = crate::relative_rgb::rgb_origin(value) {
         let channels = [r, g, b];
-        let mut c = Hsl::from_srgb(channels.map(|v| v.unwrap_or_default() / 255.), a);
+        let mut c = Polar::from_srgb(channels.map(|v| v.unwrap_or_default() / 255.), a);
         if channels.iter().all(Option::is_none) {
-            c.s = None;
+            c.c = None;
             c.l = None;
         }
         let paint = c.paint();
@@ -299,30 +396,38 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
         // HWB uses the same hue and alpha syntax. In the achromatic
         // region, the sum of whiteness and blackness normalizes to one.
         let c = parse_hsl(body)?;
-        let white = c.s.unwrap_or_default();
+        let white = c.c.unwrap_or_default();
         let black = c.l.unwrap_or_default();
         let mut hsl = if white + black >= 1. {
-            Hsl {
+            Polar {
+                space: Space::Hsl,
                 h: None,
-                s: Some(0.),
+                c: Some(0.),
                 l: Some(white / (white + black)),
                 a: c.a,
             }
         } else {
             let light = (1. + white - black) * 0.5;
             let saturation = (1. - white - black) / (1. - (2. * light - 1.).abs());
-            Hsl {
+            Polar {
+                space: Space::Hsl,
                 h: c.h,
-                s: Some(saturation),
+                c: Some(saturation),
                 l: Some(light),
                 a: c.a,
             }
         };
-        if c.s.is_none() && c.l.is_none() {
-            hsl.s = None;
+        if c.c.is_none() && c.l.is_none() {
+            hsl.c = None;
             hsl.l = None;
         }
         (hsl, value.to_string())
+    } else if let Some(body) = value
+        .strip_prefix("oklch(")
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        let c = parse_oklch(body)?;
+        (c, c.serialize(false))
     } else if let Some(wide) = wide_stop(value) {
         wide
     } else if value.starts_with("color-mix(") {
@@ -337,7 +442,7 @@ fn stop(raw: &str, current: Rgb, depth: usize) -> Option<Stop> {
         } else {
             value.to_string()
         };
-        (Hsl::from_rgb(rgba), text)
+        (Polar::from_rgb(rgba), text)
     };
     Some(Stop {
         color,
@@ -359,7 +464,7 @@ fn hue_delta(delta: f32, mode: &str) -> f32 {
     }
 }
 
-fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Hsl, String)> {
+fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Polar, String)> {
     if depth >= 16 {
         return None;
     }
@@ -367,13 +472,20 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Hsl, String)> {
     let [method, inputs @ ..] = parts.as_slice() else {
         return None;
     };
-    let mode = match method
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["in", "hsl"] => "shorter",
-        ["in", "hsl", mode @ ("shorter" | "longer" | "increasing" | "decreasing"), "hue"] => *mode,
+    let mut method = method.split_ascii_whitespace();
+    if method.next()? != "in" {
+        return None;
+    }
+    let space = match method.next()? {
+        "hsl" => Space::Hsl,
+        "oklch" => Space::Oklch,
+        _ => return None,
+    };
+    let mode = match (method.next(), method.next(), method.next()) {
+        (None, None, None) => "shorter",
+        (Some(mode @ ("shorter" | "longer" | "increasing" | "decreasing")), Some("hue"), None) => {
+            mode
+        }
         _ => return None,
     };
     if inputs.is_empty() {
@@ -387,17 +499,18 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Hsl, String)> {
     let omitted = stops.iter().filter(|s| s.weight.is_none()).count();
     let share = (100. - explicit).max(0.) / omitted.max(1) as f32;
     let total = explicit + share * omitted as f32;
+    let name = if space == Space::Hsl { "hsl" } else { "oklch" };
     let method = if mode == "shorter" {
-        "in hsl".into()
+        format!("in {name}")
     } else {
-        format!("in hsl {mode} hue")
+        format!("in {name} {mode} hue")
     };
     let mut text = format!("color-mix({method}");
     let calculated = stops.iter().any(|s| s.calculation.is_some());
     let equal = stops
         .iter()
         .all(|s| s.weight.unwrap_or(share) == 100. / stops.len() as f32);
-    let mut result = stops[0].color;
+    let mut result = stops[0].color.in_space(space);
     let mut used = 0.;
     for (i, stop) in stops.iter().enumerate() {
         let p = stop.weight.unwrap_or(share);
@@ -416,7 +529,7 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Hsl, String)> {
             } else {
                 p / used
             };
-            result = interpolate(result, stop.color, t, mode);
+            result = interpolate(result, stop.color.in_space(space), t, mode);
         }
     }
     result.a = result.a.map(|a| a * (total / 100.).min(1.));
@@ -424,7 +537,7 @@ fn mix(value: &str, current: Rgb, depth: usize) -> Option<(Hsl, String)> {
     Some((result, text))
 }
 
-fn interpolate(a: Hsl, b: Hsl, t: f32, mode: &str) -> Hsl {
+fn interpolate(a: Polar, b: Polar, t: f32, mode: &str) -> Polar {
     let blend = |x: f32, y: f32| x * (1. - t) + y * t;
     let alpha_a = a.a.or(b.a).unwrap_or(1.);
     let alpha_b = b.a.or(a.a).unwrap_or(1.);
@@ -443,36 +556,40 @@ fn interpolate(a: Hsl, b: Hsl, t: f32, mode: &str) -> Hsl {
         .h
         .or(b.h)
         .map(|start| (start + t * hue_delta(b.h.unwrap_or(start) - start, mode)).rem_euclid(360.));
-    Hsl {
+    Polar {
+        space: a.space,
         h,
-        s: channel(a.s, b.s),
+        c: channel(a.c, b.c),
         l: channel(a.l, b.l),
         a: a.a.or(b.a).map(|_| alpha),
     }
 }
 
-/// Validate and serialize a specified HSL color mix for CSSOM.
+/// Validate and serialize a specified polar color mix for CSSOM.
 pub fn serialize_color_mix(value: &str) -> Option<String> {
     mix(&value.trim().to_ascii_lowercase(), (0, 0, 0), 0).map(|(_, s)| s)
 }
 
-fn relative_hsl(body: &str, current: Rgb, depth: usize) -> Option<Hsl> {
+fn relative_hsl(body: &str, current: Rgb, depth: usize) -> Option<Polar> {
     if depth >= 16 {
         return None;
     }
     let parsed = crate::relative_rgb::parse_body(body)?;
-    let origin = stop(&parsed.origin, current, depth)?.color;
+    let origin = stop(&parsed.origin, current, depth)?
+        .color
+        .in_space(Space::Hsl);
     let channels = [
         origin.h,
-        origin.s.map(|n| n * 100.),
+        origin.c.map(|n| n * 100.),
         origin.l.map(|n| n * 100.),
         origin.a,
     ];
     let [h, s, l, a] =
         parsed.substitute(channels, ["h", "s", "l", "alpha"], [360., 100., 100., 1.])?;
-    Some(Hsl {
+    Some(Polar {
+        space: Space::Hsl,
         h: h.map(|n| n.rem_euclid(360.)),
-        s: s.map(|n| n / 100.),
+        c: s.map(|n| n / 100.),
         l: l.map(|n| n / 100.),
         a,
     })
@@ -498,6 +615,28 @@ pub(crate) fn compute(value: &str, current: Rgb) -> Option<(Rgba, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oklch_mix_keeps_accent_hue_and_scales_lightness_against_black() {
+        for (weight, lightness) in [(28, 0.2408), (55, 0.473), (80, 0.688)] {
+            let value = format!("color-mix(in oklch, oklch(86% .19 145) {weight}%, #000)");
+            let (mix, specified) = mix(&value, (0, 0, 0), 0).unwrap();
+            assert!(specified.starts_with("color-mix(in oklch, "));
+            assert!((mix.l.unwrap() - lightness).abs() < 1e-6);
+            assert_eq!(mix.h, Some(145.));
+            let expected = oklch_to_srgb(lightness, 0.19 * weight as f32 / 100., 145.);
+            let (paint, computed) = compute(&value, (0, 0, 0)).unwrap();
+            assert_eq!((paint.r, paint.g, paint.b), expected);
+            assert!(computed.starts_with("oklch("));
+        }
+        let (paint, _) = compute(
+            "color-mix(in oklch, oklch(.86 .19 145) 40%, transparent)",
+            (0, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(paint.a, 102);
+        assert_eq!((paint.r, paint.g, paint.b), oklch_to_srgb(0.86, 0.19, 145.));
+    }
+
     #[test]
     fn preserves_missing_channels_and_premultiplies_opacity() {
         let (_, text) = compute(

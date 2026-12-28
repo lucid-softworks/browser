@@ -304,7 +304,7 @@ fn intrinsic_line_width(
                 fam,
             );
             // Break-spaces segments already include their separating whitespace.
-            let sp = if i == 0 || w.style.white_space == style::WhiteSpace::BreakSpaces {
+            let sp = if i == 0 || !w.leads_space {
                 0.0
             } else {
                 run_width(
@@ -316,7 +316,10 @@ fn intrinsic_line_width(
                     fam,
                 )
             };
-            line_w += ww + sp;
+            // Match line filling’s addition order. Combining the word and space first
+            // can round the intrinsic width down by one floating-point step.
+            line_w += sp;
+            line_w += ww;
         }
         // The word list inserts spaces only between words. When a line
         // starts with an atomic inline, the first word can also have a
@@ -418,12 +421,10 @@ fn intrinsic_line_width(
                 }
                 BoxContent::Caret => max_inline += child.dimensions.margin_box().width,
                 _ if matches!(
-                    style_of(child, styles).map(|s| s.display),
-                    Some(
-                        style::Display::InlineBlock
-                            | style::Display::InlineFlex
-                            | style::Display::InlineGrid
-                    )
+                    display_of(child, styles),
+                    style::Display::InlineBlock
+                        | style::Display::InlineFlex
+                        | style::Display::InlineGrid
                 ) =>
                 {
                     // Atomic inlines contribute at least their definite minimum border-box
@@ -444,7 +445,13 @@ fn intrinsic_line_width(
                     let margin = child.dimensions.margin;
                     max_inline += width + margin.left + margin.right;
                 }
-                BoxContent::Inline => pending.push(&child.children),
+                BoxContent::Inline => {
+                    // The line builder attaches wrapper padding to the first and last
+                    // fragments. Reserve both edges once in the unwrapped width.
+                    let padding = child.dimensions.padding;
+                    max_inline += padding.left + padding.right;
+                    pending.push(&child.children);
+                }
                 BoxContent::Block | BoxContent::Anonymous => {
                     (left, right) = (0., 0.);
                     // Use specified margins here so a previous layout's resolved auto

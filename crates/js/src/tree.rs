@@ -165,7 +165,10 @@ pub(super) fn descendants(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
                 let NodeData::Element(e) = &doc.get(id).data else {
                     continue;
                 };
-                matches(e.namespace.as_deref().unwrap_or(HTML), &e.tag)
+                matches(
+                    e.namespace.as_deref().unwrap_or(HTML),
+                    html::element_local_name(e),
+                )
             }
         } else {
             ctx.invoke(query.clone(), Undefined, &[Num(id.0 as f64)])?

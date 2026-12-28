@@ -381,7 +381,7 @@ pub(crate) fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
         0,
         Rc::new(move |_, _, _| Ok(value.clone())),
     );
-    ctx.define_accessor_value(obj, key, Some(get), None, true);
+    ctx.define_accessor_value(obj, key, Some(get), None, false);
 }
 
 enum ElementName {
@@ -392,8 +392,13 @@ enum ElementName {
 pub(crate) fn arena_name(ctx: &mut Ctx, data: &dom::NodeData) -> Value {
     use dom::NodeData::*;
     match data {
-        Element(e) if e.namespace.as_deref() == Some("http://www.w3.org/1998/Math/MathML") => {
-            js_str(ctx, &e.tag)
+        Element(e)
+            if matches!(
+                e.namespace.as_deref(),
+                Some("http://www.w3.org/1998/Math/MathML" | "http://www.w3.org/2000/svg")
+            ) =>
+        {
+            js_str(ctx, html::element_local_name(e))
         }
         Element(e) => js_str(ctx, &e.tag.to_ascii_lowercase().to_uppercase()),
         Text(_) => Value::str("#text"),
@@ -438,8 +443,7 @@ fn node_fields(
     let name = arena_name(ctx, data);
     match data {
         Element(e) => {
-            let tag_name = e.tag.to_ascii_lowercase();
-            local = js_str(ctx, &tag_name);
+            local = js_str(ctx, html::element_local_name(e));
             ns = js_str(
                 ctx,
                 e.namespace
@@ -719,6 +723,14 @@ fn install_metrics(ctx: &mut Ctx, proto: &Value) -> Result<(), Value> {
                     let _host = environment::enter_host(ctx);
                     let (width, height, _) = device_metrics();
                     return Ok(Value::Num(if field == "cw" { width } else { height }));
+                }
+                if matches!(field, "ow" | "oh") {
+                    let _host = environment::enter_host(ctx);
+                    if let Some((width, height)) = node_id(ctx, &id)
+                        .and_then(|n| crate::forced_layout::isolated_size(&host_state(ctx), n))
+                    {
+                        return Ok(Value::Num(if field == "ow" { width } else { height } as f64));
+                    }
                 }
                 let metrics = host_get(ctx, "__elemMetrics");
                 let metrics = ctx.invoke(metrics, Value::Undefined, std::slice::from_ref(&id))?;

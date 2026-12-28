@@ -8,6 +8,8 @@ mod offscreen;
 mod paint_ops;
 mod path2d;
 mod pixels;
+#[cfg(feature = "experimental-webgl")]
+mod webgl;
 pub(crate) use pixels::Readbacks;
 
 #[derive(Clone)]
@@ -377,6 +379,9 @@ fn make(ctx: &mut Ctx, el: &Value, offscreen: bool, opts: &Value) -> Js {
         collections::reflect(ctx, "setPrototypeOf", &[obj.clone(), p])?;
     }
     hidden(ctx, el, "__ctx2d", obj.clone())?;
+    register(ctx, obj, node)
+}
+fn register(ctx: &mut Ctx, obj: Value, node: f64) -> Js {
     if node >= 0. {
         let mut all = global(ctx, "__canvases")?;
         if !all.boolean_value(ctx) {
@@ -409,6 +414,12 @@ fn lists(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
             }
             let el = ctx.member_get(&c, "canvas")?;
             let [w, h] = dimensions(ctx, &el)?;
+            // A GL buffer that rejected a resize must not be expanded to
+            // the oversized element dimensions by the 2D canvas compositor.
+            #[cfg(feature = "experimental-webgl")]
+            if webgl::bounded_size([w, h]).is_none() && flag(ctx, &el, "__webgl")? {
+                continue;
+            }
             let commands = ctx.member_get(&c, "__list")?;
             let count = number(ctx, &commands, "length")? as usize;
             if let Some(id) = id.as_num_opt() {
@@ -442,6 +453,16 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
             Ok(Undefined)
         }
         "getContext" => {
+            #[cfg(feature = "experimental-webgl")]
+            {
+                if matches!(arg(args,0),Value::Str(s) if matches!(&**s,"webgl"|"experimental-webgl"))
+                {
+                    return webgl::create(ctx, &el);
+                }
+                if flag(ctx, &el, "__webgl")? {
+                    return Ok(Null);
+                }
+            }
             if !matches!(arg(args,0),Value::Str(s) if &**s=="2d") {
                 return Ok(Null);
             }
@@ -452,7 +473,10 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
             make(ctx, &el, false, arg(args, 1))
         }
         _ => {
-            if flag(ctx, &el, "__ctx2d")? || flag(ctx, &el, "__transferred")? {
+            if flag(ctx, &el, "__ctx2d")?
+                || flag(ctx, &el, "__transferred")?
+                || (cfg!(feature = "experimental-webgl") && flag(ctx, &el, "__webgl")?)
+            {
                 return Err(exception(
                     ctx,
                     "InvalidStateError",
@@ -474,6 +498,8 @@ fn canvas(ctx: &mut Ctx, el: Value, op: &str, args: &[Value]) -> Js {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     path2d::install(ctx)?;
+    #[cfg(feature = "experimental-webgl")]
+    webgl::install(ctx)?;
     let ctor = global(ctx, "HTMLCanvasElement")?;
     let proto = ctx.member_get(&ctor, "prototype")?;
     for (op, n) in [

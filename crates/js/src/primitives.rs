@@ -426,10 +426,60 @@ struct SheetSource {
 #[derive(Default)]
 pub(crate) struct LinkedCss {
     sources: Vec<SheetSource>,
+    data_names: std::cell::OnceCell<Option<std::collections::HashSet<String>>>,
     parsed: Rc<[css::Stylesheet]>,
     // Cache completed MIME rejections without letting them select a style set.
     links: HashMap<dom::NodeId, (String, Option<Rc<str>>)>,
     imports: HashMap<String, Rc<str>>,
+}
+
+impl LinkedCss {
+    /// Index possible references once per parsed sheet set. Overcounting is
+    /// safe: selectors, generated content and typed attr() must all invalidate.
+    pub(crate) fn references_data(&self, name: &str) -> bool {
+        let names = self.data_names.get_or_init(|| {
+            let mut names = std::collections::HashSet::new();
+            let mut record = |source: &str| {
+                // Escapes can spell any attribute name. Avoid a second CSS
+                // tokenizer and fall back to normal invalidation in that case.
+                if source.contains('\\') {
+                    return None;
+                }
+                let text = source.to_ascii_lowercase();
+                for word in
+                    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                {
+                    if word.starts_with("data-") {
+                        names.insert(word.to_owned());
+                    }
+                }
+                Some(())
+            };
+            for sheet in self.parsed.iter() {
+                for rule in &sheet.rules {
+                    for selector in &rule.selectors {
+                        for attr in selector.split('[').skip(1) {
+                            record(attr.split(['=', ']']).next().unwrap_or_default())?;
+                        }
+                    }
+                    for (_, value) in &rule.declarations {
+                        if value.contains("attr(") {
+                            record(value)?;
+                        }
+                    }
+                }
+                for rule in &sheet.position_try_rules {
+                    for (_, value) in &rule.declarations {
+                        if value.contains("attr(") {
+                            record(value)?;
+                        }
+                    }
+                }
+            }
+            Some(names)
+        });
+        names.as_ref().is_none_or(|set| set.contains(name))
+    }
 }
 
 /// Collect applicable inline and linked author stylesheets in document order, preserving bases.
@@ -608,6 +658,7 @@ pub(crate) fn collect_author_sheets(
         }
     }
     linked.parsed = if linked.sources == previous.sources {
+        linked.data_names = previous.data_names;
         previous.parsed
     } else {
         linked
@@ -1778,7 +1829,7 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
     let envelope = (host_state(scope).request_fetcher)(&method, &resolved, &body, &headers_json);
     match envelope {
         Some(s) => {
-            let v = js_str(scope, &s);
+            let v = js_str(scope, &s.into_json());
             rv.set(v);
         }
         None => rv.set_null(),

@@ -307,6 +307,9 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
                 let mut ids = Vec::new();
                 {
                     let doc = state.doc.borrow();
+                    if name == "__scriptOnInsert" {
+                        crate::modules::preload_inserted(ctx, &doc, id);
+                    }
                     collect_by_tag(&doc, id, "script", &mut ids);
                     if ids.is_empty() {
                         return Ok(Value::Undefined);

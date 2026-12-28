@@ -33,7 +33,7 @@ fn dimension(v: &str) -> bool {
                     || n == 0. && u.is_empty())
         })
 }
-fn color(v: &str) -> bool {
+pub(super) fn color(v: &str) -> bool {
     (v.starts_with("color-mix(") && style::serialize_color_mix(v).is_some())
         || style::named_color(v).is_some()
         || matches!(v, "transparent" | "currentcolor" | "inherit")
@@ -105,6 +105,14 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if v.is_empty() {
         return false;
     }
+    if name == "content"
+        && !wide(v)
+        && !v.contains("var(")
+        && !v.contains("env(")
+        && !v.contains("if(")
+    {
+        return super::normalize::content::serialize(value).is_some();
+    }
     if name.starts_with("--") || wide(v) || substitutions(v) {
         return true;
     }
@@ -114,11 +122,20 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if matches!(name, "filter" | "backdrop-filter") {
         return style::serialize_filter(value).is_some();
     }
+    if name == "cursor" {
+        return style::serialize_cursor(value).is_some();
+    }
     if super::image_set::handles(name, v) {
         return super::image_set::serialize(name, value).is_some();
     }
+    if name == "font-size-adjust" {
+        return super::normalize::font_size_adjust(v).is_some();
+    }
     if name == "font-family" {
         return style::serialize_font_family(value).is_some();
+    }
+    if name.starts_with("scroll-padding") {
+        return style::scroll_padding::expand(name, v, None).is_some();
     }
     if name == "will-change" {
         return will_change(v);
@@ -151,7 +168,18 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if !svg.is_empty() {
         return svg.contains(&v);
     }
-    if v.contains("min(") || v.contains("max(") {
+    // At parse time sibling-index() has a known integer type. Its actual
+    // value is resolved against the element during cascade.
+    let typed;
+    let v = if (name == "scale" || calc::has_exponential(v) || calc::has_inverse_trig(v))
+        && v.contains("sibling-index()")
+    {
+        typed = v.replace("sibling-index()", "1");
+        typed.as_str()
+    } else {
+        v
+    };
+    if v.contains("min(") || v.contains("max(") || calc::has_inverse_trig(v) {
         let metrics = calc::Metrics::default();
         let angle = |s: &str| metrics.dimension("rotate", s, None).is_some();
         match name {
@@ -185,9 +213,6 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
             _ => {}
         }
     }
-    if name == "content" && v.contains("counter") {
-        return super::normalize::counter_content(value).is_some();
-    }
     if COLOR_LONGHANDS.contains(&name) {
         return color(v);
     }
@@ -204,36 +229,24 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         return number(v.strip_suffix('%').unwrap_or(v)).is_some()
             || v.starts_with("calc(") && calc::number(v).is_some();
     }
-    // At parse time sibling-index() has a known integer type. Its actual
-    // value is resolved against the element during cascade.
-    let typed;
-    let v = if calc::has_exponential(v) && v.contains("sibling-index()") {
-        typed = v.replace("sibling-index()", "1");
-        typed.as_str()
-    } else {
-        v
-    };
-    if calc::has_step_or_sign(v) {
-        if NONNEG_LENGTH_LONGHANDS.contains(&name)
+    if name == "scale" {
+        return calc::scale(v, None).is_some();
+    }
+    if calc::has_step_or_sign(v)
+        && (NONNEG_LENGTH_LONGHANDS.contains(&name)
             || matches!(
                 name,
                 "margin-left" | "margin-right" | "margin-top" | "margin-bottom" | "flex-basis"
-            )
-        {
-            // Only the dimension matters here. Layout supplies the actual percentage basis.
-            return calc::Metrics {
-                fs: 16.,
-                rfs: 16.,
-                ..Default::default()
-            }
-            .length(v, Some(1.))
-            .is_some();
+            ))
+    {
+        // Only the dimension matters here. Layout supplies the actual percentage basis.
+        return calc::Metrics {
+            fs: 16.,
+            rfs: 16.,
+            ..Default::default()
         }
-        if name == "scale" {
-            return words(v).iter().all(|part| {
-                calc::number(part).is_some() || part.strip_suffix('%').and_then(number).is_some()
-            });
-        }
+        .length(v, Some(1.))
+        .is_some();
     }
     if NONNEG_LENGTH_LONGHANDS.contains(&name) {
         return one("auto min-content max-content fit-content", v)
@@ -255,6 +268,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "flex-grow" | "flex-shrink" => {
             function(v, "calc") || !v.starts_with('-') && number(v).is_some()
         }
+        "transition-property" => super::normalize::transition_property(value).is_some(),
         "flex-direction" => one("row row-reverse column column-reverse", v),
         "flex-wrap" => one("nowrap wrap wrap-reverse", v),
         "flex-flow" => groups(
@@ -410,13 +424,11 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "paint-order" => v == "normal" || groups(v, &["fill", "stroke", "markers"]),
         "text-anchor" => one("start middle end", v),
         "text-decoration-style" => one("solid double dotted dashed wavy", v),
-        "text-decoration-line" => {
-            one("none spelling-error grammar-error", v)
-                || groups(v, &["underline", "overline", "line-through", "blink"])
-        }
+        "text-decoration-line" => style::text_decoration_line(v).is_some(),
         "display" => style::display_value(v).is_some(),
         "shape-margin" => dimension(v),
         "mask" => shorthand::mask::expand(v).is_some(),
+        "background" => shorthand::background::expand(value).is_some(),
         "shape-inside" | "shape-subtract" => {
             v == "auto"
                 || words(v).iter().all(|s| {

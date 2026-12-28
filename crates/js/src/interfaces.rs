@@ -42,12 +42,14 @@ const CSS_INTERFACES: &[(&str, Option<&str>)] = &[
     ("CSSRule", None),
     ("CSSStyleRule", Some("CSSRule")),
     ("CSSGroupingRule", Some("CSSRule")),
+    ("CSSScopeRule", Some("CSSGroupingRule")),
     ("CSSConditionRule", Some("CSSGroupingRule")),
     ("CSSMediaRule", Some("CSSConditionRule")),
     ("CSSSupportsRule", Some("CSSConditionRule")),
     ("CSSContainerRule", Some("CSSConditionRule")),
     ("CSSImportRule", Some("CSSRule")),
     ("CSSFontFaceRule", Some("CSSRule")),
+    ("CSSPropertyRule", Some("CSSRule")),
     ("CSSPositionTryRule", Some("CSSRule")),
     ("CSSPositionTryDescriptors", Some("CSSStyleDeclaration")),
     ("CSSCounterStyleRule", Some("CSSRule")),
@@ -100,6 +102,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
     events::handlers::install_global_properties(ctx)?;
     reflection::tokens::install(ctx)?;
     traversal::install(ctx)?;
+    environment::scroll::quads::install(ctx)?;
     for &(name, parent) in CSS_INTERFACES {
         classes.install(ctx, name, parent, false)?;
     }

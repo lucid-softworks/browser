@@ -150,6 +150,7 @@ pub(super) const ALL_LONGHANDS: &[&str] = &[
     "border-inline-end-color",
 ];
 pub(super) const SERIALIZE_SHORTHANDS: &[&str] = &[
+    "background",
     "mask",
     "border",
     "border-width",
@@ -575,7 +576,13 @@ pub(super) const KNOWN_PROPERTIES: &[&str] = &[
     "scroll-margin-right",
     "scroll-margin-top",
     "scroll-padding",
+    "scroll-padding-block",
+    "scroll-padding-block-end",
+    "scroll-padding-block-start",
     "scroll-padding-bottom",
+    "scroll-padding-inline",
+    "scroll-padding-inline-end",
+    "scroll-padding-inline-start",
     "scroll-padding-left",
     "scroll-padding-right",
     "scroll-padding-top",
@@ -882,6 +889,16 @@ pub(super) const PSEUDO_CLASSES: &[&str] = &[
 ];
 pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
     match name {
+        "background" => &[
+            "background-image",
+            "background-position",
+            "background-size",
+            "background-repeat",
+            "background-origin",
+            "background-clip",
+            "background-attachment",
+            "background-color",
+        ],
         "mask" => &[
             "mask-image",
             "mask-position",
@@ -1045,12 +1062,9 @@ pub(super) fn shorthand(name: &str) -> &'static [&'static str] {
             "scroll-margin-bottom",
             "scroll-margin-left",
         ],
-        "scroll-padding" => &[
-            "scroll-padding-top",
-            "scroll-padding-right",
-            "scroll-padding-bottom",
-            "scroll-padding-left",
-        ],
+        "scroll-padding" | "scroll-padding-block" | "scroll-padding-inline" => {
+            style::scroll_padding::longhands(name)
+        }
         "contain-intrinsic-size" => &["contain-intrinsic-width", "contain-intrinsic-height"],
         "white-space" => &["white-space-collapse", "text-wrap-mode"],
         "inset-block" => &["inset-block-start", "inset-block-end"],

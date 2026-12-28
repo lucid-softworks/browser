@@ -90,9 +90,13 @@ fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> S
             .iter()
             .filter(|s| media_applies(s.owner_media.as_deref()))
         {
-            for pr in &sheet.property_rules {
+            for pr in sheet
+                .property_rules
+                .iter()
+                .filter_map(computed_registration)
+            {
                 reg.retain(|r| r.name != pr.name);
-                reg.push(pr.clone());
+                reg.push(pr);
             }
         }
         REGISTERED_PROPERTIES.with(|c| *c.borrow_mut() = reg);
@@ -386,9 +390,13 @@ pub fn cascade_subtree(
             .iter()
             .filter(|s| media_applies(s.owner_media.as_deref()))
         {
-            for pr in &sheet.property_rules {
+            for pr in sheet
+                .property_rules
+                .iter()
+                .filter_map(computed_registration)
+            {
                 reg.retain(|r| r.name != pr.name);
-                reg.push(pr.clone());
+                reg.push(pr);
             }
         }
         REGISTERED_PROPERTIES.with(|c| *c.borrow_mut() = reg);
@@ -1173,6 +1181,7 @@ pub(crate) fn compute_element_style<'a>(
         },
         display_none: false, // not inherited
         display_block: false,
+        static_position_block: false,
         display: Display::Inline,
         display_detail: None,
         box_parent_display: if parent.display == Display::Contents {
@@ -1328,12 +1337,18 @@ pub(crate) fn compute_element_style<'a>(
         "shape-outside",
         "object-position",
         "text-overflow",
+        "text-decoration-line",
         "unicode-bidi",
         "overflow-x",
         "overflow-y",
         "position-area",
+        "scroll-padding-top",
+        "scroll-padding-right",
+        "scroll-padding-bottom",
+        "scroll-padding-left",
         "contain",
         "content-visibility",
+        "content",
         "background-color",
         "contain-intrinsic-size",
         "contain-intrinsic-width",
@@ -1372,6 +1387,7 @@ pub(crate) fn compute_element_style<'a>(
                 colors.remove(property);
             }
             if property == "fill" {
+                style.extra_properties.remove("fill");
                 style.svg_fill_current = false;
             } else {
                 style.svg_stroke_current = false;
@@ -1583,7 +1599,14 @@ pub(crate) fn compute_element_style<'a>(
             for pr in c.borrow().iter() {
                 // Non-inherited properties reset even when the registration
                 // has no initial value. Other missing entries are seeded.
+                // A non-universal registration with no initial value must
+                // remove an invalid declaration so var() can use its fallback.
+                let invalid = declared_here.contains(pr.name.as_str())
+                    && vars
+                        .get(&pr.name)
+                        .is_some_and(|v| !property::specified_value(pr, v));
                 if (!pr.inherits && !declared_here.contains(pr.name.as_str()))
+                    || invalid
                     || !vars.contains_key(&pr.name)
                 {
                     update_custom_property(&mut vars, &pr.name, pr.initial_value.as_ref());
@@ -1651,7 +1674,7 @@ pub(crate) fn compute_element_style<'a>(
             return value;
         }
         let lower = value.to_ascii_lowercase();
-        if !math::has_exponential(&lower)
+        if !(math::has_exponential(&lower) || math::has_inverse_trig(&lower))
             || !lower.contains("sibling-index()")
             || lower.contains("url(")
         {
@@ -1660,6 +1683,9 @@ pub(crate) fn compute_element_style<'a>(
         let index = crate::selector::element_index(doc, node_id).map_or(1, |(i, _)| i + 1);
         lower.replace("sibling-index()", &index.to_string())
     };
+    // Resolve logical scroll padding only after writing-mode and direction
+    // have finished cascading, preserving physical/logical declaration order.
+    let mut scroll_padding = Vec::new();
     // Normal (non-important) declarations, in ascending cascade order (later wins).
     for m in &matches {
         for (prop, val) in m.decls {
@@ -1676,6 +1702,10 @@ pub(crate) fn compute_element_style<'a>(
             let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
                 .declaration(prop, val);
             let resolved = resolve_index(resolved);
+            if prop.starts_with("scroll-padding") {
+                scroll_padding.push((prop, resolved));
+                continue;
+            }
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
@@ -1711,6 +1741,10 @@ pub(crate) fn compute_element_style<'a>(
             let resolved = Environment::element(&vars, parent_vars, el, style.font_size)
                 .declaration(prop, val);
             let resolved = resolve_index(resolved);
+            if prop.starts_with("scroll-padding") {
+                scroll_padding.push((prop, resolved));
+                continue;
+            }
             if prop.eq_ignore_ascii_case("font") {
                 crate::declaration::apply_font_shorthand_preserving_size(
                     &mut style, &resolved, parent,
@@ -1728,6 +1762,10 @@ pub(crate) fn compute_element_style<'a>(
                 m.base,
             );
         }
+    }
+
+    for (name, value) in scroll_padding {
+        style.set_scroll_padding(name, &value, parent);
     }
 
     if let Some(names) = style.extra_properties.get("position-try-fallbacks") {
@@ -1826,6 +1864,10 @@ pub(crate) fn compute_element_style<'a>(
             style.display = Display::None;
         }
     }
+    style.static_position_block = matches!(
+        style.display,
+        Display::Block | Display::Flex | Display::Grid | Display::Table
+    );
     blockify_item(style.box_parent_display, &mut style);
     if style.float != Float::None || matches!(style.position, Position::Absolute | Position::Fixed)
     {
@@ -1946,6 +1988,7 @@ fn cascade_pseudo(
     ps.display = Display::Inline; // generated content is inline by default
     ps.display_block = false;
     ps.content = None;
+    ps.extra_properties.remove("content");
     ps.first_letter = None;
     ps.before = None;
     ps.after = None;
@@ -1980,6 +2023,7 @@ fn cascade_pseudo(
         ps.content = Some(resolve_content_attr(&content, el));
     } else {
         ps.content = None;
+        ps.extra_properties.remove("content");
     }
     // Keep derived display flags consistent for downstream readers.
     ps.display_none = ps.display == Display::None;
@@ -2103,6 +2147,7 @@ pub fn compute_pseudo_style(
     ps.display_block = false;
     ps.display_none = false;
     ps.content = None;
+    ps.extra_properties.remove("content");
     ps.first_letter = None;
     ps.before = None;
     ps.after = None;
