@@ -41,6 +41,7 @@ struct HostData {
     execution: crate::ExecutionControl,
     spare: Option<crate::session::Spare>,
     shutdown: bool,
+    defer_startup_tasks: bool,
     metrics: (u32, u32, f32),
     window_position: Arc<Mutex<(i32, i32)>>,
     dark: bool,
@@ -64,6 +65,7 @@ impl Default for HostContext {
             execution: crate::ExecutionControl::default(),
             spare: None,
             shutdown: false,
+            defer_startup_tasks: false,
             metrics: (1200, 780, 2.0),
             window_position: Arc::default(),
             dark: false,
@@ -96,6 +98,21 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    /// The owner schedules live turns and wants the initial snapshot before queued tasks run.
+    pub fn defer_startup_tasks(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .defer_startup_tasks = true;
+    }
+
+    pub(crate) fn startup_tasks_deferred(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .defer_startup_tasks
+    }
+
     /// Subscribe to synchronous history edits. Hosts that do not consume them never queue any.
     pub fn track_history(&self, index: usize, length: usize) {
         let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());

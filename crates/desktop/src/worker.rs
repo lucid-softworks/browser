@@ -290,6 +290,7 @@ impl Tab {
         if picture_in_picture {
             engine.enable_picture_in_picture();
         }
+        engine.defer_startup_tasks();
         engine.prepare_navigation();
         Self {
             engine,
@@ -770,7 +771,23 @@ mod tests {
         drop(script);
         let loaded = wait_for(&worker, |s| !s.loading && s.title == "Early");
         assert!(loaded.frame.unwrap().sequence > preview.frame.unwrap().sequence);
-        let requests = loaded.requests.lock().unwrap();
+        // The first interactive frame can precede completion of the script's fetch.
+        let start = Instant::now();
+        let requests = loop {
+            let requests = loaded.requests.lock().unwrap();
+            if requests
+                .iter()
+                .any(|r| !r.data.pending && r.data.entry.url.ends_with("/data"))
+            {
+                break requests;
+            }
+            drop(requests);
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "missing completed /data request"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let paths: Vec<_> = requests
             .iter()
             .filter(|r| !r.data.pending)

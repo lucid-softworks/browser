@@ -1591,6 +1591,61 @@ mod session_tests {
     }
 
     #[test]
+    fn interactive_load_checkpoints_lifecycle_and_defers_tasks_until_a_tick() {
+        let host = HostContext::default();
+        host.defer_startup_tasks();
+        let _guard = host.enter();
+        // Hold the transport until after the first snapshot. The timeout
+        // also lets a regressed implementation finish instead of hanging.
+        let (release, pending) = std::sync::mpsc::channel();
+        let pending = std::sync::Mutex::new(pending);
+        let (session, _, out) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                const order = ['script'];
+                fetch('/pending').then(r => r.text()).then(text => console.log(text));
+                addEventListener('load', () => {
+                    order.push('load');
+                    Promise.resolve().then(() => console.log(order.concat('promise').join()));
+                    setTimeout(() => console.log('timer'), 0);
+                });
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            Box::new(|_| None),
+            Arc::new(move |_, _, _, _| {
+                pending
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .ok()?;
+                Some(r#"{"status":200,"ok":true,"url":"https://example.test/pending","body":"delivered"}"#.into())
+            }),
+            Arc::new(|_, _, _, _| Err("no sockets".into())),
+            Arc::new(|_| String::new()),
+            Arc::new(|_, _| false),
+            None,
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(out[0].console, ["script,load,promise"]);
+        let (_, log) = session.tick().expect("deferred timer");
+        assert_eq!(log, ["timer"]);
+        release.send(()).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some((_, lines)) = session.tick() {
+                if lines.iter().any(|line| line == "delivered") {
+                    break;
+                }
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
     fn tick_checkpoints_between_tasks_and_yields_on_mutation() {
         let session = session();
         let (output, _, _) = session.eval_full(

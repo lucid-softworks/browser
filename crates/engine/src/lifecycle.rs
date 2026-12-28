@@ -59,6 +59,12 @@ impl Engine {
         self.js_context.prepare_navigation();
     }
 
+    /// For hosts with a regular tick loop, return from navigation after the
+    /// lifecycle checkpoint and leave queued work for subsequent ticks.
+    pub fn defer_startup_tasks(&self) {
+        self.js_context.defer_startup_tasks();
+    }
+
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle(self.js_context.clone())
     }
