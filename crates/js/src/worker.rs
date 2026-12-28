@@ -139,7 +139,7 @@ struct WorkerReg {
     /// Fallback for the iframe bridge. Worker replies use their own parent.
     page_context: Option<Realm>,
     realms: Vec<WorkerRealm>,
-    object_urls: std::collections::HashMap<String, Rc<ObjectUrlData>>,
+    object_urls: std::collections::HashMap<String, ObjectUrlEntry>,
 }
 
 #[derive(Clone, Default)]
@@ -156,6 +156,11 @@ fn with_workers<T>(
     callback(&registry, scope)
 }
 
+struct ObjectUrlEntry {
+    owner: usize,
+    data: Rc<ObjectUrlData>,
+}
+
 pub(crate) enum ObjectUrlData {
     Script(String),
     Html { bytes: Vec<u8>, mime: String },
@@ -168,10 +173,15 @@ pub(crate) fn object_url(ctx: &mut Ctx, data: ObjectUrlData) -> Result<Value, Va
     getrandom::fill(&mut id).map_err(|_| ctx.make_error("Error", "Cannot allocate object URL"))?;
     let origin = crate::environment::location::origin(ctx);
     let url = format!("blob:{origin}/{:032x}", u128::from_be_bytes(id));
+    let owner = ctx.object_addr(&ctx.global_this()).expect("realm global");
     with_workers(ctx, |r, _| {
-        r.borrow_mut()
-            .object_urls
-            .insert(url.clone(), Rc::new(data));
+        r.borrow_mut().object_urls.insert(
+            url.clone(),
+            ObjectUrlEntry {
+                owner,
+                data: Rc::new(data),
+            },
+        );
     });
     Ok(Value::from_string(url))
 }
@@ -182,7 +192,12 @@ pub(crate) fn object_url_data(ctx: &mut Ctx, url: &str) -> Option<Rc<ObjectUrlDa
     if !key.starts_with(&format!("blob:{origin}/")) {
         return None;
     }
-    with_workers(ctx, |r, _| r.borrow().object_urls.get(key).cloned())
+    with_workers(ctx, |r, _| {
+        r.borrow()
+            .object_urls
+            .get(key)
+            .map(|entry| Rc::clone(&entry.data))
+    })
 }
 
 pub(crate) fn revoke_object_url(ctx: &mut Ctx, url: &str) {
@@ -220,6 +235,10 @@ pub(crate) fn retire_children(scope: &mut Ctx, parent: &Value) {
     let parent_addr = scope.object_addr(parent);
     let retired = with_workers(scope, |r, _scope| {
         let mut reg = r.borrow_mut();
+        // URLs can be consumed from sibling realms. Revoke only entries
+        // created by this retiring realm, leaving active readers intact.
+        reg.object_urls
+            .retain(|_, entry| Some(entry.owner) != parent_addr);
         let (retired, live): (Vec<_>, Vec<_>) = std::mem::take(&mut reg.realms)
             .into_iter()
             .partition(|w| _scope.object_addr(&w.parent.global) == parent_addr);
@@ -587,6 +606,49 @@ pub fn pump_workers(scope: &mut Ctx) -> (bool, usize) {
 mod retirement_tests {
     use super::*;
     use crate::*;
+
+    #[test]
+    fn retiring_worker_releases_only_its_own_blob_urls() {
+        let mut engine = Engine::new();
+        let ctx = engine.ctx();
+        install_host_state(
+            ctx,
+            HostState::new(Rc::new(RefCell::new(html::parse("<body></body>")))),
+        );
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
+        set_page_context(ctx, page);
+
+        let output = eval_source(
+            ctx,
+            r#"
+            const keep = URL.createObjectURL(new Blob(['parent'],{type:'text/javascript'}));
+            __workerCreate(1, 'https://example.test/w.js', "URL.createObjectURL(new Blob(['x'.repeat(65536)],{type:'text/javascript'}))")
+        "#,
+            "create",
+        );
+        assert_eq!(output.value.as_deref(), Some("true"), "{output:?}");
+        // Let a queued worker initialize before inspecting its object URLs.
+        let _ = pump_workers(ctx);
+        let weak = with_workers(ctx, |r, _| {
+            let reg = r.borrow();
+            assert_eq!(reg.object_urls.len(), 2);
+            let data = reg
+                .object_urls
+                .values()
+                .map(|entry| &entry.data)
+                .find(|data| matches!(data.as_ref(), ObjectUrlData::Script(s) if s.len()==65536))
+                .unwrap();
+            Rc::downgrade(data)
+        });
+        assert!(eval_source(ctx, "__workerTerminate(1)", "terminate")
+            .error
+            .is_none());
+        assert!(weak.upgrade().is_none(), "worker Blob bytes still retained");
+        with_workers(ctx, |r, _| assert_eq!(r.borrow().object_urls.len(), 1));
+        clear_workers(ctx);
+        crate::clear_frames(ctx);
+    }
 
     #[test]
     fn terminating_workers_releases_their_host_state() {
