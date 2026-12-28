@@ -71,7 +71,7 @@ impl Engine {
         let sx = content.width / child.vp_w as f32 / self.scale;
         let sy = content.height / child.vp_h as f32 / self.scale;
         Some(layout::Rect {
-            x: content.x / self.scale + local.x * sx,
+            x: (content.x - self.scroll_x) / self.scale + local.x * sx,
             y: (content.y - self.scroll_y) / self.scale + local.y * sy,
             width: local.width * sx,
             height: local.height * sy,
@@ -89,10 +89,14 @@ impl Engine {
         if self.frame_renderers.is_empty() {
             return None;
         }
-        let hit = deepest_box_at(&self.layout_cache.as_ref()?.root, x, y + self.scroll_y)?;
+        let hit = deepest_box_at(
+            &self.layout_cache.as_ref()?.root,
+            x + self.scroll_x,
+            y + self.scroll_y,
+        )?;
         let frame = self.frame_renderers.get(&hit.node?)?;
         let rect = hit.dimensions.content;
-        let dx = x - rect.x;
+        let dx = x + self.scroll_x - rect.x;
         let dy = y + self.scroll_y - rect.y;
         if dx < 0. || dy < 0. || dx >= rect.width || dy >= rect.height {
             return None;
@@ -242,6 +246,7 @@ impl Engine {
                 child.layout_cache = None;
                 renderer.version = Some(snapshot.version);
             }
+            child.scroll_x = snapshot.scroll_x * self.scale;
             child.scroll_y = snapshot.scroll_y * self.scale;
             child.frame_canvas_lists = Some(snapshot.canvas_lists);
             child.frame_scroll_offsets = Some(snapshot.element_scroll_offsets);

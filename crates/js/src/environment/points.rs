@@ -50,7 +50,7 @@ pub(super) fn geometry(ctx: &mut Ctx, id: NodeId, offset: f64) -> Option<(f64, f
         _ => 0.,
     };
     Some((
-        x as f64 + w as f64 * fraction,
+        (x - state.viewport_scroll_x.get()) as f64 + w as f64 * fraction,
         (y - state.viewport_scroll_y.get()) as f64,
         h as f64,
     ))
@@ -105,10 +105,10 @@ fn hit(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
     let state = host_state(ctx);
     let mut node = if finite && !outside {
         crate::forced_layout::ensure_layout_fresh(&state);
-        state
-            .hit_regions
-            .borrow()
-            .node_at(x as f32, y as f32 + state.viewport_scroll_y.get())
+        state.hit_regions.borrow().node_at(
+            x as f32 + state.viewport_scroll_x.get(),
+            y as f32 + state.viewport_scroll_y.get(),
+        )
     } else {
         None
     };

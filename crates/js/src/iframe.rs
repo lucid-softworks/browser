@@ -22,6 +22,7 @@ pub struct FrameSnapshot {
     pub styles: Vec<css::Stylesheet>,
     pub canvas_lists: String,
     pub element_scroll_offsets: String,
+    pub scroll_x: f32,
     pub scroll_y: f32,
     pub width: u32,
     pub height: u32,
@@ -233,6 +234,9 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
                 crate::microtask_checkpoint(scope);
             }
             let state = host_state(scope);
+            if let Some(x) = crate::take_pending_scroll_x() {
+                state.viewport_scroll_x.set(x);
+            }
             if let Some(y) = crate::take_pending_scroll() {
                 state.viewport_scroll_y.set(y.max(0.0));
             }
@@ -256,6 +260,7 @@ pub(crate) fn snapshot_frames(scope: &mut Ctx) -> Vec<FrameSnapshot> {
                 styles,
                 canvas_lists,
                 element_scroll_offsets,
+                scroll_x: state.viewport_scroll_x.get(),
                 scroll_y: state.viewport_scroll_y.get(),
                 width,
                 height,

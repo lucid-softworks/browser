@@ -205,11 +205,10 @@ fn get(ctx: &mut Ctx, obj: Value, key: &str) -> Js {
                     return Ok(Num(value - edge));
                 }
             }
-            // The viewport currently scrolls only on the vertical axis.
             let scroll = if vertical {
                 f64::from(host_state(ctx).viewport_scroll_y.get())
             } else {
-                0.
+                f64::from(host_state(ctx).viewport_scroll_x.get())
             };
             Num(value + scroll)
         }

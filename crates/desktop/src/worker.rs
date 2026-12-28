@@ -34,6 +34,7 @@ pub enum Command {
     Wheel {
         x: f32,
         y: f32,
+        dx: f32,
         dy: f32,
     },
     Scroll(f32),
@@ -309,7 +310,7 @@ impl Drop for Worker {
 
 #[derive(Default)]
 struct History {
-    entries: Vec<String>,
+    entries: Vec<engine::HistoryEntry>,
     index: Option<usize>,
 }
 impl History {
@@ -318,16 +319,21 @@ impl History {
             return;
         }
         self.entries.truncate(self.index.map_or(0, |i| i + 1));
-        self.entries.push(url);
+        self.entries.push(engine::HistoryEntry::new(url));
         self.index = Some(self.entries.len() - 1);
     }
     fn current(&self) -> Option<&str> {
-        self.index.map(|i| self.entries[i].as_str())
+        self.index.map(|i| self.entries[i].url.as_str())
+    }
+    fn remember_scroll(&mut self, engine: &engine::Engine) {
+        if let Some(i) = self.index {
+            self.entries[i].scroll = engine.history_scroll();
+        }
     }
     fn back(&mut self) -> Option<String> {
         let i = self.index?.checked_sub(1)?;
         self.index = Some(i);
-        Some(self.entries[i].clone())
+        Some(self.entries[i].url.clone())
     }
     fn forward(&mut self) -> Option<String> {
         let i = self.index? + 1;
@@ -335,11 +341,11 @@ impl History {
             return None;
         }
         self.index = Some(i);
-        Some(self.entries[i].clone())
+        Some(self.entries[i].url.clone())
     }
     fn replace(&mut self, url: String) {
         if let Some(i) = self.index {
-            self.entries[i] = url;
+            self.entries[i].url = url;
         } else {
             self.push(url);
         }
@@ -462,9 +468,18 @@ impl Tab {
     }
 
     fn navigate(&mut self, url: String, new_entry: bool) {
-        self.navigate_with_body(url, new_entry, None)
+        self.navigate_with_body(url, new_entry, None, None)
     }
-    fn navigate_with_body(&mut self, url: String, new_entry: bool, body: Option<&str>) {
+    fn navigate_with_body(
+        &mut self,
+        url: String,
+        new_entry: bool,
+        body: Option<&str>,
+        scroll: Option<(f32, f32)>,
+    ) {
+        if new_entry {
+            self.history.remember_scroll(&self.engine);
+        }
         self.snapshot.document_id += 1;
         self.network_scope = None;
         self.snapshot.requests = Default::default();
@@ -537,6 +552,7 @@ impl Tab {
             .and_then(Arc::into_inner)
             .map(|frame| frame.rgba)
             .unwrap_or_default();
+        self.engine.restore_history_scroll(scroll);
         let frame = self.engine.render_reusing(pixels);
         Self::store_frame(frame, &mut self.snapshot);
         self.publish(false);
@@ -586,7 +602,7 @@ impl Tab {
                 self.snapshot.url = url;
                 self.publish(true);
             } else {
-                self.navigate_with_body(url, !replace, body.as_deref());
+                self.navigate_with_body(url, !replace, body.as_deref(), None);
             }
         }
     }
@@ -599,7 +615,11 @@ impl Tab {
             self.snapshot.url = url;
             self.publish(true);
         } else {
-            self.navigate(url, false);
+            let scroll = self
+                .history
+                .index
+                .and_then(|i| self.history.entries[i].scroll);
+            self.navigate_with_body(url, false, None, scroll);
         }
     }
 
@@ -667,12 +687,14 @@ impl Tab {
                 return;
             }
             Command::Back => {
+                self.history.remember_scroll(&self.engine);
                 if let Some(url) = self.history.back() {
                     self.traverse_history_url(url);
                 }
                 return;
             }
             Command::Forward => {
+                self.history.remember_scroll(&self.engine);
                 if let Some(url) = self.history.forward() {
                     self.traverse_history_url(url);
                 }
@@ -716,7 +738,8 @@ impl Tab {
                 }
                 dirty
             }
-            Command::Wheel { x, y, dy } => {
+            Command::Wheel { x, y, dx, dy } => {
+                self.engine.scroll_horizontal(dx);
                 self.engine.scroll_at(x, y, dy);
                 true
             }
@@ -1127,6 +1150,43 @@ mod tests {
         assert!(mails(click()).is_empty());
         drop(worker);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wheel_and_back_restore_both_viewport_axes() {
+        let path = std::env::temp_dir().join(format!("worker-wide-{}.html", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<!doctype html><body style="margin:0;width:4800px;height:3200px">catalog</body>"#,
+        )
+        .unwrap();
+        let absolute = path
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
+        let url = format!("file:///{}", absolute.trim_start_matches('/'));
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
+        assert!(worker.send(Command::Navigate(url.clone())));
+        wait_for(&worker, |s| !s.loading && s.url == url);
+        assert!(worker.send(Command::Wheel {
+            x: 10.,
+            y: 10.,
+            dx: 950.,
+            dy: 600.
+        }));
+        let offsets = || Command::Eval("[scrollX,scrollY].join()".into());
+        assert!(worker.send(offsets()));
+        wait_for_console(&worker, "950,600");
+        assert!(worker.send(Command::Navigate("about:blank".into())));
+        wait_for(&worker, |s| !s.loading && s.url == "about:blank");
+        assert!(worker.send(Command::Back));
+        wait_for(&worker, |s| !s.loading && s.url == url);
+        assert!(worker.send(offsets()));
+        wait_for_console(&worker, "950,600");
+        drop(worker);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

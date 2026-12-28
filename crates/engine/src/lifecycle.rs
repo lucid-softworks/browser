@@ -3,6 +3,7 @@ use crate::*;
 /// CSS Overflow §3.3 propagates body overflow to the viewport only when
 /// both axes on the HTML root are visible. A viewport clip acts as hidden.
 fn viewport_scroll_hidden(
+    axis: &str,
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> bool {
@@ -25,13 +26,13 @@ fn viewport_scroll_hidden(
     } else {
         root
     };
-    matches!(
-        source.get_property("overflow-y").as_str(),
-        "hidden" | "clip"
-    )
+    matches!(source.get_property(axis).as_str(), "hidden" | "clip")
 }
 
 impl LayoutCache {
+    fn clamp_scroll_x(&self, x: f32) -> f32 {
+        x.clamp(0., (self.content_w - self.dw as f32).max(0.))
+    }
     pub(crate) fn clamp_scroll_y(&self, y: f32) -> f32 {
         y.min((self.content_h - self.dh as f32).max(0.))
     }
@@ -114,6 +115,7 @@ impl Engine {
             font_faces: HashMap::new(),
             script_fonts: Default::default(),
             active_fonts: None,
+            scroll_x: 0.,
             scroll_y: 0.0,
             is_dark: false,
             layout_cache: None,
@@ -411,6 +413,8 @@ impl Engine {
         self.active_fonts = None;
         // Forced layout needs the same system fallback chain even before any web fonts load.
         self.sync_page_measurer();
+        js::set_manual_scroll_restoration(false);
+        self.scroll_x = 0.;
         self.scroll_y = 0.0; // new navigation starts at the top
         self.element_scroll_offsets.clear();
         self.layout_cache = None; // invalidate cached layout for the previous page
@@ -1117,7 +1121,10 @@ impl Engine {
             // device-px cursor, `getBoundingClientRect` divides back to CSS px).
             scale_layout_tree(&mut root, self.scale);
             let content_h = layout::document_scroll_height(&root, &computed);
-            let hidden = viewport_scroll_hidden(d, &computed);
+            let hidden = (
+                viewport_scroll_hidden("overflow-x", d, &computed),
+                viewport_scroll_hidden("overflow-y", d, &computed),
+            );
             Some((root, content_h, root_scheme_dark, computed, hidden))
         } else {
             None
@@ -1127,7 +1134,11 @@ impl Engine {
                 before_edits: None,
                 bitmaps_ready: false,
                 observer_rects: None,
-                viewport_scroll_hidden,
+                viewport_x_hidden: viewport_scroll_hidden.0,
+                viewport_scroll_hidden: viewport_scroll_hidden.1,
+                content_w: layout::document_scroll_width(&root, &styles),
+                script_scroll_x: 0.,
+                fixed_scroll_x: 0.,
                 script_scroll_y: 0.,
                 fixed_scroll_y: 0.,
                 fixed_geometry: Default::default(),
@@ -1378,9 +1389,39 @@ impl Engine {
                 let vh = ((self.vp_h as f32 * self.scale).max(content_h))
                     .round()
                     .clamp(1.0, 8192.0) as u32;
-                self.canvas_bg =
-                    compose_layers(&self.bg_sources, vw, vh, layout::Edges::default(), &bg)
-                        .map(|image| (pid, image));
+                // Cache a whole number of tiles for a repeating natural-size layer.
+                // Keep narrow images in strips so scrolling a wide page needs neither
+                // a document-sized bitmap nor a separate blit for every pixel.
+                let strip = match bg.as_slice() {
+                    [layer]
+                        if matches!(
+                            layer.repeat,
+                            style::BgRepeat::Repeat | style::BgRepeat::RepeatX
+                        ) && matches!(layer.size, style::BgSize::Auto)
+                            && matches!(
+                                layer.position.0,
+                                style::BgLen::Auto
+                                    | style::BgLen::Px(_)
+                                    | style::BgLen::Pct(0.)
+                                    | style::BgLen::Calc(0., _)
+                            ) =>
+                    {
+                        self.bg_sources
+                            .get(&layer.url)
+                            .map(|src| src.bitmap.w)
+                            .filter(|&w| w > 0 && w <= vw)
+                            .map(|w| 128u32.div_ceil(w) * w)
+                    }
+                    _ => None,
+                };
+                self.canvas_bg = compose_layers(
+                    &self.bg_sources,
+                    strip.unwrap_or(vw),
+                    vh,
+                    layout::Edges::default(),
+                    &bg,
+                )
+                .map(|image| (pid, image, strip.is_some()));
             }
         }
 
@@ -1402,9 +1443,8 @@ impl Engine {
     /// fires them at the Session worker (fire-and-forget — no reply). Callers gate this on
     /// "layout was actually rebuilt this frame" to avoid shipping the whole rect table every tick.
     ///
-    /// Coordinate contract (all CSS px): rects are document-absolute top-origin; `scroll_y_css` is
-    /// the vertical scroll offset; `doc_height_css` is the full content height. The Session makes
-    /// `getBoundingClientRect` viewport-relative by subtracting `scroll_y_css` itself.
+    /// Rectangles use document coordinates in CSS pixels. The session subtracts
+    /// both viewport offsets to obtain client coordinates.
     pub(crate) fn push_layout_rects(&mut self) {
         if self.session.is_some() {
             if let Some(snapshot) = self.layout_snapshot() {
@@ -1461,6 +1501,7 @@ impl Engine {
             .iter()
             .map(|(&id, v)| (id, v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv))
             .collect();
+        cache.script_scroll_x = cache.clamp_scroll_x(self.scroll_x) / self.scale;
         let scroll_y_css = cache.clamp_scroll_y(self.scroll_y) / self.scale;
         cache.script_scroll_y = scroll_y_css;
         let doc_height_css = cache.content_h * inv;
@@ -1486,6 +1527,8 @@ impl Engine {
             insets: inset_list,
             margins: margin_list,
             grid_tracks,
+            scroll_x_css: cache.script_scroll_x,
+            doc_width_css: cache.content_w * inv,
             scroll_y_css,
             doc_height_css,
             hit_regions: layout::HitRegions::from_layout(&cache.root, inv),
@@ -1574,13 +1617,16 @@ impl Engine {
         // The painter and hit tester use document coordinates. Compensate for viewport
         // scroll once per fixed subtree, including on a rebuild at a nonzero offset.
         let positioned_changed = self.layout_cache.as_mut().is_some_and(|cache| {
+            self.scroll_x = cache.clamp_scroll_x(self.scroll_x);
+            let dx = self.scroll_x - cache.fixed_scroll_x;
             let y = cache.clamp_scroll_y(self.scroll_y);
             let dy = y - cache.fixed_scroll_y;
-            if dy == 0. {
+            if dx == 0. && dy == 0. {
                 return false;
             }
+            cache.fixed_scroll_x = self.scroll_x;
             cache.fixed_scroll_y = y;
-            layout::offset_fixed_boxes(&mut cache.root, &cache.fixed_paths, dy);
+            layout::offset_fixed_boxes(&mut cache.root, &cache.fixed_paths, dx, dy);
             let moved = layout::offset_sticky_boxes(
                 &mut cache.root,
                 &mut cache.sticky_paths,
@@ -1667,14 +1713,22 @@ impl Engine {
                 );
                 // Then the propagated root/body background image (CSS background propagation), at the
                 // canvas origin, scrolled with the page.
-                if let Some((_, bg)) = &self.canvas_bg {
-                    let dst = Rect {
-                        x: 0,
+                if let Some((_, bg, repeat_x)) = &self.canvas_bg {
+                    let mut dst = Rect {
+                        x: -(self.scroll_x.round() as i32),
                         y: -(self.scroll_y.round() as i32),
                         w: bg.w as i32,
                         h: bg.h as i32,
                     };
-                    fb.blit_rgba(dst, &bg.rgba, bg.w, bg.h);
+                    if *repeat_x {
+                        dst.x = -((-dst.x) % dst.w);
+                        while dst.x < dw as i32 {
+                            fb.blit_rgba(dst, &bg.rgba, bg.w, bg.h);
+                            dst.x += dst.w;
+                        }
+                    } else {
+                        fb.blit_rgba(dst, &bg.rgba, bg.w, bg.h);
+                    }
                 }
             }
             _ => {
@@ -1713,7 +1767,7 @@ impl Engine {
                     styles: sheets,
                     ..
                 } => {
-                    let left = 0.0;
+                    let left = -self.scroll_x;
                     let page_max_y = dh as f32;
                     let viewport_height = (page_max_y - header_h).max(1.0);
 
@@ -1792,15 +1846,26 @@ impl Engine {
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,
                             &self.bg_bitmaps,
-                            self.canvas_bg.as_ref().map(|(id, _)| *id),
+                            self.canvas_bg.as_ref().map(|(id, _, _)| *id),
                             &sel_ranges,
                             &mut run_idx,
                             &sel_styles,
                         );
-                        // Overlay scrollbar on the right edge when the page overflows the viewport.
+                        if !cache.viewport_x_hidden {
+                            paint_scrollbar(
+                                &mut fb,
+                                true,
+                                0.,
+                                dw as f32,
+                                cache.content_w,
+                                self.scroll_x,
+                                self.scale,
+                            );
+                        }
                         if !cache.viewport_scroll_hidden {
                             paint_scrollbar(
                                 &mut fb,
+                                false,
                                 header_h,
                                 viewport_height,
                                 cache.content_h,
@@ -1840,14 +1905,14 @@ impl Engine {
         }
 
         // DevTools "Elements" inspector overlay: AFTER the page, draw a translucent fill + 1px
-        // outline over the highlighted node's border box (document→screen by subtracting scroll_y,
+        // outline over the highlighted node's border box (document→screen by subtracting both scroll offsets,
         // matching the rest of paint). Only when a node is set and it has a laid-out rect.
         if let Some(node) = self.inspect_node {
             if let Some(cache) = &self.layout_cache {
                 let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
                 collect_node_rects(&cache.root, &self.state, &cache.styles, &mut rects);
                 if let Some(r) = rects.get(&node.0) {
-                    let x = r.x.round() as i32;
+                    let x = (r.x - self.scroll_x).round() as i32;
                     let y = (r.y - scroll_y).round() as i32;
                     let w = r.width.round().max(0.0) as i32;
                     let h = r.height.round().max(0.0) as i32;
@@ -1894,8 +1959,10 @@ impl Engine {
         self.scroll_y = scroll_y; // persist the clamped offset
         if let (Some(session), Some(cache)) = (&self.session, &mut self.layout_cache) {
             let y_css = scroll_y / self.scale;
-            if cache.script_scroll_y != y_css {
-                session.set_viewport_scroll(y_css);
+            let x_css = self.scroll_x / self.scale;
+            if cache.script_scroll_x != x_css || cache.script_scroll_y != y_css {
+                session.set_viewport_scroll(x_css, y_css);
+                cache.script_scroll_x = x_css;
                 cache.script_scroll_y = y_css;
             }
         }

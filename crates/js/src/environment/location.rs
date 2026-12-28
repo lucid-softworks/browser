@@ -385,7 +385,34 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let proto = prototype(ctx, "History")?;
     let h = ctx.new_object_with_proto(&proto);
     ctx.member_set(&h, "length", Num(1.))?;
-    ctx.member_set(&h, "scrollRestoration", Value::str("auto"))?;
+    let get = ctx.new_native_fn(
+        "scrollRestoration",
+        0,
+        Rc::new(|ctx, _, _| {
+            let _host = enter_host(ctx);
+            Ok(Value::str(if crate::manual_scroll_restoration() {
+                "manual"
+            } else {
+                "auto"
+            }))
+        }),
+    );
+    let set = ctx.new_native_fn(
+        "scrollRestoration",
+        1,
+        Rc::new(|ctx, _, args| {
+            let _host = enter_host(ctx);
+            if let Value::Str(mode) = arg(args, 0) {
+                match mode.as_str() {
+                    "auto" => crate::set_manual_scroll_restoration(false),
+                    "manual" => crate::set_manual_scroll_restoration(true),
+                    _ => {}
+                }
+            }
+            Ok(Undefined)
+        }),
+    );
+    ctx.define_accessor_value(&h, "scrollRestoration", Some(get), Some(set), true);
     ctx.member_set(&h, "state", Null)?;
     ctx.set_realm_value_for_host(g, "window.history", h.clone());
     methods(

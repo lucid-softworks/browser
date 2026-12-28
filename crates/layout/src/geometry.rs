@@ -281,6 +281,34 @@ fn order_subtree(
     });
 }
 
+/// The viewport can reach visible horizontal overflow, including out-of-flow
+/// boxes. Nested scrollports and fixed subtrees own their own overflow.
+pub fn document_scroll_width(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    let mut right = root.dimensions.margin_box().width;
+    let mut pending: Vec<_> = root.children.iter().collect();
+    while let Some(b) = pending.pop() {
+        let style = crate::style_of(b, styles);
+        if style.is_some_and(|s| s.position == style::Position::Fixed) {
+            continue;
+        }
+        let rect = b.dimensions.border_box();
+        right = right.max(rect.x + rect.width);
+        if !b.style.clips_overflow
+            && !style.is_some_and(|s| {
+                s.extra_properties
+                    .get("overflow-x")
+                    .is_some_and(|v| v == "clip")
+            })
+        {
+            pending.extend(&b.children);
+        }
+    }
+    right
+}
+
 /// A definite root height can be shorter than its in-flow content. Include
 /// visible descendant overflow as well as positioned boxes, stopping at
 /// fixed overlays and nested scrollports.
@@ -655,13 +683,13 @@ pub fn viewport_fixed_paths(
 
 /// Adjust outermost fixed boxes for a change in viewport offset. Paths must come
 /// from the same layout tree, before any structural changes.
-pub fn offset_fixed_boxes(root: &mut LayoutBox, paths: &[Vec<usize>], dy: f32) {
+pub fn offset_fixed_boxes(root: &mut LayoutBox, paths: &[Vec<usize>], dx: f32, dy: f32) {
     for path in paths {
         let mut node = &mut *root;
         for &index in path {
             node = &mut node.children[index];
         }
-        translate_layout_subtree(node, 0., dy);
+        translate_layout_subtree(node, dx, dy);
     }
 }
 

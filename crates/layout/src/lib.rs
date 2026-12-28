@@ -41,9 +41,10 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
 }
 pub(crate) use flex::*;
 pub use geometry::{
-    client_rects, collect_used_geometry, document_scroll_height, node_rects, offset_fixed_boxes,
-    offset_sticky_boxes, position_control_caret, translate_layout_subtree, viewport_fixed_paths,
-    viewport_sticky_paths, ClientRects, FixedScrollGeometry, HitRegions, StickyPath,
+    client_rects, collect_used_geometry, document_scroll_height, document_scroll_width, node_rects,
+    offset_fixed_boxes, offset_sticky_boxes, position_control_caret, translate_layout_subtree,
+    viewport_fixed_paths, viewport_sticky_paths, ClientRects, FixedScrollGeometry, HitRegions,
+    StickyPath,
 };
 pub use grid::resolve_unmeasured_grid_tracks;
 pub(crate) use grid::*;
@@ -4361,7 +4362,7 @@ mod tests {
         for inv in [1., 0.5] {
             let mut cache = FixedScrollGeometry::default();
             for dy in [0., 100., -35.5, 290.] {
-                offset_fixed_boxes(&mut tree, &paths, dy);
+                offset_fixed_boxes(&mut tree, &paths, 0., dy);
                 let snapshot = cache.snapshot(&tree, &doc, &styles, &paths, inv);
                 let full = client_rects(&tree, &doc, &styles, inv);
                 assert_eq!(snapshot.bounds, full.bounds);

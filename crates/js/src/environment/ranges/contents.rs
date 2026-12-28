@@ -290,7 +290,7 @@ fn bounds(ctx: &mut Ctx, a: &Point, b: &Point) -> Js {
     if let Some((left, top, w, h)) = rect {
         return points::rect(
             ctx,
-            left.into(),
+            (left - state.viewport_scroll_x.get()).into(),
             (top - state.viewport_scroll_y.get()).into(),
             w.into(),
             h.into(),

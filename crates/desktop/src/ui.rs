@@ -500,6 +500,7 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
             s.send(Command::Wheel {
                 x: event.x * scale,
                 y: event.y * scale,
+                dx: -event.dx * scale,
                 dy: -event.dy * scale,
             });
             tx.live_only();

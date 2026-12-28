@@ -209,8 +209,9 @@ struct HostState {
     frame_image_loads: RefCell<Vec<usize>>,
     /// Rendered canvas prefixes for synchronous 2D readback in this realm.
     canvas_pixels: RefCell<environment::canvas::Readbacks>,
-    /// Vertical scroll offset (CSS px) at the last push. `__rect` subtracts this to make
-    /// `getBoundingClientRect` viewport-relative. No horizontal scroll is tracked.
+    /// Document extents and offsets in CSS pixels. Client rectangles subtract both offsets.
+    viewport_scroll_x: Cell<f32>,
+    doc_width: Cell<f32>,
     viewport_scroll_y: Cell<f32>,
     /// Full document content height (CSS px) at the last push. Reported as
     /// `documentElement.scrollHeight` / `body.scrollHeight` so pages that size off the page height work.
@@ -334,6 +335,8 @@ impl HostState {
             image_natural: RefCell::new(HashMap::new()),
             frame_image_loads: RefCell::default(),
             canvas_pixels: RefCell::default(),
+            viewport_scroll_x: Cell::new(0.),
+            doc_width: Cell::new(0.),
             viewport_scroll_y: Cell::new(0.0),
             doc_height: Cell::new(0.0),
             page_url: RefCell::new(String::new()),
@@ -1720,7 +1723,7 @@ mod tests {
             )
             .0;
         assert_eq!(metrics, "true|true|true|true|1|0|0|0|0");
-        session.set_viewport_scroll(80.);
+        session.set_viewport_scroll(0., 80.);
         assert_eq!(
             session.repl_eval("vp.pageTop + ':' + vp.offsetTop").0,
             "80:0"

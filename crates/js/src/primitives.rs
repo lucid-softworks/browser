@@ -1017,7 +1017,7 @@ pub(crate) fn prim_rect(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeReturn
         }
     };
     let scroll_y = state.viewport_scroll_y.get();
-    let mut left = ax;
+    let mut left = ax - state.viewport_scroll_x.get();
     let mut top = ay - scroll_y;
     if args.length() >= 3 {
         left -= args.get(1).number_value(scope).unwrap_or_default() as f32;
@@ -1253,8 +1253,7 @@ pub(crate) fn prim_elem_metrics(scope: &mut Ctx, args: NativeArgs, rv: &mut Nati
         .unwrap_or(false);
     let (client_w, client_h, client_left, client_top) = client_box.unwrap_or((w, h, 0., 0.));
     let (sw, sh) = if is_root {
-        // Viewport width ≈ the root border-box width here; full document height for scrollHeight.
-        (w, state.doc_height.get().max(h))
+        (state.doc_width.get().max(w), state.doc_height.get().max(h))
     } else {
         // Count a clipping box itself, then propagate only the axes on which
         // its descendants can still contribute to the owner's scrolling area.
