@@ -104,14 +104,28 @@ pub fn restyle_edits(
     if forced_colors_active() {
         return None;
     }
-    let mut names = Vec::new();
+    let mut removed = Vec::new();
+    let mut structural = false;
     let mut roots = Vec::new();
     let mut reflow = false;
     for id in changed {
         let before = old.get(id);
         let after = doc.get(id);
+        // A connected parent with a changed child list owns the entire
+        // update for an attached or detached branch. A move between live
+        // parents can change inherited state on both sides.
+        if before.parent != after.parent {
+            if old.in_document(id) && doc.in_document(id) {
+                return None;
+            }
+            continue;
+        }
+        // The edited live ancestor covers descendants whose connection changed.
+        if !doc.in_document(id) || !old.in_document(id) {
+            continue;
+        }
         if let (dom::NodeData::Text(a), dom::NodeData::Text(b)) = (&before.data, &after.data) {
-            if before.parent != after.parent || a.trim().is_empty() != b.trim().is_empty() {
+            if a.trim().is_empty() != b.trim().is_empty() {
                 return None;
             }
             reflow = true;
@@ -130,18 +144,25 @@ pub fn restyle_edits(
             return None;
         }
         if before.children != after.children {
-            // Existing siblings can acquire new :last-child and :nth-last-*
-            // matches. Revisit the parent and all children, including the new
-            // descendants. Removals and moves need old-scope invalidation.
-            if !after.children.starts_with(&before.children)
-                || after.children[before.children.len()..]
-                    .iter()
-                    .any(|node| node.0 < old.len())
-                || is_empty_element(doc, id) != is_empty_element(old, id)
-            {
+            // Recompute siblings as well as the inserted content. Their
+            // position, adjacency and structural pseudo-classes may change.
+            // Only evict branches actually removed from this parent.
+            if !after.children.starts_with(&before.children) {
+                let retained: std::collections::HashSet<_> =
+                    after.children.iter().copied().collect();
+                removed.extend(
+                    before
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|n| !retained.contains(n)),
+                );
+            }
+            // Group state and :checked can change outside an edited option.
+            if matches!(b.tag.as_str(), "select" | "optgroup") {
                 return None;
             }
-            names.push(":has");
+            structural = true;
             reflow = true;
         }
         let mut check = before.clone();
@@ -160,19 +181,44 @@ pub fn restyle_edits(
             }
             if b.tag == "img" && matches!(name.as_str(), "height" | "width" | "src") {
                 reflow = true;
-            } else if name != "style" && name != "class" && !name.starts_with("aria-") {
-                return None;
+            } else {
+                let local = matches!(name.as_str(), "style" | "hidden" | "class")
+                    || name.starts_with("aria-")
+                    || (name.starts_with("data-")
+                        && !matches!(name.as_str(), "data-base-url" | "data-frame-host"))
+                    || (b.tag.contains('-')
+                        && b.namespace.is_none()
+                        && !name.starts_with("data-")
+                        && !matches!(
+                            name.as_str(),
+                            "id" | "lang" | "dir" | "is" | "slot" | "tabindex" | "xml:lang"
+                        ));
+                if !local {
+                    return None;
+                }
             }
-            names.push(name.as_str());
         }
         roots.push(id);
+    }
+    if structural {
+        // A detached hovered or focused descendant can affect ancestors
+        // outside the edited branch through :hover or :focus-within.
+        for id in [interaction_hovered(), interaction_focused()]
+            .into_iter()
+            .flatten()
+            .map(dom::NodeId)
+        {
+            if id.0 >= old.len() || old.in_document(id) != doc.in_document(id) {
+                return None;
+            }
+        }
     }
     if roots.is_empty() {
         return Some(reflow);
     }
     let index = prepare_document(doc, sheets);
     let nonlocal = index.nonlocal.get_or_init(|| {
-        let mut names = std::collections::HashSet::new();
+        let mut tests = NonlocalSelectors::default();
         for entry in index
             .by_class
             .values()
@@ -181,14 +227,11 @@ pub fn restyle_edits(
             .flatten()
             .chain(&index.universal)
         {
-            entry
-                .compiled
-                .selector
-                .nonlocal_attributes(&mut names, false);
+            tests.record(&entry.compiled.selector, false);
         }
-        names
+        tests
     });
-    if names.iter().any(|name| nonlocal.contains(*name)) {
+    if nonlocal.affected(old, doc, &roots, structural) {
         return None;
     }
     let mut updated = HashMap::new();
@@ -218,6 +261,12 @@ pub fn restyle_edits(
                 &mut updated,
             );
         }
+    }
+    // All validation is complete. Evict the old descendants before
+    // installing replacements, including nodes reinserted in this turn.
+    while let Some(id) = removed.pop() {
+        styles.remove(&id);
+        removed.extend(old.get(id).children.iter().copied());
     }
     for (id, next) in updated {
         if styles.get(&id) != Some(&next) {
@@ -779,7 +828,7 @@ impl std::ops::Deref for SelectorIndex<'_> {
 // :has match cache local to this document traversal.
 #[derive(Default)]
 pub(crate) struct SelectorBuckets {
-    nonlocal: std::cell::OnceCell<std::collections::HashSet<String>>,
+    nonlocal: std::cell::OnceCell<NonlocalSelectors>,
     classes: std::cell::OnceCell<Rc<ClassDependencies>>,
     pub(crate) by_id: HashMap<String, Vec<Entry>>,
     pub(crate) by_class: HashMap<String, Vec<Entry>>,

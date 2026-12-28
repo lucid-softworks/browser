@@ -292,7 +292,8 @@ impl Document {
         Some(changed)
     }
 
-    fn in_document(&self, mut id: NodeId) -> bool {
+    /// Whether this node's parent chain reaches the document root.
+    pub fn in_document(&self, mut id: NodeId) -> bool {
         for _ in 0..self.len {
             if id == self.root() {
                 return true;

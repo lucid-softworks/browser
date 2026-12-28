@@ -885,6 +885,88 @@ mod tests {
     }
 
     #[test]
+    fn incremental_cascade_replaces_prebuilt_branches_and_evicts_descendants() {
+        let mut doc = html::parse(
+            "<html><body><section><p><span>old</span></p></section><aside></aside></body></html>",
+        );
+        let section = elem(&doc, |e| e.tag == "section");
+        let p = elem(&doc, |e| e.tag == "p");
+        let fragment = doc.alloc(NodeData::DocumentFragment, None);
+        let article = doc.append_element(fragment, "article");
+        doc.append_element(article, "b");
+        let sheets = [css::parse(
+            "section article:first-child {color:red} section:empty {background:green}",
+        )];
+        let mut map = cascade(&doc, &sheets);
+        let old = doc.clone();
+        doc.get_mut(section).children = vec![article];
+        doc.get_mut(p).parent = None;
+        doc.get_mut(fragment).children.clear();
+        doc.get_mut(article).parent = Some(section);
+        assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(true));
+        assert_eq!(map, cascade(&doc, &sheets));
+        let old = doc.clone();
+        doc.get_mut(section).children.clear();
+        doc.get_mut(article).parent = None;
+        assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(true));
+        assert_eq!(map, cascade(&doc, &sheets));
+        for selector in ["section:empty + aside", "section:has(article)"] {
+            let sheets = [css::parse(&format!("{selector} {{color:red}}"))];
+            let mut map = cascade(&old, &sheets);
+            assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), None);
+            assert_eq!(map, cascade(&old, &sheets));
+        }
+    }
+
+    #[test]
+    fn incremental_cascade_checks_changed_class_tokens_for_sibling_rules() {
+        let mut doc = html::parse("<html><body><section></section><aside></aside></body></html>");
+        let section = elem(&doc, |e| e.tag == "section");
+        let sheets = [css::parse(".active + aside {color:blue}")];
+        let mut map = cascade(&doc, &sheets);
+        for (class, expected) in [("other", Some(false)), ("active", None)] {
+            let old = doc.clone();
+            let NodeData::Element(e) = &mut doc.get_mut(section).data else {
+                unreachable!()
+            };
+            e.attrs.insert("class".into(), class.into());
+            assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), expected);
+            assert_eq!(map, cascade(&old, &sheets));
+        }
+    }
+
+    #[test]
+    fn incremental_cascade_checks_relative_anchors_outside_the_edit() {
+        let mut doc = html::parse(
+            "<html><body><header></header><section><div></div></section></body></html>",
+        );
+        let div = elem(&doc, |e| e.tag == "div");
+        let old = doc.clone();
+        doc.append_element(div, "b");
+        for (selector, expected) in [
+            ("header:has(+ section b)", None),
+            ("header:has(~ section b)", None),
+            ("body:not(:has(section b))", None),
+            ("header:has(b)", Some(true)),
+            ("section.unrelated:has(b)", Some(true)),
+            ("section:has(> b)", None),
+            ("section:has(div)", None),
+        ] {
+            let sheets = [css::parse(&format!("{selector} {{ color:red }}"))];
+            let mut map = cascade(&old, &sheets);
+            assert_eq!(
+                restyle_edits(&doc, &old, &sheets, &mut map),
+                expected,
+                "{selector}"
+            );
+            assert_eq!(
+                map,
+                cascade(if expected.is_some() { &doc } else { &old }, &sheets)
+            );
+        }
+    }
+
+    #[test]
     fn incremental_cascade_rejects_edits_affecting_relatives_without_partial_updates() {
         for selector in [
             "section:has([aria-expanded])",
