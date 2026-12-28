@@ -391,9 +391,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     hidden(ctx, &doc, "nodeName", Value::str("#document"))?;
     let f = ctx.new_native_fn("getElementsByName", 1, Rc::new(by_name));
     hidden(ctx, &doc, "getElementsByName", f)?;
-    let proto = prototype(ctx, "Document")?;
-    // The initial document is bound before its interface exists. Relocate
-    // those early descriptors so prototype inspection and overrides work.
+    // Query methods are already on Document.prototype. Only move descriptors
+    // installed directly on the document before its interface existed.
     for key in ["open", "close", "write", "writeln", "cookie"] {
         let args = [doc.clone(), Value::str(key)];
         let desc = collections::reflect(ctx, "getOwnPropertyDescriptor", &args)?;
