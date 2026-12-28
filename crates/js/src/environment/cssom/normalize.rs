@@ -241,6 +241,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
         {
             anchor::serialize(&s, 0).unwrap_or(s)
         }
+        "text-decoration-line" => style::text_decoration_line(&s).unwrap_or_default(),
         "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
             super::shorthand::grid::line(v.trim()).unwrap_or(s)
         }

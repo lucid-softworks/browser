@@ -1337,6 +1337,7 @@ pub(crate) fn compute_element_style<'a>(
         "shape-outside",
         "object-position",
         "text-overflow",
+        "text-decoration-line",
         "unicode-bidi",
         "overflow-x",
         "overflow-y",

@@ -669,11 +669,11 @@ impl ComputedStyle {
                 if self.underline {
                     parts.push("underline");
                 }
-                if self.line_through {
-                    parts.push("line-through");
-                }
                 if self.overline {
                     parts.push("overline");
+                }
+                if self.line_through {
+                    parts.push("line-through");
                 }
                 if parts.is_empty() {
                     "none".to_string()

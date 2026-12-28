@@ -424,10 +424,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "paint-order" => v == "normal" || groups(v, &["fill", "stroke", "markers"]),
         "text-anchor" => one("start middle end", v),
         "text-decoration-style" => one("solid double dotted dashed wavy", v),
-        "text-decoration-line" => {
-            one("none spelling-error grammar-error", v)
-                || groups(v, &["underline", "overline", "line-through", "blink"])
-        }
+        "text-decoration-line" => style::text_decoration_line(v).is_some(),
         "display" => style::display_value(v).is_some(),
         "shape-margin" => dimension(v),
         "mask" => shorthand::mask::expand(v).is_some(),

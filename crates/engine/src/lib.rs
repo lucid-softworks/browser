@@ -10219,6 +10219,20 @@ mod tests {
     }
 
     #[test]
+    fn text_decoration_line_serializes_the_set_in_grammar_order() {
+        let mut e = load_rendered("<div></div>", "decoration.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelector('div'),s=el.style;
+            s.textDecorationLine='overline underline';
+            const out=[s.textDecorationLine];
+            s.textDecorationLine='blink line-through underline overline';
+            s.textDecorationLine='overline overline';
+            out.push(s.textDecorationLine, getComputedStyle(el).textDecorationLine);
+            return out.join('|');
+        })()"#),"underline overline|underline overline line-through blink|underline overline line-through blink");
+    }
+
+    #[test]
     fn authored_underline_geometry_and_color() {
         if SystemFont::load().is_none() {
             return;
