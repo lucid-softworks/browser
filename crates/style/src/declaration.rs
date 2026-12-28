@@ -2424,6 +2424,7 @@ pub(crate) fn apply_declaration(
                 style.extra_properties.insert(prop.into(), value);
             }
         }
+        "min-height" if val.eq_ignore_ascii_case("inherit") => style.min_height = parent.min_height,
         "position" => match val.trim().to_ascii_lowercase().as_str() {
             "static" => style.position = Position::Static,
             "relative" => style.position = Position::Relative,
