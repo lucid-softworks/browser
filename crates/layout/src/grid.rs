@@ -75,7 +75,7 @@ pub(crate) fn layout_grid(
     measurer: &dyn TextMeasurer,
 ) -> f32 {
     let cs = style_of(boxx, styles).cloned().unwrap_or_default();
-    let content = boxx.dimensions.content;
+    let mut content = boxx.dimensions.content;
 
     // In-flow item indices.
     let mut items: Vec<usize> = boxx
@@ -296,6 +296,16 @@ pub(crate) fn layout_grid(
 
     // Size newly created implicit columns using the existing Auto track policy.
     col_tracks.resize(num_cols, style::TrackSize::Auto);
+    // Under a max-content constraint, auto tracks grow to each column’s
+    // max-content contribution, including implicit columns. Sharing the
+    // viewport width would wrap each card before its scroller could overflow.
+    if cs.width_max_content && !row_lanes {
+        for track in &mut col_tracks {
+            if *track == style::TrackSize::Auto {
+                *track = style::TrackSize::MaxContent;
+            }
+        }
+    }
     // Resolve single-column contributions before sharing space with other tracks.
     let mut minima = vec![0f32; num_cols];
     let mut maxima = vec![0f32; num_cols];
@@ -370,6 +380,11 @@ pub(crate) fn layout_grid(
     for c in 0..num_cols {
         col_x[c + 1] =
             col_x[c] + col_widths[c] + if c + 1 < num_cols { cs.column_gap } else { 0.0 };
+    }
+
+    if cs.width_max_content && !row_lanes {
+        content.width = clamp_width(boxx, col_x[num_cols], content.width, styles);
+        boxx.dimensions.content.width = content.width;
     }
 
     // Regular grids resolve widths inside a column span. Lane widths were

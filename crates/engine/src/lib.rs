@@ -4690,6 +4690,42 @@ mod tests {
     }
 
     #[test]
+    fn max_content_grid_keeps_implicit_columns_in_a_clipped_strip() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                main { width:180px; overflow:hidden }
+                section { display:grid; width:max-content; column-gap:8px }
+                article { display:grid; grid-row:1/span 2 }
+                div { display:grid; padding:12px }
+                p { margin:0; width:120px; height:20px }
+                article:nth-child(2) p { width:80px }
+            </style>
+            <main><section>
+                <article><div><p>Activity</p></div></article>
+                <article><div><p>25M+</p></div></article>
+                <article><div><p>More activity</p></div></article>
+            </section></main>"#,
+            "browser-max-content-grid.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll("main,section,article,div"), el => {
+                    const r = el.getBoundingClientRect();
+                    return [r.x,r.width].join();
+                }).join("|")"#
+            ),
+            "0,180|0,408|0,144|0,144|152,104|152,104|264,144|264,144"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(280,16).closest('article') === null"),
+            "true"
+        );
+    }
+
+    #[test]
     fn grid_auto_margins_absorb_remaining_inline_space() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
