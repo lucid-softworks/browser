@@ -9,36 +9,39 @@ mod video;
 
 type Shared = Arc<Mutex<Stream>>;
 
-fn supported(mime: &str) -> bool {
+#[derive(PartialEq)]
+enum Track {
+    Audio,
+    Video,
+}
+
+// The container label alone does not identify a track. An AAC-only
+// initialization segment can also be supplied under video/mp4.
+fn track(mime: &str) -> Option<Track> {
     if elements::mp4(mime) {
-        return true;
+        return Some(Track::Video);
     }
     let lower = mime.trim().to_ascii_lowercase();
-    let Some((kind, params)) = lower.split_once(';') else {
-        return false;
-    };
-    let Some((key, value)) = params.split_once('=') else {
-        return false;
-    };
+    let (kind, params) = lower.split_once(';')?;
+    let (key, value) = params.split_once('=')?;
     if key.trim() != "codecs" {
-        return false;
+        return None;
     }
     let value = value.trim();
     let codecs = value
         .strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
         .unwrap_or(value);
-    if kind.trim() == "audio/mp4" {
-        return codecs == "mp4a.40.2";
+    if codecs == "mp4a.40.2" {
+        return matches!(kind.trim(), "audio/mp4" | "video/mp4").then_some(Track::Audio);
     }
-    let Some((a, b)) = codecs.split_once(',') else {
-        return false;
-    };
+    let (a, b) = codecs.split_once(',')?;
     let video = match (a.trim(), b.trim()) {
         ("mp4a.40.2", v) | (v, "mp4a.40.2") => v,
-        _ => return false,
+        _ => return None,
     };
-    kind.trim() == "video/mp4" && elements::mp4(&format!("video/mp4; codecs={video}"))
+    (kind.trim() == "video/mp4" && elements::mp4(&format!("video/mp4; codecs={video}")))
+        .then_some(Track::Video)
 }
 fn room(stream: &mut Stream, len: usize, audio: bool) -> bool {
     if audio {
@@ -225,17 +228,17 @@ fn source_method(ctx: &mut Ctx, source: Value, op: &str, args: &[Value]) -> Js {
             if mime.is_empty() {
                 return Err(ctx.make_error("TypeError", "Empty media type"));
             }
-            if !supported(&mime) {
+            let Some(kind) = track(&mime) else {
                 return Err(exception(
                     ctx,
                     "NotSupportedError",
                     "Unsupported media type",
                 ));
-            }
+            };
             if &*field(ctx, &source, "readyState")? != "open" {
                 return Err(invalid(ctx));
             }
-            let audio = mime.trim().to_ascii_lowercase().starts_with("audio/");
+            let audio = kind == Track::Audio;
             for b in buffers {
                 let info = get(ctx, &b)?;
                 if flag(ctx, &info, "audio")? == audio {
@@ -484,7 +487,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             if args.is_empty() {
                 return Err(ctx.make_error("TypeError", "Missing media type"));
             }
-            Ok(Bool(supported(&ctx.coerce_string(&args[0])?)))
+            Ok(Bool(track(&ctx.coerce_string(&args[0])?).is_some()))
         }),
     );
     hidden(ctx, &ctor, "isTypeSupported", query)?;

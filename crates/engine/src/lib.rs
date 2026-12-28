@@ -4827,6 +4827,42 @@ mod tests {
     }
 
     #[test]
+    fn media_source_routes_aac_under_video_mp4_to_audio() {
+        let audio = include_bytes!("../tests/fixtures/tone.mp4");
+        let video = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let mut e = load_rendered(
+            &format!(
+                r#"<video></video><script>
+        var v=document.querySelector('video'), m=new MediaSource(), a,b,log=[];
+        v.src=URL.createObjectURL(m);
+        m.onsourceopen=()=>{{
+            const mime='video/mp4;codecs="mp4a.40.2"';
+            log.push(MediaSource.isTypeSupported(mime));
+            a=m.addSourceBuffer(mime);
+            for (const type of ['audio/mp4; codecs="mp4a.40.2"', 'video/mp4; codecs="mp4a.40.5"']) {{
+                try{{m.addSourceBuffer(type)}}catch(err){{log.push(err.name)}}
+            }}
+            b=m.addSourceBuffer('video/mp4;codecs="avc1.4D401E"');
+            a.appendBuffer(new Uint8Array({audio:?}));
+            b.appendBuffer(new Uint8Array({video:?}));
+        }};
+        </script>"#
+            ),
+            "browser_video_mp4_audio.html",
+            80,
+            80,
+        );
+        for _ in 0..6 {
+            e.tick();
+        }
+        assert_eq!(
+            e.console_eval("log.join()"),
+            "true,QuotaExceededError,NotSupportedError"
+        );
+        assert_eq!(e.console_eval("a.buffered.end(0)>0.24 && b.buffered.end(0)===2 && v.buffered.end(0)===a.buffered.end(0)"),"true");
+    }
+
+    #[test]
     fn media_source_aac_output_and_track_removal() {
         // ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=0.25
         // -c:a aac -profile:a aac_low -movflags empty_moov+default_base_moof
