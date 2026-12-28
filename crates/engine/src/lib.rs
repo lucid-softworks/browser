@@ -4737,6 +4737,22 @@ mod tests {
     }
 
     #[test]
+    fn generated_content_preserves_keywords_and_rejects_malformed_lists() {
+        let mut e = load_rendered("<div></div>", "generated.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelector('div'),s=el.style;
+            s.content='open-quote';
+            const out=[getComputedStyle(el).content];
+            s.content='open-quote "hello" close-quote / "alt"';
+            for(const bad of ['attr()', 'counters(name)', 'counter()', '"ok" / no-open-quote', 'counter(a, symbols(numeric "x"))']) {
+                s.content=bad;
+            }
+            out.push(s.content,getComputedStyle(el).content);
+            return out.join('|')
+        })()"#),r#"open-quote|open-quote "hello" close-quote / "alt"|open-quote "hello" close-quote / "alt""#);
+    }
+
+    #[test]
     fn fixed_generated_overlay_stays_in_place_during_scroll() {
         let mut e = load_rendered(
             r#"<!doctype html><style>body{margin:0;height:800px}
