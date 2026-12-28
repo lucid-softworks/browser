@@ -264,6 +264,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
             style::serialize_absolute_color(&s).unwrap_or(s)
         }
         "color" => style::serialize_relative_rgb(&s).unwrap_or(s),
+        "box-shadow" => style::serialize_box_shadow(&s).unwrap_or_default(),
         "flex-basis" => canonical_factor(&s, false),
         "position-area" => style::position_area(&s, false).unwrap_or_default(),
         "align-self" | "justify-self" | "align-content"

@@ -909,61 +909,128 @@ pub(crate) fn split_stop(part: &str) -> (&str, Option<(f32, f32)>) {
     (trimmed, None)
 }
 
-/// Parse a `box-shadow` value (comma-separated list) into [`BoxShadow`] layers. Each layer is
-/// `[inset]? <dx> <dy> [<blur>] [<spread>] [<color>]`. Color defaults to `current` (currentColor).
-/// Returns an empty vec if nothing parsed.
+/// Each shadow has one contiguous run of two to four lengths. Color
+/// and inset may precede or follow that run in either order.
+struct Shadow<'a> {
+    inset: bool,
+    color: Option<&'a str>,
+    lengths: Vec<&'a str>,
+}
+fn shadows(v: &str) -> Option<Vec<Shadow<'_>>> {
+    if v.trim().eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    registration::values(v, '#')?
+        .into_iter()
+        .map(|layer| {
+            let mut shadow = Shadow {
+                inset: false,
+                color: None,
+                lengths: Vec::new(),
+            };
+            let mut finished = false;
+            for token in registration::values(layer, '+')? {
+                if token.eq_ignore_ascii_case("inset") {
+                    if shadow.inset {
+                        return None;
+                    }
+                    shadow.inset = true;
+                } else if !token.eq_ignore_ascii_case("inherit")
+                    && parse_rgba_ctx(token, (0, 0, 0), (0, 0, 0)).is_some()
+                {
+                    if shadow.color.replace(token).is_some() {
+                        return None;
+                    }
+                } else {
+                    if finished || shadow.lengths.len() == 4 {
+                        return None;
+                    }
+                    let lower = token.to_ascii_lowercase();
+                    if let Some((n, unit)) = math::numeric(&lower) {
+                        if !(math::unit(unit) || unit.is_empty() && n == 0.)
+                            || !n.is_finite()
+                            || shadow.lengths.len() == 2 && n < 0.
+                        {
+                            return None;
+                        }
+                    } else if lower.contains('%')
+                        || math::Metrics::current(16.).length(&lower, None).is_none()
+                    {
+                        return None;
+                    }
+                    shadow.lengths.push(token);
+                    continue;
+                }
+                finished = !shadow.lengths.is_empty();
+            }
+            (shadow.lengths.len() >= 2).then_some(shadow)
+        })
+        .collect()
+}
+
+pub fn serialize_box_shadow(v: &str) -> Option<String> {
+    let layers = shadows(v)?;
+    if layers.is_empty() {
+        return Some("none".into());
+    }
+    Some(
+        layers
+            .into_iter()
+            .map(|s| {
+                let mut tokens: Vec<_> = s.color.into_iter().collect();
+                tokens.extend(s.lengths.into_iter().map(|v| {
+                    if math::numeric(v) == Some((0., "")) {
+                        "0px"
+                    } else {
+                        v
+                    }
+                }));
+                if s.inset {
+                    tokens.push("inset");
+                }
+                tokens.join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 pub(crate) fn parse_box_shadows(
     val: &str,
     current: (u8, u8, u8),
     inherited: (u8, u8, u8),
+    font_size: f32,
 ) -> Vec<BoxShadow> {
-    let v = val.trim();
-    if v.eq_ignore_ascii_case("none") || v.is_empty() {
+    let Some(layers) = shadows(val) else {
         return Vec::new();
-    }
-    let mut out = Vec::new();
-    for layer in split_top_commas(v) {
-        let mut inset = false;
-        let mut lengths: Vec<f32> = Vec::new();
-        let mut color: Option<Rgba> = None;
-        // Tokenize respecting parens (so `rgba(0,0,0,.5)` stays one token).
-        for tok in tokenize_paren_aware(&layer) {
-            let tl = tok.to_ascii_lowercase();
-            if tl == "inset" {
-                inset = true;
-                continue;
+    };
+    layers
+        .into_iter()
+        .map(|s| {
+            let length = |i: usize| {
+                s.lengths
+                    .get(i)
+                    .and_then(|t| parse_length_fs(t, font_size))
+                    .unwrap_or_default()
+            };
+            BoxShadow {
+                inset: s.inset,
+                dx: length(0),
+                dy: length(1),
+                blur: length(2).max(0.),
+                spread: length(3),
+                color: s
+                    .color
+                    .and_then(|v| parse_rgba_ctx(v, current, inherited))
+                    .unwrap_or(Rgba {
+                        r: current.0,
+                        g: current.1,
+                        b: current.2,
+                        a: 255,
+                    }),
             }
-            if lengths.len() < 4 {
-                if let Some(px) = parse_length(&tok) {
-                    lengths.push(px);
-                    continue;
-                }
-            }
-            if color.is_none() {
-                if let Some(c) = parse_rgba_ctx(&tok, current, inherited) {
-                    color = Some(c);
-                    continue;
-                }
-            }
-        }
-        if lengths.len() < 2 {
-            continue; // need at least dx, dy
-        }
-        out.push(BoxShadow {
-            inset,
-            dx: lengths[0],
-            dy: lengths[1],
-            blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
-            spread: lengths.get(3).copied().unwrap_or(0.0),
-            color: color.unwrap_or(Rgba {
-                r: current.0,
-                g: current.1,
-                b: current.2,
-                a: 255,
-            }),
-        });
-    }
-    out
+        })
+        .collect()
 }
 
 /// Tokenize a value on whitespace, keeping balanced parens together (so functional colors with

@@ -2200,7 +2200,7 @@ pub(crate) fn apply_declaration(
             }
         }
         "box-shadow" => {
-            let shadows = parse_box_shadows(val, current_color, inherited_color);
+            let shadows = parse_box_shadows(val, current_color, inherited_color, style.font_size);
             if val.trim().eq_ignore_ascii_case("none") {
                 style.box_shadows.clear();
             } else if !shadows.is_empty() {
