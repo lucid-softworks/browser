@@ -411,7 +411,26 @@ pub(crate) fn layout_grid(
         let laid = if matches!(child.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
             child.dimensions.content.height
         } else {
-            layout_flex_item_contents(child, ctx, styles, measurer)
+            // The track has supplied a definite inline size even when the
+            // item has no explicit width. Reserve its preferred block size
+            // in the auto row before any descendants or images have loaded.
+            let preferred = if ccs.height.is_none() && ccs.height_pct.is_none() {
+                ratio_content_height(
+                    &ccs,
+                    cw,
+                    edges_h - m.left - m.right,
+                    edges_v - m.top - m.bottom,
+                )
+            } else {
+                None
+            };
+            // Percentage-height descendants depend on this definite ratio size,
+            // even during the measurement pass before external images load.
+            if let Some(height) = preferred {
+                child.dimensions.content.height = height;
+            }
+            let natural = layout_flex_item_contents(child, ctx, styles, measurer);
+            natural.max(preferred.unwrap_or_default())
         };
         measured_h[p.idx] = laid;
         let mb_top = child.dimensions.margin_box().y;
@@ -481,10 +500,17 @@ pub(crate) fn layout_grid(
         .children
         .iter()
         .map(|c| {
-            match style_of(c, styles)
-                .map(|s| s.align_self)
-                .unwrap_or(style::AlignSelf::Auto)
-            {
+            let item = style_of(c, styles);
+            // Normal alignment preserves a preferred ratio in a taller row.
+            // Explicit stretch still fills the row.
+            if item.is_some_and(|s| {
+                s.aspect_ratio.is_some()
+                    && (s.align_self_css == "normal"
+                        || s.align_self_css == "auto" && cs.align_items_css == "normal")
+            }) {
+                return style::AlignSelf::FlexStart;
+            }
+            match item.map(|s| s.align_self).unwrap_or(style::AlignSelf::Auto) {
                 style::AlignSelf::Auto => crate::flex::align_items_to_self(cs.align_items),
                 other => other,
             }

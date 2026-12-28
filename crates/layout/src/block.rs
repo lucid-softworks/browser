@@ -332,13 +332,8 @@ fn layout_block_beside_floats(
         .map(|h| if border_box { (h - pb_v).max(0.0) } else { h })
         .or_else(|| {
             let cs = style_of(boxx, styles)?;
-            let ratio = cs.aspect_ratio.filter(|ratio| *ratio > 0.0)?;
             explicit_w?;
-            Some(if border_box && !cs.aspect_ratio_auto {
-                ((content_width + pb_h) / ratio - pb_v).max(0.0)
-            } else {
-                (content_width / ratio).max(0.0)
-            })
+            ratio_content_height(cs, content_width, pb_h, pb_v)
         });
     boxx.dimensions.content = Rect {
         x,

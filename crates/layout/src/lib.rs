@@ -5074,6 +5074,65 @@ mod tests {
     }
 
     #[test]
+    fn grid_ratio_sets_the_basis_for_percentage_height_images() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;width:320px");
+        let tile = doc.append_element(grid, "div");
+        set_attr(&mut doc, tile, "style", "aspect-ratio:4/3");
+        let img = doc.append_element(tile, "img");
+        set_attr(
+            &mut doc,
+            img,
+            "style",
+            "display:block;width:100%;height:100%",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let sizes = HashMap::from([(img, (80., 80.))]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &sizes, None);
+        for id in [grid, tile, img] {
+            let rect = find_box(&tree, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((rect.width, rect.height), (320., 240.));
+        }
+    }
+
+    #[test]
+    fn grid_auto_rows_reserve_ratio_boxes_before_images_load() {
+        let item = (
+            "box-sizing:border-box;aspect-ratio:2/3;border:1px solid",
+            "",
+        );
+        let posters = grid_item_rects(
+            "display:grid;width:472px;grid-template-columns:repeat(3,1fr);gap:8px",
+            &[item; 9],
+        );
+        assert_eq!(posters.len(), 9);
+        for (i, rect) in posters.iter().enumerate() {
+            assert_eq!((rect.width, rect.height), (152., 228.));
+            assert_eq!(
+                (rect.x, rect.y),
+                ((i % 3) as f32 * 160., (i / 3) as f32 * 236.)
+            );
+        }
+        let mixed = grid_item_rects(
+            "display:grid;width:600px;grid-template-columns:repeat(4,1fr)",
+            &[
+                ("aspect-ratio:2/3;border:2px solid", ""),
+                ("aspect-ratio:2/3;align-self:stretch", ""),
+                ("aspect-ratio:2/3;height:40px", ""),
+                ("height:300px", ""),
+            ],
+        );
+        assert_eq!(
+            (mixed[0].height, mixed[1].height, mixed[2].height),
+            (223., 300., 40.)
+        );
+    }
+
+    #[test]
     fn grid_stretches_only_auto_sizes_without_auto_margins() {
         for (rule, expected) in [
             ("place-self:stretch", (0., 0., 100., 80.)),
