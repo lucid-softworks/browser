@@ -2,6 +2,7 @@ use crate::*;
 
 pub(crate) struct CachedCascade {
     version: u64,
+    baseline: Option<(dom::Document, Rc<[css::Stylesheet]>)>,
     styles: HashMap<dom::NodeId, style::ComputedStyle>,
     scope: CascadeScope,
     additional_scopes: Vec<CascadeScope>,
@@ -20,17 +21,35 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     sync_style_context(state);
     let version = state.dom_version.get();
     let mut cache = state.computed_cache.borrow_mut();
-    let current = cache.as_ref().filter(|c| c.version == version);
-    if current.is_some_and(|c| {
-        c.scope == CascadeScope::Document
-            || c.scope == target
-            || c.additional_scopes.contains(&target)
-            || matches!(target, CascadeScope::Element(id) if c.styles.contains_key(&id))
-    }) {
+    if cache
+        .as_ref()
+        .filter(|c| c.version == version)
+        .is_some_and(|c| {
+            c.scope == CascadeScope::Document
+                || c.scope == target
+                || c.additional_scopes.contains(&target)
+                || matches!(target, CascadeScope::Element(id) if c.styles.contains_key(&id))
+        })
+    {
         return;
     }
     let doc = state.doc.borrow();
     let sheets = state.author_sheets(&doc);
+    if let Some(c) = cache.as_mut() {
+        if let Some((old, previous)) = &mut c.baseline {
+            if Rc::ptr_eq(previous, &sheets) {
+                if let Some(reflow) = style::restyle_edits(&doc, old, &sheets, &mut c.styles) {
+                    if !reflow && state.rects_dom_version.get() == c.version {
+                        state.rects_dom_version.set(version);
+                    }
+                    *old = doc.clone();
+                    c.version = version;
+                    return;
+                }
+            }
+        }
+    }
+    let current = cache.as_ref().filter(|c| c.version == version);
     // A few reads of different labels or controls after a mutation should
     // not style thousands of unrelated siblings. Cache at most three paths
     // or small branches before promoting a scan to a document cascade.
@@ -54,6 +73,7 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
                 *cache = Some(CachedCascade {
                     version,
                     styles,
+                    baseline: None,
                     scope: target,
                     classes,
                     additional_scopes: Vec::new(),
@@ -67,6 +87,7 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     *cache = Some(CachedCascade {
         version,
         styles,
+        baseline: (doc.len() >= 1024).then(|| (doc.clone(), sheets)),
         classes: Some(classes),
         scope: CascadeScope::Document,
         additional_scopes: Vec::new(),
@@ -1540,9 +1561,19 @@ mod cascade_tests {
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
         assert_eq!(read(d), "d");
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() >= 1024);
+        // A local edit after promotion patches the existing full map.
+        // A later read of an unrelated branch should need no new cascade.
+        let cached = || {
+            let cache = state.computed_cache.borrow();
+            let c = cache.as_ref().unwrap();
+            assert!(c.scope == CascadeScope::Document);
+            std::ptr::from_ref(&c.styles[&d])
+        };
+        let footer = cached();
         set_dom_attribute(&state, a, "style".into(), "text-transform:none".into());
         assert_eq!(read(a), "a");
-        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        assert_eq!(cached(), footer);
+        assert_eq!(read(d), "d");
     }
 
     #[test]

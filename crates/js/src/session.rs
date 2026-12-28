@@ -148,6 +148,11 @@ pub(crate) enum SessionCmd {
     /// onto `HostState` so `getBoundingClientRect()` / `offsetWidth` / `scrollHeight` etc. can read
     /// real geometry. Fire-and-forget: no reply (the engine does not block on this).
     SetRects(Box<LayoutSnapshot>),
+    SetScrollRects {
+        geometry: layout::ClientRects,
+        hit_regions: layout::HitRegions,
+        scroll_y_css: f32,
+    },
     /// Cached document rects remain valid when only the viewport moves.
     SetViewportScroll(f32),
     /// Push the engine's freshly-rasterized canvas/image pixels onto `HostState` so `getImageData`
@@ -662,6 +667,21 @@ impl Session {
     /// the rects on `HostState`; the next geometry read serves them.
     pub fn set_layout_rects(&self, snapshot: LayoutSnapshot) {
         let _ = self.tx.send(SessionCmd::SetRects(Box::new(snapshot)));
+    }
+
+    /// A fixed or sticky subtree moved without changing layout. Retain used
+    /// margins, insets, grid tracks and resource state from the last layout.
+    pub fn set_scroll_rects(
+        &self,
+        geometry: layout::ClientRects,
+        hit_regions: layout::HitRegions,
+        scroll_y_css: f32,
+    ) {
+        let _ = self.tx.send(SessionCmd::SetScrollRects {
+            geometry,
+            hit_regions,
+            scroll_y_css,
+        });
     }
 
     pub fn set_viewport_scroll(&self, y_css: f32) {
@@ -1395,6 +1415,24 @@ pub(crate) fn session_thread_main(
             SessionCmd::SetRects(mut snapshot) => {
                 pending_images = std::mem::take(&mut snapshot.image_requests);
                 snapshot.install(&host_state(engine.ctx()));
+            }
+            SessionCmd::SetScrollRects {
+                geometry,
+                hit_regions,
+                scroll_y_css,
+            } => {
+                let state = host_state(engine.ctx());
+                *state.inline_fragments.borrow_mut() = geometry.fragments;
+                *state.hit_regions.borrow_mut() = hit_regions;
+                let mut rects = state.layout_rects.borrow_mut();
+                rects.clear();
+                rects.extend(
+                    geometry
+                        .bounds
+                        .into_iter()
+                        .map(|(id, r)| (id, (r.x, r.y, r.width, r.height))),
+                );
+                state.viewport_scroll_y.set(scroll_y_css);
             }
             SessionCmd::SetViewportScroll(y) => host_state(engine.ctx()).viewport_scroll_y.set(y),
             SessionCmd::SetCanvasPixels { pixels } => {

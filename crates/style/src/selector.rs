@@ -51,6 +51,114 @@ pub(crate) enum Combinator {
     SubsequentSibling,
 }
 
+/// Selector inputs whose effect can escape the branch being restyled.
+#[derive(Default)]
+pub(crate) struct NonlocalSelectors {
+    siblings: Vec<Compound>,
+    ancestors: Vec<Compound>,
+    preceding: Vec<Compound>,
+}
+
+impl NonlocalSelectors {
+    pub(crate) fn record(&mut self, selector: &ComplexSelector, mut outside: bool) {
+        for (combinator, compound) in &selector.parts {
+            outside |= matches!(
+                combinator,
+                Combinator::NextSibling | Combinator::SubsequentSibling
+            );
+            if outside {
+                // Nested alternatives are indexed separately. Only :empty
+                // can change on the parent when its own children change.
+                let mut gate = compound.clone();
+                gate.pseudos.retain(|p| matches!(p, Pseudo::Empty));
+                if !gate.classes.is_empty() || !gate.attrs.is_empty() || !gate.pseudos.is_empty() {
+                    self.siblings.push(gate);
+                }
+            }
+            for pseudo in &compound.pseudos {
+                match pseudo {
+                    Pseudo::Has(list) => {
+                        // Keep the simple tests on the anchor so unrelated
+                        // tags and classes never require a descendant scan.
+                        let mut anchor = compound.clone();
+                        anchor.pseudos.clear();
+                        if list.iter().any(|s| {
+                            matches!(
+                                s.parts.last(),
+                                Some((Combinator::NextSibling | Combinator::SubsequentSibling, _))
+                            )
+                        }) {
+                            self.preceding.push(anchor.clone());
+                        }
+                        self.ancestors.push(anchor);
+                        for nested in list {
+                            self.record(nested, true);
+                        }
+                    }
+                    Pseudo::Is(list) | Pseudo::Where(list) | Pseudo::Not(list) => {
+                        for nested in list {
+                            self.record(nested, outside);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn affected(
+        &self,
+        old: &dom::Document,
+        doc: &dom::Document,
+        roots: &[dom::NodeId],
+        structural: bool,
+    ) -> bool {
+        let changed = |id, tests: &[Compound]| {
+            tests.iter().any(|test| {
+                compound_matches(old, id, test, None) != compound_matches(doc, id, test, None)
+            })
+        };
+        // Evaluating :has() at every ancestor repeatedly traverses the
+        // document. Only check the cheap anchor conditions, then use the
+        // full cascade if an edit could change the relative match.
+        let candidate = |id, tests: &[Compound]| {
+            tests.iter().any(|test| {
+                compound_matches(old, id, test, None) || compound_matches(doc, id, test, None)
+            })
+        };
+        let mut seen = std::collections::HashSet::new();
+        for &root in roots {
+            if changed(root, &self.siblings) {
+                return true;
+            }
+            if !structural || self.ancestors.is_empty() {
+                continue;
+            }
+            // Children of an edited parent are recomputed together. Outside
+            // that subtree only ancestors and their earlier siblings can
+            // reach the edited nodes through a relative selector.
+            let mut current = Some(root);
+            while let Some(id) = current {
+                if !seen.insert(id) {
+                    break;
+                }
+                if candidate(id, &self.ancestors) {
+                    return true;
+                }
+                if !self.preceding.is_empty()
+                    && prev_element_siblings(doc, id)
+                        .into_iter()
+                        .any(|sib| candidate(sib, &self.preceding))
+                {
+                    return true;
+                }
+                current = parent_of(doc, id);
+            }
+        }
+        false
+    }
+}
+
 /// Class tests present in a single document cascade. A class write that
 /// changes no test cannot affect selector matching, even on related nodes.
 #[derive(Default)]

@@ -946,11 +946,20 @@ impl Engine {
             self.hovered_node.map(|n| n.0),
             self.focused_node.map(|n| n.0),
         );
-        if !self.videos.resized()
-            && matches!(&self.layout_cache, Some(c) if c.dw == dw && c.dh == dh)
-        {
-            return false;
+        let mut previous = None;
+        if !self.videos.resized() {
+            if let Some(cache) = self
+                .layout_cache
+                .as_mut()
+                .filter(|c| c.dw == dw && c.dh == dh)
+            {
+                let Some(old) = cache.before_edits.take() else {
+                    return false;
+                };
+                previous = Some(old);
+            }
         }
+        let mut patched = None;
         // Both CSSOM edits and new image sources can arrive in a later DOM snapshot.
         if let LoadState::Loaded {
             doc: Some(doc),
@@ -963,7 +972,22 @@ impl Engine {
         {
             let base = base_url(doc, url);
             if let Some(css) = &mut self.navigation_css {
-                css.refresh(doc, &base, styles, console);
+                let sheets_changed = css.refresh(doc, &base, styles, console);
+                if !sheets_changed {
+                    if let (Some(old), Some(cache)) = (previous, self.layout_cache.as_mut()) {
+                        style::set_color_scheme_dark(self.is_dark);
+                        match style::restyle_edits(doc, &old, styles, &mut cache.styles) {
+                            Some(false) => return false,
+                            Some(true) => {
+                                patched = Some((
+                                    std::mem::take(&mut cache.styles),
+                                    cache.root_scheme_dark,
+                                ))
+                            }
+                            None => {}
+                        }
+                    }
+                }
             }
             refresh_images(doc, &base, console, sources, images);
             self.videos
@@ -1023,7 +1047,7 @@ impl Engine {
             // (one CSS dimension set) consistent with how <img> is handled.
             collect_canvas_intrinsics(d, &mut intrinsic_sizes);
             let (computed, root_scheme_dark) =
-                style::cascade_with_root_scheme(d, styles, self.is_dark);
+                patched.unwrap_or_else(|| style::cascade_with_root_scheme(d, styles, self.is_dark));
             let mut root = layout::layout_document(
                 d,
                 &computed,
@@ -1053,11 +1077,13 @@ impl Engine {
         };
         self.layout_cache = computed.map(
             |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
+                before_edits: None,
                 bitmaps_ready: false,
                 observer_rects: None,
                 viewport_scroll_hidden,
                 script_scroll_y: 0.,
                 fixed_scroll_y: 0.,
+                fixed_geometry: Default::default(),
                 fixed_paths: layout::viewport_fixed_paths(&root, &styles),
                 sticky_paths: layout::viewport_sticky_paths(
                     &root,
@@ -1464,6 +1490,7 @@ impl Engine {
                 && translate_scroll_descendants(&mut cache.root, node, dx, dy)
             {
                 cache.observer_rects = None;
+                cache.fixed_geometry = Default::default();
                 changed = true;
             }
         }
@@ -1513,22 +1540,44 @@ impl Engine {
                 &cache.styles,
                 y,
             );
+            if moved {
+                cache.fixed_geometry = Default::default();
+            }
             let changed = moved || !cache.fixed_paths.is_empty();
             if changed {
                 cache.observer_rects = None;
             }
             changed
         });
-        if layout_changed || positioned_changed {
-            if layout_changed {
-                // A rebuilt tree is in unscrolled document geometry; reapply every live CSSOM offset.
-                self.element_scroll_offsets.clear();
-            }
-            self.push_layout_rects();
+        if layout_changed {
+            // A rebuilt tree starts in unscrolled document coordinates.
+            self.element_scroll_offsets.clear();
         }
         let element_scroll_changed = self.sync_element_scroll_offsets();
-        if element_scroll_changed {
+        if layout_changed || element_scroll_changed {
             self.push_layout_rects();
+        } else if positioned_changed {
+            if let (Some(session), Some(cache), LoadState::Loaded { doc: Some(doc), .. }) =
+                (&self.session, &mut self.layout_cache, &self.state)
+            {
+                let inv = 1. / self.scale;
+                cache.script_scroll_y = cache.clamp_scroll_y(self.scroll_y) / self.scale;
+                let geometry = cache.fixed_geometry.snapshot(
+                    &cache.root,
+                    doc,
+                    &cache.styles,
+                    &cache.fixed_paths,
+                    inv,
+                );
+                if inv == 1. {
+                    cache.observer_rects = Some(geometry.bounds.clone());
+                }
+                session.set_scroll_rects(
+                    geometry,
+                    layout::HitRegions::from_layout(&cache.root, inv),
+                    cache.script_scroll_y,
+                );
+            }
         }
 
         // Pull each <canvas>'s JS display list and rasterize it into a bitmap (composited below

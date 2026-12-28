@@ -323,14 +323,62 @@ pub fn node_rects(
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> HashMap<usize, Rect> {
-    collect_rects(root, doc, styles, None)
+    collect_rects(root, doc, styles, None, false)
 }
 
 /// Document-space bounds and separate line boxes for wrapped inline elements.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ClientRects {
     pub bounds: HashMap<usize, Rect>,
     pub fragments: HashMap<usize, Vec<Rect>>,
+}
+
+/// Stationary rectangles for one layout tree and scale. Discard on any
+/// movement other than translation of the outermost fixed subtrees.
+#[derive(Default)]
+pub struct FixedScrollGeometry {
+    stationary: Option<ClientRects>,
+    shared_nodes: bool,
+}
+
+impl FixedScrollGeometry {
+    pub fn snapshot(
+        &mut self,
+        root: &LayoutBox,
+        doc: &dom::Document,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        paths: &[Vec<usize>],
+        to_css: f32,
+    ) -> ClientRects {
+        if paths.is_empty() || self.shared_nodes {
+            return client_rects(root, doc, styles, to_css);
+        }
+        let mut result = self
+            .stationary
+            .get_or_insert_with(|| scaled_rects(root, doc, styles, to_css, true))
+            .clone();
+        for path in paths {
+            let mut node = root;
+            for &i in path {
+                node = &node.children[i];
+            }
+            let moving = client_rects(node, doc, styles, to_css);
+            // Generated boxes and split inline fragments may contribute to
+            // the same node across trees. Preserve full traversal order then.
+            if moving
+                .bounds
+                .keys()
+                .any(|id| result.bounds.contains_key(id))
+            {
+                self.stationary = None;
+                self.shared_nodes = true;
+                return client_rects(root, doc, styles, to_css);
+            }
+            result.bounds.extend(moving.bounds);
+            result.fragments.extend(moving.fragments);
+        }
+        result
+    }
 }
 
 pub fn client_rects(
@@ -339,8 +387,18 @@ pub fn client_rects(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     to_css: f32,
 ) -> ClientRects {
+    scaled_rects(root, doc, styles, to_css, false)
+}
+
+fn scaled_rects(
+    root: &LayoutBox,
+    doc: &dom::Document,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    to_css: f32,
+    skip_fixed: bool,
+) -> ClientRects {
     let mut fragments = HashMap::new();
-    let mut bounds = collect_rects(root, doc, styles, Some(&mut fragments));
+    let mut bounds = collect_rects(root, doc, styles, Some(&mut fragments), skip_fixed);
     if to_css != 1.0 {
         for r in bounds.values_mut().chain(fragments.values_mut().flatten()) {
             r.x *= to_css;
@@ -357,6 +415,7 @@ fn collect_rects(
     doc: &dom::Document,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     mut fragments: Option<&mut HashMap<usize, Vec<Rect>>>,
+    skip_fixed: bool,
 ) -> HashMap<usize, Rect> {
     fn extend(old: &mut Rect, rect: Rect) {
         let right = (old.x + old.width).max(rect.x + rect.width);
@@ -408,7 +467,11 @@ fn collect_rects(
         styles: &HashMap<dom::NodeId, style::ComputedStyle>,
         out: &mut HashMap<usize, Rect>,
         fragments: &mut Option<&mut HashMap<usize, Vec<Rect>>>,
+        skip_fixed: bool,
     ) {
+        if skip_fixed && crate::position_of(boxx, styles) == style::Position::Fixed {
+            return;
+        }
         // Outside markers share their list item's node for hit testing, but
         // their ink is not a fragment of the item's CSS border box.
         if matches!(boxx.content, crate::BoxContent::Marker(_)) {
@@ -458,12 +521,12 @@ fn collect_rects(
             }
         }
         for child in &boxx.children {
-            walk(child, doc, styles, out, fragments);
+            walk(child, doc, styles, out, fragments, skip_fixed);
         }
     }
 
     let mut out = HashMap::new();
-    walk(root, doc, styles, &mut out, &mut fragments);
+    walk(root, doc, styles, &mut out, &mut fragments, skip_fixed);
     out
 }
 

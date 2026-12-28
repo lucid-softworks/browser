@@ -693,13 +693,15 @@ impl NavigationCss {
         base: &str,
         styles: &mut Vec<css::Stylesheet>,
         console: &mut Vec<String>,
-    ) {
+    ) -> bool {
         let sources = self.layout_sources(doc, base);
         if self.base != base || self.sources != sources {
             let (updated, messages) = self.collect(sources, base);
             *styles = updated;
             console.extend(messages);
+            return true;
         }
+        false
     }
 
     pub(crate) fn layout_sources(&mut self, doc: &dom::Document, base: &str) -> Vec<StyleSource> {

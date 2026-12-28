@@ -15,7 +15,7 @@ pub type AttrMap = IndexMap<String, String>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NodeData {
     /// The root document node.
     Document,
@@ -38,20 +38,20 @@ pub enum NodeData {
     ProcessingInstruction(ProcessingInstructionData),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DoctypeData {
     pub name: String,
     pub public_id: String,
     pub system_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessingInstructionData {
     pub target: String,
     pub data: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ElementData {
     /// Dirty input value, separate from the `value` content attribute (the default value).
     pub value: Option<String>,
@@ -163,7 +163,7 @@ impl ElementData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub data: NodeData,
     /// HTML custom element identity is fixed on creation. Mutating the
@@ -242,6 +242,17 @@ impl Document {
     /// go through copy-on-write pages, including writes to detached nodes.
     pub fn shares_snapshot(&self, other: &Self) -> bool {
         self.len == other.len
+            && self.same_document_state(other)
+            && self
+                .pages
+                .iter()
+                .zip(&other.pages)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    fn same_document_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.open_popovers, &other.open_popovers)
+            && Arc::ptr_eq(&self.modal_dialogs, &other.modal_dialogs)
             && self.quirks_mode == other.quirks_mode
             && self.source_encoding == other.source_encoding
             && self.picture_in_picture == other.picture_in_picture
@@ -249,11 +260,54 @@ impl Document {
             && Arc::ptr_eq(&self.constructed_images, &other.constructed_images)
             && Arc::ptr_eq(&self.media_playing, &other.media_playing)
             && Arc::ptr_eq(&self.media_streams, &other.media_streams)
-            && self
-                .pages
-                .iter()
-                .zip(&other.pages)
-                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// Compare snapshots of one arena, skipping untouched copy-on-write pages.
+    /// An insertion or removal always changes an existing connected parent's
+    /// child list. Detached allocations alone cannot change the rendered tree.
+    /// Return None when document state changes or the edit exceeds the budget.
+    pub fn connected_changes(&self, old: &Self, limit: usize) -> Option<Vec<NodeId>> {
+        if self.len < old.len || !self.same_document_state(old) {
+            return None;
+        }
+        let mut changed = Vec::new();
+        for (page, (a, b)) in old.pages.iter().zip(&self.pages).enumerate() {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            for (slot, (before, after)) in a.iter().zip(b.iter()).enumerate() {
+                if before == after {
+                    continue;
+                }
+                let id = NodeId(page * PAGE_SIZE + slot);
+                if !old.in_document(id) && !self.in_document(id) {
+                    continue;
+                }
+                if changed.len() == limit {
+                    return None;
+                }
+                changed.push(id);
+            }
+        }
+        Some(changed)
+    }
+
+    /// Whether this node's parent chain reaches the document root.
+    pub fn in_document(&self, mut id: NodeId) -> bool {
+        for _ in 0..self.len {
+            if id == self.root() {
+                return true;
+            }
+            if id.0 >= self.len {
+                return true;
+            }
+            let Some(parent) = self.get(id).parent else {
+                return false;
+            };
+            id = parent;
+        }
+        // Treat invalid parent cycles as connected so they cannot hide edits.
+        true
     }
 
     /// Drop any child/parent references that point outside the arena. Page JS (via the engine's
@@ -362,6 +416,24 @@ mod tests {
         snapshot.prune_invalid();
         assert_eq!(snapshot.get(NodeId(PAGE_SIZE)).parent, None);
         assert_eq!(doc.get(NodeId(PAGE_SIZE)).parent, Some(doc.root()));
+    }
+
+    #[test]
+    fn connected_changes_skip_detached_nodes_and_track_attachments() {
+        let mut doc = Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let old = doc.clone();
+        let text = doc.alloc(NodeData::Text("pending".into()), None);
+        assert_eq!(doc.connected_changes(&old, 0), Some(vec![]));
+        doc.get_mut(text).parent = Some(parent);
+        doc.get_mut(parent).children.push(text);
+        assert_eq!(doc.connected_changes(&old, 0), None);
+        assert_eq!(doc.connected_changes(&old, 1), Some(vec![parent]));
+        let old = doc.clone();
+        doc.get_mut(text).data = NodeData::Text("edited".into());
+        assert_eq!(doc.connected_changes(&old, 1), Some(vec![text]));
+        Arc::make_mut(&mut doc.modal_dialogs).insert(parent);
+        assert_eq!(doc.connected_changes(&old, 1), None);
     }
 
     #[test]

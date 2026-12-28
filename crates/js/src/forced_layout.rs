@@ -264,6 +264,10 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
         return;
     }
     crate::style_query::with_cascade_map(state, |doc, styles| {
+        // A small style patch can prove the existing geometry is current.
+        if state.rects_dom_version.get() == state.dom_version.get() {
+            return;
+        }
         let mut root = measure(state, doc, styles, vw, vh);
         let scroll = state.viewport_scroll_y.get();
         if scroll != 0. {
