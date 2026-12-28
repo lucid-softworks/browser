@@ -12,6 +12,7 @@ pub(crate) use embedding::*;
 use execution::{
     controlled_engine, execution_budget, ExecutionControl, EXECUTION_BUDGET, EXECUTION_STOPPED,
 };
+pub use execution::{ScriptDecision, ScriptPrompt};
 mod realms;
 mod reflection;
 pub(crate) use realms::*;

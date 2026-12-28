@@ -37,6 +37,7 @@ pub(crate) fn font_action(action: FontAction) -> bool {
 }
 
 struct HostData {
+    script_prompt: Option<crate::ScriptPrompt>,
     font_loader: Option<FontLoader>,
     execution: crate::ExecutionControl,
     spare: Option<crate::session::Spare>,
@@ -62,6 +63,7 @@ struct HostData {
 impl Default for HostContext {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(HostData {
+            script_prompt: None,
             execution: crate::ExecutionControl::default(),
             spare: None,
             shutdown: false,
@@ -98,6 +100,20 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    pub fn set_script_prompt(&self, prompt: crate::ScriptPrompt) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .script_prompt = Some(prompt);
+    }
+    pub(crate) fn script_prompt(&self) -> Option<crate::ScriptPrompt> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .script_prompt
+            .clone()
+    }
+
     /// The owner schedules live turns and wants the initial snapshot before queued tasks run.
     pub fn defer_startup_tasks(&self) {
         self.0

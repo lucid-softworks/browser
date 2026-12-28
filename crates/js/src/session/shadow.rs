@@ -44,8 +44,7 @@ impl Session {
                 reply,
             })
             .map_err(|_| NoSuchWindow)?;
-        rx.recv_timeout(execution_budget())
-            .unwrap_or(Err(NoSuchWindow))
+        self.receive(&rx, 0).unwrap_or(Err(NoSuchWindow))
     }
 }
 

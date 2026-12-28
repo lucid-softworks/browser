@@ -103,6 +103,7 @@ pub struct Snapshot {
 }
 
 pub enum Event {
+    ScriptPrompt(Option<mpsc::Sender<engine::ScriptDecision>>),
     OpenMail(String),
     LeavePage,
     Clipboard(String),
@@ -114,6 +115,8 @@ pub enum Event {
 struct Mailbox {
     snapshot: Option<Snapshot>,
     events: VecDeque<Event>,
+    // Coalesce prompt updates separately so console bursts cannot evict a dismissal.
+    prompt: Option<Event>,
 }
 
 fn next_sequence() -> u64 {
@@ -183,6 +186,7 @@ impl Worker {
     pub fn spawn(
         repaint: Arc<dyn Fn() + Send + Sync>,
         picture_in_picture: bool,
+        interactive: bool,
     ) -> std::io::Result<Self> {
         let interrupt = Arc::new(Mutex::new(None));
         let thread_interrupt = interrupt.clone();
@@ -198,6 +202,15 @@ impl Worker {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let tab = Tab::new(worker_mailbox.clone(), repaint.clone(),picture_in_picture);
+                    if interactive {
+                        let repaint = repaint.clone();
+                        let prompts = worker_mailbox.clone();
+                        tab.engine.set_script_prompt(Arc::new(move |reply| {
+                            prompts.lock().unwrap_or_else(|e| e.into_inner()).prompt =
+                                Some(Event::ScriptPrompt(reply));
+                            repaint();
+                        }));
+                    }
                     *thread_interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(tab.engine.interrupt_handle());
                     tab.run(receiver, &worker_shutdown);
                 }));
@@ -268,12 +281,9 @@ impl Worker {
     }
 
     pub fn drain_events(&self) -> Vec<Event> {
-        self.mailbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .events
-            .drain(..)
-            .collect()
+        let mut mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        let prompt = mailbox.prompt.take();
+        mailbox.events.drain(..).chain(prompt).collect()
     }
 }
 
@@ -417,6 +427,10 @@ impl Tab {
         self.snapshot.can_forward = self.history.can_forward();
         self.snapshot.text_focus = self.engine.has_text_focus();
         if !self.snapshot.loading {
+            if self.engine.script_execution_stopped() {
+                self.snapshot.error =
+                    Some("Scripts stopped. Reload the page to run them again.".into());
+            }
             self.snapshot.title = self.engine.title().unwrap_or_else(|| "New Tab".into());
         }
         let logs = self.engine.console_lines();
@@ -742,7 +756,7 @@ mod tests {
             "function spin(n) { var i = 0; while (i < n) i++; return i; }
              for (var k = 0; k < 100; k++) spin(k); spin(Infinity);",
         ] {
-            let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+            let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
             assert!(worker.send(Command::Navigate("about:blank".into())));
             assert!(worker.synchronize(Duration::from_secs(15)));
             let mailbox = Arc::downgrade(&worker.mailbox);
@@ -781,7 +795,7 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", server.local_addr().unwrap());
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -861,7 +875,7 @@ mod tests {
 
     #[test]
     fn engine_stays_off_ui_and_produces_owned_frames() {
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Viewport {
             width: 320,
             height: 200,
@@ -940,7 +954,7 @@ mod tests {
 
     #[test]
     fn synchronization_publishes_prior_input_before_acknowledging() {
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate("about:blank".into())));
         assert!(worker.send(Command::Viewport {
             width: 250,
@@ -984,7 +998,7 @@ mod tests {
             .replace('\\', "/");
         let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
         let url = format!("file:///{}", absolute.trim_start_matches('/'));
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         wait_for(&worker, |s| !s.loading && s.url == url);
         let mails = |command| {
@@ -1035,7 +1049,7 @@ mod tests {
             .replace('\\', "/");
         let absolute = absolute.strip_prefix("//?/").unwrap_or(&absolute);
         let url = format!("file:///{}", absolute.trim_start_matches('/'));
-        let worker = Worker::spawn(Arc::new(|| {}), false).unwrap();
+        let worker = Worker::spawn(Arc::new(|| {}), false, false).unwrap();
         assert!(worker.send(Command::Navigate(url.clone())));
         wait_for(&worker, |s| !s.loading && s.url == url);
         assert!(worker.send(Command::Click { x: 30.0, y: 25.0 }));
