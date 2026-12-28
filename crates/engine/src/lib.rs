@@ -1092,6 +1092,102 @@ mod tests {
     }
 
     #[test]
+    fn project_picker_bootstraps_from_a_link_or_direct_entry() {
+        for direct in [false, true] {
+            let mut e = load_rendered(
+                &format!(
+                    r#"<!doctype html><style>body{{margin:0}}a{{display:block;height:40px}}</style>
+                    <a href="new">Deploy</a><main>Loading</main>
+                    <script type="module">
+                    async function showPicker() {{
+                        const strategy = new ByteLengthQueuingStrategy({{highWaterMark: 4}});
+                        const bytes = await Promise.resolve(new Uint8Array([1,2,3,4]));
+                        if (strategy.size(bytes) === strategy.highWaterMark) {{
+                            document.querySelector('main').textContent = 'New project: Empty project';
+                        }}
+                    }}
+                    document.querySelector('a').addEventListener('click', event => {{
+                        event.preventDefault();
+                        showPicker();
+                    }});
+                    if ({direct}) showPicker();
+                    </script>"#
+                ),
+                "browser-direct-project-picker.html",
+                1280,
+                800,
+            );
+            if !direct {
+                assert!(e.visible_text().contains("Loading"));
+                e.dispatch_click(20., 10.);
+            }
+            e.tick();
+            e.render();
+            assert!(e.visible_text().contains("New project: Empty project"));
+            assert!(!e.script_execution_stopped());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires live Railway, NET_CACHE_DIR=off and fresh BROWSER_STORAGE_DIR"]
+    fn railway_deploy_and_direct_navigation_show_signed_out_project_picker() {
+        const PICKER: &str = "https://railway.com/new";
+        for from_home in [true, false] {
+            let mut e = Engine::new();
+            e.set_viewport(1280, 800, 1.);
+            if from_home {
+                assert_eq!(e.load_url("https://railway.com/"), 0);
+                e.render();
+                for _ in 0..4 {
+                    e.tick();
+                }
+                let point = e.console_eval(
+                    r#"(() => {
+                    const a = document.querySelector('a[href="/new"]');
+                    const r = a.getBoundingClientRect();
+                    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                    return a.contains(document.elementFromPoint(x,y)) ? [x,y].join() : "miss";
+                })()"#,
+                );
+                let (x, y) = point.split_once(',').expect("clickable Deploy link");
+                e.dispatch_click(x.parse().unwrap(), y.parse().unwrap());
+                for _ in 0..4 {
+                    e.tick();
+                }
+                if let Some((url, _)) = e.take_navigation_request() {
+                    assert_eq!(url, PICKER);
+                    assert_eq!(e.load_url(&url), 0);
+                }
+            } else {
+                assert_eq!(e.load_url(PICKER), 0);
+            }
+            for _ in 0..40 {
+                if e.visible_text().contains("Empty project") || e.script_execution_stopped() {
+                    break;
+                }
+                e.tick();
+            }
+            assert_eq!(e.current_url(), Some(PICKER));
+            assert!(!e.script_execution_stopped());
+            let text = e.visible_text();
+            for label in [
+                "New project",
+                "Login",
+                "Ideas",
+                "GitHub",
+                "Templates",
+                "Databases",
+                "Empty project",
+            ] {
+                assert!(
+                    text.contains(label),
+                    "missing {label} after home={from_home}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn location_reload_requests_current_url_without_appending_history() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",
