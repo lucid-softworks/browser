@@ -106,6 +106,55 @@ fn integration_point(el: &ElementData, child: &str) -> bool {
     }
 }
 
+/// DOM local name of a parser-created element. The tree builder uses folded
+/// names for matching end tags and checking integration points. Expose HTML's
+/// adjusted SVG names to DOM consumers without changing that internal key.
+pub fn element_local_name(el: &ElementData) -> &str {
+    if el.namespace.as_deref() != Some(SVG_NS) {
+        return &el.tag;
+    }
+    match el.tag.as_str() {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        tag => tag,
+    }
+}
+
 /// The SVG foreign-content attribute case-adjustment table (HTML spec §13.2.6.5 "adjust SVG
 /// attributes"). The HTML tokenizer lowercases all attribute names, but SVG defines many camelCase
 /// attribute names (`attributeName`, `viewBox`, `gradientUnits`, …); inside SVG content the parser

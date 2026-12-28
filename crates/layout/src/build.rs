@@ -423,9 +423,8 @@ pub(crate) fn build_children(
                 flat.push(b);
             }
         }
-        if matches!(&doc.get(parent_id).data, dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("li"))
-        {
-            push_li_marker(doc, parent_id, cs, &mut flat);
+        if cs.is_list_item() {
+            push_li_marker(doc, parent_id, cs, styles, &mut flat);
         }
     }
     for &child in &doc.get(parent_id).children {
@@ -1340,16 +1339,17 @@ pub(crate) fn push_pre_text(
     }
 }
 
-/// Generate an `<li>`'s marker box (bullet/number) and insert it as the first of `children`, unless
+/// Generate a list item's marker box (bullet/number) and insert it as the first of `children`, unless
 /// the list-style-type is `none`. `#[inline(never)]` to keep the recursive box-builder frame small.
 #[inline(never)]
 pub(crate) fn push_li_marker(
     doc: &dom::Document,
     id: dom::NodeId,
     cs: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     children: &mut Vec<LayoutBox>,
 ) {
-    if let Some(marker) = li_marker_text(doc, id, cs) {
+    if let Some(marker) = li_marker_text(doc, id, cs, styles) {
         let mut mps = paint_style_of(cs);
         if mps.font_size <= 0.0 {
             mps.font_size = 16.0;
@@ -1361,13 +1361,12 @@ pub(crate) fn push_li_marker(
     }
 }
 
-/// Compute the marker string for an `<li>` from its computed `list-style-type` (inherited from the
-/// enclosing `ul`/`ol`). Bullet types render a glyph; `decimal` renders the 1-based ordinal of this
-/// `<li>` among its `<li>` siblings followed by a dot. `None` for `list-style-type: none`.
+/// Count decimal markers by list-item siblings, regardless of their tag.
 pub(crate) fn li_marker_text(
     doc: &dom::Document,
     id: dom::NodeId,
     cs: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<String> {
     match cs.list_style_type {
         style::ListStyleType::None => None,
@@ -1381,13 +1380,14 @@ pub(crate) fn li_marker_text(
                     if sib.0 >= doc.len() {
                         continue;
                     }
-                    if let dom::NodeData::Element(e) = &doc.get(sib).data {
-                        if e.tag.eq_ignore_ascii_case("li") {
-                            ordinal += 1;
-                            if sib == id {
-                                break;
-                            }
-                        }
+                    if styles
+                        .get(&sib)
+                        .is_some_and(style::ComputedStyle::is_list_item)
+                    {
+                        ordinal += 1
+                    }
+                    if sib == id {
+                        break;
                     }
                 }
             }

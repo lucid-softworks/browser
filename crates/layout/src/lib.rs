@@ -637,7 +637,7 @@ mod tests {
 
     #[test]
     fn ul_generates_bullet_markers_and_ol_numbers() {
-        // body > ul > li,li   and   body > ol > li,li
+        // The ol contains a suppressed li and a div styled as a list item.
         let mut doc = dom::Document::new();
         let root = doc.root();
         let body = doc.append_element(root, "body");
@@ -649,7 +649,8 @@ mod tests {
         let ol = doc.append_element(body, "ol");
         let oli1 = doc.append_element(ol, "li");
         doc.append_child(oli1, dom::NodeData::Text("x".into()));
-        let oli2 = doc.append_element(ol, "li");
+        let suppressed = doc.append_element(ol, "li");
+        let oli2 = doc.append_element(ol, "div");
         doc.append_child(oli2, dom::NodeData::Text("y".into()));
 
         let mut styles = HashMap::new();
@@ -670,6 +671,7 @@ mod tests {
             ..Default::default()
         };
         styles.insert(ol, ol_s);
+        styles.insert(suppressed, block_style(true));
         for (id, lst) in [
             (li1, style::ListStyleType::Disc),
             (li2, style::ListStyleType::Disc),
@@ -677,6 +679,7 @@ mod tests {
             (oli2, style::ListStyleType::Decimal),
         ] {
             let mut s = block_style(true);
+            s.display_detail = Some("list-item");
             s.list_style_type = lst;
             styles.insert(id, s);
         }
@@ -709,7 +712,7 @@ mod tests {
             "expected two disc bullets, got {ms:?}"
         );
         assert!(
-            ms.contains(&"1.".to_string()) && ms.contains(&"2.".to_string()),
+            ms.len() == 4 && ms.contains(&"1.".to_string()) && ms.contains(&"2.".to_string()),
             "expected 1. and 2. ol markers, got {ms:?}"
         );
         // The first ul li's marker sits to the LEFT of the li content (in the 40px padding).
