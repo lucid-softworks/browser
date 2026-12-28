@@ -262,12 +262,13 @@ pub(crate) fn intrinsic_width_for(
         + boxx
             .children
             .split(|child| matches!(child.content, BoxContent::LineBreak))
-            .map(|line| intrinsic_line_width(line, styles, measurer))
+            .map(|line| intrinsic_line_width(line, &boxx.style, styles, measurer))
             .fold(0., f32::max)
 }
 
 fn intrinsic_line_width(
     children: &[LayoutBox],
+    parent: &PaintStyle,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
@@ -368,11 +369,28 @@ fn intrinsic_line_width(
         // Consecutive floats share a row at max-content width. Counting
         // only the widest one forces a shrink-to-fit parent to stack them.
         let (mut left, mut right) = (0.0f32, 0.0f32);
+        let mut separator = false;
         for child in children {
             if is_out_of_flow(child, styles) {
                 continue;
             }
             let side = float_of(child, styles);
+            // Whitespace after an atomic inline is consumed by the next
+            // in-flow inline on this line. Ignore indentation at the end.
+            if side == style::Float::None {
+                if separator && !matches!(child.content, BoxContent::Block | BoxContent::Anonymous)
+                {
+                    max_inline += run_width(
+                        measurer,
+                        " ",
+                        parent.font_size,
+                        parent.font_weight,
+                        parent.letter_spacing,
+                        parent.font_family.as_deref(),
+                    );
+                }
+                separator = child.trailing_space;
+            }
             if side != style::Float::None {
                 match clear_of(child, styles) {
                     style::Clear::Left => left = 0.,
@@ -445,7 +463,13 @@ fn intrinsic_line_width(
                     // fragments. Reserve both edges once in the unwrapped width.
                     let padding = child.dimensions.padding;
                     let margin = child.dimensions.margin;
-                    max_inline += padding.left + padding.right + margin.left + margin.right;
+                    let border = child.dimensions.border;
+                    max_inline += padding.left
+                        + padding.right
+                        + margin.left
+                        + margin.right
+                        + border.left
+                        + border.right;
                     pending.push(&child.children);
                 }
                 BoxContent::Block | BoxContent::Anonymous => {

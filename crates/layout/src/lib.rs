@@ -879,6 +879,41 @@ mod tests {
     }
 
     #[test]
+    fn shrink_to_fit_counts_only_interior_spaces_between_atomic_inlines() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, parent, "style", "font-size:10px");
+        let heading = doc.append_element(parent, "span");
+        set_attr(
+            &mut doc,
+            heading,
+            "style",
+            "display:inline-block;width:20px;height:10px",
+        );
+        doc.append_child(parent, dom::NodeData::Text("  ".into()));
+        let list = doc.append_element(parent, "span");
+        set_attr(&mut doc, list, "style", "display:inline-block");
+        let mut tags = Vec::new();
+        for _ in 0..2 {
+            let item = doc.append_element(list, "span");
+            set_attr(&mut doc, item, "style", "display:inline-block");
+            let tag = doc.append_element(item, "a");
+            set_attr(&mut doc, tag, "style", "border:1px solid;padding:0 2px");
+            doc.append_child(tag, dom::NodeData::Text("ab".into()));
+            doc.append_child(list, dom::NodeData::Text("  ".into()));
+            tags.push(item);
+        }
+        // The following block forces an anonymous inline container.
+        doc.append_element(parent, "div");
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 300., 200., &Stub, &HashMap::new(), None);
+        let bounds = rect_of(&tree, list);
+        assert_eq!(bounds.x - rect_of(&tree, heading).x, 26.);
+        assert_eq!(bounds.width, 42.); // two 18px tags and one 6px space
+        assert_eq!(rect_of(&tree, tags[0]).y, rect_of(&tree, tags[1]).y);
+    }
+
+    #[test]
     fn collapsed_space_before_inline_block_is_measured_and_wraps() {
         for (text, width, expected_x) in [("a", 100., 12.), ("a   ", 100., 24.), ("a ", 33., 0.)] {
             let mut doc = dom::Document::new();

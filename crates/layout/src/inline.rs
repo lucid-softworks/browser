@@ -1099,8 +1099,8 @@ pub(crate) fn collect_inline_items(
                 // the boundary fragments so it neither wraps alone nor repeats on
                 // continuation lines. Nested wrappers contribute cumulatively.
                 let d = &child.dimensions;
-                let left = d.padding.left + d.margin.left;
-                let right = d.padding.right + d.margin.right;
+                let left = d.padding.left + d.margin.left + d.border.left;
+                let right = d.padding.right + d.margin.right + d.border.right;
                 match out[start..].first_mut() {
                     Some(InlineItem::Word { leading, .. }) => *leading += left,
                     Some(InlineItem::Atomic(b)) => b.dimensions.margin.left += left,

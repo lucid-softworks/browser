@@ -518,6 +518,11 @@ pub(crate) fn build_children(
     let wrap_run = |run| {
         let mut anon = make_anonymous(run);
         if let Some(parent) = parent_style {
+            // Spaces between atomic inlines use the surrounding font.
+            anon.style.font_size = parent.font_size;
+            anon.style.font_weight = parent.font_weight;
+            anon.style.font_family = parent.font_family.as_deref().map(Box::from);
+            anon.style.letter_spacing = parent.letter_spacing;
             anon.style.white_space = parent.white_space;
         }
         anon
