@@ -81,7 +81,7 @@ impl Audio {
             if sample.pts + sample.duration <= cursor + 1e-6 {
                 continue;
             }
-            if sample.pts > cursor + 0.001 {
+            if !dom::stream::contiguous(cursor, sample.pts) {
                 if sample.pts > s.position {
                     break;
                 }

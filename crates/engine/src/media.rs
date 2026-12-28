@@ -377,6 +377,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clock_crosses_timestamp_rounding_boundaries() {
+        use dom::stream::{Sample, Stream};
+        use std::sync::Mutex;
+        let mut stream = Stream {
+            position: 1.23,
+            ..Default::default()
+        };
+        // Exercise the audio-only media clock with the output device disabled.
+        stream.audio_samples = [(0.067, 1.234), (1.235, 1.501), (1.502, 1.668), (1.670, 2.)]
+            .into_iter()
+            .map(|(pts, end)| Sample {
+                pts,
+                duration: end - pts,
+                sync: true,
+                config: Default::default(),
+                data: Default::default(),
+            })
+            .collect();
+        stream.rebuild_ranges();
+        let shared = Arc::new(Mutex::new(stream));
+        let mut live = Live::new(shared.clone(), None);
+        live.advance(0.6, &mut vec![]);
+        assert_eq!(shared.lock().unwrap().position, 1.668);
+    }
+
+    #[test]
     fn clip_budget_includes_all_frames() {
         let bytes = include_bytes!("../tests/fixtures/red-blue.mp4");
         assert!(decode(bytes, 511).is_none());
