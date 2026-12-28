@@ -62,6 +62,20 @@ fn interpolation(words: &mut Vec<String>, legacy: bool) -> Option<String> {
 }
 
 fn length(token: &str, em: f32) -> String {
+    if token.starts_with("calc(") || token.ends_with("rad") || token.ends_with("turn") {
+        let metrics = crate::math::Metrics::current(em);
+        match crate::math::parse_with_container(token, metrics, None, None) {
+            Some(crate::math::Quantity::Angle(a)) => {
+                return format!("{}deg", crate::num(a.to_degrees() as f32))
+            }
+            Some(crate::math::Quantity::Length(..)) => {
+                if let Some(length) = crate::math::compute(token, metrics) {
+                    return length;
+                }
+            }
+            _ => {}
+        }
+    }
     if let Some(value) = token.strip_suffix("em").and_then(|n| n.parse::<f32>().ok()) {
         return px(value * em);
     }
@@ -92,6 +106,14 @@ fn geometry(kind: &str, mut words: Vec<String>, em: Option<f32>) -> Option<Strin
         _ => {}
     }
     if let Some(em) = em {
+        if kind == "linear-gradient"
+            && words.len() == 3
+            && words[0] == "to"
+            && matches!(words[1].as_str(), "top" | "bottom")
+            && matches!(words[2].as_str(), "left" | "right")
+        {
+            words.swap(1, 2);
+        }
         for word in &mut words {
             *word = length(word, em);
         }

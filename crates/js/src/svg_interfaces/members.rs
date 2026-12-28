@@ -3,11 +3,13 @@ use super::*;
 mod animation;
 mod elements;
 mod geometry;
-mod graphics;
+pub(crate) mod graphics;
 mod matrix;
 mod path;
 pub(crate) mod presentation;
 mod values;
+pub(crate) use graphics::client_rect;
+pub(crate) use values::items::changed as list_changed;
 use Value::{Bool, Null, Num, Undefined};
 
 type Js<T = Value> = Result<T, Value>;
@@ -134,7 +136,6 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
             };
             let attribute = match name {
                 "className" => "class",
-                "href" if matches!(attr(ctx, el, "href")?, Null | Undefined) => "xlink:href",
                 _ => name,
             }
             .to_owned();
@@ -146,7 +147,11 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
                 0,
                 Rc::new(move |ctx, this, _| {
                     let el = ctx.member_get(&this, "__element")?;
-                    let value = attr(ctx, &el, &read)?;
+                    let value = if read == "href" {
+                        elements::href(ctx, &el)?
+                    } else {
+                        attr(ctx, &el, &read)?
+                    };
                     let raw = match &value {
                         Value::Str(v) => &**v,
                         _ => "",
@@ -162,14 +167,11 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
                             Num(n.as_num_opt().filter(|v| !v.is_nan()).unwrap_or_default())
                         }
                         Property::Enum(keywords, default) => {
-                            let index = if matches!(value, Undefined | Null) {
-                                default
-                            } else {
-                                keywords
-                                    .split_whitespace()
-                                    .position(|s| s == raw)
-                                    .map_or(0, |i| i + 1)
-                            };
+                            // Invalid and missing keywords both use this property's initial value.
+                            let index = keywords
+                                .split_whitespace()
+                                .position(|s| s == raw)
+                                .map_or(default, |i| i + 1);
                             Num(index as f64)
                         }
                         _ => Value::str(raw),
@@ -204,7 +206,11 @@ fn property(ctx: &mut Ctx, el: &Value, name: &str, kind: Property) -> Js {
                         _ if matches!(v, Null | Undefined) => Value::str(""),
                         _ => Value::str(ctx.coerce_string(v)?),
                     };
-                    write(ctx, &el, &attribute, value)
+                    if attribute == "href" {
+                        elements::set_href(ctx, &el, value)
+                    } else {
+                        write(ctx, &el, &attribute, value)
+                    }
                 }),
             );
             wrappers::hidden(ctx, &obj, "__bget", get.clone())?;
@@ -261,6 +267,17 @@ fn install_reflections(ctx: &mut Ctx) -> Js<()> {
             )?;
         }
     }
+    // SVGFilterPrimitiveStandardAttributes is a mixin. Light sources and
+    // component-transfer functions do not define a primitive subregion.
+    const PRIMITIVES: &str = "feblend fecolormatrix fecomponenttransfer fecomposite \
+        feconvolvematrix fediffuselighting fedisplacementmap fedropshadow feflood \
+        fegaussianblur feimage femerge femorphology feoffset fespecularlighting \
+        fetile feturbulence";
+    for tag in PRIMITIVES.split_whitespace() {
+        let interface = interface(tag).expect("SVG filter primitive");
+        reflected(ctx, interface, "x y", Length("0%"))?;
+        reflected(ctx, interface, "width height", Length("100%"))?;
+    }
     const UNITS: &str = "userSpaceOnUse objectBoundingBox";
     for (tags, names, keywords, default) in [
         (
@@ -275,7 +292,9 @@ fn install_reflections(ctx: &mut Ctx) -> Js<()> {
             "over in out atop xor arithmetic",
             1,
         ),
+        ("feblend","mode","normal multiply screen darken lighten overlay color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity",1),
         ("feconvolvematrix", "edgeMode", "duplicate wrap none", 1),
+        ("fegaussianblur", "edgeMode", "duplicate wrap none", 3),
         (
             "fedisplacementmap",
             "xChannelSelector yChannelSelector",

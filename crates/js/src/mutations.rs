@@ -530,7 +530,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             ][..],
         ),
         (
-            "Element DocumentFragment",
+            "Element DocumentFragment Document",
             &[("append", 0), ("prepend", 0), ("replaceChildren", 0)][..],
         ),
         (

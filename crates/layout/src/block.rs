@@ -332,13 +332,8 @@ fn layout_block_beside_floats(
         .map(|h| if border_box { (h - pb_v).max(0.0) } else { h })
         .or_else(|| {
             let cs = style_of(boxx, styles)?;
-            let ratio = cs.aspect_ratio.filter(|ratio| *ratio > 0.0)?;
             explicit_w?;
-            Some(if border_box && !cs.aspect_ratio_auto {
-                ((content_width + pb_h) / ratio - pb_v).max(0.0)
-            } else {
-                (content_width / ratio).max(0.0)
-            })
+            ratio_content_height(cs, content_width, pb_h, pb_v)
         });
     boxx.dimensions.content = Rect {
         x,
@@ -412,7 +407,7 @@ fn layout_block_beside_floats(
                             && image_is_block(c, styles))
                 });
                 if any_block {
-                    layout_block_children(boxx, child_ctx, styles, measurer)
+                    layout_block_children_with_floats(boxx, child_ctx, styles, measurer, floats)
                 } else if !boxx.children.is_empty() {
                     let align = text_align_of(boxx.node, styles);
                     let indent = text_indent_of(boxx.node, styles);
@@ -609,6 +604,16 @@ pub(crate) fn layout_block_children(
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     measurer: &dyn TextMeasurer,
 ) -> f32 {
+    layout_block_children_with_floats(boxx, ctx, styles, measurer, None)
+}
+
+fn layout_block_children_with_floats(
+    boxx: &mut LayoutBox,
+    ctx: Ctx,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    measurer: &dyn TextMeasurer,
+    outer: Option<&FloatCtx>,
+) -> f32 {
     let mut content = boxx.dimensions.content;
     // The synthetic document box establishes the initial containing block.
     // Give its children a viewport basis without forcing an auto root to fill it.
@@ -654,6 +659,9 @@ pub(crate) fn layout_block_children(
     // Floats placed by this container (its own block formatting context). Empty for the common
     // float-free page, in which case every helper below is a cheap no-op and the flow is unchanged.
     let mut floats = FloatCtx::new(content.x, content.x + content.width);
+    if let Some(outer) = outer {
+        floats.inherit_clearance(outer);
+    }
     for child in &mut boxx.children {
         if is_out_of_flow(child, styles) {
             continue; // resolved separately; takes no space in flow
@@ -743,8 +751,13 @@ pub(crate) fn layout_block_children(
             BoxContent::Block => {
                 let adjacent = (!floats.is_empty()
                     && !child.style.clips_overflow
-                    && display_of(child, styles) == style::Display::Block)
-                    .then_some(&floats);
+                    && display_of(child, styles) == style::Display::Block
+                    && !style_of(child, styles).is_some_and(|s| {
+                        matches!(s.display_detail, Some("flow-root" | "flow-root list-item"))
+                            || s.contain_width
+                            || s.contain_height
+                    }))
+                .then_some(&floats);
                 grow_stack(|| {
                     layout_block_beside_floats(
                         child,
@@ -1145,6 +1158,17 @@ fn resolve_replaced_percentages(
         boxx.dimensions.content.height =
             (containing.height * pct + cs.height_pct_offset - edges).max(0.0);
     }
+    // An embedded document has an independent viewport. Data visualizations
+    // often use width=0 with min-width:100% so the frame can shrink to its
+    // container. Resolve that minimum before starting the child realm.
+    if boxx.style.is_iframe {
+        boxx.dimensions.content.width = clamp_width(
+            boxx,
+            boxx.dimensions.content.width,
+            containing.width,
+            styles,
+        );
+    }
     // Transfer a resolved dimension through the intrinsic ratio only when
     // the other dimension is auto (including an indefinite percentage).
     if let Some(ratio) = boxx.style.auto_image_ratio {
@@ -1330,7 +1354,7 @@ pub(crate) fn resolve_out_of_flow(
         {
             // An absolutely positioned sibling with auto insets starts
             // where the next normal-flow block would start.
-            block_cursor = if matches!(child.content, BoxContent::Block) {
+            block_cursor = if matches!(child.content, BoxContent::Block | BoxContent::Anonymous) {
                 let rect = child.dimensions.margin_box();
                 Some((
                     parent_content.x,
@@ -1356,7 +1380,15 @@ pub(crate) fn resolve_out_of_flow(
                     child,
                     cb,
                     static_rect,
-                    inline_cursor.or(block_cursor),
+                    // Block-level boxes start on the next line. Only an inline outer display
+                    // uses the advance of the last inline leaf as its static position.
+                    if block_flow
+                        && style_of(child, styles).is_some_and(|s| s.static_position_block)
+                    {
+                        block_cursor
+                    } else {
+                        inline_cursor.or(block_cursor)
+                    },
                     fa,
                     anchors,
                     ctx,
@@ -1577,13 +1609,9 @@ fn layout_position_candidate(
         }
     });
 
-    // Resolve positioned image percentages against the padding box now that
-    // both axes are definite. Build-time image sizes are intrinsic fallbacks.
-    if matches!(boxx.content, BoxContent::Image(_))
-        && !boxx.style.is_iframe
-        && !boxx.style.is_svg
-        && !boxx.style.is_video_poster
-    {
+    // Positioned images and widgets use the containing padding box for
+    // percentages. Intrinsic sizes (e.g. a checkbox's 13px) are fallbacks.
+    if replaced && !boxx.style.is_iframe && !boxx.style.is_svg && !boxx.style.is_video_poster {
         if cs.width_pct.is_some() {
             replaced_w = explicit_w.unwrap_or(replaced_w);
         }
@@ -1641,9 +1669,18 @@ fn layout_position_candidate(
     } else {
         let intrinsic = intrinsic_width(boxx, styles, measurer);
         let own_edges = padding.left + padding.right + border.left + border.right;
-        // Never wider than the containing block's available content width.
-        let avail = (cb.width - horizontal).max(0.0);
-        (intrinsic - own_edges).max(0.0).min(avail)
+        // Shrink-to-fit cannot shrink below min-content. For unwrapped
+        // text this is the full line, even in a zero-width positioning box.
+        let preferred = (intrinsic - own_edges).max(0.);
+        if matches!(
+            cs.white_space,
+            style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+        ) {
+            preferred
+        } else {
+            let available = cb.width - horizontal;
+            preferred.min(available.max(0.))
+        }
     };
     // Clamp to min/max-width against the containing block.
     let content_width = clamp_width(boxx, content_width, cb.width, styles);

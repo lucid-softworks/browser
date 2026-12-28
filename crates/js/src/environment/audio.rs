@@ -1,5 +1,6 @@
 //! AudioContext lifetime, sample clock and in-memory PCM buffers.
-//! There is no device output or audio graph yet.
+//! Offline rendering is independent of device output.
+mod offline;
 use super::*;
 
 const CONTEXTS: &str = "audio.contexts";
@@ -16,7 +17,7 @@ fn record(ctx: &mut Ctx, key: &str, obj: &Value) -> Js {
 
 fn sample_rate(ctx: &mut Ctx, value: &Value) -> Js<f64> {
     let rate = ctx.coerce_number(value)? as f32;
-    if !(8000.0..=96000.0).contains(&rate) {
+    if !(3000.0..=768000.0).contains(&rate) {
         return Err(exception(
             ctx,
             "NotSupportedError",
@@ -30,14 +31,7 @@ fn buffer(ctx: &mut Ctx, obj: &Value, channels: &Value, length: &Value, rate: &V
     let channels = ctx.coerce_number(channels)? as usize;
     let length = ctx.coerce_number(length)? as usize;
     let rate = sample_rate(ctx, rate)?;
-    // Bound a single allocation to 64 MiB across all channels.
-    if !(1..=32).contains(&channels) || length == 0 || length > (16 << 20) / channels {
-        return Err(exception(
-            ctx,
-            "NotSupportedError",
-            "Unsupported audio buffer dimensions",
-        ));
-    }
+    check_size(ctx, channels, length)?;
     let float = global(ctx, "Float32Array")?;
     let data = (0..channels)
         .map(|_| ctx.construct_value(float.clone(), &[Num(length as f64)]))
@@ -55,6 +49,18 @@ fn buffer(ctx: &mut Ctx, obj: &Value, channels: &Value, length: &Value, rate: &V
     )?;
     let map = collections::root(ctx, BUFFERS);
     invoke(ctx, &map, "set", &[obj.clone(), info])
+}
+
+fn check_size(ctx: &mut Ctx, channels: usize, length: usize) -> Js<()> {
+    // Bound a single allocation to 64 MiB across all channels.
+    if !(1..=32).contains(&channels) || length == 0 || length > (16 << 20) / channels {
+        return Err(exception(
+            ctx,
+            "NotSupportedError",
+            "Unsupported audio buffer dimensions",
+        ));
+    }
+    Ok(())
 }
 
 fn now(ctx: &mut Ctx) -> f64 {
@@ -134,7 +140,8 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             ],
         )?;
         let map = collections::root(ctx, CONTEXTS);
-        invoke(ctx, &map, "set", &[obj.clone(), data])
+        invoke(ctx, &map, "set", &[obj.clone(), data.clone()])?;
+        offline::destination(ctx, obj, &data)
     })?;
     hidden(ctx, &g, "AudioContext", ctor)?;
     let buf = constructor(ctx, "AudioBuffer", 1, |ctx, obj, args| {
@@ -159,7 +166,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         (
             &context,
             CONTEXTS,
-            &["state", "sampleRate", "currentTime"][..],
+            &["state", "sampleRate", "currentTime", "destination"][..],
         ),
         (
             &audio_buffer,
@@ -206,5 +213,6 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             ("createBuffer", 3),
         ],
         operation,
-    )
+    )?;
+    offline::install(ctx)
 }

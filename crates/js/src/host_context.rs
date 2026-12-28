@@ -12,10 +12,36 @@ use std::{
 #[derive(Clone)]
 pub struct HostContext(Arc<Mutex<HostData>>);
 
+pub enum FontSource {
+    Urls(Vec<String>),
+    Bytes(Vec<u8>),
+}
+
+pub enum FontAction {
+    Load {
+        id: usize,
+        family: String,
+        weight: (u16, u16),
+        source: FontSource,
+    },
+    Activate {
+        id: usize,
+        active: bool,
+    },
+}
+pub type FontLoader = Arc<dyn Fn(&HostContext, FontAction) -> bool + Send + Sync>;
+
+pub(crate) fn font_action(action: FontAction) -> bool {
+    let loader = with_data(|d| d.font_loader.clone());
+    loader.is_some_and(|load| load(&HostContext::current(), action))
+}
+
 struct HostData {
+    font_loader: Option<FontLoader>,
     execution: crate::ExecutionControl,
     spare: Option<crate::session::Spare>,
     shutdown: bool,
+    defer_startup_tasks: bool,
     metrics: (u32, u32, f32),
     window_position: Arc<Mutex<(i32, i32)>>,
     dark: bool,
@@ -39,6 +65,7 @@ impl Default for HostContext {
             execution: crate::ExecutionControl::default(),
             spare: None,
             shutdown: false,
+            defer_startup_tasks: false,
             metrics: (1200, 780, 2.0),
             window_position: Arc::default(),
             dark: false,
@@ -54,6 +81,7 @@ impl Default for HostContext {
             revision: 0,
             font: None,
             page_measurer: None,
+            font_loader: None,
         })))
     }
 }
@@ -70,6 +98,21 @@ pub struct HostContextGuard {
 }
 
 impl HostContext {
+    /// The owner schedules live turns and wants the initial snapshot before queued tasks run.
+    pub fn defer_startup_tasks(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .defer_startup_tasks = true;
+    }
+
+    pub(crate) fn startup_tasks_deferred(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .defer_startup_tasks
+    }
+
     /// Subscribe to synchronous history edits. Hosts that do not consume them never queue any.
     pub fn track_history(&self, index: usize, length: usize) {
         let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -86,12 +129,25 @@ impl HostContext {
             .unwrap_or_default()
     }
 
+    pub fn set_font_loader(&self, loader: FontLoader) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).font_loader = Some(loader);
+    }
+
     /// Use this document's font selection for synchronous layout. Child
     /// documents have their own font sets and do not inherit this snapshot.
     pub fn set_page_measurer(&self, measurer: Option<Arc<dyn layout::TextMeasurer + Send + Sync>>) {
         let mut data = self.0.lock().unwrap_or_else(|e| e.into_inner());
         data.page_measurer = measurer;
         data.revision += 1;
+    }
+
+    /// Share the current document's measurements with the host layout pass.
+    pub fn page_measurer(&self) -> Option<Arc<dyn layout::TextMeasurer + Send + Sync>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .page_measurer
+            .clone()
     }
 
     /// A child document shares browser settings and cancellation, but owns its viewport and outputs.
@@ -228,6 +284,16 @@ pub(crate) fn set_pending_scroll(y: f32) {
 /// Take a top-level page navigation request: destination and whether to replace history.
 pub fn take_pending_navigation() -> Option<(String, bool)> {
     with_data(|d| d.navigation.take())
+}
+/// Do not overwrite an outstanding navigation or start another during shutdown.
+pub fn queue_stopped_link(url: String) -> bool {
+    with_data(|d| {
+        if d.shutdown || d.navigation.is_some() || !d.execution.is_cancelled() {
+            return false;
+        }
+        d.navigation = Some((url, false));
+        true
+    })
 }
 /// Let a navigation already requested by a load handler take precedence.
 pub fn queue_document_refresh(url: String) {

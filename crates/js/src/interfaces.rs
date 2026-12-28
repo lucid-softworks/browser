@@ -15,8 +15,6 @@ const DOM_INTERFACES: &[&str] = &[
     "CSSRuleList",
     "DOMRect",
     "DOMRectReadOnly",
-    "DOMPoint",
-    "DOMPointReadOnly",
     "DOMQuad",
     "DOMException",
     "DOMParser",
@@ -44,12 +42,14 @@ const CSS_INTERFACES: &[(&str, Option<&str>)] = &[
     ("CSSRule", None),
     ("CSSStyleRule", Some("CSSRule")),
     ("CSSGroupingRule", Some("CSSRule")),
+    ("CSSScopeRule", Some("CSSGroupingRule")),
     ("CSSConditionRule", Some("CSSGroupingRule")),
     ("CSSMediaRule", Some("CSSConditionRule")),
     ("CSSSupportsRule", Some("CSSConditionRule")),
     ("CSSContainerRule", Some("CSSConditionRule")),
     ("CSSImportRule", Some("CSSRule")),
     ("CSSFontFaceRule", Some("CSSRule")),
+    ("CSSPropertyRule", Some("CSSRule")),
     ("CSSPositionTryRule", Some("CSSRule")),
     ("CSSPositionTryDescriptors", Some("CSSStyleDeclaration")),
     ("CSSCounterStyleRule", Some("CSSRule")),
@@ -97,28 +97,12 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
         classes.install(ctx, name, None, false)?;
     }
     environment::matrix::install(ctx)?;
-    // Canvas roundRect accepts DOMPoint instances as elliptical radii.
-    let point = environment::constructor(ctx, "DOMPoint", 0, |ctx, obj, args| {
-        for (i, key) in ["x", "y", "z", "w"].iter().enumerate() {
-            let n = match args.get(i) {
-                None | Some(Value::Undefined) => {
-                    if i == 3 {
-                        1.
-                    } else {
-                        0.
-                    }
-                }
-                Some(v) => ctx.coerce_number(v)?,
-            };
-            ctx.member_set(obj, key, Value::Num(n))?;
-        }
-        Ok(Value::Undefined)
-    })?;
-    ctx.member_set(global, "DOMPoint", point)?;
+    environment::matrix::coordinates::install(ctx)?;
     svg_interfaces::install(ctx)?;
     events::handlers::install_global_properties(ctx)?;
     reflection::tokens::install(ctx)?;
     traversal::install(ctx)?;
+    environment::scroll::quads::install(ctx)?;
     for &(name, parent) in CSS_INTERFACES {
         classes.install(ctx, name, parent, false)?;
     }

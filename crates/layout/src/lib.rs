@@ -41,8 +41,8 @@ pub(crate) fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) use flex::*;
 pub use geometry::{
     client_rects, collect_used_geometry, document_scroll_height, node_rects, offset_fixed_boxes,
-    position_control_caret, translate_layout_subtree, viewport_fixed_paths, ClientRects,
-    HitRegions,
+    offset_sticky_boxes, position_control_caret, translate_layout_subtree, viewport_fixed_paths,
+    viewport_sticky_paths, ClientRects, HitRegions, StickyPath,
 };
 pub use grid::resolve_unmeasured_grid_tracks;
 pub(crate) use grid::*;
@@ -463,6 +463,37 @@ mod tests {
     }
 
     #[test]
+    fn balanced_text_keeps_line_count_and_centers_in_the_full_width() {
+        for (wrap, widths) in [
+            ("text-wrap:wrap", [84., 24.]),
+            ("text-wrap:balance", [54., 54.]),
+            ("text-wrap-style:balance", [54., 54.]),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "section");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("width:84px;text-align:center;{wrap}"),
+            );
+            let block = doc.append_element(parent, "div");
+            set_attr(&mut doc, block, "style", "font-size:10px;line-height:12px");
+            doc.append_child(block, dom::NodeData::Text("aaaa aaaa aaaa aaaa".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, block).height, 24., "{wrap}");
+            let runs = collect_text_box_list(&tree);
+            assert_eq!(runs.len(), 2);
+            for (run, width) in runs.iter().zip(widths) {
+                let r = run.dimensions.content;
+                assert!((r.width - width).abs() < 0.001, "{wrap}");
+                assert!((r.x - (84. - width) / 2.).abs() < 0.001, "{wrap}");
+            }
+        }
+    }
+
+    #[test]
     fn text_wrap_mode_controls_inherited_line_breaks() {
         for (mode, height) in [("nowrap", 12.), ("wrap", 24.)] {
             let mut doc = dom::Document::new();
@@ -637,7 +668,7 @@ mod tests {
 
     #[test]
     fn ul_generates_bullet_markers_and_ol_numbers() {
-        // body > ul > li,li   and   body > ol > li,li
+        // The ol contains a suppressed li and a div styled as a list item.
         let mut doc = dom::Document::new();
         let root = doc.root();
         let body = doc.append_element(root, "body");
@@ -649,7 +680,8 @@ mod tests {
         let ol = doc.append_element(body, "ol");
         let oli1 = doc.append_element(ol, "li");
         doc.append_child(oli1, dom::NodeData::Text("x".into()));
-        let oli2 = doc.append_element(ol, "li");
+        let suppressed = doc.append_element(ol, "li");
+        let oli2 = doc.append_element(ol, "div");
         doc.append_child(oli2, dom::NodeData::Text("y".into()));
 
         let mut styles = HashMap::new();
@@ -670,6 +702,7 @@ mod tests {
             ..Default::default()
         };
         styles.insert(ol, ol_s);
+        styles.insert(suppressed, block_style(true));
         for (id, lst) in [
             (li1, style::ListStyleType::Disc),
             (li2, style::ListStyleType::Disc),
@@ -677,6 +710,7 @@ mod tests {
             (oli2, style::ListStyleType::Decimal),
         ] {
             let mut s = block_style(true);
+            s.display_detail = Some("list-item");
             s.list_style_type = lst;
             styles.insert(id, s);
         }
@@ -709,7 +743,7 @@ mod tests {
             "expected two disc bullets, got {ms:?}"
         );
         assert!(
-            ms.contains(&"1.".to_string()) && ms.contains(&"2.".to_string()),
+            ms.len() == 4 && ms.contains(&"1.".to_string()) && ms.contains(&"2.".to_string()),
             "expected 1. and 2. ol markers, got {ms:?}"
         );
         // The first ul li's marker sits to the LEFT of the li content (in the 40px padding).
@@ -1373,6 +1407,19 @@ mod tests {
             let styles = style::cascade(&doc, &[]);
             let root = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
             assert_eq!(rect_of(&root, label).width, width);
+        }
+    }
+
+    #[test]
+    fn fractional_float_widths_fill_the_row_without_spurious_wrapping() {
+        // The sum rounds to 100.1 in f32, but subtracting 80 again can
+        // leave slightly less than 20.1 for the last item.
+        for side in [style::Float::Left, style::Float::Right] {
+            for (width, y) in [(20.1, 0.), (20.11, 50.)] {
+                let mut row = crate::float::FloatCtx::new(0., 100.1);
+                row.place(80., 50., 0., style::Float::Left);
+                assert_eq!(row.place(width, 50., 0., side).1, y);
+            }
         }
     }
 
@@ -2182,6 +2229,34 @@ mod tests {
     }
 
     #[test]
+    fn flex_intrinsic_text_width_includes_every_fractional_advance() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;justify-content:space-between;font-size:11px;line-height:16.5px",
+        );
+        let label = doc.append_element(row, "span");
+        doc.append_child(label, dom::NodeData::Text("stack".into()));
+        let value = doc.append_element(row, "span");
+        doc.append_child(
+            value,
+            dom::NodeData::Text("typescript · react · tailwind".into()),
+        );
+        let styles = style::cascade(&doc, &[]);
+        for (width, lines) in [(286., 1.), (148., 2.)] {
+            let root = layout_document(&doc, &styles, width, 100., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&root, value).height,
+                16.5 * lines,
+                "row width {width}"
+            );
+        }
+    }
+
+    #[test]
     fn flex_auto_minimum_keeps_nested_single_line_items_apart() {
         for (extra, expected) in [
             ("", 110.),
@@ -2419,6 +2494,70 @@ mod tests {
             let x = rect_of(&root, row).x;
             assert_eq!(rect_of(&root, first).x - x, start, "{alignment:?}");
             assert_eq!(rect_of(&root, second).x - x, start + 30., "{alignment:?}");
+        }
+    }
+
+    #[test]
+    fn column_auto_margin_reserves_nested_content_before_pushing_footer() {
+        let mut doc = dom::Document::new();
+        let page = doc.append_element(doc.root(), "div");
+        let panel = doc.append_element(page, "div");
+        let card = doc.append_element(panel, "div");
+        let body = doc.append_element(card, "div");
+        let content = doc.append_element(body, "div");
+        let footer = doc.append_element(page, "footer");
+        set_attr(&mut doc, panel, "style", "display:flex;margin-bottom:auto");
+        set_attr(&mut doc, card, "style", "width:200px;padding:10px");
+        set_attr(&mut doc, body, "style", "height:100%");
+        set_attr(&mut doc, content, "style", "height:180px");
+        set_attr(&mut doc, footer, "style", "height:40px;flex:none");
+        for (height, footer_y) in [(400, 360.), (210, 200.)] {
+            set_attr(
+                &mut doc,
+                page,
+                "style",
+                &format!("display:flex;flex-direction:column;height:{height}px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 500., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, panel).height, 200.);
+            assert_eq!(rect_of(&tree, body).height, 180.);
+            assert_eq!(rect_of(&tree, footer).y, footer_y);
+        }
+    }
+
+    #[test]
+    fn column_auto_margins_share_space_after_sizing_and_before_justification() {
+        let mut doc = dom::Document::new();
+        let column = doc.append_element(doc.root(), "div");
+        let panel = doc.append_element(column, "main");
+        let footer = doc.append_element(column, "footer");
+        set_attr(&mut doc, footer, "style", "height:40px;flex:none");
+        for (height, margin, top, bottom, footer_y) in [
+            (400, "100px auto auto", 100., 170., 360.),
+            (400, "auto", 135., 135., 360.),
+            (130, "auto", 0., 0., 90.),
+            (110, "auto", 0., 0., 80.),
+        ] {
+            set_attr(
+                &mut doc,
+                column,
+                "style",
+                &format!("display:flex;flex-direction:column;gap:10px;height:{height}px;justify-content:center"),
+            );
+            set_attr(
+                &mut doc,
+                panel,
+                "style",
+                &format!("width:100px;height:80px;flex:none;margin:{margin}"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 300., 500., &Stub, &HashMap::new(), None);
+            let item = find_box(&tree, &|b| b.node == Some(panel)).unwrap();
+            assert_eq!(item.used_margins, Some([top, 100., bottom, 100.]));
+            let offset = if height < 130 { -10. } else { 0. };
+            assert_eq!(rect_of(&tree, panel).y, top + offset);
+            assert_eq!(rect_of(&tree, footer).y, footer_y);
         }
     }
 
@@ -2778,6 +2917,31 @@ mod tests {
         assert!(bbox.dimensions.content.y > abox.dimensions.content.y);
         // b stacks directly below a (a height 30).
         assert!((bbox.dimensions.content.y - (abox.dimensions.content.y + 30.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn responsive_frame_constrains_its_viewport_without_scaling_the_height() {
+        for display in ["inline", "block"] {
+            let mut doc = dom::Document::new();
+            let host = doc.append_element(doc.root(), "div");
+            set_attr(&mut doc, host, "style", "width:416px");
+            let frame = doc.append_element(host, "iframe");
+            set_attr(&mut doc, frame, "width", "0");
+            set_attr(&mut doc, frame, "height", "544");
+            set_attr(
+                &mut doc,
+                frame,
+                "style",
+                &format!("display:{display};width:0;border:0;min-width:100%!important"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 1280., 800., &Stub, &HashMap::new(), None);
+            let rect = find_box(&tree, &|b| b.node == Some(frame))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((rect.width, rect.height), (416., 544.), "{display}");
+        }
     }
 
     #[test]
@@ -4402,6 +4566,9 @@ mod tests {
         let nav = doc.append_element(doc.root(), "div");
         set_attr(&mut doc, nav, "style", "font-size:10px;text-align:center");
         for label in ["ab", "cd"] {
+            if label == "cd" {
+                doc.append_child(nav, dom::NodeData::Text(" ".into()));
+            }
             let span = doc.append_element(nav, "span");
             set_attr(&mut doc, span, "style", "padding:0 8px");
             let link = doc.append_element(span, "a");
@@ -4677,6 +4844,21 @@ mod tests {
             );
             assert_eq!((rects[0].width, rects[0].height), (66., 10.));
             assert_eq!((rects[1].x, rects[1].width), (second_x, 12.));
+        }
+    }
+
+    #[test]
+    fn auto_columns_grow_to_max_content_before_flexible_columns_expand() {
+        for (width, auto_width) in [(200, 42.), (46, 36.), (30, 24.)] {
+            for flex in ["1fr", "minmax(0,1fr)"] {
+                let rects = grid_item_rects(
+                    &format!("display:grid;width:{width}px;grid-template-columns:{flex} auto;gap:10px;font-size:10px"),
+                    &[("", ""), ("", "XX XXXX")],
+                );
+                let flexible = (width as f32 - 10. - auto_width).max(0.);
+                assert_eq!(rects[0].width, flexible);
+                assert_eq!((rects[1].x, rects[1].width), (flexible + 10., auto_width));
+            }
         }
     }
 
@@ -4991,6 +5173,65 @@ mod tests {
             let second = bounds(next);
             assert_eq!((second.x, second.y, second.width), (30., 42., 140.));
         }
+    }
+
+    #[test]
+    fn grid_ratio_sets_the_basis_for_percentage_height_images() {
+        let mut doc = dom::Document::new();
+        let grid = doc.append_element(doc.root(), "div");
+        set_attr(&mut doc, grid, "style", "display:grid;width:320px");
+        let tile = doc.append_element(grid, "div");
+        set_attr(&mut doc, tile, "style", "aspect-ratio:4/3");
+        let img = doc.append_element(tile, "img");
+        set_attr(
+            &mut doc,
+            img,
+            "style",
+            "display:block;width:100%;height:100%",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let sizes = HashMap::from([(img, (80., 80.))]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &sizes, None);
+        for id in [grid, tile, img] {
+            let rect = find_box(&tree, &|b| b.node == Some(id))
+                .unwrap()
+                .dimensions
+                .content;
+            assert_eq!((rect.width, rect.height), (320., 240.));
+        }
+    }
+
+    #[test]
+    fn grid_auto_rows_reserve_ratio_boxes_before_images_load() {
+        let item = (
+            "box-sizing:border-box;aspect-ratio:2/3;border:1px solid",
+            "",
+        );
+        let posters = grid_item_rects(
+            "display:grid;width:472px;grid-template-columns:repeat(3,1fr);gap:8px",
+            &[item; 9],
+        );
+        assert_eq!(posters.len(), 9);
+        for (i, rect) in posters.iter().enumerate() {
+            assert_eq!((rect.width, rect.height), (152., 228.));
+            assert_eq!(
+                (rect.x, rect.y),
+                ((i % 3) as f32 * 160., (i / 3) as f32 * 236.)
+            );
+        }
+        let mixed = grid_item_rects(
+            "display:grid;width:600px;grid-template-columns:repeat(4,1fr)",
+            &[
+                ("aspect-ratio:2/3;border:2px solid", ""),
+                ("aspect-ratio:2/3;align-self:stretch", ""),
+                ("aspect-ratio:2/3;height:40px", ""),
+                ("height:300px", ""),
+            ],
+        );
+        assert_eq!(
+            (mixed[0].height, mixed[1].height, mixed[2].height),
+            (223., 300., 40.)
+        );
     }
 
     #[test]

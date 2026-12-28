@@ -3,6 +3,7 @@
 use super::*;
 use dom::NodeId;
 use indexmap::IndexSet;
+pub(crate) mod quads;
 #[derive(Default)]
 struct Scrolled(RefCell<IndexSet<NodeId>>);
 fn scrolled(ctx: &Ctx) -> Rc<Scrolled> {
@@ -255,7 +256,18 @@ fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
         }
         args.extend([Num(x), Num(y)]);
     }
-    let r = call(ctx, "__rect", &args)?;
+    let mut r = call(ctx, "__rect", &args)?;
+    if r.as_obj().is_none() {
+        if let Some(id) = wrappers::node_id(ctx, &raw) {
+            if let Some([x, y, w, h]) = crate::svg_interfaces::members::client_rect(ctx, id)? {
+                let offset = |i| match args.get(i) {
+                    Some(Num(n)) => *n,
+                    _ => 0.,
+                };
+                r = points::rect(ctx, x - offset(1), y - offset(2), w, h)?;
+            }
+        }
+    }
     let list = op == "getClientRects";
     if r.as_obj().is_none() {
         return if list {
@@ -268,6 +280,12 @@ fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
         let state = host_state(ctx);
         let fragments = wrappers::node_id(ctx, &raw).and_then(|id| {
             let parts = state.inline_fragments.borrow().get(&id.0)?.clone();
+            // Fractions and scripts have vertically separated runs inside
+            // a single atomic math box, not separate CSS line fragments.
+            if matches!(&state.doc.borrow().get(id).data, dom::NodeData::Element(e)
+                if e.tag=="math" && e.namespace.as_deref()==Some("http://www.w3.org/1998/Math/MathML")) {
+                return None;
+            }
             let (x, y, _, _) = *state.layout_rects.borrow().get(&id.0)?;
             Some((parts, x, y))
         });

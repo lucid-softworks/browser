@@ -53,6 +53,17 @@ opt-level = 2
 [profile.dev.package.paint]
 opt-level = 2
 
+# Script geometry reads can require several whole-document cascades and layouts
+# before the first paint. Keep these within the normal script execution budget.
+[profile.dev.package.style]
+opt-level = 2
+
+[profile.dev.package.layout]
+opt-level = 2
+
+[profile.dev.package.css]
+opt-level = 2
+
 [profile.dev.package.fontdue]
 opt-level = 2
 

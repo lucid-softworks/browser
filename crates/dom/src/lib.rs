@@ -74,25 +74,10 @@ pub enum ScriptType {
     Data,
 }
 
-impl ElementData {
-    pub fn script_type(&self) -> ScriptType {
-        // Only a literally empty type gets the classic default. An explicit
-        // type, even whitespace, takes precedence over the legacy language.
-        let kind = match self.attrs.get("type") {
-            Some(raw) if raw.is_empty() => return ScriptType::Classic,
-            Some(raw) => raw.trim_ascii().to_ascii_lowercase(),
-            None => {
-                if self.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
-                    return ScriptType::Classic;
-                }
-                let Some(language) = self.attrs.get("language").filter(|s| !s.is_empty()) else {
-                    return ScriptType::Classic;
-                };
-                // The language token is prefixed as-is, without trimming.
-                format!("text/{}", language.to_ascii_lowercase())
-            }
-        };
-        match kind.as_str() {
+impl ScriptType {
+    /// Classify an ASCII-lowercased script type or MIME essence.
+    pub fn from_label(kind: &str) -> Self {
+        match kind {
             "application/ecmascript"
             | "application/javascript"
             | "application/x-ecmascript"
@@ -113,6 +98,28 @@ impl ElementData {
             "importmap" => ScriptType::ImportMap,
             _ => ScriptType::Data,
         }
+    }
+}
+
+impl ElementData {
+    pub fn script_type(&self) -> ScriptType {
+        // Only a literally empty type gets the classic default. An explicit
+        // type, even whitespace, takes precedence over the legacy language.
+        let kind = match self.attrs.get("type") {
+            Some(raw) if raw.is_empty() => return ScriptType::Classic,
+            Some(raw) => raw.trim_ascii().to_ascii_lowercase(),
+            None => {
+                if self.namespace.as_deref() == Some("http://www.w3.org/2000/svg") {
+                    return ScriptType::Classic;
+                }
+                let Some(language) = self.attrs.get("language").filter(|s| !s.is_empty()) else {
+                    return ScriptType::Classic;
+                };
+                // The language token is prefixed as-is, without trimming.
+                format!("text/{}", language.to_ascii_lowercase())
+            }
+        };
+        ScriptType::from_label(&kind)
     }
 
     pub fn current_value(&self) -> Option<&str> {
@@ -173,6 +180,8 @@ pub struct Node {
     /// Current option selectedness, independent of its default attribute.
     pub selectedness: Option<bool>,
     pub option_dirty: bool,
+    /// Length constraints apply only after a user edit, not a value setter.
+    pub value_user_edited: bool,
 }
 
 // Structural sharing keeps a render snapshot proportional to the number of pages,
@@ -298,6 +307,7 @@ impl Document {
             indeterminate: false,
             selectedness: None,
             option_dirty: false,
+            value_user_edited: false,
         });
         self.len += 1;
         id

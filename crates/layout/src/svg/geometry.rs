@@ -295,6 +295,21 @@ pub struct PathSegment {
 }
 
 pub fn path_segments(d: &str) -> Vec<PathSegment> {
+    parse_segments(d, false)
+}
+
+/// CSS path() rejects the entire value if a command is incomplete, while
+/// SVG renders the successfully parsed prefix.
+pub fn css_path_segments(d: &str) -> Option<Vec<PathSegment>> {
+    let d = d.trim();
+    if !d.starts_with(['M', 'm']) || d.ends_with(',') {
+        return None;
+    }
+    let path = parse_segments(d, true);
+    (!path.is_empty()).then_some(path)
+}
+
+fn parse_segments(d: &str, strict: bool) -> Vec<PathSegment> {
     let mut p = PathParser::new(d);
     let mut cmd = 0;
     let mut out = Vec::new();
@@ -310,16 +325,26 @@ pub fn path_segments(d: &str) -> Vec<PathSegment> {
             b'S' | b'Q' => 4,
             b'A' => 7,
             b'Z' => 0,
+            _ if strict => return Vec::new(),
             _ => break,
         };
         let mut values = Vec::with_capacity(count);
         for i in 0..count {
             let value = if count == 7 && matches!(i, 3 | 4) {
+                if strict {
+                    p.skip_sep();
+                    if !matches!(p.b.get(p.i), Some(b'0' | b'1')) {
+                        return Vec::new();
+                    }
+                }
                 p.flag().map(f64::from)
             } else {
                 p.number().and_then(|v| v.parse::<f64>().ok())
             };
             let Some(v) = value.filter(|v| v.is_finite()) else {
+                if strict {
+                    return Vec::new();
+                }
                 return out;
             };
             values.push(v);

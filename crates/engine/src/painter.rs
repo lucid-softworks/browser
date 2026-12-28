@@ -215,6 +215,91 @@ pub(crate) fn xf_rect(xf: &Affine, x: f32, y: f32, w: f32, h: f32) -> Rect {
     }
 }
 
+/// Map device pixel centers back into the replaced element. A transformed
+/// bounding rectangle alone loses both the orientation and the source axes.
+fn paint_transformed_image(
+    fb: &mut Framebuffer,
+    xf: &Affine,
+    b: &layout::LayoutBox,
+    img: &DecodedImage,
+    opacity: f32,
+) {
+    let r = b.dimensions.content;
+    let det = xf.a * xf.d - xf.b * xf.c;
+    if det == 0. || !det.is_finite() || img.w == 0 || img.h == 0 || r.width <= 0. || r.height <= 0.
+    {
+        return;
+    }
+    let (ox, oy) = xf.apply(r.x, r.y);
+    let (dx, dy) = (xf.a * r.width, xf.b * r.width);
+    let (ex, ey) = (xf.c * r.height, xf.d * r.height);
+    let span = |origin: f32, a: f32, b: f32, limit: u32| {
+        let start = origin + a.min(0.) + b.min(0.);
+        let end = origin + a.max(0.) + b.max(0.);
+        (start.floor() as i32).max(0)..(end.ceil() as i32).min(limit as i32)
+    };
+    let xs = span(ox, dx, ex, fb.width);
+    let ys = span(oy, dy, ey, fb.height);
+    let (left, top, width, height) = image_target(b, img, r.width, r.height);
+    for y in ys {
+        for x in xs.clone() {
+            let u = x as f32 + 0.5 - ox;
+            let v = y as f32 + 0.5 - oy;
+            let px = (xf.d * u - xf.c * v) / det;
+            let py = (xf.a * v - xf.b * u) / det;
+            if !(0.0..r.width).contains(&px) || !(0.0..r.height).contains(&py) {
+                continue;
+            }
+            let sx = (px - left) / width;
+            let sy = (py - top) / height;
+            if !(0.0..1.0).contains(&sx) || !(0.0..1.0).contains(&sy) {
+                continue;
+            }
+            let ix = ((sx * img.w as f32) as u32).min(img.w - 1);
+            let iy = ((sy * img.h as f32) as u32).min(img.h - 1);
+            let i = (iy as usize * img.w as usize + ix as usize) * 4;
+            let [r, g, b, a] = img.rgba[i..i + 4] else {
+                unreachable!()
+            };
+            fb.blend_coverage(
+                x,
+                y,
+                255,
+                Color {
+                    r,
+                    g,
+                    b,
+                    a: scale_alpha(a, opacity),
+                },
+            );
+        }
+    }
+}
+
+fn image_target(
+    b: &layout::LayoutBox,
+    img: &DecodedImage,
+    width: f32,
+    height: f32,
+) -> (f32, f32, f32, f32) {
+    let Some(fit) = b.style.image_fit else {
+        return (0., 0., width, height);
+    };
+    let fit = match fit {
+        layout::ImageFit::Cover => style::BgSize::Cover,
+        layout::ImageFit::Contain => style::BgSize::Contain,
+    };
+    let (w, h) = fit_size(Some(img.w as f32 / img.h.max(1) as f32), width, height, fit);
+    let center = style::BgLen::Pct(0.5);
+    let (x, y) = b
+        .style
+        .extras
+        .as_ref()
+        .and_then(|e| e.object_position)
+        .unwrap_or((center, center));
+    (bg_offset(x, width, w), bg_offset(y, height, h), w, h)
+}
+
 /// Scale a u8 alpha by an effective opacity in 0.0..=1.0.
 pub(crate) fn scale_alpha(a: u8, opacity: f32) -> u8 {
     ((a as f32) * opacity.clamp(0.0, 1.0))
@@ -934,11 +1019,10 @@ pub(crate) fn paint_box_opacity(
         }
 
         // (d) Replaced image content: blit the decoded pixels into the content rect, scaled.
-        // (Axis-aligned transforms map the destination rect exactly; rotation is approximated by
-        // the bounding box.)
         if let layout::BoxContent::Image(node) = &b.content {
             let dst = xf_rect(xf, content.x, content.y, content.width, content.height);
-            if dst.y < clip_bottom as i32 {
+            let transformed = !axis || xf.a < 0. || xf.d < 0.;
+            if transformed || dst.y < clip_bottom as i32 {
                 // A <canvas> resolves to its rasterized display-list bitmap, an inline <svg> to its
                 // rasterized subtree bitmap, everything else to a decoded <img>. All composite
                 // identically.
@@ -947,6 +1031,7 @@ pub(crate) fn paint_box_opacity(
                     .or_else(|| svg_bitmaps.get(node))
                     .or_else(|| images.get(node).map(AsRef::as_ref))
                 {
+                    Some(img) if transformed => paint_transformed_image(fb, xf, b, img, opacity),
                     Some(img) => {
                         let saved = fb.clip;
                         // Replaced content clips to the inner curve even when
@@ -963,28 +1048,12 @@ pub(crate) fn paint_box_opacity(
                             Vec::new()
                         };
                         let mut target = dst;
-                        if let Some(fit) = b.style.image_fit.filter(|_| dst.w > 0 && dst.h > 0) {
-                            let fit = match fit {
-                                layout::ImageFit::Cover => style::BgSize::Cover,
-                                layout::ImageFit::Contain => style::BgSize::Contain,
-                            };
-                            let (w, h) = fit_size(
-                                Some(img.w as f32 / img.h.max(1) as f32),
-                                dst.w as f32,
-                                dst.h as f32,
-                                fit,
-                            );
+                        if b.style.image_fit.is_some() && dst.w > 0 && dst.h > 0 {
+                            let (x, y, w, h) = image_target(b, img, dst.w as f32, dst.h as f32);
                             target.w = w.round() as i32;
                             target.h = h.round() as i32;
-                            let center = style::BgLen::Pct(0.5);
-                            let (x, y) = b
-                                .style
-                                .extras
-                                .as_ref()
-                                .and_then(|extras| extras.object_position)
-                                .unwrap_or((center, center));
-                            target.x += bg_offset(x, dst.w as f32, w).round() as i32;
-                            target.y += bg_offset(y, dst.h as f32, h).round() as i32;
+                            target.x += x.round() as i32;
+                            target.y += y.round() as i32;
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
                         if opacity >= 0.999 {

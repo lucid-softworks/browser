@@ -330,6 +330,12 @@ fn value(ctx: &mut Ctx, el: Value, kind: &str, key: &str, v: Option<&Value>) -> 
     } else {
         call(ctx, "__setInputValue", &[raw, text.clone()])?;
     }
+    let id = node(ctx, &el)?;
+    host_state(ctx)
+        .doc
+        .borrow_mut()
+        .get_mut(id)
+        .value_user_edited = false;
     if !ctx.values_strict_equal(&old, &text) && (kind == "textarea" || text_input(ctx, &el)) {
         caret(ctx, &el, &text)?;
     }
@@ -431,7 +437,7 @@ pub(crate) fn init(ctx: &mut Ctx, el: &Value, tag: &str) -> Js<()> {
                 Rc::new(move |ctx, el, args| value(ctx, el, kind, key, Some(arg(args, 0)))),
             )
         });
-        ctx.define_accessor_value(el, key, Some(get), set, true);
+        ctx.define_accessor_value(el, key, Some(get), set, kind != "script");
     }
     if kind == "textarea" || kind == "input" && text_input(ctx, el) {
         let initial = ctx.member_get(el, "value")?;

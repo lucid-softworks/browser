@@ -34,7 +34,9 @@ impl Default for ComputedStyle {
             text_align: TextAlign::Start,
             display_none: false,
             display_block: false,
+            static_position_block: false,
             display: Display::Inline,
+            display_detail: None,
             box_parent_display: Display::Inline,
             box_sizing: BoxSizing::ContentBox,
             position: Position::Static,
@@ -231,6 +233,11 @@ pub(crate) fn rgba_str((r, g, b): (u8, u8, u8), a: u8) -> String {
 }
 
 impl ComputedStyle {
+    /// Resolve a live presentation attribute in this element's cascaded variable environment.
+    pub fn resolve_presentation_value(&self, name: &str, value: &str) -> String {
+        variables::resolve_declaration_value(name, value, &self.custom_props)
+    }
+
     /// Resolve the specified width before box-sizing adjustments, using the
     /// containing block as the basis for percentages and mixed lengths.
     pub fn resolve_width(&self, basis: f32) -> Option<f32> {
@@ -257,7 +264,7 @@ impl ComputedStyle {
     /// Map a CSS *logical* longhand (`block-size`, `margin-inline-start`, …) to the physical property
     /// it resolves to for this element's writing mode + direction. Returns `None` for non-logical
     /// names. Logical *shorthands* (`margin-block`, `padding-inline`, …) are intentionally not mapped.
-    fn physical_for_logical(&self, name: &str) -> Option<String> {
+    pub(crate) fn physical_for_logical(&self, name: &str) -> Option<String> {
         let (block_start, inline_start) = self.writing_mode.start_edges(self.direction);
         let opp = |e: EdgeSide| match e {
             EdgeSide::Top => EdgeSide::Bottom,
@@ -299,6 +306,10 @@ impl ComputedStyle {
             "margin-block-end" => format!("margin-{}", side(be)),
             "margin-inline-start" => format!("margin-{}", side(is)),
             "margin-inline-end" => format!("margin-{}", side(ie)),
+            "scroll-padding-block-start" => format!("scroll-padding-{}", side(bs)),
+            "scroll-padding-block-end" => format!("scroll-padding-{}", side(be)),
+            "scroll-padding-inline-start" => format!("scroll-padding-{}", side(is)),
+            "scroll-padding-inline-end" => format!("scroll-padding-{}", side(ie)),
             "padding-block-start" => format!("padding-{}", side(bs)),
             "padding-block-end" => format!("padding-{}", side(be)),
             "padding-inline-start" => format!("padding-{}", side(is)),
@@ -414,6 +425,7 @@ impl ComputedStyle {
             return value.clone();
         }
         let extra_initial = match name.as_str() {
+            "cursor" => Some("auto"),
             "math-depth" => Some("0"),
             "math-style" => Some("normal"),
             "hanging-punctuation"
@@ -469,6 +481,9 @@ impl ComputedStyle {
         }
         match name.as_str() {
             // --- display / box model mode ---
+            "display" if self.display != Display::None && self.display_detail.is_some() => {
+                self.display_detail.unwrap_or_default().into()
+            }
             "display" => match self.display {
                 Display::None => "none",
                 Display::Contents => "contents",
@@ -479,6 +494,7 @@ impl ComputedStyle {
                 Display::InlineFlex => "inline-flex",
                 Display::Grid if self.grid_lanes => "grid-lanes",
                 Display::Grid => "grid",
+                Display::InlineGrid if self.grid_lanes => "inline-grid-lanes",
                 Display::InlineGrid => "inline-grid",
                 Display::Table => "table",
                 Display::TableRow => "table-row",
@@ -567,6 +583,8 @@ impl ComputedStyle {
             "font-variant-emoji" if crate::forced_colors_active() => {
                 if self.font_variant_emoji_emoji { "emoji" } else { "text" }.to_string()
             }
+            "column-count" => self.column_count.map_or_else(|| "auto".into(), |n| n.to_string()),
+            "transform" => self.transform.map_or_else(String::new, |m| format!("matrix({})", m.map(num).join(", "))),
             "opacity" => num(self.opacity),
             "border-radius" => self
                 .border_radius_pct
@@ -603,6 +621,7 @@ impl ComputedStyle {
                 TextTransform::Uppercase => "uppercase",
                 TextTransform::Lowercase => "lowercase",
                 TextTransform::Capitalize => "capitalize",
+                TextTransform::MathAuto => "math-auto",
             }
             .to_string(),
             "letter-spacing" => {
@@ -650,11 +669,11 @@ impl ComputedStyle {
                 if self.underline {
                     parts.push("underline");
                 }
-                if self.line_through {
-                    parts.push("line-through");
-                }
                 if self.overline {
                     parts.push("overline");
+                }
+                if self.line_through {
+                    parts.push("line-through");
                 }
                 if parts.is_empty() {
                     "none".to_string()
@@ -709,6 +728,7 @@ impl ComputedStyle {
             "padding-right" => px(self.padding.right),
             "padding-bottom" => px(self.padding.bottom),
             "padding-left" => px(self.padding.left),
+            name if name.starts_with("scroll-padding") => self.scroll_padding(name),
             "padding" => edges_str(self.padding),
 
             // --- border widths ---
@@ -923,6 +943,7 @@ impl ComputedStyle {
             "contain-intrinsic-inline-size",
             "contain-intrinsic-block-size",
             "color",
+            "cursor",
             "background-color",
             "border-color",
             "border-top-color",
@@ -1035,6 +1056,14 @@ impl ComputedStyle {
             "margin-block-end",
             "margin-inline-start",
             "margin-inline-end",
+            "scroll-padding-top",
+            "scroll-padding-right",
+            "scroll-padding-bottom",
+            "scroll-padding-left",
+            "scroll-padding-block-start",
+            "scroll-padding-block-end",
+            "scroll-padding-inline-start",
+            "scroll-padding-inline-end",
             "padding-block-start",
             "padding-block-end",
             "padding-inline-start",

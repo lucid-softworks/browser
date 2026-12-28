@@ -354,11 +354,11 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         {
             Some(Box::new(PaintExtras {
                 object_position: cs.object_position(),
-                gradient_tile: match (cs.background_repeat, cs.background_size) {
+                gradient_tile: match (cs.background_repeat, &cs.background_size) {
                     (style::BgRepeat::NoRepeat, style::BgSize::Exact(w, h))
                         if cs.background_gradient.is_some() =>
                     {
-                        Some(([w, h], cs.background_position))
+                        Some(([*w, *h], cs.background_position))
                     }
                     _ => None,
                 },
@@ -373,7 +373,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 mask_gradient: cs.mask_gradient.clone(),
                 background_image: cs.background_image_url.as_ref().map(|url| style::BgImage {
                     url: url.clone(),
-                    size: cs.background_size,
+                    size: cs.background_size.clone(),
                     repeat: cs.background_repeat,
                     position: cs.background_position,
                 }),
@@ -423,9 +423,8 @@ pub(crate) fn build_children(
                 flat.push(b);
             }
         }
-        if matches!(&doc.get(parent_id).data, dom::NodeData::Element(el) if el.tag.eq_ignore_ascii_case("li"))
-        {
-            push_li_marker(doc, parent_id, cs, &mut flat);
+        if cs.is_list_item() {
+            push_li_marker(doc, parent_id, cs, styles, &mut flat);
         }
     }
     for &child in &doc.get(parent_id).children {
@@ -701,7 +700,9 @@ pub(crate) fn build_replaced_or_control(
                 }
             }
         };
-        if cw <= 0.0 || ch <= 0.0 {
+        // A percentage minimum can give a zero-width frame a real viewport
+        // once its containing block is known.
+        if (cw <= 0.0 && !(is_frame && cs.min_width.is_some())) || ch <= 0.0 {
             // No drawable bitmap and no explicit size. For <img> with alt text, lay out a small
             // box containing the alt string so a broken image isn't a 0×0 nothing.
             if is_img {
@@ -1027,6 +1028,19 @@ pub(crate) fn build_box(
             }
             let collapsed = collapse_whitespace(text);
             if collapsed.is_empty() {
+                // Preserve a separator between inline runs without generating
+                // an anonymous line box for indentation between blocks.
+                let mut previous = out.last_mut();
+                while let Some(b) = previous {
+                    match &mut b.content {
+                        BoxContent::Inline => previous = b.children.last_mut(),
+                        BoxContent::Text(t) if !text.is_empty() && !t.ends_with(' ') => {
+                            t.push(' ');
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
                 return;
             }
             // Text nodes inherit paint info from the nearest element ancestor; the cascade
@@ -1132,8 +1146,10 @@ pub(crate) fn build_box(
                 && cs.float == style::Float::None
                 && !children.is_empty()
                 && children.iter().all(|child| {
-                    matches!(child.content, BoxContent::Block)
-                        && float_of(child, styles) != style::Float::None
+                    matches!(
+                        child.content,
+                        BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
+                    ) && float_of(child, styles) != style::Float::None
                 })
                 && cs.padding == style::Edges::default()
                 && cs.margin == style::Edges::default()
@@ -1340,16 +1356,17 @@ pub(crate) fn push_pre_text(
     }
 }
 
-/// Generate an `<li>`'s marker box (bullet/number) and insert it as the first of `children`, unless
+/// Generate a list item's marker box (bullet/number) and insert it as the first of `children`, unless
 /// the list-style-type is `none`. `#[inline(never)]` to keep the recursive box-builder frame small.
 #[inline(never)]
 pub(crate) fn push_li_marker(
     doc: &dom::Document,
     id: dom::NodeId,
     cs: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
     children: &mut Vec<LayoutBox>,
 ) {
-    if let Some(marker) = li_marker_text(doc, id, cs) {
+    if let Some(marker) = li_marker_text(doc, id, cs, styles) {
         let mut mps = paint_style_of(cs);
         if mps.font_size <= 0.0 {
             mps.font_size = 16.0;
@@ -1361,13 +1378,12 @@ pub(crate) fn push_li_marker(
     }
 }
 
-/// Compute the marker string for an `<li>` from its computed `list-style-type` (inherited from the
-/// enclosing `ul`/`ol`). Bullet types render a glyph; `decimal` renders the 1-based ordinal of this
-/// `<li>` among its `<li>` siblings followed by a dot. `None` for `list-style-type: none`.
+/// Count decimal markers by list-item siblings, regardless of their tag.
 pub(crate) fn li_marker_text(
     doc: &dom::Document,
     id: dom::NodeId,
     cs: &style::ComputedStyle,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> Option<String> {
     match cs.list_style_type {
         style::ListStyleType::None => None,
@@ -1381,13 +1397,14 @@ pub(crate) fn li_marker_text(
                     if sib.0 >= doc.len() {
                         continue;
                     }
-                    if let dom::NodeData::Element(e) = &doc.get(sib).data {
-                        if e.tag.eq_ignore_ascii_case("li") {
-                            ordinal += 1;
-                            if sib == id {
-                                break;
-                            }
-                        }
+                    if styles
+                        .get(&sib)
+                        .is_some_and(style::ComputedStyle::is_list_item)
+                    {
+                        ordinal += 1
+                    }
+                    if sib == id {
+                        break;
                     }
                 }
             }
@@ -1473,6 +1490,9 @@ pub(crate) fn nearest_element_text_transform(
 pub(crate) fn apply_text_transform(s: &str, t: style::TextTransform) -> String {
     match t {
         style::TextTransform::None => s.to_string(),
+        style::TextTransform::MathAuto => {
+            style::math_auto(s).map_or_else(|| s.to_owned(), |c| c.to_string())
+        }
         style::TextTransform::Uppercase => s.to_uppercase(),
         style::TextTransform::Lowercase => s.to_lowercase(),
         style::TextTransform::Capitalize => {
