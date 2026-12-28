@@ -107,7 +107,9 @@ impl FloatCtx {
         let (x, y) = loop {
             let (l, r) = self.band(y, height);
             let avail = r - l;
-            if avail >= width || avail >= (self.right_edge - self.left_edge) {
+            // Compare the same rounded edge that intrinsic sizing used when summing widths.
+            // Subtracting the occupied span can lose enough precision to wrap an exact fit.
+            if l + width <= r || avail >= (self.right_edge - self.left_edge) {
                 // Fits in this band (or the band is already the full width — nothing more to gain
                 // by dropping further, so place it and let it overflow).
                 let x = match side {

@@ -1380,6 +1380,19 @@ mod tests {
     }
 
     #[test]
+    fn fractional_float_widths_fill_the_row_without_spurious_wrapping() {
+        // The sum rounds to 100.1 in f32, but subtracting 80 again can
+        // leave slightly less than 20.1 for the last item.
+        for side in [style::Float::Left, style::Float::Right] {
+            for (width, y) in [(20.1, 0.), (20.11, 50.)] {
+                let mut row = crate::float::FloatCtx::new(0., 100.1);
+                row.place(80., 50., 0., style::Float::Left);
+                assert_eq!(row.place(width, 50., 0., side).1, y);
+            }
+        }
+    }
+
+    #[test]
     fn shrink_to_fit_float_reserves_the_full_row_of_floated_links() {
         let mut doc = dom::Document::new();
         let nav = doc.append_element(doc.root(), "ul");
