@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # release-plz looks up every current crate in the last tagged workspace.
-# These two crates were added after v0.1.0. Treat them as new for the first
-# release PR only, without changing the shared tag used by the release command.
+# Give crates added since that tag a separate tag pattern for their first
+# release PR only. The release command still creates one shared tag.
 set -euo pipefail
 cat release-plz.toml
-if [[ $(git tag --list 'v[0-9]*' --sort=-version:refname | sed -n '1p') == v0.1.0 ]]; then
-  for crate in wurl browser-desktop; do
-    printf '\n[[package]]\nname = "%s"\ngit_tag_name = "%s-v{{ version }}"\n' "$crate" "$crate"
-  done
-fi
+
+new_crate() {
+  printf '\n[[package]]\nname = "%s"\ngit_tag_name = "%s-v{{ version }}"\n' "$1" "$1"
+}
+
+case $(git tag --list 'v[0-9]*' --sort=-version:refname | sed -n '1p') in
+  v0.1.0)
+    new_crate wurl
+    new_crate browser-desktop
+    ;;
+  v0.1.3)
+    new_crate browser-identity
+    ;;
+esac

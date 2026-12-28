@@ -88,6 +88,7 @@ fn full_webdriver_flow() {
         .expect("sessionId")
         .to_string();
     assert!(!sid.is_empty());
+    assert!(v.get("capabilities").unwrap().get("webSocketUrl").is_none());
 
     // Navigate to a file: page with a known title + an element. (Our `net` layer serves
     // `http(s)://` and `file://`; it has no `data:` handler, so the test uses a temp file.)
@@ -197,6 +198,28 @@ fn full_webdriver_flow() {
     assert_eq!(st, 200, "exec sync body: {body}");
     assert_eq!(value(&body).as_f64(), Some(2.0), "exec sync: {body}");
 
+    // Nested timers must run while the client is idle. A single tick when the
+    // next command arrives cannot complete both turns.
+    let exec = format!("/session/{sid}/execute/sync");
+    let (st, body) = request(
+        port,
+        "POST",
+        &exec,
+        Some(
+            r#"{"script":"window.done = false; setTimeout(() => setTimeout(() => window.done = true, 75), 75);","args":[]}"#,
+        ),
+    );
+    assert_eq!(st, 200, "{body}");
+    std::thread::sleep(Duration::from_millis(700));
+    let (st, body) = request(
+        port,
+        "POST",
+        &exec,
+        Some(r#"{"script":"return window.done;","args":[]}"#),
+    );
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(value(&body), Json::Bool(true), "{body}");
+
     // Execute Async: callback with a value.
     let async_body = r#"{"script":"var cb = arguments[arguments.length-1]; cb(42);","args":[]}"#;
     let (st, body) = request(
@@ -242,7 +265,7 @@ fn send_keys_uses_native_input_and_respects_keydown_cancellation() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
-    let (_, body) = request(port, "POST", "/session", Some("{}"));
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
     let sid = value(&body)
         .get("sessionId")
         .unwrap()
@@ -261,7 +284,7 @@ window.events = []; window.writes = 0; window.submits = 0; window.cancelEnter = 
 window.checkedWrites = 0; window.checkChanges = 0; window.cancelChecked = false;
 ['check', 'radio1', 'radio2'].forEach(function (id) {
   var control = document.getElementById(id);
-  var checkedDescriptor = Object.getOwnPropertyDescriptor(control, 'checked');
+  var checkedDescriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
   Object.defineProperty(control, 'checked', {
     configurable: true,
     get: function () { return checkedDescriptor.get.call(this); },
@@ -440,11 +463,206 @@ document.getElementById('form').addEventListener('submit', function (e) {
 }
 
 #[test]
+fn clear_edits_live_controls_and_preserves_ineligible_values() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
+    let session = value(&body);
+    let sid = session.get("sessionId").unwrap().as_str().unwrap();
+    let post = |path: &str, body: &str, expected: u16| {
+        let (status, body) = request(port, "POST", &format!("/session/{sid}/{path}"), Some(body));
+        assert_eq!(status, expected, "{path}: {body}");
+        value(&body)
+    };
+    let script = |body: &str| {
+        post(
+            "execute/sync",
+            &format!(r#"{{"script":{},"args":[]}}"#, Json::Str(body.into())),
+            200,
+        )
+    };
+    let clear = |id: &str, status: u16| {
+        let element = post(
+            "element",
+            &format!(r##"{{"using":"css selector","value":"#{id}"}}"##),
+            200,
+        );
+        let eid = element
+            .get("element-6066-11e4-a52e-4f735466cecf")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        post(&format!("element/{eid}/clear"), "{}", status)
+    };
+    script(
+        r#"
+        document.body.innerHTML = `
+            <input id=a value=hello>
+            <textarea id=b>world</textarea>
+            <input id=c disabled value=keep>
+            <input id=d readonly value=keep>
+            <input id=e type=checkbox value=keep>
+            <input id=f style="display:none" value=keep>
+            <fieldset disabled>
+                <legend><input id=g value=hello></legend>
+                <input id=h value=keep>
+            </fieldset>
+            <input id=i type=range min=10 max=20 step=2 value=18>`;
+        window.events = [];
+        ['focus', 'input', 'change', 'blur'].forEach(function(name) {
+            document.getElementById('a').addEventListener(name, function(e) {
+                events.push(e.type + ':' + e.target.value);
+            });
+        });
+    "#,
+    );
+    for id in ["a", "a", "b", "g", "i"] {
+        assert_eq!(clear(id, 200), Json::Null);
+    }
+    assert_eq!(
+        script("return events.join(',')").as_str(),
+        Some("focus:hello,input:,change:,blur:")
+    );
+    for id in ["c", "d", "e", "h"] {
+        assert_eq!(
+            clear(id, 400).get("error").unwrap().as_str(),
+            Some("invalid element state")
+        );
+    }
+    assert_eq!(
+        clear("f", 400).get("error").unwrap().as_str(),
+        Some("element not interactable")
+    );
+    assert_eq!(
+        script("return ['a','b','c','d','e','f','g','h','i'].map(function(id){return document.getElementById(id).value;}).join(',')").as_str(),
+        Some(",,keep,keep,keep,keep,,keep,16")
+    );
+
+    // Both windows' element tables start at zero. A reference from the closed
+    // window must not clear the first input in the surviving document.
+    let window_path = format!("/session/{sid}/window");
+    let original = value(&request(port, "GET", &window_path, None).1);
+    let next = post("window/new", "{}", 200);
+    let switch = |handle: &Json| post("window", &format!(r#"{{"handle":{handle}}}"#), 200);
+    switch(next.get("handle").unwrap());
+    let foreign =
+        script("document.body.innerHTML = '<input>'; return document.querySelector('input');");
+    let eid = foreign
+        .get("element-6066-11e4-a52e-4f735466cecf")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(request(port, "DELETE", &window_path, None).0, 200);
+    switch(&original);
+    script("document.getElementById('a').value = 'preserved'");
+    assert_eq!(
+        post(&format!("element/{eid}/clear"), "{}", 404)
+            .get("error")
+            .unwrap()
+            .as_str(),
+        Some("no such element")
+    );
+    assert_eq!(
+        script("return document.getElementById('a').value").as_str(),
+        Some("preserved")
+    );
+    assert_eq!(
+        request(port, "DELETE", &format!("/session/{sid}"), None).0,
+        200
+    );
+}
+
+#[test]
+fn frame_commands_select_nested_documents_and_scope_element_handles() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
+    let session = value(&body);
+    let sid = session.get("sessionId").unwrap().as_str().unwrap();
+    let post = |path: &str, body: &str, expected: u16| {
+        let (status, body) = request(port, "POST", &format!("/session/{sid}/{path}"), Some(body));
+        assert_eq!(status, expected, "{path}: {body}");
+        value(&body)
+    };
+    let script = |body: &str| {
+        post(
+            "execute/sync",
+            &format!(r#"{{"script":{},"args":[]}}"#, Json::Str(body.into())),
+            200,
+        )
+    };
+    let find = |selector: &str| {
+        post(
+            "element",
+            &format!(r#"{{"using":"css selector","value":"{selector}"}}"#),
+            200,
+        )
+    };
+    let switch =
+        |id: Json| assert_eq!(post("frame", &format!(r#"{{"id":{id}}}"#), 200), Json::Null);
+    script(
+        r#"document.body.innerHTML = '<p>top</p><iframe></iframe><iframe srcdoc="<p>child</p><iframe srcdoc=&quot;<p>nested</p>&quot;></iframe>"></iframe>';"#,
+    );
+    let top = find("p");
+    for invalid in [
+        "null",
+        "{}",
+        r#"{"id":false}"#,
+        r#"{"id":-1}"#,
+        r#"{"id":1.5}"#,
+        r#"{"id":65536}"#,
+        r#"{"id":{}}"#,
+        r#"{"id":{"shadow-6066-11e4-a52e-4f735466cecf":"0"}}"#,
+    ] {
+        assert_eq!(
+            post("frame", invalid, 400).get("error").unwrap().as_str(),
+            Some("invalid argument")
+        );
+    }
+    for missing in [Json::Num(2.), Json::Num(65535.), top.clone()] {
+        assert_eq!(
+            post("frame", &format!(r#"{{"id":{missing}}}"#), 404)
+                .get("error")
+                .unwrap()
+                .as_str(),
+            Some("no such frame")
+        );
+    }
+    switch(Json::Num(1.));
+    let child = find("p");
+    assert_ne!(child, top);
+    let nested = find("iframe");
+    switch(nested);
+    let read = "return document.querySelector('p').textContent";
+    assert_eq!(script(read).as_str(), Some("nested"));
+    assert_eq!(post("frame/parent", "{}", 200), Json::Null);
+    assert_eq!(script(read).as_str(), Some("child"));
+    let args = format!(r#"{{"script":"return arguments[0].textContent","args":[{child}]}}"#);
+    assert_eq!(post("execute/sync", &args, 200).as_str(), Some("child"));
+    switch(Json::Num(0.));
+    switch(Json::Null);
+    assert_eq!(script(read).as_str(), Some("top"));
+    assert_eq!(
+        post("execute/sync", &args, 404)
+            .get("error")
+            .unwrap()
+            .as_str(),
+        Some("no such element")
+    );
+    assert_eq!(
+        request(port, "DELETE", &format!("/session/{sid}"), None).0,
+        200
+    );
+}
+
+#[test]
 fn click_navigation_and_get_form_submission_preserve_history() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
-    let (_, body) = request(port, "POST", "/session", Some("{}"));
+    let (_, body) = request(port, "POST", "/session", Some(r#"{"capabilities":{}}"#));
     let sid = value(&body)
         .get("sessionId")
         .unwrap()
@@ -470,7 +688,20 @@ fn click_navigation_and_get_form_submission_preserve_history() {
                 }
                 headers.push(byte[0]);
             }
-            let page = "<html><title>Destination</title><body>Arrived</body></html>";
+            let page = r#"<html><title>Destination</title><body>
+                <a id="products" href="/products">Our Products</a>
+                <script>
+                window.routes = [];
+                addEventListener('popstate', e => routes.push(e.state.page));
+                addEventListener('hashchange', () => routes.push('hash'));
+                document.getElementById('products').addEventListener('click', e => {
+                    e.preventDefault();
+                    const state = {page:'home'};
+                    history.replaceState(state, '', '/home');
+                    state.page = 'mutated';
+                    history.pushState({page:'products'}, '', '/products');
+                });
+                </script></body></html>"#;
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
             let _ = stream.write_all(response.as_bytes());
         }
@@ -486,7 +717,10 @@ fn click_navigation_and_get_form_submission_preserve_history() {
 <input type="checkbox" name="unchecked">
 <select name="language"><option value="fr">French</option><option value="en" selected>English</option></select>
 <button id="submit" name="go" value="yes" style="display:block;width:200px;height:30px">Search</button>
-</form><script>
+</form>
+<div style="width:420px"><a id="wrapped" href="#news">News Releases from Berkshire<br>X</a></div>
+<script>
+document.getElementById('wrapped').addEventListener('click', function(e) {{ e.preventDefault(); window.clickedNews = true; }});
 window.navigationEvents = [];
 window.addEventListener('popstate', function() {{ navigationEvents.push('popstate'); }});
 window.addEventListener('hashchange', function() {{ navigationEvents.push('hashchange'); }});
@@ -530,6 +764,37 @@ document.getElementById('cancel').addEventListener('click', function(e) {{ e.pre
             .unwrap();
         command("POST", &format!("/element/{handle}/click"), Some("{}"));
     };
+    click("#wrapped");
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return window.clickedNews === true","args":[]}"#)
+        ),
+        Json::Bool(true),
+        "the center of the union falls outside the shorter second line"
+    );
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"var a=document.getElementById('wrapped'), r=a.getClientRects(), b=a.getBoundingClientRect(); return r.length===2 && r[0].width>r[1].width && r[0].top===b.top && r[1].bottom===b.bottom","args":[]}"#
+            )
+        ),
+        Json::Bool(true)
+    );
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"var a=document.getElementById('wrapped'); a.textContent='Short'; return a.getClientRects().length","args":[]}"#
+            )
+        ),
+        Json::Num(1.0),
+        "a synchronous layout should discard obsolete line fragments"
+    );
     click("#cancel");
     assert_eq!(command("GET", "/title", None), Json::Str("Source".into()));
     click("#filter");
@@ -587,6 +852,53 @@ document.getElementById('cancel').addEventListener('click', function(e) {{ e.pre
         command("GET", "/title", None),
         Json::Str("Destination".into())
     );
+    click("#products");
+    let base = target.strip_suffix("/destination").unwrap();
+    assert_eq!(
+        command("GET", "/url", None),
+        Json::Str(format!("{base}/products"))
+    );
+    command("POST", "/back", Some("{}"));
+    assert_eq!(
+        command("GET", "/url", None),
+        Json::Str(format!("{base}/home"))
+    );
+    command("POST", "/forward", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(
+                r#"{"script":"return [location.pathname,history.state.page,routes.join(',')].join('|')","args":[]}"#
+            )
+        ),
+        Json::Str("/products|products|home,products".into())
+    );
+    command("POST", "/back", Some("{}"));
+    // Pushing a new state at the same URL must discard the old forward entry.
+    command(
+        "POST",
+        "/execute/sync",
+        Some(r#"{"script":"history.pushState({page:'new'}, '')","args":[]}"#),
+    );
+    command("POST", "/forward", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return history.state.page + history.length","args":[]}"#)
+        ),
+        Json::Str("new4".into())
+    );
+    command("POST", "/back", Some("{}"));
+    assert_eq!(
+        command(
+            "POST",
+            "/execute/sync",
+            Some(r#"{"script":"return history.state.page","args":[]}"#)
+        ),
+        Json::Str("home".into())
+    );
     command("POST", "/back", Some("{}"));
     assert_eq!(command("GET", "/title", None), Json::Str("Source".into()));
     click("#submit");
@@ -604,4 +916,68 @@ document.getElementById('cancel').addEventListener('click', function(e) {{ e.pre
     assert_eq!(command("GET", "/url", None), Json::Str(source_url));
     request(port, "DELETE", &format!("/session/{sid}"), None);
     std::fs::remove_file(source).unwrap();
+}
+
+#[test]
+fn bidi_socket_follows_the_negotiated_http_session() {
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || webdriver::server::serve(listener).unwrap());
+
+    let connect = |url: &str| {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        tungstenite::client(url, stream).map_err(Box::new)
+    };
+    let (status, response) = request(
+        port,
+        "POST",
+        "/session",
+        Some(r#"{"capabilities":{"firstMatch":[{"webSocketUrl":true}]}}"#),
+    );
+    assert_eq!(status, 200);
+    let session = value(&response);
+    let id = session.get("sessionId").unwrap().as_str().unwrap();
+    let url = session
+        .get("capabilities")
+        .unwrap()
+        .get("webSocketUrl")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(url, format!("ws://127.0.0.1:{port}/session/{id}"));
+    let (mut socket, _) = connect(url).unwrap();
+    let command = |id, method| {
+        Message::text(format!(
+            r#"{{"id":{id},"method":"{method}","params":{{}}}}"#
+        ))
+    };
+    socket.send(command(3, "session.unknown")).unwrap();
+    let error = parse(socket.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(error.get("id"), Some(&Json::Num(3.)));
+    assert_eq!(error.get("type").and_then(Json::as_str), Some("error"));
+    assert_eq!(
+        error.get("error").and_then(Json::as_str),
+        Some("unknown command")
+    );
+
+    socket.send(command(4, "session.status")).unwrap();
+    let ok = parse(socket.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ok.get("id"), Some(&Json::Num(4.)));
+    assert_eq!(ok.get("type").and_then(Json::as_str), Some("success"));
+    socket.close(None).unwrap();
+    assert!(matches!(socket.read().unwrap(), Message::Close(_)));
+
+    // A client can reconnect until the HTTP session is deleted.
+    let (mut socket, _) = connect(url).unwrap();
+    assert_eq!(
+        request(port, "DELETE", &format!("/session/{id}"), None).0,
+        200
+    );
+    assert!(matches!(socket.read().unwrap(), Message::Close(_)));
+    assert!(connect(url).is_err());
 }

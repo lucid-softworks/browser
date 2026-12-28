@@ -1,0 +1,197 @@
+//! CSS filter lists share one grammar for specified and computed values.
+use crate::math::{fmt, numeric, parse_with_container, Metrics, Quantity};
+use crate::{parse_rgba_ctx, resolve_css_url, rgba_str, tokenize_paren_aware};
+
+struct Context<'a> {
+    metrics: Metrics,
+    width: Option<f64>,
+    color: (u8, u8, u8),
+    base: Option<&'a str>,
+    computed: bool,
+}
+
+impl Context<'_> {
+    fn argument(&self, name: &str, arg: &str, nonnegative: bool) -> Option<String> {
+        if arg.is_empty() {
+            return Some(
+                match name {
+                    "blur" => "0px",
+                    "hue-rotate" => "0deg",
+                    _ => "1",
+                }
+                .into(),
+            );
+        }
+        let calculation = arg.contains('(');
+        if !calculation {
+            let (n, unit) = numeric(arg)?;
+            if (nonnegative && n < 0.)
+                || !unit.bytes().all(|b| b.is_ascii_alphabetic() || b == b'%')
+            {
+                return None;
+            }
+        } else if !arg.ends_with(')') {
+            return None;
+        }
+        let q = parse_with_container(arg, self.metrics, None, self.width)?;
+        let result = match (name, q) {
+            ("blur", Quantity::Length(n, 0.)) if !arg.contains('%') => {
+                format!("{}px", fmt(if nonnegative { n.max(0.) } else { n }))
+            }
+            ("blur", Quantity::Scalar(0.)) if !calculation => "0px".into(),
+            ("hue-rotate", Quantity::Angle(n)) => format!("{}deg", fmt(n.to_degrees())),
+            ("hue-rotate", Quantity::Scalar(0.)) if !calculation => "0deg".into(),
+            ("blur" | "hue-rotate", _) => return None,
+            (_, q) => {
+                let (n, percent) = match q {
+                    Quantity::Scalar(n) => (n, false),
+                    Quantity::Length(0., p) if arg.contains('%') => (p / 100., true),
+                    _ => return None,
+                };
+                let n = match name {
+                    "brightness" | "contrast" | "saturate" => n.max(0.),
+                    "grayscale" | "invert" | "opacity" | "sepia" => n.clamp(0., 1.),
+                    _ => return None,
+                };
+                if percent && !self.computed {
+                    format!("{}%", fmt(n * 100.))
+                } else {
+                    fmt(n)
+                }
+            }
+        };
+        if !self.computed {
+            if calculation {
+                return Some(arg.into());
+            }
+            let (n, unit) = numeric(arg)?;
+            if !unit.is_empty() && unit != "%" {
+                return Some(format!("{}{unit}", fmt(n)));
+            }
+        }
+        Some(result)
+    }
+
+    fn shadow(&self, arg: &str) -> Option<String> {
+        let mut lengths = Vec::new();
+        let mut color = None;
+        let words = tokenize_paren_aware(arg);
+        for (i, word) in words.iter().enumerate() {
+            if let Some(c) = parse_rgba_ctx(word, self.color, self.color) {
+                if color.is_some() || (i != 0 && i + 1 != words.len()) || word == "inherit" {
+                    return None;
+                }
+                color = Some(if self.computed || word.starts_with('#') {
+                    rgba_str((c.r, c.g, c.b), c.a)
+                } else {
+                    word.clone()
+                });
+            } else {
+                lengths.push(self.argument("blur", word, lengths.len() == 2)?);
+            }
+        }
+        if !(2..=3).contains(&lengths.len()) {
+            return None;
+        }
+        if self.computed {
+            lengths.resize(3, "0px".into());
+            color.get_or_insert_with(|| rgba_str(self.color, 255));
+        }
+        if let Some(color) = color {
+            lengths.insert(0, color);
+        }
+        Some(lengths.join(" "))
+    }
+
+    fn list(&self, value: &str) -> Option<String> {
+        if value.trim().eq_ignore_ascii_case("none") {
+            return Some("none".into());
+        }
+        let mut list = Vec::new();
+        for item in tokenize_paren_aware(value) {
+            let (name, body) = item.strip_suffix(')')?.split_once('(')?;
+            let name = name.to_ascii_lowercase();
+            let raw = body.trim();
+            let arg = raw.to_ascii_lowercase();
+            let result = match name.as_str() {
+                "url" => {
+                    let url = if raw.starts_with(['\'', '"']) {
+                        let quote = raw.chars().next()?;
+                        let url = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+                        if url.contains(quote) {
+                            return None;
+                        }
+                        url
+                    } else {
+                        if raw.contains(['(', ')', '\'', '"']) || raw.contains(char::is_whitespace)
+                        {
+                            return None;
+                        }
+                        raw
+                    };
+                    let url = if url.starts_with('#') {
+                        url.into()
+                    } else {
+                        resolve_css_url(url, self.base)
+                    };
+                    format!("\"{}\"", url.replace('"', "\\\""))
+                }
+                "drop-shadow" => self.shadow(&arg)?,
+                "blur" | "hue-rotate" | "brightness" | "contrast" | "saturate" | "grayscale"
+                | "invert" | "opacity" | "sepia" => {
+                    self.argument(&name, &arg, name != "hue-rotate")?
+                }
+                _ => return None,
+            };
+            list.push(format!("{name}({result})"));
+        }
+        (!list.is_empty()).then(|| list.join(" "))
+    }
+}
+
+pub fn serialize_filter(value: &str) -> Option<String> {
+    Context {
+        metrics: Metrics::current(16.),
+        width: None,
+        color: (0, 0, 0),
+        base: None,
+        computed: false,
+    }
+    .list(value)
+}
+
+pub(crate) fn computed_filter(
+    value: &str,
+    font_size: f32,
+    width: Option<f32>,
+    color: (u8, u8, u8),
+    base: Option<&str>,
+) -> Option<String> {
+    Context {
+        metrics: Metrics::current(font_size),
+        width: width.map(f64::from),
+        color,
+        base,
+        computed: true,
+    }
+    .list(value)
+}
+
+#[test]
+fn filter_percentages_and_container_units_have_independent_bases() {
+    assert_eq!(
+        computed_filter(
+            "blur(10cqw) brightness(50%)",
+            16.,
+            Some(200.),
+            (0, 0, 0),
+            None
+        )
+        .as_deref(),
+        Some("blur(20px) brightness(0.5)")
+    );
+    assert_eq!(
+        computed_filter("blur(10vw)", 16., Some(200.), (0, 0, 0), None),
+        computed_filter("blur(10vw)", 16., Some(300.), (0, 0, 0), None)
+    );
+}

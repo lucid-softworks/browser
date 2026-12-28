@@ -11,6 +11,8 @@ use rune::{
 use crate::worker::{Command, Event, Snapshot, Worker};
 
 mod chrome;
+mod network;
+mod pip;
 
 struct Tab {
     id: u64,
@@ -19,7 +21,9 @@ struct Tab {
     worker: Option<Worker>,
     snapshot: Snapshot,
     pixels: Pixels,
+    pip: Option<pip::Presentation>,
     last_frame: u64,
+    network: network::Panel,
     console: Vec<String>,
     console_input: TextEdit,
     console_document_id: u64,
@@ -43,6 +47,7 @@ impl Tab {
 
     fn begin_console_document(&mut self, document_id: u64) {
         if document_id > self.console_document_id {
+            self.network.clear();
             self.console.clear();
             self.console_document_id = document_id;
         }
@@ -66,6 +71,7 @@ pub struct Browser {
     address: TextEdit,
     sidebar_open: bool,
     console_open: bool,
+    show_network: bool,
     select: Option<engine::SelectHit>,
     waker: Option<Waker>,
     viewport: (u32, u32),
@@ -85,6 +91,7 @@ impl Browser {
             address: TextEdit::new(&url),
             sidebar_open: true,
             console_open: false,
+            show_network: false,
             select: None,
             waker: None,
             viewport: (1100, 680),
@@ -117,16 +124,16 @@ impl Browser {
         self.reveal_tab(tx);
     }
     fn add_tab(&mut self, url: String) {
-        let worker = self
-            .waker
-            .clone()
-            .and_then(|wake| match Worker::spawn(wake) {
-                Ok(worker) => Some(worker),
-                Err(error) => {
-                    self.status = Some(format!("Could not open tab: {error}"));
-                    None
-                }
-            });
+        let worker =
+            self.waker
+                .clone()
+                .and_then(|wake| match Worker::spawn(wake, !rune::is_headless()) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        self.status = Some(format!("Could not open tab: {error}"));
+                        None
+                    }
+                });
         let id = self.next_id;
         self.next_id += 1;
         self.tabs.push(Tab {
@@ -136,7 +143,9 @@ impl Browser {
             worker,
             snapshot: Snapshot::default(),
             pixels: Pixels::default(),
+            pip: None,
             last_frame: 0,
+            network: Default::default(),
             console: Vec::new(),
             console_input: TextEdit::default(),
             console_document_id: 0,
@@ -185,8 +194,8 @@ impl Browser {
             width: self.viewport.0,
             height: self.viewport.1,
             scale,
+            dark,
         });
-        self.send(Command::Appearance(dark));
         self.applied_environment = (scale, dark);
     }
     fn navigate(&mut self, tx: &mut Tx) {
@@ -270,6 +279,8 @@ fn poll(state: &mut Browser, _time: f64, tx: &mut Tx) -> bool {
             tab.snapshot = snapshot;
             changed = true;
         }
+        pip::sync(tab, state.waker.as_ref());
+        changed |= tab.network.drain(&tab.snapshot);
         for event in events {
             match event {
                 Event::LeavePage if index == state.active && tx.focused() == Some("page") => {
@@ -472,48 +483,82 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         root = root.child(options);
     }
     if let Some(tab) = state.tab().filter(|_| state.console_open) {
-        let output = tab
-            .console
-            .iter()
-            .rev()
-            .take(6)
-            .rev()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        root = root.child(
-            col()
-                .key("console")
-                .w_full()
-                .h(160.0)
-                .padding(8.0)
-                .gap(6.0)
-                .fill(theme.card)
-                .child(
-                    text(output)
-                        .key("console-output")
-                        .font(type_::LABEL)
-                        .color(theme.text)
-                        .grow(1.0),
-                )
-                .child(
-                    text_input(&tab.console_input, type_::BODY)
-                        .key("console-input")
-                        .single_line()
-                        .label("JavaScript console")
-                        .h(30.0)
-                        .w_full()
-                        .fill(theme.bg)
-                        .color(theme.text)
-                        .on_edit(|s: &mut Browser| &mut s.tabs[s.active].console_input)
-                        .on_input_key(shortcuts)
-                        .on_submit(|s: &mut Browser, _| {
-                            let code = s.tabs[s.active].console_input.text.clone();
-                            s.send(Command::Eval(code));
-                            s.tabs[s.active].console_input.replace_text("");
-                        }),
-                ),
-        );
+        let tabs = row()
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .fill(theme.card)
+            .child(
+                button("tools-console", "Console", true, dark, |s, _| {
+                    s.show_network = false
+                })
+                .fill(if state.show_network {
+                    theme.card
+                } else {
+                    theme.control_off
+                }),
+            )
+            .child(
+                button("tools-network", "Network", true, dark, |s, _| {
+                    s.show_network = true
+                })
+                .fill(if state.show_network {
+                    theme.control_off
+                } else {
+                    theme.card
+                }),
+            );
+        if state.show_network {
+            root = root.child(tab.network.view(
+                tabs,
+                dark,
+                state.viewport.0 + if state.sidebar_open { 216 } else { 0 },
+            ));
+        } else {
+            root = root.child(tabs);
+            let output = tab
+                .console
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            root = root.child(
+                col()
+                    .key("console")
+                    .w_full()
+                    .h(160.0)
+                    .padding(8.0)
+                    .gap(6.0)
+                    .fill(theme.card)
+                    .child(
+                        text(output)
+                            .key("console-output")
+                            .font(type_::LABEL)
+                            .color(theme.text)
+                            .grow(1.0),
+                    )
+                    .child(
+                        text_input(&tab.console_input, type_::BODY)
+                            .key("console-input")
+                            .single_line()
+                            .label("JavaScript console")
+                            .h(30.0)
+                            .w_full()
+                            .fill(theme.bg)
+                            .color(theme.text)
+                            .on_edit(|s: &mut Browser| &mut s.tabs[s.active].console_input)
+                            .on_input_key(shortcuts)
+                            .on_submit(|s: &mut Browser, _| {
+                                let code = s.tabs[s.active].console_input.text.clone();
+                                s.send(Command::Eval(code));
+                                s.tabs[s.active].console_input.replace_text("");
+                            }),
+                    ),
+            );
+        }
     }
     root.child(
         text(status)

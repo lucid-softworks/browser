@@ -31,46 +31,12 @@ pub(crate) fn register_host_state(ctx: &mut Ctx, global: &Value, state: Rc<HostS
     ctx.invoke(set_proto, Value::Undefined, &[eval.clone(), proto])
         .ok()
         .expect("set evaluator realm");
-    let apply = ctx
-        .member_get(&reflect, "apply")
-        .ok()
-        .expect("Reflect.apply intrinsic");
-    let make_evaluator = |ctx: &mut Ctx, body: &str| {
-        ctx.construct_value(
-            function.clone(),
-            &[
-                Value::str("evaluate"),
-                Value::str("receiver"),
-                Value::str("source"),
-                Value::str("apply"),
-                Value::from_string(body.to_owned()),
-            ],
-        )
-        .ok()
-        .expect("script evaluation trampoline")
-    };
-    // Keep a real JS frame active while the native evaluator runs. A tail-call form
-    // (`return apply(...)`) would restore Lumen's strictness before evaluating the script.
-    let strict_eval = make_evaluator(
-        ctx,
-        "'use strict'; const result = apply(evaluate, receiver, [source]); return result;",
-    );
-    let sloppy_eval = make_evaluator(
-        ctx,
-        "const result = apply(evaluate, receiver, [source]); return result;",
-    );
     let boolean = ctx
         .member_get(global, "Boolean")
         .ok()
         .expect("Boolean intrinsic");
     ctx.set_realm_resource_for_host(global, state);
-    for (key, value) in [
-        ("browser.eval", eval),
-        ("browser.strictEval", strict_eval),
-        ("browser.sloppyEval", sloppy_eval),
-        ("browser.apply", apply),
-        ("browser.boolean", boolean),
-    ] {
+    for (key, value) in [("browser.eval", eval), ("browser.boolean", boolean)] {
         ctx.set_realm_value_for_host(global, key, value);
     }
 }
@@ -91,25 +57,27 @@ pub(crate) fn eval_value(ctx: &mut Ctx, source: &str) -> Result<Value, Value> {
     let eval = ctx
         .realm_value_for_host(&global, "browser.eval")
         .expect("registered script evaluator");
-    let mode = if has_use_strict_directive(source) {
-        "browser.strictEval"
-    } else {
-        "browser.sloppyEval"
-    };
-    let trampoline = ctx
-        .realm_value_for_host(&global, mode)
-        .expect("script trampoline");
-    let apply = ctx
-        .realm_value_for_host(&global, "browser.apply")
-        .expect("Reflect.apply intrinsic");
-    // A null-prototype receiver avoids the host's indirect-eval path for child realms.
-    let receiver = ctx.new_object_with_proto(&Value::Null);
-    let source = js_str(ctx, source);
-    ctx.invoke(
-        trampoline,
-        Value::Undefined,
-        &[eval, receiver, source, apply],
-    )
+    let value = js_str(ctx, source);
+    evaluate_script(ctx, eval, value, has_use_strict_directive(source))
+}
+
+// Lumen's native entry point takes a function pointer. Consume the arguments
+// before executing any script so nested evaluations can reuse the same slot.
+pub(crate) fn evaluate_script(
+    ctx: &mut Ctx,
+    eval: Value,
+    source: Value,
+    strict: bool,
+) -> Result<Value, Value> {
+    struct Script(Value, Value);
+    ctx.op_state().put(Script(eval, source));
+    lumen::native::enter(ctx, strict, |ctx| {
+        let Script(eval, source) = ctx.op_state().take::<Script>().expect("script arguments");
+        // A null-prototype receiver selects global script declaration semantics
+        // even when invoking the evaluator of a child realm.
+        let receiver = ctx.new_object_with_proto(&Value::Null);
+        ctx.invoke(eval, receiver, &[source])
+    })
 }
 
 pub(crate) struct NativeArgs<'a>(&'a [Value]);
@@ -186,7 +154,7 @@ impl ValueExt for Value {
 
 /// Recognize only the directive prologue, leaving syntax validation to Lumen's parser.
 /// An escaped spelling is a string directive but does not activate strict mode.
-fn has_use_strict_directive(source: &str) -> bool {
+pub(crate) fn has_use_strict_directive(source: &str) -> bool {
     fn skip_trivia(source: &str, mut pos: usize) -> (usize, bool) {
         let mut line_break = false;
         let at_start = pos == 0;

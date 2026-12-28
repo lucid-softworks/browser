@@ -1,10 +1,33 @@
 use crate::*;
+use environment::{call, global, invoke, object};
+use Value::Num;
+
+mod shadow;
+pub use shadow::{WebDriverShadow, WebDriverShadowError};
+
+// Only owned inputs cross the thread boundary. Lumen values are created and
+// consumed on the runtime thread.
+type Operation = Box<dyn FnOnce(&mut Ctx) -> Result<Value, Value> + Send>;
+
+#[derive(Debug)]
+pub enum WebDriverClearError {
+    NoSuchWindow,
+    NoSuchElement,
+    StaleElement,
+    InvalidState,
+    NotInteractable,
+    Script(String),
+}
 
 /// Geometry from one layout pass, shared by initial script execution and later renders.
 pub struct LayoutSnapshot {
+    /// Image constructor requests processed by this render, including failures.
+    pub image_requests: Vec<(dom::NodeId, u64)>,
+    pub grid_tracks: HashMap<usize, [Vec<f32>; 2]>,
     pub hit_regions: layout::HitRegions,
     /// Element translations already applied to descendant rects, in CSS pixels.
     pub applied_scroll: HashMap<usize, (f32, f32)>,
+    pub inline_fragments: HashMap<usize, Vec<layout::Rect>>,
     /// `(node_id, x, y, width, height)` per laid-out node, CSS px, document-absolute.
     pub rects: Vec<(usize, f32, f32, f32, f32)>,
     /// `(node_id, natural_width, natural_height)` per decoded `<img>`, CSS px. Backs
@@ -23,6 +46,8 @@ pub struct LayoutSnapshot {
 }
 impl LayoutSnapshot {
     fn install(self, state: &HostState) {
+        *state.inline_fragments.borrow_mut() = self.inline_fragments;
+        *state.grid_tracks.borrow_mut() = self.grid_tracks;
         *state.hit_regions.borrow_mut() = self.hit_regions;
         *state.applied_scroll.borrow_mut() = self.applied_scroll;
         {
@@ -61,11 +86,40 @@ impl LayoutSnapshot {
     }
 }
 
+/// Desktop keystrokes include both transitions. Remote input can hold keys
+/// across commands while other sources dispatch intervening actions.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeyAction {
+    #[default]
+    Press,
+    Down,
+    Up,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct KeyInput {
+    pub action: KeyAction,
+    pub location: u8,
+    pub repeat: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl KeyInput {
+    pub fn is_character(value: &str) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        value.graphemes(true).take(2).count() == 1
+    }
+}
+
 /// Commands sent to the session's runtime thread. Each variant that produces a result carries a
 /// one-shot reply channel (a fresh `mpsc` per call) so callers block on exactly their own answer.
 pub(crate) enum SessionCmd {
     /// Dispatch a synthetic bubbling event to a node, drain the loop, reply with snapshot + console.
     Dispatch {
+        frame: Option<u64>,
         node_id: usize,
         kind: String,
         x: f64,
@@ -78,14 +132,12 @@ pub(crate) enum SessionCmd {
         node_id: usize,
         key: String,
         code: String,
-        shift: bool,
+        input: KeyInput,
         reply: std::sync::mpsc::Sender<(dom::Document, Vec<String>, bool)>,
     },
-    /// Evaluate an arbitrary JS source string against the persistent context, drain the loop,
-    /// reply with the eval result (value-or-error string), snapshot + console. Used for the
-    /// interaction helpers AND the devtools console REPL.
-    Eval {
-        source: String,
+    /// Run a host operation or console evaluation and drain the event loop.
+    Run {
+        operation: Operation,
         reply: std::sync::mpsc::Sender<(EvalOutput, dom::Document, Vec<String>)>,
     },
     /// Run due timers / microtasks; reply `Some(snapshot, console)` if work ran, else `None`.
@@ -95,7 +147,7 @@ pub(crate) enum SessionCmd {
     /// Push the engine's freshly-laid-out element rects (CSS px, document-absolute, top-origin)
     /// onto `HostState` so `getBoundingClientRect()` / `offsetWidth` / `scrollHeight` etc. can read
     /// real geometry. Fire-and-forget: no reply (the engine does not block on this).
-    SetRects(LayoutSnapshot),
+    SetRects(Box<LayoutSnapshot>),
     /// Cached document rects remain valid when only the viewport moves.
     SetViewportScroll(f32),
     /// Push the engine's freshly-rasterized canvas/image pixels onto `HostState` so `getImageData`
@@ -109,12 +161,27 @@ pub(crate) enum SessionCmd {
     FrameSnapshots {
         reply: std::sync::mpsc::Sender<Vec<crate::FrameSnapshot>>,
     },
+    WebDriverShadow {
+        frame: Option<u64>,
+        command: WebDriverShadow,
+        reply: std::sync::mpsc::Sender<Result<u64, WebDriverShadowError>>,
+    },
+    WebDriverFrame {
+        parent: Option<u64>,
+        target: WebDriverFrame,
+        reply: std::sync::mpsc::Sender<Result<u64, WebDriverFrameError>>,
+    },
+    WebDriverFirstRect {
+        frame: Option<u64>,
+        handle: usize,
+        reply: std::sync::mpsc::Sender<Option<layout::Rect>>,
+    },
     Inspect {
-        source: String,
+        operation: Operation,
         reply: std::sync::mpsc::Sender<String>,
     },
     /// Stop the loop; the engine is torn down on the thread it lives on.
-    Stop,
+    Stop(Option<std::sync::mpsc::Sender<()>>),
 }
 
 /// A persistent JS runtime bound to one page. The Lumen engine + realm live for the whole session
@@ -138,6 +205,65 @@ pub struct Session {
     stats: Arc<TabStats>,
 }
 
+// Lumen objects never leave the thread that allocated them. A spare runs
+// only browser-owned code, accepts a single navigation, then becomes its
+// ordinary session thread. It never returns to the spare state.
+type StartSession = Box<dyn FnOnce(Option<Engine>) + Send>;
+pub(crate) struct Spare {
+    tx: Sender<StartSession>,
+    pub(crate) handle: std::thread::JoinHandle<()>,
+}
+
+fn session_builder() -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name("js-session".into())
+        .stack_size(256 * 1024 * 1024)
+}
+
+impl Spare {
+    pub(crate) fn prepare() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<StartSession>();
+        let handle = session_builder()
+            .spawn(move || {
+                // No network, cookies, document contents, or tab settings are
+                // available during construction. A failed preparation falls back
+                // to the ordinary cold path, even if a job has already arrived.
+                let prepared = std::panic::catch_unwind(|| {
+                    let execution = ExecutionControl::default();
+                    let _guard = execution.enter(execution_budget());
+                    let mut engine = controlled_engine(&execution);
+                    install_host_state(
+                        engine.ctx(),
+                        HostState::new(Rc::new(RefCell::new(dom::Document::new()))),
+                    );
+                    prepare_environment(engine.ctx(), "about:blank").ok()?;
+                    Some(engine)
+                })
+                .ok()
+                .flatten();
+                if let Ok(start) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                    start(prepared);
+                }
+            })
+            .ok()?;
+        Some(Self { tx, handle })
+    }
+    fn launch(
+        spare: Option<Self>,
+        start: StartSession,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let start = if let Some(worker) = spare {
+            match worker.tx.send(start) {
+                Ok(()) => return Ok(worker.handle),
+                Err(error) => error.0,
+            }
+        } else {
+            start
+        };
+        session_builder().spawn(move || start(None))
+    }
+}
+
 impl Session {
     pub fn set_frame_pixels(&self, updates: Vec<crate::FramePixels>) {
         let _ = self.tx.send(SessionCmd::FramePixels { updates });
@@ -156,12 +282,15 @@ impl Session {
     }
 
     // Rendering queries must not advance timers, mutate the page, or drain future animation frames.
-    fn inspect(&self, source: &str) -> String {
+    fn inspect(
+        &self,
+        operation: impl FnOnce(&mut Ctx) -> Result<Value, Value> + Send + 'static,
+    ) -> String {
         let (tx, rx) = std::sync::mpsc::channel();
         if self
             .tx
             .send(SessionCmd::Inspect {
-                source: source.into(),
+                operation: Box::new(operation),
                 reply: tx,
             })
             .is_err()
@@ -230,7 +359,7 @@ impl Session {
         doc: dom::Document,
         scripts: Vec<String>,
         entries: Vec<String>,
-        modules: HashMap<String, String>,
+        modules: impl Into<ModuleSources>,
         url: &str,
         fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
         request_fetcher: crate::RequestFetcher,
@@ -262,7 +391,7 @@ impl Session {
         doc: dom::Document,
         scripts: Vec<(Option<usize>, String)>,
         entries: Vec<String>,
-        modules: HashMap<String, String>,
+        modules: impl Into<ModuleSources>,
         url: &str,
         fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
         request_fetcher: crate::RequestFetcher,
@@ -274,7 +403,44 @@ impl Session {
         // margins, scroll_y_css, doc_height_css)` (CSS px). `None` to seed nothing.
         initial_rects: Option<LayoutSnapshot>,
     ) -> (Session, dom::Document, Vec<EvalOutput>) {
+        Self::start_with_callback(
+            doc,
+            scripts,
+            entries,
+            modules,
+            url,
+            fetcher,
+            request_fetcher,
+            ws_connector,
+            cookie_getter,
+            cookie_setter,
+            initial_rects,
+            || {},
+        )
+    }
+
+    /// Let the owner paint the parsed document while the script thread works
+    /// on its own copy-on-write snapshot.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn start_with_callback(
+        doc: dom::Document,
+        scripts: Vec<(Option<usize>, String)>,
+        entries: Vec<String>,
+        modules: impl Into<ModuleSources>,
+        url: &str,
+        fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
+        request_fetcher: crate::RequestFetcher,
+        ws_connector: WsConnector,
+        cookie_getter: Arc<dyn Fn(&str) -> String + Send + Sync>,
+        cookie_setter: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+        // Layout rects to seed into HostState BEFORE the page's scripts run, so synchronous
+        // layout-dependent reads during load see real geometry. `(rects, naturals, insets,
+        // margins, scroll_y_css, doc_height_css)` (CSS px). `None` to seed nothing.
+        initial_rects: Option<LayoutSnapshot>,
+        on_started: impl FnOnce(),
+    ) -> (Session, dom::Document, Vec<EvalOutput>) {
         let url = url.to_string();
+        let modules = modules.into();
         let fallback = doc.clone();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SessionCmd>();
         // One-shot channel for the initial snapshot + per-source outputs.
@@ -285,15 +451,15 @@ impl Session {
         let host_context = HostContext::current();
         let execution = host_context.new_execution();
         let thread_execution = execution.clone();
-        let spawn = std::thread::Builder::new()
-            .name("js-session".to_string())
-            .stack_size(256 * 1024 * 1024)
-            .spawn(move || {
+        let spawn = Spare::launch(
+            host_context.take_spare(),
+            Box::new(move |prepared| {
                 let _host = host_context.enter();
                 // Catch any panic so it never crosses the thread boundary; on panic the init
                 // channel is dropped and the caller falls back to an empty snapshot.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     session_thread_main(
+                        prepared,
                         doc,
                         scripts,
                         entries,
@@ -311,7 +477,8 @@ impl Session {
                         thread_execution,
                     );
                 }));
-            });
+            }),
+        );
 
         let handle = match spawn {
             Ok(h) => h,
@@ -334,6 +501,7 @@ impl Session {
             }
         };
 
+        on_started();
         // Block (bounded) for the initial load to finish. On timeout/panic, render the pre-script
         // DOM — matching the existing channel-timeout fallback in run_with_dom/run_modules.
         let budget = execution_budget() + std::time::Duration::from_secs(2);
@@ -376,8 +544,21 @@ impl Session {
         client_x: f64,
         client_y: f64,
     ) -> (dom::Document, Vec<String>) {
+        self.dispatch_mouse_in(None, node_id, kind, client_x, client_y)
+    }
+
+    /// Dispatch to the page or to the live frame matching a rendered generation.
+    pub fn dispatch_mouse_in(
+        &self,
+        frame: Option<u64>,
+        node_id: usize,
+        kind: &str,
+        client_x: f64,
+        client_y: f64,
+    ) -> (dom::Document, Vec<String>) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel::<(dom::Document, Vec<String>)>();
         let cmd = SessionCmd::Dispatch {
+            frame,
             node_id,
             kind: kind.to_string(),
             x: client_x,
@@ -411,12 +592,30 @@ impl Session {
         code: &str,
         shift: bool,
     ) -> (dom::Document, Vec<String>, bool) {
+        self.dispatch_key_input(
+            node_id,
+            key,
+            code,
+            KeyInput {
+                shift,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn dispatch_key_input(
+        &self,
+        node_id: usize,
+        key: &str,
+        code: &str,
+        input: KeyInput,
+    ) -> (dom::Document, Vec<String>, bool) {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let cmd = SessionCmd::Key {
             node_id,
             key: key.to_string(),
             code: code.to_string(),
-            shift,
+            input,
             reply: reply_tx,
         };
         if self.tx.send(cmd).is_ok() {
@@ -441,7 +640,7 @@ impl Session {
     /// the DOM while the worker is idle between commands) never stalls on this. The worker stores
     /// the rects on `HostState`; the next geometry read serves them.
     pub fn set_layout_rects(&self, snapshot: LayoutSnapshot) {
-        let _ = self.tx.send(SessionCmd::SetRects(snapshot));
+        let _ = self.tx.send(SessionCmd::SetRects(Box::new(snapshot)));
     }
 
     pub fn set_viewport_scroll(&self, y_css: f32) {
@@ -459,7 +658,7 @@ impl Session {
     /// flag is already updated via [`set_color_scheme_dark`]; this just dispatches the JS events and
     /// drains the loop so any DOM mutations the handlers make are reflected.
     pub fn notify_color_scheme_changed(&self) -> (dom::Document, Vec<String>) {
-        self.eval_interact("(globalThis.__mediaChanged && globalThis.__mediaChanged())".to_string())
+        self.interact(|ctx| call(ctx, "__mediaChanged", &[]))
     }
 
     /// Push a resized viewport into the live context: refreshes `innerWidth`, `innerHeight` and
@@ -470,15 +669,29 @@ impl Session {
         h: u32,
         dpr: f32,
     ) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!(
-            "(globalThis.__viewportChanged && globalThis.__viewportChanged({w},{h},{dpr:?}))"
-        ))
+        self.interact(move |ctx| {
+            call(
+                ctx,
+                "__viewportChanged",
+                &[Num(w as f64), Num(h as f64), Num(dpr as f64)],
+            )
+        })
     }
 
-    /// Evaluate an arbitrary JS source string against the live context, drain the event loop, and
-    /// return a fresh DOM snapshot + console. Backs the higher-level interaction helpers below.
-    fn eval_interact(&self, source: String) -> (dom::Document, Vec<String>) {
-        let (_v, doc, console) = self.eval_full(source);
+    /// The desktop window reported its content size, or closed.
+    pub fn update_picture_in_picture(
+        &self,
+        sequence: u64,
+        size: Option<(u32, u32)>,
+    ) -> (dom::Document, Vec<String>) {
+        self.interact(move |ctx| environment::pip::update(ctx, sequence, size))
+    }
+
+    fn interact(
+        &self,
+        operation: impl FnOnce(&mut Ctx) -> Result<Value, Value> + Send + 'static,
+    ) -> (dom::Document, Vec<String>) {
+        let (_, doc, console) = self.run(operation);
         (doc, console)
     }
 
@@ -488,28 +701,18 @@ impl Session {
         &self,
         events: &[(usize, String, bool)],
     ) -> (dom::Document, Vec<String>) {
-        let entries = events
-            .iter()
-            .map(|(id, href, ok)| format!("[{id},{},{ok}]", js_string_literal(href)))
-            .collect::<Vec<_>>()
-            .join(",");
-        self.eval_interact(format!(r#"
-            for (const [id, href, ok] of [{entries}]) {{
-                const link = __canonNode(__wrapNode(id));
-                if (link && document.documentElement.contains(link) && !link.disabled &&
-                    link.getAttribute('href') === href && /(?:^|\s)stylesheet(?:\s|$)/i.test(link.getAttribute('rel'))) {{
-                    link.dispatchEvent(new Event(ok ? 'load' : 'error'));
-                }}
-            }}"#))
+        let events = events.to_vec();
+        self.interact(move |ctx| environment::stylesheet_events(ctx, &events))
     }
 
     /// Active end of a text control's selection, in UTF-16 code units.
     /// Inspect the existing wrapper without running another event-loop turn.
     pub fn caret_offset(&self, id: dom::NodeId) -> Option<usize> {
-        self.inspect(&format!(
-            "((el) => el && (el.selectionDirection === 'backward' ? el.selectionStart : el.selectionEnd))(__cachedNode({}))",
-            id.0
-        ))
+        self.inspect(move|ctx|{
+            let el=call(ctx,"__cachedNode",&[Num(id.0 as f64)])?;
+            let backward=matches!(ctx.member_get(&el,"selectionDirection")?,Value::Str(s) if &*s=="backward");
+            ctx.member_get(&el,if backward{"selectionStart"}else{"selectionEnd"})
+        })
         .parse()
         .ok()
     }
@@ -518,44 +721,139 @@ impl Session {
     /// (`[{kind:"io"|"ro", observerId, nodeId}, ...]`). Empty `[]` when no such observers exist —
     /// the engine uses this to skip geometry work entirely on pages without observers.
     pub fn observed_targets(&self) -> String {
-        self.inspect("JSON.stringify(__observedTargets())")
+        self.inspect(|ctx| environment::json_result(ctx, "__observedTargets"))
     }
 
     /// Return the JSON display lists of every `<canvas>` that has a 2D context, for the engine to
     /// rasterize: `[{id,width,height,commands:[...]}, ...]`. Empty `[]` when no canvas has a
     /// context. The engine gates this on the DOM actually containing a `<canvas>`.
     pub fn canvas_lists(&self) -> String {
-        self.inspect("JSON.stringify((globalThis.__canvasLists||function(){return[]})())")
+        self.inspect(|ctx| environment::json_result(ctx, "__canvasLists"))
     }
 
     /// Try the hit element and its scrollable ancestors in order, retaining scroll listener edits.
     pub fn scroll_elements(&self, ids: &[usize], dy: f32) -> (bool, dom::Document, Vec<String>) {
-        let (out, doc, console) = self.eval_full(format!("__scrollElements({ids:?}, {dy})"));
+        let ids = ids.to_vec();
+        let (out, doc, console) = self.run(move |ctx| {
+            let arr = ctx.make_array(ids.into_iter().map(|id| Num(id as f64)).collect());
+            call(ctx, "__scrollElements", &[arr, Num(dy as f64)])
+        });
         (out.value.as_deref() == Some("true"), doc, console)
+    }
+
+    pub fn webdriver_frame(
+        &self,
+        parent: Option<u64>,
+        target: WebDriverFrame,
+    ) -> Result<u64, WebDriverFrameError> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(SessionCmd::WebDriverFrame {
+                parent,
+                target,
+                reply,
+            })
+            .map_err(|_| WebDriverFrameError::NoSuchWindow)?;
+        rx.recv_timeout(execution_budget())
+            .unwrap_or(Err(WebDriverFrameError::NoSuchWindow))
+    }
+
+    /// Keep the top-level snapshot while running the command inside the selected realm.
+    pub fn webdriver_frame_eval(
+        &self,
+        frame: u64,
+        source: &str,
+    ) -> Option<(String, dom::Document, Vec<String>)> {
+        let source = source.to_owned();
+        let (out, doc, console) = self.run(move |ctx| {
+            iframe::in_frame(ctx, Some(frame), move |ctx| {
+                let value = eval_value(ctx, &source)?;
+                Ok(if value.is_undefined() {
+                    Value::str("undefined")
+                } else {
+                    value
+                })
+            })
+            .unwrap_or(Ok(Value::Undefined))
+        });
+        let display = if let Some(err) = out.error {
+            format!("Uncaught {err}")
+        } else {
+            out.value?
+        };
+        Some((display, doc, console))
+    }
+
+    /// Resolve a WebDriver handle on the runtime thread. Geometry is viewport-relative in CSS pixels.
+    pub fn webdriver_first_rect(&self, handle: usize) -> Option<layout::Rect> {
+        self.webdriver_rect_in(None, handle)
+    }
+
+    pub fn webdriver_rect_in(&self, frame: Option<u64>, handle: usize) -> Option<layout::Rect> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(SessionCmd::WebDriverFirstRect {
+                frame,
+                handle,
+                reply,
+            })
+            .ok()?;
+        rx.recv_timeout(execution_budget()).ok().flatten()
+    }
+
+    /// Run the editing steps on the runtime thread and keep DOM changes from listeners.
+    pub fn webdriver_clear(
+        &self,
+        frame: Option<u64>,
+        handle: Option<usize>,
+    ) -> (Result<(), WebDriverClearError>, dom::Document, Vec<String>) {
+        let (reply, rx) = std::sync::mpsc::channel();
+        let (out, snapshot, console) = self.run(move |ctx| {
+            let result = iframe::in_frame(ctx, frame, move |ctx| {
+                environment::clear::clear(ctx, handle)
+            })
+            .unwrap_or(Ok(Err(WebDriverClearError::NoSuchWindow)))?;
+            let _ = reply.send(result);
+            Ok(Value::Undefined)
+        });
+        let result = rx
+            .try_recv()
+            .unwrap_or_else(|_| Err(WebDriverClearError::Script(out.error.unwrap_or_default())));
+        (result, snapshot, console)
     }
 
     /// Return element scroll offsets as `node:left:top;...`. Only elements whose scrolling
     /// accessors have been written are included; zero entries remain present so the engine can
     /// undo a previously-applied translation.
     pub fn element_scroll_offsets(&self) -> String {
-        self.inspect("(globalThis.__elementScrollOffsets||function(){return ''})()")
+        self.inspect(|ctx| call(ctx, "__elementScrollOffsets", &[]))
     }
 
     /// Deliver computed IntersectionObserver/ResizeObserver geometry to the page: invokes the JS
     /// observer callbacks (which may mutate the DOM), drains the loop, and returns a fresh snapshot
     /// + console. `arr_json` is the JSON array described in `__deliverObservations`.
     pub fn deliver_observations(&self, arr_json: &str) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!("__deliverObservations({arr_json})"))
+        let json = arr_json.to_string();
+        self.interact(move |ctx| {
+            let parser = global(ctx, "JSON")?;
+            let value = invoke(ctx, &parser, "parse", &[Value::str(json)])?;
+            call(ctx, "__deliverObservations", &[value])
+        })
     }
 
     /// Evaluate `source` and return the (result value / error EvalOutput, snapshot, console).
     fn eval_full(&self, source: String) -> (EvalOutput, dom::Document, Vec<String>) {
-        let (reply_tx, reply_rx) =
-            std::sync::mpsc::channel::<(EvalOutput, dom::Document, Vec<String>)>();
+        self.run(move |ctx| eval_value(ctx, &source))
+    }
+    fn run(
+        &self,
+        operation: impl FnOnce(&mut Ctx) -> Result<Value, Value> + Send + 'static,
+    ) -> (EvalOutput, dom::Document, Vec<String>) {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         if self
             .tx
-            .send(SessionCmd::Eval {
-                source,
+            .send(SessionCmd::Run {
+                operation: Box::new(operation),
                 reply: reply_tx,
             })
             .is_err()
@@ -572,6 +870,18 @@ impl Session {
                 self.stopped_output()
             }
         }
+    }
+
+    /// Visit a same-document history entry and retain changes made by page listeners.
+    pub fn traverse_history_entry(
+        &self,
+        url: &str,
+        delta: isize,
+    ) -> (bool, dom::Document, Vec<String>) {
+        let url = url.to_owned();
+        let (out, doc, console) =
+            self.run(move |ctx| environment::location::traverse_history_entry(ctx, &url, delta));
+        (out.value.as_deref() == Some("true"), doc, console)
     }
 
     /// Devtools console REPL: evaluate `source` in the live page context and return a display
@@ -592,11 +902,11 @@ impl Session {
     /// have already fired `click`. Returns a fresh DOM snapshot + console.
     /// Toggle a `<details>` open/closed (from a `<summary>` click) + fire `toggle`. Snapshot + console.
     pub fn toggle_details(&self, node_id: usize) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!("__toggleDetails({node_id})"))
+        self.interact(move |ctx| call(ctx, "__toggleDetails", &[Num(node_id as f64)]))
     }
 
     pub fn toggle_checkbox(&self, node_id: usize) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!("__toggleCheckable({node_id})"))
+        self.interact(move |ctx| call(ctx, "__toggleCheckable", &[Num(node_id as f64)]))
     }
 
     /// Pick the `index`-th `<option>` of `<select>` `node_id`: marks it selected (clearing the
@@ -608,8 +918,13 @@ impl Session {
         node_id: usize,
         index: usize,
     ) -> (bool, dom::Document, Vec<String>) {
-        let (out, doc, console) =
-            self.eval_full(format!("Boolean(__setSelectIndex({node_id}, {index}))"));
+        let (out, doc, console) = self.run(move |ctx| {
+            call(
+                ctx,
+                "__setSelectIndex",
+                &[Num(node_id as f64), Num(index as f64)],
+            )
+        });
         let changed = out.value.as_deref() == Some("true");
         (changed, doc, console)
     }
@@ -617,11 +932,16 @@ impl Session {
     /// Fire a synthetic **bubbling** event of `kind` on `node_id` (empty props), drain the loop,
     /// and return a fresh DOM snapshot + console. Used for `change`/`submit`.
     pub fn fire_event(&self, node_id: usize, kind: &str) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!(
-            "__dispatchSyntheticEvent({}, {}, {{}})",
-            node_id,
-            js_string_literal(kind)
-        ))
+        let kind = kind.to_owned();
+        self.interact(move |ctx| {
+            let props = Value::Obj(ctx.new_object());
+            let name = js_str(ctx, &kind);
+            call(
+                ctx,
+                "__dispatchSyntheticEvent",
+                &[Num(node_id as f64), name, props],
+            )
+        })
     }
 
     /// Fire a synthetic **non-bubbling** event of `kind` on `node_id` (target only), drain the
@@ -632,11 +952,16 @@ impl Session {
         node_id: usize,
         kind: &str,
     ) -> (dom::Document, Vec<String>) {
-        self.eval_interact(format!(
-            "__dispatchSyntheticEventNonBubbling({}, {}, {{}})",
-            node_id,
-            js_string_literal(kind)
-        ))
+        let kind = kind.to_owned();
+        self.interact(move |ctx| {
+            let props = Value::Obj(ctx.new_object());
+            let name = js_str(ctx, &kind);
+            call(
+                ctx,
+                "__dispatchSyntheticEventNonBubbling",
+                &[Num(node_id as f64), name, props],
+            )
+        })
     }
 
     /// Run due timers / microtasks (e.g. for animations or deferred work) and return a fresh DOM
@@ -664,11 +989,34 @@ impl Session {
     }
 }
 
+/// The session has stopped executing page code. Only the worker draining
+/// its old heap remains. Joining on drop keeps teardown bounded.
+pub struct RetiredSession(Option<std::thread::JoinHandle<()>>);
+impl Drop for RetiredSession {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+impl Session {
+    /// Stop all page work before the next navigation. Keep the join handle until
+    /// the caller drops this session so freeing the old heap can overlap loading.
+    pub fn retire(mut self) -> RetiredSession {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(SessionCmd::Stop(Some(tx))).is_ok() {
+            self.execution.cancel();
+            let _ = rx.recv();
+        }
+        RetiredSession(self.handle.take())
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.execution.cancel();
         // Interrupt execution before asking the runtime thread to stop and joining it.
-        let _ = self.tx.send(SessionCmd::Stop);
+        let _ = self.tx.send(SessionCmd::Stop(None));
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -677,10 +1025,11 @@ impl Drop for Session {
 
 /// Own the Lumen engine and its persistent page realm on the session thread.
 pub(crate) fn session_thread_main(
+    prepared: Option<Engine>,
     doc: dom::Document,
     scripts: Vec<(Option<usize>, String)>,
     entries: Vec<String>,
-    modules: HashMap<String, String>,
+    modules: ModuleSources,
     url: String,
     fetcher: Box<dyn Fn(&str) -> Option<(String, String)> + Send>,
     request_fetcher: crate::RequestFetcher,
@@ -712,10 +1061,25 @@ pub(crate) fn session_thread_main(
     // Background socket threads deliver WebSocket events here; the receiver lives for the whole
     // session and is drained (non-blocking) on every drain pass alongside the fetch channel.
     let (ws_evt_tx, ws_evt_rx) = std::sync::mpsc::channel::<WsEvent>();
+    let load_start = std::time::Instant::now();
     let initial_operation = execution.enter(execution_budget());
-    let mut engine = controlled_engine(&execution);
+    let warm = prepared.is_some();
+    let mut engine = prepared.unwrap_or_else(|| controlled_engine(&execution));
+    if warm {
+        engine.ctx().set_execution_control(execution.clone());
+    }
     let fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>> = Rc::new(move |u: &str| fetcher(u));
-    let registry = install_module_loader(&mut engine, modules, fetcher.clone(), &url);
+    // The script realm keeps the response URL, while relative imports use
+    // the document base just like the engine's initial module graph.
+    let module_base = document_base_url(&shared.borrow(), &url);
+    let registry = install_module_loader(
+        &mut engine,
+        modules,
+        fetcher.clone(),
+        &module_base,
+        &url,
+        &shared.borrow(),
+    );
     {
         let scope = engine.ctx();
         // Share one fetcher between the module loader and the JS `fetch()` primitive (as run_modules).
@@ -729,11 +1093,47 @@ pub(crate) fn session_thread_main(
             cookie_getter,
             cookie_setter,
         );
-        install_host_state(scope, state);
-        install_browser_environment(scope, &url);
+        let installed = if warm {
+            let global = scope.global_this();
+            // The only pre-existing DOM wrapper is the document facade.
+            // All other per-page state comes from the new navigation.
+            if let Some(document) = host_state(scope)
+                .node_wrappers
+                .borrow_mut()
+                .remove(&dom::NodeId(0))
+            {
+                state
+                    .node_wrappers
+                    .borrow_mut()
+                    .insert(dom::NodeId(0), document);
+            }
+            scope.set_realm_resource_for_host(&global, state);
+            scope.set_realm_resource_for_host(&global, Rc::new(HostContext::current()));
+            install_wrapper_gc(scope, &global);
+            bind_page(engine.ctx(), &url)
+        } else {
+            install_host_state(scope, state);
+            install_browser_environment(engine.ctx(), &url)
+        };
+        if let Err(reason) = installed {
+            let error = if execution.is_cancelled() {
+                crate::execution::EXECUTION_STOPPED
+            } else {
+                reason
+            };
+            let _ = init_tx.send((
+                shared.borrow().clone(),
+                vec![EvalOutput {
+                    error: Some(error.to_string()),
+                    ..EvalOutput::default()
+                }],
+            ));
+            return;
+        }
 
         // Register the page context NOW (before the initial scripts run), so a worker created during
         // page load can immediately deliver `postMessage` back into the page.
+        let scope = engine.ctx();
         let page_realm = crate::realms::Realm::current(scope)
             .unwrap_or_else(|_| panic!("page realm must be available"));
         crate::set_page_context(scope, page_realm);
@@ -745,33 +1145,50 @@ pub(crate) fn session_thread_main(
             snapshot.install(&host_state(scope));
         }
 
-        // Run initial classic scripts in order, then the module graph, exactly as the load path.
+        // Run parser-blocking classics, deferred classics, then the module graph.
         let mut results: Vec<EvalOutput> = Vec::with_capacity(scripts.len() + entries.len());
-        if scripts.iter().any(|(node, _)| node.is_some()) {
-            eval_internal(scope, "__scriptPrepareParser()", "<parser-scripts>");
+        // Only external classic scripts without async honor defer. Keep parser
+        // scripts in source order and expose the complete DOM before deferred
+        // scripts run, including non-executable data blocks later in the page.
+        let (deferred, blocking): (Vec<_>, Vec<_>) = scripts.iter().partition(|(node, _)| {
+            node.is_some_and(|id| {
+                let doc = shared.borrow();
+                id < doc.len()
+                    && matches!(&doc.get(dom::NodeId(id)).data,
+                    dom::NodeData::Element(el) if el.attrs.contains_key("src")
+                        && el.attrs.contains_key("defer") && !el.attrs.contains_key("async"))
+            })
+        });
+        if let Some(id) = blocking.iter().find_map(|(id, _)| *id) {
+            scripts::prepare(scope, dom::NodeId(id));
         }
-        for (node, source) in &scripts {
-            let current = node.map_or_else(|| "null".into(), |id| id.to_string());
-            eval_internal(
-                scope,
-                &format!("__scriptSetCurrent({current})"),
-                "<script-start>",
-            );
-            results.push(eval_source(scope, source, "<script>"));
+        for (is_deferred, group) in [(false, blocking), (true, deferred)] {
+            if is_deferred && !group.is_empty() {
+                if let Err(error) = environment::lifecycle::interactive(scope) {
+                    timers::report(scope, &error);
+                }
+            }
+            for (node, source) in group {
+                if let Some(id) = node {
+                    scripts::advance(scope, Some(dom::NodeId(*id)));
+                }
+                results.push(eval_source(scope, source, "<script>"));
+            }
+            scripts::advance(scope, None);
         }
-        eval_internal(scope, "__scriptFinishParsing()", "<parser-end>");
         for entry in &entries {
             results.push(run_one_entry(&mut engine, &registry, entry));
         }
+        engine
+            .ctx()
+            .op_state()
+            .put(crate::eval_loop::LoadStart(load_start));
         drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
         let scope = engine.ctx();
         // Load drain done; switch the timer clock to real time so subsequent ticks/events run
         // setInterval/setTimeout/rAF over actual elapsed time.
-        eval_internal(
-            scope,
-            "if (typeof __enterRealtime === 'function') { __enterRealtime(); }",
-            "<realtime>",
-        );
+        call_global_fn(scope, "__enterRealtime", &[]);
+        crate::worker::enter_realtime(scope);
 
         // Send the initial snapshot back to Session::new's caller.
         let _ = init_tx.send((shared.borrow().clone(), results));
@@ -784,15 +1201,18 @@ pub(crate) fn session_thread_main(
         return;
     }
     engine.ctx().op_state().put(crate::eval_loop::RenderTurns);
+    let mut pending_images: Vec<(dom::NodeId, u64)> = Vec::new();
     // Commands reuse the persistent Lumen page realm.
+    let mut stopped = None;
     for cmd in cmd_rx {
-        if execution.is_cancelled() {
+        if execution.is_cancelled() && !matches!(cmd, SessionCmd::Stop(_)) {
             break;
         }
         let _operation = execution.enter(execution_budget());
         let __cmd_t0 = std::time::Instant::now();
         match cmd {
             SessionCmd::Dispatch {
+                frame,
                 node_id,
                 kind,
                 x,
@@ -800,15 +1220,41 @@ pub(crate) fn session_thread_main(
                 reply,
             } => {
                 let scope = engine.ctx();
-                let source = format!(
-                    "__dispatchSyntheticEvent({}, {}, {{clientX:{}, clientY:{}, button:0}})",
-                    node_id,
-                    js_string_literal(&kind),
-                    x,
-                    y,
-                );
-                // Run the dispatch as one op, then drain the loop, folding console into a result.
-                let mut results = vec![eval_source(scope, &source, "<dispatch>")];
+                let dispatch = move |scope: &mut Ctx| {
+                    let result = run_operation(scope, |ctx| {
+                        host_state(ctx).pip_activation.set(kind == "click");
+                        let props = object(
+                            ctx,
+                            &[
+                                ("clientX", Num(x)),
+                                ("clientY", Num(y)),
+                                ("button", Num(0.)),
+                            ],
+                        )?;
+                        let name = js_str(ctx, &kind);
+                        call(
+                            ctx,
+                            "__dispatchSyntheticEvent",
+                            &[Num(node_id as f64), name, props],
+                        )
+                    });
+                    host_state(scope).pip_activation.set(false);
+                    result
+                };
+                let output = if let Some(generation) = frame {
+                    crate::iframe::frame_for_input(scope, generation)
+                        .and_then(|(realm, host)| {
+                            with_realm(scope, &realm, move |ctx| {
+                                let _host = host.enter();
+                                dispatch(ctx)
+                            })
+                            .ok()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    dispatch(scope)
+                };
+                let mut results = vec![output];
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console));
@@ -817,38 +1263,58 @@ pub(crate) fn session_thread_main(
                 node_id,
                 key,
                 code,
-                shift,
+                input,
                 reply,
             } => {
                 let scope = engine.ctx();
                 // Native event dispatch returns to the host between keyboard events.
-                // Each eval performs a microtask checkpoint, so e.g. a framework's
+                // Each phase performs a microtask checkpoint, so e.g. a framework's
                 // keydown update is visible to keypress and the default action.
                 let mut results = Vec::new();
                 let mut allowed = true;
                 let mut leave_page = false;
-                for phase in ["keydown", "keypress", "default", "keyup"] {
-                    let source = format!(
-                        "__handleKeyInput({}, {}, {}, {}, {}, {})",
-                        node_id,
-                        js_string_literal(&key),
-                        js_string_literal(&code),
-                        js_string_literal(phase),
-                        allowed,
-                        shift,
-                    );
-                    let result = eval_source(scope, &source, "<key>");
+                host_state(scope)
+                    .pip_activation
+                    .set(input.action != KeyAction::Up && key != "Escape");
+                let phases: &[&str] = match input.action {
+                    KeyAction::Press => &["keydown", "keypress", "default", "keyup"],
+                    KeyAction::Down => &["keydown", "keypress", "default"],
+                    KeyAction::Up => &["keyup"],
+                };
+                for &phase in phases {
+                    let result = run_operation(scope, |ctx| {
+                        let key = js_str(ctx, &key);
+                        let code = js_str(ctx, &code);
+                        call(
+                            ctx,
+                            "__handleKeyInput",
+                            &[
+                                Num(node_id as f64),
+                                key,
+                                code,
+                                Value::str(phase),
+                                Value::Bool(allowed),
+                                Value::Bool(input.shift),
+                                Value::Bool(input.ctrl),
+                                Value::Bool(input.alt),
+                                Value::Bool(input.meta),
+                                Num(input.location.into()),
+                                Value::Bool(input.repeat),
+                            ],
+                        )
+                    });
                     leave_page |= result.value.as_deref() == Some("leave-page");
                     allowed = result.value.as_deref() == Some("true");
                     results.push(result);
                 }
+                host_state(scope).pip_activation.set(false);
                 drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
                 let console = results.into_iter().flat_map(|r| r.console).collect();
                 let _ = reply.send((shared.borrow().clone(), console, leave_page));
             }
-            SessionCmd::Eval { source, reply } => {
+            SessionCmd::Run { operation, reply } => {
                 let scope = engine.ctx();
-                let mut results = vec![eval_source(scope, &source, "<interact>")];
+                let mut results = vec![run_operation(scope, operation)];
                 let mut first = EvalOutput {
                     value: results[0].value.clone(),
                     error: results[0].error.clone(),
@@ -864,8 +1330,36 @@ pub(crate) fn session_thread_main(
             }
             SessionCmd::Tick { reply } => {
                 let mut results = vec![EvalOutput::default()];
+                // Event handlers may replace the source of a later image.
+                // Recheck each revision without holding the DOM across JS.
+                let mut delivered = crate::iframe::notify_frame_images(engine.ctx());
+                let events = environment::mse::notifications(&shared.borrow());
+                for (id, stream, kind) in events {
+                    delivered = true;
+                    results.push(run_operation(engine.ctx(), |ctx| {
+                        environment::mse::notify(ctx, id, stream, kind)
+                    }));
+                }
+                for (id, rev) in pending_images.drain(..) {
+                    if shared.borrow().constructed_images.get(&id) != Some(&rev) {
+                        continue;
+                    }
+                    let pending = host_state(engine.ctx())
+                        .pending_image_wrappers
+                        .borrow_mut()
+                        .remove(&id);
+                    let Some(_keep_alive) = pending else {
+                        continue;
+                    };
+                    delivered = true;
+                    results.push(run_operation(engine.ctx(), |ctx| {
+                        call(ctx, "__finishImage", &[Num(id.0 as f64)])
+                    }));
+                }
+                engine.ctx().op_state().put(crate::eval_loop::HostTick);
                 let did_work =
-                    drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx));
+                    drain_runtime(&mut engine, &mut results, Some(&fetch_rx), Some(&ws_evt_rx))
+                        || delivered;
                 // Only snapshot+report when something actually ran, so idle ticks are cheap.
                 if did_work {
                     let console = results.into_iter().flat_map(|r| r.console).collect();
@@ -874,18 +1368,17 @@ pub(crate) fn session_thread_main(
                     let _ = reply.send(None);
                 }
             }
-            SessionCmd::SetRects(snapshot) => snapshot.install(&host_state(engine.ctx())),
+            SessionCmd::SetRects(mut snapshot) => {
+                pending_images = std::mem::take(&mut snapshot.image_requests);
+                snapshot.install(&host_state(engine.ctx()));
+            }
             SessionCmd::SetViewportScroll(y) => host_state(engine.ctx()).viewport_scroll_y.set(y),
             SessionCmd::SetCanvasPixels { pixels } => {
                 // Store the engine's rasterized RGBA on HostState for getImageData. Re-enter the
                 // persistent context to reach the slot. Fire-and-forget: no reply.
                 let scope = engine.ctx();
                 let state = host_state(scope);
-                let mut map = state.canvas_pixels.borrow_mut();
-                map.clear();
-                for (id, w, h, rgba) in pixels {
-                    map.insert(id, (w, h, rgba));
-                }
+                state.canvas_pixels.borrow_mut().commit(pixels);
             }
             SessionCmd::FramePixels { updates } => {
                 crate::iframe::set_frame_pixels(engine.ctx(), updates)
@@ -893,14 +1386,49 @@ pub(crate) fn session_thread_main(
             SessionCmd::FrameSnapshots { reply } => {
                 let _ = reply.send(crate::iframe::snapshot_frames(engine.ctx()));
             }
-            SessionCmd::Inspect { source, reply } => {
+            SessionCmd::WebDriverShadow {
+                frame,
+                command,
+                reply,
+            } => {
+                let result = iframe::in_frame(engine.ctx(), frame, move |ctx| {
+                    shadow::resolve(ctx, command)
+                });
+                let _ = reply.send(result.unwrap_or(Err(WebDriverShadowError::NoSuchWindow)));
+            }
+            SessionCmd::WebDriverFrame {
+                parent,
+                target,
+                reply,
+            } => {
+                let result = iframe::in_frame(engine.ctx(), parent, move |ctx| {
+                    iframe::webdriver_child(ctx, target)
+                });
+                let _ = reply.send(result.unwrap_or(Err(WebDriverFrameError::NoSuchWindow)));
+            }
+            SessionCmd::WebDriverFirstRect {
+                frame,
+                handle,
+                reply,
+            } => {
+                let rect = iframe::in_frame(engine.ctx(), frame, move |ctx| {
+                    environment::scroll::webdriver_first_rect(ctx, handle)
+                        .ok()
+                        .flatten()
+                });
+                let _ = reply.send(rect.flatten());
+            }
+            SessionCmd::Inspect { operation, reply } => {
                 let scope = engine.ctx();
-                let value = eval_value(scope, &source)
+                let value = operation(scope)
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
                 let _ = reply.send(value);
             }
-            SessionCmd::Stop => break,
+            SessionCmd::Stop(reply) => {
+                stopped = reply;
+                break;
+            }
         }
         // Per-tab stats for the tab tooltip: active JS time this command (CPU proxy — the thread is
         // otherwise blocked on recv) + the allocated JS bytes when available. Cheap, sampled once per command.
@@ -917,12 +1445,92 @@ pub(crate) fn session_thread_main(
     // engine so the thread-local doesn't outlive the engine it holds handles into.
     crate::clear_workers(engine.ctx());
     crate::clear_frames(engine.ctx());
+    if let Some(reply) = stopped {
+        let _ = reply.send(());
+    }
     drop(engine);
 }
 
 #[cfg(test)]
-mod cancellation_tests {
+mod session_tests {
     use super::*;
+
+    #[test]
+    fn websocket_stream_validates_before_connecting_and_settles_both_promises() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let connector: WsConnector = Arc::new(move |url, protocols, id, events| {
+            tx.send((url, protocols.clone())).unwrap();
+            if protocols.is_empty() {
+                return Err("handshake failed".into());
+            }
+            events.send((id, 0, "chat".into())).unwrap();
+            events.send((id, 1, "hello".into())).unwrap();
+            events.send((id, 3, "1000:done".into())).unwrap();
+            Ok(std::sync::mpsc::channel().0)
+        });
+        let s = Session::new(
+            html::parse(""),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            "https://example.org/base",
+            Box::new(|_| None),
+            Arc::new(|_, _, _, _| None),
+            connector,
+            Arc::new(|_| String::new()),
+            Arc::new(|_, _| false),
+            None,
+        )
+        .0;
+        let (out, _, _) = s.eval_full(
+            r#"
+            const bad = [[], ['/ws', true], ['/ws', {protocols: 'chat'}], ['/ws', {protocols: {}}],
+                         ['file:///tmp/a'], ['ws://x/#'], ['/ws', {protocols: ['']}],
+                         ['/ws', {protocols: ['a b']}], ['/ws', {protocols: ['a','a']}]];
+            bad.map(args => {
+                try { new WebSocketStream(...args); return 'connected' }
+                catch (e) { return e.name }
+            }).join(',')
+        "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(out.value.as_deref(), Some("TypeError,TypeError,TypeError,TypeError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError"));
+        assert!(rx.try_recv().is_err());
+        let (out, _, _) = s.eval_full(
+            r#"
+            const ws = new WebSocketStream('/ws', {protocols: ['chat','other']});
+            const failed = new WebSocketStream('/404');
+            let result;
+            Promise.all([
+                ws.opened.then(async ({readable, writable, protocol}) => [
+                    readable instanceof ReadableStream, writable instanceof WritableStream,
+                    protocol, (await readable.getReader().read()).value
+                ].join(',')),
+                ws.closed.then(c => c.closeCode + ':' + c.reason),
+                failed.opened.catch(e => e instanceof WebSocketError),
+                failed.closed.catch(e => e instanceof WebSocketError),
+            ]).then(values => result = values.join('|'));
+        "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("wss://example.org/ws".into(), "chat, other".into())
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ("wss://example.org/404".into(), String::new())
+        );
+        let (out, _, _) = s.eval_full("result".into());
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true,true,chat,hello|1000:done|true|true"),
+            "{out:?}"
+        );
+    }
+
     fn session() -> Session {
         Session::new(
             html::parse("<p>keep this document</p>"),
@@ -932,13 +1540,143 @@ mod cancellation_tests {
             "about:blank",
             Box::new(|_| None),
             Arc::new(|_, _, _, _| None),
-            Arc::new(|_, _, _| Err("no sockets".into())),
+            Arc::new(|_, _, _, _| Err("no sockets".into())),
             Arc::new(|_| String::new()),
             Arc::new(|_, _| false),
             None,
         )
         .0
     }
+    #[test]
+    fn canvas_reads_observe_successive_fills_in_the_same_task() {
+        let session = session();
+        let output = session
+            .repl_eval(
+                r#"
+            const c = document.createElement('canvas');
+            c.width = 2; c.height = 1;
+            const p = c.getContext('2d');
+            const read = () => p.getImageData(0, 0, 1, 1).data;
+            const samples = [];
+            for (const color of ['rgb(0, 255, 0)', '#f00', '#0f0f']) {
+                p.fillStyle = color;
+                p.fillRect(0, 0, 2, 1);
+                samples.push(read());
+            }
+            p.clearRect(0, 0, 2, 1);
+            samples.push(read());
+            samples.map(pixel => pixel.join(',')).join('|')
+        "#,
+            )
+            .0;
+        assert_eq!(output, "0,255,0,255|255,0,0,255|0,255,0,255|0,0,0,0");
+    }
+
+    #[test]
+    fn canvas_readback_replays_only_commands_after_the_rendered_prefix() {
+        let session = session();
+        session.repl_eval(
+            r#"
+            var c = document.createElement('canvas');
+            c.width = 2; c.height = 1;
+            var p = c.getContext('2d');
+            p.fillRect(0,0,2,1);
+        "#,
+        );
+        let lists = paint::canvas::parse_canvas_lists(&session.canvas_lists());
+        let id = lists[0].id;
+        // Simulate pixels only the frame renderer could supply. A second fill
+        // arrives between submission and the worker receiving the bitmap.
+        session.repl_eval("p.fillStyle='blue'; p.fillRect(0,0,1,1)");
+        let frame = vec![(id, 2, 1, vec![0, 255, 0, 255, 0, 255, 0, 255])];
+        session.set_canvas_pixels(frame.clone());
+        let read = "p.getImageData(0,0,2,1).data.join(',')";
+        assert_eq!(session.repl_eval(read).0, "0,0,255,255,0,255,0,255");
+        session.canvas_lists();
+        session.repl_eval("p.clearRect(0,0,2,1); p.fillStyle='red'; p.fillRect(0,0,1,1)");
+        session.set_canvas_pixels(frame);
+        assert_eq!(session.repl_eval(read).0, "255,0,0,255,0,0,0,0");
+    }
+
+    #[test]
+    fn interactive_load_checkpoints_lifecycle_and_defers_tasks_until_a_tick() {
+        let host = HostContext::default();
+        host.defer_startup_tasks();
+        let _guard = host.enter();
+        // Hold the transport until after the first snapshot. The timeout
+        // also lets a regressed implementation finish instead of hanging.
+        let (release, pending) = std::sync::mpsc::channel();
+        let pending = std::sync::Mutex::new(pending);
+        let (session, _, out) = Session::new(
+            html::parse("<body></body>"),
+            vec![r#"
+                const order = ['script'];
+                fetch('/pending').then(r => r.text()).then(text => console.log(text));
+                addEventListener('load', () => {
+                    order.push('load');
+                    Promise.resolve().then(() => console.log(order.concat('promise').join()));
+                    setTimeout(() => console.log('timer'), 0);
+                });
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://example.test/",
+            Box::new(|_| None),
+            Arc::new(move |_, _, _, _| {
+                pending
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .ok()?;
+                Some(r#"{"status":200,"ok":true,"url":"https://example.test/pending","body":"delivered"}"#.into())
+            }),
+            Arc::new(|_, _, _, _| Err("no sockets".into())),
+            Arc::new(|_| String::new()),
+            Arc::new(|_, _| false),
+            None,
+        );
+        assert_eq!(out[0].error, None);
+        assert_eq!(out[0].console, ["script,load,promise"]);
+        let (_, log) = session.tick().expect("deferred timer");
+        assert_eq!(log, ["timer"]);
+        release.send(()).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some((_, lines)) = session.tick() {
+                if lines.iter().any(|line| line == "delivered") {
+                    break;
+                }
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn tick_checkpoints_between_tasks_and_yields_on_mutation() {
+        let session = session();
+        let (output, _, _) = session.eval_full(
+            r#"
+            let events = [];
+            setTimeout(() => events.push('command'), 0);
+            setTimeout(() => Promise.resolve().then(() => events.push('promise')), 0);
+            setTimeout(() => {
+                events.push('paint');
+                document.body.setAttribute('data-events', events.join(','));
+                console.log(document.body.getAttribute('data-events'));
+            }, 0);
+            setTimeout(() => console.log('later'), 0);
+        "#
+            .into(),
+        );
+        assert_eq!(output.error, None);
+        let (_, first) = session.tick().unwrap();
+        assert_eq!(first, ["command,promise,paint"]);
+        let (_, second) = session.tick().unwrap();
+        assert_eq!(second, ["later"]);
+    }
+
     #[test]
     fn timer_and_promise_deadlines_stop_threads_and_preserve_the_document() {
         for source in [

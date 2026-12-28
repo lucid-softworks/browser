@@ -1,0 +1,387 @@
+//! CSSOM View scrolling. Track numeric arena ids so a scrolled, detached
+//! element can still be collected. Re-clamp offsets when layout changes.
+use super::*;
+use dom::NodeId;
+use indexmap::IndexSet;
+pub(crate) mod quads;
+#[derive(Default)]
+struct Scrolled(RefCell<IndexSet<NodeId>>);
+fn scrolled(ctx: &Ctx) -> Rc<Scrolled> {
+    ctx.realm_resource_for_host::<Scrolled>(&ctx.global_this())
+        .unwrap()
+}
+fn metric(ctx: &mut Ctx, el: &Value, k: &str) -> f64 {
+    number(ctx, el, k)
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or_default()
+}
+fn style(ctx: &mut Ctx, el: &Value) -> Js {
+    call(ctx, "getComputedStyle", std::slice::from_ref(el))
+}
+fn css(ctx: &mut Ctx, s: &Value, k: &str) -> String {
+    if s.as_obj().is_none() {
+        return String::new();
+    }
+    if let Ok(Value::Str(v)) = ctx.member_get(s, k) {
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    match invoke(ctx, s, "getPropertyValue", &[Value::str(k)]) {
+        Ok(Value::Str(v)) => v.to_string(),
+        _ => String::new(),
+    }
+}
+fn positioned(ctx: &mut Ctx, el: &Value) -> bool {
+    let s = style(ctx, el).unwrap_or(Null);
+    !matches!(css(ctx, &s, "position").as_str(), "" | "static")
+}
+fn inset(ctx: &mut Ctx, el: &Value, s: &Value, k: &str) -> Option<f64> {
+    let mut text = css(ctx, s, k);
+    if text.is_empty() {
+        let inline = ctx.member_get(el, "style").ok()?;
+        text = css(ctx, &inline, k);
+    }
+    call(ctx, "parseFloat", &[Value::str(text)])
+        .ok()?
+        .as_num_opt()
+        .filter(|n| n.is_finite())
+}
+fn overflow(ctx: &mut Ctx, el: &Value, vertical: bool, sticky: bool) -> Js<bool> {
+    let s = style(ctx, el)?;
+    let key = if vertical { "overflow-y" } else { "overflow-x" };
+    let mut value = css(
+        ctx,
+        &s,
+        if sticky {
+            key
+        } else if vertical {
+            "overflowY"
+        } else {
+            "overflowX"
+        },
+    );
+    if sticky && matches!(value.as_str(), "" | "visible") {
+        value = css(ctx, &s, "overflow")
+    }
+    if value.is_empty() || sticky && value == "visible" {
+        let s = ctx.member_get(el, "style")?;
+        value = css(ctx, &s, key);
+        if value.is_empty() {
+            value = css(ctx, &s, "overflow")
+        }
+    }
+    Ok(!matches!(value.as_str(), "" | "visible" | "clip"))
+}
+pub(crate) fn sticky(ctx: &mut Ctx, el: &Value, vertical: bool, fallback: Value) -> Js {
+    let Ok(s) = style(ctx, el) else {
+        return Ok(fallback);
+    };
+    if css(ctx, &s, "position") != "sticky" {
+        return Ok(fallback);
+    }
+    let parent = ctx.member_get(el, "parentElement")?;
+    if parent.as_obj().is_none() {
+        return Ok(fallback);
+    }
+    let (offset, size, client, scroll, start, end) = if vertical {
+        (
+            "offsetTop",
+            "offsetHeight",
+            "clientHeight",
+            "scrollTop",
+            "top",
+            "bottom",
+        )
+    } else {
+        (
+            "offsetLeft",
+            "offsetWidth",
+            "clientWidth",
+            "scrollLeft",
+            "left",
+            "right",
+        )
+    };
+    let mut scroller = parent.clone();
+    let mut ancestor = None;
+    let limit = host_state(ctx).doc.borrow().len();
+    for _ in 0..limit {
+        if scroller.as_obj().is_none() {
+            return Ok(fallback);
+        }
+        if overflow(ctx, &scroller, vertical, true)? {
+            break;
+        }
+        if ancestor.is_none() && positioned(ctx, &scroller) {
+            ancestor = Some(scroller.clone())
+        }
+        scroller = ctx.member_get(&scroller, "parentElement")?;
+    }
+    let previous = ctx.member_get(el, "previousElementSibling")?;
+    let origin = metric(ctx, &parent, offset);
+    let mut result = if previous.as_obj().is_some() {
+        metric(ctx, &previous, offset)
+            + metric(ctx, &previous, size)
+            + if positioned(ctx, &parent) { origin } else { 0. }
+    } else {
+        origin
+    };
+    let scroll = metric(ctx, &scroller, scroll);
+    let size = metric(ctx, el, size);
+    if let Some(start) = inset(ctx, el, &s, start) {
+        result = result.max(scroll + start)
+    } else if let Some(end) = inset(ctx, el, &s, end) {
+        result = result.min(scroll + metric(ctx, &scroller, client) - end - size)
+    }
+    result = result
+        .min(origin + metric(ctx, &parent, client) - size)
+        .max(origin);
+    if let Some(ancestor) = ancestor {
+        result -= metric(ctx, &ancestor, offset)
+    }
+    Ok(Num(result))
+}
+fn access(ctx: &mut Ctx, obj: Value, vertical: bool, set: bool, args: &[Value]) -> Js {
+    let (key, size, client) = if vertical {
+        ("__scrollTopVal", "sh", "ch")
+    } else {
+        ("__scrollLeftVal", "sw", "cw")
+    };
+    let v = if set {
+        ctx.coerce_number(arg(args, 0))?
+    } else {
+        metric(ctx, &obj, key)
+    };
+    let id = ctx.member_get(&obj, "__node")?;
+    let value = if v.is_finite() && v > 0. && overflow(ctx, &obj, vertical, false).unwrap_or(true) {
+        let m = call(ctx, "__elemMetrics", std::slice::from_ref(&id))?;
+        v.min((metric(ctx, &m, size) - metric(ctx, &m, client)).max(0.))
+    } else {
+        0.
+    };
+    if set {
+        hidden(ctx, &obj, key, Num(value))?;
+        if let Some(n) = wrappers::node_id(ctx, &id) {
+            scrolled(ctx).0.borrow_mut().insert(n);
+        }
+        Ok(Undefined)
+    } else {
+        Ok(Num(value))
+    }
+}
+fn fire(ctx: &mut Ctx, el: &Value) -> Js {
+    let ev = event(ctx, "Event", "scroll", &[])?;
+    invoke(ctx, el, "dispatchEvent", &[ev])
+}
+fn scroll(ctx: &mut Ctx, el: Value, op: &'static str, args: &[Value]) -> Js {
+    let input = arg(args, 0);
+    let mut changed = false;
+    for (i, (k, key)) in [("left", "scrollLeft"), ("top", "scrollTop")]
+        .into_iter()
+        .enumerate()
+    {
+        let old = metric(ctx, &el, key);
+        let v = if input.as_obj().is_some() {
+            let value = ctx.member_get(input, k)?;
+            if matches!(value, Undefined | Null) {
+                continue;
+            }
+            value
+        } else {
+            arg(args, i).clone()
+        };
+        let v = ctx.coerce_number(&v)?;
+        let v = if v.is_nan() { 0. } else { v };
+        ctx.member_set(&el, key, Num(if op == "scrollBy" { old + v } else { v }))?;
+        changed |= metric(ctx, &el, key) != old;
+    }
+    if changed {
+        fire(ctx, &el)?;
+    }
+    Ok(Undefined)
+}
+fn wheel(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
+    let delta = ctx.coerce_number(arg(args, 1))?;
+    for id in items(ctx, arg(args, 0))? {
+        let el = call(ctx, "__nodeFor", &[id])?;
+        let old = metric(ctx, &el, "scrollTop");
+        ctx.member_set(&el, "scrollTop", Num(old + delta))?;
+        if metric(ctx, &el, "scrollTop") != old {
+            fire(ctx, &el)?;
+            return Ok(Bool(true));
+        }
+    }
+    Ok(Bool(false))
+}
+fn offsets(ctx: &mut Ctx, _: Value, _: &[Value]) -> Js {
+    let ids = scrolled(ctx);
+    let mut out = vec![];
+    let snapshot = ids.0.borrow().clone();
+    for id in snapshot {
+        let el = call(ctx, "__cachedNode", &[Num(id.0 as f64)])?;
+        if el.as_obj().is_none() {
+            ids.0.borrow_mut().shift_remove(&id);
+            continue;
+        }
+        if flag(ctx, &el, "isConnected")? {
+            out.push(format!(
+                "{}:{}:{}",
+                id.0,
+                metric(ctx, &el, "scrollLeft"),
+                metric(ctx, &el, "scrollTop")
+            ));
+        }
+    }
+    Ok(Value::str(out.join(";")))
+}
+fn rect(ctx: &mut Ctx, el: Value, op: &'static str, _: &[Value]) -> Js {
+    let raw = ctx.member_get(&el, "__node")?;
+    let ids = scrolled(ctx);
+    let mut args = vec![raw.clone()];
+    if !ids.0.borrow().is_empty() {
+        let state = host_state(ctx);
+        let mut id = wrappers::node_id(ctx, &raw);
+        let (mut x, mut y) = (0., 0.);
+        while let Some(n) = id {
+            id = state.doc.borrow().get(n).parent;
+            if let Some(p) = id.filter(|p| ids.0.borrow().contains(p)) {
+                let el = call(ctx, "__cachedNode", &[Num(p.0 as f64)])?;
+                if el.as_obj().is_some() {
+                    x += metric(ctx, &el, "scrollLeft");
+                    y += metric(ctx, &el, "scrollTop");
+                }
+            }
+        }
+        args.extend([Num(x), Num(y)]);
+    }
+    let mut r = call(ctx, "__rect", &args)?;
+    if r.as_obj().is_none() {
+        if let Some(id) = wrappers::node_id(ctx, &raw) {
+            if let Some([x, y, w, h]) = crate::svg_interfaces::members::client_rect(ctx, id)? {
+                let offset = |i| match args.get(i) {
+                    Some(Num(n)) => *n,
+                    _ => 0.,
+                };
+                r = points::rect(ctx, x - offset(1), y - offset(2), w, h)?;
+            }
+        }
+    }
+    let list = op == "getClientRects";
+    if r.as_obj().is_none() {
+        return if list {
+            Ok(ctx.make_array(vec![]))
+        } else {
+            points::rect(ctx, 0., 0., 0., 0.)
+        };
+    }
+    if list {
+        let state = host_state(ctx);
+        let fragments = wrappers::node_id(ctx, &raw).and_then(|id| {
+            let parts = state.inline_fragments.borrow().get(&id.0)?.clone();
+            // Fractions and scripts have vertically separated runs inside
+            // a single atomic math box, not separate CSS line fragments.
+            if matches!(&state.doc.borrow().get(id).data, dom::NodeData::Element(e)
+                if e.tag=="math" && e.namespace.as_deref()==Some("http://www.w3.org/1998/Math/MathML")) {
+                return None;
+            }
+            let (x, y, _, _) = *state.layout_rects.borrow().get(&id.0)?;
+            Some((parts, x, y))
+        });
+        if let Some((parts, x, y)) = fragments {
+            // Apply the same viewport and ancestor scroll translation as __rect.
+            let dx = number(ctx, &r, "left")? - x as f64;
+            let dy = number(ctx, &r, "top")? - y as f64;
+            let mut result = Vec::with_capacity(parts.len());
+            for part in parts {
+                result.push(points::rect(
+                    ctx,
+                    part.x as f64 + dx,
+                    part.y as f64 + dy,
+                    part.width as f64,
+                    part.height as f64,
+                )?);
+            }
+            return Ok(ctx.make_array(result));
+        }
+    }
+    let f = ctx.new_native_fn("toJSON", 0, Rc::new(|_, obj, _| Ok(obj)));
+    ctx.member_set(&r, "toJSON", f)?;
+    Ok(if list { ctx.make_array(vec![r]) } else { r })
+}
+/// Origin of an element's padding box in viewport coordinates.
+pub(crate) fn padding_edge(ctx: &mut Ctx, el: &Value, vertical: bool) -> Js<f64> {
+    let bounds = rect(ctx, el.clone(), "getBoundingClientRect", &[])?;
+    let (edge, border) = if vertical {
+        ("top", "clientTop")
+    } else {
+        ("left", "clientLeft")
+    };
+    Ok(metric(ctx, &bounds, edge) + metric(ctx, el, border))
+}
+/// Read the first client rectangle without invoking a page-provided method.
+pub(crate) fn webdriver_first_rect(ctx: &mut Ctx, handle: usize) -> Js<Option<layout::Rect>> {
+    let handles = global(ctx, "__wd_elements")?;
+    let element = ctx.member_get(&handles, &handle.to_string())?;
+    if element.as_obj().is_none() {
+        return Ok(None);
+    }
+    let list = rect(ctx, element, "getClientRects", &[])?;
+    let first = ctx.member_get(&list, "0")?;
+    if first.as_obj().is_none() {
+        return Ok(Some(layout::Rect::default()));
+    }
+    Ok(Some(layout::Rect {
+        x: number(ctx, &first, "left")? as f32,
+        y: number(ctx, &first, "top")? as f32,
+        width: number(ctx, &first, "width")? as f32,
+        height: number(ctx, &first, "height")? as f32,
+    }))
+}
+
+pub(crate) fn install(ctx: &mut Ctx, proto: &Value) -> Js<()> {
+    let g = ctx.global_this();
+    ctx.set_realm_resource_for_host(&g, Rc::new(Scrolled::default()));
+    for (k, vertical) in [("scrollTop", true), ("scrollLeft", false)] {
+        let get = ctx.new_native_fn(
+            &format!("get {k}"),
+            0,
+            Rc::new(move |ctx, obj, a| access(ctx, obj, vertical, false, a)),
+        );
+        let set = ctx.new_native_fn(
+            &format!("set {k}"),
+            1,
+            Rc::new(move |ctx, obj, a| access(ctx, obj, vertical, true, a)),
+        );
+        ctx.define_accessor_value(proto, k, Some(get), Some(set), true);
+    }
+    for k in [
+        "scroll",
+        "scrollBy",
+        "getBoundingClientRect",
+        "getClientRects",
+    ] {
+        let scrolling = k.starts_with("scroll");
+        let f = ctx.new_native_fn(
+            k,
+            if scrolling { 2 } else { 0 },
+            Rc::new(move |ctx, obj, args| {
+                aria::receiver(ctx, &obj)?;
+                if scrolling {
+                    scroll(ctx, obj, k, args)
+                } else {
+                    rect(ctx, obj, k, args)
+                }
+            }),
+        );
+        hidden(ctx, proto, k, f.clone())?;
+        if k == "scroll" {
+            hidden(ctx, proto, "scrollTo", f)?
+        }
+    }
+    let f = ctx.new_native_fn("__scrollElements", 2, Rc::new(wheel));
+    hidden(ctx, &g, "__scrollElements", f)?;
+    let f = ctx.new_native_fn("__elementScrollOffsets", 0, Rc::new(offsets));
+    hidden(ctx, &g, "__elementScrollOffsets", f)
+}
