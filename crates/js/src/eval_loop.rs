@@ -235,8 +235,6 @@ pub(crate) fn drain_event_loop(
     let idle_budget = std::time::Duration::from_millis(3000);
     let network_budget = std::time::Duration::from_millis(15000);
     let mut budget = idle_budget;
-    // Reserve half the 12ms task window for non-network work on each pass.
-    let fetch_budget = render_turn.then_some(std::time::Duration::from_millis(6));
     let mut iterations = 0usize;
     let mut did_work = false;
     // Outstanding async fetches across all dedicated workers (updated each pass by pump_workers); the
@@ -251,7 +249,7 @@ pub(crate) fn drain_event_loop(
         }
         // Pull any completed background fetches and settle their JS promises, then run a microtask
         // checkpoint so the `.then` chains progress within this same drain.
-        if resolve_completed_fetches(scope, fetch_rx, fetch_budget) {
+        if resolve_completed_fetches(scope, fetch_rx) {
             did_work = true;
             microtask_checkpoint(scope);
         }
@@ -371,7 +369,7 @@ pub(crate) fn drain_event_loop(
 
     // One final sweep: settle any completions that landed after the loop's last check, then run a
     // microtask checkpoint so their `.then` chains progress before we snapshot.
-    if resolve_completed_fetches(scope, fetch_rx, fetch_budget) {
+    if resolve_completed_fetches(scope, fetch_rx) {
         did_work = true;
         microtask_checkpoint(scope);
     }
@@ -491,6 +489,18 @@ pub(crate) fn run_due_timers(scope: &mut Ctx) -> bool {
 pub(crate) fn resolve_completed_fetches(
     scope: &mut Ctx,
     fetch_rx: Option<&Receiver<FetchCompletion>>,
+) -> bool {
+    // Reserve half the 12 ms task window for non-network work on live tabs.
+    let budget = scope
+        .op_state()
+        .has::<RenderTurns>()
+        .then_some(std::time::Duration::from_millis(6));
+    drain_fetches(scope, fetch_rx, budget)
+}
+
+fn drain_fetches(
+    scope: &mut Ctx,
+    fetch_rx: Option<&Receiver<FetchCompletion>>,
     budget: Option<std::time::Duration>,
 ) -> bool {
     let rx = match fetch_rx {
@@ -578,12 +588,12 @@ fn a_fetch_sweep_leaves_later_responses_queued_when_the_frame_budget_expires() {
         tx.send((id, None)).unwrap();
     }
     // A live turn always makes progress, even with no time left.
-    assert!(resolve_completed_fetches(
+    assert!(drain_fetches(
         ctx,
         Some(&rx),
         Some(std::time::Duration::ZERO)
     ));
     assert_eq!(rx.try_recv().unwrap().0, 2);
-    assert!(resolve_completed_fetches(ctx, Some(&rx), None));
-    assert!(!resolve_completed_fetches(ctx, Some(&rx), None));
+    assert!(drain_fetches(ctx, Some(&rx), None));
+    assert!(!drain_fetches(ctx, Some(&rx), None));
 }
