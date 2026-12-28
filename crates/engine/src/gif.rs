@@ -11,6 +11,12 @@ pub(super) struct Playback {
     plays: Option<u64>,
 }
 
+impl Playback {
+    pub(super) fn frame_bytes(&self) -> usize {
+        self.frames.iter().map(|(_, frame)| frame.len()).sum()
+    }
+}
+
 pub(super) fn decode(bytes: &[u8]) -> Option<DecodedImage> {
     let decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
     let (w, h) = decoder.dimensions();
