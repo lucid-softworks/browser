@@ -4,8 +4,8 @@ Track desktop compatibility across 1,000 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 7 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 993 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 8 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 992 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 0 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -67,7 +67,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 5 | [craigslist.org](https://craigslist.org) | ✅ 100% passing | 🟢 117.9 / 245.9 | 🟢 10.6 / 80 | [411e561e](https://github.com/lucid-softworks/browser/commit/411e561ebaf0a75f160bb4209a3f58e5962d50e8) · Compared London with Chromium at 1280 × 800. Checked the seven-column calendar and bundled color emoji. Searched for “bike”, filtered by title, opened a listing, changed photos and checked the map pin. Back restored the filtered results. Opened About and returned home. |
 | 6 | [news.ycombinator.com](https://news.ycombinator.com) | ✅ 100% passing | 🟢 23.9 / 166.6 | 🟢 34.4 / 208 | [456f2e29](https://github.com/lucid-softworks/browser/commit/456f2e29dcf7c658242fb73a5d0587dbad871977) · Compared the front page and discussion with Chromium at 1280 × 800. Checked the header and New links, opened the first external story, collapsed and expanded a comment, and verified Back. More opened page two at story 31. |
 | 7 | [lobste.rs](https://lobste.rs) | ✅ 100% passing | 🟢 29.1 / 123.2 | 🟢 40.2 / 164 | [ffa0e540](https://github.com/lucid-softworks/browser/commit/ffa0e540bf78d6950cc84ce51c909ccaba8906f1) · Compared with Chromium 158 at 1280 × 800. All 25 tag lists fit on one line. Opened Linux, Recent and a discussion, folded and reopened a comment, and checked Back. Searched for “linux” and switched from newest comments to stories by score. Timed five revisits from Recent with a cached document in Untitled. [#1037](https://github.com/lucid-softworks/browser/issues/1037) |
-| 8 | [slashdot.org](https://slashdot.org) | 🟡 Partial |  |  | A story opened. **Sweep** · The Browser URL stayed unchanged after clicking “All”. |
+| 8 | [slashdot.org](https://slashdot.org) | ✅ 100% passing | 🟢 4470.6 / 6936.2 | 🟠 352 / 272 | [7b4c0ca3](https://github.com/lucid-softworks/browser/commit/7b4c0ca347357e5b74b0932509d6751f134432d8) · Compared with Chromium 158 at 1280 × 800. Declined optional cookies, opened All (29 recent entries), checked Back and a story with comments, and searched for “linux” (28 results). Untitled won 4 of 5 homepage loads and 2 of 5 first renders. Document requests took 179–499 ms in Untitled. |
 | 9 | [drudgereport.com](https://drudgereport.com) | 🟡 Partial |  |  | Headlines rendered. **Sweep** · Links 219 / 1,877. |
 | 10 | [berkshirehathaway.com](https://berkshirehathaway.com) | 🟡 Partial |  |  | Reports opened. **Sweep** · WebDriver missed the two-line News Releases link. [#1038](https://github.com/lucid-softworks/browser/issues/1038) |
 | 11 | [spacejam.com/1996](https://spacejam.com/1996) | 🟡 Partial |  |  | Press Box opened. **Sweep** · Links 16 / 15. |
