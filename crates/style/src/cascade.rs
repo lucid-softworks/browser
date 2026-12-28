@@ -135,13 +135,24 @@ fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> S
 
     // Rule inclusion can depend on the rem basis through math expressions
     // in media/container queries. Rebuild only when an input has changed.
+    // Only math expressions in query conditions consult the document's
+    // rem basis. Declarations are resolved later against the live basis.
+    let font_sensitive = std::cell::LazyCell::new(|| {
+        std::iter::once(ua).chain(sheets).any(|sheet| {
+            sheet.owner_media.as_deref().is_some_and(has_math_func)
+                || sheet.rules.iter().any(|r| {
+                    r.media.as_deref().is_some_and(has_math_func)
+                        || r.container.as_deref().is_some_and(has_math_func)
+                })
+        })
+    });
     let previous_em = root_em();
     set_root_em(16.0);
-    if dark || previous_em != root_em() {
+    if dark || (previous_em != root_em() && *font_sensitive) {
         index = SelectorIndex::build(ua, sheets);
     }
     set_root_em(resolve_root_font_size(doc, &index));
-    if root_em() != 16.0 {
+    if root_em() != 16.0 && *font_sensitive {
         index = SelectorIndex::build(ua, sheets);
     }
     index
@@ -704,6 +715,17 @@ mod selector_cache_tests {
         let branch = cascade_branch(&doc, &light, p).unwrap();
         assert_eq!(branch[&p].width, Some(32.));
         assert_eq!(INDEX_BUILDS.get(), 1);
+
+        let resized = [css::parse("html {font-size:10px} p {width:2rem}")];
+        INDEX_BUILDS.set(0);
+        assert_eq!(cascade(&doc, &resized)[&p].width, Some(20.));
+        assert_eq!(INDEX_BUILDS.get(), 1);
+        let conditional = [css::parse(
+            "html {font-size:12px} @media (min-width:calc(2rem)) { p {width:2rem} }",
+        )];
+        INDEX_BUILDS.set(0);
+        assert_eq!(cascade(&doc, &conditional)[&p].width, Some(24.));
+        assert_eq!(INDEX_BUILDS.get(), 3);
 
         let dark = [css::parse(
             "html {color-scheme:dark; font-size:20px} p {width:2rem}",

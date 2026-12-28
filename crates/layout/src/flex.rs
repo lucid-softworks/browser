@@ -596,33 +596,6 @@ pub(crate) fn layout_flex_with_height(
             let item_main = size_of(mi);
             let meta = &metas[mi];
             let child = &boxx.children[meta.idx];
-            let mut dimensions = child.dimensions;
-            let main = (item_main - meta.main_edges).max(0.);
-            let cross = (meta.cross - meta.cross_edges).max(0.);
-            // An estimated line height is not a definite percentage basis. Let
-            // auto-height row items measure their in-flow children before stretch.
-            let cross = if main_horizontal
-                && explicit_height(child, styles).is_none()
-                && matches!(child.content, BoxContent::Block)
-            {
-                0.
-            } else {
-                cross
-            };
-            (dimensions.content.width, dimensions.content.height) = if main_horizontal {
-                (main, cross)
-            } else {
-                (cross, main)
-            };
-            // A row item’s estimated line height is not a definite percentage basis.
-            // Measure auto-height blocks from their contents before stretching them
-            // to the final line height, when percentage descendants can resolve.
-            if main_horizontal
-                && matches!(child.content, BoxContent::Block)
-                && explicit_height(child, styles).is_none()
-            {
-                dimensions.content.height = 0.;
-            }
             let resolved = match meta.align {
                 style::AlignSelf::Auto => align_items_to_self(cs.align_items),
                 other => other,
@@ -632,65 +605,109 @@ pub(crate) fn layout_flex_with_height(
                     resolved,
                     style::AlignSelf::Baseline | style::AlignSelf::LastBaseline
                 );
-            // A baseline needs the actual fragments. Anonymous boxes and
-            // generated inline content do not have a unique element key.
-            let key = child.node.filter(|_| {
-                !baseline
-                    && matches!(child.content, BoxContent::Block)
-                    && matches!(
-                        display_of(child, styles),
-                        style::Display::Flex | style::Display::InlineFlex
-                    )
-            });
-            let constraints = ProbeConstraints {
-                dimensions,
-                positioned: ctx.positioned,
-                query_height: ctx.query_height,
-                quirks_table_basis: ctx.quirks_table_basis,
-                scrollport: ctx.scrollport,
+            // The final pass lays out the real children. Do not clone and
+            // lay out an entire subtree here if neither axis needs its
+            // intrinsic size. Baselines still need actual line fragments.
+            let fixed_main = main_horizontal
+                || explicit_height(child, styles).is_some()
+                || style_of(child, styles).is_some_and(|s| {
+                    (definite_height.is_some() && s.height_pct.is_some())
+                        || (main_avail.is_finite() && s.overflow_scrollport)
+                });
+            let has_explicit_cross = if main_horizontal {
+                explicit_height(child, styles).is_some()
+                    || flex_image_size(child, styles, definite_height).is_some()
+            } else {
+                resolved_width(child, styles, content.width).is_some()
             };
-            let cached = key
-                .and_then(|id| ctx.flex_probes.borrow().get(&id).copied())
-                .filter(|entry| entry.constraints == constraints);
-            let measured = cached.unwrap_or_else(|| {
-                let mut probe = child.clone();
-                probe.dimensions = dimensions;
-                // Baseline probes walk laid-out descendants, even inside another measurement.
-                let probe_ctx = Ctx {
-                    measuring_flex: !baseline,
-                    ..ctx
-                };
-                let height = layout_flex_item_contents(&mut probe, probe_ctx, styles, measurer);
-                if baseline {
-                    let last = resolved == style::AlignSelf::LastBaseline;
-                    item_baseline[mi] = Some(flex_item_baseline(&probe, last, vertical_wm, styles));
-                }
-                let result = FlexProbe {
-                    constraints,
-                    height,
-                    outer_width: probe.dimensions.margin_box().width,
-                };
-                if let Some(id) = key {
-                    ctx.flex_probes.borrow_mut().insert(id, result);
-                }
-                result
-            });
-            let laid = measured.height;
-            // For column flex the main extent is the laid-out height (so the next item clears it).
+            let stretches_to_line = !wrap
+                && cross_container.is_some()
+                && resolved == style::AlignSelf::Stretch
+                && (main_horizontal
+                    || !style_of(child, styles)
+                        .is_some_and(|s| s.margin_auto[1] || s.margin_auto[3]));
+            let measured = (baseline || !fixed_main || !(has_explicit_cross || stretches_to_line))
+                .then(|| {
+                    let mut dimensions = child.dimensions;
+                    let main = (item_main - meta.main_edges).max(0.);
+                    let cross = (meta.cross - meta.cross_edges).max(0.);
+                    // An estimated line height is not a definite percentage basis. Let
+                    // auto-height row items measure their in-flow children before stretch.
+                    let cross = if main_horizontal
+                        && explicit_height(child, styles).is_none()
+                        && matches!(child.content, BoxContent::Block)
+                    {
+                        0.
+                    } else {
+                        cross
+                    };
+                    (dimensions.content.width, dimensions.content.height) = if main_horizontal {
+                        (main, cross)
+                    } else {
+                        (cross, main)
+                    };
+                    // A row item’s estimated line height is not a definite percentage basis.
+                    // Measure auto-height blocks from their contents before stretching them
+                    // to the final line height, when percentage descendants can resolve.
+                    if main_horizontal
+                        && matches!(child.content, BoxContent::Block)
+                        && explicit_height(child, styles).is_none()
+                    {
+                        dimensions.content.height = 0.;
+                    }
+                    // A baseline needs the actual fragments. Anonymous boxes and
+                    // generated inline content do not have a unique element key.
+                    let key = child.node.filter(|_| {
+                        !baseline
+                            && matches!(child.content, BoxContent::Block)
+                            && matches!(
+                                display_of(child, styles),
+                                style::Display::Flex | style::Display::InlineFlex
+                            )
+                    });
+                    let constraints = ProbeConstraints {
+                        dimensions,
+                        positioned: ctx.positioned,
+                        query_height: ctx.query_height,
+                        quirks_table_basis: ctx.quirks_table_basis,
+                        scrollport: ctx.scrollport,
+                    };
+                    let cached = key
+                        .and_then(|id| ctx.flex_probes.borrow().get(&id).copied())
+                        .filter(|entry| entry.constraints == constraints);
+                    cached.unwrap_or_else(|| {
+                        let mut probe = child.clone();
+                        probe.dimensions = dimensions;
+                        // Baseline probes walk laid-out descendants, even inside another measurement.
+                        let probe_ctx = Ctx {
+                            measuring_flex: !baseline,
+                            ..ctx
+                        };
+                        let height =
+                            layout_flex_item_contents(&mut probe, probe_ctx, styles, measurer);
+                        if baseline {
+                            let last = resolved == style::AlignSelf::LastBaseline;
+                            item_baseline[mi] =
+                                Some(flex_item_baseline(&probe, last, vertical_wm, styles));
+                        }
+                        let result = FlexProbe {
+                            constraints,
+                            height,
+                            outer_width: probe.dimensions.margin_box().width,
+                        };
+                        if let Some(id) = key {
+                            ctx.flex_probes.borrow_mut().insert(id, result);
+                        }
+                        result
+                    })
+                });
             extents[mi] = if main_horizontal {
                 item_main
             } else {
-                let has_explicit_main = explicit_height(child, styles).is_some()
-                    || (definite_height.is_some()
-                        && style_of(child, styles).is_some_and(|s| s.height_pct.is_some()));
-                let outer = if has_explicit_main
-                    || (main_avail.is_finite()
-                        && style_of(&boxx.children[meta.idx], styles)
-                            .is_some_and(|cs| cs.overflow_scrollport))
-                {
+                let outer = if fixed_main {
                     item_main
                 } else {
-                    let laid_main = laid + meta.main_edges;
+                    let laid_main = measured.unwrap().height + meta.main_edges;
                     laid_main.max(item_main)
                 };
                 flex_outer_height(child, styles, outer, definite_height, false)
@@ -698,21 +715,15 @@ pub(crate) fn layout_flex_with_height(
 
             // The item's cross-axis margin-box extent: explicit cross size if set, else the
             // greater of the single-line estimate and what the contents actually needed.
-            let has_explicit_cross = if main_horizontal {
-                explicit_height(child, styles).is_some()
-                    || flex_image_size(child, styles, definite_height).is_some()
-            } else {
-                resolved_width(child, styles, content.width).is_some()
-            };
-            let cross_extent = if has_explicit_cross {
+            let cross_extent = if has_explicit_cross || stretches_to_line {
                 meta.cross
             } else if main_horizontal {
-                (laid + meta.cross_edges).max(meta.cross)
+                (measured.unwrap().height + meta.cross_edges).max(meta.cross)
             } else {
                 // Vertical container: cross is the width. The intrinsic estimate (`meta.cross`) misses
                 // inline-block / atomic content (`intrinsic_width` only counts text + block children),
                 // so fall back to the actually laid-out margin-box width.
-                measured.outer_width.max(meta.cross)
+                measured.unwrap().outer_width.max(meta.cross)
             };
             actual_cross[mi] = if main_horizontal {
                 row_cross_size(child, styles, cross_extent, definite_height)

@@ -968,6 +968,7 @@ impl Engine {
         self.layout_cache = computed.map(
             |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
                 bitmaps_ready: false,
+                observer_rects: None,
                 viewport_scroll_hidden,
                 script_scroll_y: 0.,
                 fixed_scroll_y: 0.,
@@ -1270,6 +1271,11 @@ impl Engine {
             .iter()
             .map(|(&id, r)| (id, r.x, r.y, r.width, r.height))
             .collect();
+        // At unit scale the CSSOM already collected precisely the bounds
+        // used by observers. Retain the map instead of walking the tree again.
+        if inv == 1.0 {
+            cache.observer_rects = Some(geometry.bounds);
+        }
         // Decoded intrinsic size of each <img>, for img.naturalWidth/naturalHeight. The decoded
         // bitmap's w/h are stored in CSS px (the same values layout seeds into intrinsic_sizes).
         let naturals: Vec<(usize, f32, f32)> = match &self.state {
@@ -1370,6 +1376,7 @@ impl Engine {
             if (dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON)
                 && translate_scroll_descendants(&mut cache.root, node, dx, dy)
             {
+                cache.observer_rects = None;
                 changed = true;
             }
         }
@@ -1419,7 +1426,11 @@ impl Engine {
                 &cache.styles,
                 y,
             );
-            moved || !cache.fixed_paths.is_empty()
+            let changed = moved || !cache.fixed_paths.is_empty();
+            if changed {
+                cache.observer_rects = None;
+            }
+            changed
         });
         if layout_changed || positioned_changed {
             if layout_changed {

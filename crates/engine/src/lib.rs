@@ -97,6 +97,9 @@ struct LayoutCache {
     // Inline SVG pixels and masks depend on the styled tree and device sizes.
     // A layout can be built for script geometry before its first paint.
     bitmaps_ready: bool,
+    /// Document-space device pixels shared by observer deliveries until
+    /// layout or a scroll translation moves boxes.
+    observer_rects: Option<HashMap<usize, layout::Rect>>,
     /// Last viewport offset sent to the script worker for these document rects, in CSS px.
     script_scroll_y: f32,
     /// Paths to outermost viewport-fixed boxes in the cached tree.

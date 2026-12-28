@@ -1057,6 +1057,18 @@ fn combine_one(parent: &str, child: &str) -> String {
 /// trailing media query (`@import "x" screen;`) — only the URL is returned. `@import` rules inside
 /// any `{ … }` block are ignored (only top level / not inside another at-rule's block).
 pub fn extract_imports(css: &str) -> Vec<String> {
+    // Large dynamic pages repeatedly inspect sheets containing @media or
+    // @font-face but no imports. Avoid tokenizing the whole sheet in that
+    // case. Comments immediately following @ can disappear during stripping.
+    if !css.match_indices('@').any(|(at, _)| {
+        let tail = &css.as_bytes()[at + 1..];
+        tail.starts_with(b"/*")
+            || tail
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"import"))
+    }) {
+        return Vec::new();
+    }
     let stripped = strip_comments(css);
     let chars: Vec<char> = stripped.chars().collect();
     let bytes: &[char] = &chars;
@@ -1832,6 +1844,8 @@ mod tests {
 
     #[test]
     fn extract_imports_manifest_forms() {
+        assert_eq!(extract_imports("@/**/IMPORT 'upper.css';"), ["upper.css"]);
+        assert_eq!(extract_imports("@ImPoRt 'mixed.css';"), ["mixed.css"]);
         let css = r#"
             @import "tokens.css";
             @import 'icons.css';
