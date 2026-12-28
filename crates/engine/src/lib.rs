@@ -71,6 +71,13 @@ struct DecodedImage {
     h: u32,
 }
 
+struct CanvasBackground {
+    node: dom::NodeId,
+    bitmap: DecodedImage,
+    repeat_x: bool,
+    repeat_y: bool,
+}
+
 type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
 
 /// Bound external requests separately from independent inline and embedded decodes.
@@ -287,7 +294,7 @@ pub struct Engine {
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
-    canvas_bg: Option<(dom::NodeId, DecodedImage, bool)>,
+    canvas_bg: Option<CanvasBackground>,
     navigation_css: Option<NavigationCss>,
     videos: media::Videos,
     video_waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -6771,15 +6778,16 @@ mod tests {
     fn propagated_body_tile_is_visible_over_bgcolor_inside_and_outside_the_body() {
         // A red 1x1 PNG tiles across the canvas. The body has an opaque black fallback.
         let mut e = load_rendered(
-            r#"<body bgcolor="black" background="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"><div style="height:60px;width:950px"></div></body>"#,
+            r#"<body bgcolor="black" background="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"><div style="height:11000px;width:950px"></div></body>"#,
             "browser_body_background_tile.html",
             80,
             80,
         );
         assert_eq!(px_at(&e, 1, 1), (255, 0, 0));
         e.scroll_horizontal(751.);
+        e.scroll_by(10500.);
         e.render();
-        assert_eq!(e.scroll_x, 751.);
+        assert_eq!((e.scroll_x, e.scroll_y), (751., 10500.));
         assert_eq!(px_at(&e, 40, 40), (255, 0, 0));
     }
 

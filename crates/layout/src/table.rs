@@ -342,9 +342,12 @@ pub(crate) fn cell_min_content_width(
     // Measure it as a unit, including headings nested inside a cell.
     let nowrap_width = |b: &LayoutBox, cell: bool| {
         if b.style.white_space == style::WhiteSpace::Nowrap
-            && b.children
-                .iter()
-                .all(|c| matches!(c.content, BoxContent::Inline | BoxContent::Text(_)))
+            && b.children.iter().all(|c| {
+                matches!(
+                    c.content,
+                    BoxContent::Inline | BoxContent::Text(_) | BoxContent::LineBreak
+                )
+            })
             && explicit_width(b, styles).is_none()
         {
             let width = intrinsic_width(b, styles, measurer);
