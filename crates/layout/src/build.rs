@@ -1170,33 +1170,45 @@ pub(crate) fn build_box(
             };
             // Build children FIRST (the deep recursion happens here) so this element's large
             // `LayoutBox` is not alive on the stack during descent — keeps the recursive frame small.
-            let children = grow_stack(|| build_children(doc, id, bx_ctx));
-            // Floats do not split an inline into blocks. A plain inline containing
-            // only floats has no line fragments of its own, so let its children
-            // participate in the surrounding block's single float context.
+            let mut children = grow_stack(|| build_children(doc, id, bx_ctx));
+            // Lift leading floats through plain inline wrappers so the surrounding
+            // block can wrap text alongside them, including linked images.
             if cs.display == style::Display::Inline
                 && !is_block
                 && cs.position == style::Position::Static
                 && cs.float == style::Float::None
                 && !children.is_empty()
-                && children.iter().all(|child| {
-                    matches!(
-                        child.content,
-                        BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
-                    ) && float_of(child, styles) != style::Float::None
-                })
                 && cs.padding == style::Edges::default()
                 && cs.margin == style::Edges::default()
                 && cs.border == style::Edges::default()
                 && cs.opacity == 1.
                 && cs.transform.is_none()
-                && node
-                    .parent
-                    .and_then(|p| styles.get(&p))
-                    .is_some_and(|s| s.display == style::Display::Block)
+                && node.parent.and_then(|p| styles.get(&p)).is_some_and(|s| {
+                    matches!(s.display, style::Display::Block | style::Display::Inline)
+                })
             {
-                out.extend(children);
-                return;
+                let count = children
+                    .iter()
+                    .take_while(|child| {
+                        matches!(
+                            child.content,
+                            BoxContent::Block | BoxContent::Image(_) | BoxContent::Widget(_)
+                        ) && float_of(child, styles) != style::Float::None
+                    })
+                    .count();
+                if count == children.len() {
+                    out.extend(children);
+                    return;
+                }
+                // Undo the anonymous wrapper created by mixing floats and inline text.
+                if count != 0
+                    && count + 1 == children.len()
+                    && matches!(children[count].content, BoxContent::Anonymous)
+                {
+                    let run = children.pop().unwrap();
+                    out.extend(children);
+                    children = run.children;
+                }
             }
             // Keep the block container fallback for positioned wrappers and
             // independent formatting contexts that cannot be lifted into their parent.

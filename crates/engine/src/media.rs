@@ -447,7 +447,12 @@ fn rgb(frame: Frame, full: bool, hd: bool) -> Option<DecodedImage> {
             last.copy_from_slice(&pixel(luma, chroma(pairs.len())));
         }
     }
-    Some(DecodedImage { rgba, w, h })
+    Some(DecodedImage {
+        animation: None,
+        rgba,
+        w,
+        h,
+    })
 }
 
 /// A decoded frame shared with the native window without copying page pixels.

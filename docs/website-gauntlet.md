@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 10 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 990 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 11 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 989 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -38,6 +38,8 @@ Entries 1–8 were timed on 2026-12-28 at [f397fb1e](https://github.com/lucid-so
 Untitled reused cached Hacker News HTML and Chromium fetched the document again. On Craigslist, Untitled spent about 86 ms on the document request alone. These results include cache policy and live network variability. On Slashdot, navigation text can appear before stories, web fonts and images.
 
 Earlier diagnostics with the preview browser are separate from the standalone timings. Fresh requests can reverse the result. On entry 3, Untitled’s first request took 241 ms of a 249 ms load. The server advertised a five-second keep-alive timeout. With the connection open, five more distinct document URLs loaded in a median 83.8 ms in Untitled and 95.3 ms in Chromium. Chromium used HTTP/3. These diagnostics are separate from the cached results below.
+
+On Space Jam, reusing static responses with their original headers cut repeat-visit median first render from 236.3 to 1.8 ms and load from 548.6 to 166.5 ms. Chromium finished loading sooner. Across three separate empty-cache pairs, the medians were 550.1 / 184.0 ms for first render and 1026.2 / 411.6 ms for load. Untitled started a new process each time. Chromium cleared its cache and cookies in the running process and could reuse connections.
 
 ## Tiers
 
@@ -73,7 +75,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 8 | [slashdot.org](https://slashdot.org) | ✅ 100% passing | 🟢 2807.4 / 6141.4 | 🟢 191.9 / 232 | [f397fb1e](https://github.com/lucid-softworks/browser/commit/f397fb1e020fdbb8bfc40d69b8edb846050809bd) · Verified the homepage against standalone Chromium. Earlier interaction checks at [7b4c0ca3](https://github.com/lucid-softworks/browser/commit/7b4c0ca347357e5b74b0932509d6751f134432d8) covered All, Back, a story with comments and a search for “linux”. Standalone Chromium encountered verification pages on those subpages during the repeat check. Untitled won 6 of 10 homepage loads and 7 of 10 first renders. |
 | 9 | [drudgereport.com](https://drudgereport.com) | ✅ 100% passing | 🟢 351.8 / 401.3 | 🟢 12.9 / 120 | [6f06e1c1](https://github.com/lucid-softworks/browser/commit/6f06e1c155e8b40a04c7a7d641ee58848f48b5f0) · Compared the consent dialog, headlines, photos and three equal columns with standalone Chromium 146. Declined consent, opened the earthquake and weather pages in separate tabs and searched the archives for “weather”. Untitled won all five paired revisits on both metrics. The consent prompt appears after the measured load. |
 | 10 | [berkshirehathaway.com](https://berkshirehathaway.com) | ✅ 100% passing | 🟠 68.0 / 47.1 | 🟢 3.2 / 28.0 | [bec805a6](https://github.com/lucid-softworks/browser/commit/bec805a6e5032aa23e6683f71a4b8fe23993bec9) · Verified the two-line News Releases link ([#1038](https://github.com/lucid-softworks/browser/issues/1038)), the 2025 archive, Back, Annual & Interim Reports and the first-quarter 2026 report index against standalone Chromium 146. Untitled won all five first renders and lost all five loads. Cached resource requests took under 1 ms each. |
-| 11 | [spacejam.com/1996](https://spacejam.com/1996) | 🟡 Partial |  |  | Press Box opened. **Sweep** · Links 16 / 15. |
+| 11 | [spacejam.com/1996](https://spacejam.com/1996) | ✅ 100% passing | 🟠 166.5 / 31.8 | 🟢 1.8 / 24.0 | [74d996d5](https://github.com/lucid-softworks/browser/commit/74d996d516d078f29581bfae67cc06d11362f623) · Both browsers showed 15 links without the expired notice ([#1506](https://github.com/lucid-softworks/browser/issues/1506)). Opened all ten internal sections, checked the three Jam Central frames, clicked Production Notes on the image map and returned via Back and the corner logo. Untitled won 5/5 first renders and 0/5 loads. |
 | 12 | [lingeries.com](https://lingeries.com) | 🟡 Partial |  |  | The initial request failed. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
 | 13 | [lingscars.com](https://lingscars.com) | 🟡 Partial |  |  | A car listing opened. **Sweep** · Links 150 / 150. |
 | 14 | [arngren.net](https://arngren.net) | 🟡 Partial |  |  | A product page opened. **Sweep** · Both reached the same URL via “Akvarium”. Back restored the original URL in Browser. |

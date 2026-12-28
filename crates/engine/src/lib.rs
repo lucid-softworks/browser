@@ -9,6 +9,7 @@ mod canvas;
 mod error_page;
 mod font;
 mod frames;
+mod gif;
 mod media;
 pub use media::audio::{AudioOutput, OpenAudio};
 pub use media::{PictureInPictureFrame, VideoLayer};
@@ -52,6 +53,7 @@ const PARTIAL_PAINT_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// A decoded raster image ready to blit: straight-alpha RGBA8 pixels plus dimensions.
 #[derive(Clone)]
 struct DecodedImage {
+    animation: Option<gif::Playback>,
     rgba: Vec<u8>,
     w: u32,
     h: u32,

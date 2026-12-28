@@ -51,6 +51,26 @@ pub(crate) fn frame_for_input(
     })
 }
 
+/// A same-origin legacy frame can target its containing frameset. Keep
+/// ordinary iframe and sandboxed navigations isolated from the top host.
+pub(crate) fn follow_frameset_link(ctx: &mut Ctx, url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    let global = ctx.object_addr(&ctx.global_this());
+    let target = with_frames(ctx, |registry, ctx| {
+        registry
+            .borrow()
+            .iter()
+            .find(|f| f.alive && ctx.object_addr(&f.context.global) == global)
+            .and_then(|f| f.frameset_host.clone())
+    });
+    let Some(target) = target else { return false };
+    let _host = target.enter();
+    crate::set_pending_navigation(url.to_owned(), false);
+    true
+}
+
 /// Frame selection is relative to the active WebDriver browsing context.
 pub enum WebDriverFrame {
     Index(u16),
@@ -256,6 +276,7 @@ struct FrameRealm {
     context: Realm,
     parent: Realm,
     same_origin_parent: bool,
+    frameset_host: Option<crate::HostContext>,
     fetch_rx: Receiver<FetchCompletion>,
     ws_evt_rx: Receiver<WsEvent>,
     alive: bool,
@@ -578,10 +599,12 @@ fn build_browsing_context(
     // (e.g. cookieStore) must then throw SecurityError. Read the element's `sandbox` attribute from
     // the parent document. (Auxiliary windows have synthetic node ids and are never sandboxed here.)
     let mut frame_name = String::new();
+    let mut legacy_frame = false;
     let opaque_origin = !is_aux && {
         let doc = page_state.doc.borrow();
         match &doc.get(dom::NodeId(node_id as usize)).data {
             dom::NodeData::Element(e) => {
+                legacy_frame = e.tag == "frame" && !e.attrs.contains_key("sandbox");
                 frame_name = e.attrs.get("name").cloned().unwrap_or_default();
                 e.attrs
                     .get("sandbox")
@@ -832,6 +855,7 @@ fn build_browsing_context(
             context: ctx_global,
             parent,
             same_origin_parent,
+            frameset_host: (legacy_frame && same_origin_parent).then(crate::HostContext::current),
             fetch_rx,
             ws_evt_rx,
             alive: true,

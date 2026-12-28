@@ -197,6 +197,7 @@ mod tests {
 
     fn picture(colors: &[[u8; 4]]) -> Arc<DecodedImage> {
         Arc::new(DecodedImage {
+            animation: None,
             rgba: colors.concat(),
             w: colors.len() as u32,
             h: 1,

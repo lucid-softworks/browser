@@ -226,8 +226,8 @@ fn adjust_svg_attr_name(lower: &str) -> Option<&'static str> {
 
 /// Elements that never have children and need no end tag.
 const VOID_ELEMENTS: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
-    "track", "wbr",
+    "area", "base", "br", "col", "embed", "frame", "hr", "img", "input", "link", "meta", "param",
+    "source", "track", "wbr",
 ];
 
 /// Elements whose content is raw text (not parsed as HTML): markup inside is literal
@@ -1062,6 +1062,19 @@ impl<'a> Parser<'a> {
                 // An explicit <head>: ensure it (creating html first), make it current.
                 let head = self.ensure_head();
                 self.merge_attrs(head, attrs);
+                return;
+            }
+            // A top-level frameset occupies the document's body slot. Nested
+            // framesets go through the ordinary element insertion path.
+            "frameset"
+                if self.body.is_none()
+                    && !self.open.iter().any(|&id| self.tag_of(id) == "template") =>
+            {
+                let body = self.ensure_body();
+                if let NodeData::Element(el) = &mut self.doc.get_mut(body).data {
+                    el.tag = tag;
+                    el.attrs = attrs;
+                }
                 return;
             }
             "body" => {

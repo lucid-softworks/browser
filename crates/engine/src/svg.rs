@@ -528,6 +528,7 @@ pub(crate) fn rasterize_with_ids(
         }
         _ => {
             return DecodedImage {
+                animation: None,
                 rgba: surf.px,
                 w: out_w,
                 h: out_h,
@@ -555,6 +556,7 @@ pub(crate) fn rasterize_with_ids(
     render_children(doc, svg_id, base, &root_state, &mut surf, &mut context, 0);
 
     DecodedImage {
+        animation: None,
         rgba: surf.px,
         w: out_w,
         h: out_h,

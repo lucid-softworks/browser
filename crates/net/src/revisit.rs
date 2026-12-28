@@ -1,0 +1,155 @@
+//! Short-lived, metadata-preserving cache for static GET responses that
+//! cannot be served by the body-only disk cache.
+use super::{now_secs, parse_cookie_date, ResponseMeta};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+struct Entry {
+    path: PathBuf,
+    url: String,
+    expires: Instant,
+    meta: ResponseMeta,
+    bytes: Arc<[u8]>,
+}
+static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+pub(super) const MAX_BYTES: usize = 512 * 1024;
+
+pub(super) fn clear() {
+    if let Ok(mut entries) = ENTRIES.lock() {
+        entries.clear();
+    }
+}
+
+pub(super) fn lookup(path: &Path, url: &str) -> Option<(ResponseMeta, Arc<[u8]>)> {
+    let entries = ENTRIES.lock().ok()?;
+    let entry = entries
+        .iter()
+        .rev()
+        .find(|e| e.path == path && e.url == url && e.expires > Instant::now())?;
+    let hit = (entry.meta.clone(), entry.bytes.clone());
+    drop(entries);
+    if !super::collect_cookies(url, true, true).is_empty()
+        || (hit.0.final_url != url
+            && !super::collect_cookies(&hit.0.final_url, true, true).is_empty())
+    {
+        return None;
+    }
+    Some(hit)
+}
+
+pub(super) fn store(path: &Path, url: &str, expires: Instant, meta: &ResponseMeta, bytes: Vec<u8>) {
+    if let Ok(mut entries) = ENTRIES.lock() {
+        let now = Instant::now();
+        entries.retain(|e| e.expires > now && (e.path != path || e.url != url));
+        if entries.len() >= 64 {
+            entries.pop_front();
+        }
+        entries.push_back(Entry {
+            path: path.to_owned(),
+            url: url.to_owned(),
+            expires,
+            meta: meta.clone(),
+            bytes: bytes.into(),
+        });
+    }
+}
+
+// Respect explicit policies by leaving them to the existing network path.
+// Only reuse files unchanged for at least a day, for at most a minute. A permanent slash redirect is also
+// eligible for at most a minute, never longer than the final response.
+pub(super) fn expiry(resp: &ureq::Response) -> Option<Instant> {
+    if [
+        "Set-Cookie",
+        "Cache-Control",
+        "Expires",
+        "Pragma",
+        "Content-Range",
+        "Clear-Site-Data",
+        "WWW-Authenticate",
+    ]
+    .iter()
+    .any(|h| resp.has(h))
+        || resp
+            .all("Vary")
+            .iter()
+            .any(|v| !v.trim().eq_ignore_ascii_case("accept-encoding"))
+    {
+        return None;
+    }
+    let date = parse_cookie_date(resp.header("Date")?)?;
+    let age = now_secs()
+        .saturating_sub(date)
+        .max(resp.header("Age").unwrap_or("0").parse().ok()?);
+    let ttl = match resp.status() {
+        301 | 308 => 60,
+        200 if date.saturating_sub(parse_cookie_date(resp.header("Last-Modified")?)?) >= 86400 => {
+            60
+        }
+        _ => return None,
+    };
+    (ttl > age).then(|| Instant::now() + Duration::from_secs(ttl - age))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn heuristic_freshness_respects_policy_and_age() {
+        let eligible = |extra: &str| {
+            let response: ureq::Response = format!(
+                "HTTP/1.1 200 OK\r\nDate: Wed, 22 May 2097 15:24:50 GMT\r\n\
+                 Last-Modified: Wed, 22 May 2024 15:24:50 GMT\r\n{extra}\r\n\r\n"
+            )
+            .parse()
+            .unwrap();
+            expiry(&response).is_some()
+        };
+        assert!(eligible("Vary:Accept-Encoding"));
+        for header in [
+            "Cache-Control:no-store",
+            "Cache-Control:no-cache",
+            "Set-Cookie:a=b",
+            "Vary:Cookie",
+            "Age:60",
+            "Expires:0",
+        ] {
+            assert!(!eligible(header), "{header}");
+        }
+    }
+
+    #[test]
+    fn replay_keeps_policy_and_redirect_destination_and_checks_expiry() {
+        let path = Path::new("cache-test/replay");
+        let url = "https://static.invalid/archive";
+        let meta = ResponseMeta {
+            status: 200,
+            status_text: "OK".into(),
+            content_type: "text/html".into(),
+            final_url: format!("{url}/"),
+            headers: vec![("referrer-policy".into(), "no-referrer".into())],
+            cross_origin_isolated: true,
+            verified_ipfs: false,
+        };
+        let now = Instant::now();
+        store(path, url, now + Duration::from_secs(60), &meta, vec![42]);
+        let (hit, bytes) = lookup(path, url).unwrap();
+        crate::set_cookie(url, "script=one; Path=/");
+        assert!(lookup(path, url).is_some());
+        crate::set_cookie_from_http(url, "session=changed; Path=/");
+        assert!(lookup(path, url).is_none());
+        crate::set_cookie_from_http(url, "session=; Path=/; Max-Age=0");
+        crate::set_cookie(url, "script=; Path=/; Max-Age=0");
+        assert_eq!(hit.headers, meta.headers);
+        assert_eq!(hit.final_url, meta.final_url);
+        assert!(hit.cross_origin_isolated);
+        assert_eq!(&*bytes, &[42]);
+        assert!(lookup(path, "https://other.invalid/archive").is_none());
+        assert!(lookup(Path::new("other-profile"), url).is_none());
+        store(path, url, now, &meta, vec![42]);
+        assert!(lookup(path, url).is_none());
+    }
+}

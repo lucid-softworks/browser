@@ -4169,6 +4169,16 @@ mod tests {
     }
 
     #[test]
+    fn aligned_images_float_unless_author_css_overrides_the_hint() {
+        let html = "<img align=' RIGHT '>";
+        assert_eq!(cs_of(html, "", |e| e.tag == "img").float, Float::Right);
+        assert_eq!(
+            cs_of(html, "img { float: none }", |e| e.tag == "img").float,
+            Float::None
+        );
+    }
+
+    #[test]
     fn block_align_is_an_inherited_hint_that_yields_to_author_css() {
         let html = "<div align=right><p align=' CENTER '><span>Title</span></p><h2 align=left>Subtitle</h2><p align=invalid>Other</p></div>";
         assert_eq!(

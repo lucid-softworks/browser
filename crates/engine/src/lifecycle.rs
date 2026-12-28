@@ -32,7 +32,7 @@ fn viewport_scroll_hidden(
 }
 
 impl LayoutCache {
-    fn clamp_scroll_y(&self, y: f32) -> f32 {
+    pub(crate) fn clamp_scroll_y(&self, y: f32) -> f32 {
         y.min((self.content_h - self.dh as f32).max(0.))
     }
 }

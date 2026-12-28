@@ -298,7 +298,7 @@ pub(crate) fn pending_scroll() -> Option<f32> {
 pub fn take_pending_scroll() -> Option<f32> {
     with_data(|d| d.scroll.take())
 }
-pub(crate) fn set_pending_scroll(y: f32) {
+pub fn set_pending_scroll(y: f32) {
     with_data(|d| d.scroll = Some(y));
 }
 /// Limit new tabs to the link under a host-dispatched pointer click.
