@@ -1428,6 +1428,27 @@ mod tests {
     }
 
     #[test]
+    fn relative_float_keeps_its_offset_without_moving_the_next_slot() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let slides = ["", "position:relative;left:-100px;top:5px", ""].map(|extra| {
+            let slide = doc.append_element(parent, "div");
+            set_attr(
+                &mut doc,
+                slide,
+                "style",
+                &format!("float:left;width:100px;height:40px;{extra}"),
+            );
+            slide
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let [a, b, c] = slides.map(|slide| rect_of(&tree, slide));
+        assert_eq!((b.x, b.y), (a.x, a.y + 5.));
+        assert_eq!(c.x, a.x + 200.);
+    }
+
+    #[test]
     fn fractional_float_widths_fill_the_row_without_spurious_wrapping() {
         // The sum rounds to 100.1 in f32, but subtracting 80 again can
         // leave slightly less than 20.1 for the last item.
@@ -4003,6 +4024,25 @@ mod tests {
     }
 
     #[test]
+    fn single_auto_height_column_packs_floated_links() {
+        let mut doc = dom::Document::new();
+        let list = doc.append_element(doc.root(), "ul");
+        set_attr(&mut doc, list, "style", "column-count:1;width:240px");
+        let items = ["one", "two", "three"].map(|text| {
+            let item = doc.append_element(list, "li");
+            set_attr(&mut doc, item, "style", "float:left;list-style:none");
+            doc.append_child(item, dom::NodeData::Text(text.into()));
+            item
+        });
+        let styles = style::cascade(&doc, &[]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
+        let [a, b, c] = items.map(|item| rect_of(&tree, item));
+        assert_eq!((b.y, c.y), (a.y, a.y));
+        assert!(a.x < b.x && b.x < c.x);
+        assert!(rect_of(&tree, list).height >= a.height);
+    }
+
+    #[test]
     fn multicol_places_children_in_side_by_side_columns() {
         // A `column-count: 2` box with two children separated by a column break lays them out side by
         // side (distinct x, same top), and its height is the tallest column (50), not the stacked sum.
@@ -5894,6 +5934,25 @@ mod tests {
     }
 
     #[test]
+    fn inline_image_resolves_both_percentages_before_object_fit() {
+        let mut doc = dom::Document::new();
+        let parent = doc.append_element(doc.root(), "div");
+        let img = doc.append_element(parent, "img");
+        set_attr(&mut doc, parent, "style", "width:300px;height:200px");
+        set_attr(
+            &mut doc,
+            img,
+            "style",
+            "width:100%;height:100%;object-fit:contain",
+        );
+        let styles = style::cascade(&doc, &[]);
+        let images = HashMap::from([(img, (100., 400.))]);
+        let tree = layout_document(&doc, &styles, 800., 600., &Stub, &images, None);
+        let rect = rect_of(&tree, img);
+        assert_eq!((rect.width, rect.height), (300., 200.));
+    }
+
+    #[test]
     fn inline_image_percentages_use_the_line_container_before_wrapping() {
         let mut doc = dom::Document::new();
         let parent = doc.append_element(doc.root(), "div");
@@ -7222,16 +7281,30 @@ mod tests {
         let table = doc.append_element(body, "table");
         let group = doc.append_element(table, "tbody");
         let mut styles = HashMap::new();
-        styles.insert(body, block_style(true));
-        styles.insert(table, disp(style::Display::Flex));
-        styles.insert(group, disp(style::Display::TableRowGroup));
+        set_attr(
+            &mut doc,
+            table,
+            "style",
+            "display:flex;border-collapse:collapse",
+        );
         let a = build_row(&mut doc, &mut styles, group, "td", &["Wednesday", "1"]);
         let b = build_row(&mut doc, &mut styles, group, "td", &["2", "Thursday"]);
+        for &cell in a.iter().chain(&b) {
+            set_attr(
+                &mut doc,
+                cell,
+                "style",
+                "width:100px;padding:0;border:1px solid",
+            );
+        }
+        let styles = style::cascade(&doc, &[]);
+        assert_eq!(styles[&group].display, style::Display::Block);
         let tree = layout_document(&doc, &styles, 800., 600., &Stub, &HashMap::new(), None);
         let first = rect_of(&tree, a[0]);
         let second = rect_of(&tree, a[1]);
         assert_eq!(first.y, second.y);
         assert!(second.x >= first.x + first.width);
+        assert_eq!(second.x - first.x, 101.);
         assert_eq!(rect_of(&tree, b[1]).x, second.x);
         assert!(rect_of(&tree, b[0]).y > first.y);
         assert!(rect_of(&tree, group).width >= first.width + second.width);

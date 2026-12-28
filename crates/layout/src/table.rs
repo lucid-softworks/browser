@@ -501,6 +501,30 @@ fn column_widths(
     (col_min, col_pref)
 }
 
+/// Flex item blockification changes a row group's computed display to
+/// block. Its rows still share one anonymous table. Only use the whole
+/// item as the wrapper when there is no other in-flow content.
+pub(crate) fn wraps_rows(
+    item: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> bool {
+    match display_of(item, styles) {
+        style::Display::TableRowGroup
+        | style::Display::TableHeaderGroup
+        | style::Display::TableFooterGroup => true,
+        style::Display::Block => {
+            let mut rows = item
+                .children
+                .iter()
+                .filter(|child| !is_out_of_flow(child, styles))
+                .peekable();
+            rows.peek().is_some()
+                && rows.all(|child| display_of(child, styles) == style::Display::TableRow)
+        }
+        _ => false,
+    }
+}
+
 /// Row groups used as independent items need the same column and span
 /// accounting as the final table layout. Preserve the original tree for it.
 pub(crate) fn row_group_width(

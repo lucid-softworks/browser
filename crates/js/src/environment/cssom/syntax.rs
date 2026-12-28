@@ -168,6 +168,7 @@ pub(super) fn property(s: &str) -> String {
                 | "flex-wrap"
                 | "justify-content"
                 | "order"
+                | "transform"
         ) {
             return short.to_owned();
         }

@@ -1229,6 +1229,15 @@ pub(crate) fn build_box(
             bx.dimensions.margin = edges_of(cs.margin);
             bx.dimensions.padding = edges_of(cs.padding);
             bx.dimensions.border = edges_of(cs.border);
+            if bx.style.is_table_cell && cs.border_collapse == style::BorderCollapse::Collapse {
+                // Each cell contributes half the shared grid line to its
+                // track. Count it once in both intrinsic and final sizes.
+                let b = &mut bx.dimensions.border;
+                b.left *= 0.5;
+                b.right *= 0.5;
+                b.top *= 0.5;
+                b.bottom *= 0.5;
+            }
             apply_ch_lengths(&mut bx, cs, bx_ctx.measurer);
             if block_in_inline
                 && cs.writing_mode == style::WritingMode::HorizontalTb

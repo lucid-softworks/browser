@@ -1619,12 +1619,7 @@ fn layout_item_contents_with_height(
         style::Display::Grid | style::Display::InlineGrid => {
             layout_grid(boxx, child_ctx, styles, measurer)
         }
-        // A blockified row group still needs a table formatting context for
-        // its child rows. Use the item as the wrapper for their shared grid.
-        style::Display::Table
-        | style::Display::TableRowGroup
-        | style::Display::TableHeaderGroup
-        | style::Display::TableFooterGroup => {
+        _ if display == style::Display::Table || crate::table::wraps_rows(boxx, styles) => {
             crate::table::layout_table(boxx, child_ctx, styles, measurer, None)
         }
         _ if style_of(boxx, styles)

@@ -1165,6 +1165,16 @@ pub(crate) fn parse_transform(val: &str, font_size: f32) -> Option<([f32; 6], [f
     let mut any = false;
     for (name, args) in transform_functions(v) {
         let parts = split_top_commas(&args);
+        // A zero depth leaves translate3d entirely in our affine plane.
+        let name = if name == "translate3d"
+            && parts.len() == 3
+            && !parts[2].trim().ends_with('%')
+            && transform_arg(&parts[2], font_size) == Some(0.)
+        {
+            "translate"
+        } else {
+            name.as_str()
+        };
         // As with the px translation in mat_mul, the functions to the left
         // determine the direction and scale of each new translation.
         let fraction = |index: usize| {
@@ -1174,12 +1184,12 @@ pub(crate) fn parse_transform(val: &str, font_size: f32) -> Option<([f32; 6], [f
                 .unwrap_or(0.)
                 / 100.
         };
-        if matches!(name.as_str(), "translate" | "translatex") {
+        if matches!(name, "translate" | "translatex") {
             let x = fraction(0);
             percent[0] += m[0] * x;
             percent[1] += m[1] * x;
         }
-        if matches!(name.as_str(), "translate" | "translatey") {
+        if matches!(name, "translate" | "translatey") {
             let y = fraction(usize::from(name == "translate"));
             percent[2] += m[2] * y;
             percent[3] += m[3] * y;
@@ -1188,7 +1198,7 @@ pub(crate) fn parse_transform(val: &str, font_size: f32) -> Option<([f32; 6], [f
             .iter()
             .filter_map(|a| transform_arg(a, font_size))
             .collect();
-        let t = match name.as_str() {
+        let t = match name {
             "translate" => {
                 let x = nums.first().copied().unwrap_or(0.0);
                 let y = nums.get(1).copied().unwrap_or(0.0);
