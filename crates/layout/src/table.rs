@@ -75,19 +75,25 @@ pub(crate) fn table_span(cell: &LayoutBox, name: &str) -> usize {
     })
 }
 
+#[derive(Default)]
+struct TableRow {
+    cells: Vec<LayoutBox>,
+    min_height: f32,
+}
+
 /// Gather the table's structure: descend through row-group wrappers (`thead`/`tbody`/`tfoot`,
 /// recognized by `display`) and direct `<tr>` rows, in the spec's visual order (header groups
 /// first, then body groups + direct rows in document order, then footer groups). Each returned
-/// element is a list of cell `LayoutBox`es (the `display: table-cell` children of one `<tr>`).
+/// row retains its minimum height even when it has no cells.
 /// Caption boxes are pulled out separately by the caller.
-pub(crate) fn collect_table_rows(
+fn collect_table_rows(
     table: &mut LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
-) -> Vec<Vec<LayoutBox>> {
+) -> Vec<TableRow> {
     // Split the table's direct children into header groups / body content / footer groups.
-    let mut headers: Vec<Vec<LayoutBox>> = Vec::new();
-    let mut bodies: Vec<Vec<LayoutBox>> = Vec::new();
-    let mut footers: Vec<Vec<LayoutBox>> = Vec::new();
+    let mut headers: Vec<TableRow> = Vec::new();
+    let mut bodies: Vec<TableRow> = Vec::new();
+    let mut footers: Vec<TableRow> = Vec::new();
 
     // Drain the table's children so we can move cells out by value.
     let children = std::mem::take(&mut table.children);
@@ -126,7 +132,10 @@ pub(crate) fn collect_table_rows(
         }
         flush_cell(&mut row, &mut loose);
         if !row.is_empty() {
-            bodies.push(std::mem::take(&mut row));
+            bodies.push(TableRow {
+                cells: std::mem::take(&mut row),
+                ..Default::default()
+            });
         }
         match d {
             style::Display::TableRow => {
@@ -146,7 +155,10 @@ pub(crate) fn collect_table_rows(
     }
     flush_cell(&mut row, &mut loose);
     if !row.is_empty() {
-        bodies.push(row);
+        bodies.push(TableRow {
+            cells: row,
+            ..Default::default()
+        });
     }
     let mut rows = headers;
     rows.append(&mut bodies);
@@ -216,10 +228,10 @@ pub(crate) fn col_span_attr(col: &LayoutBox) -> usize {
 }
 
 /// Append the `<tr>` rows found inside a row-group box (`thead`/`tbody`/`tfoot`) to `out`.
-pub(crate) fn collect_group_rows(
+fn collect_group_rows(
     group: LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
-    out: &mut Vec<Vec<LayoutBox>>,
+    out: &mut Vec<TableRow>,
 ) {
     for row in group.children {
         if style_of(&row, styles).map(|cs| cs.display) == Some(style::Display::TableRow) {
@@ -229,14 +241,14 @@ pub(crate) fn collect_group_rows(
 }
 
 /// Extract the cell boxes (`display: table-cell`) that are children of one `<tr>` box.
-pub(crate) fn extract_cells(
-    row: LayoutBox,
-    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
-) -> Vec<LayoutBox> {
-    row.children
+fn extract_cells(row: LayoutBox, styles: &HashMap<dom::NodeId, style::ComputedStyle>) -> TableRow {
+    let min_height = explicit_height(&row, styles).unwrap_or_default().max(0.0);
+    let cells = row
+        .children
         .into_iter()
         .filter(|c| style_of(c, styles).map(|cs| cs.display) == Some(style::Display::TableCell))
-        .collect()
+        .collect();
+    TableRow { cells, min_height }
 }
 
 /// A percentage-sized nested table still needs room for each unbreakable
@@ -404,7 +416,7 @@ fn caption_subtree_width(
         })
 }
 
-fn position_cells(row_cells: Vec<Vec<LayoutBox>>) -> (Vec<TableCell>, usize) {
+fn position_cells(row_cells: Vec<TableRow>) -> (Vec<TableCell>, usize) {
     // --- 2. Assign cells to grid positions honoring colspan/rowspan via an occupancy grid. ---
     let mut cells: Vec<TableCell> = Vec::new();
     // occupied[(row, col)] -> covered by a spanning cell.
@@ -412,7 +424,7 @@ fn position_cells(row_cells: Vec<Vec<LayoutBox>>) -> (Vec<TableCell>, usize) {
     let mut col_count = 0usize;
     for (r, cells_in_row) in row_cells.into_iter().enumerate() {
         let mut c = 0usize;
-        for cell in cells_in_row {
+        for cell in cells_in_row.cells {
             // Skip columns already covered by a rowspan from an earlier row.
             while occupied.contains(&(r, c)) {
                 c += 1;
@@ -611,13 +623,25 @@ pub(crate) fn layout_table(
     let col_attr_widths = collect_col_widths(boxx, styles);
     let row_cells = collect_table_rows(boxx, styles);
 
+    let mut row_h: Vec<_> = row_cells.iter().map(|row| row.min_height).collect();
     let (mut cells, col_count) = position_cells(row_cells);
-    let num_rows = cells.iter().map(|c| c.row + c.rowspan).max().unwrap_or(0);
+    let num_rows = cells
+        .iter()
+        .map(|c| c.row + c.rowspan)
+        .max()
+        .unwrap_or(0)
+        .max(row_h.len());
     if col_count == 0 || cells.is_empty() {
-        // Empty table: lay out any captions and report their height.
+        // Rows without cells can still reserve space below the captions.
         let h = layout_table_captions(&mut captions, content, ctx, styles, measurer);
         boxx.children = captions;
-        return h;
+        return h
+            + row_h.iter().sum::<f32>()
+            + if num_rows > 0 {
+                spacing * (num_rows + 1) as f32
+            } else {
+                0.0
+            };
     }
 
     let (col_min, mut col_pref) = column_widths(&cells, col_count, styles, measurer);
@@ -654,12 +678,16 @@ pub(crate) fn layout_table(
     // When every column has a percentage, distribute the available width
     // in that ratio, including any leftover space. Keep intrinsic sizing
     // for mixed columns or when a minimum makes that split infeasible.
+    let mut fixed: Vec<_> = (0..col_count)
+        .map(|c| col_attr_widths.get(c).is_some_and(Option::is_some))
+        .collect();
     let mut percentages = vec![0.0f32; col_count];
     for cell in &cells {
         if cell.colspan != 1 {
             continue;
         }
         if let Some(s) = style_of(&cell.boxx, styles) {
+            fixed[cell.col] |= s.width.is_some() || s.width_pct.is_some();
             if s.width_pct_offset == 0.0 {
                 percentages[cell.col] = percentages[cell.col].max(s.width_pct.unwrap_or_default());
             }
@@ -675,13 +703,19 @@ pub(crate) fn layout_table(
             *width = target * (pct / total);
         }
     } else if target > sum_pref && sum_pref > 0.0 {
-        // Grow columns proportionally to fill the target width.
+        // Give surplus space to auto columns before growing constrained columns.
+        let auto_pref: f32 = (0..col_count)
+            .filter(|&c| !fixed[c])
+            .map(|c| col_pref[c])
+            .sum();
         let extra = target - sum_pref;
         for c in 0..col_count {
-            let share = if sum_pref > 0.0 {
+            let share = if auto_pref == 0.0 {
                 col_pref[c] / sum_pref
+            } else if fixed[c] {
+                0.0
             } else {
-                1.0 / col_count as f32
+                col_pref[c] / auto_pref
             };
             col_w[c] = col_pref[c] + extra * share;
         }
@@ -771,7 +805,7 @@ pub(crate) fn layout_table(
     }
 
     // --- Row heights = max cell (border-box) height; rowspan distributes to the last covered row. ---
-    let mut row_h = vec![0.0f32; num_rows];
+    row_h.resize(num_rows, 0.0);
     for (i, cell) in cells.iter().enumerate() {
         let b = cell.boxx.dimensions.border;
         let p = cell.boxx.dimensions.padding;

@@ -1095,18 +1095,20 @@ pub(crate) fn collect_inline_items(
                     }
                     continue;
                 }
-                // The wrapper disappears during flattening. Attach its padding to
+                // The wrapper disappears during flattening. Attach its horizontal spacing to
                 // the boundary fragments so it neither wraps alone nor repeats on
                 // continuation lines. Nested wrappers contribute cumulatively.
-                let padding = child.dimensions.padding;
+                let d = &child.dimensions;
+                let left = d.padding.left + d.margin.left;
+                let right = d.padding.right + d.margin.right;
                 match out[start..].first_mut() {
-                    Some(InlineItem::Word { leading, .. }) => *leading += padding.left,
-                    Some(InlineItem::Atomic(b)) => b.dimensions.margin.left += padding.left,
+                    Some(InlineItem::Word { leading, .. }) => *leading += left,
+                    Some(InlineItem::Atomic(b)) => b.dimensions.margin.left += left,
                     _ => {}
                 }
                 match out[start..].last_mut() {
-                    Some(InlineItem::Word { trailing, .. }) => *trailing += padding.right,
-                    Some(InlineItem::Atomic(b)) => b.dimensions.margin.right += padding.right,
+                    Some(InlineItem::Word { trailing, .. }) => *trailing += right,
+                    Some(InlineItem::Atomic(b)) => b.dimensions.margin.right += right,
                     _ => {}
                 }
             }

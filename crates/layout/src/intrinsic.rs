@@ -441,10 +441,11 @@ fn intrinsic_line_width(
                     max_inline += width + margin.left + margin.right;
                 }
                 BoxContent::Inline => {
-                    // The line builder attaches wrapper padding to the first and last
+                    // The line builder attaches wrapper spacing to the first and last
                     // fragments. Reserve both edges once in the unwrapped width.
                     let padding = child.dimensions.padding;
-                    max_inline += padding.left + padding.right;
+                    let margin = child.dimensions.margin;
+                    max_inline += padding.left + padding.right + margin.left + margin.right;
                     pending.push(&child.children);
                 }
                 BoxContent::Block | BoxContent::Anonymous => {
