@@ -9736,7 +9736,15 @@ mod tests {
             800,
         );
         assert_eq!(engine.console_eval("document.title"), "Writer");
-        assert_eq!(engine.console_eval("location.pathname"), "/en-us/");
+        // Root-relative file URLs retain the volume of the temporary file on Windows.
+        let path = engine.console_eval("location.pathname");
+        let expected = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .join("en-us/");
+        let expected = expected.to_string_lossy().replace('\\', "/");
+        assert_eq!(path, format!("/{}", expected.trim_start_matches('/')));
         assert_eq!(engine.console_eval("document.links.length"), "2");
         assert_eq!(
             engine.console_eval("document.getElementById('root').offsetHeight > 0"),
