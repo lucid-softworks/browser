@@ -1,4 +1,5 @@
 use crate::*;
+mod image_map;
 
 impl Engine {
     /// Receive ordered pushState and replaceState edits for the host's session history.
@@ -66,17 +67,7 @@ impl Engine {
     /// when there's no cached layout, no DOM, no box hit, no enclosing link, or the href can't be
     /// resolved to a fetchable URL or an external mail link.
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
-        // SAME constants as render/paint_box (no engine inset).
-        let left = 0.0;
-        let header_h = 0.0;
-
-        let cache = self.layout_cache.as_ref()?;
-        // Device pixels -> layout coordinates.
-        let lx = x - left;
-        let ly = y - (header_h - self.scroll_y);
-
-        // Find the deepest box containing the point that carries a DOM node.
-        self.link_for_node(deepest_node_at(&cache.root, lx, ly)?)
+        self.link_for_node(self.mouse_target(x, y)?)
     }
 
     /// The link eligible for activation by pressing Enter.
@@ -101,7 +92,7 @@ impl Engine {
         let mut cur = Some(node);
         while let Some(id) = cur {
             if let dom::NodeData::Element(el) = &doc.get(id).data {
-                if el.tag.eq_ignore_ascii_case("a") {
+                if matches!(el.tag.as_str(), "a" | "area") {
                     if let Some(href) = el.attrs.get("href") {
                         if !href.trim().is_empty() {
                             if href
@@ -194,12 +185,28 @@ impl Engine {
     // over a painted label target its enclosing element, just like elementFromPoint.
     pub(crate) fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
         let root = &self.layout_cache.as_ref()?.root;
-        let mut id = deepest_node_at(root, x, y + self.scroll_y)?;
+        let hit = deepest_box_at(root, x, y + self.scroll_y)?;
+        let mut id = hit.node?;
         let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
             return None;
         };
         while !matches!(doc.get(id).data, dom::NodeData::Element(_)) {
             id = doc.get(id).parent?;
+        }
+        if let dom::NodeData::Element(img) = &doc.get(id).data {
+            if img.tag == "img" {
+                if let Some(name) = img.attrs.get("usemap").and_then(|s| s.strip_prefix('#')) {
+                    let r = hit.dimensions.content;
+                    if let Some(area) = image_map::hit(
+                        doc,
+                        name,
+                        (x - r.x) / self.scale,
+                        (y + self.scroll_y - r.y) / self.scale,
+                    ) {
+                        return Some(area);
+                    }
+                }
+            }
         }
         Some(id)
     }
@@ -213,6 +220,13 @@ impl Engine {
         // Input can arrive in batches before the next paint.
         if self.layout_cache.is_none() && self.session.is_some() {
             self.render();
+        }
+        if !self.frame_renderers.is_empty() {
+            if let Some(id) = self.mouse_target(x, y) {
+                if self.scroll_frame(id, dy) {
+                    return;
+                }
+            }
         }
         let _host = self.js_context.enter();
         let mut ids = Vec::new();

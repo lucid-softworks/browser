@@ -332,6 +332,16 @@ impl Activation {
                             return Ok(());
                         }
                     }
+                    if matches!(attr(ctx, &el, "target")?, Value::Str(t) if t.eq_ignore_ascii_case("_top"))
+                    {
+                        let doc = global(ctx, "document")?;
+                        let base = ctx.member_get(&doc, "baseURI")?;
+                        if let Ok(dest) = resolve(ctx, &href, &base) {
+                            if crate::iframe::follow_frameset_link(ctx, &dest) {
+                                return Ok(());
+                            }
+                        }
+                    }
                     let loc = global(ctx, "location")?;
                     ctx.member_set(&loc, "href", href)?;
                 }

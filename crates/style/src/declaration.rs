@@ -1270,8 +1270,7 @@ fn dimension_hints(
 /// - `<table cellspacing="N">` → `border-spacing: Npx`; `cellpadding="N">` → `padding: Npx` on each
 ///   cell (again resolved from the nearest ancestor `<table>`).
 /// - `bgcolor` on `table`/`tr`/`td`/`th`/`body` → `background-color` (named, `#rgb`, `#rrggbb`).
-/// - `align=left|center|right` on `td`/`th`/`tr` → `text-align`. On `table`/`img` it is skipped
-///   (float/box alignment isn't modeled) — documented as a gap.
+/// - `align=left|center|right` on `td`/`th`/`tr` → `text-align`. Images float left or right.
 /// - `valign` on `td`/`th`/`tr` → `vertical-align`.
 /// - HTML dimension attributes map to sizes and spacing, retaining percentages until layout.
 /// - `<font color>` → `color`; `<font size>` → absolute CSS font-size keyword;
@@ -1383,6 +1382,13 @@ pub(crate) fn presentational_hints(
     }
 
     match tag.as_str() {
+        "img" => {
+            if let Some(side) = attr("align").map(|s| s.to_ascii_lowercase()) {
+                if matches!(side.as_str(), "left" | "right") {
+                    out.push(("float".into(), side));
+                }
+            }
+        }
         "svg" => {
             // SVG viewport attributes are presentation hints, overridden by author CSS.
             for name in ["width", "height"] {

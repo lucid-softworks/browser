@@ -25,6 +25,27 @@ fn image_key(doc: &dom::Document) -> u64 {
 }
 
 impl Engine {
+    pub(crate) fn scroll_frame(&mut self, id: dom::NodeId, dy: f32) -> bool {
+        let Some(frame) = self.frame_renderers.get_mut(&id) else {
+            return false;
+        };
+        let child = &mut frame.engine;
+        let Some(cache) = &child.layout_cache else {
+            return false;
+        };
+        if cache.viewport_scroll_hidden {
+            return false;
+        }
+        let next = cache.clamp_scroll_y((child.scroll_y + dy).max(0.));
+        if next == child.scroll_y {
+            return false;
+        }
+        child.scroll_y = next;
+        let _host = child.js_context.enter();
+        js::set_pending_scroll(next / child.scale);
+        true
+    }
+
     /// Map a frame-local WebDriver client rectangle into the window viewport for hit testing.
     pub fn webdriver_rect_in(&self, frames: &[u64], handle: usize) -> Option<layout::Rect> {
         let rect = self
@@ -95,6 +116,11 @@ impl Engine {
 
     pub(crate) fn advance_videos(&mut self, now: Instant) -> bool {
         let mut dirty = self.videos.advance(now);
+        if let LoadState::Loaded { images, .. } = &mut self.state {
+            for image in images.values_mut() {
+                dirty |= gif::advance(image, now);
+            }
+        }
         for frame in self.frame_renderers.values_mut() {
             dirty |= frame.engine.advance_videos(now);
         }
@@ -133,7 +159,7 @@ impl Engine {
     pub(crate) fn has_frame_content(&self) -> bool {
         !self.frame_renderers.is_empty()
             || matches!(&self.state, LoadState::Loaded { doc: Some(doc), .. }
-            if (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if el.tag == "iframe")))
+            if (0..doc.len()).any(|i| matches!(&doc.get(dom::NodeId(i)).data, dom::NodeData::Element(el) if matches!(el.tag.as_str(), "iframe" | "frame"))))
     }
 
     pub(crate) fn update_frame_bitmaps(&mut self) {
@@ -222,6 +248,7 @@ impl Engine {
             child.frame_snapshots = Some(snapshot.children);
             let frame = child.render();
             let bitmap = DecodedImage {
+                animation: None,
                 w: frame.width,
                 h: frame.height,
                 rgba: frame.pixels.clone(),
@@ -265,6 +292,46 @@ mod tests {
         let i = y * fb.stride as usize + x * 4;
         [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
     }
+    #[test]
+    fn wheel_scrolls_the_frame_under_the_pointer() {
+        let mut e = page(
+            r#"<frameset cols="50,*"><frame srcdoc="left"><frame srcdoc="<body style='margin:0'><div style='height:900px'>top</div>"></frameset>"#,
+        );
+        e.render();
+        e.scroll_at(100., 50., 80.);
+        e.scroll_at(100., 50., 20.);
+        e.render();
+        assert_eq!(
+            e.console_eval("[scrollY,frames[0].scrollY,frames[1].scrollY].join()"),
+            "0,0,100"
+        );
+    }
+
+    #[test]
+    fn nested_frameset_paints_and_targets_the_top_from_a_map() {
+        let child = r##"<body style="margin:0;background:red"><img width="100" height="80" usemap="#nav" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='100'%20height='80'/%3E"><map name="nav"><area shape="rect" coords="10,10,40,40" href="https://example.org/notes" target="_top"></map>"##;
+        let mut e = page(&format!(
+            r#"<html><head><title>Frames</title></head><frameset rows="40,*"><noframes>fallback</noframes>
+            <frameset cols="50,*"><frame srcdoc="left"><frame srcdoc="right"></frameset>
+            <frame srcdoc="{}"></frameset></html>"#,
+            escape(child)
+        ));
+        assert_eq!(pixel(e.render(), 155, 112), [255, 0, 0]);
+        assert_eq!(
+            e.console_eval("document.body.tagName + ',' + window.length"),
+            "FRAMESET,3"
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('frame'),f=>{let r=f.getBoundingClientRect();return [r.x,r.y,r.width,r.height]}).join('|')"),"0,0,50,40|56,0,144,40|0,46,200,114");
+        e.dispatch_click(60., 66.);
+        assert!(e.take_navigation_request().is_none());
+        e.render();
+        e.dispatch_click(20., 66.);
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/notes".into(), false))
+        );
+    }
+
     #[test]
     fn iframe_pointer_sequence_uses_child_coordinates_and_bubbles_only_inside() {
         let child = r#"<body style="margin:0"><button style="width:80px;height:60px">Go</button>

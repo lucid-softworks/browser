@@ -1211,6 +1211,9 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     if is_jxl(bytes) {
         return decode_jxl(bytes);
     }
+    if bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a") {
+        return crate::gif::decode(bytes);
+    }
     let dynimg = image::load_from_memory(bytes).ok()?;
     let w = dynimg.width();
     let h = dynimg.height();
@@ -1219,6 +1222,7 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     }
     let rgba = dynimg.to_rgba8();
     Some(DecodedImage {
+        animation: None,
         rgba: rgba.into_raw(),
         w,
         h,
@@ -1544,6 +1548,7 @@ fn decode_svg_object(bytes: &[u8], base: &str) -> Option<DecodedImage> {
         backdrop[o + 3] = (fa + ba * (255 - fa) / 255).min(255) as u8;
     }
     Some(DecodedImage {
+        animation: None,
         rgba: backdrop,
         w,
         h,
@@ -1660,7 +1665,12 @@ pub(crate) fn decode_jxl(bytes: &[u8]) -> Option<DecodedImage> {
         };
         rgba.extend_from_slice(&[r, g, b, a]);
     }
-    Some(DecodedImage { rgba, w, h })
+    Some(DecodedImage {
+        animation: None,
+        rgba,
+        w,
+        h,
+    })
 }
 
 /// The fragment is outside the payload and

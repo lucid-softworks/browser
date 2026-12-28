@@ -1445,6 +1445,15 @@ mod tests {
     }
 
     #[test]
+    fn legacy_expiry_dates_match_local_midnight() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"new Date("07/01/2020").getTime() === new Date(2020, 6, 1).getTime()"#,
+        );
+        assert_eq!(out.value.as_deref(), Some("true"));
+    }
+
+    #[test]
     fn dynamic_classic_scripts_execute_once_with_current_script() {
         let doc = html::parse("<body></body>");
         let (session, _, outputs) = Session::new(

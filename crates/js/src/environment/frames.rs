@@ -14,7 +14,12 @@ fn by_tag(ctx: &mut Ctx, doc: &Value, tag: &str) -> Js<Vec<Value>> {
 fn index_frames(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let doc = global(ctx, "document")?;
-    let list = invoke(ctx, &doc, "getElementsByTagName", &[Value::str("iframe")])?;
+    let list = invoke(
+        ctx,
+        &doc,
+        "querySelectorAll",
+        &[Value::str("iframe, frame")],
+    )?;
     let count = number(ctx, &list, "length")? as usize;
     let previous = ctx
         .realm_value_for_host(&g, "window.frameCount")
@@ -27,7 +32,12 @@ fn index_frames(ctx: &mut Ctx) -> Js<()> {
             0,
             Rc::new(move |ctx, _, _| {
                 let doc = global(ctx, "document")?;
-                let list = invoke(ctx, &doc, "getElementsByTagName", &[Value::str("iframe")])?;
+                let list = invoke(
+                    ctx,
+                    &doc,
+                    "querySelectorAll",
+                    &[Value::str("iframe, frame")],
+                )?;
                 let el = ctx.member_get(&list, &i.to_string())?;
                 if el.as_obj().is_some() {
                     ctx.member_get(&el, "contentWindow")
@@ -183,7 +193,12 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
             0,
             Rc::new(move |ctx, _, _| {
                 let doc = global(ctx, "document")?;
-                let list = invoke(ctx, &doc, "getElementsByTagName", &[Value::str("iframe")])?;
+                let list = invoke(
+                    ctx,
+                    &doc,
+                    "querySelectorAll",
+                    &[Value::str("iframe, frame")],
+                )?;
                 let len = ctx.member_get(&list, "length")?;
                 if key == "length" {
                     return Ok(len);
@@ -198,7 +213,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         );
         ctx.define_accessor_value(&g, key, Some(get), None, true);
     }
-    for name in ["HTMLIFrameElement", "HTMLObjectElement"] {
+    for name in ["HTMLIFrameElement", "HTMLFrameElement", "HTMLObjectElement"] {
         let proto = prototype(ctx, name)?;
         for key in ["contentWindow", "contentDocument"] {
             let get = ctx.new_native_fn(

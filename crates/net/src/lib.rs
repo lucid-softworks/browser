@@ -6,6 +6,7 @@
 
 use std::io::Read;
 use std::sync::OnceLock;
+mod revisit;
 
 // =================================================================================================
 // Cookie jar (hand-rolled, RFC 6265). We manage cookies ourselves — instead of relying on ureq's
@@ -25,6 +26,7 @@ struct StoredCookie {
     path: String,
     secure: bool,
     http_only: bool,
+    from_http: bool,
     /// Absolute expiry in unix seconds; `None` is a session cookie (no expiry).
     expires: Option<u64>,
     /// The lowercased SameSite attribute (`strict`/`lax`/`none`), if any.
@@ -107,7 +109,7 @@ fn request_path(u: &wurl::Url) -> String {
 
 /// Build the `name=value; name=value` cookie string for `url`. `include_http_only` is true for the
 /// HTTP `Cookie` header and false for `document.cookie` (which must not expose HttpOnly cookies).
-fn collect_cookies(url: &str, include_http_only: bool) -> String {
+fn collect_cookies(url: &str, include_http_only: bool, server_only: bool) -> String {
     let u = match wurl::Url::parse(url) {
         Ok(u) => u,
         Err(()) => return String::new(),
@@ -130,7 +132,7 @@ fn collect_cookies(url: &str, include_http_only: bool) -> String {
     let mut matches: Vec<&StoredCookie> = guard
         .iter()
         .filter(|c| {
-            if c.http_only && !include_http_only {
+            if (c.http_only && !include_http_only) || (server_only && !c.from_http) {
                 return false;
             }
             if c.secure && !secure_ctx {
@@ -160,12 +162,12 @@ fn collect_cookies(url: &str, include_http_only: bool) -> String {
 
 /// Cookies visible to `document.cookie` for `url` (non-HttpOnly, domain/path/secure matched).
 pub fn cookies_for_document(url: &str) -> String {
-    collect_cookies(url, false)
+    collect_cookies(url, false, false)
 }
 
 /// Cookies to send in the HTTP `Cookie` header for `url` (includes HttpOnly cookies).
 pub fn cookies_for_request(url: &str) -> String {
-    collect_cookies(url, true)
+    collect_cookies(url, true, false)
 }
 
 /// Store a cookie from `document.cookie = "..."` (a non-HTTP API). The `HttpOnly` attribute is
@@ -343,6 +345,7 @@ fn store_cookie(url: &str, cookie_str: &str, from_http: bool) -> bool {
         path,
         secure,
         http_only,
+        from_http,
         expires,
         same_site,
         creation: creation.unwrap_or_else(next_creation),
@@ -352,6 +355,7 @@ fn store_cookie(url: &str, cookie_str: &str, from_http: bool) -> bool {
 
 /// Clear all cookies (supports WebDriver "Delete All Cookies" for test cleanup).
 pub fn clear_cookies() {
+    revisit::clear();
     if let Ok(mut guard) = jar().lock() {
         guard.clear();
     }
@@ -693,6 +697,7 @@ pub struct Response {
 }
 
 /// Response metadata (everything except the body), for streaming callers.
+#[derive(Clone)]
 pub struct ResponseMeta {
     pub status: u16,
     /// The server's HTTP reason phrase — see [`Response::status_text`].
@@ -1450,15 +1455,29 @@ fn request_streaming_inner(
     } else {
         String::new()
     };
-    let cache = if !matches!(kind, RequestKind::Bounded(_))
-        && (!navigation || cookie_header.is_empty())
+    let cache_path = if !matches!(kind, RequestKind::Bounded(_))
         && can_use_body_cache(&method_uc, headers, opts)
     {
         cache_path(url)
     } else {
         None
     };
-    if let Some(p) = &cache {
+    // Never persist credential-dependent responses in the URL-only disk cache.
+    let cache = cache_path
+        .as_ref()
+        .filter(|_| !navigation || cookie_header.is_empty());
+    // Only anonymous requests can populate the memory cache. Script-written
+    // cookies do not invalidate an anonymous static response unless the server
+    // varies on Cookie. Never reuse it with a server-issued session cookie.
+    let memory_key = cache_path
+        .as_deref()
+        .filter(|_| url.starts_with("https://") && !url.contains('?'));
+    let anonymous = cookie_header.is_empty();
+    if let Some((meta, bytes)) = memory_key.and_then(|key| revisit::lookup(key, url)) {
+        on_chunk(&bytes, Some((&meta.final_url, &meta.content_type)));
+        return Ok(meta);
+    }
+    if let Some(p) = cache {
         if let Ok(bytes) = std::fs::read(p) {
             // Cache hit. New-format entries carry the post-redirect final URL and content-type in a
             // small header (see the write path) so a cached navigation reports the SAME address as a
@@ -1501,6 +1520,7 @@ fn request_streaming_inner(
     // Navigation is a plain GET. Follow each hop here so the shared jar sees
     // intermediate Set-Cookie fields and selects cookies for the new URL.
     let mut destination = url.to_owned();
+    let mut redirect_expiry = None;
     let mut redirects = 0;
     let mut attempt = 0;
     let resp = loop {
@@ -1576,6 +1596,9 @@ fn request_streaming_inner(
                         category: "redirect",
                         message: "invalid or excessive navigation redirect".into(),
                     })?;
+                if redirects == 0 && next.href() == format!("{url}/") {
+                    redirect_expiry = revisit::expiry(&resp);
+                }
                 for sc in resp.all("set-cookie") {
                     set_cookie_from_http(url, sc);
                 }
@@ -1723,6 +1746,22 @@ fn request_streaming_inner(
                 key.eq_ignore_ascii_case("no-store") || key.eq_ignore_ascii_case("no-cache")
             })
         });
+    let mut memory_expiry = memory_key.and_then(|_| {
+        if want_cache
+            || !anonymous
+            || !cookie_header.is_empty()
+            || status != 200
+            || final_url != destination
+        {
+            return None;
+        }
+        let expiry = revisit::expiry(&resp)?;
+        match redirects {
+            0 => Some(expiry),
+            1 => Some(expiry.min(redirect_expiry?)),
+            _ => None,
+        }
+    });
     let mut cache_buf: Vec<u8> = Vec::new();
     // CORS preflight is decided from the status and headers. Do not wait
     // for a body that might never end, even on a rejected preflight.
@@ -1761,7 +1800,10 @@ fn request_streaming_inner(
         if n == 0 {
             break;
         }
-        if want_cache {
+        if cache_buf.len() + n > revisit::MAX_BYTES {
+            memory_expiry = None;
+        }
+        if want_cache || memory_expiry.is_some() {
             cache_buf.extend_from_slice(&buf[..n]);
         }
         on_chunk(
@@ -1775,7 +1817,7 @@ fn request_streaming_inner(
     // type) as a live load instead of the requested URL. URLs and content-types never contain a
     // newline, so the line-delimited header is unambiguous.
     if want_cache {
-        if let Some(p) = &cache {
+        if let Some(p) = cache {
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1792,7 +1834,7 @@ fn request_streaming_inner(
         }
     }
 
-    Ok(ResponseMeta {
+    let meta = ResponseMeta {
         status,
         status_text,
         content_type,
@@ -1800,7 +1842,11 @@ fn request_streaming_inner(
         headers: resp_headers,
         cross_origin_isolated,
         verified_ipfs: false,
-    })
+    };
+    if let (Some(key), Some(expiry)) = (memory_key, memory_expiry) {
+        revisit::store(key, url, expiry, &meta, cache_buf);
+    }
+    Ok(meta)
 }
 
 /// Root directory of the on-disk HTTP cache. Like other browsers, this defaults to a per-user OS

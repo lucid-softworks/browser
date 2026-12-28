@@ -12,6 +12,7 @@ mod block;
 mod build;
 mod flex;
 mod float;
+mod frameset;
 mod geometry;
 mod grid;
 mod inline;
@@ -64,6 +65,9 @@ pub fn layout_document(
     intrinsic_sizes: &HashMap<dom::NodeId, (f32, f32)>,
     focused: Option<dom::NodeId>,
 ) -> LayoutBox {
+    if let Some(root) = frameset::layout(doc, styles, viewport_width, viewport_height) {
+        return root;
+    }
     // 1. Build the box tree from the DOM (skipping hidden / non-rendered subtrees), inserting
     //    anonymous blocks where block and inline siblings mix. Image boxes are sized from their
     //    intrinsic dimensions (and any CSS width/height) during layout. `focused` is the node id
