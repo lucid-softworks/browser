@@ -9766,6 +9766,31 @@ mod tests {
     }
 
     #[test]
+    fn inline_block_tagline_uses_last_line_baseline_beside_logo() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;font:20px/24px sans-serif}
+            .logo{display:inline-block;width:120px;height:160px}
+            .tag{display:inline-block;margin-top:-40px}
+            .tag span{display:block}</style>
+            <div class="logo"></div><div class="tag"><span>A</span><span>B</span></div>
+            <div id="next">Next</div>"#,
+            "inline-tagline.html",
+            640,
+            400,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const box=q=>document.querySelector(q).getBoundingClientRect();
+            return [box('.tag').top>90,box('.tag span:last-child').top<box('.logo').bottom,
+                    box('#next').top>=box('.tag').bottom].join();
+        })()"#
+            ),
+            "true,true,true"
+        );
+    }
+
+    #[test]
     fn inline_flex_and_grid_items_keep_their_own_border_boxes() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

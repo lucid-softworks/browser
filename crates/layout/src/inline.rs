@@ -393,6 +393,7 @@ pub(crate) fn layout_inline_children(
     }
     let mut total_h = 0.0f32;
     for (line_idx, line) in lines.iter().enumerate() {
+        let first_child = new_children.len();
         let line_font = if line.max_font_size > 0.0 {
             line.max_font_size
         } else {
@@ -522,6 +523,7 @@ pub(crate) fn layout_inline_children(
             }
         }
         flush(&mut run, &mut new_children);
+        let lh = align_inline_blocks(&mut new_children[first_child..], lh, styles);
         y += lh;
         total_h += lh;
     }
@@ -529,6 +531,56 @@ pub(crate) fn layout_inline_children(
     boxx.children = new_children;
     let _ = ctx;
     total_h
+}
+
+/// Align inline blocks by their last line box. A replaced, empty or
+/// overflow-clipped box contributes its bottom margin edge instead.
+fn align_inline_blocks(
+    line: &mut [LayoutBox],
+    height: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    let inline_block = |b: &LayoutBox| {
+        matches!(b.content, BoxContent::Block | BoxContent::Inline)
+            && display_of(b, styles) == style::Display::InlineBlock
+            && !b.style.is_button
+            && !b.style.is_single_line_input
+    };
+    if line.len() < 2
+        || !line
+            .iter()
+            .any(|b| inline_block(b) && !b.children.is_empty())
+    {
+        return height;
+    }
+    let mut ascent = 0f32;
+    let mut descent = 0f32;
+    let mut aligned = Vec::new();
+    for b in line {
+        if b.style.vertical_align != style::VerticalAlign::Baseline {
+            continue;
+        }
+        let mb = b.dimensions.margin_box();
+        let baseline = if inline_block(b) && !b.style.clips_overflow {
+            nth_line_baseline(b, u32::MAX, styles).map_or(mb.height, |y| y - mb.y)
+        } else if matches!(b.content, BoxContent::Text(_)) {
+            crate::flex::text_baseline(b)
+        } else {
+            mb.height
+        };
+        ascent = ascent.max(baseline);
+        let h = if matches!(b.content, BoxContent::Text(_)) {
+            b.style.line_height.unwrap_or(b.style.font_size)
+        } else {
+            mb.height
+        };
+        descent = descent.max(h - baseline);
+        aligned.push((b, baseline));
+    }
+    for (b, baseline) in aligned {
+        shift_subtree(b, 0., ascent - baseline);
+    }
+    height.max(ascent + descent)
 }
 
 /// Join a line run's words back into the string that gets painted and measured.
