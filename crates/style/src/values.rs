@@ -943,6 +943,37 @@ pub enum TextTransform {
     Uppercase,
     Lowercase,
     Capitalize,
+    MathAuto,
+}
+
+/// CSS math-auto substitutes just a single character, never part of a
+/// multi-letter identifier. The Greek capital theta symbol occupies the
+/// gap at U+03A2, and italic h lives in Letterlike Symbols.
+pub fn math_auto(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    char::from_u32(match c {
+        'h' => 0x210e,
+        'A'..='Z' => 0x1d434 + (c as u32 - 'A' as u32),
+        'a'..='z' => 0x1d44e + (c as u32 - 'a' as u32),
+        'ı' => 0x1d6a4,
+        'ȷ' => 0x1d6a5,
+        'Α'..='Ρ' | 'Σ'..='Ω' => 0x1d6e2 + (c as u32 - 0x391),
+        'ϴ' => 0x1d6f3,
+        '∇' => 0x1d6fb,
+        'α'..='ω' => 0x1d6fc + (c as u32 - 0x3b1),
+        '∂' => 0x1d715,
+        'ϵ' => 0x1d716,
+        'ϑ' => 0x1d717,
+        'ϰ' => 0x1d718,
+        'ϕ' => 0x1d719,
+        'ϱ' => 0x1d71a,
+        'ϖ' => 0x1d71b,
+        _ => return None,
+    })
 }
 
 /// CSS `white-space` processing mode. Inherits. Controls whitespace collapsing and whether the
