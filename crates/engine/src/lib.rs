@@ -9769,6 +9769,33 @@ mod tests {
     }
 
     #[test]
+    fn fractional_monospace_advances_fit_the_intrinsic_flex_width() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                .row {display:flex;justify-content:space-between;width:286px;font:11px/1.5 monospace}
+                .row b {font-weight:400}
+                .narrow {width:148px}
+            </style>
+            <div class="row"><span>stack</span><b>typescript · react · tailwind</b></div>
+            <div class="row narrow"><span>stack</span><b>typescript · react · tailwind</b></div>"#,
+            "browser-fractional-flex-text.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+                const box=q=>document.querySelector(q).getBoundingClientRect();
+                const value=box('.row b');
+                return value.height===16.5 && value.left>box('.row span').right &&
+                    value.right<=box('.row').right+0.01 && box('.narrow b').height>value.height;
+            })()"#
+            ),
+            "true"
+        );
+    }
+
+    #[test]
     fn flex_rows_respect_width_limits_when_sharing_space() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

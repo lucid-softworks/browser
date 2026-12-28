@@ -2229,6 +2229,34 @@ mod tests {
     }
 
     #[test]
+    fn flex_intrinsic_text_width_includes_every_fractional_advance() {
+        let mut doc = dom::Document::new();
+        let row = doc.append_element(doc.root(), "div");
+        set_attr(
+            &mut doc,
+            row,
+            "style",
+            "display:flex;justify-content:space-between;font-size:11px;line-height:16.5px",
+        );
+        let label = doc.append_element(row, "span");
+        doc.append_child(label, dom::NodeData::Text("stack".into()));
+        let value = doc.append_element(row, "span");
+        doc.append_child(
+            value,
+            dom::NodeData::Text("typescript · react · tailwind".into()),
+        );
+        let styles = style::cascade(&doc, &[]);
+        for (width, lines) in [(286., 1.), (148., 2.)] {
+            let root = layout_document(&doc, &styles, width, 100., &Stub, &HashMap::new(), None);
+            assert_eq!(
+                rect_of(&root, value).height,
+                16.5 * lines,
+                "row width {width}"
+            );
+        }
+    }
+
+    #[test]
     fn flex_auto_minimum_keeps_nested_single_line_items_apart() {
         for (extra, expected) in [
             ("", 110.),

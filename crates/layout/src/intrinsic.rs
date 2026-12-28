@@ -316,7 +316,10 @@ fn intrinsic_line_width(
                     fam,
                 )
             };
-            line_w += ww + sp;
+            // Match line filling’s addition order. Combining the word and space first
+            // can round the intrinsic width down by one floating-point step.
+            line_w += sp;
+            line_w += ww;
         }
         // The word list inserts spaces only between words. When a line
         // starts with an atomic inline, the first word can also have a
