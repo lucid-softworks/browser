@@ -142,6 +142,7 @@ fn monospace_has_a_face_of_its_own() {
     for family in [
         "monospace",
         "ui-monospace",
+        "monospace, sans-serif",
         "Not Installed, Monospace, serif",
     ] {
         assert!(fixed_width(Some(family)), "{family}");
@@ -150,6 +151,7 @@ fn monospace_has_a_face_of_its_own() {
     for family in [
         None,
         Some("sans-serif"),
+        Some("sans-serif, monospace"),
         Some("\"monospace\""),
         Some("Brand, monospace"),
     ] {
@@ -294,17 +296,35 @@ pub(crate) struct Fonts<'a> {
 
 impl<'a> Fonts<'a> {
     pub(crate) fn family_face(&self, family: Option<&str>) -> Option<&'a SystemFont> {
-        self.family(family).map(|f| f.for_weight(400.))
+        self.family(family).0.map(|f| f.for_weight(400.))
     }
 
-    fn family(&self, family: Option<&str>) -> Option<&'a SystemFont> {
-        family?.split(',').find_map(|fam| {
+    // Return the selected face and whether to synthesize fixed pitch. A
+    // supported generic ends the search even when it uses the system font.
+    fn family(&self, family: Option<&str>) -> (Option<&'a SystemFont>, bool) {
+        for fam in family.unwrap_or_default().split(',').map(str::trim) {
             if is_monospace_family(fam) {
-                return monospace_font();
+                let face = monospace_font();
+                return (face, face.is_none());
             }
-            let name = fam.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
-            self.faces.get(&name)
-        })
+            if [
+                "sans-serif",
+                "serif",
+                "system-ui",
+                "ui-sans-serif",
+                "ui-serif",
+            ]
+            .iter()
+            .any(|name| fam.eq_ignore_ascii_case(name))
+            {
+                break;
+            }
+            let name = fam.trim_matches(['"', '\'']).to_ascii_lowercase();
+            if let Some(face) = self.faces.get(&name) {
+                return (Some(face), false);
+            }
+        }
+        (None, false)
     }
 
     pub(crate) fn x_height(
@@ -316,6 +336,7 @@ impl<'a> Fonts<'a> {
     ) -> f32 {
         let font = self
             .family(family)
+            .0
             .map_or(fallback, |face| face.for_weight(weight));
         let bounds = font.font_for('x').base.metrics('x', px).bounds;
         let height = bounds.ymin + bounds.height;
@@ -329,21 +350,15 @@ impl<'a> Fonts<'a> {
     /// Pick the loaded font for a computed `font-family` list: the first comma-separated family that
     /// names a loaded web font or a generic monospace face, else the system font.
     pub(crate) fn pick(&self, family: Option<&str>, weight: f32) -> RunFont<'a> {
-        let web = self.family(family).map(|f| f.for_weight(weight));
-        self.run_font(family, weight, web)
+        let (face, synthesize) = self.family(family);
+        self.run_font(synthesize, weight, face.map(|f| f.for_weight(weight)))
     }
 
-    fn run_font(
-        &self,
-        family: Option<&str>,
-        weight: f32,
-        web: Option<&'a SystemFont>,
-    ) -> RunFont<'a> {
+    fn run_font(&self, synthesize: bool, weight: f32, web: Option<&'a SystemFont>) -> RunFont<'a> {
         // Some minimal systems supply only a proportional face. Honor the
         // generic monospace request there too, using the zero advance (1ch).
-        let fixed_pitch = web.is_none()
-            && family.is_some_and(|list| list.split(',').any(is_monospace_family))
-            && self.system.advance('i', 16.) != self.system.advance('W', 16.);
+        let fixed_pitch =
+            synthesize && self.system.advance('i', 16.) != self.system.advance('W', 16.);
         RunFont {
             fixed_pitch,
             fallback: web.map_or(self.system, |face| face as &dyn GlyphRasterizer),
@@ -655,7 +670,12 @@ fn monospace_fallback_uses_the_same_cell_for_measurement_and_paint() {
         system: &Proportional,
         faces: &Default::default(),
     };
-    let mono = fonts.run_font(Some("Missing, monospace"), 400., None);
+    let mono = fonts.run_font(true, 400., None);
+    let proportional = fonts.pick(Some("sans-serif, monospace"), 400.);
+    assert_eq!(proportional.advance('i', 16.), 4.);
+    assert_eq!(proportional.rasterize('W', 16.).unwrap().advance, 14.);
+    let fixed = fonts.pick(Some("Missing, monospace, sans-serif"), 400.);
+    assert_eq!(fixed.advance('i', 16.), fixed.advance('W', 16.));
     for c in ['i', 'W', '…', ' '] {
         assert_eq!(mono.advance(c, 16.), 10.);
         assert_eq!(mono.rasterize(c, 16.).unwrap().advance, 10.);
