@@ -249,6 +249,7 @@ pub struct Engine {
     canvas_bg: Option<(dom::NodeId, DecodedImage)>,
     navigation_css: Option<NavigationCss>,
     videos: media::Videos,
+    background_media: bool,
     open_audio: Option<OpenAudio>,
     picture_in_picture_enabled: bool,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
@@ -5291,6 +5292,33 @@ mod tests {
                 "true true"
             ]
         );
+    }
+
+    #[test]
+    fn background_player_reflows_when_first_frame_reveals_intrinsic_size() {
+        let mut src = "data:video/mp4;base64,".to_string();
+        append_base64(include_bytes!("../tests/fixtures/red-blue.mp4"), &mut src);
+        let mut e = load_rendered(
+            &format!(
+                r#"<body style="margin:0;background:white"><video style="display:block" src="{src}"></video><script>var v=document.querySelector('video');</script>"#
+            ),
+            "browser_media_intrinsic_size.html",
+            80,
+            80,
+        );
+        e.enable_background_media();
+        e.console_eval("v.play()");
+        e.render();
+        let start = Instant::now();
+        while !e.advance_videos(Instant::now()) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(e.videos.resized());
+        e.render();
+        assert!(!e.videos.resized());
+        assert!(px_at(&e, 8, 8).1 < 10);
+        assert_eq!(px_at(&e, 17, 8), (255, 255, 255));
     }
 
     #[test]

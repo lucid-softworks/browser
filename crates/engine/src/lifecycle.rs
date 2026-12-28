@@ -124,6 +124,7 @@ impl Engine {
             canvas_bg: None,
             navigation_css: None,
             videos: media::Videos::default(),
+            background_media: false,
             open_audio: None,
             picture_in_picture_enabled: false,
             frame_renderers: HashMap::new(),
@@ -843,7 +844,9 @@ impl Engine {
             self.hovered_node.map(|n| n.0),
             self.focused_node.map(|n| n.0),
         );
-        if matches!(&self.layout_cache, Some(c) if c.dw == dw && c.dh == dh) {
+        if !self.videos.resized()
+            && matches!(&self.layout_cache, Some(c) if c.dw == dw && c.dh == dh)
+        {
             return false;
         }
         // Both CSSOM edits and new image sources can arrive in a later DOM snapshot.
@@ -861,7 +864,8 @@ impl Engine {
                 css.refresh(doc, &base, styles, console);
             }
             refresh_images(doc, &base, console, sources, images);
-            self.videos.sync(doc, &base, self.open_audio);
+            self.videos
+                .sync(doc, &base, self.open_audio, self.background_media);
         }
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (
@@ -900,6 +904,15 @@ impl Engine {
                 .iter()
                 .map(|(&id, img)| (id, (img.w as f32, img.h as f32)))
                 .collect();
+            // Keep a replaced box while the decoder prepares its first frame.
+            // Reflow when intrinsic dimensions arrive, not on every picture.
+            if self.background_media {
+                for (&id, &playing) in d.media_playing.iter() {
+                    if playing {
+                        intrinsic_sizes.entry(id).or_insert((300., 150.));
+                    }
+                }
+            }
             for (id, frame) in self.videos.frames() {
                 intrinsic_sizes.insert(id, (frame.w as f32, frame.h as f32));
             }

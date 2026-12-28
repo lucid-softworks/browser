@@ -30,24 +30,34 @@ impl Live {
 
     pub fn advance(&mut self, delta: f64, frames: &mut Vec<Picture>) -> bool {
         let shared = self.stream.clone();
-        let mut stream = shared.lock().unwrap();
+        let stream = shared.lock().unwrap();
         if stream.failed || stream.ranges.is_empty() {
+            drop(stream);
             self.audio.reset();
             return false;
         }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.present(&mut stream, delta, frames)
+            self.present(stream, delta, frames)
         })) {
             Ok(Some(changed)) => changed,
             _ => {
-                stream.failed = true;
+                if let Ok(mut s) = shared.lock() {
+                    if self.generation == s.generation {
+                        s.failed = true;
+                    }
+                }
                 self.audio.reset();
                 false
             }
         }
     }
 
-    fn present(&mut self, s: &mut Stream, delta: f64, frames: &mut Vec<Picture>) -> Option<bool> {
+    fn present(
+        &mut self,
+        mut s: std::sync::MutexGuard<'_, Stream>,
+        delta: f64,
+        frames: &mut Vec<Picture>,
+    ) -> Option<bool> {
         if self.generation != s.generation {
             self.generation = s.generation;
             self.next = s
@@ -65,23 +75,38 @@ impl Live {
         let previous = s.position;
         s.position = (s.position + delta).min(end);
         if s.position > previous {
-            s.record_played(previous, s.position);
+            let now = s.position;
+            s.record_played(previous, now);
         }
-        self.audio.advance(s, end)?;
-        let Some(target) = s.samples.iter().rposition(|f| f.pts <= s.position) else {
-            return Some(false);
-        };
-        for _ in 0..4 {
-            if self.next > target {
-                break;
-            }
-            let sample = &s.samples[self.next];
+        // Copy only handles to a bounded coded window. Page-side appends,
+        // seeks and volume changes must not wait for codec or device work.
+        let position = s.position;
+        let audio = self.audio.window(&s);
+        let end_index = s
+            .samples
+            .iter()
+            .rposition(|f| f.pts <= position)
+            .map_or(0, |n| n + 1);
+        let batch: Vec<_> = s
+            .samples
+            .iter()
+            .skip(self.next)
+            .take(end_index.saturating_sub(self.next).min(4))
+            .cloned()
+            .collect();
+        drop(s);
+        self.audio.advance(&audio, end)?;
+        for sample in &batch {
             let picture = self.decode(sample)?;
             self.pending.push((sample.pts, Arc::new(picture)));
             self.next += 1;
         }
         self.pending.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let count = self.pending.partition_point(|p| p.0 <= s.position);
+        if self.stream.lock().unwrap().generation != self.generation {
+            self.audio.reset();
+            return Some(false);
+        }
+        let count = self.pending.partition_point(|p| p.0 <= position);
         if self.pending.len() - count > 5 {
             return None;
         }

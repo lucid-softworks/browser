@@ -55,6 +55,33 @@ impl Audio {
         }
     }
 
+    fn cursor(&self, s: &Stream) -> Option<f64> {
+        self.until.filter(|t| {
+            self.generation == s.generation && t + 0.05 >= s.position && *t <= s.position + 0.25
+        })
+    }
+
+    pub fn window(&self, s: &Stream) -> Stream {
+        let cursor = self.cursor(s).unwrap_or(s.position);
+        let start = s
+            .audio_samples
+            .partition_point(|sample| sample.pts + sample.duration <= cursor + 1e-6);
+        Stream {
+            audio_samples: s
+                .audio_samples
+                .iter()
+                .skip(start)
+                .take(16)
+                .cloned()
+                .collect(),
+            generation: s.generation,
+            muted: s.muted,
+            volume: s.volume,
+            position: s.position,
+            ..Stream::default()
+        }
+    }
+
     pub fn advance(&mut self, s: &Stream, end: f64) -> Option<()> {
         if s.audio_samples.is_empty() || s.muted || s.volume == Some(0.) {
             if self.until.is_some() {
@@ -62,19 +89,12 @@ impl Audio {
             }
             return Some(());
         }
-        if self.generation != s.generation
-            || self
-                .until
-                .is_some_and(|t| t + 0.05 < s.position || t > s.position + 0.25)
-        {
+        if self.cursor(s).is_none() {
             self.reset();
             self.generation = s.generation;
         }
         let mut cursor = self.until.unwrap_or(s.position);
-        let start = s
-            .audio_samples
-            .partition_point(|sample| sample.pts + sample.duration <= cursor + 1e-6);
-        for sample in s.audio_samples.iter().skip(start).take(16) {
+        for sample in &s.audio_samples {
             if sample.pts >= end.min(s.position + 0.08) {
                 break;
             }
