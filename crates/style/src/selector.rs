@@ -2510,7 +2510,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          nav { display: block }
          main { display: block }
          aside { display: block }
-         ul { display: block; margin: 1em 0; padding-left: 40px; list-style-type: disc }
+         menu, ul { display: block; margin: 1em 0; padding-left: 40px; list-style-type: disc }
          ol { display: block; margin: 1em 0; padding-left: 40px; list-style-type: decimal }
          ul ul, ul ol, ol ul, ol ol, menu ul, menu ol { margin-block: 0 }
          li { display: list-item }
@@ -2537,6 +2537,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          legend { display: block }
          form { display: block }
          dl { display: block; margin: 1em 0 }
+         dl dl, ol dl, ul dl, menu dl, dl ul, dl ol, dl menu, ul menu, ol menu, menu menu { margin-block: 0 }
          dt { display: block }
          dd { display: block; margin-left: 40px }
          address { display: block }

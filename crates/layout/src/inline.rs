@@ -87,6 +87,14 @@ pub(crate) fn layout_inline_children(
     let mut cursor_x = 0.0f32;
     let mut max_fs = 0.0f32;
     let mut line_h = 0.0f32;
+    // The list item's own font sets a minimum line box for text, even
+    // when a line consists entirely of smaller inline descendants.
+    let list_strut = style_of(boxx, styles)
+        .filter(|s| s.is_list_item())
+        .map_or(0., |s| {
+            s.line_height
+                .unwrap_or_else(|| measurer.line_height(s.font_size, s.font_family.as_deref()))
+        });
 
     // Let the last line use its full width until we know content is hidden.
     // Remember the last legal break that also leaves room for the ellipsis.
@@ -280,6 +288,9 @@ pub(crate) fn layout_inline_children(
         }
         max_fs = max_fs.max(fs);
         line_h = line_h.max(h);
+        if matches!(item, InlineItem::Word { .. }) {
+            line_h = line_h.max(list_strut);
+        }
         cur.push((item, cursor_x + offset));
         cursor_x += w;
     }
