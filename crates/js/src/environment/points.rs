@@ -146,6 +146,11 @@ fn hit(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
         invoke(ctx, &range, "setEnd", &args)?;
         return Ok(range);
     }
+    if let Some(id) = node {
+        if let Some(shape) = svg_interfaces::members::graphics::hit_node(ctx, id, x, y)? {
+            node = Some(shape);
+        }
+    }
     let mut elements = vec![];
     while let Some(id) = node {
         let element = {

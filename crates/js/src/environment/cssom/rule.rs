@@ -129,7 +129,8 @@ pub(super) fn make(
     match kind {
         "style" | "@font-face" | "@position-try" | "@counter-style" | "@page" | "keyframe" => {
             let mode = match kind {
-                "@font-face" | "@counter-style" => Kind::Descriptor,
+                "@font-face" => Kind::FontFace,
+                "@counter-style" => Kind::Descriptor,
                 "@page" => Kind::Page,
                 "@position-try" => Kind::PositionTry,
                 "keyframe" => Kind::Keyframe,

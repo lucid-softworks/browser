@@ -87,6 +87,9 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
                 continue;
             }
             let lower = prelude.to_ascii_lowercase();
+            if lower.contains(":nth-") && !super::selector::valid_nth(prelude) {
+                continue;
+            }
             if lower.contains("::view-transition")
                 && super::selector::Namespaces::default()
                     .normalize(prelude)
@@ -94,7 +97,14 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
             {
                 continue;
             }
-            if ["::part", "::slotted", "::highlight"].iter().any(|n| {
+            if lower.contains("::slotted")
+                && super::selector::Namespaces::default()
+                    .normalize(prelude)
+                    .is_none()
+            {
+                continue;
+            }
+            if ["::part", "::highlight"].iter().any(|n| {
                 lower.match_indices(n).any(|(i, _)| {
                     let rest = &lower[i + n.len()..];
                     !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')

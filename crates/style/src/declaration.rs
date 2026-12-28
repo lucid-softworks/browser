@@ -1602,6 +1602,27 @@ pub(crate) fn apply_declaration(
     inherited_color: (u8, u8, u8),
     base: Option<&str>,
 ) {
+    // Number-valued properties can use a progress ratio directly or
+    // participate in arithmetic before their normal range restrictions.
+    let computed;
+    let val = if matches!(
+        prop,
+        "opacity" | "order" | "column-count" | "flex-grow" | "flex-shrink"
+    ) && val.contains('(')
+    {
+        if let Some(n) = math::Metrics::current(style.font_size).number(val, parent.width) {
+            computed = math::fmt(if matches!(prop, "order" | "column-count") {
+                (n + 0.5).floor()
+            } else {
+                n
+            });
+            &computed
+        } else {
+            val
+        }
+    } else {
+        val
+    };
     // Logical sizing longhands resolve to physical width/height (the engine's LTR horizontal-tb
     // assumption), so the existing physical arms below handle them (incl. percentage / min-max).
     let prop = match prop {
@@ -2135,7 +2156,15 @@ pub(crate) fn apply_declaration(
         }
         "transform" => {
             let v = val.trim();
-            if v.eq_ignore_ascii_case("none") {
+            style.extra_properties.remove(prop);
+            if let Some(m) = rotation_3d(v, style.font_size) {
+                style.transform = Some([m[0], m[1], m[4], m[5], 0., 0.].map(|n| n as f32));
+                style.transform_percent = [0.; 4];
+                style.extra_properties.insert(
+                    prop.into(),
+                    format!("matrix3d({})", m.map(math::fmt).join(", ")),
+                );
+            } else if v.eq_ignore_ascii_case("none") {
                 style.transform = None;
                 style.transform_percent = [0.; 4];
             } else if let Some((matrix, percent)) = parse_transform(v, style.font_size) {
@@ -2342,34 +2371,7 @@ pub(crate) fn apply_declaration(
             "vertical-lr" | "sideways-lr" => style.writing_mode = WritingMode::VerticalLr,
             _ => {}
         },
-        "display" => match val.trim().to_ascii_lowercase().as_str() {
-            "inherit" => {
-                style.display = parent.display;
-                style.grid_lanes = parent.grid_lanes;
-            }
-            "none" => style.display = Display::None,
-            "contents" => style.display = Display::Contents,
-            "block" => style.display = Display::Block,
-            "inline" | "initial" | "unset" => style.display = Display::Inline,
-            "inline-block" => style.display = Display::InlineBlock,
-            "flex" => style.display = Display::Flex,
-            "inline-flex" => style.display = Display::InlineFlex,
-            "grid" | "grid-lanes" => {
-                style.display = Display::Grid;
-                style.grid_lanes = val.trim().eq_ignore_ascii_case("grid-lanes");
-            }
-            "inline-grid" => style.display = Display::InlineGrid,
-            "table" => style.display = Display::Table,
-            "table-row" => style.display = Display::TableRow,
-            "table-cell" => style.display = Display::TableCell,
-            "table-row-group" => style.display = Display::TableRowGroup,
-            "table-header-group" => style.display = Display::TableHeaderGroup,
-            "table-footer-group" => style.display = Display::TableFooterGroup,
-            "table-caption" => style.display = Display::TableCaption,
-            "table-column" => style.display = Display::TableColumn,
-            "table-column-group" => style.display = Display::TableColumnGroup,
-            _ => {}
-        },
+        "display" => style.set_display(val.trim(), parent),
         "position-area" => {
             let value = match val.trim().to_ascii_lowercase().as_str() {
                 "inherit" => Some(parent.get_property(prop)),
@@ -2503,12 +2505,9 @@ pub(crate) fn apply_declaration(
             }
         }
         "scale" => {
-            if let Some(value) =
-                math::Metrics::current(style.font_size).computed_number(val, parent.width)
-            {
-                style.extra_properties.insert("scale".into(), value);
-            } else if val == "none" {
-                style.extra_properties.remove("scale");
+            let context = (math::Metrics::current(style.font_size), parent.width);
+            if let Some(value) = math::scale(val, Some(context)) {
+                style.extra_properties.insert(prop.into(), value);
             }
         }
         "z-index" => {

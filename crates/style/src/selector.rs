@@ -773,11 +773,11 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
                         }
                         "slotted" if double_colon => {
                             let arg = pe_arg.as_deref()?.trim();
-                            let (_, _, pseudo) = parse_compound(arg)?;
-                            if arg.is_empty() || pseudo.is_some() {
-                                return None;
-                            }
-                            Some(PseudoElement::Other(format!("slotted({arg})")))
+                            let tail: String = chars[after_pe..].iter().collect();
+                            let (key, specificity) = parse_slotted(arg, &tail, false)?;
+                            spec.add(specificity);
+                            after_pe = n;
+                            Some(PseudoElement::Other(key))
                         }
                         "before" if pe_arg.is_none() => Some(PseudoElement::Before),
                         "after" if pe_arg.is_none() => Some(PseudoElement::After),
@@ -853,6 +853,74 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
         }
     }
     Some((compound, spec, pseudo_element))
+}
+
+/// ::slotted() takes exactly one compound, followed only by a tree-abiding
+/// pseudo-element or a forgiving selector-list pseudo-class. A supports
+/// query must reject the latter when its arguments cannot follow ::slotted.
+fn parse_slotted(arg: &str, tail: &str, strict: bool) -> Option<(String, Spec)> {
+    let arg = arg.trim();
+    let (_, mut spec, pseudo) = parse_compound(arg)?;
+    if arg.is_empty() || pseudo.is_some() {
+        return None;
+    }
+    let suffix = tail.to_ascii_lowercase();
+    match suffix.as_str() {
+        "" => {}
+        "::before"
+        | "::after"
+        | "::details-content"
+        | "::file-selector-button"
+        | "::placeholder"
+        | "::marker"
+        | "::picker(select)"
+        | "::picker-icon"
+        | "::scroll-marker-group"
+        | "::scroll-marker"
+        | "::checkmark" => spec.c += 1,
+        s if s.starts_with("::scroll-button(") => {
+            let direction = s
+                .strip_prefix("::scroll-button(")?
+                .strip_suffix(')')?
+                .trim();
+            if !matches!(
+                direction,
+                "*" | "up"
+                    | "right"
+                    | "down"
+                    | "left"
+                    | "block-start"
+                    | "block-end"
+                    | "inline-start"
+                    | "inline-end"
+            ) {
+                return None;
+            }
+            spec.c += 1;
+        }
+        s if !strict && (s.starts_with(":is(") || s.starts_with(":where(")) => {
+            let (_, body) = s.split_once('(')?;
+            let body = body.strip_suffix(')')?;
+            let mut depth = 0usize;
+            for c in body.chars() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.checked_sub(1)?,
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            return Some((format!("slotted({arg}){tail}"), spec));
+        }
+        _ => return None,
+    }
+    Some((format!("slotted({arg}){suffix}"), spec))
+}
+
+pub fn slotted_pseudo(arg: &str, tail: &str, strict: bool) -> Option<String> {
+    parse_slotted(arg, tail, strict).map(|(key, _)| key)
 }
 
 /// Validate and normalize a pseudo-element `name` (already lowercased) plus its optional functional
@@ -1429,39 +1497,65 @@ pub(crate) fn split_selector_list(s: &str) -> Vec<String> {
 
 /// Parse an `An+B` micro-syntax (`odd`, `even`, `3`, `2n`, `2n+1`, `-n+3`, `n`).
 pub fn parse_nth(arg: &str) -> Option<NthArg> {
-    let s: String = arg
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    if s == "odd" {
+    fn integer(digits: &str, negative: bool) -> Option<i32> {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // Clamp while accumulating so the negative limit is representable.
+        Some(digits.bytes().fold(0i32, |n, b| {
+            let digit = i32::from(b - b'0');
+            n.saturating_mul(10)
+                .saturating_add(if negative { -digit } else { digit })
+        }))
+    }
+    fn signed(s: &str) -> Option<i32> {
+        integer(s.strip_prefix(['+', '-']).unwrap_or(s), s.starts_with('-'))
+    }
+    let whitespace = [' ', '\n', '\r', '\t', '\x0c'];
+    let s = arg.trim_matches(whitespace);
+    if s.eq_ignore_ascii_case("odd") {
         return Some(NthArg { a: 2, b: 1 });
     }
-    if s == "even" {
+    if s.eq_ignore_ascii_case("even") {
         return Some(NthArg { a: 2, b: 0 });
     }
-    if let Some(npos) = s.find('n') {
-        let a_str = &s[..npos];
-        let a = match a_str {
-            "" | "+" => 1,
-            "-" => -1,
-            _ => a_str.parse::<i32>().ok()?,
-        };
-        let rest = &s[npos + 1..];
-        let b = if rest.is_empty() {
-            0
-        } else {
-            // rest is like "+1" / "-3".
-            rest.parse::<i32>().ok()?
-        };
-        Some(NthArg { a, b })
-    } else {
-        // Plain integer B.
-        Some(NthArg {
+    let Some((coefficient, tail)) = s.split_once(['n', 'N']) else {
+        return Some(NthArg {
             a: 0,
-            b: s.parse::<i32>().ok()?,
-        })
+            b: signed(s)?,
+        });
+    };
+    // The leading sign, coefficient and n must be contiguous. Whitespace
+    // can surround the offset sign, but must never join separate numbers.
+    let a = match coefficient {
+        "" | "+" => 1,
+        "-" => -1,
+        _ => signed(coefficient)?,
+    };
+    let tail = tail.trim_start_matches(whitespace);
+    let b = if tail.is_empty() {
+        0
+    } else {
+        let digits = tail
+            .strip_prefix(['+', '-'])?
+            .trim_start_matches(whitespace);
+        integer(digits, tail.starts_with('-'))?
+    };
+    Some(NthArg { a, b })
+}
+
+impl std::fmt::Display for NthArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.a {
+            0 => return write!(f, "{}", self.b),
+            1 => f.write_str("n")?,
+            -1 => f.write_str("-n")?,
+            a => write!(f, "{a}n")?,
+        }
+        if self.b != 0 {
+            write!(f, "{:+}", self.b)?
+        }
+        Ok(())
     }
 }
 
@@ -2183,7 +2277,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          ul { display: block; margin: 1em 0; padding-left: 40px; list-style-type: disc }
          ol { display: block; margin: 1em 0; padding-left: 40px; list-style-type: decimal }
          ul ul, ul ol, ol ul, ol ol, menu ul, menu ol { margin-block: 0 }
-         li { display: block }
+         li { display: list-item }
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
          center { display: block; text-align: -webkit-center }
