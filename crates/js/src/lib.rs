@@ -8901,6 +8901,40 @@ mod tests {
     }
 
     #[test]
+    fn document_all_is_distinct_from_missing_values_and_tracks_the_document() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const all = document.all;
+            const result = document.createElement('section');
+            const missing = ({}).hideContents;
+            result.hidden = missing === all ? 'unexpected' : missing;
+            const before = all.length;
+            result.id = 'match';
+            document.body.appendChild(result);
+            const second = document.createElement('input');
+            second.name = 'match';
+            document.body.appendChild(second);
+            const matches = all.match;
+            const checks = [
+                !result.hidden, typeof all === 'undefined', !all,
+                all == null, all == undefined, all !== undefined, all !== null,
+                all === document.all, all instanceof HTMLAllCollection,
+                all.length === before + 2, all[0] === document.documentElement,
+                all.item('0') === all(0), all() === null, all('absent') === null,
+                matches instanceof HTMLCollection, matches.length === 2,
+                matches[0] === result, all.namedItem('match')[1] === second
+            ];
+            second.remove();
+            checks.push(matches.length === 1, all('match') === result, all.match === result);
+            checks.map((ok,i)=>ok ? '' : i+'!').join('')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some(""));
+    }
+
+    #[test]
     fn node_list_and_html_collection_have_correct_brand_and_liveness() {
         let out = env_eval(
             "https://example.com/",

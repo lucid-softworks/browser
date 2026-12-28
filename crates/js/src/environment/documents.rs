@@ -377,6 +377,15 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     api.install(ctx, "Document", Some("Node"), false)?;
     let proto = prototype(ctx, "Document")?;
     collections::queries::install_methods(ctx, &proto, 9)?;
+    let all = ctx.new_native_fn(
+        "get all",
+        0,
+        Rc::new(|ctx, doc, _| {
+            let id = root_id(ctx, &doc)?;
+            collections::all::get(ctx, &doc, id)
+        }),
+    );
+    ctx.define_accessor_value(&proto, "all", Some(all), None, true);
     for name in ["HTMLDocument", "XMLDocument"] {
         api.install(ctx, name, Some("Document"), false)?;
     }

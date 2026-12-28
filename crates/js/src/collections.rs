@@ -4,6 +4,7 @@ use super::*;
 use indexmap::IndexMap;
 use Value::{Bool, Null, Num, Undefined};
 type Js<T = Value> = Result<T, Value>;
+pub(super) mod all;
 mod deferred;
 pub(super) mod files;
 pub(super) mod queries;
@@ -64,7 +65,7 @@ fn item(ctx: &mut Ctx, list: &Value, i: usize) -> Js {
     }
     Ok(v)
 }
-fn names(ctx: &mut Ctx, list: &Value) -> Js<IndexMap<String, usize>> {
+fn names(ctx: &mut Ctx, list: &Value, all: bool) -> Js<IndexMap<String, usize>> {
     let mut names = IndexMap::new();
     let state = host_state(ctx);
     for i in 0..len(ctx, list)? {
@@ -84,7 +85,7 @@ fn names(ctx: &mut Ctx, list: &Value) -> Js<IndexMap<String, usize>> {
             continue;
         };
         for key in ["id", "name"] {
-            if key == "name" && e.namespace.is_some() {
+            if key == "name" && !all::supports_name(e, all) {
                 continue;
             }
             if let Some(s) = e.attrs.get(key).filter(|s| !s.is_empty()) {
@@ -103,7 +104,8 @@ fn keys(ctx: &mut Ctx, target: &Value, bag: &Value, html: bool) -> Js {
     let n = len(ctx, &list)?;
     let mut keys: indexmap::IndexSet<String> = (0..n).map(|i| i.to_string()).collect();
     if html {
-        keys.extend(names(ctx, &list)?.into_keys())
+        let all = all::root_id(ctx, bag)?.is_some();
+        keys.extend(names(ctx, &list, all)?.into_keys())
     }
     let own = reflect(ctx, "ownKeys", std::slice::from_ref(target))?;
     let mut symbols = vec![];
@@ -144,6 +146,7 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
         }
     }
     let list = items(ctx, &bag)?;
+    let all = all::root_id(ctx, &bag)?;
     let i = if let Some(i) = pos {
         if i >= len(ctx, &list)? {
             return match op {
@@ -152,17 +155,21 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             };
         }
         i
-    } else if let Some(i) = names(ctx, &list)?.get(&**key) {
+    } else if let Some(i) = names(ctx, &list, all.is_some())?.get(&**key) {
         *i
     } else {
         return reflect(ctx, op, args);
+    };
+    let value = |ctx: &mut Ctx| match (all, pos) {
+        (Some(id), None) => all::named(ctx, id, key),
+        _ => item(ctx, &list, i),
     };
     match op {
         "has" => Ok(Bool(true)),
         "set" => Ok(Bool(false)),
         "getOwnPropertyDescriptor" => {
             let desc = ctx.new_object_with_proto(&Null);
-            let value = item(ctx, &list, i)?;
+            let value = value(ctx)?;
             for (k, v) in [
                 ("value", value),
                 ("writable", Bool(false)),
@@ -173,11 +180,16 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             }
             Ok(desc)
         }
-        _ => item(ctx, &list, i),
+        _ => value(ctx),
     }
 }
 fn method(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> Js {
     let bag = record(ctx, &obj)?;
+    if class == "HTMLAllCollection" && op != "length" {
+        let id = all::root_id(ctx, &bag)?
+            .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+        return all::lookup(ctx, id, args.first(), op == "namedItem");
+    }
     if class == "FileList" {
         files::check(ctx, &bag)?;
         if op == "item" && args.is_empty() {
@@ -191,7 +203,7 @@ fn method(ctx: &mut Ctx, obj: Value, class: &str, op: &str, args: &[Value]) -> J
             return Ok(Null);
         }
         let list = items(ctx, &bag)?;
-        return match names(ctx, &list)?.get(&*key) {
+        return match names(ctx, &list, false)?.get(&*key) {
             Some(&i) => item(ctx, &list, i),
             None => Ok(Null),
         };
@@ -229,6 +241,9 @@ fn make(ctx: &mut Ctx, class: &str, html: bool, args: &[Value]) -> Js {
 }
 fn proxy(ctx: &mut Ctx, class: &str, bag: Value) -> Js {
     let target = ctx.new_object_with_proto(&root(ctx, class));
+    wrap_proxy(ctx, target, bag)
+}
+fn wrap_proxy(ctx: &mut Ctx, target: Value, bag: Value) -> Js {
     let proxy = ctx.construct_value(
         root(ctx, "collections.proxy"),
         &[target.clone(), root(ctx, "collections.handler")],
@@ -240,7 +255,9 @@ fn proxy(ctx: &mut Ctx, class: &str, bag: Value) -> Js {
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let weak = ctx.member_get(&g, "WeakMap")?;
-    let map = ctx.construct_value(weak, &[])?;
+    let map = ctx.construct_value(weak.clone(), &[])?;
+    let all = ctx.construct_value(weak, &[])?;
+    ctx.set_realm_value_for_host(&g, "collections.all", all);
     let reflect = ctx.member_get(&g, "Reflect")?;
     let copy = ctx.new_object_with_proto(&Null);
     let handler = ctx.new_object_with_proto(&Null);
@@ -288,6 +305,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ("StyleSheetList", false, ""),
         ("FileList", false, ""),
         ("HTMLCollection", true, "__makeHTMLCollection"),
+        ("HTMLAllCollection", true, ""),
     ] {
         let ctor = api.define(ctx, class, None, true)?;
         let p = ctx.member_get(&ctor, "prototype")?;
