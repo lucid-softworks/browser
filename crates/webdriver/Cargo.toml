@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+experimental-webgl = ["engine/experimental-webgl"]
+
 [dependencies]
 browser-identity = { path = "../identity" }
 engine = { path = "../engine" }

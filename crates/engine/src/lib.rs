@@ -10750,6 +10750,153 @@ mod tests {
         assert_eq!(at(e.render(), 0, 0), [255, 0, 0, 255]);
     }
 
+    #[cfg(not(feature = "experimental-webgl"))]
+    #[test]
+    fn webgl_default_build_does_not_offer_contexts() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "browser_no_webgl.html");
+        assert_eq!(e.console_eval("var c=document.querySelector('canvas'); [typeof WebGLRenderingContext,c.getContext('webgl')===null,c.getContext('experimental-webgl')===null,!!c.getContext('2d')].join()"), "undefined,true,true,true");
+    }
+
+    #[cfg(feature = "experimental-webgl")]
+    #[test]
+    fn webgl_triangle_matches_canvas_and_lower_left_readback() {
+        let html = r#"<body style="margin:0"><canvas width="32" height="32"></canvas><script>
+          var c=document.querySelector('canvas'), g=c.getContext('webgl');
+          function shader(type,src){
+            const shader=g.createShader(type);
+            g.shaderSource(shader,src);
+            g.compileShader(shader);
+            if(!g.getShaderParameter(shader,g.COMPILE_STATUS)) throw Error(g.getShaderInfoLog(shader));
+            return shader;
+          }
+          var p=g.createProgram();
+          g.attachShader(p,shader(g.VERTEX_SHADER,'attribute vec2 pos; void main(){gl_Position=vec4(pos,0.0,1.0);}'));
+          g.attachShader(p,shader(g.FRAGMENT_SHADER,'precision mediump float; uniform vec4 tint; void main(){gl_FragColor=tint;}'));
+          g.linkProgram(p);
+          g.useProgram(p);
+          g.uniform4f(g.getUniformLocation(p,'tint'),1,0,0,1);
+          g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+          g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1, 1,-1, -1,1]),g.STATIC_DRAW);
+          var index=g.getAttribLocation(p,'pos');
+          g.enableVertexAttribArray(index);
+          g.vertexAttribPointer(index,2,g.FLOAT,false,0,0);
+          g.clearColor(0,0,1,1);
+          g.clear(g.COLOR_BUFFER_BIT);
+          g.drawArrays(g.TRIANGLES,0,3);
+          function pixel(x,y){
+            const v=new Uint8Array(4);
+            g.readPixels(x,y,1,1,g.RGBA,g.UNSIGNED_BYTE,v);
+            return v.join();
+          }
+        </script>"#;
+        let (mut e, at) = canvas_render_px(html, "browser_webgl_triangle.html");
+        assert_eq!(e.console_eval("[g instanceof WebGLRenderingContext,g===c.getContext('experimental-webgl'),c.getContext('2d')===null,c.getContext('webgl2')===null,g.getProgramParameter(p,g.LINK_STATUS),g.getParameter(g.MAX_VERTEX_ATTRIBS),g.getError()].join()"),"true,true,true,true,true,8,0");
+        assert_eq!(
+            e.console_eval("[pixel(2,2),pixel(29,29),g.getError()].join()"),
+            "255,0,0,255,0,0,255,255,0"
+        );
+        let fb = e.render();
+        assert_eq!(at(fb, 2, 29), [255, 0, 0, 255]);
+        assert_eq!(at(fb, 29, 2), [0, 0, 255, 255]);
+        assert_eq!(e.console_eval("g.drawArrays(g.TRIANGLES,1,3); [g.getError()===g.INVALID_OPERATION,g.getError()].join()"),"true,0");
+        assert_eq!(e.console_eval("g.enable(g.SCISSOR_TEST);g.scissor(1,1,2,2);g.clearColor(0,1,0,1);g.clear(g.COLOR_BUFFER_BIT);[pixel(2,2),pixel(3,3),pixel(-1,0)].join()"), "0,255,0,255,255,0,0,255,0,0,0,0");
+        assert_eq!(
+            e.console_eval("c.width=16;[g.drawingBufferWidth,pixel(2,2)].join()"),
+            "16,0,0,0,0"
+        );
+        assert_eq!(e.console_eval("var bad=g.createShader(g.VERTEX_SHADER);g.shaderSource(bad,'void main(){gl_Position=unknown;}');g.compileShader(bad);[g.getShaderParameter(bad,g.COMPILE_STATUS),!!g.getShaderInfoLog(bad)].join()"),"false,true");
+    }
+
+    #[cfg(feature = "experimental-webgl")]
+    #[test]
+    fn webgl_indexed_draws_validate_offsets_and_enable_uint_per_context() {
+        let html = r#"<canvas width="8" height="8"></canvas><script>
+        var g=document.querySelector('canvas').getContext('webgl');
+        var program=g.createProgram();
+        function attach(type,src){
+            var shader=g.createShader(type);
+            g.shaderSource(shader,src);
+            g.compileShader(shader);
+            g.attachShader(program,shader);
+        }
+        attach(g.VERTEX_SHADER,'attribute vec2 uv; void main(){gl_Position=vec4(uv,0.,1.);}');
+        attach(g.FRAGMENT_SHADER,'precision mediump float; void main(){gl_FragColor=vec4(1.);}');
+        g.linkProgram(program);
+        g.useProgram(program);
+        var positions=g.createBuffer();
+        g.bindBuffer(g.ARRAY_BUFFER,positions);
+        g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),g.STATIC_DRAW);
+        g.enableVertexAttribArray(0);
+        g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);
+        g.bindBuffer(g.ELEMENT_ARRAY_BUFFER,g.createBuffer());
+        function indices(arr){g.bufferData(g.ELEMENT_ARRAY_BUFFER,arr,g.STATIC_DRAW)}
+        function draw(type,offset){
+            g.drawElements(g.TRIANGLES,3,type,offset);
+            return g.getError();
+        }
+        function red(x){
+            var v=new Uint8Array(4);
+            g.readPixels(x,x,1,1,g.RGBA,g.UNSIGNED_BYTE,v);
+            return v[0];
+        }
+        indices(new Uint16Array([0,1,2,2,1,3]));
+        </script>"#;
+        let (mut e, _) = canvas_render_px(html, "browser_webgl_index_buffer.html");
+        assert_eq!(e.console_eval("[draw(g.UNSIGNED_SHORT,6),red(1),red(6),draw(g.UNSIGNED_SHORT,1)===g.INVALID_OPERATION,draw(g.UNSIGNED_SHORT,8)===g.INVALID_OPERATION].join()"),"0,0,255,true,true");
+        assert_eq!(e.console_eval("indices(new Uint8Array([0,1,4]));[draw(g.UNSIGNED_BYTE,0)===g.INVALID_OPERATION,red(1)].join()"),"true,0");
+        assert_eq!(e.console_eval("indices(new Uint32Array([0,1,2]));[draw(g.UNSIGNED_INT,0)===g.INVALID_ENUM,g.getSupportedExtensions().includes('OES_element_index_uint'),g.getExtension('unknown')===null,!!g.getExtension('OES_element_index_uint'),draw(g.UNSIGNED_INT,0),red(1)].join()"),"true,true,true,true,0,255");
+        assert_eq!(
+            e.console_eval(
+                "g.bindBuffer(g.ELEMENT_ARRAY_BUFFER,positions);g.getError()===g.INVALID_OPERATION"
+            ),
+            "true"
+        );
+    }
+
+    #[cfg(feature = "experimental-webgl")]
+    #[test]
+    fn webgl_rejects_excessive_allocations_and_missing_arguments() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=4 height=4></canvas>",
+            "browser_webgl_limits.html",
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            var c=document.querySelector("canvas"), g=c.getContext("webgl");
+            function missing(){try{g.clearColor(1)}catch(e){return e instanceof TypeError}}
+            var buf=g.createBuffer();
+            g.bindBuffer(g.ARRAY_BUFFER,buf);
+            g.vertexAttribPointer(0,2,g.FLOAT,false,0,4294967296);
+            var invalidOffset=g.getError()===g.INVALID_VALUE;
+            g.drawElements(g.TRIANGLES,3,g.UNSIGNED_BYTE,4294967296);
+            invalidOffset=invalidOffset && g.getError()===g.INVALID_VALUE;
+            var huge=new Uint8Array(16777217);
+            Object.defineProperty(huge,"byteLength",{value:1});
+            g.bufferData(g.ARRAY_BUFFER,huge,g.STATIC_DRAW);
+            [g.getError()===g.OUT_OF_MEMORY,invalidOffset && missing(),g.getError()].join()
+        "#
+            ),
+            "true,true,0"
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            g.readPixels(0,0,2147483647,2147483647,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array(4));
+            c.width=8192; c.height=8192;
+            [g.getError()===g.INVALID_OPERATION,g.drawingBufferWidth,__canvasLists().length].join()
+        "#
+            ),
+            "true,0,0"
+        );
+        assert_eq!(e.console_eval(r#"
+            c.width=4; c.height=4;
+            var contexts=[g];
+            for(let i=0;i<4;i++) contexts.push(document.createElement('canvas').getContext('webgl'));
+            [g.drawingBufferWidth,contexts.filter(Boolean).length,contexts[4]===null,c.getContext('webgl')===g].join()
+        "#),"4,4,true,true");
+    }
+
     #[test]
     fn canvas_fill_rect_paints_red_inside_only() {
         // A 200x120 canvas at the top-left; fill a red rect at (10,10,50,40).
