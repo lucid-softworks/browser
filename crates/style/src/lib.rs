@@ -3035,6 +3035,19 @@ mod tests {
     }
 
     #[test]
+    fn matches_rejects_unknown_pseudos_except_in_forgiving_lists() {
+        let doc = html::parse("<input>");
+        let id = elem(&doc, |e| e.tag == "input");
+        for sel in [":input", "input, :unknown", ":not(:unknown)"] {
+            assert_eq!(element_matches(&doc, id, sel), None, "{sel}");
+        }
+        assert_eq!(
+            element_matches(&doc, id, ":is(:unknown, input)"),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn has_relative_selectors_follow_the_anchor() {
         let doc = html::parse("<main class=cover><i></i> text <b><em></em></b></main><aside></aside><footer></footer>");
         let id = elem(&doc, |e| e.tag == "main");

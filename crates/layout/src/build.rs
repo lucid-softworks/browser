@@ -350,7 +350,8 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         font_family: cs.font_family.as_deref().map(Box::from),
         // Only allocate the extras box when the element actually has a gradient/shadow/transform/
         // border-radius (all rare). border-radius lives here to keep the common PaintStyle small.
-        extras: if cs.background_gradient.is_some()
+        extras: if cs.clip_rect.is_some()
+            || cs.background_gradient.is_some()
             || !cs.box_shadows.is_empty()
             || cs.transform.is_some()
             || cs.border_radius != 0.0
@@ -361,6 +362,14 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
             || cs.extra_properties.contains_key("object-position")
         {
             Some(Box::new(PaintExtras {
+                clip_rect: if matches!(
+                    cs.position,
+                    style::Position::Absolute | style::Position::Fixed
+                ) {
+                    cs.clip_rect.as_deref().copied()
+                } else {
+                    None
+                },
                 object_position: cs.object_position(),
                 gradient_tile: match (cs.background_repeat, &cs.background_size) {
                     (style::BgRepeat::NoRepeat, style::BgSize::Exact(w, h))

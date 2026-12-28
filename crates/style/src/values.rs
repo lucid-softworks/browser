@@ -415,6 +415,8 @@ pub struct ComputedStyle {
     pub box_sizing: BoxSizing,
     /// CSS `visibility`. Inherited.
     pub visibility: Visibility,
+    /// Legacy CSS clip rectangle, in top/right/bottom/left order. None edges are auto.
+    pub clip_rect: Option<Box<[Option<f32>; 4]>>,
     /// CSS `position`. Not inherited.
     pub position: Position,
     /// CSS `float`. Not inherited.

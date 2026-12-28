@@ -990,9 +990,16 @@ impl Engine {
                     let iw = (ix1 - ix0).max(0.0);
                     let ih = (iy1 - iy0).max(0.0);
                     let overlap = iw * ih;
-                    let elem_area = (rect.width * rect.height).max(1.0);
-                    let is_intersecting = overlap > 0.0;
-                    let ratio = (overlap / elem_area).clamp(0.0, 1.0);
+                    // Touching edges intersect, including zero-area scroll sentinels.
+                    let is_intersecting = ix1 >= ix0 && iy1 >= iy0;
+                    let elem_area = rect.width * rect.height;
+                    let ratio = if elem_area > 0.0 {
+                        (overlap / elem_area).clamp(0.0, 1.0)
+                    } else if is_intersecting {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     let key = (t.observer_id, t.node_id);
                     let changed = match self.prev_intersecting.get(&key) {
                         Some(&prev) => prev != is_intersecting,

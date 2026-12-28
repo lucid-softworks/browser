@@ -1746,7 +1746,10 @@ fn scan_groups(
 pub fn element_matches(doc: &dom::Document, id: dom::NodeId, selectors: &str) -> Option<bool> {
     let mut matched = false;
     for group in split_selector_list(selectors) {
-        let selector = parse_complex(&group)?;
+        let mut selector = parse_complex(&group)?;
+        if !prepare_query(&mut selector, None) {
+            return None;
+        }
         if !matched && selector.pseudo_element.is_none() {
             matched = complex_matches(doc, id, &selector);
         }

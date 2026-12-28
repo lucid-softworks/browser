@@ -291,6 +291,11 @@ pub(crate) fn position_of(
     boxx: &LayoutBox,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
 ) -> style::Position {
+    // Generated text and carets carry the originating node for hit testing.
+    // Only its principal box participates in positioning.
+    if matches!(boxx.content, BoxContent::Text(_) | BoxContent::Caret) {
+        return style::Position::Static;
+    }
     style_of(boxx, styles)
         .map(|cs| cs.position)
         .unwrap_or(style::Position::Static)

@@ -342,11 +342,50 @@ impl Engine {
         self.load_url_inner(url, false, Some(&mut preview), None)
     }
 
+    fn paint_html_prefix(
+        &mut self,
+        bytes: &[u8],
+        url: &str,
+        mime: &str,
+        paint: &mut dyn FnMut(Framebuffer),
+    ) -> Option<(NavigationCss, Vec<css::Stylesheet>)> {
+        let doc = html::parse_bytes(bytes, mime);
+        let base = base_url(&doc, url);
+        let (css, styles) = NavigationCss::preview(&doc, &base)?;
+        self.state = LoadState::Loaded {
+            url: url.to_owned(),
+            doc: Some(doc),
+            styles,
+            console: Vec::new(),
+            images: HashMap::new(),
+            image_sources: None,
+        };
+        self.layout_cache = None;
+        self.bg_bitmaps.clear();
+        self.canvas_bg = None;
+        let dw = (self.vp_w as f32 * self.scale).round().max(1.) as u32;
+        let dh = (self.vp_h as f32 * self.scale).round().max(1.) as u32;
+        self.ensure_layout(dw, dh, 0.);
+        if !self.has_layout_content() {
+            return None;
+        }
+        // Skip mask and SVG resource loading while the response is open.
+        self.mask_bitmaps.clear();
+        if let Some(cache) = self.layout_cache.as_mut() {
+            cache.bitmaps_ready = true;
+        }
+        paint(self.render_owned());
+        let LoadState::Loaded { styles, .. } = &mut self.state else {
+            return None;
+        };
+        Some((css, std::mem::take(styles)))
+    }
+
     fn load_url_inner(
         &mut self,
         url: &str,
         fetch_icon: bool,
-        preview: Option<&mut dyn FnMut(Framebuffer)>,
+        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
         deadline: Option<Instant>,
     ) -> i32 {
         let _host = self.js_context.enter();
@@ -396,11 +435,32 @@ impl Engine {
         // (some sites are http-only), unless HSTS pins the host to https. A real HTTP error status
         // is NOT a fallback trigger. Each attempt streams into a fresh parser.
         let mut target = fixup.url;
+        let mut prefix_styles = None;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
-            let result = net::fetch_navigation_until(&target, deadline, &mut |chunk| {
+            let result = net::fetch_navigation_chunks(&target, deadline, &mut |chunk, hint| {
+                // Try an early screen of text, then retry once for large heads. The full
+                // parse will check the base URL and stylesheet list again.
+                let before = parser.bytes().len();
                 parser.feed(chunk);
+                if preview.is_some()
+                    && prefix_styles.is_none()
+                    && [12 * 1024, 32 * 1024]
+                        .into_iter()
+                        .any(|limit| before < limit && parser.bytes().len() >= limit)
+                {
+                    if let (Some(paint), Some((url, mime))) = (preview.as_deref_mut(), hint) {
+                        if mime
+                            .split(';')
+                            .next()
+                            .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
+                        {
+                            prefix_styles =
+                                self.paint_html_prefix(parser.bytes(), url, mime, paint);
+                        }
+                    }
+                }
                 // Partial frames are pure cost when nobody is listening — only paint when a frame
                 // callback is installed.
                 if !streaming {
@@ -484,30 +544,17 @@ impl Engine {
                     meta.final_url.clone()
                 };
 
-                // Limit the extra DOM copy and layout to small, self-styled pages.
-                // Avoid flashing unstyled content before external stylesheets.
+                // Bound the extra snapshot for desktop previews. Use the sheets
+                // collected for font discovery so linked CSS is ready before paint.
                 let preview = preview.filter(|_| {
                     looks_html
                         && !is_image
                         && !is_xml
-                        && body_size <= 64 * 1024
+                        && body_size <= 512 * 1024
                         && (meta.final_url.starts_with("https://")
                             || meta.final_url.starts_with("http://"))
-                        && collect_style_sources(&final_doc, &base)
-                            .iter()
-                            .all(|source| {
-                                matches!(source, StyleSource::Inline(css, _)
-                                if !css.contains("@import") && !css.contains("@font-face"))
-                            })
                 });
-                if preview.is_some() {
-                    self.install_partial(final_doc.clone(), &meta.final_url);
-                    let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
-                    let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
-                    self.ensure_layout(dw, dh, 0.);
-                    self.update_bg_image_bitmaps();
-                }
-
+                let previewed = preview.is_some();
                 let mut console: Vec<String> = Vec::new();
                 // Resolve the favicon URL from the parsed document (pre-script `<link rel=icon>` /
                 // origin fallback) before `final_doc` is moved into the JS session; it's fetched +
@@ -517,7 +564,7 @@ impl Engine {
                 } else {
                     None
                 };
-                let mut navigation_css = NavigationCss::default();
+                let (mut navigation_css, mut early_styles) = prefix_styles.unwrap_or_default();
                 let doc = if scriptable {
                     // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
                     // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
@@ -527,10 +574,29 @@ impl Engine {
                     // Load @font-face web fonts before scripts so the seed layout measures text in
                     // the right font (the inline cascade below names the family; the face is loaded
                     // here from the page's stylesheets, including external ones like WPT's ahem.css).
-                    self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
-                    let initial_rects = if preview.is_some() {
+                    let initial_rects = if previewed {
+                        navigation_css.refresh(&final_doc, &base, &mut early_styles, &mut console);
+                        let styles = early_styles;
+                        self.load_web_fonts(&styles, &base, &final_doc);
+                        self.state = LoadState::Loaded {
+                            url: meta.final_url.clone(),
+                            doc: Some(final_doc.clone()),
+                            styles,
+                            console: Vec::new(),
+                            images: HashMap::new(),
+                            image_sources: None,
+                        };
+                        self.layout_cache = None;
+                        let dw = ((self.vp_w as f32) * self.scale).round().max(1.) as u32;
+                        let dh = ((self.vp_h as f32) * self.scale).round().max(1.) as u32;
+                        self.ensure_layout(dw, dh, 0.);
+                        // The early frame has no background images yet. Never reuse
+                        // per-node bitmaps from the previous document.
+                        self.bg_bitmaps.clear();
+                        self.canvas_bg = None;
                         self.layout_snapshot()
                     } else {
+                        self.load_web_fonts_early(&final_doc, &base, &mut navigation_css);
                         let inline_styles = collect_inline_stylesheets(&final_doc, &base);
                         let no_images: PageImages = HashMap::new();
                         compute_initial_rects(
@@ -577,10 +643,17 @@ impl Engine {
                 // images after that (script-inserted/mutated `src` are seen). Reuse CSS fetched for font discovery.
                 let mut styles = Vec::new();
                 if let Some(d) = &doc {
-                    let sources = navigation_css.layout_sources(d, &base);
-                    let (sheets, messages) = navigation_css.collect(sources, &base);
-                    styles = sheets;
-                    console.extend(messages);
+                    if previewed {
+                        if let LoadState::Loaded { styles: early, .. } = &mut self.state {
+                            styles = std::mem::take(early);
+                        }
+                        navigation_css.refresh(d, &base, &mut styles, &mut console);
+                    } else {
+                        let sources = navigation_css.layout_sources(d, &base);
+                        let (sheets, messages) = navigation_css.collect(sources, &base);
+                        styles = sheets;
+                        console.extend(messages);
+                    }
                 }
                 self.navigation_css = Some(navigation_css);
                 let mut images = HashMap::new();

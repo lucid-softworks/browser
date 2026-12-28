@@ -156,6 +156,7 @@ pub struct PaintStyle {
 /// so unstyled boxes (the overwhelming majority) carry only a null pointer and never allocate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintExtras {
+    pub clip_rect: Option<[Option<f32>; 4]>,
     /// Position of fitted image content within the content box. Defaults to center.
     pub object_position: Option<(style::BgLen, style::BgLen)>,
     /// Explicit tile geometry for a non-repeating gradient.
@@ -354,6 +355,20 @@ pub(crate) enum GeneratedPseudo {
 }
 
 impl LayoutBox {
+    /// Resolve CSS clip against the positioned box's border edges.
+    pub fn clip_rect(&self) -> Option<Rect> {
+        let [top, right, bottom, left] = self.style.extras.as_ref()?.clip_rect?;
+        let b = self.dimensions.border_box();
+        let x = left.unwrap_or(0.);
+        let y = top.unwrap_or(0.);
+        Some(Rect {
+            x: b.x + x,
+            y: b.y + y,
+            width: (right.unwrap_or(b.width) - x).max(0.),
+            height: (bottom.unwrap_or(b.height) - y).max(0.),
+        })
+    }
+
     pub(crate) fn max_width(&self, cs: &style::ComputedStyle) -> Option<style::SizeConstraint> {
         self.measured_ch_max_width
             .map(style::SizeConstraint::Px)

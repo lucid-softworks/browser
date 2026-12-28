@@ -39,6 +39,7 @@ impl Default for ComputedStyle {
             display_detail: None,
             box_parent_display: Display::Inline,
             box_sizing: BoxSizing::ContentBox,
+            clip_rect: None,
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
@@ -657,6 +658,10 @@ impl ComputedStyle {
                 WordBreak::KeepAll => "keep-all",
             }
             .to_string(),
+            "clip" => self.clip_rect.as_deref().map_or_else(|| "auto".to_string(), |edges| {
+                let parts = edges.map(|edge| edge.map_or_else(|| "auto".to_string(), px));
+                format!("rect({})", parts.join(", "))
+            }),
             "visibility" => match self.visibility {
                 Visibility::Visible => "visible",
                 Visibility::Hidden => "hidden",

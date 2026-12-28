@@ -26,7 +26,7 @@
 //!
 //! ## Skipped
 //! Filters, object-bounding-box patterns,
-//! `currentColor` (treated as black), CSS class/external-stylesheet styling, percentage lengths
+//! `currentColor` (treated as black), external stylesheet loading, percentage lengths
 //! outside rectangle geometry, and other `preserveAspectRatio` alignments.
 
 use dom::{Document, NodeData, NodeId};
@@ -485,7 +485,22 @@ pub fn rasterize_svg(
     font: Option<&SystemFont>,
     styles: Option<&StyleMap>,
 ) -> DecodedImage {
-    rasterize_with_ids(&SvgIds::new(doc), svg_id, out_w, out_h, font, styles)
+    // Standalone SVG images do not have the embedding document's cascade.
+    // Apply their own style elements without fetching external resources.
+    let embedded = if styles.is_none() {
+        let sheets = crate::collect_inline_stylesheets(doc, "about:blank");
+        (!sheets.is_empty()).then(|| style::cascade(doc, &sheets))
+    } else {
+        None
+    };
+    rasterize_with_ids(
+        &SvgIds::new(doc),
+        svg_id,
+        out_w,
+        out_h,
+        font,
+        styles.or(embedded.as_ref()),
+    )
 }
 
 pub(crate) fn rasterize_with_ids(
@@ -1697,6 +1712,16 @@ mod tests {
         let doc = html::parse(html);
         let id = svg_id(&doc);
         rasterize_svg(&doc, id, w, h, None, None)
+    }
+
+    #[test]
+    fn standalone_svg_uses_embedded_class_fill() {
+        let image = render(
+            r#"<svg viewBox="0 0 8 8"><defs><style>.logo,.text {fill:white}</style></defs><rect class="logo" width="8" height="8"/></svg>"#,
+            8,
+            8,
+        );
+        assert_eq!(px(&image, 4, 4), (255, 255, 255, 255));
     }
 
     #[test]

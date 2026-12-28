@@ -445,6 +445,12 @@ pub(crate) fn paint_box_opacity(
 
     // Save only visible pixels. Nested masks share a bounded scratch budget.
     let outer_clip = fb.clip;
+    if let Some(r) = b.clip_rect() {
+        fb.clip = Some(intersect_clip(
+            outer_clip,
+            xf_rect(xf, r.x, r.y, r.width, r.height),
+        ));
+    }
     let mask = extras
         .and_then(|e| e.mask_gradient.as_deref())
         .filter(|_| axis)

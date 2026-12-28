@@ -574,6 +574,7 @@ pub fn collect_stylesheets(doc: &dom::Document, base: &str) -> (Vec<css::Stylesh
 /// Each pass walks the current sources with its own import cycle guard and limit.
 #[derive(Default)]
 pub(crate) struct NavigationCss {
+    cache_only: bool,
     sources: Vec<StyleSource>,
     base: String,
     bodies: HashMap<String, std::sync::Arc<str>>,
@@ -674,6 +675,18 @@ impl<'scope, 'env> SheetParsers<'scope, 'env> {
 }
 
 impl NavigationCss {
+    /// Never wait for a stylesheet (including imports) while receiving
+    /// the document. Fall back to normal loading on any cache miss.
+    pub(crate) fn preview(doc: &dom::Document, base: &str) -> Option<(Self, Vec<css::Stylesheet>)> {
+        let mut css = Self {
+            cache_only: true,
+            ..Self::default()
+        };
+        let (sheets, errors) = css.collect(collect_style_sources(doc, base), base);
+        css.cache_only = false;
+        errors.is_empty().then_some((css, sheets))
+    }
+
     pub(crate) fn refresh(
         &mut self,
         doc: &dom::Document,
@@ -791,14 +804,22 @@ impl NavigationCss {
         let text = if let Some(text) = self.bodies.get(url) {
             std::sync::Arc::clone(text)
         } else {
-            let resp = match net::fetch(url) {
-                Ok(resp) => resp,
-                Err(e) => {
-                    console.push(format!("[failed to load stylesheet: {url} — {e}]"));
+            let body = if self.cache_only {
+                let Some(body) = net::cached_body(url) else {
+                    console.push(format!("[uncached stylesheet: {url}]"));
                     return;
+                };
+                body
+            } else {
+                match net::fetch(url) {
+                    Ok(resp) => resp.body,
+                    Err(e) => {
+                        console.push(format!("[failed to load stylesheet: {url} — {e}]"));
+                        return;
+                    }
                 }
             };
-            let text: std::sync::Arc<str> = String::from_utf8_lossy(&resp.body).as_ref().into();
+            let text: std::sync::Arc<str> = String::from_utf8_lossy(&body).as_ref().into();
             self.bodies.insert(url.to_owned(), text.clone());
             text
         };

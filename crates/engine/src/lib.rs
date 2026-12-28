@@ -5713,6 +5713,24 @@ mod tests {
         e
     }
 
+    #[test]
+    fn positioned_clip_limits_paint_and_hit_testing() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div id="under" style="height:100px;background:blue"></div><div id="over" style="position:absolute;left:0;top:0;width:100px;height:100px;background:red;clip:rect(0, 40px, 50px, 0)"></div></body>"#,
+            "browser_clip_rect.html",
+            100,
+            100,
+        );
+        assert_eq!(px_at(&e, 20, 20), (255, 0, 0));
+        assert_eq!(px_at(&e, 60, 20), (0, 0, 255));
+        assert_eq!(
+            e.console_eval(
+                "[document.elementFromPoint(20,20).id,document.elementFromPoint(60,20).id].join()"
+            ),
+            "over,under"
+        );
+    }
+
     /// The (r,g,b) of the framebuffer pixel at device (x, y).
     #[cfg(test)]
     fn px_at(e: &Engine, x: i32, y: i32) -> (u8, u8, u8) {
@@ -12380,6 +12398,123 @@ mod tests {
                 .any(|n| n.contains("[skipped bare import: vue]")),
             "expected bare-import note, got {notes:?}"
         );
+    }
+
+    #[test]
+    fn desktop_paints_styled_text_before_response_finishes() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (painted, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|l| !l.is_empty())
+                .for_each(drop);
+            let prefix = format!(
+                "<!doctype html><style>body{{margin:0;background:red}}</style><body>First story{}",
+                " ".repeat(33000)
+            );
+            let tail = "<p id=last>Final story</p>";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prefix}", prefix.len()+tail.len()).unwrap();
+            let early = wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            stream.write_all(tail.as_bytes()).unwrap();
+            early
+        });
+        let mut engine = Engine::new();
+        engine.set_viewport(200, 100, 1.);
+        assert_eq!(
+            engine.load_page(&format!("http://{addr}/"), |frame| {
+                assert_eq!(&frame.pixels[0..3], &[255, 0, 0]);
+                assert!(frame
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[0] < 200));
+                let _ = painted.send(());
+            }),
+            0
+        );
+        assert!(server.join().unwrap());
+        assert_eq!(
+            engine.console_eval("document.getElementById('last').textContent"),
+            "Final story"
+        );
+    }
+
+    #[test]
+    fn desktop_preview_uses_linked_css_and_refreshes_after_script_changes() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for mut stream in listener.incoming().take(2).map(Result::unwrap) {
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let request = lines.next().unwrap();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let (mime, body) = if request.starts_with("GET /style.css ") {
+                    (
+                        "text/css",
+                        "body { margin:0 } div { width:40px; height:40px; background:red }",
+                    )
+                } else {
+                    (
+                        "text/html",
+                        r#"<!doctype html><link rel="stylesheet" href="/style.css"><div></div>
+                        <script>
+                        const rule = document.createElement('style');
+                        rule.textContent = 'div { background:blue }';
+                        document.head.appendChild(rule);
+                        </script>"#,
+                    )
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let mut engine = Engine::new();
+        engine.set_viewport(50, 50, 1.);
+        let mut first = None;
+        assert_eq!(
+            engine.load_page(&format!("http://{addr}/"), |frame| first = Some(frame)),
+            0
+        );
+        server.join().unwrap();
+        let offset = 10 * (50 * 4) + 10 * 4;
+        assert_eq!(first.unwrap().pixels[offset..offset + 3], [255, 0, 0]);
+        assert_eq!(engine.render().pixels[offset..offset + 3], [0, 0, 255]);
+    }
+    #[test]
+    fn intersection_observer_counts_zero_area_and_touching_edges() {
+        let path = std::env::temp_dir().join("browser_io_sentinels.html");
+        std::fs::write(
+            &path,
+            r#"<!doctype html><body style="margin:0">
+            <div id="inside" style="width:1px;height:0"></div>
+            <div id="edge" style="position:absolute;top:100px;width:1px;height:10px"></div>
+            <div id="outside" style="position:absolute;top:101px;width:1px;height:0"></div>
+            <script>
+            let observer = new IntersectionObserver(entries => {
+                for (const entry of entries) {
+                    document.body.setAttribute('data-' + entry.target.id,
+                        entry.isIntersecting + '/' + entry.intersectionRatio);
+                }
+            });
+            for (const node of document.querySelectorAll('div')) observer.observe(node);
+            </script>"#,
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        e.set_viewport(200, 100, 1.0);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        let _ = std::fs::remove_file(path);
+        let _ = e.render();
+        e.tick();
+        assert_eq!(e.body_attr("data-inside").as_deref(), Some("true/1"));
+        assert_eq!(e.body_attr("data-edge").as_deref(), Some("true/0"));
+        assert_eq!(e.body_attr("data-outside").as_deref(), Some("false/0"));
     }
 
     #[test]
