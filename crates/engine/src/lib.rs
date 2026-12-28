@@ -3280,6 +3280,30 @@ mod tests {
     }
 
     #[test]
+    fn comments_do_not_add_spacing_between_inline_text_runs() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                span { display:inline-block; font:500 80px monospace; letter-spacing:-3px }
+            </style>
+            <span>luna.</span><span>luna<!-- -->.</span><span>luna <!-- -->.</span>
+            <span>luna<!-- --> .</span><span>luna .</span>"#,
+            "browser-adjacent-text-nodes.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+                    const [plain,split,left,right,spaced]=Array.from(document.querySelectorAll('span'),
+                        s=>Math.round(s.getBoundingClientRect().width));
+                    return plain===split && plain<spaced && left===spaced && right===spaced;
+                })()"#
+            ),
+            "true"
+        );
+    }
+
+    #[test]
     fn named_colors_accept_comments_without_joining_identifiers() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
