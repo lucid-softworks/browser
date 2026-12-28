@@ -45,7 +45,12 @@ pub(crate) fn element_vars(
             continue;
         }
         let origin = if entry.origin == 0 { 0 } else { 2 };
-        entries.push((origin, entry.compiled.specificity, entry.order, entry.decls));
+        entries.push((
+            origin,
+            entry.compiled.specificity,
+            entry.order,
+            index.rules[entry.order].declarations.as_slice(),
+        ));
     }
     // Inline style vars too.
     let inline_decls: Vec<(String, String)> = el

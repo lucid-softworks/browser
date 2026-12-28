@@ -5,7 +5,7 @@ pub(crate) struct CachedCascade {
     styles: HashMap<dom::NodeId, style::ComputedStyle>,
     scope: CascadeScope,
     additional_branches: Vec<dom::NodeId>,
-    classes: Option<style::ClassDependencies>,
+    classes: Option<Rc<style::ClassDependencies>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
