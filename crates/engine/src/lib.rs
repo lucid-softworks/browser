@@ -107,6 +107,7 @@ struct LayoutCache {
     script_scroll_y: f32,
     /// Paths to outermost viewport-fixed boxes in the cached tree.
     fixed_paths: Vec<Vec<usize>>,
+    fixed_geometry: layout::FixedScrollGeometry,
     fixed_scroll_y: f32,
     sticky_paths: Vec<layout::StickyPath>,
     dw: u32,

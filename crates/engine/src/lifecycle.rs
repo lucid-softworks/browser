@@ -997,6 +997,7 @@ impl Engine {
                 viewport_scroll_hidden,
                 script_scroll_y: 0.,
                 fixed_scroll_y: 0.,
+                fixed_geometry: Default::default(),
                 fixed_paths: layout::viewport_fixed_paths(&root, &styles),
                 sticky_paths: layout::viewport_sticky_paths(
                     &root,
@@ -1403,6 +1404,7 @@ impl Engine {
                 && translate_scroll_descendants(&mut cache.root, node, dx, dy)
             {
                 cache.observer_rects = None;
+                cache.fixed_geometry = Default::default();
                 changed = true;
             }
         }
@@ -1452,6 +1454,9 @@ impl Engine {
                 &cache.styles,
                 y,
             );
+            if moved {
+                cache.fixed_geometry = Default::default();
+            }
             let changed = moved || !cache.fixed_paths.is_empty();
             if changed {
                 cache.observer_rects = None;
@@ -1471,7 +1476,13 @@ impl Engine {
             {
                 let inv = 1. / self.scale;
                 cache.script_scroll_y = cache.clamp_scroll_y(self.scroll_y) / self.scale;
-                let geometry = layout::client_rects(&cache.root, doc, &cache.styles, inv);
+                let geometry = cache.fixed_geometry.snapshot(
+                    &cache.root,
+                    doc,
+                    &cache.styles,
+                    &cache.fixed_paths,
+                    inv,
+                );
                 if inv == 1. {
                     cache.observer_rects = Some(geometry.bounds.clone());
                 }
