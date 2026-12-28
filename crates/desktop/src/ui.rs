@@ -71,6 +71,8 @@ pub struct Browser {
     next_id: u64,
     address: TextEdit,
     sidebar_open: bool,
+    // Saved only while narrow, so manual toggles survive resizing within that range.
+    wide_sidebar_open: Option<bool>,
     console_open: bool,
     show_network: bool,
     select: Option<engine::SelectHit>,
@@ -91,6 +93,7 @@ impl Browser {
             next_id: 1,
             address: TextEdit::new(&url),
             sidebar_open: true,
+            wide_sidebar_open: None,
             console_open: false,
             show_network: false,
             select: None,
@@ -535,6 +538,22 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
     }
     let mut root = col()
         .key("browser")
+        // Measure the window, since toggling the sidebar changes the page width.
+        .on_layout_tx(|s: &mut Browser, [_, _, width, _], tx| {
+            const NARROW_WIDTH: f32 = 800.0;
+            match (width < NARROW_WIDTH, s.wide_sidebar_open) {
+                (true, None) => {
+                    s.wide_sidebar_open = Some(s.sidebar_open);
+                    s.sidebar_open = false;
+                }
+                (false, Some(open)) => {
+                    s.wide_sidebar_open = None;
+                    s.sidebar_open = open;
+                    s.reveal_tab(tx);
+                }
+                _ => tx.live_only(),
+            }
+        })
         .w_full()
         .h_full()
         .min_h(0.0)
