@@ -91,6 +91,8 @@ impl Engine {
             state: LoadState::Empty,
             font,
             font_faces: HashMap::new(),
+            script_fonts: Default::default(),
+            active_fonts: None,
             scroll_y: 0.0,
             is_dark: false,
             layout_cache: None,
@@ -320,6 +322,8 @@ impl Engine {
     ) -> i32 {
         let _host = self.js_context.enter();
         self.font_faces.clear();
+        self.script_fonts = Default::default();
+        self.active_fonts = None;
         // Forced layout needs the same system fallback chain even before any web fonts load.
         self.sync_page_measurer();
         self.scroll_y = 0.0; // new navigation starts at the top
@@ -744,11 +748,8 @@ impl Engine {
 
     fn sync_page_measurer(&self) {
         if let Some(font) = &self.font {
-            self.js_context
-                .set_page_measurer(Some(std::sync::Arc::new(PageMeasurer {
-                    font: font.clone(),
-                    faces: self.font_faces.clone(),
-                })));
+            self.script_fonts
+                .install(&self.js_context, font, &self.font_faces);
         }
     }
 
@@ -826,6 +827,10 @@ impl Engine {
         // is fed to the cascade via `cascade_with_root_scheme(.., self.is_dark)` below — set there
         // under the cascade lock so it's atomic with the cascade (no separate global write here,
         // which would race a concurrent cascade reading the flag).
+        if let Some(faces) = self.script_fonts.take_changed() {
+            self.active_fonts = Some(faces);
+            self.layout_cache = None;
+        }
         self.sync_script_focus();
         // Feed pointer/keyboard interaction state to the cascade so `:hover`/`:focus`/… match.
         style::set_interaction_state(
@@ -878,7 +883,7 @@ impl Engine {
             let vh = ((page_max_y - header_h) / self.scale).max(1.0);
             let measurer = FontMeasurer {
                 font,
-                faces: &self.font_faces,
+                faces: self.active_fonts.as_ref().unwrap_or(&self.font_faces),
             };
             let mut intrinsic_sizes: HashMap<dom::NodeId, (f32, f32)> = images
                 .iter()
@@ -1537,7 +1542,7 @@ impl Engine {
                             &mut fb,
                             Fonts {
                                 system: font,
-                                faces: &self.font_faces,
+                                faces: self.active_fonts.as_ref().unwrap_or(&self.font_faces),
                             },
                             &cache.root,
                             left,

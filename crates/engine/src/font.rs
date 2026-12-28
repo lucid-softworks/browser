@@ -3,6 +3,7 @@
 
 mod arabic;
 mod metrics;
+pub(crate) mod script;
 mod variable;
 use variable::OutlineFont;
 
