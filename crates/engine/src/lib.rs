@@ -7711,6 +7711,22 @@ mod tests {
     }
 
     #[test]
+    fn transition_property_requires_a_comma_separated_identifier_list() {
+        let mut e = load_rendered("<div></div>", "transition-property-parsing.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.transitionProperty='opacity,ALL,--Mixed,customName';
+            for(const v of ['one two three','width,','none, width','width, INHERIT','default','1px','top,,left']){
+                if(CSS.supports('transition-property',v))return v;
+                s.transitionProperty=v;
+            }
+            const list=s.transitionProperty;
+            s.transitionProperty='NONE';
+            return list+'|'+s.transitionProperty;
+        })()"#),"opacity, all, --Mixed, customName|none");
+    }
+
+    #[test]
     fn position_try_uses_the_first_fitting_rule_after_descriptor_edits() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
