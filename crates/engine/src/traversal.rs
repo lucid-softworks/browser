@@ -714,15 +714,23 @@ pub(crate) fn bg_tile_size(
 ) -> (f32, f32) {
     let (sw, sh) = (src.bitmap.w.max(1) as f32, src.bitmap.h.max(1) as f32);
     let (bw, bh) = (box_w as f32, box_h as f32);
-    match size {
-        style::BgSize::Auto => (sw, sh),
-        style::BgSize::Cover | style::BgSize::Contain => fit_size(src.ratio, bw, bh, size),
-        style::BgSize::Exact(x, y) => match (resolve_bg_len(x, bw), resolve_bg_len(y, bh)) {
-            (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => (w, sh * (w / sw)), // height auto: keep aspect
-            (None, Some(h)) => (sw * (h / sh), h), // width auto: keep aspect
-            (None, None) => (sw, sh),
-        },
+    let dimensions = match size {
+        style::BgSize::Auto => return (sw, sh),
+        style::BgSize::Cover | style::BgSize::Contain => return fit_size(src.ratio, bw, bh, size),
+        style::BgSize::Exact(x, y) => (resolve_bg_len(x, bw), resolve_bg_len(y, bh)),
+        style::BgSize::Calculated(expr) => expr.resolve(bw, bh),
+    };
+    // The decoded bitmap can be rounded or capped independently on each
+    // axis. Auto sizing follows the source's intrinsic aspect ratio.
+    let ratio = src
+        .ratio
+        .filter(|r| r.is_finite() && *r > 0.)
+        .unwrap_or(sw / sh);
+    match dimensions {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w / ratio),
+        (None, Some(h)) => (h * ratio, h),
+        (None, None) => (sw, sh),
     }
 }
 
@@ -763,7 +771,7 @@ pub(crate) fn compose_background(
     // resolves size and position against the padding box.
     let width = (box_w as f32 - border.left - border.right).round().max(0.) as u32;
     let height = (box_h as f32 - border.top - border.bottom).round().max(0.) as u32;
-    let (tw, th) = bg_tile_size(source, width, height, bg.size);
+    let (tw, th) = bg_tile_size(source, width, height, bg.size.clone());
     if tw < 1.0 || th < 1.0 {
         return DecodedImage {
             rgba: out,
@@ -1153,6 +1161,37 @@ pub(crate) fn find_tag(doc: &dom::Document, root: dom::NodeId, tag: &str) -> Opt
 mod background_tests {
     use super::*;
     use style::{BgImage, BgLen, BgRepeat, BgSize};
+    #[test]
+    fn nested_background_sizes_resolve_against_each_positioning_area() {
+        style::set_viewport_metrics(1280., 800., 1.);
+        let doc = html::parse(
+            r#"<div style="--h:100svh;--share:1;
+           background-size:max(100%,calc(max(100%,min(235%,1.2 * max(calc(var(--h) + 0px),640px))) * var(--share))) auto;
+           background-position:center calc(100% + 0px);background-repeat:no-repeat"></div>"#,
+        );
+        let node = find_tag(&doc, doc.root(), "div").unwrap();
+        let styles = style::cascade(&doc, &[]);
+        let cs = &styles[&node];
+        let bg = BgImage {
+            url: String::new(),
+            size: cs.background_size.clone(),
+            repeat: cs.background_repeat,
+            position: cs.background_position,
+        };
+        let svg = br#"<svg width="999" height="749.25" viewBox="0 0 2000 1500">
+            <rect width="2000" height="500" fill="red"/>
+            <rect y="500" width="2000" height="1000" fill="lime"/></svg>"#;
+        let source = decode_image_source(svg, "image/svg+xml", "").unwrap();
+        for (width, expected) in [(1248, 1248.), (720, 960.), (320, 752.)] {
+            let (w, h) = bg_tile_size(&source, width, 800, bg.size.clone());
+            assert!((w - expected).abs() < 0.01, "width {width}: {w}");
+            assert!((h - expected * 0.75).abs() < 0.01);
+        }
+        let painted = compose_background(&source, 1248, 800, layout::Edges::default(), &bg);
+        let pixel = |y: usize| &painted.rgba[4 * (1248 * y + 624)..][..4];
+        assert_eq!(pixel(40), [255, 0, 0, 255]);
+        assert_eq!(pixel(780), [0, 255, 0, 255]);
+    }
 
     #[test]
     fn svg_cover_retains_partial_dimensions_ratio_beyond_raster_limits() {
@@ -1173,7 +1212,7 @@ mod background_tests {
             );
             let source = decode_image_source(svg.as_bytes(), "image/svg+xml", "").unwrap();
             for (bw, bh) in [(256, 768), (768, 256)] {
-                let (tw, th) = bg_tile_size(&source, bw, bh, bg.size);
+                let (tw, th) = bg_tile_size(&source, bw, bh, bg.size.clone());
                 assert_eq!(tw / th, ratio);
                 assert!(tw >= bw as f32 && th >= bh as f32);
                 assert!(tw == bw as f32 || th == bh as f32);

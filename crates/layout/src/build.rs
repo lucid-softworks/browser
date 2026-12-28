@@ -354,11 +354,11 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
         {
             Some(Box::new(PaintExtras {
                 object_position: cs.object_position(),
-                gradient_tile: match (cs.background_repeat, cs.background_size) {
+                gradient_tile: match (cs.background_repeat, &cs.background_size) {
                     (style::BgRepeat::NoRepeat, style::BgSize::Exact(w, h))
                         if cs.background_gradient.is_some() =>
                     {
-                        Some(([w, h], cs.background_position))
+                        Some(([*w, *h], cs.background_position))
                     }
                     _ => None,
                 },
@@ -373,7 +373,7 @@ pub(crate) fn paint_style_of(cs: &style::ComputedStyle) -> PaintStyle {
                 mask_gradient: cs.mask_gradient.clone(),
                 background_image: cs.background_image_url.as_ref().map(|url| style::BgImage {
                     url: url.clone(),
-                    size: cs.background_size,
+                    size: cs.background_size.clone(),
                     repeat: cs.background_repeat,
                     position: cs.background_position,
                 }),
