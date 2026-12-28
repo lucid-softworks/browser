@@ -949,6 +949,17 @@ mod tests {
     }
 
     #[test]
+    fn background_expands_each_layer_and_keeps_one_final_color() {
+        let mut e = load_rendered("<div></div>", "background-shorthand.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const s=document.querySelector('div').style;
+            s.background='url("A,B") fixed no-repeat center / contain, purple none top left content-box';
+            s.background='red, green';
+            return [s.backgroundImage,s.backgroundAttachment,s.backgroundPosition,
+                    s.backgroundSize,s.backgroundRepeat,s.backgroundOrigin,s.backgroundClip,s.backgroundColor].join('|');
+        })()"#),r#"url("A,B"), none|fixed, scroll|center center, left top|contain, auto|no-repeat, repeat|padding-box, content-box|border-box, content-box|purple"#);
+    }
+    #[test]
     fn body_style_source_is_hidden_until_displayed() {
         let mut e = load_rendered(
             "<body><style id='rules'>p{color:red}</style><p>Visible</p></body>",

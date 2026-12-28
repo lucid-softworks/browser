@@ -33,7 +33,7 @@ fn dimension(v: &str) -> bool {
                     || n == 0. && u.is_empty())
         })
 }
-fn color(v: &str) -> bool {
+pub(super) fn color(v: &str) -> bool {
     (v.starts_with("color-mix(") && style::serialize_color_mix(v).is_some())
         || style::named_color(v).is_some()
         || matches!(v, "transparent" | "currentcolor" | "inherit")
@@ -428,6 +428,7 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         "display" => style::display_value(v).is_some(),
         "shape-margin" => dimension(v),
         "mask" => shorthand::mask::expand(v).is_some(),
+        "background" => shorthand::background::expand(value).is_some(),
         "shape-inside" | "shape-subtract" => {
             v == "auto"
                 || words(v).iter().all(|s| {
