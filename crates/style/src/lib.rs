@@ -853,6 +853,66 @@ mod tests {
     }
 
     #[test]
+    fn incremental_cascade_matches_full_inheritance_and_appended_siblings() {
+        let mut doc =
+            html::parse("<html><body><section><p>one</p></section><aside></aside></body></html>");
+        let section = elem(&doc, |e| e.tag == "section");
+        let aside = elem(&doc, |e| e.tag == "aside");
+        let sheets = [css::parse(
+            "section p:last-child { color:red } section p { font-size:var(--size) }",
+        )];
+        let mut map = cascade(&doc, &sheets);
+        let old = doc.clone();
+        let NodeData::Element(e) = &mut doc.get_mut(section).data else {
+            unreachable!()
+        };
+        e.attrs.insert("style".into(), "--size:24px".into());
+        doc.append_element(section, "p");
+        let untouched = map[&aside].custom_props.clone();
+        assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(true));
+        assert!(std::sync::Arc::ptr_eq(
+            &untouched,
+            &map[&aside].custom_props
+        ));
+        assert_eq!(map, cascade(&doc, &sheets));
+        let old = doc.clone();
+        let NodeData::Element(e) = &mut doc.get_mut(section).data else {
+            unreachable!()
+        };
+        e.attrs.insert("aria-valuetext".into(), "2 seconds".into());
+        assert_eq!(restyle_edits(&doc, &old, &sheets, &mut map), Some(false));
+        assert_eq!(map, cascade(&doc, &sheets));
+    }
+
+    #[test]
+    fn incremental_cascade_rejects_edits_affecting_relatives_without_partial_updates() {
+        for selector in [
+            "section:has([aria-expanded])",
+            "div:is([aria-expanded]) + p",
+            "div:where([aria-expanded]) ~ p span",
+        ] {
+            let mut doc = html::parse(
+                "<html><body><section><div></div><p><span>text</span></p></section></body></html>",
+            );
+            let id = elem(&doc, |e| e.tag == "div");
+            let sheets = [css::parse(&format!("{selector} {{ color:red }}"))];
+            let mut map = cascade(&doc, &sheets);
+            let old = doc.clone();
+            let NodeData::Element(e) = &mut doc.get_mut(id).data else {
+                unreachable!()
+            };
+            e.attrs.insert("aria-expanded".into(), "true".into());
+            assert_eq!(
+                restyle_edits(&doc, &old, &sheets, &mut map),
+                None,
+                "{selector}"
+            );
+            assert_eq!(map, cascade(&old, &sheets));
+            assert_ne!(map, cascade(&doc, &sheets));
+        }
+    }
+
+    #[test]
     fn class_dependencies_follow_nested_selectors_and_raw_attributes() {
         let doc = html::parse("<main><div></div></main>");
         let sheet = css::parse(

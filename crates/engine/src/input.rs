@@ -234,11 +234,7 @@ impl Engine {
             let (moved, mut snapshot, lines) = session.scroll_elements(&ids, dy / self.scale);
             if moved {
                 snapshot.prune_invalid();
-                if let LoadState::Loaded { doc, console, .. } = &mut self.state {
-                    *doc = Some(snapshot);
-                    console.extend(lines);
-                    self.layout_cache = None;
-                }
+                self.adopt_frame_snapshot(snapshot, lines);
                 return;
             }
         }
@@ -868,25 +864,7 @@ impl Engine {
         // `None` => nothing was due this tick; cheap no-op (no snapshot clone, no re-render).
         if let Some((mut snapshot, console)) = session.tick() {
             snapshot.prune_invalid();
-            if let LoadState::Loaded {
-                doc, console: c, ..
-            } = &mut self.state
-            {
-                // Scheduler tasks can run without changing the document.
-                // Still paint canvas and selection updates, but keep layout
-                // when the DOM is shared and no control needs a caret update.
-                if self.focused_node.is_some_and(|id| {
-                    id.0 < snapshot.len() && is_editable_text_field(&snapshot, id)
-                }) || !doc
-                    .as_ref()
-                    .is_some_and(|old| old.shares_snapshot(&snapshot))
-                {
-                    self.layout_cache = None;
-                }
-                *doc = Some(snapshot);
-                c.extend(console);
-                dirty = true;
-            }
+            dirty |= self.adopt_frame_snapshot(snapshot, console);
         }
         // Re-evaluate IntersectionObserver/ResizeObserver geometry against the current scroll
         // offset + viewport every tick. As the user scrolls, scroll_y changes and previously
@@ -948,7 +926,10 @@ impl Engine {
         // Make sure layout reflects the current viewport, then map NodeId -> border-box rect.
         let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
         let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
-        self.ensure_layout(dw, dh, 0.0);
+        if self.ensure_layout(dw, dh, 0.0) {
+            self.element_scroll_offsets.clear();
+            self.push_layout_rects();
+        }
         let Some(cache) = self.layout_cache.as_mut() else {
             return false;
         };
@@ -1042,16 +1023,34 @@ impl Engine {
         };
         let (mut snapshot, console) = session.deliver_observations(&arr);
         snapshot.prune_invalid();
-        if let LoadState::Loaded {
-            doc, console: c, ..
+        self.adopt_frame_snapshot(snapshot, console)
+    }
+
+    // Scroll handlers, timers and observers can schedule paint without
+    // touching a connected node. Keep their logs and detached DOM changes
+    // without discarding the layout. A focused text control can move its
+    // caret without changing any attribute.
+    fn adopt_frame_snapshot(&mut self, snapshot: dom::Document, console: Vec<String>) -> bool {
+        let LoadState::Loaded {
+            doc,
+            console: lines,
+            ..
         } = &mut self.state
+        else {
+            return false;
+        };
+        if self
+            .focused_node
+            .is_some_and(|id| id.0 < snapshot.len() && is_editable_text_field(&snapshot, id))
         {
-            *doc = Some(snapshot);
-            c.extend(console);
-            self.layout_cache = None; // callbacks may have mutated the DOM
-            true
-        } else {
-            false
+            self.layout_cache = None;
+        } else if let (Some(cache), Some(old)) = (&mut self.layout_cache, doc.as_ref()) {
+            if cache.before_edits.is_none() && !old.shares_snapshot(&snapshot) {
+                cache.before_edits = doc.take();
+            }
         }
+        *doc = Some(snapshot);
+        lines.extend(console);
+        true
     }
 }

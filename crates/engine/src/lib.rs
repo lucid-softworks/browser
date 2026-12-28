@@ -94,6 +94,9 @@ enum LoadState {
 /// Cached cascade+layout result, reused across renders when only the scroll offset changes.
 /// Invalidated on navigation (`load_url`) and when the device viewport size changes.
 struct LayoutCache {
+    /// Keep the original snapshot until the next layout opportunity, even
+    /// when several observer callbacks supply edits in the same turn.
+    before_edits: Option<dom::Document>,
     // Inline SVG pixels and masks depend on the styled tree and device sizes.
     // A layout can be built for script geometry before its first paint.
     bitmaps_ready: bool,
@@ -2496,6 +2499,24 @@ mod tests {
             ),
             "25.125|110.75|110.75|3.125|8.75|25.125|110.75"
         );
+    }
+
+    #[test]
+    fn scroll_only_geometry_preserves_fixed_box_metrics_and_hit_testing() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0"><div style="height:2000px"></div>
+            <div id="bar" style="position:fixed;top:10px;left:0;margin-top:5px;width:80px;height:35px">menu</div></body>"#,
+            "browser_scroll_fixed_metrics.html",
+            240,
+            160,
+        );
+        for scale in [1., 2.] {
+            e.set_viewport(240, 160, scale);
+            e.render();
+            e.scroll_by(100. * scale);
+            e.render();
+            assert_eq!(e.console_eval("[bar.getBoundingClientRect().top,getComputedStyle(bar).marginTop,document.elementFromPoint(10,20).id].join()"),"15,5px,bar");
+        }
     }
 
     #[test]
@@ -8584,6 +8605,37 @@ mod tests {
         })()"#,
         );
         assert_eq!(result, "true");
+    }
+
+    #[test]
+    fn observer_without_visible_changes_keeps_layout_and_later_edits_reflow() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><div id="item" style="height:10px;background:red"></div>
+            <div style="height:500px"></div><script>
+            const watcher = new IntersectionObserver(() => {
+                window.detached=document.createElement("div");
+                detached.textContent="offscreen";
+            });
+            watcher.observe(item);
+            </script></body>"#,
+            "browser_incremental_observer.html",
+            200,
+            150,
+        );
+        e.layout_cache.as_mut().unwrap().styles.reserve(1024);
+        // Navigation delivered the initial intersection. Scroll the target
+        // out of view to trigger a second delivery on the retained tree.
+        e.scroll_by(100.);
+        assert!(e.deliver_observations());
+        e.scroll_by(-100.);
+        e.render();
+        assert!(e.layout_cache.as_ref().unwrap().styles.capacity() >= 1024);
+        assert_ne!(px_at(&e, 5, 20), (255, 0, 0));
+        e.console_eval("requestAnimationFrame(()=>item.style.height='35px')");
+        e.render();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        e.tick();
+        assert_eq!(px_at(&e, 5, 20), (255, 0, 0));
     }
 
     #[test]

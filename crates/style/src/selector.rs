@@ -51,6 +51,51 @@ pub(crate) enum Combinator {
     SubsequentSibling,
 }
 
+impl ComplexSelector {
+    /// A sibling combinator can propagate a change outside the edited
+    /// branch. A relative selector in :has() can also change ancestors.
+    pub(crate) fn nonlocal_attributes(
+        &self,
+        names: &mut std::collections::HashSet<String>,
+        mut outside: bool,
+    ) {
+        for (combinator, compound) in &self.parts {
+            outside |= matches!(
+                combinator,
+                Combinator::NextSibling | Combinator::SubsequentSibling
+            );
+            if outside {
+                if !compound.classes.is_empty() {
+                    names.insert("class".into());
+                }
+                names.extend(
+                    compound
+                        .attrs
+                        .iter()
+                        .map(|attr| attr.name.to_ascii_lowercase()),
+                );
+            }
+            for pseudo in &compound.pseudos {
+                if let Pseudo::Has(list)
+                | Pseudo::Is(list)
+                | Pseudo::Where(list)
+                | Pseudo::Not(list) = pseudo
+                {
+                    if matches!(pseudo, Pseudo::Has(_)) {
+                        names.insert(":has".into());
+                    }
+                    for nested in list {
+                        nested.nonlocal_attributes(
+                            names,
+                            outside || matches!(pseudo, Pseudo::Has(_)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Class tests present in a single document cascade. A class write that
 /// changes no test cannot affect selector matching, even on related nodes.
 #[derive(Default)]

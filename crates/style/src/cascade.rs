@@ -88,6 +88,146 @@ pub(crate) fn cascade_document(
     (out, root_used_scheme_dark())
 }
 
+/// Patch a complete cascade for small edits under identical sheets, viewport
+/// and interaction state. Some(true) requests geometry, Some(false) preserves
+/// it, and None leaves the map untouched for the normal full cascade.
+pub fn restyle_edits(
+    doc: &dom::Document,
+    old: &dom::Document,
+    sheets: &[css::Stylesheet],
+    styles: &mut HashMap<dom::NodeId, ComputedStyle>,
+) -> Option<bool> {
+    let changed = doc.connected_changes(old, 64)?;
+    if changed.is_empty() {
+        return Some(false);
+    }
+    if forced_colors_active() {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut roots = Vec::new();
+    let mut reflow = false;
+    for id in changed {
+        let before = old.get(id);
+        let after = doc.get(id);
+        if let (dom::NodeData::Text(a), dom::NodeData::Text(b)) = (&before.data, &after.data) {
+            if before.parent != after.parent || a.trim().is_empty() != b.trim().is_empty() {
+                return None;
+            }
+            reflow = true;
+            continue;
+        }
+        let (dom::NodeData::Element(a), dom::NodeData::Element(b)) = (&before.data, &after.data)
+        else {
+            return None;
+        };
+        if before.parent == Some(doc.root())
+            || !styles.contains_key(&id)
+            || a.tag != b.tag
+            || a.namespace != b.namespace
+            || a.value != b.value
+        {
+            return None;
+        }
+        if before.children != after.children {
+            // Existing siblings can acquire new :last-child and :nth-last-*
+            // matches. Revisit the parent and all children, including the new
+            // descendants. Removals and moves need old-scope invalidation.
+            if !after.children.starts_with(&before.children)
+                || after.children[before.children.len()..]
+                    .iter()
+                    .any(|node| node.0 < old.len())
+                || is_empty_element(doc, id) != is_empty_element(old, id)
+            {
+                return None;
+            }
+            names.push(":has");
+            reflow = true;
+        }
+        let mut check = before.clone();
+        check.data = after.data.clone();
+        check.children.clone_from(&after.children);
+        if &check != after {
+            return None;
+        }
+        for name in a
+            .attrs
+            .keys()
+            .chain(b.attrs.keys().filter(|k| !a.attrs.contains_key(*k)))
+        {
+            if a.attrs.get(name) == b.attrs.get(name) {
+                continue;
+            }
+            if b.tag == "img" && matches!(name.as_str(), "height" | "width" | "src") {
+                reflow = true;
+            } else if name != "style" && name != "class" && !name.starts_with("aria-") {
+                return None;
+            }
+            names.push(name.as_str());
+        }
+        roots.push(id);
+    }
+    if roots.is_empty() {
+        return Some(reflow);
+    }
+    let index = prepare_document(doc, sheets);
+    let nonlocal = index.nonlocal.get_or_init(|| {
+        let mut names = std::collections::HashSet::new();
+        for entry in index
+            .by_class
+            .values()
+            .chain(index.by_id.values())
+            .chain(index.by_type.values())
+            .flatten()
+            .chain(&index.universal)
+        {
+            entry
+                .compiled
+                .selector
+                .nonlocal_attributes(&mut names, false);
+        }
+        names
+    });
+    if names.iter().any(|name| nonlocal.contains(*name)) {
+        return None;
+    }
+    let mut updated = HashMap::new();
+    for &id in &roots {
+        let parent_id = doc.get(id).parent?;
+        let parent = styles.get(&parent_id)?;
+        let mut cur = Some(parent_id);
+        let mut hidden = false;
+        let mut covered = false;
+        while let Some(node) = cur {
+            if roots.contains(&node) {
+                covered = true;
+                break;
+            }
+            hidden |= styles.get(&node).is_some_and(|s| s.display_none);
+            cur = doc.get(node).parent;
+        }
+        if !covered {
+            cascade_node(
+                doc,
+                id,
+                PathFilter::for_node(doc, id),
+                parent,
+                &parent.custom_props,
+                hidden,
+                &index,
+                &mut updated,
+            );
+        }
+    }
+    for (id, next) in updated {
+        if styles.get(&id) != Some(&next) {
+            styles.insert(id, next);
+            reflow = true;
+        }
+    }
+    Some(reflow)
+}
+
 fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> SelectorIndex<'a> {
     // Collect `@property` registrations from all author sheets (later sheets / later rules win on
     // duplicate names, matching the cascade-order "last registration wins" behaviour).
@@ -639,6 +779,7 @@ impl std::ops::Deref for SelectorIndex<'_> {
 // :has match cache local to this document traversal.
 #[derive(Default)]
 pub(crate) struct SelectorBuckets {
+    nonlocal: std::cell::OnceCell<std::collections::HashSet<String>>,
     classes: std::cell::OnceCell<Rc<ClassDependencies>>,
     pub(crate) by_id: HashMap<String, Vec<Entry>>,
     pub(crate) by_class: HashMap<String, Vec<Entry>>,
