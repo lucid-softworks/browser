@@ -208,6 +208,14 @@ fn create(ctx: &mut Ctx, name: Name, value: Value) -> Js {
         let f = ctx.member_get(&methods, op)?;
         wrappers::hidden(ctx, &attr, op, f)?;
     }
+    wrappers::hidden(ctx, &attr, "parentNode", Null)?;
+    let empty = ctx.new_native_fn(
+        "emptyChildren",
+        0,
+        Rc::new(|ctx, _, _| Ok(ctx.make_array(vec![]))),
+    );
+    let children = environment::call(ctx, "__makeNodeList", &[empty])?;
+    wrappers::hidden(ctx, &attr, "childNodes", children)?;
     let ctor = ctx.member_get(&ctx.global_this(), "Attr")?;
     if ctor.is_callable() {
         let proto = ctx.member_get(&ctor, "prototype")?;

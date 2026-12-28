@@ -58,7 +58,7 @@ fn ty(ctx: &mut Ctx, n: NodeId) -> i32 {
     primitives::node_type(&host_state(ctx).doc.borrow().get(n).data)
 }
 fn id(ctx: &mut Ctx, v: &Value) -> Js<Option<NodeId>> {
-    if v.as_obj().is_none() {
+    if v.as_obj().is_none() || !ctx.has_own_value(v, &Value::str("__node"))? {
         return Ok(None);
     }
     let raw = ctx.member_get(v, "__node")?;
@@ -435,6 +435,12 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
         return modify(ctx, p, op, args);
     }
     let n = require(ctx, &obj)?;
+    if (op == "splitText" && !matches!(ty(ctx, n), 3 | 4))
+        || (matches!(op, "append" | "prepend" | "replaceChildren")
+            && !matches!(ty(ctx, n), 1 | 9 | 11))
+    {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
     match op {
         "compareDocumentPosition" => {
             let id = require(ctx, other)?;

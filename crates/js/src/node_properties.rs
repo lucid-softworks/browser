@@ -52,7 +52,8 @@ pub(crate) fn children(
     } else {
         "__childNodesList"
     };
-    let cached = ctx.member_get(&obj, key)?;
+    let state = reflection::wrapper_state(ctx, &obj)?;
+    let cached = ctx.member_get(&state, key)?;
     if cached.as_obj().is_some() {
         return Ok(cached);
     }
@@ -88,30 +89,32 @@ pub(crate) fn children(
         },
         &[resolve, Value::Bool(true)],
     )?;
-    wrappers::hidden(ctx, &obj, key, list.clone())?;
+    ctx.member_set(&state, key, list.clone())?;
     Ok(list)
 }
 
-pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
-    for name in [
-        "ownerDocument",
-        "baseURI",
-        "isConnected",
-        "data",
-        "length",
-        "nodeValue",
-        "id",
-        "className",
-        "innerHTML",
-        "outerHTML",
-        "innerText",
-        "outerText",
-        "children",
-        "childNodes",
-    ] {
-        if element && matches!(name, "data" | "length") {
-            continue;
-        }
+#[derive(Clone, Copy)]
+pub(crate) enum Interface {
+    Node,
+    Element,
+    CharacterData,
+}
+
+pub(super) fn install(ctx: &Ctx, proto: &Value, interface: Interface) {
+    let properties: &[&str] = match interface {
+        Interface::Node => &["ownerDocument", "baseURI", "isConnected", "nodeValue"],
+        Interface::CharacterData => &["data", "length"],
+        Interface::Element => &[
+            "id",
+            "className",
+            "innerHTML",
+            "outerHTML",
+            "innerText",
+            "outerText",
+            "children",
+        ],
+    };
+    for &name in properties {
         let get = ctx.new_native_fn(
             &format!("get {name}"),
             0,
@@ -119,7 +122,15 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                 let number = ctx.member_get(&obj, "__node")?;
                 let id = wrappers::node_id(ctx, &number)
                     .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
-                if element
+                if matches!(interface, Interface::CharacterData)
+                    && !matches!(
+                        node_type(&host_state(ctx).doc.borrow().get(id).data),
+                        3 | 4 | 7 | 8
+                    )
+                {
+                    return Err(ctx.make_error("TypeError", "Expected CharacterData"));
+                }
+                if matches!(interface, Interface::Element)
                     && !matches!(
                         host_state(ctx).doc.borrow().get(id).data,
                         dom::NodeData::Element(_)
@@ -150,7 +161,7 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                         })
                     }
                     "isConnected" => connected(ctx, id),
-                    "children" | "childNodes" => children(ctx, obj, id, name == "children"),
+                    "children" => children(ctx, obj, id, true),
                     "data" => call(ctx, "__textContent", &[number]),
                     "length" => {
                         let text = call(ctx, "__textContent", &[number])?;
@@ -199,6 +210,14 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                 1,
                 Rc::new(move |ctx, obj, args| {
                     let n = ctx.member_get(&obj, "__node")?;
+                    let id = wrappers::node_id(ctx, &n)
+                        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                    let kind = node_type(&host_state(ctx).doc.borrow().get(id).data);
+                    if (name == "data" && !matches!(kind, 3 | 4 | 7 | 8))
+                        || (name == "innerHTML" && !matches!(kind, 1 | 11))
+                    {
+                        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                    }
                     let arg = args.first().unwrap_or(&Value::Undefined);
                     let empty = match name {
                         "innerHTML" | "nodeValue" => matches!(arg, Value::Null | Value::Undefined),
@@ -251,8 +270,6 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, element: bool) {
                             call(ctx, "__setInnerText", &[n, value])?;
                         }
                         _ => {
-                            let id = wrappers::node_id(ctx, &n)
-                                .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
                             if name == "data"
                                 || matches!(
                                     node_type(&host_state(ctx).doc.borrow().get(id).data),

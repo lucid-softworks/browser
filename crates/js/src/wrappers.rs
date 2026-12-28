@@ -436,9 +436,6 @@ fn node_fields(
     let data = &doc.get(id).data;
     let kind = node_type(data);
     navigation::install(ctx, obj, id);
-    if kind != 1 {
-        node_properties::install(ctx, obj, false);
-    }
     getter(ctx, obj, "nodeType", Value::Num(kind.into()));
     let mut ns = Value::Null;
     let mut prefix = Value::Null;
@@ -457,16 +454,6 @@ fn node_fields(
             tag = name.clone();
         }
         ProcessingInstruction(_) => getter(ctx, obj, "target", name.clone()),
-        DocumentType(d) => {
-            for (key, value) in [
-                ("name", &d.name),
-                ("publicId", &d.public_id),
-                ("systemId", &d.system_id),
-            ] {
-                let value = js_str(ctx, value);
-                getter(ctx, obj, key, value);
-            }
-        }
         _ => {}
     }
     drop(doc);
@@ -672,7 +659,7 @@ pub(super) fn install_html(ctx: &mut Ctx, interfaces: &Interfaces) -> Result<(),
     creation::install_attributes(ctx, &proto, interfaces)?;
     install_metrics(ctx, &proto)?;
     environment::scroll::install(ctx, &proto)?;
-    node_properties::install(ctx, &proto, true);
+    node_properties::install(ctx, &proto, node_properties::Interface::Element);
     install_string_reflections(ctx, &interfaces.global)?;
     environment::dataset::install(ctx, &proto);
     environment::elements::install(ctx)?;

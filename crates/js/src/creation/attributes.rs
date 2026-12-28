@@ -27,6 +27,9 @@ fn field(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<Option<String>> {
     nullable(ctx, &v)
 }
 fn element(ctx: &mut Ctx, el: &Value) -> Js<NodeId> {
+    if !ctx.has_own_value(el, &Value::str("__node"))? {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    }
     let raw = ctx.member_get(el, "__node")?;
     wrappers::node_id(ctx, &raw)
         .filter(|id| {

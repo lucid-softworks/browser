@@ -237,6 +237,9 @@ pub(super) fn install_attributes(
                 if let Some(native) = receiver_method(ctx, &obj, method)? {
                     return ctx.invoke(native, obj, args);
                 }
+                if !ctx.has_own_value(&obj, &Value::str("__node"))? {
+                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
+                }
                 let number = ctx.member_get(&obj, "__node")?;
                 let id = wrappers::node_id(ctx, &number)
                     .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;

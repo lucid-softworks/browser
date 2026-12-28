@@ -374,6 +374,19 @@ fn range(ctx: &mut Ctx, doc: Value, _: &[Value]) -> Js {
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let api = wrappers::Interfaces::new(ctx)?;
+    let ctor = ctx.new_native_fn(
+        "Document",
+        0,
+        Rc::new(|ctx, _, _| {
+            if !ctx.is_constructing() {
+                return Err(ctx.make_error("TypeError", "Expected new Document()"));
+            }
+            bare(ctx, "application/xml")
+        }),
+    );
+    let prototype_obj = Value::Obj(ctx.new_object());
+    ctx.set_constructor_prototype(&ctor, &prototype_obj);
+    hidden(ctx, &ctx.global_this(), "Document", ctor)?;
     api.install(ctx, "Document", Some("Node"), false)?;
     let proto = prototype(ctx, "Document")?;
     collections::queries::install_methods(ctx, &proto, 9)?;

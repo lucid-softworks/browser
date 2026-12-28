@@ -254,6 +254,13 @@ fn transfer(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     if op == "__importForeignNode" {
         return import_foreign(ctx, node, deep);
     }
+    if node.as_obj().is_some() && ctx.member_get(node, "nodeType")?.as_num_opt() == Some(2.) {
+        let mut fields = Vec::new();
+        for key in ["namespaceURI", "prefix", "localName", "name", "value"] {
+            fields.push(ctx.member_get(node, key)?);
+        }
+        return global(ctx, "__makeAttrNode", &fields);
+    }
     let copy = if foreign(ctx, node)? {
         import_foreign(ctx, node, deep)?
     } else {

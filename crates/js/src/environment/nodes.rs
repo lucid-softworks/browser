@@ -157,8 +157,7 @@ fn navigation(ctx: &mut Ctx, proto: &Value, element: bool) {
             &format!("get {key}"),
             0,
             Rc::new(move |ctx, obj, _| {
-                let raw = ctx.member_get(&obj, "__node")?;
-                let id = wrappers::node_id(ctx, &raw).ok_or_else(|| illegal(ctx))?;
+                let id = check(ctx, &obj)?.ok_or_else(|| illegal(ctx))?;
                 let is_element = matches!(
                     host_state(ctx).doc.borrow().get(id).data,
                     NodeData::Element(_)
@@ -177,8 +176,8 @@ fn navigation(ctx: &mut Ctx, proto: &Value, element: bool) {
                         return ctx.invoke(f, obj, &[]);
                     }
                 }
-                if key == "childNodes" && is_element {
-                    return node_properties::children(ctx, obj, id, false);
+                if key == "childNodes" || key == "children" {
+                    return node_properties::children(ctx, obj, id, key == "children");
                 }
                 Ok(Null)
             }),
@@ -251,6 +250,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
         Rc::new(|ctx, o, args| content(ctx, o, true, args)),
     );
     ctx.define_accessor_value(&node, "textContent", Some(get), Some(set), true);
+    node_properties::install(ctx, &node, node_properties::Interface::Node);
     navigation(ctx, &node, false);
     for (k, n) in [("contains", 1), ("getRootNode", 0), ("hasChildNodes", 0)] {
         let f = ctx.new_native_fn(
@@ -292,8 +292,45 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     ] {
         api.install(ctx, name, Some(parent), false)?;
     }
+    let character = prototype(ctx, "CharacterData")?;
+    node_properties::install(ctx, &character, node_properties::Interface::CharacterData);
+    let doctype = prototype(ctx, "DocumentType")?;
+    for name in ["name", "publicId", "systemId"] {
+        let get = ctx.new_native_fn(
+            &format!("get {name}"),
+            0,
+            Rc::new(move |ctx, obj, _| {
+                let id = check(ctx, &obj)?.ok_or_else(|| illegal(ctx))?;
+                let state = host_state(ctx);
+                let doc = state.doc.borrow();
+                let NodeData::DocumentType(dt) = &doc.get(id).data else {
+                    return Err(illegal(ctx));
+                };
+                Ok(js_str(
+                    ctx,
+                    match name {
+                        "name" => &dt.name,
+                        "publicId" => &dt.public_id,
+                        _ => &dt.system_id,
+                    },
+                ))
+            }),
+        );
+        ctx.define_accessor_value(&doctype, name, Some(get), None, true);
+    }
     instruction::install(ctx)?;
     let frag = prototype(ctx, "DocumentFragment")?;
+    let children = ctx.new_native_fn(
+        "get children",
+        0,
+        Rc::new(|ctx, obj, _| {
+            let id = check(ctx, &obj)?.ok_or_else(|| illegal(ctx))?;
+            let source = ctx.member_get(&obj, "__templateSource")?;
+            let source = wrappers::node_id(ctx, &source).unwrap_or(id);
+            node_properties::children(ctx, obj, source, true)
+        }),
+    );
+    ctx.define_accessor_value(&frag, "children", Some(children), None, true);
     let f = ctx.new_native_fn("getElementById", 1, Rc::new(by_id));
     hidden(ctx, &frag, "getElementById", f)?;
     let element = prototype(ctx, "Element")?;

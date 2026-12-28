@@ -248,7 +248,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     // The render tree still uses an element as its shadow subtree container.
     // Keep its native child queries and innerHTML on the ShadowRoot interface.
     let shadow = prototype(ctx, "ShadowRoot")?;
-    node_properties::install(ctx, &shadow, true);
+    node_properties::install(ctx, &shadow, node_properties::Interface::Element);
     let active = ctx.new_native_fn(
         "get activeElement",
         0,

@@ -3549,6 +3549,153 @@ mod tests {
     }
 
     #[test]
+    fn attributes_and_child_collections_work_on_non_extensible_nodes() {
+        // These are created on first read, which may come after script has made the wrapper
+        // non-extensible.
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r##"
+                (function () {
+                    var r = [], xlink = "http://www.w3.org/1999/xlink";
+                    var el = Object.preventExtensions(document.createElement("div"));
+                    var map = el.attributes;
+                    r.push(map === el.attributes && map.length === 0);
+                    el.setAttributeNS(xlink, "xlink:href", "#a");
+                    r.push(map.length === 1 && map[0].namespaceURI === xlink && map[0].localName === "href");
+                    r.push(map.getNamedItemNS(xlink, "href") === map[0] && el.getAttributeNS(xlink, "href") === "#a");
+                    el.setAttributeNS(xlink, "xlink:href", "#b");
+                    r.push(map[0].value === "#b");
+                    el.removeAttributeNS(xlink, "href");
+                    r.push(map.length === 0 && map === el.attributes);
+                    [el, Object.preventExtensions(document.createDocumentFragment())].forEach(function (node) {
+                        var children = node.children, childNodes = node.childNodes;
+                        r.push(children === node.children && childNodes === node.childNodes);
+                        node.append("text", document.createElement("b"));
+                        r.push(children.length === 1 && childNodes.length === 2);
+                    });
+                    r.push(!Object.isExtensible(el));
+                    return r.join("|");
+                })();
+            "##
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 10].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn node_members_refuse_receivers_of_other_interfaces() {
+        let doc = html::parse("<!doctype html><html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
+                    function accessor(ctor, name) { return Object.getOwnPropertyDescriptor(ctor.prototype, name); }
+                    var text = document.createTextNode("x"), div = document.createElement("div");
+                    var fragment = document.createDocumentFragment();
+                    var content = document.createElement("template").content, other = document.implementation.createHTMLDocument("t");
+                    return [
+                      refuses(function () { accessor(Element, "innerHTML").set.call(text, "<b></b>"); }) && !text.hasChildNodes(),
+                      refuses(function () { accessor(Element, "attributes").get.call(text); }),
+                      refuses(function () { Element.prototype.setAttribute.call(fragment, "a", "b"); }),
+                      refuses(function () { accessor(CharacterData, "data").set.call(div, "x"); }) && div.innerHTML === "",
+                      refuses(function () { Text.prototype.splitText.call(document.createComment("x"), 0); }),
+                      refuses(function () { accessor(DocumentType, "name").get.call(div); }),
+                      refuses(function () { DocumentFragment.prototype.append.call(text, "y"); }) && text.data === "x",
+                      refuses(function () { Node.prototype.contains.call({}, div); }),
+                      // An object that inherits from a node is not that node, whether wrap made it or not.
+                      refuses(function () { Element.prototype.setAttribute.call(Object.create(div), "id", "changed"); }) && !div.hasAttribute("id"),
+                      refuses(function () { accessor(Node, "textContent").set.call(Object.create(div), "x"); }) && div.innerHTML === "",
+                      refuses(function () { Node.prototype.appendChild.call(Object.create(content), text); }) && !content.hasChildNodes(),
+                      refuses(function () { accessor(Node, "childNodes").get.call(Object.create(other)); }) && other.childNodes.length > 0,
+                      // Node's own members take every node, documents included.
+                      Node.prototype.contains.call(document, document.body),
+                      accessor(Node, "nodeType").get.call(document) === 9,
+                      accessor(DocumentType, "name").get.call(document.doctype) === "html"
+                    ].join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 15].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn nodes_keep_their_members_when_a_page_reuses_an_interface_name() {
+        let doc = html::parse("<html><body>text<!--comment--><p>p</p></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var Text = function () {}, Comment = {}, Node = null;
+                window.Element = window.HTMLParagraphElement = function () {};
+                var parts = Array.prototype.slice.call(document.body.childNodes);
+                parts.push(document.createTextNode("new"), document.createDocumentFragment());
+                parts.map(function (n) { return [n.nodeType, n.nodeValue, n.childNodes.length].join(":"); }).join("|");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("3:text:0|8:comment:0|1::1|3:new:0|11::0"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn template_content_inherits_members_that_act_on_the_template_children() {
+        // The content fragment is not made by wrap, and its children are kept on the template.
+        let doc =
+            html::parse("<html><body><i></i><template><p>a</p>b</template><b></b></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r##"
+                (function () {
+                    var template = document.querySelector("template"), content = template.content;
+                    function inherited(name) {
+                        return (Object.getOwnPropertyDescriptor(Node.prototype, name) ||
+                            Object.getOwnPropertyDescriptor(DocumentFragment.prototype, name)).get.call(content);
+                    }
+                    for (const key of ["parentNode", "parentElement", "previousSibling", "nextSibling"]) {
+                        if (inherited(key) !== null) return key;
+                    }
+                    var r = [inherited("nodeType") === 11 && inherited("nodeName") === "#document-fragment"];
+                    r.push(inherited("childNodes").length === 2 && inherited("textContent") === "ab");
+                    r.push(inherited("firstChild") === content.firstChild, inherited("children").length === 1);
+                    r.push(content.contains(content.lastChild), content.hasChildNodes());
+                    content.replaceChildren(document.createElement("i"));
+                    r.push(template.innerHTML === "<i></i>" && content.childNodes.length === 1);
+                    document.body.appendChild(content);
+                    r.push(document.body.lastChild.tagName === "I" && !content.hasChildNodes());
+                    return r.join("|");
+                })();
+            "##
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value,
+            Some(["true"; 8].join("|")),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
     fn create_attribute_lowercases_in_html_document() {
         let (doc, _) = doc_with_body("");
         let (_doc, out) = run_with_dom(
@@ -3560,6 +3707,67 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("foo|foo||foo||"));
+    }
+
+    #[test]
+    fn node_members_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body><div id=a>x<p id=b></p></div></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var a = document.getElementById("a"), b = document.getElementById("b"), text = a.firstChild;
+                    // A wrapper has nothing of its own for script to see.
+                    r.push(Object.keys(a).length === 0 && Object.keys(text).length === 0);
+                    r.push("getAttribute" in Element.prototype && !("getAttribute" in text));
+                    r.push("data" in CharacterData.prototype && !("data" in a) && "splitText" in Text.prototype);
+                    r.push("querySelector" in DocumentFragment.prototype && !("querySelector" in text));
+                    // Attribute nodes, namespaced attributes and collections stay per element.
+                    a.setAttributeNS("urn:x", "x:k", "1"); a.setAttribute("k", "2");
+                    r.push(a.getAttributeNS("urn:x", "k") === "1" && a.getAttribute("x:k") === "1" && a.getAttribute("k") === "2");
+                    r.push(!b.hasAttribute("k") && b.attributes.length === 1 && a.attributes === a.attributes);
+                    r.push(a.getAttributeNode("k") === a.attributes.k && a.attributes.k.ownerElement === a);
+                    r.push(a.childNodes === a.childNodes && a.childNodes !== b.childNodes && a.children[0] === b);
+                    // Interface methods work on any receiver, and reject what isn't a node.
+                    Node.prototype.appendChild.call(b, document.createTextNode("y"));
+                    r.push(b.textContent === "y" && a.lastChild === b && text.nextSibling === b);
+                    [function () { Node.prototype.nodeType; },
+                     function () { Element.prototype.getAttribute.call({}, "id"); },
+                     function () { Node.prototype.appendChild.call({}, b); },
+                     function () { a.appendChild({}); }].forEach(function (f) {
+                        try { f(); r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    });
+                    // An override on the interface is used, as is one in a custom element class.
+                    var original = Element.prototype.setAttribute;
+                    Element.prototype.setAttribute = function (n, v) { return original.call(this, n, v + "!"); };
+                    b.setAttribute("q", "1"); Element.prototype.setAttribute = original;
+                    r.push(b.getAttribute("q") === "1!");
+                    customElements.define("x-list", class extends HTMLElement { append(v) { this.last = v; } });
+                    var list = document.createElement("x-list"); list.append("item");
+                    r.push(list.last === "item" && list.childNodes.length === 0);
+                    // Nodes outside the arena answer too.
+                    var bare = new Document(), attr = a.getAttributeNode("k");
+                    r.push(bare.nodeType === 9 && bare.childNodes.length === 0);
+                    r.push(attr.parentNode === null && attr.childNodes.length === 0);
+                    var copy = document.importNode(attr);
+                    r.push(copy !== attr && copy.name === "k" && copy.value === "2" && copy.ownerElement === null);
+                    var pi = document.createProcessingInstruction("t", 'a="1"');
+                    r.push(typeof pi.getAttribute === "function" && !("attributes" in pi));
+                    b.setAttributeNS("urn:x", "toString", "1");
+                    r.push(typeof b.attributes.toString === "function");
+                    return r.indexOf(false) + "/" + r.length;
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1/20"),
+            "err: {:?}",
+            out[0].error
+        );
     }
 
     #[test]
