@@ -4,6 +4,269 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.1.9](https://github.com/lucid-softworks/browser/compare/v0.1.8...v0.1.9) - 2026-12-26
+
+### Build & CI
+
+- *(js)* update Lumen to v0.1.19 ([#1189](https://github.com/lucid-softworks/browser/pull/1189))
+
+### Fixed
+
+- *(layout)* clip image fallback text to the resolved box ([#1186](https://github.com/lucid-softworks/browser/pull/1186))
+- *(engine)* paint sharp inset shadows along the rounded padding edge ([#1185](https://github.com/lucid-softworks/browser/pull/1185))
+- *(layout)* center single-line editors inside flex and grid inputs ([#1182](https://github.com/lucid-softworks/browser/pull/1182))
+- *(engine)* keep loaded images when earlier requests fill the page budget ([#1166](https://github.com/lucid-softworks/browser/pull/1166))
+- *(js)* preserve the creator origin of blob worker scripts ([#1174](https://github.com/lucid-softworks/browser/pull/1174))
+- *(js)* update Lumen to v0.1.18 for reentrant worker WebAssembly ([#1187](https://github.com/lucid-softworks/browser/pull/1187))
+- *(js)* route dedicated worker messages through their owning realm ([#1171](https://github.com/lucid-softworks/browser/pull/1171))
+- *(js)* initialize WebAssembly in dedicated worker realms ([#1169](https://github.com/lucid-softworks/browser/pull/1169))
+- *(layout)* measure auto-height flex items before resolving percentage children ([#1178](https://github.com/lucid-softworks/browser/pull/1178))
+- *(layout)* reserve fixed-width block content in flex item automatic minima ([#1177](https://github.com/lucid-softworks/browser/pull/1177))
+- *(layout)* size block images and honor nowrap in channel rows ([#1165](https://github.com/lucid-softworks/browser/pull/1165))
+- *(style)* reset border width when shorthands omit the line style ([#1183](https://github.com/lucid-softworks/browser/pull/1183))
+
+### Maintenance
+
+- update Cargo.lock dependencies
+
+## [0.1.8](https://github.com/lucid-softworks/browser/compare/v0.1.7...v0.1.8) - 2026-12-26
+
+### Added
+
+- *(media)* play fragmented AAC-LC on the MediaSource clock ([#1162](https://github.com/lucid-softworks/browser/pull/1162))
+- *(engine)* stream fragmented AVC video through MediaSource ([#1161](https://github.com/lucid-softworks/browser/pull/1161))
+- *(desktop)* support video Picture-in-Picture ([#1138](https://github.com/lucid-softworks/browser/pull/1138))
+- *(js)* enable WebAssembly and Web Audio contexts for browser startup ([#1148](https://github.com/lucid-softworks/browser/pull/1148))
+
+### Fixed
+
+- *(layout)* stack nested overlays within positioned overflow clips ([#1159](https://github.com/lucid-softworks/browser/pull/1159))
+- *(engine)* load startup scripts after large split bundles ([#1144](https://github.com/lucid-softworks/browser/pull/1144))
+- *(engine)* route mouse input into rendered iframe documents ([#1143](https://github.com/lucid-softworks/browser/pull/1143))
+- *(engine)* let cooperative startup tasks reach first content ([#1140](https://github.com/lucid-softworks/browser/pull/1140))
+- *(webdriver)* restore History API entries on Back and Forward ([#1135](https://github.com/lucid-softworks/browser/pull/1135))
+- *(js)* expose media playback ranges as TimeRanges snapshots ([#1158](https://github.com/lucid-softworks/browser/pull/1158))
+- *(js)* give audio and video their shared media element interface ([#1156](https://github.com/lucid-softworks/browser/pull/1156))
+- *(js)* preserve the page realm and iframe sender origin during startup ([#1142](https://github.com/lucid-softworks/browser/pull/1142))
+- *(engine)* render the signed-out GeForce NOW startup prompt ([#1139](https://github.com/lucid-softworks/browser/pull/1139))
+- *(js)* keep layout-heavy pages responsive after initial scripts ([#1137](https://github.com/lucid-softworks/browser/pull/1137))
+- *(layout)* preserve nowrap controls in auto-sized flex columns ([#1160](https://github.com/lucid-softworks/browser/pull/1160))
+- *(layout)* flatten display contents wrappers before grouping child boxes ([#1146](https://github.com/lucid-softworks/browser/pull/1146))
+
+### Performance
+
+- *(layout)* avoid placing descendants during flex measurement ([#1145](https://github.com/lucid-softworks/browser/pull/1145))
+
+## [0.1.7](https://github.com/lucid-softworks/browser/compare/v0.1.6...v0.1.7) - 2026-12-26
+
+### Added
+
+- *(js)* support Web Locks across same-origin sessions ([#1130](https://github.com/lucid-softworks/browser/pull/1130))
+- *(js)* expose desktop visual viewport metrics and resize events ([#1106](https://github.com/lucid-softworks/browser/pull/1106))
+- *(js)* support reusable Path2D geometry in canvas drawing ([#1107](https://github.com/lucid-softworks/browser/pull/1107))
+- *(js)* expose FileList and the files property on inputs ([#1103](https://github.com/lucid-softworks/browser/pull/1103))
+
+### Fixed
+
+- *(js)* deliver load events to document-created images ([#1127](https://github.com/lucid-softworks/browser/pull/1127))
+- *(style)* resolve small, large and dynamic viewport lengths ([#1121](https://github.com/lucid-softworks/browser/pull/1121))
+- *(layout)* paint absolute descendants above earlier fixed backdrops ([#1120](https://github.com/lucid-softworks/browser/pull/1120))
+- *(engine)* deliver stylesheet events for links added after navigation ([#1119](https://github.com/lucid-softworks/browser/pull/1119))
+- *(engine)* keep the response URL separate from the resource base ([#1118](https://github.com/lucid-softworks/browser/pull/1118))
+- *(layout)* honor z-index on static flex and grid items ([#1112](https://github.com/lucid-softworks/browser/pull/1112))
+- *(layout)* let absolute descendants escape intervening overflow clips ([#1111](https://github.com/lucid-softworks/browser/pull/1111))
+- *(engine)* load late startup scripts in split bundles ([#1104](https://github.com/lucid-softworks/browser/pull/1104))
+- *(js)* read viewport client dimensions without forcing layout ([#1096](https://github.com/lucid-softworks/browser/pull/1096))
+- *(webdriver)* click the first client rectangle of wrapped links ([#1092](https://github.com/lucid-softworks/browser/pull/1092))
+- *(layout)* include visible in-flow overflow in viewport scrolling and painting ([#1091](https://github.com/lucid-softworks/browser/pull/1091))
+- *(html)* decode navigation bytes using the declared character encoding ([#1090](https://github.com/lucid-softworks/browser/pull/1090))
+- *(html)* exit foreign content on HTML breakout tags ([#1128](https://github.com/lucid-softworks/browser/pull/1128))
+- *(js)* inherit EventTarget methods on XMLHttpRequest and upload objects ([#1126](https://github.com/lucid-softworks/browser/pull/1126))
+- *(js)* preserve URL and URLSearchParams state for subclasses ([#1123](https://github.com/lucid-softworks/browser/pull/1123))
+- *(js)* return and record User Timing marks and measures ([#1122](https://github.com/lucid-softworks/browser/pull/1122))
+- *(js)* share media query listeners through MediaQueryList.prototype ([#1117](https://github.com/lucid-softworks/browser/pull/1117))
+- *(js)* expose history methods through History.prototype ([#1116](https://github.com/lucid-softworks/browser/pull/1116))
+- *(js)* expose native plugin and MIME type collections on navigator ([#1115](https://github.com/lucid-softworks/browser/pull/1115))
+- *(js)* expose nodeName and nodeType getters on Node.prototype ([#1113](https://github.com/lucid-softworks/browser/pull/1113))
+- *(js)* evaluate dynamically inserted module scripts ([#1108](https://github.com/lucid-softworks/browser/pull/1108))
+- *(js)* run deferred classics after parsing in page sessions ([#1105](https://github.com/lucid-softworks/browser/pull/1105))
+- *(js)* expose native IntersectionObserverEntry instances ([#1102](https://github.com/lucid-softworks/browser/pull/1102))
+- *(js)* traverse template contents through their document fragment ([#1094](https://github.com/lucid-softworks/browser/pull/1094))
+- *(js)* expose live element children on Document ([#1088](https://github.com/lucid-softworks/browser/pull/1088))
+- *(js)* collapse ASCII whitespace in document.title ([#1087](https://github.com/lucid-softworks/browser/pull/1087))
+- *(layout)* preserve nested flex row minimum widths ([#1109](https://github.com/lucid-softworks/browser/pull/1109))
+- *(style)* remove default block margins from nested lists ([#1093](https://github.com/lucid-softworks/browser/pull/1093))
+- *(webdriver)* advance active pages between commands ([#1110](https://github.com/lucid-softworks/browser/pull/1110))
+
+### Performance
+
+- *(js)* retain layout when class changes leave CSS matches unchanged ([#1133](https://github.com/lucid-softworks/browser/pull/1133))
+- *(js)* cache small groups of rendered text reads between mutations ([#1132](https://github.com/lucid-softworks/browser/pull/1132))
+- *(js)* reuse parsed author sheets across unrelated DOM mutations ([#1125](https://github.com/lucid-softworks/browser/pull/1125))
+- *(js)* stop CSS namespace lookup at the first style rule ([#1124](https://github.com/lucid-softworks/browser/pull/1124))
+- *(js)* limit isolated rendered text queries to the requested subtree ([#1099](https://github.com/lucid-softworks/browser/pull/1099))
+- *(js)* skip parent layout when sizing hidden frames ([#1097](https://github.com/lucid-softworks/browser/pull/1097))
+- *(style)* limit isolated computed style reads to the inheritance chain ([#1095](https://github.com/lucid-softworks/browser/pull/1095))
+- *(style)* reuse the selector index across compatible root passes ([#1134](https://github.com/lucid-softworks/browser/pull/1134))
+- *(style)* share inherited custom properties until a value changes ([#1131](https://github.com/lucid-softworks/browser/pull/1131))
+- *(style)* reuse :has() results for repeated anchors within a cascade ([#1129](https://github.com/lucid-softworks/browser/pull/1129))
+- *(style)* reuse compiled selectors across cascade passes ([#1100](https://github.com/lucid-softworks/browser/pull/1100))
+
+### Testing
+
+- *(js)* accept zero in the first performance clock interval ([#1098](https://github.com/lucid-softworks/browser/pull/1098))
+
+## [0.1.6](https://github.com/lucid-softworks/browser/compare/v0.1.5...v0.1.6) - 2026-12-25
+
+### Added
+
+- *(desktop)* inspect network responses and speed up page loads ([#1031](https://github.com/lucid-softworks/browser/pull/1031))
+- *(engine)* decode short H.264 MP4 clips and report video capability ([#968](https://github.com/lucid-softworks/browser/pull/968))
+- *(style)* match relative selectors in :has() ([#1023](https://github.com/lucid-softworks/browser/pull/1023))
+
+### Changed
+
+- *(js)* finish native browser initialization and remove bootstrap snapshots ([#1035](https://github.com/lucid-softworks/browser/pull/1035))
+- *(js)* migrate browser APIs, DOM traversal and SVG geometry to Rust ([#1032](https://github.com/lucid-softworks/browser/pull/1032))
+
+### Fixed
+
+- *(style)* carry legacy centering through blocks to tables ([#1030](https://github.com/lucid-softworks/browser/pull/1030))
+- *(engine)* render plain text navigations as literal text ([#1028](https://github.com/lucid-softworks/browser/pull/1028))
+- *(engine)* respect hidden viewport overflow for wheel input and scrollbars ([#1019](https://github.com/lucid-softworks/browser/pull/1019))
+- *(engine)* resolve bare module names from inline import maps ([#1015](https://github.com/lucid-softworks/browser/pull/1015))
+- *(engine)* clip replaced images to rounded corners ([#1014](https://github.com/lucid-softworks/browser/pull/1014))
+- *(js)* deliver iframe intersections and decoded image loads ([#984](https://github.com/lucid-softworks/browser/pull/984))
+- *(layout)* stack absolute controls above lower sibling layers ([#969](https://github.com/lucid-softworks/browser/pull/969))
+- *(html)* clear stray wrappers before starting a table row ([#1029](https://github.com/lucid-softworks/browser/pull/1029))
+- *(js)* expose ByteLengthQueuingStrategy to page scripts ([#1016](https://github.com/lucid-softworks/browser/pull/1016))
+- *(layout)* preserve character sizing in nonwrapping command lines ([#1018](https://github.com/lucid-softworks/browser/pull/1018))
+- *(style)* inherit color when a CSS variable is missing ([#1021](https://github.com/lucid-softworks/browser/pull/1021))
+- *(style)* inherit currentColor and visibility over earlier declarations ([#994](https://github.com/lucid-softworks/browser/pull/994))
+
+### Maintenance
+
+- update Cargo.lock dependencies
+
+## [0.1.5](https://github.com/lucid-softworks/browser/compare/v0.1.4...v0.1.5) - 2026-12-24
+
+### Fixed
+
+- *(js)* send explicit origin referrers on iframe navigation ([#962](https://github.com/lucid-softworks/browser/pull/962))
+- *(engine)* respect non-repeating gradient size and position ([#956](https://github.com/lucid-softworks/browser/pull/956))
+- *(layout)* size positioned images against their containing block ([#959](https://github.com/lucid-softworks/browser/pull/959))
+- *(js)* rearm iframe intervals on each event-loop turn ([#964](https://github.com/lucid-softworks/browser/pull/964))
+- *(layout)* size text inputs independently of their content ([#961](https://github.com/lucid-softworks/browser/pull/961))
+
+## [0.1.4](https://github.com/lucid-softworks/browser/compare/v0.1.3...v0.1.4) - 2026-12-24
+
+### Added
+
+- *(engine)* render video poster images before playback ([#867](https://github.com/lucid-softworks/browser/pull/867))
+- rebrand as Untitled Browser and unify the user agent ([#722](https://github.com/lucid-softworks/browser/pull/722))
+
+### Fixed
+
+- *(layout)* order sticky navigation alongside fixed overlays ([#944](https://github.com/lucid-softworks/browser/pull/944))
+- *(engine)* paint foreground gradients over background images ([#943](https://github.com/lucid-softworks/browser/pull/943))
+- *(engine)* follow immediate top-level meta refresh redirects ([#936](https://github.com/lucid-softworks/browser/pull/936))
+- *(engine)* select web font faces by declared weight before matching subsets ([#911](https://github.com/lucid-softworks/browser/pull/911))
+- *(css)* respect media attributes on linked and inline stylesheets ([#850](https://github.com/lucid-softworks/browser/pull/850))
+- *(paint)* honor percentage ellipse radii and centers in radial gradients ([#845](https://github.com/lucid-softworks/browser/pull/845))
+- *(net)* distinguish certificate failures from connection errors ([#836](https://github.com/lucid-softworks/browser/pull/836))
+- *(layout)* include reachable absolute content in document scroll height ([#834](https://github.com/lucid-softworks/browser/pull/834))
+- *(paint)* join mixed border colors along diagonal edges ([#825](https://github.com/lucid-softworks/browser/pull/825))
+- *(layout)* align single flex lines within constrained auto heights ([#824](https://github.com/lucid-softworks/browser/pull/824))
+- *(engine)* propagate legacy body background images to the canvas ([#820](https://github.com/lucid-softworks/browser/pull/820))
+- *(engine)* share decoded external images across duplicate sources ([#819](https://github.com/lucid-softworks/browser/pull/819))
+- *(layout)* resolve absolute SVG viewport percentages before hit testing ([#805](https://github.com/lucid-softworks/browser/pull/805))
+- *(layout)* resolve logical text alignment against block direction ([#806](https://github.com/lucid-softworks/browser/pull/806))
+- *(layout)* resolve percentage translations against the border box ([#807](https://github.com/lucid-softworks/browser/pull/807))
+- *(js)* expose submission methods on HTMLFormElement.prototype ([#796](https://github.com/lucid-softworks/browser/pull/796))
+- *(js)* activate the default submit button on Enter ([#793](https://github.com/lucid-softworks/browser/pull/793))
+- *(layout)* resolve relative calc insets only with definite heights ([#790](https://github.com/lucid-softworks/browser/pull/790))
+- *(layout)* keep positioned pseudo-elements out of normal flow ([#788](https://github.com/lucid-softworks/browser/pull/788))
+- *(layout)* preserve inline siblings of positioned form widgets ([#785](https://github.com/lucid-softworks/browser/pull/785))
+- *(engine)* paint absolute descendants through offscreen wrappers ([#784](https://github.com/lucid-softworks/browser/pull/784))
+- *(engine)* focus initial autofocus controls without hiding empty hints ([#782](https://github.com/lucid-softworks/browser/pull/782))
+- *(layout)* respect atomic inline margins and nowrap in navigation ([#776](https://github.com/lucid-softworks/browser/pull/776))
+- *(layout)* include atomic minimum widths and block margins in intrinsic sizing ([#774](https://github.com/lucid-softworks/browser/pull/774))
+- *(layout)* resolve horizontal auto margins in grid cells ([#772](https://github.com/lucid-softworks/browser/pull/772))
+- *(engine)* paint fixed descendants of offscreen ancestors ([#770](https://github.com/lucid-softworks/browser/pull/770))
+- *(engine)* load constructed images within the page image budget ([#767](https://github.com/lucid-softworks/browser/pull/767))
+- *(layout)* collapse adjoining margins through nested empty blocks ([#762](https://github.com/lucid-softworks/browser/pull/762))
+- *(layout)* paint input and textarea hints independently of field values ([#761](https://github.com/lucid-softworks/browser/pull/761))
+- *(layout)* align positioned flex items using the resolved height ([#753](https://github.com/lucid-softworks/browser/pull/753))
+- *(layout)* preserve grid tracks with automatic minima and length caps ([#752](https://github.com/lucid-softworks/browser/pull/752))
+- *(layout)* center constrained positioned boxes and apply margins once ([#751](https://github.com/lucid-softworks/browser/pull/751))
+- *(layout)* enforce row flex width bounds during space distribution ([#746](https://github.com/lucid-softworks/browser/pull/746))
+- *(style)* blockify inline flex and grid items ([#747](https://github.com/lucid-softworks/browser/pull/747))
+- *(layout)* vertically center block children in buttons ([#741](https://github.com/lucid-softworks/browser/pull/741))
+- *(layout)* size spanning grid rows from their combined height ([#739](https://github.com/lucid-softworks/browser/pull/739))
+- *(paint)* preserve overflow clips through quarter turns ([#733](https://github.com/lucid-softworks/browser/pull/733))
+- *(style)* give center elements a block formatting width ([#731](https://github.com/lucid-softworks/browser/pull/731))
+- *(style)* hide ordinary hidden elements by default ([#726](https://github.com/lucid-softworks/browser/pull/726))
+- *(layout)* reserve min-content columns before expanding capped grid tracks ([#725](https://github.com/lucid-softworks/browser/pull/725))
+- *(layout)* resolve viewport heights and measure column items before growth ([#724](https://github.com/lucid-softworks/browser/pull/724))
+- *(layout)* size nested SVG viewports against their containers ([#723](https://github.com/lucid-softworks/browser/pull/723))
+- *(layout)* constrain flex item heights and resolve percentage spacers ([#715](https://github.com/lucid-softworks/browser/pull/715))
+- *(style)* place named grid areas in flexible desktop columns ([#711](https://github.com/lucid-softworks/browser/pull/711))
+- *(engine)* anchor fixed controls to the viewport during page scroll ([#709](https://github.com/lucid-softworks/browser/pull/709))
+- *(css)* skip escaped punctuation when scanning rule boundaries ([#862](https://github.com/lucid-softworks/browser/pull/862))
+- *(css)* skip unsupported vendor conditions in Bing and Yandex styles ([#759](https://github.com/lucid-softworks/browser/pull/759))
+- *(html)* preserve paragraphs across misnested formatting end tags ([#821](https://github.com/lucid-softworks/browser/pull/821))
+- *(js)* propagate browser environment setup failures without panicking ([#891](https://github.com/lucid-softworks/browser/pull/891))
+- *(js)* include imported stylesheets in script layout queries ([#868](https://github.com/lucid-softworks/browser/pull/868))
+- *(layout)* resolve mixed percentage widths against the containing block ([#837](https://github.com/lucid-softworks/browser/pull/837))
+- *(layout)* honor minimum lengths in flexible grid tracks ([#778](https://github.com/lucid-softworks/browser/pull/778))
+- *(js)* expose live IndexedDB name lists ([#768](https://github.com/lucid-softworks/browser/pull/768))
+- *(js)* give idle callbacks a bounded work deadline ([#738](https://github.com/lucid-softworks/browser/pull/738))
+- *(layout)* measure ch widths and margins with the selected font ([#953](https://github.com/lucid-softworks/browser/pull/953))
+- *(layout)* resolve percentage padding before inline shrink-to-fit ([#945](https://github.com/lucid-softworks/browser/pull/945))
+- *(layout)* include preserved line breaks in intrinsic flex height ([#938](https://github.com/lucid-softworks/browser/pull/938))
+- *(style)* honor percentage width hints on HTML images ([#910](https://github.com/lucid-softworks/browser/pull/910))
+- *(layout)* keep inline-block auto margins at zero ([#924](https://github.com/lucid-softworks/browser/pull/924))
+- *(layout)* size flex images from definite percentage heights ([#921](https://github.com/lucid-softworks/browser/pull/921))
+- *(layout)* prevent sticky start offsets from moving boxes backwards ([#912](https://github.com/lucid-softworks/browser/pull/912))
+- *(layout)* preserve ordinary children and direct cells in CSS tables ([#909](https://github.com/lucid-softworks/browser/pull/909))
+- *(layout)* constrain column flex widths before wrapping and alignment ([#908](https://github.com/lucid-softworks/browser/pull/908))
+- *(layout)* reserve space for text and cell edges in nested tables ([#884](https://github.com/lucid-softworks/browser/pull/884))
+- *(layout)* account for collapsed spaces after leading inline icons ([#885](https://github.com/lucid-softworks/browser/pull/885))
+- *(layout)* reserve nonwrapping inline content in table columns ([#882](https://github.com/lucid-softworks/browser/pull/882))
+- *(layout)* distribute free row space across flex auto margins ([#880](https://github.com/lucid-softworks/browser/pull/880))
+- *(layout)* retain computed dimensions on generated flex items ([#879](https://github.com/lucid-softworks/browser/pull/879))
+- *(layout)* share float placement across plain inline wrappers ([#878](https://github.com/lucid-softworks/browser/pull/878))
+- *(layout)* use table layout for positioned tables ([#876](https://github.com/lucid-softworks/browser/pull/876))
+- *(layout)* distribute table width across percentage columns ([#894](https://github.com/lucid-softworks/browser/pull/894))
+- *(layout)* respect inline display resets around block children ([#877](https://github.com/lucid-softworks/browser/pull/877))
+- *(style)* preserve percentage and calc offsets in logical inset shorthands ([#853](https://github.com/lucid-softworks/browser/pull/853))
+- *(layout)* resolve inline image percentage widths before line wrapping ([#851](https://github.com/lucid-softworks/browser/pull/851))
+- *(layout)* collapse both margins of an empty first block ([#866](https://github.com/lucid-softworks/browser/pull/866))
+- *(layout)* preserve inline padding across line breaking ([#865](https://github.com/lucid-softworks/browser/pull/865))
+- *(layout)* constrain replaced block images before margin alignment ([#859](https://github.com/lucid-softworks/browser/pull/859))
+- *(layout)* measure consecutive floats together for shrink-to-fit sizing ([#847](https://github.com/lucid-softworks/browser/pull/847))
+- *(layout)* respect border box widths on grid items ([#835](https://github.com/lucid-softworks/browser/pull/835))
+- *(layout)* preserve fixed length minmax grid tracks ([#831](https://github.com/lucid-softworks/browser/pull/831))
+- *(layout)* size textarea controls from rows and columns ([#808](https://github.com/lucid-softworks/browser/pull/808))
+- *(layout)* constrain inline pictures to grid item bounds ([#720](https://github.com/lucid-softworks/browser/pull/720))
+- *(layout)* wrap paragraph lines beside sibling floats ([#713](https://github.com/lucid-softworks/browser/pull/713))
+- *(layout)* measure stretched column flex items at their final width ([#712](https://github.com/lucid-softworks/browser/pull/712))
+- *(layout)* keep atomic search controls inline and honor border-box limits ([#708](https://github.com/lucid-softworks/browser/pull/708))
+- *(net)* render HTML error documents during navigation ([#952](https://github.com/lucid-softworks/browser/pull/952))
+- *(net)* surface forbidden responses without automatic retries ([#931](https://github.com/lucid-softworks/browser/pull/931))
+- *(net)* complete missing Let’s Encrypt YR2 chains with untrusted issuers ([#839](https://github.com/lucid-softworks/browser/pull/839))
+- *(style)* inherit table row alignment in cells ([#937](https://github.com/lucid-softworks/browser/pull/937))
+- *(style)* reset background color for initial and unset ([#913](https://github.com/lucid-softworks/browser/pull/913))
+- *(style)* negate the full media query conjunction ([#920](https://github.com/lucid-softworks/browser/pull/920))
+- *(style)* honor legacy paragraph and heading alignment ([#822](https://github.com/lucid-softworks/browser/pull/822))
+- *(style)* evaluate legacy device dimensions in media queries ([#809](https://github.com/lucid-softworks/browser/pull/809))
+- *(style)* handle multiline media query conjunctions ([#804](https://github.com/lucid-softworks/browser/pull/804))
+- *(style)* resolve var fallbacks outside custom property cycles ([#779](https://github.com/lucid-softworks/browser/pull/779))
+- *(style)* match forced-colors queries against the active mode ([#744](https://github.com/lucid-softworks/browser/pull/744))
+- *(style)* inherit fixed and percentage border radii ([#735](https://github.com/lucid-softworks/browser/pull/735))
+- *(style)* evaluate CSS math in media breakpoints ([#730](https://github.com/lucid-softworks/browser/pull/730))
+- *(style)* inherit background layers from the parent ([#727](https://github.com/lucid-softworks/browser/pull/727))
+
 ## [0.1.3](https://github.com/lucid-softworks/browser/compare/v0.1.2...v0.1.3) - 2026-12-24
 
 ### Added

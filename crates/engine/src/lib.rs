@@ -9,14 +9,20 @@ mod canvas;
 mod error_page;
 mod font;
 mod frames;
+mod media;
+pub use media::audio::{AudioOutput, OpenAudio};
+pub use media::PictureInPictureFrame;
 mod svg;
 mod woff2;
 
 pub(crate) use std::collections::HashMap;
 use std::time::Instant;
 
-use font::{Fonts, SystemFont};
-use paint::{Color, Framebuffer, GlyphRasterizer, Rect};
+use font::Fonts;
+pub use font::SystemFont;
+pub use net::{NetworkObserver, NetworkRequest, NetworkScope};
+pub use paint::Framebuffer;
+use paint::{Color, GlyphRasterizer, Rect};
 
 /// A borrowed, C-ABI view of the engine's RGBA8 (straight-alpha) framebuffer, handed to the
 /// progressive-load frame callback. `pixels` points at the engine's own buffer and is valid ONLY
@@ -51,6 +57,8 @@ struct DecodedImage {
     h: u32,
 }
 
+type PageImages = HashMap<dom::NodeId, std::sync::Arc<DecodedImage>>;
+
 /// Maximum number of images fetched + decoded per page; the rest are skipped.
 const MAX_IMAGES: usize = 24;
 /// Maximum images fetched concurrently. Kept low so a page's image burst doesn't trip a CDN's
@@ -71,9 +79,9 @@ enum LoadState {
         /// Console output (and error lines) produced by running the page's inline scripts.
         console: Vec<String>,
         /// Decoded `<img>` images keyed by their DOM node, including script updates.
-        images: HashMap<dom::NodeId, DecodedImage>,
+        images: PageImages,
         /// Only final top-level documents track source changes. Child frames manage their own resources.
-        image_sources: Option<ImageSources>,
+        image_sources: Option<Box<ImageSources>>,
     },
     Failed {
         url: String,
@@ -91,16 +99,15 @@ struct LayoutCache {
     /// Paths to outermost viewport-fixed boxes in the cached tree.
     fixed_paths: Vec<Vec<usize>>,
     fixed_scroll_y: f32,
+    sticky_paths: Vec<layout::StickyPath>,
     dw: u32,
     dh: u32,
     root: layout::LayoutBox,
     content_h: f32,
+    viewport_scroll_hidden: bool,
     /// The cascade's computed styles (kept so SVG rasterization can read inline `<svg>` shapes'
     /// CSS `fill`/`stroke` and forced-colors state, which aren't carried on the layout tree).
     styles: std::collections::HashMap<dom::NodeId, style::ComputedStyle>,
-    /// The page's author stylesheets (kept so `::selection` styles can be resolved on demand at paint
-    /// time for a programmatic `getSelection()` highlight, which needs selector matching).
-    sheets: Vec<css::Stylesheet>,
     /// The page's resolved *used* color scheme (true = dark), captured during the cascade that
     /// produced this layout (see `style::cascade_with_root_scheme`). Drives the default canvas
     /// background when no html/body `background-color` is set. Stored here (rather than re-read from
@@ -161,6 +168,8 @@ pub struct Engine {
     /// stylesheets after load; consulted (alongside `font`) when measuring/painting text whose
     /// computed `font-family` names a declared face.
     font_faces: HashMap<String, SystemFont>,
+    script_fonts: font::script::ScriptFonts,
+    active_fonts: Option<HashMap<String, SystemFont>>,
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
@@ -181,6 +190,7 @@ pub struct Engine {
     /// handlers fire and timers keep running — i.e. the page is interactive. Replaced (old one
     /// dropped → its thread stops) on each navigation; `None` for pages without scripts.
     session: Option<js::Session>,
+    retiring: Option<js::RetiredSession>,
     /// The currently focused editable text field (`<input>` text-like / `<textarea>`), if any.
     /// Set when a click lands on such a control; key events are routed here. Cleared on navigation
     /// and when a click lands elsewhere.
@@ -229,15 +239,19 @@ pub struct Engine {
     favicon: Option<DecodedImage>,
     /// Decoded `background-image` sources at natural size, keyed by resolved url (fetched once,
     /// shared across boxes that use the same image). Rebuilt per navigation.
-    bg_sources: HashMap<String, DecodedImage>,
+    bg_sources: HashMap<String, ImageSource>,
     /// Per-box composed `background-image` bitmaps (border-box device size, image placed per
     /// size/repeat/position), keyed by node id. Rebuilt each layout (`update_bg_image_bitmaps`).
     bg_bitmaps: HashMap<dom::NodeId, DecodedImage>,
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
-    canvas_bg: Option<DecodedImage>,
+    canvas_bg: Option<(dom::NodeId, DecodedImage)>,
     navigation_css: Option<NavigationCss>,
+    videos: media::Videos,
+    background_media: bool,
+    open_audio: Option<OpenAudio>,
+    picture_in_picture_enabled: bool,
     frame_renderers: HashMap<dom::NodeId, frames::FrameRenderer>,
     frame_snapshots: Option<Vec<js::FrameSnapshot>>,
     frame_canvas_lists: Option<String>,
@@ -263,6 +277,8 @@ impl Default for Engine {
 
 mod debug;
 mod input;
+pub use js::WebDriverClearError;
+pub use js::{KeyAction, KeyInput};
 mod lifecycle;
 mod painter;
 mod resources;
@@ -272,6 +288,7 @@ mod traversal;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use js::ScriptAllocator;
+pub use js::{WebDriverFrame, WebDriverFrameError, WebDriverShadow, WebDriverShadowError};
 pub(crate) use painter::*;
 pub use resources::*;
 pub use scripting::*;
@@ -281,6 +298,43 @@ pub(crate) use traversal::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_traversal_is_independent_of_page_globals() {
+        let mut engine = Engine::with_font(None);
+        assert_eq!(engine.load_url("about:blank"), 0);
+        assert_eq!(
+            engine.console_eval("typeof __traverseFragmentHistory"),
+            "undefined"
+        );
+        engine.console_eval(
+            r#"
+            window.__traverseFragmentHistory = () => false;
+            addEventListener("popstate", () => document.body.textContent = location.hash);
+        "#,
+        );
+        assert!(engine.traverse_same_document_history("about:blank#next"));
+        assert_eq!(engine.visible_text().trim(), "#next");
+        assert!(!engine.traverse_same_document_history("about:blank#next"));
+        assert!(!engine.traverse_same_document_history("https://example.test/#other"));
+        assert_eq!(engine.console_eval("location.href"), "about:blank#next");
+        assert!(engine.take_navigation_request().is_none());
+    }
+
+    #[test]
+    fn dom_point_coordinates_use_homogeneous_defaults_and_preserve_zero() {
+        let mut e = load_rendered("<p></p>", "point.html", 100, 100);
+        assert_eq!(e.console_eval(r#"
+            const p = new DOMPoint(2);
+            const q = DOMPointReadOnly.fromPoint({x:2,w:0});
+            q.x = 3;
+            const t = new DOMMatrix().translate(4,5,6);
+            const a = p.matrixTransform(t);
+            const b = t.transformPoint(q);
+            p.y = undefined;
+            [a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w,Number.isNaN(p.y),p instanceof DOMPointReadOnly].join('|')
+        "#),"6|5|6|1|2|0|0|0|true|true");
+    }
 
     #[test]
     fn host_fallback_enables_layout_without_system_fonts() {
@@ -297,6 +351,158 @@ mod tests {
         // An existing face must survive a subsequent fallback request without reloading.
         assert!(engine.ensure_default_font(b"invalid"));
         assert!(engine.framebuffer().is_some());
+    }
+
+    #[test]
+    fn matrix_stringifier_uses_internal_components_and_rejects_nonfinite_values() {
+        let doc = html::parse(
+            r#"<script>
+          console.log(String(new DOMMatrix()));
+          const m=new DOMMatrixReadOnly([1,-0,0,1,2,3]);
+          Object.defineProperty(m,"m41",{get(){throw Error("unexpected getter")}});
+          console.log(String(m));
+          console.log(String(WebKitCSSMatrix.fromMatrix({m13:4,m43:7})));
+          try {String(new DOMMatrix([1,0,0,1,Infinity,0]))} catch(e){console.log(e.name)}
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "matrix(1, 0, 0, 1, 0, 0)",
+                "matrix(1, 0, 0, 1, 2, 3)",
+                "matrix3d(1, 0, 4, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 7, 1)",
+                "InvalidStateError"
+            ]
+        );
+    }
+
+    #[test]
+    fn matrix_dictionary_validation_precedes_canvas_mutation() {
+        let doc = html::parse(
+            r#"<canvas width=10 height=10></canvas><script>
+          let m=DOMMatrix.fromMatrix({a:2,m42:4});
+          console.log(m.a,m.m11,m.f,m.m42,m.d,m.is2D);
+          console.log(m.multiply({e:3}).e,m.e,m.preMultiplySelf({e:3}).e);
+          console.log(DOMMatrixReadOnly.fromMatrix({m43:2}).is2D);
+          const ctx=document.querySelector("canvas").getContext("2d");
+          ctx.setTransform({m41:3,f:1});
+          for(const op of [()=>ctx.setTransform({a:1,m11:2}),()=>m.multiplySelf({is2D:true,m13:1})]){
+            try{op()}catch(e){console.log(e.name)}
+          }
+          ctx.setTransform({d:Infinity});
+          const saved=ctx.getTransform();
+          console.log(saved instanceof DOMMatrix,saved.e,saved.m42,m.e);
+          ctx.resetTransform();
+          const path=new Path2D(), next=new Path2D();
+          path.rect(0,0,2,2);
+          next.addPath(path,{m41:4,m42:5});
+          ctx.fill(next);
+          console.log(ctx.getImageData(0,0,1,1).data[3],ctx.getImageData(4,5,1,1).data[3]);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "2 2 4 4 1 true",
+                "6 0 3",
+                "false",
+                "TypeError",
+                "TypeError",
+                "true 3 1 3",
+                "0 255"
+            ]
+        );
+    }
+
+    #[test]
+    fn canvas_ink_bounds_exclude_trailing_spaces_and_follow_alignment() {
+        let face = SystemFont::from_bytes(
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf").to_vec(),
+        )
+        .unwrap();
+        let mut engine = Engine::with_font(Some(face));
+        assert_eq!(engine.load_url("about:blank"), 0);
+        let result = engine.console_eval(r#"(() => {
+            const c = document.createElement('canvas').getContext('2d');
+            c.font = '21.5px sans-serif';
+            const j = c.measureText('j');
+            const spaced = c.measureText('j ');
+            c.textAlign = 'center';
+            const centered = c.measureText('j ');
+            const blank = c.measureText(' ');
+            return [j.actualBoundingBoxLeft > 0, j.width < spaced.width,
+                j.actualBoundingBoxRight === spaced.actualBoundingBoxRight,
+                Math.abs(centered.actualBoundingBoxLeft - j.actualBoundingBoxLeft - spaced.width/2) < 0.001,
+                Math.abs(centered.actualBoundingBoxRight - j.actualBoundingBoxRight + spaced.width/2) < 0.001,
+                blank.width > 0 && blank.actualBoundingBoxLeft === 0 && blank.actualBoundingBoxRight === 0
+            ].join(',');
+        })()"#);
+        assert_eq!(result, "true,true,true,true,true,true");
+    }
+
+    #[test]
+    fn an_plus_b_requires_complete_tokens_in_selectors_and_css_rules() {
+        let doc = html::parse(
+            r#"<style></style><script>
+          const style=document.querySelector("style");
+          for(const pseudo of ["nth-child","nth-last-child","nth-of-type","nth-last-of-type"]){
+            const bad=[ "n- 1 2", "+ 1n", "12 n", "+ n + 7", "n-+1", "n1" ];
+            let errors=0;
+            for(const arg of bad){
+              try {document.querySelector(":"+pseudo+"("+arg+")")} catch(e){if(e.name==="SyntaxError")errors++}
+            }
+            style.textContent=bad.map(arg=>":"+pseudo+"("+arg+"){}").join("")+":"+pseudo+"( +n + 7 ){}";
+            console.log(errors,style.sheet.cssRules.length,style.sheet.cssRules[0].selectorText);
+          }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "6 1 :nth-child(n+7)",
+                "6 1 :nth-last-child(n+7)",
+                "6 1 :nth-of-type(n+7)",
+                "6 1 :nth-last-of-type(n+7)"
+            ]
+        );
+    }
+
+    #[test]
+    fn heading_levels_follow_live_offsets_and_resets() {
+        let doc = html::parse(
+            r#"<section><div><h1 aria-level=7></h1><p role=heading></p></div></section><script>
+            const h=document.querySelector("h1"), box=h.parentNode;
+            console.log(h.matches(":heading"),h.matches(":heading(2)"),document.querySelectorAll(":heading").length);
+            box.parentNode.headingOffset=2;
+            box.setAttribute("headingoffset","1");
+            console.log(box.headingOffset,h.matches(":heading(1,4)"),document.querySelector(":heading(4)")===h);
+            box.headingReset=true;
+            console.log(h.matches(":heading(2)"),box.hasAttribute("headingreset"));
+            h.headingOffset=20;
+            console.log(h.matches(":heading(9)"),h.matches(":heading(8)"));
+            h.removeAttribute("headingoffset");
+            box.removeAttribute("headingreset");
+            console.log(h.matches(":heading(4)"));
+            const shadow=box.attachShadow({mode:"open"});
+            shadow.innerHTML="<h1></h1><h1 headingreset></h1><slot headingoffset=4></slot>";
+            console.log(shadow.firstChild.matches(":heading(4)"),shadow.children[1].matches(":heading(1)"),h.matches(":heading(4)"));
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true false 1",
+                "1 true true",
+                "true true",
+                "true false",
+                "true",
+                "true true true"
+            ]
+        );
     }
 
     #[test]
@@ -324,6 +530,84 @@ mod tests {
     }
 
     #[test]
+    fn font_face_variation_ranges_are_absolute_and_atomic() {
+        let mut e = load_rendered(
+            "<style>@font-face {font-family: Demo; font-weight:lighter;}</style>",
+            "face.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const f=document.styleSheets[0].cssRules[0].style;
+            const out=[f.fontWeight];
+            f.fontWeight='calc(100 + 100) 900';
+            for(const bad of ['bolder', '100 1001', '500 200 300']) f.fontWeight=bad;
+            f.fontStretch='50% 50%';
+            f.fontStyle='oblique 20deg 10deg';
+            f.fontStyle='oblique 91deg';
+            document.body.style.fontWeight='lighter';
+            return [...out,f.fontWeight,f.fontStretch,f.fontStyle,document.body.style.fontWeight].join('|')
+        })()"#),"|calc(200) 900|50%|oblique 20deg 10deg|lighter");
+    }
+
+    #[test]
+    fn unicode_range_descriptor_rejects_invalid_lists_atomically() {
+        let doc = html::parse(
+            r#"<style>@font-face {font-family: Demo; src: url(a.ttf); unicode-range: U+0041}</style>
+        <script>
+        const face=document.styleSheets[0].cssRules[0].style;
+        const read=()=>face.getPropertyValue("unicode-range");
+        console.log(read());
+        face.setProperty("unicode-range","u/**/+/**/a/**/?, u+1e/**/-20");
+        console.log(read());
+        for (const invalid of ["u+0,U+110000","U+ 10","U+4-3","U+?A","U+10,"]) {
+            face.setProperty("unicode-range",invalid);
+        }
+        console.log(read(),face.getPropertyValue("font-family"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["U+41", "U+A0-AF, U+1E-20", "U+A0-AF, U+1E-20 Demo"]);
+    }
+
+    #[test]
+    fn font_face_loads_a_local_resource_and_tracks_set_membership() {
+        let dir = std::env::temp_dir().join(format!("browser_script_font_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(
+            dir.join("face.ttf"),
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf"),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            r#"<body><span style="font-family:TestFace">Hello</span><script>
+        const face=new FontFace("TestFace","url(face.ttf)",{weight:"500"});
+        const pending=face.loaded;
+        face.load().then(f=>document.fonts.add(f));
+        </script>"#,
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        e.render();
+        assert_eq!(e.console_eval("[face.status,face.weight,pending===face.loaded,document.fonts.has(face),document.fonts.size,document.fonts.check('500 16px TestFace')].join('|')"),"loaded|500|true|true|1|true");
+        assert!(e
+            .active_fonts
+            .as_ref()
+            .is_some_and(|m| m.contains_key("testface")));
+        assert_eq!(
+            e.console_eval("document.fonts.delete(face);document.fonts.size"),
+            "0"
+        );
+        e.render();
+        assert!(!e.active_fonts.as_ref().unwrap().contains_key("testface"));
+        assert_eq!(e.console_eval("const bad=new FontFace('Bad','url(data:,bad)');bad.load().catch(()=>{});bad.status"),"error");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn embedded_web_font_skips_invalid_candidates() {
         let mut data = String::from("data:application/x-font-ttf;charset=utf-8;base64,");
         append_base64(
@@ -340,6 +624,32 @@ mod tests {
             &html::parse("<p>Test</p>"),
         );
         assert!(engine.font_faces.contains_key("embedded"));
+    }
+
+    #[test]
+    fn font_feature_values_rules_parse_and_round_trip() {
+        let doc = html::parse(
+            r#"<script>
+        const sheet=new CSSStyleSheet();
+        sheet.insertRule('@font-feature-values Demo, "Extra Face" { @styleset { ok: 1 2; bad: 1.5; } @swash { two: 1 2; good: 4; } }');
+        const rule=sheet.cssRules[0];
+        console.log(rule.type,rule.fontFamily,rule.styleset.get("ok").join(","),rule.styleset.has("bad"));
+        console.log(rule.swash.size,rule.swash.get("good")[0]);
+        sheet.insertRule(rule.cssText,1);
+        console.log(sheet.cssRules[1].cssText===rule.cssText);
+        try {sheet.insertRule('@font-feature-values Demo, serif {}')} catch(e) {console.log(e.name,sheet.cssRules.length);}
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "14 Demo, Extra Face 1,2 false",
+                "1 4",
+                "true",
+                "SyntaxError 2"
+            ]
+        );
     }
 
     #[test]
@@ -365,6 +675,22 @@ mod tests {
         assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
         assert!(e.font_faces.contains_key("testface"));
         e.render();
+        let shape = e.console_eval(
+            "label.style.shapeOutside='circle(at 1ch 1ex)';getComputedStyle(label).shapeOutside",
+        );
+        let face = &e.font_faces["testface"];
+        let fonts = Fonts {
+            system: face,
+            faces: &e.font_faces,
+        };
+        assert_eq!(
+            shape,
+            format!(
+                "circle(at {} {})",
+                style::serialize_px(face.advance('0', 20.)),
+                style::serialize_px(fonts.x_height(Some("TestFace"), 700., face, 20.))
+            )
+        );
         let forced = e.console_eval(
             "label.textContent='Privacy settings and controls';label.getBoundingClientRect().width",
         );
@@ -394,6 +720,45 @@ mod tests {
     }
 
     #[test]
+    fn hidden_terminal_probe_measures_preserved_characters_in_an_empty_positioned_box() {
+        let mut e = load_rendered(
+            r#"<style>
+                #helper {position:absolute;top:0;width:0}
+                #probe {position:absolute;left:-9999em;top:0;display:inline-block;visibility:hidden}
+            </style>
+            <div id="helper">
+                <div style="white-space-collapse:preserve;text-wrap-mode:nowrap;font:16px monospace">
+                    <span id="probe"></span>
+                </div>
+            </div>
+            <script>
+                function measure(ch) {
+                    const probe = document.getElementById('probe');
+                    probe.textContent = ch.repeat(32);
+                    return probe.getBoundingClientRect().width / 32;
+                }
+                const width = measure('W');
+                const space = measure(' ');
+                document.body.dataset.width = width;
+                document.body.dataset.space = space;
+            </script>"#,
+            "browser_hidden_terminal_probe.html",
+            1280,
+            800,
+        );
+        let width: f32 = e
+            .console_eval("document.body.dataset.width")
+            .parse()
+            .unwrap();
+        let space: f32 = e
+            .console_eval("document.body.dataset.space")
+            .parse()
+            .unwrap();
+        assert!(width > 0. && space > 0., "{width} {space}");
+        assert!((width - space).abs() < 0.01, "{width} {space}");
+    }
+
+    #[test]
     fn flex_calendar_inner_text_separates_rows_without_trailing_newline() {
         let mut e = load_rendered(
             "<table style='display:flex'><tbody><tr><td>S</td><td>M</td></tr><tr><td>20</td><td>21</td></tr><tr><td>27</td><td>28</td></tr></tbody></table>",
@@ -402,6 +767,155 @@ mod tests {
             e.console_eval("document.querySelector('tbody').innerText"),
             "S\tM\n20\t21\n27\t28"
         );
+    }
+
+    #[test]
+    fn scale_distinguishes_identity_and_none_and_computes_each_axis() {
+        let mut e = load_rendered("<div style='font-size:20px'></div>", "scale.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const el=document.querySelector('div'), scale=()=>getComputedStyle(el).scale;
+            const log=[scale()];
+            for (const value of ['100% 1 1','2 calc(300% * sign(1em - 10px))','4 4 2','0px','none']) {
+                el.style.scale=value;
+                log.push(scale());
+            }
+            return log.join('|');
+        })()"#),"none|1|2 3|4 4 2|4 4 2|none");
+    }
+
+    #[test]
+    fn inverse_trig_requires_compatible_inputs_and_returns_angles() {
+        let mut e = load_rendered("<div></div><div></div>", "inverse.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelectorAll('div')[1], out=[];
+            for(const angle of ['acos(0)', 'asin(-1)', 'atan(1)', 'atan2(1em, -1em)', 'atan2(sibling-index(), 2)']){
+                el.style.rotate=angle;
+                out.push(getComputedStyle(el).rotate);
+            }
+            el.style.flexBasis='calc(1px * tan(atan2(50%, 1px)))';
+            out.push(getComputedStyle(el).flexBasis);
+            for(const angle of ['asin(1deg)','acos()','atan(1,2)','atan2(1px,1s)']){
+                el.style.transform='rotate('+angle+')';
+                out.push(el.style.transform);
+            }
+            return out.join('|')
+        })()"#),"90deg|-90deg|45deg|135deg|45deg|calc(1px * tan(atan2(50%, 1px)))||||");
+    }
+
+    #[test]
+    fn constant_trig_serializes_before_computed_value_resolution() {
+        let mut e = load_rendered("<div style='scale:cos(0)'></div>", "trig.html", 320, 200);
+        assert_eq!(e.console_eval(r#"const el=document.querySelector('div');
+            const values=[el.style.scale,getComputedStyle(el).scale];
+            for(const s of ['sin(30deg)','tan(0.125turn)','calc(cos(0) + sin(90deg))','sin(var(--a))']){
+                el.style.scale=s;
+                values.push(el.style.scale);
+            }
+            values.join('|')"#),"calc(1)|1|calc(0.5)|calc(1)|calc(2)|sin(var(--a))");
+    }
+
+    #[test]
+    fn progress_folds_constants_and_defers_relative_lengths() {
+        let mut e = load_rendered("<div></div>", "css-progress.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const el=document.querySelector('div'),s=el.style,c=getComputedStyle(el),out=[];
+            for(const value of ['0px','5px','10px','15px']){
+                s.opacity='progress('+value+', 0px, 10px)';
+                out.push(s.opacity,c.opacity);
+            }
+            s.fontSize='10px';
+            s.opacity='progress(1em, 0px, 20px)';
+            out.push(s.opacity,c.opacity);
+            s.fontSize='20px';out.push(c.opacity);
+            s.opacity='progress(1deg, 0px, 2px)';out.push(c.opacity);
+            return out.join('|');
+        })()"#
+            ),
+            "calc(0)|0|calc(0.5)|0.5|calc(1)|1|calc(1)|1|progress(1em, 0px, 20px)|0.5|1|1"
+        );
+    }
+
+    #[test]
+    fn exponential_math_resolves_typed_declarations() {
+        let doc = html::parse(
+            r#"<div><b></b><i></i><b></b><p></p></div><script>
+            const p=document.querySelector('p'), c=getComputedStyle(p);
+            p.style.zIndex="pow(1,1)";
+            p.style.marginLeft="hypot(3px,4px)";
+            console.log(c.zIndex,c.marginLeft);
+            p.style.zIndex="sqrt(pow(sibling-index(),2))";
+            p.style.marginLeft="calc(2px * sqrt(9))";
+            console.log(c.zIndex,c.marginLeft);
+            p.style.zIndex="pow(2px,2)";
+            p.style.marginLeft="hypot(2px, 4s)";
+            console.log(c.zIndex,c.marginLeft);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["1 5px", "4 6px", "4 6px"]);
+    }
+
+    #[test]
+    fn exponential_math_checks_dimensions_and_logarithm_bases() {
+        let mut e = load_rendered(
+            "<main><i></i>text<div></div></main>",
+            "exp-log.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const el=document.querySelector('div');
+            return ['log(1)','log(8,2)','log(e)','exp(0)','exp(1px)','log(3,1)',
+                    'calc(log(exp(sibling-index())))','calc(1 / log(1,0.5))'].map(value=>{
+                el.style.scale=value;
+                return getComputedStyle(el).scale;
+            }).map(v=>+v>1e30?'large':v).join('|');
+        })()"#
+            ),
+            "0|3|1|1|1|0|2|large"
+        );
+    }
+
+    #[test]
+    fn stepped_math_resolves_dimensions_and_negative_operands() {
+        let mut e=load_rendered("<main style='width:75px'><div style='margin-left:round(23px,10px);scale:mod(-18,5);z-index:round(-1.5)'></div></main>", "stepped.html", 320,200);
+        assert_eq!(
+            e.console_eval(
+                r#"const el=document.querySelector('div');
+            const cs=getComputedStyle(el);
+            const values=[cs.marginLeft,cs.scale,cs.zIndex];
+            el.style.width='round(up, 21px, 10px)';
+            el.style.width='round(1px, 2s)';
+            values.push(getComputedStyle(el).width);
+            el.style.scale='rem(-18,5)';
+            el.style.marginLeft='round(10%,5px)';
+            values.push(getComputedStyle(el).scale,getComputedStyle(el).marginLeft);
+            values.join('|')"#
+            ),
+            "20px|2|-1|30px|-3|10px"
+        );
+    }
+
+    #[test]
+    fn calc_size_scopes_size_and_checks_the_intrinsic_basis() {
+        let mut e = load_rendered("<div></div>", "calc-size.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const s=document.querySelector('div').style;
+            s.width='calc-size(auto, size)';
+            const initial=s.width;
+            s.width='calc-size(any, size)';
+            s.maxHeight='calc-size(auto, size)';
+            s.flexBasis='calc-size(content, size / 2)';
+            s.minWidth='calc-size(calc-size(1in, size), 20px + size * 2)';
+            return [initial,s.width,s.maxHeight,s.flexBasis,s.minWidth,
+                    CSS.supports('width','calc-size(any, 0)'),
+                    CSS.supports('width','calc-size(10px, sign(size) * size)'),
+                    CSS.supports('width','calc-size(min-content, size, 5px)')].join('|');
+        })()"#),"calc-size(auto, size)|calc-size(auto, size)||calc-size(content, 0.5 * size)|calc-size(calc-size(96px, size), 20px + (2 * size))|false|true|false");
     }
 
     #[test]
@@ -434,6 +948,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn background_expands_each_layer_and_keeps_one_final_color() {
+        let mut e = load_rendered("<div></div>", "background-shorthand.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const s=document.querySelector('div').style;
+            s.background='url("A,B") fixed no-repeat center / contain, purple none top left content-box';
+            s.background='red, green';
+            return [s.backgroundImage,s.backgroundAttachment,s.backgroundPosition,
+                    s.backgroundSize,s.backgroundRepeat,s.backgroundOrigin,s.backgroundClip,s.backgroundColor].join('|');
+        })()"#),r#"url("A,B"), none|fixed, scroll|center center, left top|contain, auto|no-repeat, repeat|padding-box, content-box|border-box, content-box|purple"#);
+    }
     #[test]
     fn body_style_source_is_hidden_until_displayed() {
         let mut e = load_rendered(
@@ -498,6 +1023,284 @@ mod tests {
             e.console_eval("eventsSeen.join()"),
             "timer,first,same,timer,next"
         );
+    }
+
+    #[test]
+    fn mask_shorthand_resets_border_longhands_and_keeps_layer_images() {
+        let doc = html::parse(
+            r#"<script>
+          const s=document.createElement("div").style;
+          s.maskBorderMode="luminance";
+          s.maskBorderSource="url(old.svg)";
+          s.maskBorderWidth="4px";
+          s.mask='url("Icon.svg") repeat-x top left';
+          console.log(s.maskImage,s.maskPosition,s.maskRepeat);
+          console.log(s.maskBorderMode,s.maskBorderSource,s.maskBorderWidth,s.maskBorderOutset,s.maskBorderRepeat,s.maskBorderSlice);
+          s.mask="none / auto";
+          console.log(s.maskImage);
+          s.mask='url("a,b") center / contain no-repeat, none alpha';
+          console.log(s.maskImage,s.maskSize,s.maskMode,s.maskBorderMode);
+          s.mask="";
+          console.log(s.length);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                r#"url("Icon.svg") left top repeat-x"#,
+                "alpha none auto 0 stretch 0",
+                r#"url("Icon.svg")"#,
+                r#"url("a,b"), none contain, auto match-source, alpha alpha"#,
+                "0"
+            ]
+        );
+    }
+
+    #[test]
+    fn async_category_route_replaces_loading_title_and_paints_thread_links() {
+        let mut e = load_rendered(
+            r#"<html lang="yue"><head><meta charset="utf-8"><title>載入中...</title>
+            <style>body{margin:0}nav{height:48px}main{width:384px}a{display:block;height:72px}</style>
+            </head><body><nav></nav><main></main><script>
+              history.replaceState(null, '', '/category/1');
+              fetch('data:application/json,%5B17,23%5D').then(r => r.json()).then(ids => {
+                requestAnimationFrame(() => {
+                  document.title = '吹水台 | Forum';
+                  document.querySelector('nav').textContent = '吹水台';
+                  const list = document.createDocumentFragment();
+                  for (const id of ids) {
+                    const link = document.createElement('a');
+                    link.href = '/thread/' + id + '/page/1';
+                    link.textContent = '討論 ' + id;
+                    list.appendChild(link);
+                  }
+                  document.querySelector('main').replaceChildren(list);
+                });
+              });
+            </script></body></html>"#,
+            "browser_category_route.html",
+            1280,
+            800,
+        );
+        for _ in 0..4 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("document.title"), "吹水台 | Forum");
+        // Root-relative file URLs retain the volume of the temporary file on Windows.
+        let path = e.console_eval("location.pathname");
+        let expected = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .join("category/1");
+        let expected = expected.to_string_lossy().replace('\\', "/");
+        assert_eq!(path, format!("/{}", expected.trim_start_matches('/')));
+        assert_eq!(e.console_eval("document.links.length"), "2");
+        e.render();
+        for (y, path) in [(70., "/thread/17/page/1"), (142., "/thread/23/page/1")] {
+            assert!(e.link_at(40., y).is_some_and(|href| href.ends_with(path)));
+        }
+    }
+
+    #[test]
+    fn immediate_meta_refresh_replaces_history_once() {
+        let mut e = load_rendered(
+            r#"<base href="https://example.org/sub/"><meta http-equiv="Refresh" content="0; URL = '../wiki?q=1'">"#,
+            "browser_meta_refresh.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/wiki?q=1".into(), true))
+        );
+        e.tick();
+        assert_eq!(e.take_navigation_request(), None);
+    }
+
+    #[test]
+    fn immediate_meta_refresh_filters_targets_and_inert_content() {
+        let base = "https://example.org/";
+        for content in [
+            "1;url=/later",
+            "0;url=javascript:alert(1)",
+            "0;url=file:///private",
+            "0;url=/",
+            "0;url=",
+            "0",
+            "invalid;url=/bad",
+        ] {
+            let doc = html::parse(&format!(
+                r#"<meta http-equiv="refresh" content="{content}">"#
+            ));
+            assert_eq!(immediate_refresh(&doc, base, base), None, "{content}");
+        }
+        let doc = html::parse(
+            r#"<template><meta http-equiv="refresh" content="0;url=/inert"></template><meta http-equiv="refresh" content="0;/first"><meta http-equiv="refresh" content="0;/last">"#,
+        );
+        assert_eq!(
+            immediate_refresh(&doc, base, base).as_deref(),
+            Some("https://example.org/first")
+        );
+    }
+
+    #[test]
+    fn script_feature_probes_leave_reference_links_clickable() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><a href="https://example.test/reference/" style="display:block;width:160px;height:40px"><b>Reference</b></a>
+            <script>
+                const probe = document.createElement('iframe').sandbox;
+                const features = [probe.supports('unknown'),probe.supports('ALLOW-SCRIPTS'),
+                    probe.supports('allow-same-origin'),document.querySelector('G\\:TEST') === null];
+                document.title = features.join(',');
+            </script>"#,
+            "reference-feature-probes.html",
+            1280,
+            800,
+        );
+        assert_eq!(e.console_eval("document.title"), "false,true,true,true");
+        e.dispatch_click(70., 12.);
+        assert!(e
+            .take_navigation_request()
+            .unwrap()
+            .0
+            .ends_with("/reference/"));
+    }
+
+    #[test]
+    fn location_protocol_rejects_invalid_schemes_before_navigation() {
+        let mut e = load_rendered(
+            "<body><script>window.ready = true</script></body>",
+            "browser_location_protocol.html",
+            320,
+            200,
+        );
+        let href = e.console_eval("location.href");
+        assert_eq!(
+            e.console_eval(
+                r#"['x\0','\0x','1x','x!',' x','x ','\t'].every(s => {
+            try { location.protocol = s; return false; }
+            catch (e) { return e instanceof DOMException && e.name === 'SyntaxError'; }
+        })"#
+            ),
+            "true"
+        );
+        assert_eq!(e.console_eval("location.href"), href);
+        assert_eq!(e.take_navigation_request(), None);
+        let doc = html::parse(
+            r#"<script>
+            const url = new URL(location.href);
+            url.protocol = 'x!';
+            console.log(url.href);
+            location.protocol = 'hTt\np:';
+            console.log(location.href);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/path?a#b");
+        assert_eq!(
+            logs,
+            [
+                "https://example.org/path?a#b",
+                "http://example.org/path?a#b"
+            ]
+        );
+    }
+
+    #[test]
+    fn project_picker_bootstraps_from_a_link_or_direct_entry() {
+        for direct in [false, true] {
+            let mut e = load_rendered(
+                &format!(
+                    r#"<!doctype html><style>body{{margin:0}}a{{display:block;height:40px}}</style>
+                    <a href="new">Deploy</a><main>Loading</main>
+                    <script type="module">
+                    async function showPicker() {{
+                        const strategy = new ByteLengthQueuingStrategy({{highWaterMark: 4}});
+                        const bytes = await Promise.resolve(new Uint8Array([1,2,3,4]));
+                        if (strategy.size(bytes) === strategy.highWaterMark) {{
+                            document.querySelector('main').textContent = 'New project: Empty project';
+                        }}
+                    }}
+                    document.querySelector('a').addEventListener('click', event => {{
+                        event.preventDefault();
+                        showPicker();
+                    }});
+                    if ({direct}) showPicker();
+                    </script>"#
+                ),
+                "browser-direct-project-picker.html",
+                1280,
+                800,
+            );
+            if !direct {
+                assert!(e.visible_text().contains("Loading"));
+                e.dispatch_click(20., 10.);
+            }
+            e.tick();
+            e.render();
+            assert!(e.visible_text().contains("New project: Empty project"));
+            assert!(!e.script_execution_stopped());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires live Railway, NET_CACHE_DIR=off and fresh BROWSER_STORAGE_DIR"]
+    fn railway_deploy_and_direct_navigation_show_signed_out_project_picker() {
+        const PICKER: &str = "https://railway.com/new";
+        for from_home in [true, false] {
+            let mut e = Engine::new();
+            e.set_viewport(1280, 800, 1.);
+            if from_home {
+                assert_eq!(e.load_url("https://railway.com/"), 0);
+                e.render();
+                for _ in 0..4 {
+                    e.tick();
+                }
+                let point = e.console_eval(
+                    r#"(() => {
+                    const a = document.querySelector('a[href="/new"]');
+                    const r = a.getBoundingClientRect();
+                    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                    return a.contains(document.elementFromPoint(x,y)) ? [x,y].join() : "miss";
+                })()"#,
+                );
+                let (x, y) = point.split_once(',').expect("clickable Deploy link");
+                e.dispatch_click(x.parse().unwrap(), y.parse().unwrap());
+                for _ in 0..4 {
+                    e.tick();
+                }
+                if let Some((url, _)) = e.take_navigation_request() {
+                    assert_eq!(url, PICKER);
+                    assert_eq!(e.load_url(&url), 0);
+                }
+            } else {
+                assert_eq!(e.load_url(PICKER), 0);
+            }
+            for _ in 0..40 {
+                if e.visible_text().contains("Empty project") || e.script_execution_stopped() {
+                    break;
+                }
+                e.tick();
+            }
+            assert_eq!(e.current_url(), Some(PICKER));
+            assert!(!e.script_execution_stopped());
+            let text = e.visible_text();
+            for label in [
+                "New project",
+                "Login",
+                "Ideas",
+                "GitHub",
+                "Templates",
+                "Databases",
+                "Empty project",
+            ] {
+                assert!(
+                    text.contains(label),
+                    "missing {label} after home={from_home}: {text}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -586,6 +1389,38 @@ mod tests {
     }
 
     #[test]
+    fn calc_dimension_sums_combine_absolute_lengths_and_order_units() {
+        let mut e = load_rendered("<div></div>", "calc-order.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const style=document.querySelector('div').style;
+            style.height='calc(1vW + 1px + 1CQW + 3% + 1in + 2Em - 3em)';
+            style.width='calc(2vmin - 1vmax + 1ch)';
+            return [style.height,style.width].join('|');
+        })()"#
+            ),
+            "calc(3% + 1cqw - 1em + 97px + 1vw)|calc(1ch - 1vmax + 2vmin)"
+        );
+    }
+
+    #[test]
+    fn html_dimensions_are_presentational_hints() {
+        let doc = html::parse(
+            r#"<style>#author {width: 17px}</style><body><div style="display:none">
+            <hr width="200"><hr width="25.5%"><hr width="+10"><hr width="200" id="author">
+            <img hspace="3%" width="7.5in"></div>
+            <script>
+            for(const hr of document.querySelectorAll("hr")) console.log(getComputedStyle(hr).width);
+            const image=getComputedStyle(document.querySelector("img"));
+            console.log(image.width, image.marginLeft, image.marginRight);
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console, ["200px", "25.5%", "auto", "17px", "7.5px 3% 3%"]);
+    }
+
+    #[test]
     fn hr_paints_a_visible_horizontal_rule() {
         // An <hr> gets a UA height + gray background, so it must paint a horizontal band of
         // non-background (gray ~#888) pixels. Backgrounds paint without a font (deterministic in CI).
@@ -662,6 +1497,162 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn computed_cursor_inherits_urls_hotspots_and_fallbacks() {
+        let mut e = load_rendered("<main><div></div></main>", "cursor-style.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const parent=document.querySelector('main'),el=parent.firstChild;
+            const cursor=()=>getComputedStyle(el).cursor;
+            const log=[cursor()];
+            parent.style.cursor="pointer";log.push(cursor());
+            parent.style.cursor='url("https://example.org/A.cur") 3 calc(2 + 4), url(https://example.org/B.cur), help';
+            parent.style.cursor='url("extra.cur") 3, move';
+            log.push(cursor()); el.style.cursor="initial";log.push(cursor());
+            return log.join('|');
+        })()"#),r#"auto|pointer|url("https://example.org/A.cur") 3 6, url("https://example.org/B.cur"), help|auto"#);
+    }
+
+    #[test]
+    fn will_change_rejects_invalid_lists_without_overwriting_the_declaration() {
+        let doc = html::parse(
+            r#"<script>
+          const s=document.createElement("div").style;
+          s.willChange="transform, --custom,contents";
+          for(const v of ["auto transform","auto, opacity","color, INHERIT","all","opacity,","-2bad","will-change","none","opacity, default"]){
+            s.setProperty("will-change",v);
+            if(CSS.supports("will-change",v))console.log("unexpected",v);
+          }
+          console.log(s.willChange);
+          s.willChange="auto";
+          console.log(s.willChange,CSS.supports("will-change","scroll-position, transform"));
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(log, ["transform, --custom, contents", "auto true"]);
+    }
+
+    #[test]
+    fn scope_blocks_preserve_limits_and_live_children() {
+        let mut e=load_rendered("<style>@scope (.a)to (> .b) { p { color: red } } @scope {} @scope (div::before) {}</style>","css-scope-block.html",320,200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const rules=document.querySelector('style').sheet.cssRules,r=rules[0];
+            const out=[rules.length,r instanceof CSSScopeRule,r.start,r.end,r.cssRules[0].parentRule===r,r.cssText];
+            r.deleteRule(0);out.push(r.cssText,rules[1].start===null,rules[1].end===null);
+            return out.join('|');
+        })()"#),"2|true|.a|> .b|true|@scope (.a) to (> .b) {\n  p { color: red; }\n}|@scope (.a) to (> .b) {\n}|true|true");
+    }
+
+    #[test]
+    fn registered_property_multipliers_validate_before_reserving_a_name() {
+        let doc = html::parse(
+            r#"<script>
+          function register(name,syntax,initialValue) {
+            try{CSS.registerProperty({name,syntax,initialValue,inherits:false});console.log("ok")}
+            catch(e){console.log(e.name)}
+          }
+          register("--paint","<color>#","yellow blue");
+          register("--paint","<color>#","yellow, rgb(1,2,3)");
+          register("--paint","<color>#","red");
+          register("--sizes","<length>+","1px, 2px");
+          register("--sizes","<length>+","1px calc(2px + 3px)");
+          register("--mix","<integer>+ | <length>+","1 2px");
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "SyntaxError",
+                "ok",
+                "InvalidModificationError",
+                "SyntaxError",
+                "ok",
+                "SyntaxError"
+            ]
+        );
+    }
+
+    #[test]
+    fn gradient_interpolation_round_trips_through_cssom() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                 const el = document.querySelector('div'), s = el.style;
+                 s.backgroundImage = 'linear-gradient(30deg, red, blue)';
+                 console.log(getComputedStyle(el).backgroundImage);
+                 s.backgroundImage = 'radial-gradient(in hsl longer hue ellipse 50% 2em, red, blue)';
+                 console.log(s.backgroundImage, getComputedStyle(el).backgroundImage);
+                 s.backgroundImage = 'conic-gradient(in xyz from 20deg, red, blue)';
+                 for (const bad of ['in srgb longer hue', 'in hsl shorter', 'in hsl hue', 'in lab in xyz'])
+                   s.backgroundImage = 'conic-gradient(' + bad + ', red, blue)';
+                 console.log(s.backgroundImage);
+                 s.backgroundImage = 'linear-gradient(in oklab, color(srgb 1 0 0), blue)';
+                 console.log(s.backgroundImage);
+                 s.backgroundImage = 'none';
+                 console.log(getComputedStyle(el).backgroundImage);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console, [
+            "linear-gradient(30deg, rgb(255, 0, 0), rgb(0, 0, 255))",
+            "radial-gradient(50% 2em in hsl longer hue, red, blue) radial-gradient(50% 32px in hsl longer hue, rgb(255, 0, 0), rgb(0, 0, 255))",
+            "conic-gradient(from 20deg in xyz-d65, red, blue)",
+            "linear-gradient(color(srgb 1 0 0), blue)",
+            "none"
+        ]);
+    }
+
+    #[test]
+    fn filter_lists_validate_and_compute_without_inheritance() {
+        let doc = html::parse(
+            r#"<div style="color:lime"><span></span></div><script>
+            const d=document.querySelector("div"),s=d.style,c=getComputedStyle(d);
+            console.log(c.filter,c.getPropertyValue("backdrop-filter"));
+            s.filter="blur(2px) contrast(150%)";
+            s.filter="auto";
+            s.backdropFilter="auto";
+            console.log(s.filter,c.filter,c.getPropertyValue("backdrop-filter"));
+            s.filter="drop-shadow(1px 2px)";
+            console.log(c.filter,getComputedStyle(d.firstElementChild).filter);
+            s.backdropFilter="invert(200%) blur()";
+            console.log(c.getPropertyValue("backdrop-filter"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "none none",
+                "blur(2px) contrast(150%) blur(2px) contrast(1.5) none",
+                "drop-shadow(rgb(0, 255, 0) 1px 2px 0px) none",
+                "invert(1) blur(0px)"
+            ]
+        );
+    }
+
+    #[test]
+    fn absolute_color_normalizes_channels_before_paint_quantization() {
+        let doc = html::parse(
+            r#"<div></div><script>
+            const el = document.querySelector('div');
+            for (const value of ['color(srgb 0% 0% 0%)', 'color(srgb 12.5% 0 1 / 60%)',
+                                 'color(display-p3 200% none -10% / 110%)', 'color(xyz 50% 0 0)']) {
+                el.style.color = value;
+                console.log(el.style.color, getComputedStyle(el).color);
+            }
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                "color(srgb 0 0 0) color(srgb 0 0 0)",
+                "color(srgb 0.125 0 1 / 0.6) color(srgb 0.125 0 1 / 0.6)",
+                "color(display-p3 2 none -0.1) color(display-p3 2 none -0.1)",
+                "color(xyz-d65 0.5 0 0) color(xyz-d65 0.5 0 0)"
+            ]
+        );
     }
 
     #[test]
@@ -861,6 +1852,39 @@ mod tests {
     }
 
     #[test]
+    fn display_canonicalization_preserves_list_items_and_blockifies_positioned_boxes() {
+        let doc = html::parse(
+            r#"<div></div><li></li><script>
+          const d=document.querySelector("div");
+          for (const value of ["flow","list-item block flow","list-item inline flow-root","flow-root run-in","inline flex"]) {
+            d.style.display=value;
+            console.log(d.style.display,getComputedStyle(d).display);
+          }
+          d.style.position="absolute";
+          console.log(getComputedStyle(d).display);
+          d.style.display="inline list-item";
+          console.log(getComputedStyle(d).display);
+          d.style.display="list-item grid";
+          console.log(d.style.display,getComputedStyle(document.querySelector("li")).display);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "block block",
+                "list-item list-item",
+                "inline flow-root list-item inline flow-root list-item",
+                "run-in flow-root run-in flow-root",
+                "inline-flex inline-flex",
+                "flex",
+                "list-item",
+                "inline list-item list-item"
+            ]
+        );
+    }
+
+    #[test]
     fn explicit_display_inherit_keeps_nested_flex_items_in_a_row() {
         let mut e = load_rendered(
             r#"<body><div id="row" style="display:flex">
@@ -894,6 +1918,127 @@ mod tests {
             e.console_eval("getComputedStyle(optionBox).display"),
             "block"
         );
+    }
+
+    #[test]
+    fn nested_announcement_uses_its_childrens_line_heights() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; font:16px/26px sans-serif }
+                header { display:flex; align-items:center; padding:16px 40px }
+                section { display:flex; width:100%; justify-content:center; gap:8px }
+                div { display:flex; align-items:center }
+                p { font:14px/20px sans-serif; margin:0 }
+            </style>
+            <header><section>
+                <div><p>Introducing a new way to build more ambitious products</p></div>
+                <a><p>Learn more →</p></a>
+            </section></header><nav>Navigation</nav>"#,
+            "announcement-intrinsic-height.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll("header,section,p,a,nav"), e => {
+                let r = e.getBoundingClientRect();
+                return [r.top,r.height].join();
+            }).join("|")"#
+            ),
+            "0,52|16,20|16,20|16,20|16,20|52,26"
+        );
+    }
+
+    #[test]
+    fn single_flex_line_aligns_inside_a_constrained_auto_height() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            button {display:inline-flex;align-items:center;justify-content:space-between;
+                min-height:54px;box-sizing:border-box;border:1px solid;padding:0 20px;width:342px;line-height:26px}
+            span {display:block;width:20px;height:20px}
+            section {display:flex;align-items:center;min-height:60px;border:2px solid;padding:4px;margin:10px}
+            </style><button>All makes<span></span></button><section><span></span></section>"#,
+            "browser_flex_min_height_alignment.html",
+            480,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('span'),n=>n.getBoundingClientRect().top-n.parentElement.getBoundingClientRect().top).join()"),
+            "17,26"
+        );
+    }
+
+    #[test]
+    fn positioned_flex_uses_height_resolved_from_insets_for_alignment() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            main {position:relative;height:280px}
+            section {position:absolute;top:0;bottom:0;display:flex;flex-direction:column;justify-content:center}
+            div {height:34px;width:100px}
+            aside {position:fixed;display:flex;top:10px;bottom:30px;align-items:center;padding:10px}
+            </style><main><section><div></div></section></main><aside><div></div></aside>"#,
+            "browser_inset_flex_alignment.html",
+            800,
+            400,
+        );
+        let tops =
+            "Array.from(document.querySelectorAll('div'), n=>n.getBoundingClientRect().top).join()";
+        assert_eq!(e.console_eval(tops), "123,173");
+        e.set_viewport(800, 600, 1.0);
+        e.render();
+        assert_eq!(e.console_eval(tops), "123,273");
+    }
+
+    #[test]
+    fn position_area_canonicalizes_specified_and_computed_values() {
+        let doc = html::parse(
+            r#"<body style="position-area: right"><div></div><script>
+            const el = document.querySelector("div");
+            console.log(getComputedStyle(el).positionArea);
+            el.style.positionArea = "TOP left";
+            console.log(el.style.positionArea, getComputedStyle(el).positionArea);
+            el.style.positionArea = "inline-start block-start";
+            console.log(el.style.positionArea, getComputedStyle(el).positionArea);
+            el.style.positionArea = "left right";
+            console.log(el.style.positionArea, CSS.supports("position-area", "left right"));
+            el.style.positionArea = "span-all self-start";
+            console.log(el.style.positionArea, getComputedStyle(el).positionArea);
+            el.style.positionArea = "inherit";
+            console.log(getComputedStyle(el).positionArea);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "none",
+                "left top left top",
+                "block-start inline-start start",
+                "block-start inline-start false",
+                "span-all self-start self-inline-start",
+                "right"
+            ]
+        );
+    }
+
+    #[test]
+    fn positioned_auto_width_redistributes_space_after_max_width() {
+        let mut e = load_rendered(
+            r#"<style>div {position:fixed;left:0;right:0;margin:auto;max-width:300px;height:20px}
+                #end {position:absolute;left:20px;right:10px;margin-right:30px}
+                #rightOnly {left:auto;right:10px;width:100px;margin:0 5px 0 15px}</style>
+                <body><div id="bar"><section>Search</section></div><div id="end"></div><div id="rightOnly"></div>"#,
+            "browser_positioned_auto_margins.html",
+            800,
+            400,
+        );
+        let lefts = "Array.from(document.querySelectorAll('div,section'), n=>n.getBoundingClientRect().left).join()";
+        assert_eq!(e.console_eval(lefts), "250,250,460,685");
+        e.set_viewport(240, 400, 1.0);
+        e.render();
+        assert_eq!(e.console_eval(lefts), "0,0,20,125");
     }
 
     #[test]
@@ -934,6 +2079,29 @@ mod tests {
         assert_eq!(e.console_eval(widths), "200,40,110,40");
         e.console_eval("content.style.flexBasis='50px'");
         assert_eq!(e.console_eval("content.offsetWidth"), "60");
+    }
+
+    #[test]
+    fn box_quads_preserve_corner_order_and_relative_coordinates() {
+        let mut e = load_rendered(
+            "<body style='margin:0'><div style='margin-left:15px;width:80px;height:40px'></div><p hidden></p>",
+            "box-quads.html", 320, 200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const el = document.querySelector('div');
+            const q = el.getBoxQuads({relativeTo:el})[0];
+            const mapped = document.convertQuadFromNode(q,el);
+            const b = mapped.getBounds();
+            return [q instanceof DOMQuad,q.p1 instanceof DOMPoint,q.p1.x,q.p1.y,
+                    q.p2.x,q.p2.y,q.p3.x,q.p3.y,q.p4.x,q.p4.y,b.left,b.width,
+                    document.querySelector('p').getBoxQuads().length,
+                    document.createElement('span').getBoxQuads().length].join(',');
+        })()"#
+            ),
+            "true,true,0,0,80,0,80,40,0,40,15,80,0,0"
+        );
     }
 
     #[test]
@@ -1044,6 +2212,51 @@ mod tests {
     }
 
     #[test]
+    fn sticky_navigation_tracks_viewport_until_its_container_ends() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                html,body {margin:0;overflow-x:clip}
+                header {height:80px}
+                nav {position:sticky; top:0; height:60px; z-index:10; display:flex;
+                     overflow:auto hidden; background:red}
+                article {height:860px}
+                footer {height:1000px}
+            </style><header></header><section><nav id="bar">Home</nav><article></article></section><footer></footer>"#,
+            "browser-sticky-scroll.html",
+            320,
+            200,
+        );
+        for scale in [1., 2.] {
+            e.set_viewport(320, 200, scale);
+            for (dy, top) in [
+                (40., 40.),
+                (710., 0.),
+                (220., -30.),
+                (-220., 0.),
+                (-750., 80.),
+            ] {
+                e.scroll_by(dy * scale);
+                let frame = e.render();
+                if top == 0. {
+                    let i = ((20. * scale) as usize * frame.width as usize
+                        + (100. * scale) as usize)
+                        * 4;
+                    assert_eq!(&frame.pixels[i..i + 3], &[255, 0, 0]);
+                    assert_eq!(
+                        e.console_eval("document.elementFromPoint(100,20).id"),
+                        "bar"
+                    );
+                }
+                assert_eq!(
+                    e.console_eval("bar.getBoundingClientRect().top"),
+                    top.to_string(),
+                    "scale {scale}, scroll delta {dy}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fixed_controls_stay_painted_and_clickable_across_viewport_scrolls() {
         let mut e = load_rendered(
             r#"<!doctype html><body style="margin:0">
@@ -1071,6 +2284,159 @@ mod tests {
         assert_eq!(
             e.take_navigation_request().unwrap().0,
             "https://example.org/"
+        );
+    }
+
+    #[test]
+    fn dynamic_viewport_units_keep_fixed_navigation_clickable_on_resize() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            :root { --header: 60px }
+            body { margin: 0 }
+            nav { position:fixed; top:var(--header); width:25dvw; overflow:hidden;
+                  height:calc(100vh - var(--header)); height:calc(100dvh - var(--header)) }
+            a { display:block; margin-top:100px; height:40px; background:lime }
+            aside { width:10svmin; height:max(5px,10lvmax) }
+            </style><nav><a id="discover" href="/explore">Discover</a></nav><aside></aside>
+            <script>void 0</script>"#,
+            "dynamic-viewport-navigation.html",
+            400,
+            300,
+        );
+        let dimensions = "['nav','aside'].map(tag=>{let r=document.querySelector(tag).getBoundingClientRect();return [r.width,r.height]}).join()";
+        assert_eq!(e.console_eval(dimensions), "100,240,30,40");
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(30,180).id"),
+            "discover"
+        );
+        e.set_viewport(240, 480, 2.);
+        e.render();
+        assert_eq!(e.console_eval(dimensions), "60,420,24,48");
+        e.render();
+        assert!(e.link_at(60., 360.).is_some());
+    }
+
+    #[test]
+    fn viewport_client_dimensions_follow_document_mode_and_resize() {
+        for (doctype, target) in [("<!doctype html>", "documentElement"), ("", "body")] {
+            let mut e = load_rendered(
+                &format!(
+                    "{doctype}<html style='width:240px;height:480px'>
+                    <body style='margin:0;width:120px;height:600px'>
+                    <div style='width:40px;height:75px'></div></body></html>"
+                ),
+                "viewport-client-dimensions.html",
+                320,
+                200,
+            );
+            let read = format!(
+                "[document.{target}.clientWidth, document.{target}.clientHeight].join(',')"
+            );
+            assert_eq!(e.console_eval(&read), "320,200", "{target}");
+            assert_eq!(
+                e.console_eval("document.querySelector('div').clientHeight"),
+                "75"
+            );
+            assert_eq!(e.console_eval("document.body.offsetHeight"), "600");
+            if target == "documentElement" {
+                assert_eq!(e.console_eval("document.body.clientWidth"), "120");
+            }
+            e.set_viewport(400, 300, 2.);
+            e.render();
+            assert_eq!(e.console_eval(&read), "400,300", "{target}");
+        }
+    }
+
+    #[test]
+    fn in_flow_overflow_extends_the_scroll_range_of_a_viewport_height_root() {
+        let mut e = load_rendered(
+            r#"<!doctype html><html style="height:100vh"><body style="margin:0">
+            <main style="height:600px"></main><footer style="height:40px;background:red"></footer>
+            </body></html>"#,
+            "browser_root_in_flow_overflow.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.documentElement.scrollHeight"),
+            "640"
+        );
+        e.scroll_by(5000.);
+        e.render();
+        assert_eq!(e.console_eval("scrollY"), "440");
+        assert_eq!(px_at(&e, 10, 180), (255, 0, 0));
+    }
+
+    #[test]
+    fn in_flow_overflow_propagates_only_through_unclipped_ancestors() {
+        let mut e = load_rendered(
+            r#"<!doctype html><html style="height:200px"><body style="margin:0;height:200px">
+            <main style="height:80px"><div style="height:450px"></div></main>
+            <aside style="height:50px;overflow:clip"><div style="height:900px"></div></aside>
+            <section style="height:50px;overflow:auto"><div style="height:800px"></div></section>
+            </body></html>"#,
+            "browser_nested_in_flow_overflow.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.documentElement.scrollHeight"),
+            "450"
+        );
+    }
+
+    #[test]
+    fn absolute_content_extends_the_page_but_fixed_and_clipped_descendants_do_not() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><main style="position:absolute;top:20px;height:600px">
+            <div id="end" style="position:absolute;top:650px;height:50px;width:40px;background:red"></div></main>
+            <section style="position:fixed;top:0"><div style="position:absolute;top:2000px;height:100px"></div></section>
+            <aside style="position:relative;overflow:hidden;height:20px"><div style="position:absolute;top:1500px;height:40px"></div></aside>"#,
+            "browser_absolute_page_scroll.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("document.body.scrollHeight"), "720");
+        e.scroll_by(5000.);
+        e.render();
+        assert_eq!(
+            e.console_eval(
+                "[scrollY,document.getElementById('end').getBoundingClientRect().top].join()"
+            ),
+            "520,150"
+        );
+        assert_eq!(px_at(&e, 10, 165), (255, 0, 0));
+        assert_eq!(
+            e.console_eval(
+                "document.getElementById('end').style.top='750px'; document.body.scrollHeight"
+            ),
+            "820"
+        );
+    }
+
+    #[test]
+    fn pointer_coordinates_follow_scroll_and_dispatch_target_padding() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:600px">
+            <div id="box" style="position:absolute;left:20px;top:100px;border:2px solid;width:80px;height:90px"></div></body>"#,
+            "pointer-offsets.html",
+            300,
+            200,
+        );
+        e.scroll_by(60.);
+        e.render();
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const ev = new PointerEvent('pointermove', {clientX:25.125,clientY:50.75});
+            const values = [ev.pageX, ev.pageY, ev.offsetY];
+            box.onpointermove = e => values.push(e.offsetX, e.offsetY);
+            box.dispatchEvent(ev);
+            values.push(ev.offsetX,ev.offsetY);
+            values.join('|')
+        "#
+            ),
+            "25.125|110.75|110.75|3.125|8.75|25.125|110.75"
         );
     }
 
@@ -1129,6 +2495,35 @@ mod tests {
         assert_eq!(e.body_attr("data-scrolled").as_deref(), Some("70"));
         e.scroll_at(200., 20., 20.);
         assert_eq!(e.scroll_y, 30.);
+    }
+
+    #[test]
+    fn negative_margin_scroll_extents_follow_writing_and_flex_axes() {
+        let doc = html::parse(
+            r#"<!doctype html><style>
+                #box { width:80px;height:80px;padding:1px 4px 8px 16px;
+                       border:solid;border-width:1px 50px 40px 4px }
+                #box div { width:300px;height:300px;margin:-100px }
+            </style><div id="box"><div></div></div>
+            <script>
+              const box = document.querySelector('#box');
+              function measure(css) {
+                box.style.cssText = css;
+                console.log(box.scrollWidth, box.scrollHeight);
+              }
+              measure("display:flow-root");
+              measure("display:flow-root;direction:rtl;overflow:hidden");
+              measure("display:flow-root;direction:rtl;writing-mode:vertical-rl");
+              measure("display:grid;direction:rtl;writing-mode:vertical-rl");
+              measure("display:flex;flex-direction:row-reverse;flex-wrap:wrap-reverse");
+              measure("display:flex;writing-mode:vertical-lr;direction:rtl");
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            ["216 201", "204 201", "204 208", "204 208", "184 208", "216 188"]
+        );
     }
 
     #[test]
@@ -1309,6 +2704,64 @@ mod tests {
     }
 
     #[test]
+    fn passive_listener_defaults_distinguish_root_targets_and_explicit_false() {
+        let doc = html::parse(
+            r#"<body><div></div><script>
+        function cancel(target, type, options) {
+            const evt=new Event(type,{cancelable:true});
+            function prevent(e) {e.preventDefault();}
+            target.addEventListener(type,prevent,options);
+            const result=target.dispatchEvent(evt);
+            target.removeEventListener(type,prevent,options);
+            return result + "/" + evt.defaultPrevented;
+        }
+        for(const target of [window,document,document.documentElement,document.body,document.querySelector("div")]){
+            console.log(cancel(target,"touchstart"),cancel(target,"wheel",{passive:undefined}),
+                        cancel(target,"mousewheel",{passive:false}),cancel(target,"touchend",{passive:true}));
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        let root = "true/false true/false false/true true/false";
+        assert_eq!(
+            logs,
+            [
+                root,
+                root,
+                root,
+                root,
+                "false/true false/true false/true true/false"
+            ]
+        );
+    }
+
+    #[test]
+    fn positioned_widget_overlays_label_for_delegated_clicks() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+            <div style="position:relative;width:180px;height:44px">
+             <input type="checkbox" id="trigger" style="position:absolute;top:0;left:0;width:100%;height:100%;margin:0;opacity:0;z-index:2">
+             <label for="trigger" style="display:block;width:180px;height:44px"><span>Languages</span></label>
+            </div>
+            <script>
+              document.addEventListener('click', e=>{
+                e.preventDefault();
+                if(e.target.id==='trigger') document.body.dataset.menu='open';
+              });
+            </script>"#,
+            "widget-overlay.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(90,22).id"),
+            "trigger"
+        );
+        e.dispatch_click(90., 22.);
+        assert_eq!(e.console_eval("document.body.dataset.menu"), "open");
+    }
+
+    #[test]
     fn pointer_events_none_skips_overlay_but_allows_descendant_opt_in() {
         let mut e = load_rendered(
             r#"<body style="margin:0">
@@ -1363,6 +2816,133 @@ mod tests {
         e.render();
         assert!(e.dispatch_click(10., 10.));
         assert_eq!(e.body_attr("data-hit").as_deref(), Some("child"));
+    }
+
+    #[test]
+    fn anchor_insets_use_border_boxes_and_the_containing_block_origin() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                #host { position:relative; margin-left:50px; width:400px; height:300px }
+                #a { anchor-name:--a; margin-left:20px; width:100px; height:80px }
+                #b { anchor-name:--b; margin-left:300px; margin-top:100px; width:40px; height:20px }
+                #target { position:absolute; position-anchor:--a; left:anchor(right);
+                    top:anchor(--a bottom); right:anchor(--b left); bottom:anchor(top --b) }
+            </style><div id="host"><div id="a"></div><div id="b"></div><div id="target"></div></div>"#,
+            "browser_anchor_insets.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            function bounds() {
+                const r = target.getBoundingClientRect();
+                return [r.left, r.top, r.right, r.bottom].join();
+            }
+            bounds()
+        "#
+            ),
+            "170,80,350,180"
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            target.style.direction = 'rtl';
+            target.style.left = 'anchor(--a self-end)';
+            target.style.top = 'anchor(--missing bottom, 12px)';
+            bounds()
+        "#
+            ),
+            "70,12,350,180"
+        );
+    }
+
+    #[test]
+    fn anchor_geometry_follows_vertical_block_flow() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                #host { position:relative; width:600px; height:400px; writing-mode:vertical-rl }
+                #a { anchor-name:--a; margin:100px 400px 0 100px; width:100px; height:100px }
+                #b { anchor-name:--b; margin:300px -600px 0 500px; width:100px; height:100px }
+                #target { position:absolute; writing-mode:horizontal-tb; left:anchor(--a start);
+                    top:anchor(--a bottom); right:anchor(--b left); bottom:anchor(--b top) }
+            </style><div id="host"><div id="a"></div><div id="b"></div><div id="target"></div></div>"#,
+            "browser_anchor_vertical.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const r = target.getBoundingClientRect();
+            [r.left, r.top, r.right, r.bottom].join()
+        "#
+            ),
+            "200,200,500,300"
+        );
+    }
+
+    #[test]
+    fn animated_svg_enumerations_fall_back_without_rewriting_content() {
+        let doc = html::parse(
+            r#"<script>
+            const make=tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
+            for (const [tag,name,valid] of [['clipPath','clipPathUnits','objectBoundingBox'],['feGaussianBlur','edgeMode','wrap'],['feBlend','mode','screen']]) {
+                const el=make(tag), value=el[name];
+                el.setAttribute(name,valid);
+                const selected=value.baseVal;
+                el.setAttribute(name,'');
+                const empty=value.animVal;
+                el.setAttribute(name,'invalid');
+                console.log(selected,empty,value.baseVal,value.animVal,el.getAttribute(name));
+                el.removeAttribute(name);
+                console.log(value.baseVal,value.animVal);
+            }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "2 1 1 1 invalid",
+                "1 1",
+                "2 3 3 3 invalid",
+                "3 3",
+                "3 1 1 1 invalid",
+                "1 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn absolute_svg_percentage_viewport_leaves_adjacent_link_clickable() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body { margin: 0; display: flex }
+            div { width: 18px; height: 18px; position: relative; z-index: 0 }
+            svg { position: absolute; left: 0; top: 0; z-index: -1; width: 100%; height: 100% }
+            </style><div><svg><rect width="100%" height="100%"></rect></svg></div>
+            <a id="recent" href="https://example.org/recent">Recent</a>"#,
+            "browser_absolute_percentage_svg.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("var r=document.querySelector('svg').getBoundingClientRect(); [r.width,r.height].join()"),
+            "18,18"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(30, 9).id"),
+            "recent"
+        );
+        e.render();
+        e.dispatch_click(30., 9.);
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/recent".into(), false))
+        );
     }
 
     #[test]
@@ -1425,6 +3005,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_media_modifiers_recover_one_query_at_a_time() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+              @media screen, only (orientation), print {}
+              @media only screen and (orientation: portrait) { #box { width: 42px } }
+              @media only (orientation: portrait) { #box { width: 80px } }
+            </style><div id="box"></div>"#,
+            "browser_media_modifiers.html",
+            320,
+            600,
+        );
+        assert_eq!(e.console_eval(r#"
+            const rules = document.querySelector('style').sheet.cssRules;
+            [rules[0].media.mediaText, rules[1].conditionText, rules[2].conditionText,
+             matchMedia('only (orientation: portrait)').matches,
+             matchMedia('only screen and (orientation: portrait)').matches,
+             matchMedia('not not (width), screen').media,
+             matchMedia('not (orientation: landscape)').matches,
+             box.getBoundingClientRect().width].join('|')
+        "#), "screen, not all, print|only screen and (orientation: portrait)|not all|false|true|not all, screen|true|42");
     }
 
     #[test]
@@ -1506,6 +3109,66 @@ mod tests {
         assert_eq!(second.console_eval(query), "640,480,2,1");
         assert_eq!(first.console_eval(query), "200,150,2,1");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn percentage_column_distributes_space_after_measuring_the_footer() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            html,body,main{height:100%;margin:0} main{display:flex;flex-direction:column}
+            header{height:calc(100% - 300px);max-height:200px}
+            section{flex-grow:1} footer div{height:40px}
+            </style><main><header></header><section></section><footer id="foot"><div></div><div></div></footer></main>"#,
+            "browser_root_column_height.html",
+            640,
+            600,
+        );
+        for h in [600, 450] {
+            e.set_viewport(640, h, 1.);
+            e.render();
+            assert_eq!(
+                e.console_eval("foot.getBoundingClientRect().bottom"),
+                h.to_string()
+            );
+            assert_eq!(
+                e.console_eval("document.querySelector('header').getBoundingClientRect().height"),
+                (h - 300).min(200).to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn has_reevaluates_nested_complex_selectors_after_ancestor_changes() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                #subject:has(.leaf:is(.enabled .leaf)) { color: orangered }
+                #subject:has(.leaf:not(.enabled .leaf)) { color: darkred }
+            </style><main><section id="subject"><i class="leaf"></i></section></main>"#,
+            "nested-has.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+                const ancestor = document.querySelector('main');
+                const subject = document.getElementById('subject');
+                function snapshot() {
+                    return [
+                        subject.matches('#subject:has(.leaf:is(.enabled .leaf))'),
+                        subject.matches('#subject:has(.leaf:not(.enabled .leaf))'),
+                        getComputedStyle(subject).color
+                    ].join('|');
+                }
+                const initial = snapshot();
+                ancestor.classList.add('enabled');
+                const enabled = snapshot();
+                ancestor.classList.remove('enabled');
+                [initial, enabled, snapshot()].join(';')
+            "#
+            ),
+            "false|true|rgb(139, 0, 0);true|false|rgb(255, 69, 0);false|true|rgb(139, 0, 0)"
+        );
     }
 
     #[test]
@@ -1608,6 +3271,31 @@ mod tests {
     }
 
     #[test]
+    fn computed_hsl_preserves_slash_alpha() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div id="sample"></div>"#,
+            "browser_hsl_alpha.html",
+            320,
+            200,
+        );
+        for (component, expected) in [
+            (" / 0.5", "rgba(89, 166, 89, 0.5)"),
+            (" / 50%", "rgba(89, 166, 89, 0.5)"),
+            (" / 0", "rgba(89, 166, 89, 0)"),
+            (" / 0%", "rgba(89, 166, 89, 0)"),
+            ("", "rgb(89, 166, 89)"),
+        ] {
+            assert_eq!(
+                e.console_eval(&format!(
+                "sample.style.color = 'hsl(120 30% 50%{component})'; getComputedStyle(sample).color"
+            )),
+                expected,
+                "alpha {component}"
+            );
+        }
+    }
+
+    #[test]
     fn color_scheme_dark_gives_dark_canvas() {
         // `color-scheme: dark` (only dark) → dark canvas regardless of OS flag.
         let html = "<html style=\"color-scheme: dark\"><body>hi</body></html>";
@@ -1625,6 +3313,54 @@ mod tests {
         let html2 =
             "<html><head><style>:root{color-scheme:dark}</style></head><body>hi</body></html>";
         assert_eq!(canvas_top_left(html2, true), (0x1e, 0x1e, 0x1e));
+    }
+
+    #[test]
+    fn relative_rgb_resolves_origin_channels_before_calculation() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div id="swatch"><span id="label"></span></div>"#,
+            "browser_relative_rgb.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+                swatch.style.color = 'rgb(from rebeccapurple r g b)';
+                [swatch.style.color, getComputedStyle(swatch).color].join('|')
+            "#
+            ),
+            "rgb(from rebeccapurple r g b)|color(srgb 0.4 0.2 0.6)"
+        );
+        assert_eq!(
+            e.console_eval("swatch.style.color = 'rgb(from red calc(b * .5 - g * .5) g b)'; swatch.style.color"),
+            "rgb(from red calc((0.5 * b) - (0.5 * g)) g b)"
+        );
+        assert_eq!(
+            e.console_eval(
+                "swatch.style.color = 'rgb(from var(--Base) r calc(g * .5) b)'; swatch.style.color"
+            ),
+            "rgb(from var(--Base) r calc(g * .5) b)"
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+                swatch.style.color = 'rgb(from rebeccapurple r calc(g * 2) b / 25%)';
+                getComputedStyle(label).color
+            "#
+            ),
+            "color(srgb 0.4 0.4 0.6 / 0.25)"
+        );
+        assert_eq!(
+            e.console_eval(
+                "label.style.color=getComputedStyle(swatch).color; getComputedStyle(label).color"
+            ),
+            "color(srgb 0.4 0.4 0.6 / 0.25)"
+        );
+        assert_eq!(
+            e.console_eval("label.style.color='red'; getComputedStyle(label).color"),
+            "rgb(255, 0, 0)"
+        );
     }
 
     #[test]
@@ -1651,6 +3387,94 @@ mod tests {
         let html = "<style>html {color-scheme:light dark;background:light-dark(#eee,#222)}</style>";
         assert_eq!(canvas_top_left(html, false), (238, 238, 238));
         assert_eq!(canvas_top_left(html, true), (34, 34, 34));
+    }
+
+    #[test]
+    fn hsl_color_mix_preserves_precision_weights_and_hue_direction() {
+        let doc = html::parse(
+            r#"<body><script>
+            const el = document.body;
+            function mix(value) {
+                console.log(CSS.supports('color',value));
+                el.style.color = value;
+                console.log(getComputedStyle(el).color);
+            }
+            mix("color-mix(in hsl, hsl(120deg 10% 20%), hsl(30deg 30% 40%))");
+            mix("color-mix(in hsl, 25% red, blue)");
+            console.log(el.style.color);
+            mix("color-mix(in hsl, hsl(350 100% 50%), hsl(10 100% 50%))");
+            mix("color-mix(in hsl longer hue, hsl(350 100% 50%), hsl(10 100% 50%))");
+            console.log(CSS.supports("color","color-mix(in hsl, red 105%, blue)"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true",
+                "color(srgb 0.33 0.36 0.24)",
+                "true",
+                "color(srgb 0.5 0 1)",
+                "color-mix(in hsl, red 25%, blue 75%)",
+                "true",
+                "color(srgb 1 0 0)",
+                "true",
+                "color(srgb 0 1 1)",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
+    fn comments_do_not_add_spacing_between_inline_text_runs() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                span { display:inline-block; font:500 80px monospace; letter-spacing:-3px }
+            </style>
+            <span>luna.</span><span>luna<!-- -->.</span><span>luna <!-- -->.</span>
+            <span>luna<!-- --> .</span><span>luna .</span>"#,
+            "browser-adjacent-text-nodes.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+                    const [plain,split,left,right,spaced]=Array.from(document.querySelectorAll('span'),
+                        s=>Math.round(s.getBoundingClientRect().width));
+                    return plain===split && plain<spaced && left===spaced && right===spaced;
+                })()"#
+            ),
+            "true"
+        );
+    }
+
+    #[test]
+    fn named_colors_accept_comments_without_joining_identifiers() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                #swatch {color:/**/aliceblue; color:trans/**/parent}
+            </style><div id="swatch"></div>"#,
+            "browser_css_named_color_comments.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+                const initial = getComputedStyle(swatch).color;
+                swatch.style.color = '/**/transparent';
+                const commented = getComputedStyle(swatch).color;
+                swatch.style.color = 'transparent';
+                const plain = getComputedStyle(swatch).color;
+                swatch.style.color = 're/**/d';
+                [initial, CSS.supports('color','/**/transparent'),
+                 CSS.supports('color','trans/**/parent'), commented, plain,
+                 swatch.style.color].join('|')
+            "#
+            ),
+            "rgb(240, 248, 255)|true|false|rgba(0, 0, 0, 0)|rgba(0, 0, 0, 0)|transparent"
+        );
     }
 
     #[test]
@@ -1691,6 +3515,35 @@ mod tests {
     }
 
     #[test]
+    fn relative_hsl_distinguishes_missing_channels_from_zero_and_arithmetic() {
+        let doc = html::parse(
+            r#"<body><script>
+        for(const v of [
+            "hsl(from hsl(none 50% 50%) h s l)",
+            "hsl(from hsl(0 50% 50%) h s l)",
+            "hsl(from hsl(none 50% 50%) calc(h + 120) s l)",
+            "hsl(from hsl(120 none 40% / none) h s l)",
+            "hsl(from hsl(120 30% none) h l s / 50%)"
+        ]) {
+            document.body.style.color=v;
+            console.log(getComputedStyle(document.body).color);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "hsl(none 50% 50%)",
+                "color(srgb 0.75 0.25 0.25)",
+                "color(srgb 0.25 0.75 0.25)",
+                "hsl(120 none 40% / none)",
+                "hsl(120 none 30% / 0.5)"
+            ]
+        );
+    }
+
+    #[test]
     fn color_scheme_dynamic_toggle_updates_canvas() {
         // `light dark` page: toggling the OS appearance re-resolves the used scheme on next render.
         let html = "<html style=\"color-scheme: light dark\"><body>hi</body></html>";
@@ -1716,6 +3569,155 @@ mod tests {
             (0x1e, 0x1e, 0x1e)
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dialog_focus_delegates_within_each_shadow_tree() {
+        let mut e = load_rendered(
+            r#"<body><dialog><button>First</button><div autofocus></div></dialog>"#,
+            "dialog-shadow-focus.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const d=document.querySelector('dialog'),host=d.querySelector('div');
+            const r=host.attachShadow({mode:'open',delegatesFocus:true});
+            r.innerHTML='<button disabled>Disabled</button><button>Other</button><button autofocus>Target</button>';
+            d.showModal();
+            const ok=document.activeElement===host && r.activeElement===r.lastChild;
+            d.close();host.removeAttribute('autofocus');d.show();
+            return ok && document.activeElement===d.firstChild && r.activeElement===null;
+        })()"#),"true");
+    }
+
+    #[test]
+    fn document_autofocus_uses_first_available_control_once() {
+        let mut e = load_rendered(
+            r#"<body><input type="hidden" autofocus><input disabled autofocus>
+            <input autofocus style="display:none"><div inert><input autofocus></div>
+            <input id="field" autofocus><button autofocus>Later</button></body>"#,
+            "browser_document_autofocus.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("document.activeElement.id"), "field");
+        assert!(e.has_text_focus());
+        assert!(e.dispatch_key("a", "KeyA"));
+        assert_eq!(e.console_eval("field.value"), "a");
+        e.console_eval("field.blur()");
+        e.tick();
+        assert!(!e.has_text_focus());
+    }
+
+    #[test]
+    fn document_autofocus_preserves_script_focus() {
+        let mut e = load_rendered(
+            r#"<body><input autofocus><button id="chosen">Chosen</button>
+            <script>document.addEventListener('DOMContentLoaded', () => chosen.focus())</script></body>"#,
+            "browser_document_autofocus_script.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("document.activeElement.id"), "chosen");
+    }
+
+    #[test]
+    fn input_type_change_only_blurs_when_focusability_is_lost() {
+        let mut e = load_rendered(
+            r#"<body><input type=button id=field>"#,
+            "input-type-focus.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const field=document.querySelector('input'), events=[];
+            field.onfocus=()=>events.push('focus');
+            field.onblur=()=>events.push('blur');
+            field.focus();
+            if(document.activeElement!==field) return 'button';
+            field.type='text';
+            if(document.activeElement!==field || !field.matches(':focus-visible'))return 'text';
+            field.type='HIDDEN';
+            if(document.activeElement!==document.body || field.matches(':focus'))return 'hidden';
+            field.focus();
+            field.type='button';
+            if(document.activeElement===field)return 'refocus';
+            field.focus();
+            field.setAttribute('type','hidden');
+            return events.join(',');
+        })()"#
+            ),
+            "focus,blur,focus,blur"
+        );
+    }
+
+    #[test]
+    fn dismissing_an_announcement_through_its_svg_moves_the_header() {
+        let mut e = load_rendered(
+            r#"
+            <style>
+                body {margin:0}
+                aside {height:52px}
+                button {position:absolute;right:15px;top:9px;width:34px;height:34px;padding:0}
+                header {padding-top:20px}
+            </style>
+            <aside><a href="/express">Railway Express</a>
+              <button title="Dismiss"><svg width="16" height="16"><path d="M0 0L16 16 M0 16L16 0" stroke="black"/></svg></button>
+            </aside>
+            <header><nav>Product</nav></header>
+            <script type=module>
+              const dismiss=document.querySelector('button');
+              dismiss.addEventListener('click', () => dismiss.closest('aside').remove());
+            </script>
+        "#,
+            "dismiss-landing-announcement.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('nav').getBoundingClientRect().y"),
+            "72"
+        );
+        assert_announcement_dismissed(&mut e);
+    }
+
+    #[test]
+    #[ignore = "requires fresh BROWSER_STORAGE_DIR and live Railway with its Express announcement"]
+    fn railway_dismissing_the_announcement_moves_navigation_up() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://railway.com/"), 0);
+        e.render();
+        for _ in 0..4 {
+            e.tick();
+        }
+        assert_announcement_dismissed(&mut e);
+    }
+
+    fn assert_announcement_dismissed(e: &mut Engine) {
+        assert!(e.visible_text().contains("Railway Express"));
+        let point = e.console_eval(
+            r#"(() => {
+            const r=document.querySelector('button[title="Dismiss"]').getBoundingClientRect();
+            return [r.left+r.width/2,r.top+r.height/2].join(",");
+        })()"#,
+        );
+        let (x, y) = point.split_once(',').expect("announcement close button");
+        let (x, y) = (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap());
+        assert!(x > 1200. && y < 52., "{point}");
+        e.dispatch_click(x, y);
+        for _ in 0..4 {
+            e.tick();
+        }
+        e.render();
+        assert!(!e.script_execution_stopped());
+        assert!(!e.visible_text().contains("Railway Express"));
+        assert_eq!(
+            e.console_eval("document.querySelector('nav').getBoundingClientRect().y"),
+            "20"
+        );
     }
 
     #[test]
@@ -1782,6 +3784,124 @@ mod tests {
     }
 
     #[test]
+    fn form_owner_tracks_explicit_ids_and_parser_inserted_controls() {
+        let mut e = load_rendered(
+            r#"<body><form id=one></form><form id=two>
+            <input id=inside><input id=external form=one></form>"#,
+            "form-owner.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const first=document.getElementById('one'),second=document.getElementById('two'),
+                  local=document.getElementById('inside'),other=document.getElementById('external');
+            const checks=[local.form===second,other.form===first];
+            first.appendChild(local);checks.push(local.form===first);
+            const shadow=document.createElement('span');shadow.id='one';
+            first.parentNode.insertBefore(shadow,first);checks.push(other.form===null);
+            shadow.remove();checks.push(other.form===first);
+            first.id='changed';checks.push(other.form===null);
+            other.setAttribute('form','');checks.push(other.form===null);
+            other.removeAttribute('form');checks.push(other.form===second);
+            second.remove();other.setAttribute('form','changed');checks.push(other.form===second);
+            document.body.appendChild(second);checks.push(other.form===first);
+            checks.join()
+        "#
+            ),
+            "true,true,true,true,true,true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn form_prototype_methods_support_borrowed_calls_and_cancellation() {
+        let mut e = load_rendered(
+            r#"<body><form id="f" action="https://example.org/find"><input id="q" name="q" value="saturn"><button id="go">Find</button></form>
+            <script>var events=[];
+            f.addEventListener('submit',e=>{events.push(e.submitter.id);e.preventDefault()})</script>"#,
+            "browser_form_prototype.html",
+            500,
+            200,
+        );
+        assert_eq!(e.console_eval("[Object.hasOwn(f,'submit'),typeof q.submit,typeof q.requestSubmit,typeof document.createElement('form').submit].join()"),"false,undefined,undefined,function");
+        assert_eq!(
+            e.console_eval("HTMLFormElement.prototype.requestSubmit.call(f,go);events.join()"),
+            "go"
+        );
+        assert!(e.take_navigation_request().is_none());
+        assert_eq!(
+            e.console_eval("try{HTMLFormElement.prototype.submit.call(q)}catch(e){e.name}"),
+            "TypeError"
+        );
+        assert_eq!(
+            e.console_eval("f.submit=null;HTMLFormElement.prototype.submit.call(f);events.join()"),
+            "go"
+        );
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/find?q=saturn"
+        );
+    }
+
+    #[test]
+    fn stopped_scripts_leave_hit_tested_links_usable() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0} nav a {display:block;width:100px;height:40px}</style>
+            <nav><a href="https://example.org/command-line-tools/"><span>Tools</span></a>
+            <a href="javascript:void(0)">Script</a></nav>
+            <script>document.addEventListener('click', e => e.preventDefault())</script>"#,
+            "browser_stopped_scripts_links.html",
+            1280,
+            800,
+        );
+        let tools = "https://example.org/command-line-tools/";
+        assert_eq!(e.link_at(8., 10.).as_deref(), Some(tools));
+        e.dispatch_click(8., 10.);
+        assert!(e.take_navigation_request().is_none());
+        e.render();
+        e.interrupt_handle().interrupt();
+        assert!(e.script_execution_stopped());
+        assert!(e.dispatch_click(8., 10.));
+        assert_eq!(e.take_navigation_request(), Some((tools.into(), false)));
+        assert!(!e.dispatch_click(8., 55.));
+        assert!(!e.dispatch_click(200., 100.));
+        e.interrupt_handle().shutdown();
+        assert!(!e.dispatch_click(8., 10.));
+        assert!(e.take_navigation_request().is_none());
+    }
+
+    #[test]
+    fn stopped_scripts_respect_link_targets_and_interactive_descendants() {
+        let mut e = load_rendered(
+            r##"<base href="https://example.org/docs/"><base target="_blank">
+        <style>body{margin:0} a,button{display:block;width:160px;height:40px}</style>
+        <a target="_self" href="tools">Tools</a>
+        <a href="other">New tab</a>
+        <a target="_self" href="file" download>Save</a>
+        <a target="_self" href="outer"><button>Submit</button></a>
+        <div inert><a target="_self" href="inactive">Inactive</a></div>
+        <a target="_self" href="#fragment">Jump</a>
+        <a target="_self" href="data:text/plain,A">Data</a>
+        <script>document.title="Loaded"</script>"##,
+            "browser_stopped_scripts_targets.html",
+            480,
+            360,
+        );
+        e.interrupt_handle().interrupt();
+        assert!(e.dispatch_click(10., 10.));
+        assert!(!e.dispatch_click(10., 10.));
+        assert_eq!(
+            e.take_navigation_request(),
+            Some(("https://example.org/docs/tools".into(), false))
+        );
+        for y in [50., 90., 130., 170., 210., 250.] {
+            assert!(!e.dispatch_click(10., y), "unexpected activation at {y}");
+            assert!(e.take_navigation_request().is_none());
+        }
+    }
+
+    #[test]
     fn tab_from_body_focuses_link_and_enter_uses_click_activation() {
         let mut e = load_rendered(
             r#"<body><a>placeholder</a><button disabled>skip</button>
@@ -1805,6 +3925,450 @@ mod tests {
             e.take_navigation_request(),
             Some(("https://iana.org/help/example-domains".into(), false))
         );
+    }
+
+    #[test]
+    fn enter_activates_the_first_associated_submitter() {
+        let mut e = load_rendered(
+            r#"<body><button form="f" id="go" name="go" value="yes" formaction="https://example.org/find">Find</button>
+            <form id="f"><input type="search" id="q" name="q" value="saturn"><button>Other</button></form>
+            <script>var events=[];
+            go.addEventListener('click',e=>{events.push(e.detail);e.preventDefault()},{once:true});
+            f.addEventListener('submit',e=>events.push(e.submitter.id));q.focus()</script>"#,
+            "browser_enter_submitter.html",
+            500,
+            200,
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(e.console_eval("events.join()"), "0");
+        assert!(e.take_navigation_request().is_none());
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(e.console_eval("events.join()"), "0,go");
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/find?go=yes&q=saturn"
+        );
+    }
+
+    #[test]
+    fn enter_respects_disabled_default_and_blocking_fields() {
+        let mut e = load_rendered(
+            r#"<body><form action="https://example.org/"><input id="q" name="q"><input id="date" type="date">
+            <input type="submit" disabled><button>Other</button></form><script>q.focus()</script>"#,
+            "browser_enter_blockers.html",
+            500,
+            200,
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert!(e.take_navigation_request().is_none());
+        e.console_eval(
+            "document.querySelectorAll('input[type=submit],button').forEach(el=>el.remove())",
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert!(e.take_navigation_request().is_none());
+        e.console_eval("document.getElementById('date').remove()");
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/?q="
+        );
+    }
+
+    #[test]
+    fn editing_create_link_preserves_inline_nodes_and_backward_selection() {
+        let mut e = load_rendered(
+            "<div contenteditable>one<b>two</b>three</div>",
+            "edit-create-link.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const host=document.querySelector("div"),sel=getSelection(),bold=host.querySelector("b");
+            function link(url){return document.execCommand("createLink",false,url);}
+            sel.collapse(host.firstChild,1);
+            [link("/page"),host.innerHTML,sel.anchorOffset].join('|')
+        "#),"true|one<b>two</b>three|1");
+        assert_eq!(
+            e.console_eval(
+                r#"
+            sel.setBaseAndExtent(host.lastChild,2,host.firstChild,1);
+            [link(""),link("/page"),host.innerHTML,host.querySelector("b")===bold,sel.toString(),
+                sel.anchorNode.data,sel.anchorOffset,sel.focusNode.data,sel.focusOffset].join('|')
+        "#
+            ),
+            r#"false|true|o<a href="/page">ne<b>two</b>th</a>ree|true|netwoth|th|2|ne|0"#
+        );
+        assert_eq!(e.console_eval(r#"
+            [link("/other"),host.querySelectorAll('a').length,host.querySelector('a').getAttribute('href'),
+                sel.toString()].join('|')
+        "#),"true|1|/other|netwoth");
+    }
+
+    #[test]
+    fn editing_insert_image_replaces_text_and_collapses_after_the_image() {
+        let mut e = load_rendered(
+            "<div contenteditable>foobar</div>",
+            "edit-image.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const host=document.querySelector("div"),sel=getSelection();
+            function image(src){
+                const ok=document.execCommand("insertImage",false,src);
+                return [ok,host.innerHTML,sel.isCollapsed,sel.anchorNode===host,sel.anchorOffset].join('|');
+            }
+            sel.collapse(host.firstChild,3);
+            image("/img/lion.svg")
+        "#),r#"true|foo<img src="/img/lion.svg">bar|true|true|2"#);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            host.innerHTML="<b>fooBARbaz</b>";
+            const text=host.firstChild.firstChild;
+            sel.setBaseAndExtent(text,3,text,6);
+            [document.execCommand("insertImage",false,""),sel.toString(),image('a"b')].join('|')
+        "#
+            ),
+            r#"false|BAR|true|<b>foo</b><img src="a&quot;b"><b>baz</b>|true|true|2"#
+        );
+    }
+
+    #[test]
+    fn editing_insert_text_preserves_the_text_node_and_advances_the_caret() {
+        let mut e = load_rendered(
+            r#"<div contenteditable>ab</div>"#,
+            "edit-insert.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const host=document.querySelector("div"), sel=getSelection();
+            const node=host.firstChild;
+            function typeAt(offset, text) {
+                sel.collapse(node,offset);
+                return [document.execCommand("insertText",false,text),host.innerHTML,
+                    sel.anchorNode===node,sel.anchorOffset,sel.isCollapsed].join('|');
+            }
+            typeAt(1," ")
+        "#
+            ),
+            "true|a b|true|2|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"typeAt(2," ")"#),
+            "true|a&nbsp; b|true|3|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"typeAt(4," ")"#),
+            "true|a&nbsp; b&nbsp;|true|5|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"host.style.whiteSpace="pre";node.data="ab";typeAt(1,"  ")"#),
+            "true|a  b|true|3|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"node.data="ab";typeAt(1,"🍎")"#),
+            "true|a🍎b|true|3|true"
+        );
+    }
+
+    #[test]
+    fn editing_delete_rebalances_whitespace_and_keeps_the_caret() {
+        let mut e = load_rendered(
+            r#"<div contenteditable>a&nbsp;</div>"#,
+            "edit-delete.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const host=document.querySelector("div"), sel=getSelection();
+            function erase(html,offset,command) {
+                host.innerHTML=html;
+                const node=host.firstChild;
+                sel.collapse(node,offset);
+                return [document.execCommand(command),host.innerHTML,
+                        sel.anchorNode===node,sel.anchorOffset,sel.isCollapsed].join('|');
+            }
+            erase("a&nbsp;",1,"forwardDelete")
+        "#
+            ),
+            "true|a|true|1|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"erase("a&nbsp;&nbsp;&nbsp;b",3,"delete")"#),
+            "true|a&nbsp; b|true|2|true"
+        );
+        assert_eq!(
+            e.console_eval(r#"erase("a<span>&nbsp;b</span>",1,"forwardDelete")"#),
+            "true|a<span>b</span>|true|1|true"
+        );
+        assert_eq!(e.console_eval(r#"erase("&nbsp;",1,"delete"); [host.textContent,sel.anchorNode===host,sel.anchorOffset].join('|')"#),"|true|0");
+    }
+
+    #[test]
+    fn editing_commands_and_enter_leave_a_caret_in_the_new_line() {
+        let mut e = load_rendered(
+            r#"<body><div contenteditable style="white-space:pre">abc</div>
+                <span contenteditable style="display:block;white-space:pre">abcd</span>
+                <script>
+                    function selectEnd(host) {
+                        host.focus();
+                        getSelection().collapse(host.firstChild, host.firstChild.length);
+                    }
+                    const block = document.querySelector('div');
+                    const inlineHost = document.querySelector('span');
+                </script></body>"#,
+            "browser_paragraph_caret.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"selectEnd(block);
+            document.execCommand('defaultParagraphSeparator', false, 'p');
+            document.execCommand('insertText', false, '\n');
+            [block.innerHTML,getSelection().anchorNode === block.lastChild,
+                getSelection().anchorOffset,getSelection().isCollapsed].join('|')"#
+            ),
+            "<p>abc</p><p><br></p>|true|0|true"
+        );
+        e.console_eval("selectEnd(inlineHost)");
+        assert!(e.dispatch_key("Enter", "Enter"));
+        assert_eq!(
+            e.console_eval(
+                r#"[inlineHost.innerHTML,getSelection().anchorNode === inlineHost,
+            getSelection().anchorOffset,getSelection().isCollapsed].join('|')"#
+            ),
+            "abcd\n<br>|true|2|true"
+        );
+        assert!(e.dispatch_key("x", "KeyX"));
+        assert_eq!(e.console_eval("inlineHost.innerHTML"), "abcd\nx");
+    }
+
+    #[test]
+    fn remove_format_preserves_unselected_runs_and_selection() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><b id="orig"><i>abc</i></b></div><p>outside</p>"#,
+            "remove-format.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            const editor=document.querySelector('div'), sel=getSelection();
+            const text=editor.firstChild.firstChild.firstChild;
+            sel.collapse(text,1);
+            const values=[document.queryCommandSupported('removeFormat'),
+                document.queryCommandEnabled('removeFormat'),document.execCommand('removeFormat'),
+                sel.anchorNode===text,sel.anchorOffset];
+            sel.setBaseAndExtent(text,2,text,1);
+            values.push(document.execCommand('removeFormat'),editor.innerHTML,sel.anchorOffset,sel.focusOffset);
+            sel.collapse(document.querySelector('p').firstChild,0);
+            values.push(document.execCommand('removeFormat'));
+            values.join('|')
+        "#),r#"true|true|true|true|1|true|<b id="orig"><i>a</i></b>b<b><i>c</i></b>|1|0|false"#);
+    }
+
+    #[test]
+    fn editing_paragraph_limits_wrapping_to_the_current_inline_run() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><p>first</p>abc<p>last</p></div>"#,
+            "browser_paragraph_siblings.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const host = document.querySelector('div');
+            getSelection().collapse(host.childNodes[1], 1);
+            document.execCommand("insertParagraph");
+            host.innerHTML
+        "#
+            ),
+            "<p>first</p><div>a</div><div>bc</div><p>last</p>"
+        );
+    }
+
+    #[test]
+    fn insert_html_places_the_caret_after_the_parsed_fragment() {
+        let mut e = load_rendered(
+            "<div contenteditable>foobar</div>",
+            "insert-html.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const editor=document.querySelector('div'),selection=getSelection();
+            selection.collapse(editor.firstChild,3);
+            const results=[document.execCommand('styleWithCSS',false,'true'),
+                document.queryCommandState('styleWithCSS'),
+                document.execCommand('insertHTML',false,'ab<b>c</b>d'),
+                editor.innerHTML,editor.querySelector('b').textContent,
+                selection.isCollapsed,selection.anchorNode===editor,selection.anchorOffset];
+            const tail=editor.lastChild;
+            selection.setBaseAndExtent(tail,0,tail,3);
+            results.push(document.execCommand('insertHTML',false,'<i>end</i>'),editor.innerHTML);
+            results.join('|')
+        "#
+            ),
+            "true|true|true|fooab<b>c</b>dbar|c|true|true|4|true|fooab<b>c</b>d<i>end</i>"
+        );
+    }
+
+    #[test]
+    fn backspace_joins_paragraphs_at_the_reported_boundaries() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><p>abc   </p><p>   def</p></div><script>
+        const host=document.querySelector('div');
+        const a=host.firstChild.firstChild,b=host.lastChild.firstChild;
+        let range;
+        host.addEventListener('beforeinput',e=>{ range=e.getTargetRanges()[0]; });
+        </script>"#,
+            "join.html",
+            320,
+            200,
+        );
+        e.console_eval("host.focus();getSelection().collapse(b,0)");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("host.innerHTML"), "<p>abcdef</p>");
+        assert_eq!(e.console_eval("[range.startContainer===a,range.startOffset,range.endContainer===b,range.endOffset].join(':')"),"true:3:true:3");
+    }
+
+    #[test]
+    fn keyboard_deletion_snapshots_target_ranges_before_mutation() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><p>abc</p></div><script>
+        const host=document.querySelector('div'), text=host.firstChild.firstChild, log=[];
+        let prevent=true;
+        host.addEventListener('beforeinput',e=>{
+            const rs=e.getTargetRanges(), r=rs[0];
+            log.push([e.inputType,r instanceof StaticRange,r.startContainer===text,r.startOffset,r.endOffset,text.data].join(':'));
+            if(prevent)e.preventDefault();
+        });
+        host.addEventListener('input',e=>log.push(e.inputType+':'+e.getTargetRanges().length+':'+text.data));
+        </script>"#,
+            "delete.html",
+            320,
+            200,
+        );
+        e.console_eval("host.focus();getSelection().collapse(text,2)");
+        e.dispatch_key("Delete", "Delete");
+        assert_eq!(
+            e.console_eval("log.join('|')"),
+            "deleteContentForward:true:true:2:3:abc"
+        );
+        e.console_eval("prevent=false;log.length=0");
+        e.dispatch_key("Delete", "Delete");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("log.join('|')"),"deleteContentForward:true:true:2:3:abc|deleteContentForward:0:ab|deleteContentBackward:true:true:1:2:ab|deleteContentBackward:0:a");
+    }
+
+    #[test]
+    fn editing_paragraph_preserves_markup_and_honors_cancelled_beforeinput() {
+        let mut e = load_rendered(
+            r#"<div contenteditable><p style="white-space:pre"><b>abcd</b></p></div>
+               <script>
+                const host=document.querySelector('div');
+                host.addEventListener('beforeinput', e=>e.preventDefault(),{once:true});
+               </script>"#,
+            "browser_paragraph_split.html",
+            320,
+            200,
+        );
+        e.console_eval(
+            "host.focus();getSelection().collapse(host.querySelector('b').firstChild,2)",
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(
+            e.console_eval("host.innerHTML"),
+            r#"<p style="white-space:pre"><b>abcd</b></p>"#
+        );
+        e.dispatch_key("Enter", "Enter");
+        assert_eq!(
+            e.console_eval("host.innerHTML"),
+            r#"<p style="white-space:pre"><b>ab</b></p><p style="white-space:pre"><b>cd</b></p>"#
+        );
+    }
+
+    #[test]
+    fn editable_script_commands_toggle_exclusive_typing_and_selection_styles() {
+        let doc = html::parse(
+            r#"<body><div contenteditable>abcd</div><script>
+        const host=document.querySelector('div'), sel=getSelection();
+        const exec=name=>document.execCommand(name);
+        sel.collapse(host.firstChild,2);
+        console.log(exec('superscript'),document.queryCommandState('superscript'),host.innerHTML);
+        console.log(exec('subscript'),document.queryCommandState('superscript'),document.queryCommandState('subscript'));
+        document.execCommand('insertText',false,'x');
+        console.log(host.innerHTML,sel.isCollapsed);
+        sel.setBaseAndExtent(host.children[0].firstChild,1,host.children[0].firstChild,0);
+        console.log(exec('superscript'),host.innerHTML,sel.anchorOffset,sel.focusOffset);
+        console.log(exec('superscript'),host.innerHTML,sel.toString());
+        sel.collapse(document.body,0);
+        console.log(exec('subscript'),document.queryCommandEnabled('superscript'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true abcd",
+                "true false true",
+                "ab<sub>x</sub>cd true",
+                "true ab<sup>x</sup>cd 1 0",
+                "true abxcd x",
+                "false false"
+            ]
+        );
+    }
+
+    #[test]
+    fn user_edits_enable_length_constraints_until_script_assigns_the_value() {
+        let mut e = load_rendered(
+            "<input minlength=2 maxlength=2><textarea minlength=3 maxlength=3></textarea>",
+            "validity-length.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            let control=document.querySelector("input"), state=control.validity;
+            function flags(){return [state.tooShort,state.tooLong,state.valid].join('|');}
+            control.focus();control.value='abc';flags()
+        "#
+            ),
+            "false|false|true"
+        );
+        e.console_eval(
+            "control.value='';control.addEventListener('input',()=>control.title=flags())",
+        );
+        e.dispatch_key("a", "KeyA");
+        assert_eq!(e.console_eval("control.title"), "true|false|false");
+        e.dispatch_key("b", "KeyB");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
+        assert_eq!(
+            e.console_eval("control.maxLength=1;flags()"),
+            "false|true|false"
+        );
+        assert_eq!(
+            e.console_eval("control.value=control.value;flags()"),
+            "false|false|true"
+        );
+        e.console_eval("control=document.querySelector('textarea');control.focus();state=control.validity;control.value='🍎'");
+        e.dispatch_key("x", "KeyX");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("flags()"), "true|false|false");
+        e.dispatch_key("Backspace", "Backspace");
+        assert_eq!(e.console_eval("flags()"), "false|false|true");
     }
 
     #[test]
@@ -1874,6 +4438,45 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_rule_splits_the_host_and_replaces_a_range() {
+        let doc = html::parse(
+            r#"<body><div contenteditable>foobar</div><script>
+        const host=document.querySelector('div'),sel=getSelection();
+        const cmd='insertHorizontalRule';
+        function insert(){
+            console.log(document.execCommand(cmd),host.innerHTML,sel.anchorNode===host,sel.anchorOffset,sel.isCollapsed);
+        }
+        sel.collapse(host.firstChild,3);
+        console.log(document.queryCommandSupported(cmd),document.queryCommandEnabled(cmd));
+        insert();
+        host.textContent='abcdef';
+        sel.setBaseAndExtent(host.firstChild,2,host.firstChild,4);
+        insert();
+        host.innerHTML='<b>abcd</b>';
+        sel.collapse(host.firstChild.firstChild,2);
+        insert();
+        host.innerHTML='foox<span contenteditable="false">keep</span>ybar';
+        sel.setBaseAndExtent(host.firstChild,3,host.lastChild,1);
+        insert();
+        sel.collapse(document.body,0);
+        console.log(document.execCommand(cmd));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true",
+                "true foo<hr>bar true 2 true",
+                "true ab<hr>ef true 2 true",
+                "true <b>ab</b><hr><b>cd</b> true 2 true",
+                r#"true foo<hr><span contenteditable="false">keep</span>bar true 2 true"#,
+                "false"
+            ]
+        );
+    }
+
+    #[test]
     fn text_edits_follow_the_caret_and_replace_selected_ranges() {
         let mut e = load_rendered(
             r#"<body><input id="query" type="search"><textarea id="area"></textarea>
@@ -1908,6 +4511,171 @@ mod tests {
         e.console_eval("area.select()");
         e.dispatch_key("Delete", "Delete");
         assert_eq!(e.console_eval("lastEdit"), ",0,0");
+    }
+
+    #[test]
+    fn option_text_tracks_descendant_mutations_and_preserves_nonbreaking_spaces() {
+        let doc = html::parse(
+            r#"<body><script>
+            const o=document.createElement('option');
+            const span=document.createElement('span');
+            span.textContent='B\u00a0\u00a0C ';
+            o.append(' \t A\r\n',span);
+            console.log(JSON.stringify(o.text));
+            span.firstChild.data=' D ';
+            console.log(o.text,o.value,o.label);
+            o.value='explicit';
+            o.text='  next\f value  ';
+            console.log(o.text,o.value,o.childNodes.length,span.parentNode);
+            o.text='';
+            console.log(o.firstChild);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "\"A B\u{a0}\u{a0}C\"",
+                "A D A D A D",
+                "next value explicit 1 null",
+                "null"
+            ]
+        );
+    }
+
+    #[test]
+    fn input_picker_requires_and_consumes_one_user_activation() {
+        let mut e = load_rendered(
+            r#"<button id="trigger">activate</button><input id="date" type="date">
+            <script>
+            const input=document.querySelector('input');
+            function show() {
+                try {input.showPicker();return 'ok';}
+                catch(e){return e instanceof DOMException ? e.name : 'unexpected';}
+            }
+            document.querySelector('button').onclick=()=>{
+                input.readOnly=true;
+                const disabled=show();
+                input.readOnly=false;
+                window.outcome=[disabled,show(),show(),navigator.userActivation.isActive,
+                    navigator.userActivation.hasBeenActive].join('|');
+            };
+            </script>"#,
+            "picker-activation.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("show()"), "NotAllowedError");
+        let _ = e.render();
+        let button = e.node_by_attr_id("trigger").unwrap();
+        let (x, y) = e.node_center_device(button).unwrap();
+        e.dispatch_click(x, y);
+        assert_eq!(
+            e.console_eval("outcome"),
+            "InvalidStateError|ok|NotAllowedError|false|true"
+        );
+    }
+
+    #[test]
+    fn input_clone_preserves_dirty_flags_and_independent_live_state() {
+        let doc = html::parse(
+            r#"<div><input type=checkbox checked><input></div><script>
+            const parent = document.querySelector("div");
+            const [box, text] = parent.children;
+            console.log(box.checked, box.indeterminate);
+            box.checked = false;
+            box.indeterminate = true;
+            text.value = 'live';
+            const [copy, field] = parent.cloneNode(true).children;
+            copy.setAttribute('checked', '');
+            field.setAttribute('value', 'default');
+            console.log(copy.checked, copy.defaultChecked, copy.indeterminate, field.value);
+            copy.checked = true;
+            copy.indeterminate = false;
+            field.value = 'copy';
+            console.log(box.checked, box.indeterminate, text.value, copy.matches(':checked'));
+            const pristine = document.createElement('input').cloneNode();
+            pristine.defaultChecked = true;
+            console.log(pristine.checked, pristine.indeterminate);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true false",
+                "false true true live",
+                "false true live true",
+                "true false"
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_menu_label_click_reaches_the_button_after_module_startup() {
+        let mut e = load_rendered(
+            r#"
+            <nav><button aria-expanded="false" style="position:absolute;left:320px;top:78px;width:100px;height:40px"><span>Product</span></button></nav>
+            <script type=module>
+            await new Promise(resolve => setTimeout(resolve,0));
+            const button=document.querySelector('nav button');
+            button.addEventListener('click', () => {
+                button.setAttribute('aria-expanded','true');
+                const menu=document.createElement('div');
+                menu.textContent='Features Agents Sandboxes Templates';
+                button.parentElement.appendChild(menu);
+            });
+            </script>
+        "#,
+            "deferred-product-menu.html",
+            1280,
+            800,
+        );
+        assert_product_menu_opens(&mut e);
+    }
+
+    #[test]
+    #[ignore = "requires fresh BROWSER_STORAGE_DIR and live signed-out Railway"]
+    fn railway_product_menu_opens_after_startup() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://railway.com/"), 0);
+        e.render();
+        for _ in 0..4 {
+            e.tick();
+        }
+        let text = e.visible_text();
+        assert!(text.contains("Sign in") && text.contains("Book a demo"));
+        assert_product_menu_opens(&mut e);
+    }
+
+    fn assert_product_menu_opens(e: &mut Engine) {
+        const EXPANDED: &str = "document.querySelector('nav button').getAttribute('aria-expanded')";
+        assert_eq!(e.console_eval(EXPANDED), "false");
+        // WebDriver clicks the center of the live button. The announcement
+        // and font metrics can move the header between visits.
+        let point = e.console_eval(
+            r#"(() => {
+            const r=document.querySelector('nav button').getBoundingClientRect();
+            return [r.left+r.width/2,r.top+r.height/2].join(",");
+        })()"#,
+        );
+        let (x, y) = point.split_once(',').expect("product button");
+        let (x, y) = (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap());
+        e.render();
+        e.dispatch_mouse("mousemove", x, y);
+        e.dispatch_click(x, y);
+        for _ in 0..4 {
+            e.tick();
+        }
+        e.render();
+        assert!(!e.script_execution_stopped());
+        assert_eq!(e.console_eval(EXPANDED), "true");
+        let menu =
+            e.console_eval("document.querySelector('nav button').closest('nav').textContent");
+        for item in ["Features", "Agents", "Sandboxes", "Templates"] {
+            assert!(menu.contains(item), "{menu}");
+        }
     }
 
     #[test]
@@ -1979,6 +4747,644 @@ mod tests {
     }
 
     #[test]
+    fn grid_area_copies_only_omitted_named_lines() {
+        let mut e = load_rendered("<div></div>", "grid-placement.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const s=document.querySelector('div').style;
+            s.gridArea='North / 2 / span 1 South';
+            const log=[s.gridRowStart,s.gridColumnStart,s.gridRowEnd,s.gridColumnEnd];
+            s.gridRow='West'; s.gridColumn='+4 i / 2 Last span';
+            s.gridColumn='0 / 7';
+            return log.concat([s.gridRowEnd,s.gridRow,s.gridColumnStart,s.gridColumnEnd]).join('|');
+        })()"#
+            ),
+            "North|2|span South|auto|West|West|4 i|span 2 Last"
+        );
+    }
+    #[test]
+    fn grid_tracks_update_after_inserting_and_removing_an_overlapping_item() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main{display:grid;width:20px;grid-template-columns:minmax(max-content,60px);
+                 grid-template-rows:minmax(min-content,40px);justify-content:start}
+            div{grid-column:1;grid-row:1}span{width:45px;height:35px}
+            </style><main style="height:10px"><div></div></main><main><div></div></main>"#,
+            "browser_grid_dynamic_bounds.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval(r#"Array.from(document.querySelectorAll('main'), grid => {
+            const measure = () => { const r=grid.firstChild.getBoundingClientRect(); return r.width+'x'+r.height };
+            const extra=document.createElement('span');
+            extra.style.gridColumn='1';
+            extra.style.gridRow='1';
+            const sizes=[measure()];
+            grid.appendChild(extra);
+            sizes.push(measure());
+            extra.remove();
+            sizes.push(measure());
+            return sizes.join();
+        }).join('|')"#), "20x10,45x35,20x10|20x40,45x40,20x40");
+    }
+
+    #[test]
+    fn auto_grid_column_reserves_the_image_width_of_a_flex_item() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                header { display:grid; width:940px; margin:auto; grid-template-columns:auto 1fr auto auto }
+                a { display:flex }
+                .search { width:300px; padding-left:60px }
+                .toggle { margin:5px }
+            </style>
+            <header>
+                <a><img width="110" height="46" src="data:image/svg+xml,%3Csvg%20viewBox=%220%200%20220%2092%22%3E%3C/svg%3E"></a>
+                <span>Tagline</span>
+                <div class="search"></div>
+                <img class="toggle" width="28" height="28" src="data:image/svg+xml,%3Csvg%20viewBox=%220%200%2028%2028%22%3E%3C/svg%3E">
+            </header>"#,
+            "browser-grid-flex-logo.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('a,img,span,.search,.toggle'),el=>{
+                    const r=el.getBoundingClientRect();
+                    return [r.x,r.width].join();
+                }).join('|')"#
+            ),
+            "170,110|170,110|280,432|712,360|1077,28"
+        );
+    }
+
+    #[test]
+    fn automatic_minimum_keeps_the_center_grid_track() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0;display:grid;--cap:55vw;column-gap:16px;
+                grid-template-columns:minmax(0,1fr) minmax(auto,var(--cap)) minmax(0,1fr)}
+            main {grid-column:2}
+            </style><body><main id="middle">Search</main></body>"#,
+            "browser_grid_auto_cap.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("getComputedStyle(document.body).gridTemplateColumns"),
+            "272px 704px 272px"
+        );
+        assert_eq!(e.console_eval("middle.getBoundingClientRect().left"), "288");
+        e.set_viewport(800, 600, 1.0);
+        e.render();
+        assert_eq!(e.console_eval("middle.getBoundingClientRect().left"), "180");
+    }
+
+    #[test]
+    fn percentage_grid_rows_resolve_after_intrinsic_height_without_resizing_the_grid() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            main{display:grid;grid-template-rows:60%;font:25px/1 sans-serif}
+            section{display:grid;grid-template-rows:100px 140%;padding:5px;border:10px solid;font:25px/1 sans-serif}
+            section div{grid-row:2}
+            </style><main><div>X</div></main><section><div>X</div></section>
+            <main style="grid-template-rows:auto 60%"><div>X</div><div>X<br>X</div></main>"#,
+            "browser_grid_percentage_intrinsic.html",
+            400,
+            500,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main,section'), grid => [grid.offsetHeight,grid.firstChild.offsetHeight,getComputedStyle(grid).gridTemplateRows].join()).join('|')"), "25,15,15px|155,175,100px 175px|75,30,30px 45px");
+    }
+
+    #[test]
+    fn max_content_grid_keeps_implicit_columns_in_a_clipped_strip() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                main { width:180px; overflow:hidden }
+                section { display:grid; width:max-content; column-gap:8px }
+                article { display:grid; grid-row:1/span 2 }
+                div { display:grid; padding:12px }
+                p { margin:0; width:120px; height:20px }
+                article:nth-child(2) p { width:80px }
+            </style>
+            <main><section>
+                <article><div><p>Activity</p></div></article>
+                <article><div><p>25M+</p></div></article>
+                <article><div><p>More activity</p></div></article>
+            </section></main>"#,
+            "browser-max-content-grid.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll("main,section,article,div"), el => {
+                    const r = el.getBoundingClientRect();
+                    return [r.x,r.width].join();
+                }).join("|")"#
+            ),
+            "0,180|0,408|0,144|0,144|152,104|152,104|264,144|264,144"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(280,16).closest('article') === null"),
+            "true"
+        );
+    }
+
+    #[test]
+    fn grid_auto_margins_absorb_remaining_inline_space() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}main{display:grid;grid-template-columns:300px}
+            section{display:flex;margin-left:auto}div{width:40px;height:20px}
+            </style><main><section><div></div></section>
+            <section style="margin:0 auto;width:60px"></section>
+            <section style="margin:0 auto 0 10px;width:50%;padding:5px;box-sizing:border-box"></section>
+            <section style="width:100%"></section><article></article></main>"#,
+            "browser_grid_auto_margins.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelector('main').children,n=>[n.getBoundingClientRect().x,n.getBoundingClientRect().width,getComputedStyle(n).marginLeft,getComputedStyle(n).marginRight].join()).join('|')"),"260,40,260px,0px|120,60,120px,120px|10,150,10px,140px|0,300,0px,0px|0,300,0px,0px");
+    }
+
+    #[test]
+    fn auto_grid_column_keeps_metadata_on_its_two_forced_lines() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; font-family:monospace; font-size:12px; line-height:16px }
+                main { display:grid; width:240px; grid-template-columns:minmax(0,1fr) auto; gap:12px }
+                #description { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+                #meta { text-align:right }
+                #reference { width:max-content; display:inline-block }
+            </style>
+            <main><div id="description">A long description that should truncate before the metadata</div>
+            <div id="meta"><span>rust</span><br>★ 1234</div></main>
+            <span id="reference">★ 1234</span>"#,
+            "browser-grid-auto-metadata.html",
+            640,
+            480,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const bounds=id=>document.getElementById(id).getBoundingClientRect();
+            const left=bounds('description'), right=bounds('meta');
+            return [right.height,Math.abs(right.width-bounds('reference').width)<0.01,
+              Math.abs(left.right+12-right.left)<0.01,Math.round(right.right)].join();
+        })()"#
+            ),
+            "32,true,true,240"
+        );
+    }
+
+    #[test]
+    fn capped_grid_columns_reserve_min_content_before_expanding() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}main{display:grid;column-gap:24px;grid-template:min-content 1fr / minmax(0,59.25rem) min-content;
+            grid-template-areas:"heading rail" "article rail"}
+            aside{grid-area:rail;width:12.25rem}article{grid-area:article}
+            </style><main id="small" style="width:972px"><article></article><aside></aside></main>
+            <main id="large" style="width:1300px"><article></article><aside></aside></main>"#,
+            "browser_capped_grid.html",
+            1400,
+            600,
+        );
+        assert_eq!(e.console_eval("[small,large].map(n=>[n.firstChild.getBoundingClientRect().width,n.lastChild.getBoundingClientRect().x,getComputedStyle(n).gridTemplateColumns].join()).join('|')"),"752,776,752px 196px|948,972,948px 196px");
+    }
+
+    #[test]
+    fn atomic_navigation_includes_margins_and_respects_nowrap() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}nav{display:inline-block;white-space:nowrap}
+            section{width:70px}a{display:inline-block;width:40px;height:16px;margin:0 12px 0 3px;white-space:normal}
+            </style><nav><a></a><a></a></nav>
+            <section style="white-space:nowrap"><a></a><a></a></section>
+            <section><a></a><a></a></section>"#,
+            "browser_atomic_nav.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('nav,section'),n=>[n.getBoundingClientRect().width,n.firstChild.getBoundingClientRect().y===n.lastChild.getBoundingClientRect().y].join()).join('|')"),"110,true|70,true|70,false");
+    }
+
+    #[test]
+    fn generated_content_preserves_keywords_and_rejects_malformed_lists() {
+        let mut e = load_rendered("<div></div>", "generated.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelector('div'),s=el.style;
+            s.content='open-quote';
+            const out=[getComputedStyle(el).content];
+            s.content='open-quote "hello" close-quote / "alt"';
+            for(const bad of ['attr()', 'counters(name)', 'counter()', '"ok" / no-open-quote', 'counter(a, symbols(numeric "x"))']) {
+                s.content=bad;
+            }
+            out.push(s.content,getComputedStyle(el).content);
+            return out.join('|')
+        })()"#),r#"open-quote|open-quote "hello" close-quote / "alt"|open-quote "hello" close-quote / "alt""#);
+    }
+
+    #[test]
+    fn fixed_generated_overlay_stays_in_place_during_scroll() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0;height:800px}
+            main{position:relative;top:50%;left:40px;width:50%}
+            aside{position:fixed;top:10px;left:10px;width:20px;height:20px;background:blue}
+            main::after{content:"";position:fixed;right:4px;bottom:4px;width:20px;height:20px;background:lime}</style>
+            <main><div><aside></aside></div></main>"#,
+            "browser_fixed_generated.html",
+            320,
+            240,
+        );
+        assert_eq!(px_at(&e, 300, 225), (0, 255, 0));
+        assert_eq!(px_at(&e, 15, 15), (0, 0, 255));
+        e.scroll_by(100.);
+        e.render();
+        assert_eq!(px_at(&e, 300, 225), (0, 255, 0));
+        assert_eq!(px_at(&e, 15, 15), (0, 0, 255));
+    }
+
+    #[test]
+    fn linked_float_and_tagline_share_clearance_with_the_menu_pseudo_element() {
+        let e = load_rendered(
+            r#"<style>
+              body {margin:0}
+              img {float:left;width:200px;height:101px;margin:1px}
+              aside {float:right;width:300px;height:40px;margin:58px 12px 12px}
+              nav::before {content:""; display:block;clear:both}
+              ul {margin:0;padding:0;overflow:hidden;list-style:none}
+              li {float:left}
+              li a {display:block;padding:5px 12px;height:20px}
+            </style><a href="/"><img id="logo" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E"></a>
+            <div></div><aside id="tagline"></aside>
+            <nav id="menu"><ul><li><a id="home">Home</a><li><a id="docs">Docs</a></ul></nav>"#,
+            "browser_float_menu_clear.html",
+            1280,
+            800,
+        );
+        let rect = |id| e.node_device_rect(e.node_by_attr_id(id).unwrap()).unwrap();
+        assert_eq!(rect("logo").y, 1.);
+        assert_eq!(rect("tagline").y, 58.);
+        assert_eq!(rect("menu").y, 0.);
+        assert_eq!(rect("home").y, 110.);
+        assert_eq!(rect("menu").height, 140.);
+        assert!(rect("docs").x >= rect("home").x + rect("home").width - 0.01);
+    }
+
+    #[test]
+    fn generated_overlays_leave_flex_and_inline_siblings_in_flow() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}main,nav{position:relative;width:200px}
+            main{display:flex;height:40px}main::before{content:"";position:absolute;inset:0;border:4px solid red;visibility:hidden}
+            section{flex:1}nav::before,nav::after{content:"";position:absolute;display:block;width:12px;height:12px;background:lime;top:0;right:0}
+            nav::before{left:0;right:auto}a{display:inline-flex;min-height:32px}
+            </style><main><section id="field"></section></main><nav id="bar"><a id="link"><span>Save</span></a></nav>"#,
+            "browser_positioned_generated.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("[field.getBoundingClientRect().x,field.getBoundingClientRect().width,bar.getBoundingClientRect().height,link.getBoundingClientRect().height].join()"),"0,200,32,32");
+        assert_eq!(px_at(&e, 195, 45), (0, 255, 0));
+        assert_eq!(px_at(&e, 4, 45), (0, 255, 0));
+    }
+
+    #[test]
+    fn clipped_max_content_flex_row_preserves_border_box_cards() {
+        let cards = "<article><header>Developer</header><p>Card text</p></article>".repeat(12);
+        let mut e = load_rendered(
+            &format!(
+                r#"<style>
+            body{{margin:0;background:white}}
+            main{{overflow:hidden;margin:0 16px}}
+            section{{display:flex;gap:8px;padding:0 16px;width:max-content}}
+            article{{display:flex;flex-direction:column;justify-content:space-between;
+               box-sizing:border-box;width:360px;height:246px;padding:24px;background:lime}}
+            </style><main><section>{cards}</section></main>"#
+            ),
+            "browser-max-content-cards.html",
+            1280,
+            300,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const cards=[...document.querySelectorAll('article')].map(x=>x.getBoundingClientRect());
+            const track=document.querySelector('section').getBoundingClientRect();
+            return [track.width,cards.every((r,i)=>r.width===360 && r.height===246 && r.x===32+i*368),
+                cards.filter(r=>r.x<1264).length].join('|')
+        })()"#),"4440|true|4");
+        assert_eq!(px_at(&e, 1263, 100), (0, 255, 0));
+        assert_eq!(px_at(&e, 1264, 100), (255, 255, 255));
+    }
+
+    #[test]
+    fn flex_header_reserves_inline_button_minimum_width() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;display:flex}nav div{margin:0 -6px}
+            label{display:inline-flex;min-width:32px;border:1px solid;padding:2px}
+            nav label{box-sizing:border-box}i{width:10px;height:10px}
+            </style><body><nav><div><label><i></i></label></div></nav><aside><label><i></i></label></aside>"#,
+            "browser_header_minimum.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('nav,div,label,aside'),n=>n.getBoundingClientRect().width).join()"),"20,32,32,38,38");
+    }
+
+    #[test]
+    fn anchor_insets_serialize_name_first_without_moving_the_box() {
+        let doc = html::parse(
+            r#"<div style="anchor-name:--a;width:20px"></div>
+               <div id="target" style="position:absolute"></div>
+               <script>
+                 const target = document.querySelector('#target'), s = target.style;
+                 s.left = 'anchor(--a right, 2px)';
+                 const before = target.getBoundingClientRect().left;
+                 s.left = 'anchor(right --a, 2px)';
+                 console.log(s.left, before === target.getBoundingClientRect().left);
+                 s.setProperty('inset-inline-end', 'anchor(min(20%, 80%) --A, anchor(left --B, 0))');
+                 console.log(s.getPropertyValue('inset-inline-end'));
+                 s.top = 'calc(anchor(top --a, 1px) + 10%)';
+                 console.log(s.top);
+                 s.top = 'calc((anchor(--a top) + anchor(bottom --b)) / 2)';
+                 console.log(s.top);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                "anchor(--a right, 2px) true",
+                "anchor(--A min(20%, 80%), anchor(--B left, 0px))",
+                "calc(10% + anchor(--a top, 1px))",
+                "calc(0.5 * (anchor(--a top) + anchor(--b bottom)))"
+            ]
+        );
+    }
+
+    #[test]
+    fn relative_calc_insets_need_a_definite_block_height() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}div{position:relative;height:20px;top:calc(100% - 47px)}
+            </style><main><div></div></main><main style="height:100px"><div></div></main>
+            <main style="height:0"><div></div></main><main><div style="bottom:5px"></div></main>
+            <main><div style="top:12px"></div></main>"#,
+            "browser_relative_calc.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main'),p=>p.firstChild.getBoundingClientRect().y-p.getBoundingClientRect().y).join()"), "0,53,-47,-5,12");
+    }
+
+    #[test]
+    fn button_centers_block_children_without_moving_absolute_decoration() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0;display:flex}
+            button {height:36px;padding:0;border:1px solid;position:relative}
+            #badge {position:absolute;top:0;left:0;width:8px;height:8px}
+            #label {display:flex;height:20px}
+            </style><body><button id="control"><span id="badge"></span><span id="label">Go</span></button></body>"#,
+            "browser_button_block_children.html",
+            400,
+            100,
+        );
+        let offsets = "[label,badge].map(n=>n.getBoundingClientRect().top-control.getBoundingClientRect().top).join()";
+        assert_eq!(e.console_eval(offsets), "9,1");
+        e.console_eval("control.style.height='16px'");
+        assert_eq!(e.console_eval(offsets), "1,1");
+    }
+
+    #[test]
+    fn scroll_padding_maps_logical_edges_after_cascading_writing_mode() {
+        let mut e = load_rendered("<div></div>", "scroll-padding.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelector('div'),s=el.style,c=getComputedStyle(el),out=[c.scrollPadding];
+            s.scrollPadding='10px auto 20% 0';
+            s.scrollPaddingBlockStart='calc(1em + 10px)';
+            s.fontSize='20px';
+            out.push(c.scrollPadding,c.scrollPaddingInline);
+            s.writingMode='vertical-rl';
+            out.push(c.scrollPadding,c.scrollPaddingBlock,c.scrollPaddingInline);
+            s.direction='rtl';
+            out.push(c.scrollPaddingInlineStart);
+            return out.join('|')
+        })()"#),"auto|30px auto 20% 0px|0px auto|10px 30px 20% 0px|30px 0px|10px 20%|20%");
+    }
+
+    #[test]
+    fn legacy_center_passes_through_blocks_but_respects_author_alignment() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0}</style>
+            <center><p><table><tr><td><span id="label">Story</span></td></tr></table></p>
+            <div style="text-align:left"><table id="left"><tr><td>Left</td></tr></table></div></center>
+            <div style="text-align:center"><table id="ordinary"><tr><td>Normal</td></tr></table></div>"#,
+            "wrapped_center_alignment.html",
+            400,
+            300,
+        );
+        assert_eq!(
+            e.console_eval("document.getElementById('label').getBoundingClientRect().left"),
+            "100"
+        );
+        for id in ["left", "ordinary"] {
+            assert_eq!(
+                e.console_eval(&format!(
+                    "document.getElementById('{id}').getBoundingClientRect().left"
+                )),
+                "0"
+            );
+        }
+    }
+
+    #[test]
+    fn banner_clears_navigation_and_its_table_cards_stay_centered() {
+        let e = load_rendered(
+            r#"<style>
+              body { width:1190px; margin:0 auto }
+              header { height:90px }
+              nav a { display:block; height:34px; background:lime }
+              main { width:960px; margin:0 auto }
+              section { position:relative; height:360px }
+              article { position:absolute; left:0; width:calc(100% - 40px);
+                        padding:20px; height:320px; background:red; z-index:1 }
+              ul { display:table; table-layout:fixed; position:relative; z-index:2;
+                   margin:-70px 19px -30px; padding:0 }
+              li { display:table-cell; width:1%; border:1px solid }
+              li a { display:block; padding:19px 15px 20px 60px; overflow:hidden }
+            </style><header></header><nav><a href="https://example.org/about/">About</a></nav>
+            <main><section><article id="banner"></article></section>
+            <ul><li id="first"><a>Download the latest release</a>
+            <li><a>Explore the available features</a>
+            <li><a>Visit the community gallery</a>
+            <li id="last"><a>Learn from tutorials and videos</a></ul></main>"#,
+            "browser_navigation_and_banner_cards.html",
+            1280,
+            800,
+        );
+        let rect = |id| e.node_device_rect(e.node_by_attr_id(id).unwrap()).unwrap();
+        let banner = rect("banner");
+        assert_eq!((banner.y, banner.width), (124., 960.));
+        assert_eq!(
+            e.link_at(480., 110.).as_deref(),
+            Some("https://example.org/about/")
+        );
+        assert_eq!(px_at(&e, 480, 110), (0, 255, 0));
+        assert_eq!(px_at(&e, 480, 125), (255, 0, 0));
+        let (first, last) = (rect("first"), rect("last"));
+        assert_eq!(first.y, last.y);
+        assert!(first.x >= banner.x + 19.);
+        assert!(last.x + last.width <= banner.x + banner.width - 19.);
+        assert!((first.x + last.x + last.width - 1280.).abs() < 1.);
+    }
+
+    #[test]
+    fn centered_table_resets_inherited_alignment_to_start() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0}</style>
+            <center><table><tr><td><span id="headline">Story</span></td></tr></table></center>"#,
+            "browser_center_table_alignment.html",
+            400,
+            100,
+        );
+        assert_eq!(
+            e.console_eval("headline.getBoundingClientRect().left"),
+            "100"
+        );
+    }
+
+    #[test]
+    fn list_marker_names_preserve_custom_identifiers_and_strings() {
+        let doc = html::parse(
+            r#"<ul style="list-style-type:DECIMAL-LEADING-ZERO"><li></li></ul>
+        <script>
+        const li=document.querySelector('li'),s=li.style,c=getComputedStyle(li);
+        console.log(c.listStyleType);
+        s.listStyleType="CJK-Ideographic";
+        console.log(s.listStyleType,c.listStyleType);
+        s.listStyleType="MyMarker";
+        console.log(c.listStyleType);
+        s.listStyleType='"UPPER-ROMAN"';
+        console.log(s.listStyleType,c.listStyleType);
+        s.content='counters(MyCount, ".", Japanese-Informal)';
+        console.log(s.content);
+        s.listStyleType='disc';
+        console.log(c.listStyleType);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "decimal-leading-zero",
+                "trad-chinese trad-chinese",
+                "MyMarker",
+                r#""UPPER-ROMAN" "UPPER-ROMAN""#,
+                r#"counters(MyCount, ".", japanese)"#,
+                "disc"
+            ]
+        );
+    }
+
+    #[test]
+    fn logical_text_alignment_uses_the_direction_of_each_block() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;text-align:start}div{width:200px}.rtl{direction:rtl}
+            .end{text-align:end}span{display:inline-block;width:20px;height:10px}
+            </style><div><span></span></div><div class="rtl"><span></span></div>
+            <div class="end"><span></span></div><div class="rtl end"><span></span></div>
+            <div class="rtl" style="text-align:match-parent"><span></span></div>
+            <div class="rtl" style="text-align:left"><span></span></div>"#,
+            "browser_logical_alignment.html",
+            400,
+            180,
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('span'),s=>s.getBoundingClientRect().left).join()"),
+            "0,180,180,0,0,0"
+        );
+        assert_eq!(
+            e.console_eval("Array.from(document.querySelectorAll('div'),d=>getComputedStyle(d).textAlign).join()"),
+            "start,start,end,end,left,left"
+        );
+    }
+
+    #[test]
+    fn center_element_centers_controls_across_the_containing_block() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            input {width:100px;box-sizing:border-box}
+            </style><body><center id="row"><input type="submit" id="go" value="Search"></center>
+            <center id="override" style="display:inline">more</center></body>"#,
+            "browser_center_row.html",
+            600,
+            300,
+        );
+        assert_eq!(e.console_eval("[row.getBoundingClientRect().width,go.getBoundingClientRect().x,getComputedStyle(override).display].join()"),"600,250,inline");
+    }
+
+    #[test]
+    fn spanning_grid_sidebar_only_contributes_missing_height() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            main {display:grid; grid-template:min-content 1fr / 400px 100px;
+                grid-template-areas:"heading sidebar" "story sidebar";row-gap:10px}
+            header {grid-area:heading;height:40px}
+            article {grid-area:story;height:200px}
+            aside {grid-area:sidebar;height:150px}
+            </style><main id="page"><aside id="side"></aside><header></header><article id="story"></article></main>"#,
+            "browser_grid_sidebar_span.html",
+            600,
+            600,
+        );
+        let geometry =
+            "[story.getBoundingClientRect().y,page.getBoundingClientRect().height].join()";
+        assert_eq!(e.console_eval(geometry), "50,250");
+        e.console_eval("side.style.height='300px'");
+        assert_eq!(e.console_eval(geometry), "50,300");
+        e.console_eval("page.style.gridTemplateRows='auto auto'");
+        assert_eq!(e.console_eval(geometry), "75,300");
+    }
+
+    #[test]
+    fn minimum_height_centers_column_contents_around_an_absolute_header() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}section{padding-bottom:64px}
+            main{min-height:clamp(640px,100svh,800px)}
+            .column{position:relative;display:flex;flex-direction:column;
+                justify-content:center;min-height:inherit}
+            header{position:absolute;top:64px;height:88px}
+            article{height:158px}footer{height:40px}
+            </style><section><main><div class="column"><div>
+            <header>Heading</header><article>Terminal</article>
+            </div></div></main></section><footer>Links</footer>"#,
+            "browser-inherit-min-height-column.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const box=sel=>document.querySelector(sel).getBoundingClientRect();
+            return [box('.column').height,box('header').bottom,box('article').top,
+                box('section').height,box('footer').top].join('|')
+        })()"#
+            ),
+            "800|152|321|864|864"
+        );
+    }
+
+    #[test]
     fn named_grid_areas_place_content_in_the_flexible_column() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
@@ -2018,6 +5424,25 @@ mod tests {
                 "{markup}"
             );
         }
+    }
+
+    #[test]
+    fn empty_nested_notice_collapses_both_vertical_margins() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {display:grid;margin:0}
+            section {position:relative;margin:24px 0}
+            </style><body>
+            <header><section><div><div></div></div></section></header>
+            <header><section><div style="height:12px"></div></section></header>
+            <header><section><div style="border:1px solid"></div></section></header>
+            <header><section style="height:0"><div style="height:12px"></div></section></header>
+            </body>"#,
+            "browser_nested_notice.html",
+            800,
+            600,
+        );
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('header'), n=>n.getBoundingClientRect().height).join()"),"24,60,50,48");
     }
 
     #[test]
@@ -2145,6 +5570,753 @@ mod tests {
         (fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2])
     }
 
+    #[test]
+    fn media_muted_follows_the_default_until_assigned() {
+        let doc = html::parse(
+            r#"<audio></audio><video muted></video><script>
+        for (const el of document.querySelectorAll('audio,video')) {
+            console.log(el.muted, el.defaultMuted);
+            el.defaultMuted = !el.defaultMuted;
+            console.log(el.muted, el.hasAttribute('muted'));
+            el.muted = el.muted;
+            el.defaultMuted = !el.defaultMuted;
+            el.load();
+            console.log(el.muted, el.defaultMuted);
+            el.muted = !el.muted;
+            console.log(el.muted, el.defaultMuted);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "false false",
+                "true true",
+                "true false",
+                "false false",
+                "true true",
+                "false false",
+                "false true",
+                "true true"
+            ]
+        );
+    }
+
+    #[test]
+    fn background_player_reflows_when_first_frame_reveals_intrinsic_size() {
+        let mut src = "data:video/mp4;base64,".to_string();
+        append_base64(include_bytes!("../tests/fixtures/red-blue.mp4"), &mut src);
+        let mut e = load_rendered(
+            &format!(
+                r#"<body style="margin:0;background:white"><video style="display:block" src="{src}"></video><script>var v=document.querySelector('video');</script>"#
+            ),
+            "browser_media_intrinsic_size.html",
+            80,
+            80,
+        );
+        e.enable_background_media();
+        e.console_eval("v.play()");
+        e.render();
+        let start = Instant::now();
+        while !e.advance_videos(Instant::now()) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(e.videos.resized());
+        e.render();
+        assert!(!e.videos.resized());
+        assert!(px_at(&e, 8, 8).1 < 10);
+        assert_eq!(px_at(&e, 17, 8), (255, 255, 255));
+    }
+
+    #[test]
+    fn video_picture_in_picture_lifecycle() {
+        let mut src = "data:video/mp4;base64,".to_owned();
+        append_base64(include_bytes!("../tests/fixtures/red-blue.mp4"), &mut src);
+        let path = std::env::temp_dir().join("browser_pip_clip.html");
+        std::fs::write(
+            &path,
+            format!(
+                r#"<body style="margin:0">
+        <button style="display:block;width:60px;height:60px">Open</button><video width="16" height="16" src="{src}"></video>
+        <script>
+        const v = document.querySelector("video"), log = [];
+        v.play();
+        v.addEventListener("enterpictureinpicture", e => log.push(e.pictureInPictureWindow.width));
+        v.addEventListener("leavepictureinpicture", () => log.push("leave"));
+        const button = document.querySelector("button"); button.onclick = () => v.requestPictureInPicture().then(w => {{
+          log.push(w instanceof PictureInPictureWindow && document.pictureInPictureElement === v);
+          w.addEventListener("resize", () => log.push(w.height));
+        }}, e => log.push(e.name));
+        </script>"#
+            ),
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        e.enable_picture_in_picture();
+        e.set_viewport(80, 80, 1.);
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        std::fs::remove_file(path).unwrap();
+        e.render();
+        assert_eq!(e.console_eval("document.pictureInPictureEnabled"), "true");
+        e.console_eval("button.click()");
+        assert_eq!(e.console_eval("log.join()"), "NotAllowedError");
+        e.render();
+        assert!(e.dispatch_click(15., 15.));
+        e.render();
+        let frame = e.picture_in_picture_frame().unwrap();
+        assert!(frame.pixels().2[0] > 245);
+        assert!(e.advance_videos(Instant::now() + std::time::Duration::from_secs(2)));
+        let blue = e.picture_in_picture_frame().unwrap();
+        assert!(!frame.same_image(&blue));
+        assert!(blue.pixels().2[2] > 245);
+        assert_eq!(frame.pixels().0, 16);
+        assert_eq!(
+            e.console_eval("document.pictureInPictureElement === null"),
+            "true"
+        );
+        assert!(e.update_picture_in_picture(frame.sequence, Some((320, 180))));
+        assert_eq!(e.console_eval("log.join()"), "NotAllowedError,320,true");
+        assert!(e.update_picture_in_picture(frame.sequence, Some((400, 225))));
+        e.console_eval("document.exitPictureInPicture()");
+        assert_eq!(
+            e.console_eval("log.join()"),
+            "NotAllowedError,320,true,225,leave"
+        );
+        assert!(e.picture_in_picture_frame().is_none());
+        e.render();
+        assert!(e.dispatch_click(15., 15.));
+        e.render();
+        let next = e.picture_in_picture_frame().unwrap();
+        assert!(!e.update_picture_in_picture(frame.sequence, None));
+        assert!(e.update_picture_in_picture(next.sequence, Some((320, 180))));
+        assert!(e.update_picture_in_picture(next.sequence, None));
+        assert_eq!(
+            e.console_eval("document.pictureInPictureElement === null"),
+            "true"
+        );
+        assert!(e.picture_in_picture_frame().is_none());
+
+        for setup in [
+            "v.disablePictureInPicture = true",
+            "v.disablePictureInPicture = false; v.src = 'data:video/mp4,broken'",
+        ] {
+            e.console_eval("log.length = 0");
+            e.console_eval(setup);
+            e.render();
+            assert!(e.dispatch_click(15., 15.));
+            e.render();
+            assert!(e.picture_in_picture_frame().is_none());
+            assert_eq!(e.console_eval("log.join()"), "InvalidStateError", "{setup}");
+        }
+    }
+
+    #[test]
+    fn media_source_routes_aac_under_video_mp4_to_audio() {
+        let audio = include_bytes!("../tests/fixtures/tone.mp4");
+        let video = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let mut e = load_rendered(
+            &format!(
+                r#"<video></video><script>
+        var v=document.querySelector('video'), m=new MediaSource(), a,b,log=[];
+        v.src=URL.createObjectURL(m);
+        m.onsourceopen=()=>{{
+            const mime='video/mp4;codecs="mp4a.40.2"';
+            log.push(MediaSource.isTypeSupported(mime));
+            a=m.addSourceBuffer(mime);
+            for (const type of ['audio/mp4; codecs="mp4a.40.2"', 'video/mp4; codecs="mp4a.40.5"']) {{
+                try{{m.addSourceBuffer(type)}}catch(err){{log.push(err.name)}}
+            }}
+            b=m.addSourceBuffer('video/mp4;codecs="avc1.4D401E"');
+            a.appendBuffer(new Uint8Array({audio:?}));
+            b.appendBuffer(new Uint8Array({video:?}));
+        }};
+        </script>"#
+            ),
+            "browser_video_mp4_audio.html",
+            80,
+            80,
+        );
+        for _ in 0..6 {
+            e.tick();
+        }
+        assert_eq!(
+            e.console_eval("log.join()"),
+            "true,QuotaExceededError,NotSupportedError"
+        );
+        assert_eq!(e.console_eval("a.buffered.end(0)>0.24 && b.buffered.end(0)===2 && v.buffered.end(0)===a.buffered.end(0)"),"true");
+    }
+
+    #[test]
+    fn media_source_aac_output_and_track_removal() {
+        // ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=0.25
+        // -c:a aac -profile:a aac_low -movflags empty_moov+default_base_moof
+        // -frag_duration 100000 tone.mp4
+        static PCM: std::sync::Mutex<Vec<[f32; 2]>> = std::sync::Mutex::new(Vec::new());
+        struct Capture;
+        impl AudioOutput for Capture {
+            fn sample_rate(&self) -> u32 {
+                48000
+            }
+            fn write(&mut self, frames: &[[f32; 2]]) {
+                PCM.lock().unwrap().extend(frames)
+            }
+            fn clear(&mut self) {
+                PCM.lock().unwrap().clear()
+            }
+        }
+        let audio = include_bytes!("../tests/fixtures/tone.mp4");
+        let video = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let mut e = load_rendered(
+            &format!(
+                r#"<video></video><script>
+        var v=document.querySelector('video'), m=new MediaSource(), a, b;
+        v.volume=0.5;
+        v.src=URL.createObjectURL(m);
+        m.onsourceopen=()=>{{
+            a=m.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+            b=m.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            a.appendBuffer(new Uint8Array({audio:?}));
+            b.appendBuffer(new Uint8Array({video:?}));
+        }};
+        </script>"#
+            ),
+            "browser_aac.html",
+            80,
+            80,
+        );
+        e.set_audio_output(|| Some(Box::new(Capture)));
+        let pump = |e: &mut Engine| {
+            for _ in 0..6 {
+                e.tick();
+                e.render();
+            }
+        };
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("a.buffered.end(0)>0.24 && b.buffered.end(0)===2 && v.buffered.end(0)===a.buffered.end(0)"),
+            "true", "{:?}", e.console_lines()
+        );
+        e.console_eval("v.play()");
+        pump(&mut e);
+        {
+            let pcm = PCM.lock().unwrap();
+            assert!(pcm.len() > 3000, "{} frames", pcm.len());
+            let peak = pcm.iter().map(|p| p[0].abs()).fold(0., f32::max);
+            assert!((0.04..0.10).contains(&peak), "{peak}");
+            assert!(pcm.iter().all(|p| p[0] == p[1]));
+        }
+        e.console_eval("v.muted=true");
+        pump(&mut e);
+        assert!(PCM.lock().unwrap().is_empty());
+        e.console_eval("v.currentTime=0.05;v.muted=false");
+        pump(&mut e);
+        assert!(!PCM.lock().unwrap().is_empty());
+        e.console_eval("v.pause()");
+        pump(&mut e);
+        assert!(PCM.lock().unwrap().is_empty());
+        e.console_eval("a.remove(0,1)");
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("a.buffered.length+','+b.buffered.length+','+v.buffered.length"),
+            "0,1,0"
+        );
+        assert_eq!(
+            e.console_eval("m.removeSourceBuffer(a);v.buffered.end(0)"),
+            "2"
+        );
+    }
+
+    #[test]
+    fn offline_audio_renders_samples_across_partial_quanta() {
+        let doc = html::parse(
+            r#"<script>
+            const ctx = new OfflineAudioContext({length: 8, sampleRate: 48000, renderSizeHint: 3});
+            const source = new OscillatorNode(ctx, {frequency:12000});
+            source.connect(new GainNode(ctx,{gain:0.5})).connect(ctx.destination);
+            source.start();
+            ctx.startRendering().then(b=>{
+                const samples=b.getChannelData(0);
+                console.log(ctx.renderQuantumSize,ctx.state,b.length,b.sampleRate,samples[1],samples[3],samples[7]);
+            });
+            ctx.startRendering().catch(e=>console.log(e.name));
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.com/");
+        assert_eq!(log, ["3 closed 8 48000 0.5 -0.5 -0.5", "InvalidStateError"]);
+    }
+
+    #[test]
+    fn media_source_live_seekable_range_is_independent_of_buffered() {
+        let mut e = load_rendered(
+            r#"<video></video><script>
+        var v=document.querySelector("video"),m=new MediaSource(),log=[];
+        function check(fn){try{fn();log.push("ok")}catch(e){log.push(e.name)}}
+        check(()=>m.clearLiveSeekableRange());
+        v.src=URL.createObjectURL(m);
+        m.addEventListener("sourceopen",()=>{
+            m.setLiveSeekableRange(10,60);
+            log.push(v.seekable.length);
+            m.duration=Infinity;
+            for(let args of [[-1,10],[30,29],[0,Infinity],[NaN,2],[1]])check(()=>m.setLiveSeekableRange(...args));
+            let saved=v.seekable;
+            m.clearLiveSeekableRange();
+            log.push(saved.start(0),saved.end(0),v.seekable.length,v.buffered.length);
+            m.setLiveSeekableRange(20,20);
+            log.push(v.seekable.start(0));
+            m.duration=42;
+            log.push(v.seekable.start(0),v.seekable.end(0));
+            m.endOfStream();
+            check(()=>m.setLiveSeekableRange(0,1));
+        });
+        </script>"#,
+            "browser_live_seekable.html",
+            80,
+            80,
+        );
+        for _ in 0..4 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("log.join()"),"InvalidStateError,0,TypeError,TypeError,TypeError,TypeError,TypeError,10,60,0,0,20,0,42,InvalidStateError");
+    }
+
+    #[test]
+    fn media_source_type_support() {
+        let mut e = load_rendered("<video></video>", "browser_mse_types.html", 80, 80);
+        assert_eq!(
+            e.console_eval(
+                r#"[
+            'video/mp4','video/mp4; codecs="avc1.42E01E"','video/mp4; codecs="avc1.64002A"',
+            'video','video/webm','video/mp4; codecs="av01.0.05M.08"',
+            'video/mp4; codecs="avc1.640033"', 'video/mp4; codecs="avc1.420000"',
+            'video/mp4; codecs="avc1.42001e,mp4a.40.2"', 'audio/mp4; codecs="mp4a.40.2"',
+            'audio/mp4; codecs="mp4a.40.5"', 'video/mp4; codecs="av01.0.05M.08,mp4a.40.2"'
+        ].map(t=>+MediaSource.isTypeSupported(t)).join('')"#
+            ),
+            "111000001100"
+        );
+    }
+
+    #[test]
+    fn clip_path_rejects_invalid_shapes_without_replacing_the_previous_value() {
+        let mut e = load_rendered("<div></div>", "clip-path-parsing.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.clipPath='fill-box';const first=s.clipPath;
+            s.clipPath='content-box circle(8px at 20% 30%)';
+            for(const v of ['auto','circle(-2px)','inset(0 round -2%)','polygon(1%)','fill-box view-box','path("M0 0 L")']){
+                if(CSS.supports('clip-path',v))return v;
+                s.clipPath=v;
+            }
+            return first+'|'+s.clipPath;
+        })()"#),"fill-box|circle(8px at 20% 30%) content-box");
+    }
+
+    #[test]
+    fn shape_insets_compute_offsets_and_elliptical_radii_independently() {
+        let doc = html::parse(
+            r#"<body><script>
+        const el=document.body;
+        for(const value of ['inset(1in)', 'inset(1in 2px 1in 2px round 1pc / 1pc)', 'inset(-2em 20% round 1in 5%/2pc 5%)', 'inset(96px 1in round 1in / 96px)']) {
+            el.style.shapeOutside=value;
+            console.log(el.style.shapeOutside,getComputedStyle(el).shapeOutside);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "inset(1in) inset(96px)",
+                "inset(1in 2px round 1pc) inset(96px 2px round 16px)",
+                "inset(-2em 20% round 1in 5% / 2pc 5%) inset(-32px 20% round 96px 5% / 32px 5%)",
+                "inset(96px 1in round 1in / 96px) inset(96px round 96px)",
+            ]
+        );
+    }
+
+    #[test]
+    fn shape_positions_supply_only_the_missing_axis() {
+        let doc = html::parse(
+            r#"<body><script>
+        const el=document.body;
+        for(const value of ['circle(at 1in)', 'ellipse(at 2em 30%)', 'ellipse(at bottom)', 'circle(at bottom 20% right 1pc)']) {
+            el.style.shapeOutside=value;
+            console.log(el.style.shapeOutside,getComputedStyle(el).shapeOutside);
+        }
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "circle(at 1in center) circle(at 96px 50%)",
+                "ellipse(at 2em 30%) ellipse(at 32px 30%)",
+                "ellipse(at center bottom) ellipse(at 50% 100%)",
+                "circle(at right 1pc bottom 20%) circle(at calc(100% - 16px) 80%)",
+            ]
+        );
+    }
+
+    #[test]
+    fn media_source_abort_and_detach_cancel_pending_appends() {
+        let mut e = load_rendered(
+            r#"<video></video><script>
+            var v=document.querySelector('video'),m=new MediaSource(),events=[],b;
+            v.setAttribute("src",URL.createObjectURL(m));
+            m.onsourceopen=()=>{
+                b=m.addSourceBuffer("video/mp4");
+                for(const event of ["abort","error","update","updateend"])
+                    b.addEventListener(event,()=>events.push(event));
+                b.appendBuffer(new Uint8Array(8));
+                try { b.appendBuffer(new Uint8Array(8)); } catch(e){ events.push(e.name); }
+                b.abort();
+            };
+        </script>"#,
+            "browser_mse_abort.html",
+            80,
+            80,
+        );
+        for _ in 0..6 {
+            e.tick();
+        }
+        assert_eq!(
+            e.console_eval("events.join()"),
+            "InvalidStateError,abort,updateend"
+        );
+        assert_eq!(e.console_eval("m.removeSourceBuffer(b); try { b.appendBuffer(new Uint8Array(1)); } catch(e){ e.name }"),"InvalidStateError");
+        assert_eq!(e.console_eval("m.sourceBuffers.length"), "0");
+        assert_eq!(e.console_eval("v.src='';m.readyState"), "closed");
+    }
+
+    #[test]
+    fn player_worker_delivers_media_after_wasm_initialization() {
+        // The local red/blue test clip is silent. A blob worker waits for a
+        // play intent and uses an imported JS callback to obtain the segment.
+        let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let mut e = load_rendered(
+            &format!(
+                r#"<video width="32" height="32"></video>
+                <script>
+                const video = document.querySelector("video"), media = new MediaSource();
+                const worker = new Worker(URL.createObjectURL(new Blob([`
+                    const bytes = Uint8Array.of(
+                        0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,
+                        2,9,1,3,101,110,118,1,102,0,0,3,2,1,0,
+                        7,5,1,1,103,0,1,10,6,1,4,0,16,0,11
+                    );
+                    let segment;
+                    const module = new WebAssembly.Module(bytes);
+                    const player = new WebAssembly.Instance(module, {{env:{{f:()=>segment.length}}}});
+                    onmessage = event => {{
+                        segment = event.data;
+                        if (player.exports.g() > 0) postMessage(segment);
+                    }};
+                `], {{type:"text/javascript"}})));
+                media.onsourceopen = () => {{
+                    const buffer = media.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                    worker.onmessage = event => buffer.appendBuffer(event.data);
+                    video.play();
+                    worker.postMessage(new Uint8Array({bytes:?}));
+                }};
+                video.src = URL.createObjectURL(media);
+                </script>"#
+            ),
+            "worker-fragment-playback.html",
+            80,
+            80,
+        );
+        for _ in 0..12 {
+            e.tick();
+            e.render();
+        }
+        assert_eq!(
+            e.console_eval("[video.videoWidth,video.buffered.length,video.paused].join()"),
+            "16,1,false",
+            "{:?}",
+            e.console_lines()
+        );
+        e.advance_videos(Instant::now() + std::time::Duration::from_millis(500));
+        e.tick();
+        assert_eq!(e.console_eval("video.currentTime > 0"), "true");
+        assert_eq!(e.console_eval("video.pause(); video.paused"), "true");
+        assert_eq!(e.console_eval("video.play(); video.paused"), "false");
+    }
+
+    #[test]
+    fn media_source_streams_fragments_before_end_of_stream() {
+        // Remuxed red-blue.mp4 using -c copy -movflags empty_moov+default_base_moof+frag_every_frame.
+        let bytes = include_bytes!("../tests/fixtures/red-blue-fragmented.mp4");
+        let fragments: Vec<_> = bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, b)| *b == b"moof")
+            .map(|(i, _)| i - 4)
+            .collect();
+        let mut e = load_rendered(
+            &format!(
+                r#"<body style="margin:0"><video style="display:block" width="32" height="32"></video>
+        <script>
+        var v=document.querySelector('video'), m=new MediaSource(), log=[], b;
+        var data=new Uint8Array({bytes:?}), url=URL.createObjectURL(m);
+        v.src=url;
+        var playback=[];
+        for(const event of ['timeupdate','waiting','playing','ended'])
+            v.addEventListener(event,()=>playback.push(event));
+        m.addEventListener('sourceopen',()=>{{
+            log.push('open');
+            URL.revokeObjectURL(url);
+            b=m.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            b.onerror=()=>log.push('error');
+            b.onupdateend=()=>log.push('end');
+            b.appendBuffer(data.subarray(0,{init}));
+            log.push(b.updating);
+            v.play();
+        }});
+        </script>"#,
+                init = fragments[0]
+            ),
+            "browser_mse_fragments.html",
+            80,
+            80,
+        );
+        let pump = |e: &mut Engine| {
+            for _ in 0..6 {
+                e.tick();
+                e.render();
+            }
+        };
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("log.join()"),
+            "open,true,end",
+            "{:?}",
+            e.console_lines()
+        );
+        assert_eq!(
+            e.console_eval("v.videoWidth + ',' + b.buffered.length"),
+            "16,0"
+        );
+        e.console_eval(&format!(
+            "b.appendBuffer(data.subarray({},{}))",
+            fragments[0], fragments[1]
+        ));
+        pump(&mut e);
+        assert_eq!(
+            e.console_eval("var firstRange = b.buffered; firstRange.end(0)"),
+            "1"
+        );
+        assert!(px_at(&e, 15, 15).0 > 245);
+        let now = Instant::now();
+        e.advance_videos(now + std::time::Duration::from_secs(3));
+        e.tick();
+        assert_eq!(e.console_eval("v.currentTime"), "1");
+        assert_eq!(
+            e.console_eval("playback.slice(-2).join()"),
+            "timeupdate,waiting"
+        );
+        e.console_eval(&format!(
+            "b.appendBuffer(data.slice({}).buffer)",
+            fragments[1]
+        ));
+        pump(&mut e);
+        e.advance_videos(now + std::time::Duration::from_millis(3200));
+        e.render();
+        assert_eq!(
+            e.console_eval("v.buffered.end(0) + ',' + m.readyState"),
+            "2,open"
+        );
+        assert!(px_at(&e, 15, 15).2 > 245);
+        assert_eq!(
+            e.console_eval("firstRange.end(0) === 1 && v.buffered.start === TimeRanges.prototype.start && b.buffered.end(0) === 2"),
+            "true"
+        );
+        assert_eq!(e.console_eval("m.endOfStream(); m.readyState"), "ended");
+        e.advance_videos(now + std::time::Duration::from_secs(6));
+        e.tick();
+        assert_eq!(
+            e.console_eval("[playback.slice(-1),v.ended,v.paused,v.duration].join()"),
+            "ended,true,true,2"
+        );
+        assert_eq!(
+            e.console_eval("v.removeAttribute('src'); m.readyState"),
+            "closed"
+        );
+    }
+
+    #[test]
+    fn video_mp4_capability_and_timed_frames() {
+        // Two 16x16 solid frames (red, blue), one second each, AVC baseline, no audio.
+        let mut src = "data:video/mp4;base64,".to_owned();
+        append_base64(include_bytes!("../tests/fixtures/red-blue.mp4"), &mut src);
+        let mut e = load_rendered(
+            &format!(
+                r#"<body style="margin:0;background:white">
+            <video style="display:block" width="32" height="32" src="{src}"></video>
+            <script>
+            const v = document.querySelector("video");
+            if (v.canPlayType('video/mp4; codecs="avc1.42001E"') === 'maybe' &&
+                v.canPlayType('video/mp4; codecs="avc1.4d401f"') === 'maybe' &&
+                !v.canPlayType('video/mp4; codecs="avc1.42001e,mp4a.40.2"') &&
+                !v.canPlayType('video/mp4; codecs="av01.0.05M.08"') &&
+                !v.canPlayType('video/webm') &&
+                !document.createElement('audio').canPlayType('video/mp4')) v.play();
+            </script>"#
+            ),
+            "browser_mp4_clip.html",
+            80,
+            80,
+        );
+        assert_eq!(
+            e.console_eval("'pictureInPictureEnabled' in document"),
+            "false"
+        );
+        let (r, g, b) = px_at(&e, 15, 15);
+        assert!(r > 245 && g < 10 && b < 10, "{r} {g} {b}");
+        e.console_eval("document.querySelector('video').pause()");
+        e.render();
+        assert!(!e.advance_videos(Instant::now() + std::time::Duration::from_secs(2)));
+        e.console_eval("document.querySelector('video').play()");
+        e.render();
+        assert!(e.advance_videos(Instant::now() + std::time::Duration::from_millis(1100)));
+        e.render();
+        let (r, g, b) = px_at(&e, 15, 15);
+        assert!(b > 245 && g < 10 && r < 10, "{r} {g} {b}");
+        assert_eq!(px_at(&e, 32, 15), (255, 255, 255));
+        e.console_eval("document.querySelector('video').src='data:video/mp4,broken'");
+        e.render();
+        assert!(e.videos.frames().next().is_none());
+    }
+
+    #[test]
+    fn image_alt_text_stays_inside_percentage_sized_avatar() {
+        let e = load_rendered(
+            r#"<style>
+            body{margin:0;background:white;display:flex}
+            div{width:30px;height:30px;flex:none}
+            img{display:block;width:100%;height:100%;color:red}
+            </style><body><div><img alt="LongUnbrokenChannelName"></div><span>Channel</span></body>"#,
+            "browser_image_alt_clip.html",
+            180,
+            60,
+        );
+        let has_red = |x| {
+            (0..30).any(|y| {
+                let (r, g, _) = px_at(&e, x, y);
+                r > g
+            })
+        };
+        assert!((0..30).any(has_red), "fallback should remain visible");
+        assert!(!(30..180).any(has_red), "fallback overlaps the label");
+    }
+
+    #[test]
+    fn image_radius_clips_replaced_pixels_without_overflow_hidden() {
+        let red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let e = load_rendered(
+            &format!(
+                r#"<style>body{{margin:0;background:lime}}img{{display:block;width:36px;height:36px}}</style>
+            <img style="border-radius:50%;object-fit:cover" src="{red}"><img src="{red}">"#
+            ),
+            "browser_round_image.html",
+            80,
+            80,
+        );
+        for (x, y) in [(0, 0), (35, 0), (0, 35), (35, 35)] {
+            assert_eq!(px_at(&e, x, y), (0, 255, 0));
+            assert_eq!(px_at(&e, x, y + 36), (255, 0, 0));
+        }
+        assert_eq!(px_at(&e, 18, 18), (255, 0, 0));
+        let (r, g, b) = px_at(&e, 18, 0);
+        assert!(r > 245 && g > 0 && g < 10 && b == 0);
+    }
+
+    #[test]
+    fn video_paints_poster_at_declared_size_without_decoding_the_source() {
+        let e = load_rendered(
+            r#"<body style="margin:0;background:white"><video style="display:block" width="32" height="18" src="data:video/webm,unplayable" poster="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"></video></body>"#,
+            "browser_video_poster.html",
+            80,
+            80,
+        );
+        assert_eq!(px_at(&e, 31, 17), (255, 0, 0));
+        assert_eq!(px_at(&e, 32, 17), (255, 255, 255));
+        assert_eq!(px_at(&e, 31, 18), (255, 255, 255));
+    }
+
+    #[test]
+    fn video_paints_poster_at_percentage_width_without_decoding_the_source() {
+        let e = load_rendered(
+            r#"<body style="margin:0;background:white"><video style="display:block;width:40%;height:auto" width="60" height="40" src="data:video/webm,unplayable" poster="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"></video></body>"#,
+            "browser_video_poster_percent.html",
+            80,
+            80,
+        );
+        assert_eq!(px_at(&e, 31, 31), (255, 0, 0));
+        assert_eq!(px_at(&e, 32, 31), (255, 255, 255));
+        assert_eq!(px_at(&e, 31, 32), (255, 255, 255));
+    }
+
+    #[test]
+    fn image_set_round_trips_prefixed_and_typed_candidates() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                const s = document.querySelector("div").style;
+                s.backgroundImage = "-webkit-image-set('a,b' type('image/png') 2x, url(B.png))";
+                console.log(s.backgroundImage);
+                s.backgroundImage = s.backgroundImage;
+                s.backgroundImage = 'image-set(url(foo) 1x 2x)';
+                console.log(s.backgroundImage);
+                s.content = "image-set(url(c) calc(96dpi * 2), linear-gradient(red, blue))";
+                console.log(s.content);
+                s.borderImageSource = "image-set('a' -1x)";
+                console.log(s.borderImageSource === '');
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        let expected = r#"image-set(url("a,b") 2x type("image/png"), url("B.png") 1x)"#;
+        assert_eq!(
+            logs,
+            [
+                expected,
+                expected,
+                r#"image-set(url("c") calc(2dppx), linear-gradient(red, blue) 1x)"#,
+                "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn foreground_gradient_blends_over_url_tile_in_css_order() {
+        let red = "url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC)";
+        let shade = "linear-gradient(rgba(0,0,0,0.5),rgba(0,0,0,0.5))";
+        let html = format!(
+            r#"<body style="margin:0"><div style="height:20px;background-image:{shade},{red}"></div>
+            <div style="height:20px;background:{shade},{red} blue"></div>
+            <div style="height:20px;background-image:{red},{shade}"></div></body>"#
+        );
+        let e = load_rendered(&html, "browser_gradient_over_tile.html", 80, 80);
+        for y in [10, 30] {
+            let (r, g, b) = px_at(&e, 10, y);
+            assert!((126..=129).contains(&r) && (g, b) == (0, 0), "{r} {g} {b}");
+        }
+        assert_eq!(px_at(&e, 10, 50), (255, 0, 0));
+    }
+
+    #[test]
+    fn propagated_body_tile_is_visible_over_bgcolor_inside_and_outside_the_body() {
+        // A red 1x1 PNG tiles across the canvas. The body has an opaque black fallback.
+        let e = load_rendered(
+            r#"<body bgcolor="black" background="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"><div style="height:60px"></div></body>"#,
+            "browser_body_background_tile.html",
+            80,
+            80,
+        );
+        assert_eq!(px_at(&e, 1, 1), (255, 0, 0));
+        assert_eq!(px_at(&e, 40, 40), (255, 0, 0));
+    }
+
     /// Count non-background pixels in a node's device rect (bg taken as the top-left page color).
     #[cfg(test)]
     fn painted_pixels_in(e: &Engine, r: layout::Rect) -> usize {
@@ -2226,6 +6398,27 @@ mod tests {
     }
 
     #[test]
+    fn meter_recomputes_dependent_values_as_bounds_change() {
+        let mut e = load_rendered("<meter></meter>", "meter.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const m = document.querySelector('meter');
+            const read = () => [m.min,m.max,m.value,m.low,m.high,m.optimum].join(',');
+            const results = [read()];
+            m.value = 7; m.low = 4; m.high = 2;
+            m.min = 3; results.push(read());
+            m.max = 9; results.push(read());
+            m.optimum = 11; m.min = -1; results.push(read());
+            try { m.max = Infinity; } catch(e) { results.push(e.name, m.max); }
+            results.join('|')
+        "#
+            ),
+            "0,1,0,0,1,0.5|3,3,3,3,3,3|3,9,7,4,4,6|-1,9,7,4,4,9|TypeError|9"
+        );
+    }
+
+    #[test]
     fn progress_and_meter_fill_proportionally() {
         let html = "<html><body>\
             <progress id=p value=0.6 max=1></progress><br>\
@@ -2284,6 +6477,238 @@ mod tests {
     }
 
     #[test]
+    fn minmax_invalid_writes_preserve_prior_typed_values() {
+        let mut e = load_rendered("<div></div>", "minmax-invalid.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const s=document.querySelector('div').style;
+            for (const [key,valid,bad] of [
+                ['transitionDelay','min(1s, 500ms), 2s',['min()', 'max(1s,)', 'min(1s, 0deg)']],
+                ['rotate','max(1deg, 2turn)',['min(,)', 'max(5deg, 0%)']],
+                ['transform','rotate(min(1turn, 30deg))',['rotate(max())','rotate(min(5deg, 0))']],
+                ['marginLeft','max(1%, 2px)',['min(1% + )','max(0s, 1%)']]
+            ]){
+                s[key]=valid;
+                const previous=s[key];
+                if (!previous)return key+' rejected';
+                for(const value of bad){s[key]=value;if(s[key]!==previous)return value;}
+            }
+            return 'ok';
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn sign_and_abs_resolve_with_font_and_container_metrics() {
+        let doc = html::parse(
+            r#"<main style="width:100px;font-size:20px"><div></div></main>
+            <script>
+                const el = document.querySelector('div'), s = el.style;
+                for (const v of ['abs(-4)', 'sign(-2ms)', 'sign(2em - 40px)', 'sign(1cqw)', 'abs(2px)']) {
+                    s.zIndex = v;
+                    console.log(getComputedStyle(el).zIndex);
+                }
+                s.scale = 'calc(2.5 - sign(41px - 2em) / 2)';
+                console.log(getComputedStyle(el).scale);
+                el.parentElement.style.fontSize = '21px';
+                console.log(getComputedStyle(el).scale);
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console, ["4", "-1", "0", "1", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn slotted_requires_one_compound_and_checks_tree_abiding_suffixes() {
+        let mut e = load_rendered("<style></style><div></div>", "slotted.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const sheet=document.styleSheets[0],out=[];
+            for (const sel of ['::slotted','::slotted()', '::slotted(a b)','::slotted(div > span)','::slotted(.a, .b)','::slotted(*)::selection']){
+                for(const f of [()=>document.querySelector(sel),()=>sheet.insertRule(sel+'{}')]){
+                    try {f();return 'accepted '+sel;} catch(e){if(e.name!=='SyntaxError')return e.name;}
+                }
+            }
+            for(const sel of ['slot::slotted([name]:hover)::before','::slotted(*):where(:hover)']){
+                sheet.insertRule(sel+'{}',0);
+                out.push(sheet.cssRules[0].selectorText, CSS.supports('selector('+sel+')'));
+            }
+            return out.join('|')
+        })()"#),"slot::slotted([name]:hover)::before|true|::slotted(*):where(:hover)|false");
+    }
+
+    #[test]
+    fn view_transition_selectors_share_argument_validation() {
+        let doc = html::parse(
+            r#"<style>::view-transition.a{} ::view-transition-new(*.card){}</style>
+            <script>
+                const sheet = document.querySelector('style').sheet;
+                console.log(sheet.cssRules.length, sheet.cssRules[0].selectorText);
+                for (const sel of ['::view-transition.a', '::view-transition-old(initial)',
+                                   '::view-transition-group(*. a)', ':not(::view-transition)']) {
+                    try { document.querySelector(sel); } catch(e) { console.log(e.name); }
+                    try { sheet.insertRule(sel + '{}'); } catch(e) { console.log(e.name); }
+                    console.log(CSS.supports('selector(' + sel + ')'));
+                }
+                for (const arg of ['*.card', '\\*.card', 'hero.card.header']) {
+                    const sel = ':root::view-transition-new(' + arg + '):only-child';
+                    sheet.insertRule(sel + '{}', 0);
+                    console.log(document.querySelector(sel) === null, sheet.cssRules[0].selectorText);
+                }
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console[0], "1 ::view-transition-new(*.card)");
+        assert_eq!(
+            console[1..13],
+            ["SyntaxError", "SyntaxError", "false"].repeat(4)
+        );
+        assert_eq!(
+            console[13..],
+            [
+                "true :root::view-transition-new(*.card):only-child",
+                r"true :root::view-transition-new(\*.card):only-child",
+                "true :root::view-transition-new(hero.card.header):only-child"
+            ]
+        );
+    }
+
+    #[test]
+    fn unicode_bidi_defaults_track_direction_and_author_overrides() {
+        let mut e = load_rendered(
+            r#"<div><a id="link"><span id="child"></span></a></div>
+          <bdo dir="rtl"></bdo><input type="tel" dir="auto"><pre dir="AUTO"></pre>"#,
+            "unicode-bidi.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const style = el => getComputedStyle(el).unicodeBidi;
+            const linkEl = document.getElementById("link");
+            const values = [style(linkEl), style(linkEl.parentNode)];
+            linkEl.dir = "LtR";
+            values.push(style(linkEl), style(linkEl.firstChild));
+            linkEl.removeAttribute("dir");
+            values.push(style(linkEl));
+            linkEl.setAttribute("dir", "rtl");
+            linkEl.style.unicodeBidi = "embed";
+            values.push(style(linkEl),style(document.querySelector("bdo")),
+                style(document.querySelector("input")),style(document.querySelector("pre")));
+            values.join('|')
+        "#
+            ),
+            "normal|isolate|isolate|normal|normal|embed|isolate-override|plaintext|plaintext"
+        );
+    }
+
+    #[test]
+    fn attribute_selectors_keep_comments_and_case_flags_at_token_boundaries() {
+        let doc = html::parse(
+            r#"<!doctype html><style></style><div foo="BAR" data-comment="/*ok*/"></div>
+            <script>
+              const div = document.querySelector("div"), style = document.querySelector("style");
+              for (const [selector, expected] of [
+                ["[foo='BAR'] /* exact */", true], ["[foo=bar/**/i]", true],
+                ["[foo='bar'I]", true], ["[foo='bar' \\69]", true],
+                ["[foo='bar'/**/s]", false], ["[foo='BAR' S]", true],
+                ["[data-comment='/*ok*/']", true]
+              ]) {
+                style.textContent = selector + " { visibility: hidden }";
+                if ((document.querySelector(selector) === div) !== expected ||
+                    (getComputedStyle(div).visibility === "hidden") !== expected)
+                  throw Error(selector);
+              }
+              for (const selector of ["[foo/**/i]", "[foo='bar'i i]", "[foo='BAR' j]"]) {
+                style.textContent = selector + " { visibility: hidden }";
+                if (style.sheet.cssRules.length) throw Error(selector);
+                try { document.querySelector(selector); throw Error(selector); }
+                catch (e) { if (e.name !== "SyntaxError") throw e; }
+              }
+              console.log("ok");
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(console, ["ok"]);
+    }
+
+    #[test]
+    fn parent_node_queries_distinguish_missing_and_invalid_selectors() {
+        let doc = html::parse(
+            r#"<body><script>
+            const element = document.createElement("section");
+            const fragment = document.createDocumentFragment();
+            for (const root of [document, element, fragment]) {
+                const parent = root === document ? document.body : root;
+                const undef = parent.appendChild(document.createElement("undefined"));
+                const nul = parent.appendChild(document.createElement("null"));
+                for (const method of ["querySelector", "querySelectorAll"]) {
+                    const query = (...args) => root[method](...args);
+                    try { query(); throw Error("accepted missing selector"); }
+                    catch (e) { if (!(e instanceof TypeError)) throw e; }
+                    for (const selector of ["", "div,", "[", ".5cm", "*,:bogus", ":not(ns|div)"]) {
+                        try { query(selector); throw Error("accepted " + selector); }
+                        catch (e) {
+                            if (!(e instanceof DOMException) || e.name !== "SyntaxError") throw e;
+                        }
+                    }
+                    for (const [input, expected] of [[undefined, undef], [null, nul]]) {
+                        const result = query(input);
+                        if ((method === "querySelector" ? result : result[0]) !== expected)
+                            throw Error("incorrect conversion");
+                    }
+                    const sentinel = {};
+                    try { query({toString() { throw sentinel; }}); throw Error("accepted object"); }
+                    catch (e) { if (e !== sentinel) throw e; }
+                    console.log(root.nodeType + ":" + method);
+                }
+            }
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(
+            console,
+            [
+                "9:querySelector",
+                "9:querySelectorAll",
+                "1:querySelector",
+                "1:querySelectorAll",
+                "11:querySelector",
+                "11:querySelectorAll"
+            ]
+        );
+    }
+
+    #[test]
+    fn svg_rect_hits_respect_stroke_edges_and_transform() {
+        let mut e = load_rendered(
+            r#"<body><svg id="view" width="220" height="160">
+        <rect id="box" x="40" y="40" width="100" height="50" fill="none" stroke="red" stroke-width="20" transform="translate(20 0)"/>
+        </svg></body>"#,
+            "svg-rect-hit.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const bounds=document.querySelector('svg').getBoundingClientRect();
+            const hit=(x,y)=>document.elementFromPoint(x+bounds.left,y+bounds.top).id;
+            const results=[hit(49,30),hit(50,30),hit(70,50),hit(100,60)];
+            const rect=document.querySelector('rect');
+            rect.setAttribute('fill','green');results.push(hit(100,60));
+            rect.style.pointerEvents='none';results.push(hit(100,60));
+            return results.join(',');
+        })()"#
+            ),
+            "view,box,box,view,box,view"
+        );
+    }
+
+    #[test]
     fn point_queries_follow_clipping_before_and_after_script_layout() {
         let html = r#"<body style="margin:0">
         <div id="under" style="height:120px"></div>
@@ -2305,9 +6730,294 @@ mod tests {
     }
 
     #[test]
+    fn absolute_controls_paint_through_offscreen_wrappers() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}header,main{height:100vh}
+            header{background:gray}aside{position:absolute;left:20px;bottom:20px;width:80px;height:40px;background:lime}</style>
+            <header></header><main><div><div><aside></aside></div></div></main>"#,
+            "browser-absolute-offscreen.html",
+            320,
+            240,
+        );
+        assert_eq!(px_at(&e, 40, 200), (0, 255, 0));
+        e.scroll_by(100.);
+        e.render();
+        assert_eq!(px_at(&e, 40, 100), (0, 255, 0));
+        assert_ne!(px_at(&e, 40, 200), (0, 255, 0));
+    }
+
+    #[test]
+    fn fixed_background_paints_through_offscreen_wrappers() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>body{margin:0}header,main{height:100vh}
+            header{background:gray}aside{position:fixed;inset:0;overflow:hidden}
+            section{position:absolute;inset:0;background:lime}</style>
+            <header></header><main><div><div><aside><section></section></aside></div></div></main>"#,
+            "fixed-background-offscreen.html",
+            320,
+            240,
+        );
+        assert_eq!(px_at(&e, 120, 130), (0, 255, 0));
+        e.console_eval("window.scrollTo(0,100)");
+        e.render();
+        assert_eq!(px_at(&e, 120, 130), (0, 255, 0));
+    }
+
+    #[test]
+    fn percentage_translations_move_paint_rects_and_click_targets_together() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0">
+            <div id="panel" style="position:fixed;left:50%;top:50%;width:100px;height:60px;
+                 padding:10px;background:red;transform:translate(-50%,-50%)">
+              <div id="target" style="width:20px;height:20px;background:blue;
+                   transform:translateX(50%) translateY(5px)"></div>
+            </div>
+            <script>document.addEventListener('click',e=>document.body.dataset.hit=e.target.id)</script>"#,
+            "browser_percent_translate.html",
+            400,
+            300,
+        );
+        // A 120 x 80 border box centers at (200, 150). The child uses its own width.
+        assert_eq!(px_at(&e, 142, 112), (255, 0, 0));
+        assert_eq!(px_at(&e, 165, 130), (0, 0, 255));
+        assert_ne!(px_at(&e, 285, 185), (255, 0, 0));
+        assert_eq!(
+            e.console_eval("var r=panel.getBoundingClientRect(); [r.x,r.y,document.elementFromPoint(165,130).id].join()"),
+            "140,110,target"
+        );
+        e.render();
+        assert!(e.dispatch_click(165., 130.));
+        assert_eq!(e.body_attr("data-hit").as_deref(), Some("target"));
+    }
+
+    #[test]
+    fn absolute_content_after_fixed_backdrop_paints_in_tree_order() {
+        for (name, wrapper, visible) in [
+            ("flex", "display:flex", true),
+            ("nested", "display:block", true),
+            ("context", "position:relative;z-index:-1", false),
+        ] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body {{margin:0}}
+                main {{position:relative}}
+                aside {{position:fixed;inset:0;background:red}}
+                section {{{wrapper}}}
+                a {{position:absolute;top:10px;left:10px;width:100px;height:70px;background:lime}}
+            </style><main><aside></aside><section><div><a id="feed" href="/feed"></a></div></section></main>
+            <script>void 0</script>"#
+            );
+            let mut e = load_rendered(&html, &format!("absolute_backdrop_{name}.html"), 150, 110);
+            assert_eq!(px_at(&e, 30, 40) == (0, 255, 0), visible, "{name}");
+            assert_eq!(e.link_at(30., 40.).is_some(), visible, "{name}");
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(30,40)?.id === 'feed'"),
+                visible.to_string(),
+                "{name}"
+            );
+            assert_eq!(px_at(&e, 120, 90), (255, 0, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn absolute_controls_escape_only_intervening_overflow_clips() {
+        for (name, wrapper, level, visible) in [
+            ("static", "", "auto", true),
+            ("zero", "", "0", true),
+            ("positioned", "position:relative", "auto", false),
+            ("transformed", "transform:translateX(1px)", "auto", false),
+        ] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body {{margin:0;background:white}}
+                main {{position:relative;height:60px;overflow:hidden}}
+                section {{height:0;overflow:auto;{wrapper}}}
+                a {{position:absolute;top:20px;left:0;width:80px;height:80px;background:lime;z-index:{level}}}
+            </style><main><section><div><a id="action" href="https://example.org/action"></a></div></section></main>
+            <script>void 0</script>"#
+            );
+            let mut e = load_rendered(&html, &format!("overflow_escape_{name}.html"), 150, 120);
+            assert_eq!(px_at(&e, 20, 40) == (0, 255, 0), visible, "{name}");
+            assert_eq!(e.link_at(20., 40.).is_some(), visible, "{name}");
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(20,40)?.id === 'action'"),
+                visible.to_string(),
+                "{name}"
+            );
+            assert_ne!(px_at(&e, 20, 80), (0, 255, 0), "{name}");
+            assert_eq!(e.link_at(20., 80.), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn dropdown_block_static_position_covers_later_controls() {
+        let html = r#"<style>
+          body { margin:0 }
+          main { width:240px; position:relative }
+          button { display:inline-block; width:100%; height:40px }
+          #panel { position:absolute; top:100%; width:100%; z-index:50; background:lime }
+          #panel a { display:block; height:120px; overflow:auto }
+          #other { position:relative; background:red; height:120px }
+        </style><main><button>All makes</button><div id="panel"><a href="https://example.org/make"></a></div></main>
+        <div id="other"></div>"#;
+        let e = load_rendered(html, "browser_dropdown_block.html", 320, 200);
+        for x in [8, 120, 234] {
+            assert_eq!(px_at(&e, x, 85), (0, 255, 0));
+            assert_eq!(
+                e.link_at(x as f32, 85.),
+                Some("https://example.org/make".into())
+            );
+        }
+        assert_eq!(px_at(&e, 248, 85), (255, 0, 0));
+    }
+
+    #[test]
+    fn absolute_controls_stack_across_auto_wrappers_and_respect_clips() {
+        for (name, wrapper, expected) in [
+            ("auto", "", "control"),
+            ("local", "z-index:0", "cover"),
+            ("clip", "overflow:hidden", "cover"),
+        ] {
+            let html = format!(
+                r#"<style>
+              body {{margin:0}}
+              section {{position:fixed;inset:0}}
+              a {{position:absolute;top:30px;left:0;width:100px;height:40px}}
+              #cover {{z-index:1;background:red}}
+              #control {{z-index:2;background:lime}}
+              main {{position:absolute;inset:0;height:20px;{wrapper}}}
+              div {{overflow:hidden;height:10px}}
+            </style><section><a id="cover" href="https://example.org/cover"></a>
+            <main><div><a id="control" href="https://example.org/control"></a></div></main></section>"#
+            );
+            let e = load_rendered(&html, &format!("absolute_controls_{name}.html"), 180, 100);
+            assert_eq!(
+                px_at(&e, 20, 45),
+                if expected == "control" {
+                    (0, 255, 0)
+                } else {
+                    (255, 0, 0)
+                },
+                "{name}"
+            );
+            assert_eq!(
+                e.link_at(20., 45.),
+                Some(format!("https://example.org/{expected}")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_flex_row_stacks_nested_panels_in_tree_order() {
+        for (name, wrapper, visible) in [
+            ("auto", "", true),
+            ("context", "z-index:0", false),
+            ("clip", "overflow:hidden", false),
+        ] {
+            let html = format!(
+                r#"<style>
+                body {{margin:0}}
+                main {{display:flex;position:relative;overflow:hidden;width:160px;height:80px}}
+                section {{position:relative;z-index:1;background:red;width:160px}}
+                aside {{position:relative;width:0;{wrapper}}}
+                a {{position:absolute;right:0;top:0;width:60px;height:100px;background:lime;z-index:1}}
+                </style><main><section></section><div><aside><a id="panel" href="/panel"></a></aside></div></main>
+                <script>void 0</script>"#
+            );
+            let mut e = load_rendered(&html, &format!("clipped_panel_{name}.html"), 180, 120);
+            assert_eq!(px_at(&e, 130, 30) == (0, 255, 0), visible, "{name}");
+            assert_eq!(e.link_at(130., 30.).is_some(), visible, "{name}");
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(130,30)?.id === 'panel'"),
+                visible.to_string(),
+                "{name}"
+            );
+            assert_ne!(px_at(&e, 130, 90), (0, 255, 0), "{name}");
+            assert_eq!(e.link_at(130., 90.), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn static_flex_and_grid_items_honor_stack_levels() {
+        for (display, context, level, visible) in [
+            ("flex", "", "3", true),
+            ("grid", "", "3", true),
+            ("flex", "z-index:0", "3", true),
+            ("grid", "z-index:0", "3", true),
+            ("block", "", "3", false),
+            ("flex", "", "auto", false),
+            ("flex", "", "-1", false),
+            ("flex", "overflow:hidden", "3", true),
+        ] {
+            let html = format!(
+                r#"<!doctype html><style>
+                body {{margin:0;background:white}}
+                main {{display:{display};position:relative;{context};width:120px;height:40px}}
+                div {{position:absolute;top:0;left:0;width:120px;height:80px;background:red;z-index:1}}
+                a {{display:block;width:100px;height:60px;background:lime;z-index:{level}}}
+            </style><main><div></div><a id="action" href="https://example.org/action"></a></main>
+            <script>void 0</script>"#
+            );
+            let mut e = load_rendered(
+                &html,
+                &format!("item_stack_{display}_{level}.html"),
+                150,
+                120,
+            );
+            assert_eq!(
+                px_at(&e, 20, 30) == (0, 255, 0),
+                visible,
+                "{display} {context} {level}"
+            );
+            if context == "overflow:hidden" {
+                assert_eq!(e.link_at(20., 50.), None);
+                assert_ne!(px_at(&e, 20, 50), (0, 255, 0));
+            }
+            assert_eq!(
+                e.link_at(20., 30.).is_some(),
+                visible,
+                "{display} {context} {level}"
+            );
+            assert_eq!(
+                e.console_eval("document.elementFromPoint(20,30)?.id === 'action'"),
+                visible.to_string(),
+                "{display} {context} {level}"
+            );
+        }
+    }
+
+    #[test]
+    fn sticky_navigation_competes_with_fixed_links_in_the_same_context() {
+        for (name, wrapper, level, target) in [
+            ("above", "", 50, "features"),
+            ("below", "", 30, "skip"),
+            ("nested", "position:relative;z-index:1", 50, "skip"),
+        ] {
+            let html = format!(
+                r#"<style>
+              body {{ margin:0 }}
+              a {{ display:block;width:200px;height:56px }}
+              #skip {{ position:fixed;top:56px;transform:translateY(-100%);opacity:0;z-index:40 }}
+              header {{ position:sticky;top:0;z-index:{level} }}
+              main {{ {wrapper} }}
+            </style><a id="skip" href="https://example.org/skip">Skip</a>
+            <main><header><a href="https://example.org/features">Features</a></header></main>"#
+            );
+            let e = load_rendered(&html, &format!("sticky_links_{name}.html"), 320, 200);
+            assert_eq!(
+                e.link_at(30., 20.),
+                Some(format!("https://example.org/{target}")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_fixed_dialog_stacks_in_nearest_context() {
         for (name, wrapper, level, expected) in [
             ("auto", "", 3, "dialog"),
+            ("clip", "overflow:hidden;height:40px", 3, "dialog"),
             ("lower", "", 1, "backdrop"),
             ("equal", "", 2, "backdrop"),
             ("local", "z-index:0", 3, "backdrop"),
@@ -2333,10 +7043,138 @@ mod tests {
     }
 
     #[test]
+    fn css_rotation_turns_the_pixels_of_inline_svg_indicators() {
+        for (angle, upper, lower) in [(90, true, false), (-90, false, true)] {
+            let html = format!(
+                r#"<style>body{{margin:0}} svg{{display:block;transform:rotate({angle}deg)}}</style>
+                <svg width="32" height="32" viewBox="0 0 32 32"><path fill="red" d="M4 4 L28 16 L4 28 Z"/></svg>"#
+            );
+            let e = load_rendered(&html, &format!("browser_svg_rotate_{angle}.html"), 100, 100);
+            assert_eq!(px_at(&e, 9, 8) == (255, 0, 0), upper);
+            assert_eq!(px_at(&e, 9, 23) == (255, 0, 0), lower);
+            assert_eq!(px_at(&e, 16, 16), (255, 0, 0));
+        }
+    }
+
+    #[test]
+    fn svg_percentage_viewports_fit_block_and_flex_icons() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            span {display:inline-block;width:18px;height:18px;padding:7px}
+            #flex {display:inline-flex;align-items:center;width:20px;height:20px}
+            svg {display:block;width:100%;height:100%}
+            </style><span><svg id="first" viewBox="0 -960 960 960"></svg></span>
+            <span id="flex"><svg id="second" viewBox="0 -960 960 960"></svg></span>"#,
+            "browser_svg_percent_viewports.html",
+            640,
+            400,
+        );
+        assert_eq!(e.console_eval("[first,second].map(n=>{let r=n.getBoundingClientRect();return [r.width,r.height].join()}).join('|')"),"18,18|20,20");
+    }
+
+    #[test]
+    fn wide_inline_svg_keeps_its_aspect_ratio_at_the_raster_limit() {
+        let e = load_rendered(
+            r#"<body style="margin:0;background:black"><svg width="5208" height="256" viewBox="0 0 5208 256" style="display:block"><rect width="5208" height="256" fill="white"/></svg>"#,
+            "wide-inline-svg.html",
+            320,
+            320,
+        );
+        for y in [4, 128, 250] {
+            assert_eq!(px_at(&e, 100, y), (255, 255, 255));
+        }
+    }
+
+    #[test]
+    fn inline_svg_defaults_and_percentage_dimensions() {
+        let mut e = load_rendered(
+            r#"<!doctype html><div style="width:400px;height:300px">
+                <svg></svg>
+                <svg style="width:100px"></svg>
+                <svg height="80"></svg>
+                <div><svg height="160" viewBox="0 0 100 200" style="height:50%"></svg></div>
+                <svg width="25%" viewBox="0 0 100 200"></svg>
+                <svg height="50%" viewBox="0 0 100 200"></svg>
+                <svg width="25%" height="50%" style="width:120px" viewBox="0 0 100 200"></svg>
+            </div>"#,
+            "browser_inline_svg_sizing.html",
+            800,
+            600,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('svg'), s => {
+                    const r = s.getBoundingClientRect();
+                    return r.width + 'x' + r.height;
+                }).join(',')"#
+            ),
+            "300x150,100x150,300x80,80x160,100x200,75x150,120x150"
+        );
+    }
+
+    #[test]
+    fn svg_anchor_keeps_animated_href_live_when_namespace_priority_changes() {
+        let doc = html::parse(
+            r#"<script>
+            const a=document.createElementNS("http://www.w3.org/2000/svg","a");
+            const ns="http://www.w3.org/1999/xlink", href=a.href;
+            href.baseVal="https://example.org/a";
+            a.hash="x";
+            console.log(href===a.href,href.animVal,a.getAttribute("href"));
+            a.setAttributeNS(ns,"other:href","https://example.org/b");
+            a.pathname="/c";
+            console.log(href.baseVal,a.getAttributeNS(ns,"href"));
+            a.removeAttribute("href");
+            a.search="k=v";
+            console.log(a.pathname,href.baseVal,a.getAttributeNS(ns,"href"),a.hasAttribute("href"));
+            href.baseVal="https://example.org/d";
+            console.log(a.pathname,a.getAttributeNS(ns,"href"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true https://example.org/a#x https://example.org/a#x",
+                "https://example.org/c#x https://example.org/b",
+                "/b https://example.org/b?k=v https://example.org/b?k=v false",
+                "/d https://example.org/d"
+            ]
+        );
+    }
+
+    #[test]
+    fn animated_svg_numbers_use_live_attribute_defaults() {
+        let doc = html::parse(
+            r#"<script>
+        const svg=tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
+        const f=svg('feFuncA'), slope=f.slope;
+        console.log(slope instanceof SVGAnimatedNumber,slope.baseVal,slope.animVal);
+        for(const value of ['5','5px',null]){
+            if(value===null)f.removeAttribute('slope');else f.setAttribute('slope',value);
+            console.log(slope.baseVal,slope.animVal,f.getAttribute('slope'));
+        }
+        const d=svg('feDropShadow');
+        d.setAttribute('stdDeviation','3, 4');
+        console.log(d.stdDeviationX.baseVal,d.stdDeviationY.animVal);
+        d.stdDeviationY.baseVal=6;
+        console.log(d.stdDeviationX.animVal,d.stdDeviationY.baseVal);
+        d.setAttribute('stdDeviation','3 bad');
+        console.log(d.stdDeviationX.baseVal,d.stdDeviationY.animVal);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["true 1 1", "5 5 5", "1 1 5px", "1 1 null", "3 4", "3 6", "2 2"]
+        );
+    }
+
+    #[test]
     fn synchronous_svg_geometry_tracks_live_dimensions() {
         let mut e = load_rendered(
             r#"<html><body>
-            <svg id="mark" width="93" height="20" viewBox="0 0 93 20"></svg>
+            <div style="width:360px"><svg id="mark" width="93" height="20" viewBox="0 0 93 20"></svg></div>
             <script>var mark = document.getElementById("mark");</script>
         </body></html>"#,
             "browser_svg_geometry.html",
@@ -2362,10 +7200,26 @@ mod tests {
             [initial,changed,fromViewBox,size()].join(',')
         "#
             ),
-            "93x20,120x20,60x30,40x20"
+            "93x20,120x20,360x180,40x20"
         );
         e.render();
         assert_eq!(e.console_eval("size()"), "40x20");
+    }
+
+    #[test]
+    fn positioned_checkbox_preserves_inline_flex_label_and_text() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0;display:flex}section{position:relative}
+            input{position:absolute;display:inline-flex}
+            label{display:inline-flex;min-height:32px;padding:0 11px;align-items:center}
+            i{display:block;width:20px;height:20px}
+            </style><body><section><input type="checkbox" id="toggle"><label for="toggle" id="languages"><i id="icon"></i><span>Languages</span></label></section></body>"#,
+            "browser_checkbox_label.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("[languages.getBoundingClientRect().height,icon.getBoundingClientRect().width,languages.lastChild.getBoundingClientRect().width>0].join()"), "32,20,true");
     }
 
     #[test]
@@ -2385,6 +7239,114 @@ mod tests {
         assert_eq!(
             e.console_eval("clicked + ':' + document.getElementById('toggle').checked"),
             "toggle:true"
+        );
+    }
+
+    #[test]
+    fn tag_name_queries_adjust_parser_svg_names_but_preserve_explicit_names() {
+        let doc = html::parse(
+            r#"<div><svg><LINEARGRADIENT/><lineargradient/><foreignObject><DIV></DIV></foreignObject></svg></div>
+        <script>
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.querySelector("svg");
+        const names = document.getElementsByTagName("linearGradient");
+        console.log(names.length, svg.getElementsByTagName("lineargradient").length,
+                    document.getElementsByTagNameNS(ns, "linearGradient").length);
+        console.log(names[0].localName, names[1].tagName, names[0].nodeName);
+        console.log(document.getElementsByTagName("DiV").length, svg.getElementsByTagName("foreignObject").length);
+        svg.appendChild(document.createElementNS(ns, "lineargradient"));
+        console.log(names.length, document.getElementsByTagNameNS(ns, "lineargradient").length);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "2 0 2",
+                "linearGradient linearGradient linearGradient",
+                "2 1",
+                "2 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn mathml_scriptlevel_computes_from_parent_depth() {
+        let doc = html::parse(
+            r#"<math><mrow><mi>x</mi></mrow></math>
+            <script>
+            const math=document.querySelector('math'), row=math.firstElementChild;
+            const style=getComputedStyle(row.firstElementChild);
+            const depth=()=>style.getPropertyValue('math-depth');
+            console.log(depth(),style.getPropertyValue('math-style'));
+            math.setAttribute('scriptlevel','2');
+            row.setAttribute('scriptlevel','+3');
+            console.log(depth());
+            row.setAttribute('scriptlevel','-4');
+            console.log(depth());
+            row.setAttribute('scriptlevel','1');
+            console.log(depth());
+            row.setAttribute('scriptlevel','2.0');
+            console.log(depth());
+            math.removeAttribute('scriptlevel');
+            math.setAttribute('displaystyle','true');
+            console.log(depth(),style.getPropertyValue('math-style'));
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["0 compact", "5", "-2", "1", "2", "0 normal"]);
+    }
+
+    #[test]
+    fn mathml_presentation_hints_follow_live_attribute_changes() {
+        let doc = html::parse(
+            r#"<math dir="rtl" mathcolor="green" mathsize="30Px">
+            <mrow><mi style="direction:ltr">x</mi></mrow></math>
+            <script>
+            const math=document.querySelector('math'),row=math.firstElementChild;
+            const style=getComputedStyle(row);
+            console.log(row.tagName,style.direction,style.color,style.fontSize,getComputedStyle(row.firstElementChild).direction);
+            math.setAttribute("dir","ltr");
+            console.log(style.direction);
+            math.setAttribute("dir","RtL");
+            row.setAttribute("dir","auto");
+            console.log(style.direction);
+            math.removeAttribute("dir");
+            console.log(style.direction);
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["mrow rtl rgb(0, 128, 0) 30px ltr", "ltr", "rtl", "ltr"]
+        );
+    }
+
+    #[test]
+    fn animated_svg_lengths_restore_initial_units_without_rewriting_attributes() {
+        let doc = html::parse(
+            r#"<script>
+            const svg=tag=>document.createElementNS("http://www.w3.org/2000/svg",tag);
+            const circle=svg("circle"), cx=circle.cx;
+            circle.setAttribute("cx","8px");
+            console.log(cx.baseVal.value,cx.animVal.valueAsString);
+            circle.setAttribute("cx","8%\u00a0");
+            console.log(cx.baseVal.value);
+            circle.setAttribute("cx","foobar");
+            console.log(cx.baseVal.value,cx.animVal.valueAsString,circle.getAttribute("cx"));
+            const blur=svg("feGaussianBlur"),width=blur.width;
+            blur.setAttribute("width","42");
+            console.log(width.baseVal.valueAsString);
+            blur.setAttribute("width","4oops");
+            console.log(width.baseVal.valueAsString,width.animVal.unitType,width.baseVal.valueInSpecifiedUnits);
+            blur.removeAttribute("width");
+            console.log(width.animVal.valueAsString,blur.x.baseVal.valueAsString);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["8 8px", "0", "0 0 foobar", "42", "100% 2 100", "100% 0%"]
         );
     }
 
@@ -2631,6 +7593,90 @@ mod tests {
     }
 
     #[test]
+    fn realtime_audio_factories_build_a_context_bound_graph() {
+        let mut e = load_rendered(
+            r#"<script>
+            const ac = new AudioContext();
+            const filter = ac.createBiquadFilter();
+            const gain = ac.createGain();
+            const results = [filter instanceof BiquadFilterNode, filter.frequency instanceof AudioParam,
+                filter.Q.value, filter.frequency.value, filter.context === ac,
+                filter.connect(gain).connect(ac.destination) === ac.destination];
+            filter.frequency.setValueAtTime(800, ac.currentTime).setValueAtTime(1200, ac.currentTime + 60);
+            results.push(filter.frequency.value, ac.createChannelMerger(2).numberOfInputs,
+                ac.createChannelSplitter().numberOfOutputs);
+            try { ac.createChannelMerger(0); } catch (err) { results.push(err.name); }
+            try { gain.connect(new AudioContext().destination); } catch (err) { results.push(err.name); }
+            try { gain.gain.setValueAtTime(1, -1); } catch (err) { results.push(err.name); }
+            </script>"#,
+            "audio-graph.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            "true|true|1|350|true|true|800|2|6|IndexSizeError|InvalidAccessError|RangeError"
+        );
+    }
+
+    #[test]
+    fn xhr_arraybuffer_preserves_binary_data_and_can_instantiate_wasm() {
+        let mut e = load_rendered(
+            r#"<script>
+            const results = [];
+            const x = new XMLHttpRequest();
+            x.open('GET', 'data:application/octet-stream;base64,AP+AQQ==', false);
+            x.responseType = 'arraybuffer';
+            x.send();
+            results.push(x.response instanceof ArrayBuffer, x.response === x.response,
+                new Uint8Array(x.response).join());
+            const y = new XMLHttpRequest();
+            y.open('GET', 'data:application/wasm;base64,AGFzbQEAAAA=');
+            y.responseType = 'arraybuffer';
+            y.onload = () => results.push(new WebAssembly.Module(y.response) instanceof WebAssembly.Module);
+            y.send();
+            </script>"#,
+            "xhr-arraybuffer.html",
+            320,
+            200,
+        );
+        e.tick();
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            "true|true|0,255,128,65|true"
+        );
+    }
+
+    #[test]
+    fn xhr_blob_uses_effective_mime_type_without_changing_headers() {
+        let mut e = load_rendered(
+            r#"<script>
+            const results = [];
+            for (const override of [null, 'Text/Plain; CHARSET=GBK', 'invalid']) {
+                const x = new XMLHttpRequest();
+                x.open('GET', 'data:image/png;base64,AP+AQQ==', false);
+                x.responseType='blob';
+                if (override) x.overrideMimeType(override);
+                x.send();
+                results.push([x.response instanceof Blob,x.response.size,x.response.type,x.getResponseHeader('Content-Type')].join(':'));
+                try { x.overrideMimeType('text/html'); } catch(e) {results.push(e.name);}
+            }
+            </script>"#,
+            "xhr-blob.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            concat!(
+                "true:4:image/png:image/png|InvalidStateError|",
+                "true:4:text/plain;charset=GBK:image/png|InvalidStateError|",
+                "true:4:application/octet-stream:image/png|InvalidStateError"
+            )
+        );
+    }
+
+    #[test]
     fn fetch_preserves_binary_data_and_host_response_bytes() {
         let file = std::env::temp_dir().join(format!("browser-fetch-{}.bin", std::process::id()));
         std::fs::write(&file, [0, 255, 128, 65]).unwrap();
@@ -2661,6 +7707,156 @@ mod tests {
     }
 
     #[test]
+    fn worker_fetch_and_xhr_preserve_http_response_bodies() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let segment = [0, 255, 128, 65].repeat(65536);
+            for mut socket in listener.incoming().take(5).map(Result::unwrap) {
+                let mut lines = BufReader::new(&socket).lines().map_while(Result::ok);
+                let request = lines.next().unwrap();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let (mime, body): (_, &[u8]) = match request.split_whitespace().nth(1).unwrap() {
+                    "/" => ("text/html", br#"<script>
+                        var results = {}, worker = new Worker('/worker.js');
+                        worker.onmessage = e => results.worker = e.data;
+                        for (const type of ['text', 'blob']) {
+                            const x = new XMLHttpRequest();
+                            x.open('GET', '/' + type);
+                            x.responseType = type;
+                            x.onload = async () => results[type] = type === 'text' ? x.responseText :
+                                new Uint8Array(await x.response.arrayBuffer()).join(',');
+                            x.send();
+                        }
+                    </script>"#),
+                    "/worker.js" => ("text/javascript", br#"
+                        fetch('/bytes').then(r => r.arrayBuffer()).then(buffer => {
+                            const bytes = new Uint8Array(buffer);
+                            postMessage([bytes.length, ...bytes.slice(-4)].join(','));
+                        });"#),
+                    "/bytes" => ("application/octet-stream", &segment),
+                    "/blob" => ("application/octet-stream", &segment[..4]),
+                    "/text" => ("text/plain; charset=utf-8", "café".as_bytes()),
+                    _ => panic!("{request}"),
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                socket.write_all(body).unwrap();
+            }
+        });
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&format!("http://{addr}/")), 0);
+        assert_eq!(
+            e.console_eval("[results.worker,results.text,results.blob].join('|')"),
+            "262144,0,255,128,65|café|0,255,128,65"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn plain_text_navigation_preserves_literal_content() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).unwrap();
+            let body = "\u{feff}\r\n  a &amp; </pre><script>document.title='ran'</script>\rb";
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: Text/Plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        });
+        let mut engine = Engine::new();
+        assert_eq!(engine.load_url(&format!("http://{addr}/file.png")), 0);
+        server.join().unwrap();
+        assert_eq!(
+            engine.console_eval("document.querySelector('pre').textContent"),
+            "\n  a &amp; </pre><script>document.title='ran'</script>\nb"
+        );
+        assert_eq!(
+            engine.console_eval("document.querySelectorAll('script').length"),
+            "0"
+        );
+    }
+
+    #[test]
+    fn frame_origin_header_is_not_forwarded_on_redirect() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for redirect in [true, false] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let lines = BufReader::new(&stream)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|s| !s.is_empty())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    lines
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case("Referer: https://example.org/")),
+                    redirect
+                );
+                let status = if redirect {
+                    "302 Found\r\nLocation: /final"
+                } else {
+                    "200 OK"
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let response = build_request_fetcher()(
+            "GET",
+            &format!("http://{addr}/start"),
+            b"",
+            r#"{"Referer":"https://example.org/"}"#,
+        )
+        .unwrap();
+        let js::FetchResponse::Http { url, .. } = response else {
+            panic!("expected an HTTP response")
+        };
+        assert_eq!(url, format!("http://{addr}/final"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn xhr_rejects_invalid_headers_before_mutating_the_request() {
+        let mut e = load_rendered(
+            r#"<script>
+            const errors = [];
+            const request = window.__request;
+            let sent;
+            window.__request = function(method,url,body,headers) {
+                sent = JSON.parse(headers);
+                return request(method,url,body,headers);
+            };
+            const x = new XMLHttpRequest();
+            x.open("GET", "data:text/plain,ok", false);
+            x.setRequestHeader("X-Test","first");
+            for (const [key,value] of [["X-Test:bad","bad"], ["X-Test","a\nb"], ["","bad"],
+                ["X-\u00ff","bad"], ["X-\u0100","bad"], ["X-Test","\u0100"]]) {
+                try { x.setRequestHeader(key,value); } catch(e) {errors.push(e.name);}
+            }
+            x.setRequestHeader("x-test","  second\t");
+            x.setRequestHeader("X-Token!","valid");
+            x.send();
+        </script>"#,
+            "xhr-header-name.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("errors.join(',')"),
+            "SyntaxError,SyntaxError,SyntaxError,SyntaxError,TypeError,TypeError"
+        );
+        assert_eq!(e.console_eval("Object.keys(sent).filter(k => !k.startsWith('X-Lucid-')).sort().map(k => k + ':' + sent[k]).join('|')"),"X-Test:first, second|X-Token!:valid");
+    }
+
+    #[test]
     fn fetch_data_urls_decode_json_without_network_requests() {
         let mut e = load_rendered(
             r#"<html><body><script>
@@ -2681,6 +7877,209 @@ mod tests {
             "200:application/json:1|200:application/json:2|bad"
         );
         assert!(!e.network_log_json().contains("data:application/json"));
+    }
+
+    #[test]
+    fn image_current_src_tracks_valid_candidates_and_resolves_the_document_base() {
+        let doc = html::parse(
+            r#"<base href="/assets/"><img srcset=""><script>
+                const img = document.querySelector('img');
+                console.log(img.currentSrc === "");
+                img.srcset = "bad 1w 2x, other 1h";
+                console.log(img.currentSrc === "");
+                img.srcset = "bad 0w, hero.png 1x";
+                console.log(img.currentSrc);
+                img.srcset = "data:,a 1w 1h";
+                console.log(img.currentSrc);
+                img.src = "default.png";
+                img.removeAttribute('srcset');
+                console.log(img.currentSrc);
+            </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/page/index.html");
+        assert_eq!(
+            console,
+            [
+                "true",
+                "true",
+                "https://example.org/assets/hero.png",
+                "data:,a",
+                "https://example.org/assets/default.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_external_images_share_a_decode_and_one_fetch_slot() {
+        let dir = std::env::temp_dir().join(format!("browser-share-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, width) in [("divider.png", 1), ("product.png", 7)] {
+            image::RgbaImage::new(width, 2)
+                .save(dir.join(name))
+                .unwrap();
+        }
+        let base = format!("file://{}", dir.join("index.html").display());
+        let html = format!(
+            "<body>{}<img src='product.png'>",
+            "<img src='divider.png'>".repeat(MAX_IMAGES)
+        );
+        let doc = html::parse(&html);
+        let mut sources = ImageSources::new();
+        let mut images = PageImages::new();
+        refresh_images(&doc, &base, &mut Vec::new(), &mut sources, &mut images);
+        assert_eq!(images.len(), MAX_IMAGES + 1);
+        assert_eq!(images.values().filter(|img| img.w == 7).count(), 1);
+        let divider = images.values().find(|img| img.w == 1).unwrap().clone();
+        assert!(images
+            .values()
+            .filter(|img| img.w == 1)
+            .all(|img| std::sync::Arc::ptr_eq(img, &divider)));
+        std::fs::remove_dir_all(dir).unwrap();
+        let changed = html::parse(&format!("{html}<img src='divider.png'>"));
+        refresh_images(&changed, &base, &mut Vec::new(), &mut sources, &mut images);
+        assert_eq!(images.len(), MAX_IMAGES + 2);
+    }
+
+    #[test]
+    fn oversized_external_svg_keeps_its_ratio_in_an_em_limited_column() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; font-size:20px }
+                main { max-width:50em; margin:auto }
+                img { width:90%; height:auto; padding-top:8px }
+            </style>
+            <main><img src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%202851%20854%22%3E%3C/svg%3E"></main>"#,
+            "browser-em-column-scaled-svg.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+                    const column=document.querySelector('main').getBoundingClientRect();
+                    const logo=document.querySelector('img').getBoundingClientRect();
+                    return [column.width,logo.width,Math.round(logo.height)].join();
+                })()"#
+            ),
+            "1000,900,278"
+        );
+    }
+
+    #[test]
+    fn earlier_image_requests_do_not_evict_loaded_peers() {
+        let src = "data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E";
+        let html = format!(
+            "<body><img id='late'>{}<img id='preview' src='{src}'>",
+            format!("<img src='{src}'>").repeat(MAX_IMAGES - 1)
+        );
+        let mut e = load_rendered(&html, "late-image.html", 320, 200);
+        e.tick();
+        assert_eq!(
+            e.console_eval("document.getElementById('preview').naturalWidth"),
+            "7"
+        );
+        e.console_eval(&format!("document.getElementById('late').src='{src}'"));
+        e.tick();
+        assert_eq!(e.decoded_image_count(), MAX_IMAGES);
+        assert_eq!(e.console_eval("[document.getElementById('late').naturalWidth, document.getElementById('preview').naturalWidth].join()"), "0,7");
+    }
+
+    #[test]
+    fn high_priority_detached_image_gets_a_slot_within_the_page_limit() {
+        let src = "data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E";
+        let mut html = format!("<body>{}", format!("<img src='{src}'>").repeat(MAX_IMAGES));
+        html.push_str(&format!(
+            "<script>window.hero=new Image();hero.fetchPriority='high';hero.src='{src}'</script>"
+        ));
+        let mut e = load_rendered(&html, "priority-image.html", 320, 200);
+        e.tick();
+        assert_eq!(e.decoded_image_count(), MAX_IMAGES);
+        assert_eq!(e.console_eval("[hero.getAttribute('fetchpriority'),hero.naturalWidth,document.images[0].naturalWidth,document.images[document.images.length-1].naturalWidth].join()"), "high,7,7,0");
+    }
+
+    #[test]
+    fn document_created_image_delivers_load_after_insertion() {
+        let mut e = load_rendered(
+            r#"<body><script>
+            window.events = [];
+            window.tile = document.createElement('img');
+            tile.addEventListener('load', () => events.push('load-' + tile.naturalWidth));
+            tile.src = 'data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E';
+            document.body.appendChild(tile);
+            events.push('sync-' + tile.complete);
+            </script></body>"#,
+            "created-image.html",
+            320,
+            200,
+        );
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join()"), "sync-false,load-7");
+        assert_eq!(e.console_eval("tile.complete"), "true");
+    }
+
+    #[test]
+    fn inactive_document_images_do_not_start_page_requests() {
+        let mut e = load_rendered(
+            r#"<body><script>
+            const other = document.implementation.createHTMLDocument("");
+            const parsed = new DOMParser().parseFromString("<body>", "text/html");
+            window.events = [];
+            for (const doc of [other, parsed]) {
+                const img = doc.createElement("img");
+                img.onload = () => events.push("load");
+                img.src = 'data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E';
+                doc.body.appendChild(img);
+            }
+            events.push("created");
+            </script></body>"#,
+            "inactive-image.html",
+            320,
+            200,
+        );
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join()"), "created");
+        assert_eq!(e.decoded_image_count(), 0);
+    }
+
+    #[test]
+    fn constructed_images_decode_off_tree_and_report_only_the_latest_source() {
+        let mut e = load_rendered(
+            r#"<body><script>
+            window.events = [];
+            window.photo = new Image(40, 20);
+            photo.onload = () => events.push('load');
+            photo.addEventListener('error', () => events.push('error'));
+            photo.src = 'data:image/png;base64,bad';
+            photo.decode().catch(e => events.push('old-' + e.name));
+            photo.src = 'data:image/svg+xml,%3Csvg%20width=%227%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3C/svg%3E';
+            photo.decode().then(() => events.push('decoded'), e => events.push(e.name));
+            events.push('sync-' + photo.complete);
+            </script></body>"#,
+            "constructed-image.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval("[photo.tagName,photo.ownerDocument===document,photo instanceof Image,photo instanceof HTMLImageElement,photo.isConnected,photo.width,photo.height].join()"),"IMG,true,true,true,false,40,20");
+        e.tick();
+        e.tick();
+        assert_eq!(
+            e.console_eval("events.join()"),
+            "sync-false,load,old-EncodingError,decoded"
+        );
+        assert_eq!(
+            e.console_eval("[photo.complete,photo.naturalWidth,photo.naturalHeight].join()"),
+            "true,7,3"
+        );
+        e.console_eval("events.length=0; photo.setAttribute('src','data:image/png;base64,bad'); photo.decode().catch(e=>events.push(e.name))");
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join()"), "error,EncodingError");
+        assert_eq!(
+            e.console_eval("[photo.complete,photo.naturalWidth].join()"),
+            "true,0"
+        );
     }
 
     #[test]
@@ -2725,6 +8124,79 @@ mod tests {
         e.console_eval("photo.remove()");
         e.render();
         assert_eq!(e.decoded_image_count(), 0);
+        e.console_eval("photo.alt = 'detached'");
+        e.render();
+        assert_eq!(e.decoded_image_count(), 0);
+        e.console_eval(&format!("photo.src = '{}'", png(6)));
+        e.render();
+        assert_eq!(e.first_decoded_image_size(), Some((6, 2)));
+    }
+
+    #[test]
+    fn contained_png_preserves_ratio_and_clips_to_the_content_box() {
+        let image = image::RgbaImage::from_pixel(16, 8, image::Rgba([0, 128, 0, 255]));
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut url = String::from("data:image/png;base64,");
+        append_base64(&bytes, &mut url);
+        // The 2:1 PNG uses all of the width and half that much height.
+        // Position percentages apply to the remaining space, not the box.
+        for (tag, width, height, position, top, right) in [
+            ("img", 48, 32, "top right", 0, 48),
+            ("embed", 32, 48, "top 25% left 25%", 8, 32),
+            ("img", 8, 8, "center", 2, 8),
+            ("embed", 48, 32, "bottom 1px right 2px", 7, 46),
+        ] {
+            let html = format!(
+                r#"<body style="margin:0;background:white"><{tag} src="{url}" style="display:block;padding:2px;width:{width}px;height:{height}px;object-fit:contain;object-position:{position}">"#
+            );
+            let e = load_rendered(&html, "contained-image-position.html", 64, 64);
+            assert_eq!(e.first_decoded_image_size(), Some((16, 8)));
+            for y in -2..height + 2 {
+                for x in -2..width + 2 {
+                    let inside = (0..right).contains(&x) && (top..top + width / 2).contains(&y);
+                    let expected = if inside { (0, 128, 0) } else { (255, 255, 255) };
+                    assert_eq!(
+                        px_at(&e, x + 2, y + 2),
+                        expected,
+                        "{tag} {position} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn positioned_image_cover_crops_to_percentage_box() {
+        let img = image::RgbaImage::from_fn(2, 4, |_, y| {
+            if y == 0 || y == 3 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 128, 0, 255])
+            }
+        });
+        let mut bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let mut url = String::from("data:image/png;base64,");
+        append_base64(&bytes, &mut url);
+        let html = format!(
+            r#"<body style="margin:0;background:white"><div style="position:relative;width:36px;min-height:36px;padding:2px"><img width="80" height="160" style="position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover" src="{url}"></div></body>"#
+        );
+        let e = load_rendered(&html, "positioned_image_cover.html", 100, 100);
+        for y in [0, 39] {
+            assert_eq!(px_at(&e, 39, y), (0, 128, 0));
+        }
+        assert_eq!(px_at(&e, 40, 10), (255, 255, 255));
+        assert_eq!(px_at(&e, 10, 40), (255, 255, 255));
     }
 
     #[test]
@@ -2754,6 +8226,95 @@ mod tests {
         assert_eq!(fb.height, 100);
         // The gradient guarantees some non-zero blue somewhere.
         assert!(fb.pixels.iter().skip(2).step_by(4).any(|&b| b > 0));
+    }
+
+    #[test]
+    fn selection_math_auto_keeps_source_offsets_and_range_text() {
+        let mut e = load_rendered(
+            r#"<span id="css" style="text-transform:math-auto">A</span><math><mi id="letter">h</mi><mi id="word">Ab</mi><mi id="plain" mathvariant="normal">B</mi></math>"#,
+            "selection-math-auto.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const sel = getSelection();
+            const checks = [];
+            for (const id of ['css','letter','word','plain']) {
+                const el = document.getElementById(id);
+                sel.setBaseAndExtent(el.firstChild, 0, el.firstChild, 1);
+                checks.push(sel.toString(), sel.getRangeAt(0).toString(), el.textContent);
+            }
+            sel.selectAllChildren(document.querySelector("math"));
+            checks.push(sel.toString());
+            checks.join('|')
+        "#
+            ),
+            "𝐴|A|A|ℎ|h|h|A|A|Ab|B|B|B|ℎAbB"
+        );
+    }
+
+    #[test]
+    fn selection_collapse_ignores_detached_and_foreign_targets() {
+        let mut engine = load_rendered(
+            "<p>abcdef</p>",
+            "selection-collapse-detached.html",
+            320,
+            200,
+        );
+        let result = engine.console_eval(
+            r#"(() => {
+            const text = document.querySelector('p').firstChild;
+            const sel = getSelection();
+            const fragment = document.createDocumentFragment();
+            const detached = fragment.appendChild(document.createTextNode('xy'));
+            const foreign = document.implementation.createHTMLDocument('').body;
+            sel.setBaseAndExtent(text, 5, text, 1);
+            const range = sel.getRangeAt(0);
+            for (const target of [detached, foreign]) {
+                sel.collapse(target, 0);
+                if (sel.rangeCount !== 1 || sel.getRangeAt(0) !== range ||
+                    sel.anchorNode !== text || sel.anchorOffset !== 5 ||
+                    sel.focusNode !== text || sel.focusOffset !== 1) return 'changed';
+            }
+            try {
+                sel.collapse(detached, 3);
+                return 'missing error';
+            } catch (error) {
+                if (error.name !== 'IndexSizeError') return error.name;
+            }
+            sel.removeAllRanges();
+            sel.setPosition(detached, 1);
+            if (sel.rangeCount !== 0 || sel.anchorNode !== null || sel.focusNode !== null)
+                return 'created';
+            document.body.appendChild(fragment);
+            sel.collapse(detached, 1);
+            return sel.anchorNode === detached && sel.anchorOffset === 1;
+        })()"#,
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
+    fn focused_button_keeps_layout_across_non_mutating_tasks() {
+        let mut e = load_rendered(
+            r#"<body><button id="item">Open</button><script>
+                item.focus();
+                function next() { requestAnimationFrame(next); }
+                next();
+            </script></body>"#,
+            "browser_button_layout.html",
+            320,
+            180,
+        );
+        e.tick();
+        assert!(e.focused_node.is_some());
+        // Mark the existing layout with spare capacity so a rebuild is observable.
+        e.layout_cache.as_mut().unwrap().styles.reserve(1024);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(e.tick());
+        assert!(e.layout_cache.as_ref().unwrap().styles.capacity() >= 1024);
     }
 
     #[test]
@@ -2794,6 +8355,92 @@ mod tests {
     }
 
     #[test]
+    fn selection_select_all_children_counts_nodes_instead_of_characters() {
+        let mut engine = load_rendered(
+            "<p>abcdef<span>gh</span><!--ijk--></p>",
+            "selection-all-children.html",
+            320,
+            200,
+        );
+        let result = engine.console_eval(
+            r#"(() => {
+            const p = document.querySelector('p');
+            const text = p.firstChild;
+            const sel = getSelection();
+            const contents = document.createRange();
+            contents.selectNodeContents(text);
+            sel.addRange(contents);
+            sel.selectAllChildren(text);
+            if (sel.anchorNode !== text || sel.focusNode !== text ||
+                sel.anchorOffset !== 0 || sel.focusOffset !== 0 || !sel.isCollapsed)
+                return 'text';
+            if (sel.getRangeAt(0) === contents || contents.endOffset !== 6)
+                return 'changed original range';
+            sel.selectAllChildren(p);
+            if (sel.anchorNode !== p || sel.focusNode !== p ||
+                sel.anchorOffset !== 0 || sel.focusOffset !== 3)
+                return 'element';
+            const range = sel.getRangeAt(0);
+            sel.selectAllChildren(document.createElement('div'));
+            return sel.getRangeAt(0) === range;
+        })()"#,
+        );
+        assert_eq!(result, "true");
+    }
+
+    #[test]
+    #[ignore = "requires the live SourceForge homepage and the default script budget"]
+    fn sourceforge_directory_navigation_survives_page_startup() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://sourceforge.net/"), 0);
+        const DIRECTORY: &str = "https://sourceforge.net/directory/";
+        // Console evaluation drains pending tasks. Hit-test the actual first
+        // painted frame before advancing the page, as the desktop host can.
+        for _ in 0..5 {
+            e.render();
+            assert!(!e.script_execution_stopped());
+            let mut boxes = vec![&e.layout_cache.as_ref().expect("rendered page").root];
+            while let Some(b) = boxes.pop() {
+                boxes.extend(b.children.iter());
+                let r = b.dimensions.content;
+                let x = r.x + r.width / 2.;
+                let y = r.y + r.height / 2. - e.scroll_y;
+                if r.width <= 0.
+                    || r.height <= 0.
+                    || !(0.0..1280.0).contains(&x)
+                    || !(0.0..800.0).contains(&y)
+                {
+                    continue;
+                }
+                // A dialog covering the link must not count as a hit. Never
+                // click anything except the directory itself.
+                if e.link_at(x, y).as_deref() == Some(DIRECTORY) {
+                    assert!(e.take_navigation_request().is_none());
+                    e.dispatch_click(x, y);
+                    assert_eq!(
+                        e.take_navigation_request().map(|n| n.0).as_deref(),
+                        Some(DIRECTORY)
+                    );
+                    let title = e.console_eval("document.title");
+                    assert!(!e.script_execution_stopped(), "{title}");
+                    assert!(title.contains("SourceForge"), "{title}");
+                    return;
+                }
+            }
+            e.tick();
+        }
+        let target = e.console_eval(
+            r#"Array.from(document.querySelectorAll('a[href="/directory/"]'), link => {
+            const r = link.getBoundingClientRect();
+            const top = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+            return top?.closest('.cmpboxBG') ? 'consent dialog' : top?.tagName;
+        }).join(',')"#,
+        );
+        panic!("No directly clickable directory link in the viewport. Hit targets: {target}");
+    }
+
+    #[test]
     fn email_anchor_keeps_the_page_location_and_is_not_fetchable() {
         let mut e = load_rendered(
             "<a href='mailto:hello@example.test?subject=Hi'>Email</a>",
@@ -2809,6 +8456,61 @@ mod tests {
         assert!(e.dispatch_click(12., 14.));
         assert_eq!(e.take_navigation_request(), Some((mail.into(), false)));
         assert_eq!(e.console_eval("location.href"), page);
+    }
+
+    #[test]
+    #[ignore = "requires the live MariaDB homepage and the default script budget"]
+    fn mariadb_startup_leaves_search_and_navigation_interactive() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://mariadb.org/"), 0);
+        e.render();
+        let title = e.console_eval("document.title");
+        assert!(!e.script_execution_stopped(), "{title}");
+        assert!(title.contains("MariaDB"), "{title}");
+        let ready = e.console_eval(
+            r#"
+            (() => {
+                function hittable(el) {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 &&
+                        el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+                }
+                return Array.from(document.querySelectorAll('input[type="search"]')).some(hittable)
+                    && Array.from(document.querySelectorAll('nav a[href]')).some(a =>
+                        a.textContent.trim() === 'Documentation' && hittable(a));
+            })()
+        "#,
+        );
+        assert!(!e.script_execution_stopped(), "{ready}");
+        assert_eq!(ready, "true");
+    }
+
+    #[test]
+    fn header_link_click_commits_a_deferred_client_side_route() {
+        let mut e = load_rendered(
+            r#"<header><a id="route" href="/series/rfc/" style="position:absolute;right:0;top:120px;width:160px;height:48px">
+            <span style="display:block;height:100%">What is an RFC?</span></a></header>
+            <script>
+              document.querySelector('header').addEventListener('click', event => {
+                const link = event.target.closest('a');
+                event.preventDefault();
+                setTimeout(() => history.pushState({}, '', link.href), 0);
+              });
+            </script>"#,
+            "browser_header_route.html",
+            1280,
+            800,
+        );
+        e.track_history(0, 1);
+        let href = e.link_at(1274., 144.).unwrap();
+        assert!(href.ends_with("/series/rfc/"));
+        assert_eq!(e.link_at(1200., 144.).as_ref(), Some(&href));
+        assert!(e.dispatch_click(1200., 144.));
+        assert!(e.take_navigation_request().is_none());
+        e.tick();
+        assert_eq!(e.console_eval("location.href"), href);
+        assert_eq!(e.take_history_changes(), vec![(href, false)]);
     }
 
     #[test]
@@ -2884,6 +8586,21 @@ mod tests {
     }
 
     #[test]
+    fn named_references_in_html_and_inner_html_use_the_same_context_rules() {
+        let doc = html::parse(
+            r#"<p title="&AMPx &AMP= &AMP!">&AMP</p>
+               <script>
+                 const p = document.querySelector('p');
+                 console.log(p.textContent, p.title);
+                 p.innerHTML = '<span title="&notit; &notin;">&notit; &notin; &NotEqualTilde;</span>';
+                 console.log(p.textContent, p.firstChild.title);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(console, ["& &AMPx &AMP= &!", "¬it; ∉ ≂\u{338} &notit; ∉"]);
+    }
+
+    #[test]
     fn runs_inline_scripts_and_captures_console() {
         let doc =
             html::parse(r#"<html><body><script>console.log("hi", 6*7)</script></body></html>"#);
@@ -2892,6 +8609,63 @@ mod tests {
             console.iter().any(|l| l == "hi 42"),
             "expected 'hi 42' in console, got {console:?}"
         );
+    }
+
+    #[test]
+    fn customized_builtins_keep_native_identity_and_upgrade_clones() {
+        let mut e = load_rendered(
+            r#"<button id="original" is="x-control">Press</button><div id="host"></div>"#,
+            "customized-builtin.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"
+            let count = 0;
+            class Control extends HTMLButtonElement {
+                constructor() { super(); this.serial = ++count; }
+            }
+            customElements.define("x-control", Control, {extends: "button"});
+            const source = document.getElementById("original");
+            source.removeAttribute("is");
+            const fresh = new Control();
+            const byOptions = document.createElement("button", {is: "x-control"});
+            const wrong = document.createElement("div", {is: "x-control"});
+            const plain = document.createElement("button");
+            plain.setAttribute("is", "x-control");
+            document.body.appendChild(plain);
+            const container = document.getElementById("host");
+            container.innerHTML = '<button is="x-control"></button>';
+            const elements = [source, fresh, byOptions, container.firstChild, source.cloneNode(true)];
+            const valid = elements.every(el => el instanceof Control && el instanceof HTMLButtonElement
+                && el.localName === "button" && el.ownerDocument === document && el.constructor === Control);
+            fresh.disabled = true;
+            [valid, count, new Set(elements.map(el => el.serial)).size, fresh.hasAttribute("disabled"),
+                elements[4].textContent, byOptions.hasAttribute("is"), plain instanceof Control,
+                wrong instanceof Control].join("|")
+        "#), "true|5|5|true|Press|false|false|false");
+    }
+
+    #[test]
+    fn clipboard_item_resolves_typed_data_in_secure_contexts() {
+        let doc = html::parse(
+            r#"<script>
+            const item = new ClipboardItem({'text/plain': Promise.resolve('hello'), 'web image/png': new Blob(['png'])});
+            console.log(item.types.join(','), Object.isFrozen(item.types), ClipboardItem.supports('web image/png'));
+            Promise.all([item.getType('text/plain').then(b=>b.text()), item.getType('text/html').catch(e=>e.name),
+                item.getType('invalid').catch(e=>e.name)]).then(values=>console.log(values.join(',')));
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(
+            console,
+            [
+                "text/plain,web image/png true true",
+                "hello,NotFoundError,TypeError"
+            ]
+        );
+        let doc = html::parse("<script>console.log(typeof ClipboardItem)</script>");
+        let (_, console) = run_scripts(doc, "http://example.com/");
+        assert_eq!(console, ["undefined"]);
     }
 
     #[test]
@@ -2912,12 +8686,241 @@ mod tests {
     }
 
     #[test]
+    fn hydration_keeps_server_boundaries_across_stream_cleanup_and_module_startup() {
+        // Streaming SSR uses comment pairs to delimit suspense boundaries,
+        // plus a whitespace comment to separate adjacent text nodes.
+        let mut e = load_rendered(
+            r#"<!doctype html><body><div class="crt"></div><div class="noise"></div><!--$--><nav></nav><style>main{display:block}</style><main><h1><span>luna<!-- -->.</span></h1></main><!--/$--><script>
+                window.serverMain = document.querySelector('main');
+                localStorage.setItem("hydration-test", '{"repos":42}');
+                document.currentScript.remove();
+            </script><script type="module" async>
+                const channel = new MessageChannel();
+                let restored;
+                channel.port1.onmessage = ({data}) => {
+                    if (data === "restore") {
+                        const cached = localStorage.getItem("hydration-test");
+                        localStorage.removeItem("hydration-test");
+                        // The next message sees the intervening microtask's
+                        // restored data and the original server markup.
+                        channel.port2.postMessage("render");
+                        Promise.resolve(cached).then(value => {restored = JSON.parse(value)});
+                        return;
+                    }
+                    const main = document.querySelector("main");
+                    const span = main.querySelector("span");
+                    const start = document.querySelector("nav").previousSibling;
+                    const end = main.nextSibling;
+                    window.hydrationShape = [
+                        restored.repos, main === window.serverMain,
+                        start.nodeType, start.data, end.nodeType, end.data,
+                        Array.from(span.childNodes, n => n.nodeType + ":" + n.nodeValue).join("|")
+                    ].join(",");
+                };
+                channel.port2.postMessage("restore");
+            </script></body>"#,
+            "browser-streaming-hydration.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("window.hydrationShape"),
+            "42,true,8,$,8,/$,3:luna|8: |3:."
+        );
+        e.tick();
+        assert_eq!(e.console_eval("window.serverMain === document.querySelector('main') && window.serverMain.nextSibling.data === '/$'"),"true");
+    }
+
+    #[test]
+    fn parsed_processing_instructions_keep_target_data_and_comment_boundaries() {
+        let doc = html::parse(
+            r#"<div><?t a="b" x="yy"?><!--plain--><?xml version="1.0"?></div>
+               <script>
+                 const div = document.querySelector('div');
+                 const [pi, comment, xml] = div.childNodes;
+                 console.log(pi.nodeType, pi.target, pi.data, pi.getAttribute("a"), pi.getAttribute("x"));
+                 console.log(comment.nodeType, comment.data, xml.nodeType, xml.data);
+                 div.innerHTML = "<?Foo-2  a='&amp;'?>";
+                 console.log(div.firstChild.target, div.firstChild.getAttribute("a"));
+                 div.firstChild.setAttribute("x", "<");
+                 console.log(div.innerHTML);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.com/");
+        assert_eq!(
+            console,
+            [
+                r#"7 t a="b" x="yy" b yy"#,
+                r#"8 plain 8 ?xml version="1.0"?"#,
+                "Foo-2 &",
+                r#"<?Foo-2 a="&amp;" x="&lt;"?>"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn internals_accessibility_defaults_are_separate_from_host_attributes() {
+        let doc = html::parse(
+            r#"<body><script>
+            customElements.define('x-default',class extends HTMLElement {
+                constructor(){super(); this.i=this.attachInternals();}
+            });
+            const a=document.createElement('x-default'), b=document.createElement('x-default');
+            a.setAttribute('role','link');
+            a.ariaLabel='author';
+            const i=a.i;
+            console.log(i instanceof ElementInternals, i.role, i.ariaLabel, i.ariaControlsElements);
+            i.role='button';
+            i.ariaLabel=42;
+            const list=[b];
+            i.ariaControlsElements=list;
+            list.length=0;
+            console.log(i.role,i.ariaLabel,a.role,a.ariaLabel,b.i.role);
+            console.log(Object.isFrozen(i.ariaControlsElements),i.ariaControlsElements[0]===b,a.hasAttribute('aria-controls'));
+            i.role=null;
+            console.log(i.role,a.role);
+            try{i.setFormValue('x')}catch(e){console.log(e.name)}
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true null null null",
+                "button 42 link author null",
+                "true true false",
+                "null link",
+                "NotSupportedError"
+            ]
+        );
+    }
+
+    #[test]
+    fn aria_string_setters_deliver_attribute_reactions() {
+        let doc = html::parse(
+            r#"<script>
+            customElements.define('x-aria',class extends HTMLElement {
+                static get observedAttributes(){return ['aria-atomic'];}
+                attributeChangedCallback(name,old,value,namespace){
+                    console.log(name,old,value,namespace,this.ariaAtomic);
+                }
+            });
+            const el=document.createElement('x-aria');
+            el.setAttribute=el.removeAttribute=()=>{throw Error('unexpected override');};
+            el.ariaAtomic=true;
+            el.ariaAtomic='false';
+            el.ariaAtomic=null;
+            el.ariaAtomic=null;
+            console.log(el.hasAttribute('aria-atomic'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "aria-atomic null true null true",
+                "aria-atomic true false null false",
+                "aria-atomic false null null null",
+                "false"
+            ]
+        );
+    }
+    #[test]
     fn inline_scripts_share_state_in_document_order() {
         let doc = html::parse(
             r#"<html><body><script>var x = 5;</script><script>console.log(x * 2)</script></body></html>"#,
         );
         let (_doc, console) = run_scripts(doc, "https://example.com/");
         assert!(console.iter().any(|l| l == "10"), "got {console:?}");
+    }
+
+    #[test]
+    fn startup_gallery_measurements_leave_footer_navigation_usable() {
+        // Exercise repeated carousel layout reads, then a real footer click.
+        // The session uses its ordinary script budget, including queued work.
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                main {height:800px; overflow:hidden}
+                img {display:inline-block; width:48px; height:32px}
+                footer a {display:block; height:48px; width:140px}
+                </style>
+                <main></main><footer><ul><li><a href="https://example.org/toons">Toons</a></li></ul></footer>
+                <script>
+                    const gallery=document.querySelector('main');
+                    for(let i=0;i<52;i++) gallery.appendChild(document.createElement('img'));
+                    let measured=0;
+                    for(const slide of gallery.querySelectorAll('img')){
+                        slide.classList.add('initialized');
+                        if (slide.getBoundingClientRect().width>0) measured++;
+                    }
+                    const footerLink=document.querySelector('footer a');
+                    footerLink.addEventListener('click',()=>window.followed=true);
+                </script>"#,
+            "browser-startup-gallery.html",
+            1280,
+            800,
+        );
+        assert!(!e.script_execution_stopped());
+        assert_eq!(e.console_eval("String(measured)"), "52");
+        e.scroll_at(500., 400., 200.);
+        e.render();
+        let center = e.console_eval(
+                "(()=>{const r=document.querySelector('footer a').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2].join()})()",
+            );
+        let (x, y) = center.split_once(',').unwrap();
+        let (x, y) = (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap());
+        assert!((0.0..1280.).contains(&x) && (0.0..800.).contains(&y));
+        e.dispatch_click(x, y);
+        assert_eq!(e.console_eval("window.followed"), "true");
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/toons"
+        );
+        assert!(!e.script_execution_stopped());
+    }
+
+    #[test]
+    fn split_bundles_run_late_startup_scripts_in_both_load_paths() {
+        let path = std::env::temp_dir().join(format!("split_{}.js", rand_suffix()));
+        std::fs::write(&path, "parts.push(parts.length);").unwrap();
+        let src = format!("<script src='file://{}'></script>", path.display());
+        let html = format!(
+            "<html><body><script>var parts = [];</script>{}
+             <script>console.log('ready', parts.length, parts[109])</script></body></html>",
+            src.repeat(110)
+        );
+        let base = "https://example.com/";
+        let (_, logs) = run_scripts(html::parse(&html), base);
+        let (_, _, live_logs) = start_session(html::parse(&html), base, base, None, None::<fn()>);
+        std::fs::remove_file(path).unwrap();
+        for lines in [logs, live_logs] {
+            assert!(lines.iter().any(|s| s == "ready 110 109"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn data_script_bootstraps_run_in_order_with_their_own_current_script() {
+        let mut e = load_rendered(
+            r#"<body><script>window.handlers=[]</script>
+            <script id="first" src="data:application/x-javascript; charset=utf-8;base64,d2luZG93LmhhbmRsZXJzLnB1c2goZG9jdW1lbnQuY3VycmVudFNjcmlwdC5pZCk7"></script>
+            <script type="application/json" src="data:text/javascript,handlers.push(0)"></script>
+            <script src="data:text/javascript;base64,!!"></script>
+            <script src="data:application/json,handlers.push(0)"></script>
+            <script src="DATA:text/javascript,handlers.push(%27inline%27)#fragment"></script>
+            <script id="last" src="data:application/x-javascript; charset=utf-8;base64,d2luZG93LmhhbmRsZXJzLnB1c2goZG9jdW1lbnQuY3VycmVudFNjcmlwdC5pZCk7"></script>
+            <script>const next=document.createElement('script');
+            next.src="data:text/javascript,handlers.push(%27dynamic%27)";
+            document.body.appendChild(next);</script>"#,
+            "browser-data-scripts.html",
+            320,
+            200,
+        );
+        e.tick();
+        assert_eq!(
+            e.console_eval("handlers.join()"),
+            "first,inline,last,dynamic"
+        );
     }
 
     #[test]
@@ -2969,12 +8972,49 @@ mod tests {
         );
         let sources = collect_style_sources(&doc, "https://a.com/x/page.html");
         assert_eq!(sources.len(), 3, "got {sources:?}");
-        assert!(matches!(&sources[0], StyleSource::Inline(s) if s.contains("color:red")));
+        assert!(matches!(&sources[0], StyleSource::Inline(s, _) if s.contains("color:red")));
         assert_eq!(
             sources[1],
-            StyleSource::External("https://a.com/theme.css".to_string())
+            StyleSource::External("https://a.com/theme.css".to_string(), None)
         );
-        assert!(matches!(&sources[2], StyleSource::Inline(s) if s.contains("color:blue")));
+        assert!(matches!(&sources[2], StyleSource::Inline(s, _) if s.contains("color:blue")));
+    }
+
+    #[test]
+    fn script_type_defaults_before_trimming_and_overrides_language() {
+        let markup = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>
+            <script>console.log('missing')</script>
+            <script type="" language="unknown">console.log('empty')</script>
+            <script type="  " language="javascript">console.log('whitespace')</script>
+            <script type=" Text/JavaScript ">console.log('mime')</script>
+            <script language="JavaScript1.5">console.log('legacy')</script>
+            <script language=" JavaScript ">console.log('invalid')</script>
+            <script type="application/x-ecmascript">console.log('alias')</script>
+            <script type="text/javascript; charset=utf-8">console.log('parameter')</script>
+        </body></html>"#;
+        for doc in [html::parse(markup), html::xml::parse_xml(markup)] {
+            let (_, log) = run_scripts(doc, "https://example.com/");
+            assert_eq!(log, ["missing", "empty", "mime", "legacy", "alias"]);
+        }
+    }
+
+    #[test]
+    fn dynamically_inserted_scripts_use_the_same_type_rules() {
+        let mut engine = load_rendered("<body></body>", "script-types.html", 320, 200);
+        let result = engine.console_eval(r#"(() => {
+            window.runs = [];
+            for (const type of [null, '', ' ', '\t', ' Text/JavaScript ', 'text/javascript1.5', 'text/javascript1.6']) {
+                const script = document.createElement('script');
+                if (type !== null) script.setAttribute('type', type);
+                script.textContent = 'window.runs.push(document.currentScript.getAttribute("type"));';
+                document.body.appendChild(script);
+            }
+            return JSON.stringify(window.runs);
+        })()"#);
+        assert_eq!(
+            result,
+            r#"[null,""," Text/JavaScript ","text/javascript1.5"]"#
+        );
     }
 
     #[test]
@@ -2994,6 +9034,96 @@ mod tests {
         assert_eq!(
             sources[1],
             ScriptSource::External("https://a.com/x/app.js".to_string())
+        );
+    }
+
+    #[test]
+    fn svg_presentation_variables_follow_inheritance_and_changes() {
+        let doc = html::parse(
+            r#"<body style="--size:10px"><svg><rect stroke-width="var(--missing, var(--size, 3px))"></rect></svg>
+        <script>
+            const rect=document.querySelector("rect"), style=getComputedStyle(rect);
+            console.log(style.strokeWidth);
+            document.body.style.setProperty("--size","12px");
+            console.log(style.strokeWidth);
+            rect.style.setProperty("--missing","2px");
+            console.log(style.strokeWidth);
+            rect.style.removeProperty("--missing");
+            document.body.style.removeProperty("--size");
+            console.log(style.strokeWidth,rect.getAttribute("stroke-width"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "10px",
+                "12px",
+                "2px",
+                "3px var(--missing, var(--size, 3px))"
+            ]
+        );
+    }
+
+    #[test]
+    fn hyperlink_query_uses_the_document_encoding() {
+        for (charset, query) in [("gb18030", "%A2%E3"), ("utf-8", "%E2%82%AC")] {
+            let markup = format!(
+                r#"<meta charset="{charset}"><script>
+                const a = document.createElement('a');
+                a.href = '/\u20ac?\u20ac#\u20ac';
+                console.log(a.search);
+                console.log(a.href);
+                a.search = '?q=\u20ac';
+                console.log(a.search);
+                console.log(new URL('https://example.com/?\u20ac').search);
+                a.href = 'ws://example.com/?\u20ac';
+                console.log(a.search);
+            </script>"#
+            );
+            let doc = html::parse_bytes(markup.as_bytes(), "text/html");
+            let (_, logs) = run_scripts(doc, "https://example.com/");
+            assert_eq!(
+                logs,
+                [
+                    format!("?{query}"),
+                    format!("https://example.com/%E2%82%AC?{query}#%E2%82%AC"),
+                    format!("?q={query}"),
+                    "?%E2%82%AC".to_string(),
+                    "?%E2%82%AC".to_string(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn base_href_keeps_the_document_url_for_page_scripts() {
+        let mut e = load_rendered(
+            r#"<!doctype html><base href="https://cdn.example/assets/">
+            <a href="help.html">Help</a>
+            <script>window.startupURL = location.href</script>"#,
+            "base_href_document.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                "startupURL.endsWith('base_href_document.html') &&
+                 startupURL === document.URL && document.documentURI === location.href"
+            ),
+            "true"
+        );
+        assert_eq!(
+            e.console_eval("new Request('config.json').url"),
+            "https://cdn.example/assets/config.json"
+        );
+        assert_eq!(
+            e.console_eval("document.baseURI"),
+            "https://cdn.example/assets/"
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('a').href"),
+            "https://cdn.example/assets/help.html"
         );
     }
 
@@ -3052,6 +9182,176 @@ mod tests {
             sheets[1]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screen_layout_exposes_desktop_navigation_and_both_sidebars() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                nav, aside { display:none }
+                </style><style media="screen">
+                @media (min-width: 960px) {
+                    nav, aside { display:block }
+                    nav a { display:inline-block; padding:12px }
+                    main { display:flex }
+                    aside { width:25% }
+                    article { width:50% }
+                }
+                </style>
+                <nav><a href="/home">Home</a><a href="/about">About</a><a href="/books">Books and Interviews</a></nav>
+                <main><aside>Author</aside><article>Biography</article><aside>Selected Works</aside></main>
+                <script>void 0</script>"#,
+            "browser-desktop-screen-columns.html",
+            1280,
+            800,
+        );
+        let check = r#"(()=>{
+                const sidebarWidths = Array.from(document.querySelectorAll('aside'), e=>e.getBoundingClientRect().width);
+                const clickable = Array.from(document.querySelectorAll('nav a')).filter(a=>{
+                    const r=a.getBoundingClientRect();
+                    return r.width>0 && r.height>0 && a.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+                });
+                return [clickable.length,...sidebarWidths].join();
+            })()"#;
+        assert_eq!(e.console_eval(check), "3,320,320");
+        e.set_viewport(640, 800, 1.);
+        e.render();
+        assert_eq!(e.console_eval(check), "0,0,0");
+        e.set_viewport(1280, 800, 1.);
+        e.render();
+        assert_eq!(e.console_eval(check), "3,320,320");
+    }
+
+    #[test]
+    fn stylesheet_media_gates_linked_and_inline_rules_on_resize() {
+        let dir = std::env::temp_dir().join(format!("browser_sheet_media_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let css = dir.join("print.css");
+        std::fs::write(&css, "#box{display:none}").unwrap();
+        let shared = dir.join("shared.css");
+        std::fs::write(&shared, "#box{height:32px}").unwrap();
+        let html = format!(
+            r#"<style>#box {{ width:70px;height:20px }}</style>
+        <style media="print, screen and (min-width:700px)">@media screen {{ #box {{ width:110px }} }} @media print {{ #box {{ width:999px }} }}</style>
+        <link rel="stylesheet" media="only print" href="file://{1}">
+        <link rel="stylesheet" media="print" href="file://{0}">
+        <link rel="stylesheet" media="screen" href="file://{0}">
+        <body><div id="box">Hello</div>"#,
+            shared.display(),
+            css.display()
+        );
+        let mut engine = load_rendered(&html, "browser-sheet-media.html", 800, 600);
+        let id = engine.node_by_attr_id("box").unwrap();
+        assert_eq!(engine.node_device_rect(id).unwrap().width, 110.);
+        assert_eq!(engine.node_device_rect(id).unwrap().height, 32.);
+        assert_eq!(
+            engine.console_eval("getComputedStyle(document.getElementById('box')).display"),
+            "block"
+        );
+        engine.set_viewport(600, 600, 1.);
+        engine.render();
+        assert_eq!(engine.node_device_rect(id).unwrap().width, 70.);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn transition_property_requires_a_comma_separated_identifier_list() {
+        let mut e = load_rendered("<div></div>", "transition-property-parsing.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.transitionProperty='opacity,ALL,--Mixed,customName';
+            for(const v of ['one two three','width,','none, width','width, INHERIT','default','1px','top,,left']){
+                if(CSS.supports('transition-property',v))return v;
+                s.transitionProperty=v;
+            }
+            const list=s.transitionProperty;
+            s.transitionProperty='NONE';
+            return list+'|'+s.transitionProperty;
+        })()"#),"opacity, all, --Mixed, customName|none");
+    }
+
+    #[test]
+    fn position_try_uses_the_first_fitting_rule_after_descriptor_edits() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            @position-try --near {left:anchor(right); top:anchor(top)}
+            @position-try --far {left: 12px; top: 25px}
+            body {margin:0}
+            #origin {position:absolute; anchor-name:--a; left:10px; top:20px; width:60px; height:40px}
+            #target {position:absolute; position-anchor:--a; left:450px; width:40px; height:40px; position-try-fallbacks:--near, --far}
+            </style><div id="origin"></div><div id="target"></div>"#,
+            "browser_position_try.html",
+            400,
+            300,
+        );
+        assert_eq!(e.console_eval("function coords() { const r=target.getBoundingClientRect(); return [r.left,r.top].join(); } coords()"),"70,20");
+        assert_eq!(
+            e.console_eval(
+                "document.querySelector('style').sheet.cssRules[0].style.left='380px'; coords()"
+            ),
+            "12,25"
+        );
+        assert_eq!(
+            e.console_eval("target.style.left='32px'; target.getBoundingClientRect().left"),
+            "32"
+        );
+    }
+
+    #[test]
+    fn property_rule_descriptors_preserve_specified_values_and_validate_initials() {
+        let doc = html::parse(
+            r#"<style>
+                @property --CaSe { initial-value: green; syntax: '<color>'; inherits: false; }
+                @property --bad { syntax: '<length>'; initial-value: 0px; initial-value: red; }
+                @property --defaults { inherits: 'false'; syntax: invalid; }
+            </style><div id="test"></div>
+            <script>
+            const rules = document.styleSheets[0].cssRules;
+            const rule = [...rules][0];
+            console.log(rules.length, rule instanceof CSSPropertyRule, rule instanceof CSSRule, rule.type);
+            console.log(rule.name, rule.syntax, rule.inherits, rule.initialValue);
+            console.log(rule.cssText, getComputedStyle(document.getElementById("test")).getPropertyValue(rule.name));
+            console.log(rules[1].cssText, rules[1].initialValue === null);
+            </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "2 true true 0",
+                "--CaSe <color> false green",
+                r#"@property --CaSe { syntax: "<color>"; inherits: false; initial-value: green; } rgb(0, 128, 0)"#,
+                r#"@property --defaults { syntax: "*"; inherits: true; } true"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn position_try_rule_exposes_live_filtered_descriptors() {
+        let doc = html::parse(
+            r#"<style>@position-try --move { left: anchor(right); color:red; }</style>
+        <script>
+        const rule=document.querySelector("style").sheet.cssRules[0];
+        console.log(rule instanceof CSSPositionTryRule, rule.name, rule.style instanceof CSSPositionTryDescriptors);
+        console.log(rule.style.length, rule.style.item(0), rule.style.left);
+        rule.style.left="12px";
+        rule.style.setProperty("position","static");
+        console.log(rule.cssText,rule.style.color===undefined);
+        rule.style.cssText="width:10px; --extra:1;";
+        console.log(rule.cssText);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true --move true",
+                "1 left anchor(right)",
+                "@position-try --move { left: 12px; } true",
+                "@position-try --move { width: 10px; }"
+            ]
+        );
     }
 
     #[test]
@@ -3163,6 +9463,36 @@ mod tests {
     }
 
     #[test]
+    fn xml_outer_html_preserves_namespaces_and_html_void_syntax() {
+        let doc = html::parse(
+            r#"<script>
+            const doc=document.implementation.createDocument(null,"");
+            const html="http://www.w3.org/1999/xhtml";
+            const anchor=doc.createElementNS(html,"a");
+            console.log(anchor.outerHTML);
+            anchor.appendChild(doc.createElementNS(html,"br"));
+            const child=doc.createElementNS("urn:example","x:child");
+            child.appendChild(doc.createElementNS(null,"item"));
+            anchor.appendChild(child);
+            console.log(anchor.outerHTML);
+            const root=new DOMParser().parseFromString(anchor.outerHTML,"application/xml").documentElement;
+            console.log(root.namespaceURI,root.lastChild.namespaceURI,root.lastChild.prefix,root.lastChild.firstChild.namespaceURI);
+            console.log(document.createElement('br').outerHTML);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                r#"<a xmlns="http://www.w3.org/1999/xhtml"></a>"#,
+                r#"<a xmlns="http://www.w3.org/1999/xhtml"><br /><x:child xmlns:x="urn:example"><item xmlns=""/></x:child></a>"#,
+                "http://www.w3.org/1999/xhtml urn:example x null",
+                "<br>"
+            ]
+        );
+    }
+
+    #[test]
     fn xml_mixed_text_and_cdata_preserve_style_and_script_order() {
         let doc = html::xml::parse_xml(
             r#"<html xmlns="http://www.w3.org/1999/xhtml"><head>
@@ -3173,7 +9503,8 @@ mod tests {
         assert_eq!(
             collect_style_sources(&doc, "https://example.com/"),
             vec![StyleSource::Inline(
-                "div { color: green; height: 3px; }".into()
+                "div { color: green; height: 3px; }".into(),
+                None
             )]
         );
         assert_eq!(
@@ -3203,7 +9534,7 @@ mod tests {
         let inline = sources
             .iter()
             .find_map(|s| match s {
-                StyleSource::Inline(t) => Some(t.clone()),
+                StyleSource::Inline(t, _) => Some(t.clone()),
                 _ => None,
             })
             .expect("an inline <style> source");
@@ -3239,8 +9570,8 @@ mod tests {
         let inline = sources
             .iter()
             .find_map(|s| match s {
-                StyleSource::Inline(t) => Some(t.clone()),
-                StyleSource::External(_) => None,
+                StyleSource::Inline(t, _) => Some(t.clone()),
+                StyleSource::External(_, _) => None,
             })
             .expect("an inline <style> source");
         assert!(
@@ -3280,10 +9611,409 @@ mod tests {
     }
 
     #[test]
+    fn sanitizer_config_is_canonical_private_and_reusable() {
+        let doc = html::parse(
+            r#"<p>old</p><script>
+          const el=document.querySelector("p"), s=new Sanitizer({elements:["b"],attributes:["title"]});
+          const copy=s.get();
+          console.log(s instanceof Sanitizer,copy.elements[0].namespace,copy.attributes[0].namespace,copy.dataAttributes);
+          copy.elements.length=0;
+          el.setHTML("<b title='ok'>yes</b><i>no</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          console.log(s.allowElement("i"),s.allowElement("i"),s.removeElement("b"));
+          el.setHTML("<b>no</b><i>yes</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          for(const cfg of [{elements:[],removeElements:[]},{attributes:["id",{name:"id",namespace:""}]}]){
+            try {new Sanitizer(cfg)}catch(e){console.log(e.name)}
+          }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true http://www.w3.org/1999/xhtml null true",
+                r#"<b title="ok">yes</b>"#,
+                "true false true",
+                "<i>yes</i>",
+                "TypeError",
+                "TypeError"
+            ]
+        );
+    }
+
+    #[test]
+    fn streaming_html_preserves_live_open_elements_across_writes() {
+        let doc = html::parse(
+            r#"<div></div><script>
+            const host=document.querySelector('div');
+            const writer=host.streamHTML({sanitizer:{replaceWithChildrenElements:['section']}}).getWriter();
+            (async()=>{
+                await writer.write('<article><section>');
+                const first=host.firstChild;
+                console.log(host.innerHTML);
+                await writer.write('<span>kept</span></section></article>');
+                await writer.close();
+                console.log(host.innerHTML,first===host.firstChild);
+            })();
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "<article></article>",
+                "<article><span>kept</span></article> true"
+            ]
+        );
+    }
+
+    #[test]
+    fn streaming_html_filters_complete_subtrees_across_chunk_boundaries() {
+        let doc = html::parse(
+            r#"<div>keep</div><script>
+          const host=document.querySelector('div');
+          try {host.streamHTML({sanitizer:{elements:['div'],removeElements:['div']}});}
+          catch(e){console.log(e.name,host.textContent);}
+          const config={elements:['div']};
+          const writer=host.streamHTML({sanitizer:config}).getWriter();
+          config.elements.push('span');
+          (async()=>{
+            await writer.write('<di');
+            await writer.write('v>A</div><sp');
+            console.log(host.innerHTML);
+            const first=host.firstChild;
+            await writer.write('an>B</span><!-- spl');
+            await writer.write('it -->');
+            await writer.close();
+            console.log(host.textContent,first===host.firstChild);
+          })();
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["TypeError keep", "<div>A</div>", "A true"]);
+    }
+
+    #[test]
+    fn sanitizer_set_html_filters_before_replacing_the_light_dom() {
+        let doc = html::parse(
+            r#"<article>old</article><script>
+          const host=document.querySelector("article"), root=host.attachShadow({mode:"open"});
+          host.setHTML("<b onclick=run()>yes</b><a href='java&#9;script:run()'>link</a><iframe>no</iframe>");
+          console.log(host.innerHTML,root===host.shadowRoot);
+          try {host.setHTML("new",{sanitizer:{elements:[],removeElements:[]}})} catch(e){console.log(e.name,host.textContent)}
+          host.setHTML("<p title='ok' id='no'><i>text</i></p>",{sanitizer:{elements:["p"],attributes:["title"],replaceWithChildrenElements:["i"]}});
+          console.log(host.innerHTML);
+          const script=document.createElement("script");
+          script.setHTML("ignored",{sanitizer:{}});
+          console.log(script.childNodes.length);
+          const tr=document.createElement("tr");
+          tr.setHTML("<td>x</td>");
+          console.log(tr.innerHTML);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "<b>yes</b><a>link</a> true",
+                "TypeError yeslink",
+                r#"<p title="ok">text</p>"#,
+                "0",
+                "<td>x</td>"
+            ]
+        );
+    }
+
+    #[test]
+    fn declarative_shadow_root_transfers_children_once_and_supports_hydration() {
+        let doc = html::parse(
+            r#"<article><template shadowrootmode=OPEN shadowrootdelegatesfocus><b>shadow</b></template><i>light</i><template shadowrootmode=closed>second</template></article>
+        <script>
+            const host=document.querySelector("article"),root=host.shadowRoot;
+            console.log(root.host===host,root.mode,root.delegatesFocus,root.innerHTML,
+                        host.children.length,host.firstChild.localName,host.querySelector("b")===null,
+                        host.querySelector("template").content.textContent);
+            try {host.attachShadow({mode:"closed"});} catch(e){console.log(e.name);}
+            console.log(root===host.attachShadow({mode:"open"}),root.childNodes.length);
+            try {host.attachShadow({mode:"open"});} catch(e){console.log(e.name);}
+            const box=document.createElement("div");
+            box.innerHTML="<template shadowrootmode=open>ignored</template>";
+            console.log(box.shadowRoot===null);
+            box.setHTMLUnsafe("<div><template shadowrootmode=closed>inside</template>outside</div>");
+            const closed=box.firstChild;console.log(closed.shadowRoot===null,closed.textContent,closed.innerHTML);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true open true <b>shadow</b> 2 i true second",
+                "NotSupportedError",
+                "true 0",
+                "NotSupportedError",
+                "true",
+                "true outside outside"
+            ]
+        );
+    }
+
+    #[test]
+    fn shadow_hosts_require_an_eligible_html_name_and_namespace() {
+        let doc = html::parse(
+            r#"<body><script>
+          const html = 'http://www.w3.org/1999/xhtml';
+          const svg = 'http://www.w3.org/2000/svg';
+          for (const mode of ['open', 'closed']) {
+            for (const [ns, name] of [[svg, 'article'], [svg, 'x-widget'], [null, 'div'],
+                                      ['', 'span'], [html, 'input'], [html, 'DIV']]) {
+              const host = document.createElementNS(ns, name);
+              try {
+                host.attachShadow({mode});
+                throw Error('invalid host accepted');
+              } catch (e) {
+                if (!(e instanceof DOMException) || e.name !== 'NotSupportedError') throw e;
+              }
+              if (host.shadowRoot || host.childNodes.length) throw Error('mutated invalid host');
+            }
+            for (const name of ['article', 'x-widget']) {
+              const host = document.createElementNS(html, name);
+              const root = host.attachShadow({mode});
+              root.innerHTML = '<span>child</span>';
+              if (!(root instanceof ShadowRoot) || !(root instanceof DocumentFragment)
+                  || root.host !== host || host.shadowRoot !== (mode === 'open' ? root : null)
+                  || root.querySelector('span').textContent !== 'child') throw Error('invalid root');
+            }
+            console.log(mode);
+          }
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(console, ["open", "closed"]);
+    }
+
+    #[test]
+    fn body_and_frameset_handlers_follow_their_owning_window() {
+        let doc = html::parse(
+            r#"<body><script>
+        const body=document.body;
+        for(const tag of ["body","frameset"]) {
+            const other=document.createElement(tag), f=()=>{};
+            other.onblur=f;
+            console.log(body.onblur===f,window.onblur===f);
+            window.onblur=null;
+            console.log(other.onblur===null,body.onblur===null);
+            window.onpageswap=f;
+            console.log(other.onpageswap===f);
+            other.onpageswap=null;
+            console.log(window.onpageswap===null);
+            other.onclick=f;
+            console.log(body.onclick===null,window.onclick===null);
+            window.count=0;
+            other.setAttribute("onresize","window.count++");
+            other.dispatchEvent(new Event("resize"));
+            window.dispatchEvent(new Event("resize"));
+            other.removeAttribute("onresize");
+            window.dispatchEvent(new Event("resize"));
+            console.log(window.count,window.onresize===null);
+        }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true true",
+                "true true",
+                "true",
+                "true",
+                "true true",
+                "1 true"
+            ]
+            .repeat(2)
+        );
+    }
+
+    #[test]
     fn no_scripts_yields_empty_console() {
         let doc = html::parse("<html><body><p>hi</p></body></html>");
         let (_doc, console) = run_scripts(doc, "https://example.com/");
         assert!(console.is_empty());
+    }
+
+    #[test]
+    fn dialog_button_commands_resolve_then_dispatch_before_default_action() {
+        let doc = html::parse(
+            r#"<dialog id=d></dialog><button commandfor=d command=show-modal></button><script>
+            const dialog=document.querySelector("dialog"), button=document.querySelector("button");
+            let received;
+            dialog.addEventListener("command",e=>{
+                received=e;
+                console.log(e instanceof CommandEvent,e.source===button,e.command,e.cancelable,e.isTrusted);
+                e.preventDefault();
+            },{once:true});
+            button.click();
+            dialog.dispatchEvent(received);
+            console.log(dialog.open,dialog.matches(':modal'),received.isTrusted);
+            dialog.addEventListener("command",()=>button.command='request-close',{once:true});
+            button.click();
+            console.log(dialog.open,dialog.matches(':modal'));
+            dialog.addEventListener('cancel',e=>e.preventDefault(),{once:true});
+            button.click();
+            console.log(dialog.open);
+            button.setAttribute('value','result');
+            button.click();
+            console.log(dialog.open,dialog.matches(':modal'),dialog.returnValue);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true show-modal true true",
+                "false false false",
+                "true true",
+                "true",
+                "false false result"
+            ]
+        );
+    }
+
+    #[test]
+    fn dialog_request_close_honors_cancel_and_queues_close() {
+        let doc = html::parse(
+            r#"<dialog></dialog><script>
+            const d=document.querySelector('dialog');
+            d.show();
+            d.addEventListener('cancel',e=>{ console.log(e.cancelable,e.bubbles); e.preventDefault(); },{once:true});
+            d.addEventListener('close',()=>console.log('close',d.returnValue));
+            d.requestClose('never');
+            console.log(d.open,d.matches(':modal'),d.returnValue==='');
+            d.requestClose('ok');
+            console.log(d.open,d.returnValue);
+            d.requestClose('ignored');
+            d.showModal();
+            console.log(d.open,d.matches(':modal'));
+            d.open=false;
+            d.open=true;
+            console.log(d.matches(':modal'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true false",
+                "true false true",
+                "false ok",
+                "true true",
+                "false",
+                "close ok"
+            ]
+        );
+    }
+
+    #[test]
+    fn popover_toggle_events_preserve_states_and_invokers() {
+        let doc = html::parse(
+            r#"<button popovertarget=panel>Open</button><div popover id=panel></div>
+        <script>
+            const button=document.querySelector('button'), panel=document.querySelector('div');
+            for (const type of ['beforetoggle','toggle']) panel.addEventListener(type,e=>{
+                console.log(e instanceof ToggleEvent,e.type,e.oldState,e.newState,e.source===button,e.cancelable);
+            });
+            button.click();
+            panel.togglePopover({force:false,source:button});
+            panel.addEventListener('beforetoggle',e=>e.preventDefault(),{once:true});
+            panel.showPopover();
+            console.log(panel.matches(':popover-open'));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true beforetoggle closed open true true",
+                "true toggle closed open true false",
+                "true beforetoggle open closed true false",
+                "true toggle open closed true false",
+                "true beforetoggle closed open false true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
+    fn popover_target_tracks_tree_and_id_changes() {
+        let mut engine = load_rendered(
+            "<button type=button popovertarget=panel></button>",
+            "popover-target.html",
+            320,
+            200,
+        );
+        let result = engine.console_eval(
+            r#"(() => {
+            const b = document.querySelector('button');
+            for (const mode of ['auto', 'hint']) {
+                const p = document.createElement('div');
+                p.popover = mode;
+                p.id = 'panel';
+                if (b.popoverTargetElement !== null) return 'missing';
+                document.body.appendChild(p);
+                if (b.popoverTargetElement !== p) return 'inserted';
+                p.id = 'other';
+                if (b.popoverTargetElement !== null) return 'renamed';
+                p.id = 'panel';
+                b.popoverTargetAction = 'ShOw';
+                b.click();
+                if (!p.matches(':popover-open')) return 'show';
+                b.popoverTargetAction = 'hide';
+                b.click();
+                if (p.matches(':popover-open')) return 'hide';
+                p.remove();
+                if (b.popoverTargetElement !== null) return 'removed';
+                b.popoverTargetElement = p;
+                if (b.popoverTargetElement !== null) return 'detached reference';
+                document.body.appendChild(p);
+                if (b.popoverTargetElement !== p) return 'explicit reference';
+                b.setAttribute('popovertarget', 'other');
+                if (b.popoverTargetElement !== null) return 'overridden reference';
+                b.setAttribute('popovertarget', 'panel');
+                p.remove();
+            }
+            return 'ok';
+        })()"#,
+        );
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn popover_display_follows_showing_state_without_inline_style_changes() {
+        let mut engine = load_rendered("<a popover>link</a>", "popover-display.html", 320, 200);
+        let result = engine.console_eval(
+            r#"(() => {
+            const anchor = document.querySelector('a');
+            const panel = document.createElement('div');
+            panel.setAttribute('popover','hint');
+            document.body.appendChild(panel);
+            const display = p => getComputedStyle(p).display;
+            for (const p of [anchor,panel]) {
+                if (display(p) !== 'none' || p.offsetWidth || p.offsetHeight) return 'visible initially';
+                p.showPopover();
+                if (display(p) === 'none' || !p.matches(':popover-open')) return 'not showing';
+                p.hidePopover();
+                if (display(p) !== 'none' || p.style.display !== '') return 'not hidden';
+                p.showPopover();
+                p.remove();
+                document.body.appendChild(p);
+                if (display(p) !== 'none') return 'still showing';
+                p.removeAttribute('popover');
+                if (display(p) === 'none') return 'still hidden';
+            }
+            return 'ok';
+        })()"#,
+        );
+        assert_eq!(result, "ok");
     }
 
     #[test]
@@ -3384,7 +10114,7 @@ mod tests {
             }
         }
         let mut fb = Framebuffer::new(400, 300);
-        let images: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+        let images: PageImages = HashMap::new();
         let no_canvas: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
         let no_faces: HashMap<String, SystemFont> = HashMap::new();
         paint_box(
@@ -3403,6 +10133,7 @@ mod tests {
             &no_canvas,
             &no_canvas,
             &no_canvas,
+            None,
             &[],
             &mut 0,
             &std::collections::HashMap::new(),
@@ -3449,7 +10180,7 @@ mod tests {
                 layout::layout_document(&doc, &computed, 100.0, 200.0, &M, &HashMap::new(), None);
             let mut fb = Framebuffer::new(100, 100);
             paint_gradient(&mut fb);
-            let imgs: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+            let imgs = PageImages::new();
             let no_canvas: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
             let no_faces: HashMap<String, SystemFont> = HashMap::new();
             paint_box(
@@ -3468,6 +10199,7 @@ mod tests {
                 &no_canvas,
                 &no_canvas,
                 &no_canvas,
+                None,
                 &[],
                 &mut 0,
                 &std::collections::HashMap::new(),
@@ -3532,7 +10264,7 @@ mod tests {
         );
         let mut fb = Framebuffer::new(w, h);
         fb.clear(Color::BLACK);
-        let imgs: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
+        let imgs = PageImages::new();
         let no_canvas: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
         let no_faces: HashMap<String, SystemFont> = HashMap::new();
         paint_box(
@@ -3551,6 +10283,7 @@ mod tests {
             &no_canvas,
             &no_canvas,
             &no_canvas,
+            None,
             &[],
             &mut 0,
             &std::collections::HashMap::new(),
@@ -3561,6 +10294,20 @@ mod tests {
     fn px_rgb(fb: &Framebuffer, x: i32, y: i32) -> [u8; 3] {
         let i = (y as u32 * fb.stride) as usize + (x as usize) * 4;
         [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
+    }
+
+    #[test]
+    fn text_decoration_line_serializes_the_set_in_grammar_order() {
+        let mut e = load_rendered("<div></div>", "decoration.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelector('div'),s=el.style;
+            s.textDecorationLine='overline underline';
+            const out=[s.textDecorationLine];
+            s.textDecorationLine='blink line-through underline overline';
+            s.textDecorationLine='overline overline';
+            out.push(s.textDecorationLine, getComputedStyle(el).textDecorationLine);
+            return out.join('|');
+        })()"#),"underline overline|underline overline line-through blink|underline overline line-through blink");
     }
 
     #[test]
@@ -3577,6 +10324,39 @@ mod tests {
         let first = rows(1);
         assert_eq!(first.len(), 2);
         assert_eq!(rows(6), [first[0] + 5, first[1] + 5]);
+    }
+
+    #[test]
+    fn percentage_ellipse_can_be_centered_outside_the_box() {
+        let fb = render_html(
+            r#"<body style="margin:0"><div style="height:100px;background:radial-gradient(50% 25% at 50% 105%,black,white)"></div></body>"#,
+            200,
+            100,
+        );
+        assert!(px_rgb(&fb, 100, 99)[0] < 80);
+        assert!(px_rgb(&fb, 100, 75)[0] > 245);
+        assert!(px_rgb(&fb, 150, 99)[0] < 160);
+        assert!(px_rgb(&fb, 199, 99)[0] > 245);
+    }
+
+    #[test]
+    fn gradient_underline_respects_size_and_bottom_offset() {
+        let fb = render_html(
+            r#"<body style="margin:0"><div style="width:80px;height:40px;background-color:black;background-image:linear-gradient(white, white);background-size:100% 2px;background-position:0 calc(100% - 8px);background-repeat:no-repeat"></div></body>"#,
+            100,
+            60,
+        );
+        for y in 0..40 {
+            assert_eq!(
+                px_rgb(&fb, 40, y),
+                if (30..32).contains(&y) {
+                    [255; 3]
+                } else {
+                    [0; 3]
+                },
+                "row {y}"
+            );
+        }
     }
 
     #[test]
@@ -3629,6 +10409,29 @@ mod tests {
     }
 
     #[test]
+    fn transparent_side_borders_form_a_dropdown_arrow() {
+        let e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0;background:white}
+            div {width:0;height:0;border-style:solid;border-width:10px 10px 0;
+                 border-color:rgb(255, 0, 0) transparent transparent}
+            section {width:10px;height:10px;border:5px solid;border-color:red blue green black}
+            </style><div></div><section></section>"#,
+            "browser_diagonal_border_joins.html",
+            100,
+            100,
+        );
+        assert_eq!(px_at(&e, 2, 0), (255, 0, 0));
+        assert_eq!(px_at(&e, 9, 8), (255, 0, 0));
+        assert_eq!(px_at(&e, 2, 8), (255, 255, 255));
+        assert_eq!(px_at(&e, 17, 8), (255, 255, 255));
+        assert_eq!(px_at(&e, 3, 10), (255, 0, 0));
+        assert_eq!(px_at(&e, 0, 13), (0, 0, 0));
+        assert_eq!(px_at(&e, 19, 13), (0, 0, 255));
+        assert_eq!(px_at(&e, 10, 29), (0, 128, 0));
+    }
+
+    #[test]
     fn rounded_alpha_borders_preserve_corners_and_side_colors() {
         let e = load_rendered("<body style='margin:0;background:white'><div style='width:36px;height:16px;border:2px solid red;border-radius:10px;border-color:color-mix(in srgb,red 24%,transparent)'></div><div style='width:36px;height:16px;border:2px solid #0000;border-left-color:blue'></div></body>", "browser_border_edges.html",80,80);
         assert_eq!(px_at(&e, 0, 0), (255, 255, 255));
@@ -3636,6 +10439,28 @@ mod tests {
         assert_eq!(px_at(&e, 20, 5), (255, 255, 255));
         assert_eq!(px_at(&e, 20, 20), (255, 255, 255));
         assert_eq!(px_at(&e, 0, 30), (0, 0, 255));
+    }
+
+    #[test]
+    fn inline_if_resolves_queries_before_substituting_the_selected_value() {
+        let doc = html::parse(
+            r#"<style>
+        body { --pick: if(style(--mode: enabled): var(--answer); else: var(--missing)); --mode:var(--flag); --flag: enabled; --answer: 21px; }
+        div { --flag: disabled; width: var(--pick); }
+        </style><body><div></div><script>
+        const el=document.body;
+        const read=()=>getComputedStyle(el).getPropertyValue("--pick");
+        console.log(read(),getComputedStyle(el.firstElementChild).width);
+        el.style.setProperty("--pick","if(style(--mode: disabled): var(--missing); else: 17px)");
+        console.log(read());
+        el.style.width="if(style(--mode: enabled): 13px; else: var(--missing))";
+        console.log(getComputedStyle(el).width);
+        el.style.setProperty("--pick","if(style(--mode): if(style(--flag: enabled): yes; else: no); else: never)");
+        console.log(read());
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(logs, ["21px 21px", "17px", "13px", "yes"]);
     }
 
     #[test]
@@ -3647,6 +10472,30 @@ mod tests {
         );
         assert_eq!(px_rgb(&fb, 1, 1), [0, 0, 0]);
         assert_eq!(px_rgb(&fb, 50, 20), [255, 0, 0]);
+    }
+
+    #[test]
+    fn hidden_viewport_suppresses_wheel_and_scrollbar_but_allows_script_scroll() {
+        for (name, rule) in [
+            ("root", "html{overflow-y:hidden}"),
+            ("body", "body{overflow:hidden}"),
+            ("clip", "html{overflow:clip}"),
+        ] {
+            let mut e=load_rendered(&format!("<!doctype html><style>body{{margin:0;background:white}}{rule}</style><body><div style='height:400px'></div>"),&format!("browser_hidden_scroll_{name}.html"),160,100);
+            assert_eq!(px_at(&e, 154, 12), (255, 255, 255));
+            e.scroll_at(50., 40., 40.);
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "0");
+            e.console_eval("window.scrollTo(0, 30)");
+            e.tick();
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "30");
+            e.console_eval("document.documentElement.style.overflow='auto'; document.body.style.overflow='visible'");
+            e.render();
+            e.scroll_at(50., 40., 40.);
+            e.render();
+            assert_eq!(e.console_eval("scrollY"), "70");
+        }
     }
 
     #[test]
@@ -3672,6 +10521,64 @@ mod tests {
     }
 
     #[test]
+    fn quarter_turn_preserves_nested_overflow_clips() {
+        let e=load_rendered(
+            "<!doctype html><body style='margin:0;background:white'><div style='width:80px;height:80px;transform:rotate(-90deg)'><div style='width:20px;height:40px;overflow:hidden'><div style='width:80px;height:80px;background:red'></div></div></div></body>",
+            "browser_rotated_overflow.html", 100, 100);
+        // The 20 by 40 clip rotates into the bottom left, now 40 by 20.
+        assert_eq!(px_at(&e, 32, 70), (255, 0, 0));
+        assert_eq!(px_at(&e, 32, 50), (255, 255, 255));
+        assert_eq!(px_at(&e, 50, 70), (255, 255, 255));
+    }
+
+    #[test]
+    fn inline_block_tagline_uses_last_line_baseline_beside_logo() {
+        let mut e = load_rendered(
+            r#"<style>body{margin:0;font:20px/24px sans-serif}
+            .logo{display:inline-block;width:120px;height:160px}
+            .tag{display:inline-block;margin-top:-40px}
+            .tag span{display:block}</style>
+            <div class="logo"></div><div class="tag"><span>A</span><span>B</span></div>
+            <div id="next">Next</div>"#,
+            "inline-tagline.html",
+            640,
+            400,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const box=q=>document.querySelector(q).getBoundingClientRect();
+            return [box('.tag').top>90,box('.tag span:last-child').top<box('.logo').bottom,
+                    box('#next').top>=box('.tag').bottom].join();
+        })()"#
+            ),
+            "true,true,true"
+        );
+    }
+
+    #[test]
+    fn inline_flex_and_grid_items_keep_their_own_border_boxes() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body {margin:0}
+            .row {display:flex}
+            .row > span {width:80px;height:10px}
+            #grid {display:inline-grid;grid-template-columns:90px}
+            #nested {display:inline-flex}
+            </style><body><div class="row"><span id="empty"></span><span id="shortText">hi</span></div>
+            <div id="grid"><span id="nested"><i id="child">hello</i></span></div><span id="plain">outside</span></body>"#,
+            "browser_item_blockification.html",
+            400,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("[empty,shortText].map(n=>n.getBoundingClientRect().width).join()"),
+            "80,80"
+        );
+        assert_eq!(e.console_eval("[empty,shortText,grid,nested,child,plain].map(n=>getComputedStyle(n).display).join()"),"block,block,inline-grid,flex,block,inline");
+    }
+
+    #[test]
     fn rounded_overflow_clips_child_background() {
         let e=load_rendered("<body style='margin:0;background:white'><div style='width:40px;height:20px;border-radius:10px;overflow:hidden'><div style='height:40px;background:red'></div></div></body>","browser_rounded_overflow.html",80,80);
         for (x, y) in [(0, 0), (39, 0), (39, 19), (0, 19), (20, 20)] {
@@ -3679,6 +10586,408 @@ mod tests {
         }
         assert_eq!(px_at(&e, 20, 0), (255, 0, 0));
         assert_eq!(px_at(&e, 2, 10), (255, 0, 0));
+    }
+
+    #[test]
+    fn centered_column_fits_wrapped_copy_and_padded_inline_links() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <style>
+                body { margin:0 }
+                main { display:flex; flex-direction:column; align-items:safe center; overflow:hidden }
+                p { margin:0; text-align:center; line-height:24px }
+                .copy { padding:0 5% }
+                span { padding:0 16px }
+            </style>
+            <main>
+                <a><p class="copy">A long introduction that should wrap onto multiple lines within this narrow column. Extra words ensure that even a compact typeface must wrap the opening text.</p></a>
+                <p class="actions"><a><span>Donate</span></a>&#8195;<a><span>Read more</span></a></p>
+            </main>"#,
+            "browser-flex-column-inline-links.html",
+            480,
+            300,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('p'),p=>{
+                    const r=p.getBoundingClientRect();
+                    return [r.left>=0 && r.right<=480, r.height>24].join();
+                }).join('|')"#
+            ),
+            "true,true|true,false"
+        );
+    }
+
+    #[test]
+    fn complementary_percentage_columns_share_a_wrapping_flex_line() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <style>
+                .card { display:flex; flex-wrap:wrap; width:454px; border:1px solid }
+                .card > div { flex:0 0 auto }
+                .photo { width:33.3333%; height:100px }
+                .description { width:66.6667% }
+                .extra { column-gap:0.01px }
+            </style>
+            <section class="card"><div class="photo"></div><div class="description">Event details</div></section>
+            <section class="card extra"><div class="photo"></div><div class="description">Event details</div></section>"#,
+            "browser-wrapping-percentage-columns.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('.card'),card=>{
+            const [image,text]=Array.from(card.children,el=>el.getBoundingClientRect());
+            return [Math.round(text.left-image.left),Math.round(text.top-image.top)].join();
+        }).join('|')"#
+            ),
+            "151,0|0,100"
+        );
+    }
+
+    #[test]
+    fn fractional_monospace_advances_fit_the_intrinsic_flex_width() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                .row {display:flex;justify-content:space-between;width:286px;font:11px/1.5 monospace}
+                .row b {font-weight:400}
+                .narrow {width:148px}
+            </style>
+            <div class="row"><span>stack</span><b>typescript · react · tailwind</b></div>
+            <div class="row narrow"><span>stack</span><b>typescript · react · tailwind</b></div>"#,
+            "browser-fractional-flex-text.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+                const box=q=>document.querySelector(q).getBoundingClientRect();
+                const value=box('.row b');
+                return value.height===16.5 && value.left>box('.row span').right &&
+                    value.right<=box('.row').right+0.01 && box('.narrow b').height>value.height;
+            })()"#
+            ),
+            "true"
+        );
+    }
+
+    #[test]
+    fn flex_rows_respect_width_limits_when_sharing_space() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}div{display:flex;width:100px}span{display:inline-block;height:10px}
+            #icon{min-width:10px}#fill{flex:1}
+            #a,#b{width:80px}#a{min-width:65px}
+            #c,#d{flex:1 1 0px}#c{max-width:30%;padding:0 2px;box-sizing:border-box}
+            #e,#f{flex:1 1 0px}#e{min-width:30px}
+            #wrap{flex-wrap:wrap}#first{min-width:70px}#last{width:40px}
+            </style><body><div><span id="icon"></span><span id="fill"></span></div>
+            <div><span id="a"></span><span id="b"></span></div>
+            <div><span id="c"></span><span id="d"></span></div>
+            <div><span id="e"></span><span id="f"></span></div>
+            <div id="wrap"><span id="first"></span><span id="last"></span></div></body>"#,
+            "browser_flex_width_bounds.html",
+            400,
+            200,
+        );
+        assert_eq!(e.console_eval("[icon,fill,a,b,c,d,e,f].map(n=>Math.round(n.getBoundingClientRect().width)).join()"),"10,90,65,35,30,70,50,50");
+        assert_eq!(
+            e.console_eval("last.getBoundingClientRect().top-first.getBoundingClientRect().top"),
+            "10"
+        );
+    }
+
+    #[test]
+    fn textarea_placeholder_respects_default_and_current_text() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}textarea{display:block;border:0;padding:0;height:60px;color:blue}
+            textarea::placeholder{color:red}
+            </style><textarea id="field" placeholder="Search">Default</textarea>"#,
+            "browser_textarea_placeholder.html",
+            300,
+            100,
+        );
+        let hint = |e: &Engine| {
+            (0..60).any(|y| {
+                (0..100).any(|x| {
+                    let (r, _, b) = px_at(e, x, y);
+                    r > b
+                })
+            })
+        };
+        assert!(!hint(&e));
+        e.console_eval("field.value=''");
+        e.render();
+        assert!(hint(&e));
+        e.console_eval("field.value='Typed'");
+        e.render();
+        assert!(!hint(&e));
+    }
+
+    #[test]
+    fn missing_values_follow_mutability_and_radio_group_selection() {
+        let doc = html::parse(
+            r#"<form id=f><input type=radio required name=x></form>
+        <input form=f type=radio name=x><input type=text>
+        <select required><option value="">choose</option><option value="">none</option></select>
+        <script>
+        const [a,b,t]=document.querySelectorAll("input"), s=document.querySelector("select");
+        const missing=()=>console.log(a.validity.valueMissing,b.validity.valueMissing,t.validity.valueMissing,s.validity.valueMissing);
+        missing();
+        b.checked=true;t.required=true;s.selectedIndex=1;missing();
+        a.required=false;b.checked=false;t.value='text';missing();
+        t.value='';console.log(t.validity.valueMissing);
+        t.readOnly=true;console.log(t.validity.valueMissing);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true false true",
+                "false false true false",
+                "false false false false",
+                "true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
+    fn validity_state_is_live_and_uses_full_value_patterns() {
+        let doc = html::parse(
+            r#"<input value=abc><script>
+        const el=document.querySelector('input'), validity=el.validity;
+        console.log(validity===el.validity, validity instanceof ValidityState,validity.valid);
+        el.pattern='[A-Z]+';
+        console.log(validity.patternMismatch,validity.valid);
+        el.value='';
+        console.log(validity.patternMismatch);
+        el.value='ABC';
+        console.log(validity.patternMismatch);
+        el.value='ABCD1';
+        console.log(validity.patternMismatch);
+        el.pattern='a)(b';
+        console.log(validity.patternMismatch);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true true",
+                "true false",
+                "false",
+                "false",
+                "true",
+                "false"
+            ]
+        );
+    }
+
+    #[test]
+    fn will_validate_tracks_type_and_disabled_ancestors() {
+        let doc = html::parse(
+            r#"<body><fieldset disabled><legend></legend><legend></legend></fieldset>
+        <input type=hidden><script>
+        const el=document.querySelector('input'), fs=document.querySelector('fieldset');
+        console.log(el.willValidate);
+        el.type='text';
+        console.log(el.willValidate);
+        el.disabled=true;
+        console.log(el.willValidate);
+        el.disabled=false;
+        fs.append(el);
+        console.log(el.willValidate);
+        fs.firstElementChild.append(el);
+        console.log(el.willValidate);
+        fs.children[1].append(el);
+        console.log(el.willValidate);
+        fs.disabled=false;
+        console.log(el.willValidate);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            ["false", "true", "false", "false", "true", "false", "true"]
+        );
+    }
+
+    #[test]
+    fn validation_dispatches_cancelable_non_bubbling_events_and_keeps_the_result() {
+        let doc = html::parse(
+            r#"<form id=f><input id=a></form><textarea form=f required></textarea><script>
+        const a=document.querySelector('input'), f=document.querySelector('form');
+        let calls=0,bubbles=0;
+        f.addEventListener('invalid',()=>bubbles++);
+        a.addEventListener('invalid',e=>{calls++;e.preventDefault(); console.log(e.cancelable,e.defaultPrevented);});
+        console.log(a.checkValidity(),a.reportValidity());
+        a.required=true;
+        console.log(a.checkValidity(),a.reportValidity(),calls,bubbles);
+        a.value='valid';
+        console.log(a.checkValidity(),f.checkValidity());
+        document.querySelector('textarea').value='ok';
+        console.log(f.reportValidity());
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "true true",
+                "true true",
+                "true true",
+                "false false 2 0",
+                "true false",
+                "true"
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_search_paints_its_full_width_below_a_single_navigation_row() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; background:#006dad }
+                nav { display:flex; justify-content:flex-end }
+                ul { padding:0; margin:0; line-height:22.4px }
+                li { display:inline }
+                a { display:inline-block; padding:32px 15px }
+                form { width:650px; margin:auto; text-align:center }
+                input { display:inline; box-sizing:border-box; width:100%; height:50px;
+                        padding:7px 50px 7px 7px; background:white; border:0 }
+            </style>
+            <nav><ul><li><a>Blog</a></li><li><a>Docs</a></li><li><a>Log in</a></li><li><a>Register</a></li></ul></nav>
+            <form><input type="search" placeholder="Search projects"></form>"#,
+            "browser-inline-search-field.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"new Set(Array.from(document.querySelectorAll('nav a'),
+                    a=>a.getBoundingClientRect().top)).size"#
+            ),
+            "1"
+        );
+        assert_eq!(px_at(&e, 800, 110), (255, 255, 255));
+        assert_eq!(px_at(&e, 300, 110), (0, 109, 173));
+        assert_eq!(
+            e.console_eval("document.querySelector('input').getBoundingClientRect().width"),
+            "650"
+        );
+    }
+
+    #[test]
+    fn placeholder_alpha_blends_over_the_input_background() {
+        let e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}input{display:block;border:0;padding:0;height:40px;font-size:18px;background:white}
+            input::placeholder{color:#00000040}
+            </style><input placeholder="Search">"#,
+            "browser_placeholder_alpha.html",
+            300,
+            100,
+        );
+        let darkest = (0..40)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .map(|(x, y)| px_at(&e, x, y).0)
+            .min()
+            .unwrap();
+        assert!((190..225).contains(&darkest), "{darkest}");
+    }
+
+    #[test]
+    fn flex_and_grid_inputs_keep_one_centered_editor_and_one_shadow() {
+        for display in ["flex", "inline-flex", "grid", "inline-grid"] {
+            let mut e = load_rendered(
+                &format!(
+                    r#"<!doctype html><style>
+                    body {{ margin:0 }}
+                    input {{ display:{display}; width:180px; height:48px; padding:0 12px;
+                        border:0; background:white; box-shadow:inset 0 0 0 2px red;
+                        font:16px/20px sans-serif; color:blue }}
+                    input::placeholder {{ color:blue }}
+                </style><input type="search" id="field" placeholder="Search">"#
+                ),
+                "browser_single_line_editor.html",
+                240,
+                80,
+            );
+            for script in ["", "field.focus()", "field.value='Search'"] {
+                if !script.is_empty() {
+                    e.console_eval(script);
+                    e.render();
+                }
+                let rows: Vec<_> = (0..48)
+                    .filter(|&y| {
+                        (10..120).any(|x| {
+                            let (r, _, b) = px_at(&e, x, y);
+                            b > r
+                        })
+                    })
+                    .collect();
+                assert!(
+                    !rows.is_empty() && rows.iter().all(|y| (11..37).contains(y)),
+                    "{display} {script}: {rows:?}"
+                );
+                let (r, _, b) = px_at(&e, 0, 24);
+                assert!(r > b, "missing outer shadow in {display} {script}");
+                assert!(
+                    (3..150).all(|x| (3..45).all(|y| {
+                        let (r, _, b) = px_at(&e, x, y);
+                        r <= b
+                    })),
+                    "duplicate shadow in {display} {script}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_input_centers_and_colors_only_its_placeholder() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+            body{margin:0}input{position:absolute;top:0;left:0;display:block;border:0;padding:0;height:60px;font:16px/20px sans-serif;color:blue;--hint:red}
+            input::placeholder{color:var(--hint)}
+            </style><input id="field" placeholder="Search">"#,
+            "browser_placeholder_paint.html",
+            300,
+            100,
+        );
+        let ink = |e: &Engine, red: bool| {
+            (0..60)
+                .filter(|&y| {
+                    (0..100).any(|x| {
+                        let (r, _, b) = px_at(e, x, y);
+                        if red {
+                            r > b
+                        } else {
+                            b > r
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = ink(&e, true);
+        assert!(
+            !rows.is_empty() && rows.iter().all(|y| (18..44).contains(y)),
+            "{rows:?}"
+        );
+        e.console_eval("field.focus()");
+        e.render();
+        assert_eq!(ink(&e, true), rows);
+        assert!(!ink(&e, false).is_empty());
+        assert!((0..60).any(|y| px_at(&e, 0, y) == (0, 0, 255)));
+        e.console_eval("field.blur()");
+        e.console_eval("field.value='Search'");
+        e.render();
+        assert_eq!(ink(&e, false), rows);
+        assert!(ink(&e, true).is_empty());
     }
 
     #[test]
@@ -3741,6 +11050,34 @@ mod tests {
     }
 
     #[test]
+    fn sharp_inset_shadow_follows_the_rounded_padding_edge() {
+        let fb = render_html(
+            r#"<body style="margin:0;background:white"><div style="width:40px;height:40px;border:2px solid blue;border-radius:10px;box-shadow:inset 0 0 0 1px silver"></div>"#,
+            64,
+            64,
+        );
+        assert_eq!(px_rgb(&fb, 20, 1), [0, 0, 255]);
+        assert_eq!(px_rgb(&fb, 20, 2), [192; 3]);
+        assert_eq!(px_rgb(&fb, 20, 3), [255; 3]);
+        assert_eq!(px_rgb(&fb, 2, 2), [255; 3]);
+        // The curved part of the ring crosses the diagonal.
+        assert!(px_rgb(&fb, 4, 4)[2] < 255);
+    }
+
+    #[test]
+    fn sharp_inset_shadow_offsets_the_hole_and_clips_to_the_box() {
+        let fb = render_html(
+            r#"<body style="margin:0;background:white"><div style="width:40px;height:40px;opacity:0.5;box-shadow:inset 4px 0 0 -1px black"></div>"#,
+            64,
+            64,
+        );
+        assert_eq!(px_rgb(&fb, 2, 20), [127; 3]);
+        assert_eq!(px_rgb(&fb, 3, 20), [255; 3]);
+        assert_eq!(px_rgb(&fb, 39, 20), [255; 3]);
+        assert_eq!(px_rgb(&fb, 43, 20), [255; 3]);
+    }
+
+    #[test]
     fn outer_shadows_leave_transparent_cards_clear() {
         for shadow in ["8px 0 0", "0 0 7px", "0 0 0 4px"] {
             let fb = render_html(
@@ -3756,6 +11093,144 @@ mod tests {
             // The top-right rounded cutout remains outside the border.
             assert!(px_rgb(&fb, 58, 22)[0] > 0, "{shadow}");
         }
+    }
+
+    #[test]
+    fn hidden_attribute_suppresses_layout_and_focus_unless_overridden() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>section {display:block}</style>
+            <body><a id="secret" href="/hidden" hidden>hidden</a>
+            <input id="picker" type="file" hidden="false">
+            <section id="shown" hidden tabindex="0">shown</section>
+            <div id="findable" hidden="UNTIL-FOUND">match</div></body>"#,
+            "browser_hidden_attr.html",
+            640,
+            480,
+        );
+        assert_eq!(e.console_eval("[secret,picker,shown,findable].map(n=>[getComputedStyle(n).display,n.getClientRects().length].join()).join('|')"), "none,0|none,0|block,1|block,1");
+        assert_eq!(
+            e.console_eval("shown.focus();secret.focus();document.activeElement.id"),
+            "shown"
+        );
+        assert_eq!(
+            e.console_eval("picker.hidden=false;picker.getClientRects().length"),
+            "1"
+        );
+    }
+
+    #[test]
+    fn input_type_changes_sanitize_live_values_and_reset_selection() {
+        let doc = html::parse(
+            r#"<body><input type=hidden><script>
+            const input = document.querySelector("input");
+            input.value = "  foo\r\nbar  ";
+            input.type = "text";
+            console.log(JSON.stringify([input.value, input.defaultValue, input.selectionStart]));
+            input.setSelectionRange(2,5,"backward");
+            input.setAttribute("type","search");
+            console.log(input.selectionStart, input.selectionEnd, input.selectionDirection);
+            input.type = 'url';
+            console.log(input.value);
+            input.type = 'number';
+            console.log(input.value === '', input.selectionStart === null);
+            input.type = 'range';
+            console.log(input.value);
+            input.type = 'color';
+            console.log(input.value);
+            input.type = "hidden";
+            input.value = "a\rb";
+            input.removeAttribute("type");
+            console.log(input.value, input.selectionStart);
+            input.type = "hidden";
+            if (input.value !== "ab") throw Error("unsanitized value returned");
+            input.type = "text";
+            input.value = "2024-02-29 09:15:00";
+            input.type = "datetime-local";
+            console.log(input.value);
+            input.type = "file";
+            try { input.value="a"; } catch(e) { console.log(e.name, input.value === ""); }
+        </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                r#"["  foobar  ","  foo\r\nbar  ",0]"#,
+                "2 5 backward",
+                "foobar",
+                "true true",
+                "50",
+                "#000000",
+                "ab 0",
+                "2024-02-29T09:15",
+                "InvalidStateError true"
+            ]
+        );
+    }
+
+    #[test]
+    fn input_step_uses_type_specific_units_and_aligned_limits() {
+        let mut e = load_rendered(
+            "<input type=number step=3 min=1 max=8>",
+            "step.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const i = document.querySelector('input');
+            const values = [];
+            i.value = '2';
+            i.stepUp(); values.push(i.value);
+            i.stepUp(5); values.push(i.value);
+            i.stepDown(5); values.push(i.value);
+            i.removeAttribute('min'); i.removeAttribute('max');
+            i.step = '0.3'; i.value = '1.2'; i.stepDown(); values.push(i.value);
+            i.type = 'date'; i.step = '0'; i.value = '2024-02-28';
+            i.stepUp(); values.push(i.value);
+            i.step = 'any';
+            try { i.stepDown(); } catch(e) { values.push(e.name); }
+            i.type = 'text'; i.step = '2';
+            try { i.stepUp(); } catch(e) { values.push(e.name); }
+            values.join('|')
+        "#
+            ),
+            "4|7|1|0.9|2024-02-29|InvalidStateError|InvalidStateError"
+        );
+    }
+
+    #[test]
+    fn input_value_as_number_uses_utc_and_the_live_sanitized_value() {
+        let mut e = load_rendered("<input type=date>", "value-as-number.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const i = document.querySelector('input');
+            const values = [Number.isNaN(i.valueAsNumber)];
+            i.value = '2019-02-29';
+            values.push(Number.isNaN(i.valueAsNumber));
+            i.value = '2016-02-29';
+            values.push(i.valueAsNumber);
+            i.valueAsNumber = -86400000;
+            values.push(i.value);
+            i.type = 'number';
+            i.value = '1e3';
+            values.push(i.valueAsNumber);
+            i.valueAsNumber = -1.125;
+            values.push(i.value);
+            i.valueAsNumber = NaN;
+            values.push(i.value === '');
+            i.type = 'range';
+            i.valueAsNumber = 120;
+            values.push(i.valueAsNumber);
+            i.type = 'text';
+            try { i.valueAsNumber = 0; } catch(e) { values.push(e.name); }
+            values.join('|')
+        "#
+            ),
+            "true|true|1456704000000|1969-12-31|1000|-1.125|true|100|InvalidStateError"
+        );
     }
 
     #[test]
@@ -3808,6 +11283,29 @@ mod tests {
         // Far above-left of everything: untouched background.
         let bg = px_rgb(&fb, 5, 5);
         assert_eq!(bg, [0, 0, 0], "top-left should be background black");
+    }
+
+    #[test]
+    fn dom_matrix_aliases_share_components_and_preserve_dimension() {
+        let mut e = load_rendered("<body></body>", "dom-matrix.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const m = new DOMMatrix();
+            const checks = [m.is2D, m.isIdentity, m.m11, m.m41, m.m42, m.m43, m.m44];
+            m.a = 2; m.m12 = -3; m.c = 4; m.m22 = 5; m.e = 6; m.m42 = 7;
+            checks.push(m.m11, m.b, m.m21, m.d, m.m41, m.f, m.isIdentity);
+            const r = new DOMMatrixReadOnly(m);
+            m.m43 = 5;
+            m.m43 = 0;
+            checks.push(m.is2D, r.is2D, Reflect.set(r,"a",1), r.a);
+            const css = new DOMMatrix("scale(2) translate(3px, 5px)");
+            checks.push(css.e,css.f,new CSSMatrixComponent(css).is2D);
+            checks.join('|')
+        "#
+            ),
+            "true|true|1|0|0|0|1|2|-3|4|5|6|7|false|false|true|false|2|6|10|true"
+        );
     }
 
     #[test]
@@ -3989,6 +11487,111 @@ mod tests {
         assert!(
             s < n,
             "superscript run ({s}) should sit above the normal run ({n})"
+        );
+    }
+
+    #[test]
+    fn font_family_rejects_invalid_tokens_before_replacing_declarations() {
+        let doc = html::parse(
+            r#"<style>div {font-family: serif; font-family: 0simple}</style><div></div>
+               <script>
+                 const el = document.querySelector('div'), s = el.style;
+                 console.log(getComputedStyle(el).fontFamily);
+                 s.fontFamily = '"0simple"';
+                 for (const invalid of ['0simple', '-1abc', 'A,,B', 'simple!', 'simple, inherit', 'a "b"'])
+                   s.fontFamily = invalid;
+                 console.log(s.fontFamily);
+                 s.fontFamily = '\\30 simple, 納豆嫌い, a\\,b';
+                 console.log(s.fontFamily);
+                 s.font = '16px serif';
+                 s.font = 'italic 12px/1.5 0simple';
+                 console.log(s.font);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                "serif",
+                r#""0simple""#,
+                r#""0simple", 納豆嫌い, "a,b""#,
+                "16px serif"
+            ]
+        );
+    }
+
+    #[test]
+    fn font_size_adjust_invalid_writes_preserve_the_metric_and_value() {
+        let mut e = load_rendered("<div></div>", "adjust.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.fontSizeAdjust='cap-height 0.8';
+            for (const bad of ['auto', '-0.1', 'ex-height', 'none from-font', 'em 0.2', '0.5 ch-width', 'ic-height none']) {
+                s.setProperty('font-size-adjust',bad);
+            }
+            const out=[s.fontSizeAdjust];
+            for(const value of ['ex-height 0.5','ic-width from-font','ch-width calc(0.5 + 1)','none']){
+                s.fontSizeAdjust=value;
+                out.push(s.fontSizeAdjust);
+            }
+            return out.join('|')
+        })()"#),"cap-height 0.8|0.5|ic-width from-font|ch-width calc(1.5)|none");
+    }
+
+    #[test]
+    fn font_shorthand_serializes_family_and_only_nondefault_components() {
+        let doc = html::parse(
+            r#"<div></div><script>
+                 const el = document.querySelector('div'), s = el.style;
+                 s.font = 'normal xx-small/normal serif';
+                 console.log(s.font, s.fontSize, s.fontFamily, getComputedStyle(el).font);
+                 s.font = 'condensed bold small-caps italic 20px/1.5 FB Armada';
+                 console.log(s.font);
+                 console.log(getComputedStyle(el).font);
+                 s.fontFamily = 'Menu';
+                 s.lineHeight = 'normal';
+                 console.log(s.font);
+               </script>"#,
+        );
+        let (_, console) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            console,
+            [
+                "xx-small serif xx-small serif 9px serif",
+                "italic small-caps bold condensed 20px / 1.5 FB Armada",
+                "italic small-caps 700 condensed 20px / 30px FB Armada",
+                "italic small-caps bold condensed 20px Menu"
+            ]
+        );
+    }
+
+    #[test]
+    fn corner_shapes_expand_and_recombine_physical_and_logical_edges() {
+        let doc = html::parse(
+            r#"<body><script>
+        const s=document.body.style;
+        s.cornerTopLeftShape='round';
+        console.log(s.cornerTopLeftShape);
+        s.cornerShape='bevel superellipse(.5) bevel superellipse(.5)';
+        console.log(s.cornerShape,s.cornerTopRightShape,s.cornerBottomLeftShape);
+        s.cornerBottomShape='square notch';
+        console.log(s.cornerShape);
+        s.cornerInlineEndShape='scoop superellipse(calc(1 + 1))';
+        console.log(s.cornerStartEndShape,s.cornerEndEndShape);
+        s.cornerShape='superellipse(4px)';
+        console.log(s.cornerShape,CSS.supports("corner-shape","auto"));
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "round",
+                "bevel superellipse(0.5) superellipse(0.5) superellipse(0.5)",
+                "bevel superellipse(0.5) notch square",
+                "scoop superellipse(calc(2))",
+                "bevel superellipse(0.5) notch square false"
+            ]
         );
     }
 
@@ -4196,6 +11799,53 @@ mod tests {
     // --- ES module collection / import extraction / specifier rewrite -------------------
 
     #[test]
+    fn startup_modules_mount_localized_navigation_from_json_context() {
+        let mut engine = load_rendered(
+            r#"<html><head>
+              <script id="startup" type="application/json">{"locale":"en-us","product":"Writer"}</script>
+              <script type="module">
+                window.startup = JSON.parse(document.getElementById('startup').textContent);
+              </script>
+              <script type="module">
+                const {locale, product} = window.startup;
+                const base = '/' + locale + '/';
+                history.replaceState(null, '', base);
+                document.title = product;
+                document.getElementById('root').innerHTML =
+                  '<nav><a href="features">Features</a><a href="login">Sign in</a></nav>';
+                document.getElementById('splash').remove();
+              </script>
+            </head><body style="margin:0">
+              <div id="splash">Loading</div><div id="root"></div>
+            </body></html>"#,
+            "browser_localized_navigation.html",
+            1280,
+            800,
+        );
+        assert_eq!(engine.console_eval("document.title"), "Writer");
+        // Root-relative file URLs retain the volume of the temporary file on Windows.
+        let path = engine.console_eval("location.pathname");
+        let expected = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .join("en-us/");
+        let expected = expected.to_string_lossy().replace('\\', "/");
+        assert_eq!(path, format!("/{}", expected.trim_start_matches('/')));
+        assert_eq!(engine.console_eval("document.links.length"), "2");
+        assert_eq!(
+            engine.console_eval("document.getElementById('root').offsetHeight > 0"),
+            "true"
+        );
+        let visible = engine.visible_text();
+        assert!(
+            visible.contains("Features") && visible.contains("Sign in"),
+            "{visible}"
+        );
+        assert!(!visible.contains("Loading"));
+    }
+
+    #[test]
     fn collect_module_entries_picks_module_scripts() {
         let doc = html::parse(
             r#"<html><body>
@@ -4224,6 +11874,46 @@ mod tests {
         assert!(!classic
             .iter()
             .any(|s| matches!(s, ScriptSource::External(u) if u.ends_with("app.js"))));
+    }
+
+    #[test]
+    fn editor_module_hides_the_loading_overlay_when_the_workbench_is_ready() {
+        let mut engine = load_rendered(
+            r#"<style>
+                body { margin: 0 }
+                #splash.loading { position:fixed; inset:0; background:red; z-index:10 }
+                main { height:100vh; background:#202020; color:white }
+            </style><body>
+            <script>
+                const splash = document.createElement('div');
+                splash.id = 'splash';
+                document.body.appendChild(splash);
+                setTimeout(() => splash.classList.add('loading'), 0);
+            </script>
+            <script type="module">
+                const pane = document.createElement('main');
+                pane.innerHTML = '<button>Open Folder</button>';
+                document.body.appendChild(pane);
+                requestAnimationFrame(() => {
+                    document.getElementById('splash').style.display = 'none';
+                    document.title = 'Workspace';
+                });
+            </script></body>"#,
+            "browser_editor_startup.html",
+            1280,
+            800,
+        );
+        for _ in 0..4 {
+            engine.tick();
+        }
+        assert_eq!(engine.console_eval("document.title"), "Workspace");
+        assert_eq!(
+            engine.console_eval("document.querySelector('#splash.loading').offsetHeight"),
+            "0"
+        );
+        assert!(engine.visible_text().contains("Open Folder"));
+        engine.render();
+        assert_eq!(px_at(&engine, 640, 400), (32, 32, 32));
     }
 
     #[test]
@@ -4347,6 +12037,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ice_candidate_validates_metadata_and_keeps_signaling_fields() {
+        let mut e = load_rendered("<body></body>", "ice-candidate.html", 320, 200);
+        assert_eq!(e.console_eval(r#"
+            const results = [];
+            for (const args of [[], [{}], [{candidate:'only'}]]) {
+                try { new RTCIceCandidate(...args); } catch(e) {results.push(e.name);}
+            }
+            const text='candidate:f 1 UDP 25 192.0.2.1 5000 typ host';
+            const candidate=new RTCIceCandidate({candidate:text,sdpMLineIndex:0,
+                usernameFragment:'u',relayProtocol:'udp',url:'stun:example.org'});
+            const signaled = new RTCIceCandidate(JSON.parse(JSON.stringify(candidate)));
+            const invalid = new RTCIceCandidate({candidate:'invalid',sdpMid:'audio'});
+            results.push(signaled.candidate===text, signaled.sdpMLineIndex,signaled.usernameFragment,
+                signaled.component,signaled.port, signaled.url===null,invalid.candidate,invalid.foundation===null);
+            results.join('|')
+        "#), "TypeError|TypeError|TypeError|true|0|u|rtp|5000|true|invalid|true");
     }
 
     #[test]
@@ -4647,6 +12356,44 @@ mod tests {
     }
 
     #[test]
+    fn late_stylesheet_events_follow_link_identity_and_href() {
+        let dir = std::env::temp_dir().join(format!("browser-late-css-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(dir.join("ready.css"), "#target { width: 137px }").unwrap();
+        std::fs::write(
+            &path,
+            "<html><head></head><body><div id=target></div></body></html>",
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        e.console_eval(r#"
+            window.events = [];
+            window.addSheet = function() {
+                const link = document.createElement('link');
+                link.rel = 'stylesheet';
+                link.href = 'ready.css';
+                link.addEventListener('load', () => events.push(document.getElementById('target').offsetWidth));
+                link.onerror = () => events.push('error');
+                document.head.appendChild(link);
+                return link;
+            };
+            window.sheetLink = addSheet();
+        "#);
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join(',')"), "137");
+        e.console_eval("sheetLink.remove(); window.sheetLink = addSheet()");
+        e.tick();
+        e.console_eval("sheetLink.href = 'missing.css'");
+        e.tick();
+        e.tick();
+        assert_eq!(e.console_eval("events.join(',')"), "137,137,error");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn navigation_delivers_stylesheet_events_after_layout() {
         let dir = std::env::temp_dir().join(format!("browser-css-events-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4698,6 +12445,194 @@ mod tests {
             ]
         };
         (e, Box::new(at))
+    }
+
+    #[test]
+    fn blob_image_bitmap_crops_and_draws_an_immutable_snapshot() {
+        let mut img = image::RgbaImage::from_pixel(3, 2, image::Rgba([0, 0, 255, 255]));
+        img.put_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let html = format!(
+            r#"<body style="margin:0"><canvas width="3" height="2"></canvas><script>
+            const blob = new Blob([new Uint8Array({png:?})], {{type:'image/png'}});
+            const canvas = document.querySelector('canvas');
+            const c = canvas.getContext('2d');
+            const result = [];
+            const whole = createImageBitmap(blob);
+            result.push(whole instanceof Promise);
+            Promise.all([whole, createImageBitmap(blob,1,1,1,1)]).then(([full, crop])=>{{
+                result.push(full instanceof ImageBitmap,full.width,full.height,crop.width,crop.height);
+                c.drawImage(full,0,0);
+                c.drawImage(crop,0,0);
+                crop.close();
+                result.push(crop.width,crop.height,Array.from(c.getImageData(0,0,2,1).data));
+                const p3=c.getImageData(0,0,1,1,{{colorSpace:'display-p3'}});
+                result.push(p3.colorSpace,p3.data[0] < 240 && p3.data[1] > 45 && p3.data[2] > 30);
+            }});
+            createImageBitmap(blob,0,0,0,1).catch(e=>window.emptyCrop=e.name);
+            createImageBitmap(new Blob(['bad'])).catch(e=>window.badImage=e.name);
+        </script></body>"#
+        );
+        let (mut e, at) = canvas_render_px(&html, "browser-blob-bitmap.html");
+        assert_eq!(
+            e.console_eval("result.join('|')"),
+            "true|true|3|2|1|1|0|0|255,0,0,255,0,0,255,255|display-p3|true"
+        );
+        assert_eq!(
+            e.console_eval("emptyCrop+'|'+badImage"),
+            "RangeError|InvalidStateError"
+        );
+        assert_eq!(at(e.render(), 0, 0), [255, 0, 0, 255]);
+    }
+
+    #[cfg(not(feature = "experimental-webgl"))]
+    #[test]
+    fn webgl_default_build_does_not_offer_contexts() {
+        let (mut e, _) = canvas_render_px("<canvas></canvas>", "browser_no_webgl.html");
+        assert_eq!(e.console_eval("var c=document.querySelector('canvas'); [typeof WebGLRenderingContext,c.getContext('webgl')===null,c.getContext('experimental-webgl')===null,!!c.getContext('2d')].join()"), "undefined,true,true,true");
+    }
+
+    #[cfg(feature = "experimental-webgl")]
+    #[test]
+    fn webgl_triangle_matches_canvas_and_lower_left_readback() {
+        let html = r#"<body style="margin:0"><canvas width="32" height="32"></canvas><script>
+          var c=document.querySelector('canvas'), g=c.getContext('webgl');
+          function shader(type,src){
+            const shader=g.createShader(type);
+            g.shaderSource(shader,src);
+            g.compileShader(shader);
+            if(!g.getShaderParameter(shader,g.COMPILE_STATUS)) throw Error(g.getShaderInfoLog(shader));
+            return shader;
+          }
+          var p=g.createProgram();
+          g.attachShader(p,shader(g.VERTEX_SHADER,'attribute vec2 pos; void main(){gl_Position=vec4(pos,0.0,1.0);}'));
+          g.attachShader(p,shader(g.FRAGMENT_SHADER,'precision mediump float; uniform vec4 tint; void main(){gl_FragColor=tint;}'));
+          g.linkProgram(p);
+          g.useProgram(p);
+          g.uniform4f(g.getUniformLocation(p,'tint'),1,0,0,1);
+          g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());
+          g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1, 1,-1, -1,1]),g.STATIC_DRAW);
+          var index=g.getAttribLocation(p,'pos');
+          g.enableVertexAttribArray(index);
+          g.vertexAttribPointer(index,2,g.FLOAT,false,0,0);
+          g.clearColor(0,0,1,1);
+          g.clear(g.COLOR_BUFFER_BIT);
+          g.drawArrays(g.TRIANGLES,0,3);
+          function pixel(x,y){
+            const v=new Uint8Array(4);
+            g.readPixels(x,y,1,1,g.RGBA,g.UNSIGNED_BYTE,v);
+            return v.join();
+          }
+        </script>"#;
+        let (mut e, at) = canvas_render_px(html, "browser_webgl_triangle.html");
+        assert_eq!(e.console_eval("[g instanceof WebGLRenderingContext,g===c.getContext('experimental-webgl'),c.getContext('2d')===null,c.getContext('webgl2')===null,g.getProgramParameter(p,g.LINK_STATUS),g.getParameter(g.MAX_VERTEX_ATTRIBS),g.getError()].join()"),"true,true,true,true,true,8,0");
+        assert_eq!(
+            e.console_eval("[pixel(2,2),pixel(29,29),g.getError()].join()"),
+            "255,0,0,255,0,0,255,255,0"
+        );
+        let fb = e.render();
+        assert_eq!(at(fb, 2, 29), [255, 0, 0, 255]);
+        assert_eq!(at(fb, 29, 2), [0, 0, 255, 255]);
+        assert_eq!(e.console_eval("g.drawArrays(g.TRIANGLES,1,3); [g.getError()===g.INVALID_OPERATION,g.getError()].join()"),"true,0");
+        assert_eq!(e.console_eval("g.enable(g.SCISSOR_TEST);g.scissor(1,1,2,2);g.clearColor(0,1,0,1);g.clear(g.COLOR_BUFFER_BIT);[pixel(2,2),pixel(3,3),pixel(-1,0)].join()"), "0,255,0,255,255,0,0,255,0,0,0,0");
+        assert_eq!(
+            e.console_eval("c.width=16;[g.drawingBufferWidth,pixel(2,2)].join()"),
+            "16,0,0,0,0"
+        );
+        assert_eq!(e.console_eval("var bad=g.createShader(g.VERTEX_SHADER);g.shaderSource(bad,'void main(){gl_Position=unknown;}');g.compileShader(bad);[g.getShaderParameter(bad,g.COMPILE_STATUS),!!g.getShaderInfoLog(bad)].join()"),"false,true");
+    }
+
+    #[cfg(feature = "experimental-webgl")]
+    #[test]
+    fn webgl_indexed_draws_validate_offsets_and_enable_uint_per_context() {
+        let html = r#"<canvas width="8" height="8"></canvas><script>
+        var g=document.querySelector('canvas').getContext('webgl');
+        var program=g.createProgram();
+        function attach(type,src){
+            var shader=g.createShader(type);
+            g.shaderSource(shader,src);
+            g.compileShader(shader);
+            g.attachShader(program,shader);
+        }
+        attach(g.VERTEX_SHADER,'attribute vec2 uv; void main(){gl_Position=vec4(uv,0.,1.);}');
+        attach(g.FRAGMENT_SHADER,'precision mediump float; void main(){gl_FragColor=vec4(1.);}');
+        g.linkProgram(program);
+        g.useProgram(program);
+        var positions=g.createBuffer();
+        g.bindBuffer(g.ARRAY_BUFFER,positions);
+        g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),g.STATIC_DRAW);
+        g.enableVertexAttribArray(0);
+        g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);
+        g.bindBuffer(g.ELEMENT_ARRAY_BUFFER,g.createBuffer());
+        function indices(arr){g.bufferData(g.ELEMENT_ARRAY_BUFFER,arr,g.STATIC_DRAW)}
+        function draw(type,offset){
+            g.drawElements(g.TRIANGLES,3,type,offset);
+            return g.getError();
+        }
+        function red(x){
+            var v=new Uint8Array(4);
+            g.readPixels(x,x,1,1,g.RGBA,g.UNSIGNED_BYTE,v);
+            return v[0];
+        }
+        indices(new Uint16Array([0,1,2,2,1,3]));
+        </script>"#;
+        let (mut e, _) = canvas_render_px(html, "browser_webgl_index_buffer.html");
+        assert_eq!(e.console_eval("[draw(g.UNSIGNED_SHORT,6),red(1),red(6),draw(g.UNSIGNED_SHORT,1)===g.INVALID_OPERATION,draw(g.UNSIGNED_SHORT,8)===g.INVALID_OPERATION].join()"),"0,0,255,true,true");
+        assert_eq!(e.console_eval("indices(new Uint8Array([0,1,4]));[draw(g.UNSIGNED_BYTE,0)===g.INVALID_OPERATION,red(1)].join()"),"true,0");
+        assert_eq!(e.console_eval("indices(new Uint32Array([0,1,2]));[draw(g.UNSIGNED_INT,0)===g.INVALID_ENUM,g.getSupportedExtensions().includes('OES_element_index_uint'),g.getExtension('unknown')===null,!!g.getExtension('OES_element_index_uint'),draw(g.UNSIGNED_INT,0),red(1)].join()"),"true,true,true,true,0,255");
+        assert_eq!(
+            e.console_eval(
+                "g.bindBuffer(g.ELEMENT_ARRAY_BUFFER,positions);g.getError()===g.INVALID_OPERATION"
+            ),
+            "true"
+        );
+    }
+
+    #[cfg(feature = "experimental-webgl")]
+    #[test]
+    fn webgl_rejects_excessive_allocations_and_missing_arguments() {
+        let (mut e, _) = canvas_render_px(
+            "<canvas width=4 height=4></canvas>",
+            "browser_webgl_limits.html",
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            var c=document.querySelector("canvas"), g=c.getContext("webgl");
+            function missing(){try{g.clearColor(1)}catch(e){return e instanceof TypeError}}
+            var buf=g.createBuffer();
+            g.bindBuffer(g.ARRAY_BUFFER,buf);
+            g.vertexAttribPointer(0,2,g.FLOAT,false,0,4294967296);
+            var invalidOffset=g.getError()===g.INVALID_VALUE;
+            g.drawElements(g.TRIANGLES,3,g.UNSIGNED_BYTE,4294967296);
+            invalidOffset=invalidOffset && g.getError()===g.INVALID_VALUE;
+            var huge=new Uint8Array(16777217);
+            Object.defineProperty(huge,"byteLength",{value:1});
+            g.bufferData(g.ARRAY_BUFFER,huge,g.STATIC_DRAW);
+            [g.getError()===g.OUT_OF_MEMORY,invalidOffset && missing(),g.getError()].join()
+        "#
+            ),
+            "true,true,0"
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"
+            g.readPixels(0,0,2147483647,2147483647,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array(4));
+            c.width=8192; c.height=8192;
+            [g.getError()===g.INVALID_OPERATION,g.drawingBufferWidth,__canvasLists().length].join()
+        "#
+            ),
+            "true,0,0"
+        );
+        assert_eq!(e.console_eval(r#"
+            c.width=4; c.height=4;
+            var contexts=[g];
+            for(let i=0;i<4;i++) contexts.push(document.createElement('canvas').getContext('webgl'));
+            [g.drawingBufferWidth,contexts.filter(Boolean).length,contexts[4]===null,c.getContext('webgl')===g].join()
+        "#),"4,4,true,true");
     }
 
     #[test]
@@ -4846,6 +12781,36 @@ mod tests {
         assert_eq!(
             runs, 1,
             "collapsed shared edge should be a single line, found {runs} dark runs"
+        );
+    }
+
+    #[test]
+    fn fixed_navigation_cell_survives_a_wide_neighbor() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <style>
+                body { margin:0 }
+                table { border-spacing:0 }
+                td { padding:0; vertical-align:top }
+                .wide { width:1200px; height:60px }
+            </style>
+            <table><tr>
+                <td width="160"><a href="news">Recent News</a></td>
+                <td><div class="wide"></div></td>
+            </tr></table>"#,
+            "browser-navigation-table-minimum.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('td'),c=>c.getBoundingClientRect().width).join()"#
+            ),
+            "160,1200"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(10,8)===document.querySelector('a')"),
+            "true"
         );
     }
 

@@ -137,10 +137,7 @@ pub fn parse(input: &str) -> Option<Json> {
     p.skip_ws();
     let v = p.value()?;
     p.skip_ws();
-    if p.i != p.b.len() {
-        // Trailing garbage; tolerate it (some clients send a trailing newline already handled by ws).
-    }
-    Some(v)
+    (p.i == p.b.len()).then_some(v)
 }
 
 struct Parser<'a> {
@@ -329,17 +326,34 @@ impl<'a> Parser<'a> {
         Some(v)
     }
 
+    fn digits(&mut self) -> Option<()> {
+        let start = self.i;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        (self.i > start).then_some(())
+    }
+
     fn number(&mut self) -> Option<Json> {
         let start = self.i;
         if self.peek() == Some(b'-') {
             self.i += 1;
         }
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() || c == b'.' || c == b'e' || c == b'E' || c == b'+' || c == b'-' {
+        if self.peek() == Some(b'0') {
+            self.i += 1;
+        } else {
+            self.digits()?;
+        }
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            self.digits()?;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.i += 1;
-            } else {
-                break;
             }
+            self.digits()?;
         }
         let s = std::str::from_utf8(&self.b[start..self.i]).ok()?;
         s.parse::<f64>().ok().map(Json::Num)
@@ -349,6 +363,14 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enforce_json_number_syntax() {
+        for malformed in ["+10", "01", "10.", ".1", "1e", "0 extra"] {
+            assert!(parse(malformed).is_none(), "{malformed}");
+        }
+        assert_eq!(parse("-1.2e+2"), Some(Json::Num(-120.0)));
+    }
 
     #[test]
     fn roundtrip_object() {

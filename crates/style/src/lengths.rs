@@ -10,6 +10,23 @@ pub enum EdgeSide {
     All,
 }
 
+/// The shell exposes one CSS viewport without retractable browser chrome.
+/// Small, large and dynamic viewport sizes therefore coincide on resize.
+fn viewport_length(value: f32, unit: &str) -> Option<f32> {
+    let basis = match unit {
+        "vw" | "svw" | "lvw" | "dvw" => assumed_viewport_width(),
+        "vh" | "svh" | "lvh" | "dvh" => assumed_viewport_height(),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => {
+            assumed_viewport_width().min(assumed_viewport_height())
+        }
+        "vmax" | "svmax" | "lvmax" | "dvmax" => {
+            assumed_viewport_width().max(assumed_viewport_height())
+        }
+        _ => return None,
+    };
+    Some(value * basis / 100.0)
+}
+
 /// Evaluate a CSS length value that may use the math functions `min()`, `max()`, `clamp()`, and
 /// `calc()`, resolving to a final px `f32`. `font_size_px` is the element's font size, used to
 /// resolve `em` (and is the basis for `%` would-be percentages — but percentages in lengths are
@@ -33,26 +50,93 @@ pub fn eval_with_container_height(
     font_size_px: f32,
     container_height: Option<f32>,
 ) -> Option<f32> {
-    eval_math(value, Some(font_size_px), container_height)
+    eval_math(
+        value,
+        Some(font_size_px),
+        container_height,
+        assumed_viewport_width(),
+    )
+}
+
+/// For font-size and line-height, percentages in math expressions resolve
+/// against the same font size as em units.
+pub(crate) fn font_length(value: &str, size: f32) -> Option<f32> {
+    eval_math(value, Some(size), None, size).map(|n| n.max(0.))
 }
 
 /// A missing font size selects number-only math and rejects dimension tokens.
-fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>) -> Option<f32> {
+fn eval_math(
+    value: &str,
+    font_size: Option<f32>,
+    container_height: Option<f32>,
+    percent_basis: f32,
+) -> Option<f32> {
     let lower = value.trim().to_ascii_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let mut p = MathParser {
+        allow_nonfinite: false,
+        channels: None,
+        percentage_basis: None,
         chars: &chars,
         pos: 0,
         font_size,
         container_height,
+        percent_basis,
     };
+    evaluate(&mut p)
+}
+
+/// Color math uses channel values in the origin's numeric scale and resolves
+/// percentages against 255 for RGB or 1 for alpha, never against the viewport.
+pub(crate) fn eval_with_channels(
+    value: &str,
+    channels: &[f32; 4],
+    names: [&'static str; 4],
+    basis: f32,
+) -> Option<f32> {
+    let chars: Vec<char> = value.chars().collect();
+    evaluate(&mut MathParser {
+        chars: &chars,
+        channels: Some((channels, names)),
+        percentage_basis: Some(basis),
+        ..Default::default()
+    })
+}
+
+/// A percentage in a color weight is relative to 100, independent of the viewport.
+pub(crate) fn eval_mix_weight(value: &str) -> Option<f32> {
+    if !value.starts_with("calc(") || !value.contains('%') {
+        return None;
+    }
+    let chars: Vec<_> = value.chars().collect();
+    evaluate(&mut MathParser {
+        chars: &chars,
+        percentage_basis: Some(100.),
+        font_size: Some(crate::cascade::root_em()),
+        ..Default::default()
+    })
+}
+
+/// CSS math retains NaN and infinity until the consuming channel is resolved.
+pub(crate) fn eval_color_channel(value: &str, em: f32, percent_basis: f32) -> Option<f32> {
+    let chars: Vec<_> = value.chars().collect();
+    evaluate(&mut MathParser {
+        chars: &chars,
+        allow_nonfinite: true,
+        font_size: Some(em),
+        percent_basis,
+        ..Default::default()
+    })
+}
+
+fn evaluate(p: &mut MathParser<'_>) -> Option<f32> {
     p.skip_ws();
     let v = p.parse_expr()?;
     p.skip_ws();
     if p.pos != p.chars.len() {
         return None; // trailing garbage → bail
     }
-    if v.is_finite() {
+    if p.allow_nonfinite || v.is_finite() {
         Some(v)
     } else {
         None
@@ -62,11 +146,16 @@ fn eval_math(value: &str, font_size: Option<f32>, container_height: Option<f32>)
 /// A tiny recursive-descent evaluator for CSS length math (`calc`/`min`/`max`/`clamp` and the
 /// terms they contain). Operates on a lowercased char slice. Each evaluated value is already
 /// resolved to px (or a unitless number for bare numbers / multipliers).
+#[derive(Default)]
 pub(crate) struct MathParser<'a> {
+    allow_nonfinite: bool,
+    channels: Option<(&'a [f32; 4], [&'static str; 4])>,
+    percentage_basis: Option<f32>,
     chars: &'a [char],
     pos: usize,
     font_size: Option<f32>,
     container_height: Option<f32>,
+    percent_basis: f32,
 }
 
 impl<'a> MathParser<'a> {
@@ -113,7 +202,7 @@ impl<'a> MathParser<'a> {
                 Some('/') => {
                     self.pos += 1;
                     let d = self.parse_factor()?;
-                    if d == 0.0 {
+                    if d == 0.0 && !self.allow_nonfinite {
                         return None;
                     }
                     acc /= d;
@@ -166,7 +255,16 @@ impl<'a> MathParser<'a> {
         let name: String = self.chars[name_start..self.pos].iter().collect();
         self.skip_ws();
         if self.peek() != Some('(') {
-            return None;
+            if self.allow_nonfinite {
+                match name.as_str() {
+                    "nan" => return Some(f32::NAN),
+                    "infinity" => return Some(f32::INFINITY),
+                    _ => {}
+                }
+            }
+            let (channels, names) = self.channels?;
+            let channel = names.iter().position(|&keyword| keyword == name)?;
+            return Some(channels[channel]);
         }
         self.pos += 1; // consume '('
         let mut args: Vec<f32> = Vec::new();
@@ -194,6 +292,7 @@ impl<'a> MathParser<'a> {
                     None
                 }
             }
+            "sign" if args.len() == 1 => Some(if args[0] == 0. { 0. } else { args[0].signum() }),
             "min" => args.iter().cloned().reduce(f32::min),
             "max" => args.iter().cloned().reduce(f32::max),
             "clamp" => {
@@ -233,6 +332,11 @@ impl<'a> MathParser<'a> {
             self.pos += 1;
         }
         let unit: String = self.chars[unit_start..self.pos].iter().collect();
+        if let Some(basis) = self.percentage_basis {
+            if unit == "%" {
+                return Some(num / 100. * basis);
+            }
+        }
         if self.font_size.is_none() && !unit.is_empty() {
             return None;
         }
@@ -242,15 +346,9 @@ impl<'a> MathParser<'a> {
             "rem" => Some(num * crate::cascade::root_em()),
             "em" => Some(num * self.font_size?),
             "pt" => Some(num * 4.0 / 3.0),
-            "vw" => Some(num * assumed_viewport_width() / 100.0),
             "cqh" => Some(num * self.container_height? / 100.0),
-            "vh" => Some(num * assumed_viewport_height() / 100.0),
-            "vmin" => Some(num * assumed_viewport_width().min(assumed_viewport_height()) / 100.0),
-            "vmax" => Some(num * assumed_viewport_width().max(assumed_viewport_height()) / 100.0),
-            // Percentages in a length: no real basis at cascade time; approximate against the
-            // assumed viewport width.
-            "%" => Some(num / 100.0 * assumed_viewport_width()),
-            _ => None, // unknown unit
+            "%" => Some(num / 100.0 * self.percent_basis),
+            _ => viewport_length(num, &unit),
         }
     }
 }
@@ -262,6 +360,93 @@ pub(crate) fn has_math_func(value: &str) -> bool {
         || lower.contains("min(")
         || lower.contains("max(")
         || lower.contains("clamp(")
+}
+
+/// Each decoration can occur once, in any order. CSSOM uses grammar order.
+pub fn text_decoration_line(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    if matches!(value.as_str(), "none" | "spelling-error" | "grammar-error") {
+        return Some(value);
+    }
+    let mut lines = Vec::new();
+    for line in ["underline", "overline", "line-through", "blink"] {
+        if value.split_ascii_whitespace().any(|word| word == line) {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty() && lines.len() == value.split_ascii_whitespace().count())
+        .then(|| lines.join(" "))
+}
+
+/// Only predefined counter styles fold case. Author-supplied identifiers
+/// and string markers retain their spelling.
+pub fn counter_style_name(value: &str) -> String {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    match lower.as_str() {
+        "japanese-informal" => "japanese".into(),
+        "korean-hangul-formal" => "korean-hangul".into(),
+        "korean-hanja-informal" => "korean-hanja".into(),
+        "simp-chinese-informal" => "simp-chinese".into(),
+        "trad-chinese-informal" | "cjk-ideographic" => "trad-chinese".into(),
+        "none"
+        | "decimal"
+        | "decimal-leading-zero"
+        | "arabic-indic"
+        | "armenian"
+        | "upper-armenian"
+        | "lower-armenian"
+        | "bengali"
+        | "cambodian"
+        | "khmer"
+        | "cjk-decimal"
+        | "devanagari"
+        | "georgian"
+        | "gujarati"
+        | "gurmukhi"
+        | "hebrew"
+        | "kannada"
+        | "lao"
+        | "malayalam"
+        | "mongolian"
+        | "myanmar"
+        | "oriya"
+        | "persian"
+        | "lower-roman"
+        | "upper-roman"
+        | "tamil"
+        | "telugu"
+        | "thai"
+        | "tibetan"
+        | "lower-alpha"
+        | "lower-latin"
+        | "upper-alpha"
+        | "upper-latin"
+        | "lower-greek"
+        | "hiragana"
+        | "hiragana-iroha"
+        | "katakana"
+        | "katakana-iroha"
+        | "disc"
+        | "circle"
+        | "square"
+        | "disclosure-open"
+        | "disclosure-closed"
+        | "cjk-earthly-branch"
+        | "cjk-heavenly-stem"
+        | "japanese"
+        | "japanese-formal"
+        | "korean-hangul"
+        | "korean-hanja"
+        | "korean-hanja-formal"
+        | "simp-chinese"
+        | "simp-chinese-formal"
+        | "trad-chinese"
+        | "trad-chinese-formal"
+        | "ethiopic-numeric"
+        | "nko-ordinal" => lower,
+        _ => value.into(),
+    }
 }
 
 /// Parse a single `list-style-type` keyword into a [`ListStyleType`] (None for unknown tokens).
@@ -292,6 +477,9 @@ pub(crate) fn parse_length_fs(val: &str, font_size: f32) -> Option<f32> {
     if v.is_empty() || v == "auto" {
         return None;
     }
+    if math::has_step_or_sign(&v) {
+        return math::Metrics::current(font_size).length(&v, None);
+    }
     if has_math_func(&v) {
         return eval_length(&v, font_size);
     }
@@ -311,14 +499,10 @@ pub(crate) fn parse_length_fs(val: &str, font_size: f32) -> Option<f32> {
     } else if let Some(em) = num("em") {
         // em resolves against the element's own font size.
         Some(em * font_size)
-    } else if let Some(vw) = num("vw") {
-        Some(vw * assumed_viewport_width() / 100.0)
-    } else if let Some(vh) = num("vh") {
-        Some(vh * assumed_viewport_height() / 100.0)
-    } else if let Some(vmin) = num("vmin") {
-        Some(vmin * assumed_viewport_width().min(assumed_viewport_height()) / 100.0)
-    } else if let Some(vmax) = num("vmax") {
-        Some(vmax * assumed_viewport_width().max(assumed_viewport_height()) / 100.0)
+    } else if v.ends_with(|c: char| c.is_ascii_alphabetic()) {
+        let number = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        viewport_length(number.trim_end().parse().ok()?, &v[number.len()..])
+            .or_else(|| math::Metrics::current(font_size).length(&v, None))
     } else {
         v.parse::<f32>().ok()
     }
@@ -383,6 +567,16 @@ pub(crate) fn parse_inset_value(val: &str, font_size: f32) -> InsetValue {
 /// into an [`InsetValue::Calc`]. The length part is absolutized to px. Terms may appear in either
 /// order. Returns `None` if the expression isn't this shape (caller falls back).
 pub(crate) fn parse_calc_percent(val: &str, font_size: f32) -> Option<InsetValue> {
+    if val.contains("progress(") && val.contains('%') {
+        if let Some(math::Quantity::Length(px, pct)) =
+            math::parse(val, math::Metrics::current(font_size))
+        {
+            return Some(InsetValue::Calc {
+                pct: pct as f32,
+                px: px as f32,
+            });
+        }
+    }
     // Strip the outer `calc(...)`.
     let inner = val.trim().strip_prefix("calc(")?.strip_suffix(')')?.trim();
     let mut pct = 0.0f32;
@@ -443,9 +637,44 @@ pub(crate) fn set_edge(edges: &mut Edges, side: EdgeSide, val: &str, font_size: 
     }
 }
 
+/// A ch length stays unresolved until the element's font is available.
+pub(crate) fn ch_count(value: &str) -> Option<f32> {
+    let v = value.trim();
+    let (number, unit) = v.split_at_checked(v.len().checked_sub(2)?)?;
+    if !unit.eq_ignore_ascii_case("ch") {
+        return None;
+    }
+    number.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 /// Set one margin side, tracking `auto` (which resolves to 0 in the f32 — the layout resolves it).
 pub(crate) fn set_margin_side(style: &mut ComputedStyle, side: EdgeSide, idx: usize, val: &str) {
-    if val.trim().eq_ignore_ascii_case("auto") {
+    let ch = ch_count(val);
+    style.margin_ch[idx] = ch.unwrap_or(0.);
+    style.margin_pct[idx] = parse_percent(val);
+    let lower = val.to_ascii_lowercase();
+    if (lower.contains('%') || lower.contains("ch")) && math::has_step_or_sign(&lower) {
+        let metrics = math::Metrics::current(style.font_size);
+        let expressions = style.margin_math.get_or_insert_with(|| {
+            Box::new(math::MarginExpressions {
+                uses_ch: false,
+                values: Default::default(),
+                metrics,
+            })
+        });
+        expressions.uses_ch |= lower.contains("ch");
+        expressions.values[idx] = Some(val.to_owned());
+        style.margin_auto[idx] = false;
+        set_edge(&mut style.margin, side, "0", style.font_size);
+        return;
+    }
+    if let Some(expressions) = &mut style.margin_math {
+        expressions.values[idx] = None;
+    }
+    if ch.is_some() || style.margin_pct[idx].is_some() {
+        style.margin_auto[idx] = false;
+        set_edge(&mut style.margin, side, "0", style.font_size);
+    } else if val.trim().eq_ignore_ascii_case("auto") {
         style.margin_auto[idx] = true;
         set_edge(&mut style.margin, side, "0", style.font_size);
     } else {
@@ -460,6 +689,10 @@ pub(crate) fn parse_margin_shorthand(val: &str, font_size: f32) -> (Edges, [bool
     let one = |t: &str| -> (f32, bool) {
         if t.eq_ignore_ascii_case("auto") {
             (0.0, true)
+        } else if ch_count(t).is_some() {
+            // Layout adds the measured zero advance for this component.
+            // Do not also add the parser's half-em estimate.
+            (0., false)
         } else {
             (parse_edge_length(t, font_size).unwrap_or(0.0), false)
         }
@@ -515,9 +748,7 @@ pub(crate) fn parse_edges_shorthand(val: &str, font_size: f32) -> Option<Edges> 
     }
 }
 
-/// Apply a `border` (or per-side `border-top` etc.) shorthand: extract a width (the first
-/// length token; `none`/`0` → 0) and a color (the first parseable color token). Border style
-/// is ignored. Tokens that are neither are skipped.
+/// Apply a border shorthand only after validating all its components.
 pub(crate) fn apply_border_shorthand(
     style: &mut ComputedStyle,
     val: &str,
@@ -525,48 +756,59 @@ pub(crate) fn apply_border_shorthand(
     current_color: (u8, u8, u8),
     inherited_color: (u8, u8, u8),
 ) {
-    let mut width: Option<f32> = None;
+    let mut width = None;
+    let mut visible = None;
     let mut color = None;
-    let mut saw_none = false;
     for token in tokenize_paren_aware(val) {
-        let tok = token.as_str();
-        let lower = tok.to_ascii_lowercase();
-        if lower == "none" || lower == "hidden" {
-            saw_none = true;
+        let lower = token.to_ascii_lowercase();
+        let line_style = match lower.as_str() {
+            "none" | "hidden" => Some(false),
+            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => {
+                Some(true)
+            }
+            _ => None,
+        };
+        if let Some(show) = line_style {
+            if visible.replace(show).is_some() {
+                return;
+            }
             continue;
         }
-        // Border-style keywords carry no geometry; skip them.
-        if matches!(
-            lower.as_str(),
-            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
-        ) {
+        let length = match lower.as_str() {
+            "thin" => Some(1.0),
+            "medium" => Some(3.0),
+            "thick" => Some(5.0),
+            _ => parse_length_fs(&token, style.font_size),
+        };
+        if let Some(px) = length {
+            if px < 0.0 || width.replace(px).is_some() {
+                return;
+            }
             continue;
         }
-        if width.is_none() {
-            if let Some(px) = parse_length(tok) {
-                width = Some(px);
-                continue;
-            }
-        }
-        if color.is_none() {
-            if let Some(c) = parse_border_color(tok, current_color, inherited_color) {
-                color = Some(c);
-            }
+        let Some(c) = parse_border_color(&token, current_color, inherited_color) else {
+            return;
+        };
+        if color.replace(c).is_some() {
+            return;
         }
     }
-    let w = if saw_none && width.is_none() {
-        Some(0.0)
+    if width.is_none() && visible.is_none() && color.is_none() {
+        return;
+    }
+    // Omitted style resets to none, even over an existing UA border. A visible
+    // style without an explicit width gets the initial width (medium).
+    let w = if visible == Some(true) {
+        width.unwrap_or(3.0)
     } else {
-        width
+        0.0
     };
-    if let Some(w) = w {
-        match side {
-            EdgeSide::Top => style.border.top = w,
-            EdgeSide::Right => style.border.right = w,
-            EdgeSide::Bottom => style.border.bottom = w,
-            EdgeSide::Left => style.border.left = w,
-            EdgeSide::All => style.border = Edges::all(w),
-        }
+    match side {
+        EdgeSide::Top => style.border.top = w,
+        EdgeSide::Right => style.border.right = w,
+        EdgeSide::Bottom => style.border.bottom = w,
+        EdgeSide::Left => style.border.left = w,
+        EdgeSide::All => style.border = Edges::all(w),
     }
     if let Some(c) = color {
         set_border_color(style, side, c);
@@ -631,7 +873,7 @@ pub(crate) fn parse_font_weight(val: &str, parent: f32) -> Option<f32> {
         "lighter" if parent < 550. => parent.min(100.),
         "lighter" if parent < 750. => 400.,
         "lighter" => 700.,
-        v if has_math_func(v) => eval_math(v, None, None)?.clamp(1., 1000.),
+        v if has_math_func(v) => eval_math(v, None, None, 0.)?.clamp(1., 1000.),
         v => v
             .parse::<f32>()
             .ok()
@@ -671,7 +913,7 @@ pub(crate) fn parse_font_size(val: &str, parent_px: f32) -> Option<f32> {
     }
     if has_math_func(&v) {
         // `em` in a font-size resolves against the parent font size.
-        return eval_length(&v, parent_px).filter(|n| *n > 0.0);
+        return font_length(&v, parent_px);
     }
     let num = |suffix: &str| {
         v.strip_suffix(suffix)

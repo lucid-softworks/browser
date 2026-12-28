@@ -32,15 +32,18 @@ pub(crate) fn layout_inline_children(
     // *swapped* from horizontal text. We reuse the same line breaking, then map the result to physical
     // coordinates in the vertical branch below. (Glyphs are not rotated; this targets the layout
     // geometry that `check-layout` tests assert.)
-    let vertical_wm = style_of(boxx, styles).map(|cs| cs.writing_mode);
-    let vertical = matches!(
-        vertical_wm,
-        Some(style::WritingMode::VerticalRl | style::WritingMode::VerticalLr)
-    );
+    let (writing_mode, direction) = style_of(boxx, styles)
+        .map(|cs| (cs.writing_mode, cs.direction))
+        .unwrap_or(ctx.parent_flow);
+    let vertical = writing_mode != style::WritingMode::HorizontalTb;
     // For vertical, line breaking runs against the inline (vertical) extent; without a known one we
     // don't wrap (forced `<br>` breaks still apply), which matches these tests.
     let avail = if vertical {
-        f32::MAX
+        if content.height > 0. {
+            content.height
+        } else {
+            f32::MAX
+        }
     } else {
         content.width.max(0.0)
     };
@@ -85,7 +88,45 @@ pub(crate) fn layout_inline_children(
     let mut max_fs = 0.0f32;
     let mut line_h = 0.0f32;
 
+    // Let the last line use its full width until we know content is hidden.
+    // Remember the last legal break that also leaves room for the ellipsis.
+    let limit = style_of(boxx, styles)
+        .and_then(|cs| cs.line_clamp)
+        .filter(|&n| n > 0)
+        .map_or(usize::MAX, |n| n as usize);
+    let wrap_width = if !vertical
+        && text_indent == 0.
+        && limit == usize::MAX
+        && floats.is_none_or(FloatCtx::is_empty)
+        && style_of(boxx, styles).is_some_and(|cs| {
+            cs.extra_properties
+                .get("text-wrap-style")
+                .or_else(|| cs.extra_properties.get("text-wrap"))
+                .is_some_and(|value| value == "balance")
+        }) {
+        balanced_width(&items, avail, measurer)
+    } else {
+        avail
+    };
+    let ellipsis_width = if limit == usize::MAX {
+        0.
+    } else {
+        let s = &boxx.style;
+        run_width(
+            measurer,
+            "…",
+            s.font_size,
+            s.font_weight,
+            s.letter_spacing,
+            s.font_family.as_deref(),
+        )
+    };
+    let mut last_break = (0, 0., 0., 0.);
     for item in items {
+        // A single line beyond the limit proves the clamp is necessary.
+        if lines.len() > limit {
+            break;
+        }
         // A forced break (`<br>` / preserved `\n`) ends the current line unconditionally and starts
         // a fresh one — even when the line is empty (so consecutive breaks produce blank lines).
         if let InlineItem::Break {
@@ -113,7 +154,15 @@ pub(crate) fn layout_inline_children(
             line_h = 0.0;
             continue;
         }
-        let (w, fs, h, leads_space) = item.metrics(measurer);
+        let (mut w, fs, h, leads_space) = item.metrics(measurer);
+        let mut offset = 0.;
+        if let InlineItem::Word {
+            leading, trailing, ..
+        } = &item
+        {
+            offset = *leading;
+            w += leading + trailing;
+        }
         // A collapsed space advances the same amount whether the following
         // word continues this paint run or starts a differently colored span.
         let space_style = match (&item, cur.last()) {
@@ -145,7 +194,7 @@ pub(crate) fn layout_inline_children(
         });
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
-        let avail = available;
+        let avail = available.min(wrap_width);
         let line_avail = if lines.is_empty() {
             (avail - text_indent).max(0.0)
         } else {
@@ -154,6 +203,15 @@ pub(crate) fn layout_inline_children(
         // Preserved spaces hang at the end of a pre-wrap line. Only
         // break after the space run, even across inline element boundaries.
         let can_wrap = match &item {
+            // The enclosing line determines whether an atomic box can start a new line.
+            InlineItem::Atomic(_)
+                if matches!(
+                    boxx.style.white_space,
+                    style::WhiteSpace::Nowrap | style::WhiteSpace::Pre
+                ) =>
+            {
+                false
+            }
             InlineItem::Atomic(b)
                 if matches!(b.content, BoxContent::Caret)
                     && b.style.white_space == style::WhiteSpace::Pre =>
@@ -175,6 +233,9 @@ pub(crate) fn layout_inline_children(
             ),
             _ => true,
         };
+        if lines.len() + 1 == limit && can_wrap && cursor_x + ellipsis_width <= line_avail {
+            last_break = (cur.len(), cursor_x, line_h, max_fs);
+        }
         if can_wrap && !cur.is_empty() && cursor_x + space_w + w > line_avail {
             lines.push(PlacedLine {
                 top: line_top,
@@ -205,7 +266,7 @@ pub(crate) fn layout_inline_children(
         }
         max_fs = max_fs.max(fs);
         line_h = line_h.max(h);
-        cur.push((item, cursor_x));
+        cur.push((item, cursor_x + offset));
         cursor_x += w;
     }
     if !cur.is_empty() {
@@ -216,6 +277,37 @@ pub(crate) fn layout_inline_children(
             height: line_h,
             max_font_size: max_fs,
         });
+    }
+
+    if lines.len() > limit {
+        lines.truncate(limit);
+        let line = &mut lines[limit - 1];
+        let indent = if limit == 1 { text_indent } else { 0. };
+        if line.width + ellipsis_width > band(line.top).1 - indent {
+            let (count, width, height, max_font_size) = last_break;
+            line.items.truncate(count);
+            line.width = width;
+            line.height = height;
+            line.max_font_size = max_font_size;
+        }
+        // The ellipsis belongs to the root inline, even if the final visible
+        // word belongs to a differently styled span.
+        let mut style = boxx.style.clone();
+        clear_box_effects(&mut style);
+        let ellipsis = InlineItem::Word {
+            text: "…".into(),
+            style,
+            node: None,
+            leads_space: false,
+            ends_space: false,
+            leading: 0.,
+            trailing: 0.,
+        };
+        let (_, fs, h, _) = ellipsis.metrics(measurer);
+        line.items.push((ellipsis, line.width));
+        line.width += ellipsis_width;
+        line.height = line.height.max(h);
+        line.max_font_size = line.max_font_size.max(fs);
     }
 
     // --- Vertical writing-mode emission (geometry) ------------------------------------------
@@ -241,15 +333,18 @@ pub(crate) fn layout_inline_children(
         };
         let block_size: f32 = lines.iter().map(line_h).sum();
         let inline_size: f32 = lines.iter().map(|l| l.width).fold(0.0, f32::max);
-        boxx.dimensions.content.width = block_size;
-        let rl = matches!(vertical_wm, Some(style::WritingMode::VerticalRl));
+        if !matches!(boxx.content, BoxContent::Anonymous) && explicit_width(boxx, styles).is_none()
+        {
+            boxx.dimensions.content.width = block_size;
+        }
+        let rl = writing_mode == style::WritingMode::VerticalRl;
         let mut new_children: Vec<LayoutBox> = Vec::new();
         let mut block_cursor = 0.0f32; // distance from the block-start edge
         for line in &lines {
             let lh = line_h(line);
             // Physical x of this line's strip (its block-start edge).
             let line_x = if rl {
-                content.x + block_size - block_cursor - lh
+                content.x + boxx.dimensions.content.width - block_cursor - lh
             } else {
                 content.x + block_cursor
             };
@@ -274,7 +369,11 @@ pub(crate) fn layout_inline_children(
             let mut tb = LayoutBox::new(BoxContent::Text(text), style, node);
             tb.dimensions.content = Rect {
                 x: line_x,
-                y: content.y,
+                y: if direction == style::Direction::Rtl && content.height > 0. {
+                    content.y + content.height - line.width
+                } else {
+                    content.y
+                },
                 width: lh,
                 height: line.width,
             };
@@ -282,19 +381,19 @@ pub(crate) fn layout_inline_children(
             block_cursor += lh;
         }
         boxx.children = new_children;
-        let _ = ctx;
         return inline_size;
     }
 
     // Emit positioned boxes per line.
     let mut new_children: Vec<LayoutBox> = Vec::new();
     let mut y = content.y;
-    if boxx.style.is_button {
+    if boxx.style.is_button || boxx.style.is_single_line_input {
         let lines_height = lines.iter().map(|line| line.height).sum::<f32>();
         y += (content.height - lines_height).max(0.) / 2.;
     }
     let mut total_h = 0.0f32;
     for (line_idx, line) in lines.iter().enumerate() {
+        let first_child = new_children.len();
         let line_font = if line.max_font_size > 0.0 {
             line.max_font_size
         } else {
@@ -323,12 +422,9 @@ pub(crate) fn layout_inline_children(
             TextAlignLocal::Right => start + indent + (line_avail - line.width).max(0.0),
         };
 
-        // Words on this line: emit a `Text` box per contiguous run of words sharing the same
-        // DOM node, so painted text can be traced back to its element (e.g. an `<a>`). Each run's
-        // box is positioned at the run's starting x offset within the line (the offset of its
-        // first word, which already accounts for inter-word/inter-run spacing). Visual output is
-        // unchanged: the same words at the same positions, only split where the source node
-        // changes. Atomic boxes are repositioned at their offset as before.
+        // Keep the source node for hit testing and split runs when a pseudo-element
+        // changes the paint style within one text node. The first word's offset
+        // already includes any preceding space.
         //
         // A "run" accumulates the words' joined text, the run's start x offset (line-relative),
         // its node, the paint style of its first word, and the font size to measure at.
@@ -384,8 +480,9 @@ pub(crate) fn layout_inline_children(
                     ..
                 } => {
                     match &mut run {
-                        // Continue the current run only if the node matches.
-                        Some(r) if r.node == *node => r.words.push((text.clone(), *leads_space)),
+                        Some(r) if r.node == *node && r.style == *style => {
+                            r.words.push((text.clone(), *leads_space))
+                        }
                         _ => {
                             flush(&mut run, &mut new_children);
                             run = Some(Run {
@@ -412,11 +509,21 @@ pub(crate) fn layout_inline_children(
                     let dx = (line_x + off) - mb.x;
                     let dy = y - mb.y;
                     shift_subtree(&mut ab, dx, dy);
+                    if matches!(ab.content, BoxContent::Image(_) | BoxContent::Widget(_)) {
+                        apply_relative_offset(
+                            &mut ab,
+                            content,
+                            ctx.scrollport,
+                            styles,
+                            content.height > 0. || explicit_height(boxx, styles).is_some(),
+                        );
+                    }
                     new_children.push(ab);
                 }
             }
         }
         flush(&mut run, &mut new_children);
+        let lh = align_inline_blocks(&mut new_children[first_child..], lh, styles);
         y += lh;
         total_h += lh;
     }
@@ -424,6 +531,56 @@ pub(crate) fn layout_inline_children(
     boxx.children = new_children;
     let _ = ctx;
     total_h
+}
+
+/// Align inline blocks by their last line box. A replaced, empty or
+/// overflow-clipped box contributes its bottom margin edge instead.
+fn align_inline_blocks(
+    line: &mut [LayoutBox],
+    height: f32,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+) -> f32 {
+    let inline_block = |b: &LayoutBox| {
+        matches!(b.content, BoxContent::Block | BoxContent::Inline)
+            && display_of(b, styles) == style::Display::InlineBlock
+            && !b.style.is_button
+            && !b.style.is_single_line_input
+    };
+    if line.len() < 2
+        || !line
+            .iter()
+            .any(|b| inline_block(b) && !b.children.is_empty())
+    {
+        return height;
+    }
+    let mut ascent = 0f32;
+    let mut descent = 0f32;
+    let mut aligned = Vec::new();
+    for b in line {
+        if b.style.vertical_align != style::VerticalAlign::Baseline {
+            continue;
+        }
+        let mb = b.dimensions.margin_box();
+        let baseline = if inline_block(b) && !b.style.clips_overflow {
+            nth_line_baseline(b, u32::MAX, styles).map_or(mb.height, |y| y - mb.y)
+        } else if matches!(b.content, BoxContent::Text(_)) {
+            crate::flex::text_baseline(b)
+        } else {
+            mb.height
+        };
+        ascent = ascent.max(baseline);
+        let h = if matches!(b.content, BoxContent::Text(_)) {
+            b.style.line_height.unwrap_or(b.style.font_size)
+        } else {
+            mb.height
+        };
+        descent = descent.max(h - baseline);
+        aligned.push((b, baseline));
+    }
+    for (b, baseline) in aligned {
+        shift_subtree(b, 0., ascent - baseline);
+    }
+    height.max(ascent + descent)
 }
 
 /// Join a line run's words back into the string that gets painted and measured.
@@ -472,6 +629,8 @@ pub(crate) fn tb_text(b: &LayoutBox) -> String {
 /// A single word with its paint style, ready for line breaking.
 pub(crate) struct InlineWord {
     pub(crate) text: String,
+    pub(crate) leads_space: bool,
+    ends_space: bool,
     pub(crate) style: PaintStyle,
     /// The DOM node of the source text box this word came from. Carried for parity with
     /// `InlineItem::Word`; the intrinsic-sizing path that builds `InlineWord`s doesn't read it.
@@ -490,6 +649,9 @@ pub(crate) enum InlineItem {
         node: Option<dom::NodeId>,
         leads_space: bool,
         ends_space: bool,
+        /// Horizontal padding of inline ancestors that start or end on this word.
+        leading: f32,
+        trailing: f32,
     },
     /// An atomic box (inline-block / inline-flex / inline-grid) already laid out at a tentative
     /// origin; it advances the pen by its margin-box width and is repositioned on its line.
@@ -502,6 +664,77 @@ pub(crate) enum InlineItem {
         font_size: f32,
         line_height: Option<f32>,
     },
+}
+
+/// Find the narrowest wrapping width that preserves the natural line count.
+/// Alignment still uses the original containing block. Restrict the search
+/// to short, ordinary paragraphs with a uniform wrapping area.
+fn balanced_width(items: &[InlineItem], width: f32, measurer: &dyn TextMeasurer) -> f32 {
+    let mut words = Vec::new();
+    let mut low = 0f32;
+    for item in items {
+        let InlineItem::Word {
+            style,
+            leading,
+            trailing,
+            leads_space,
+            ..
+        } = item
+        else {
+            return width;
+        };
+        if style.white_space != style::WhiteSpace::Normal {
+            return width;
+        }
+        let w = item.metrics(measurer).0 + leading + trailing;
+        let space = if *leads_space {
+            run_width(
+                measurer,
+                " ",
+                style.font_size,
+                style.font_weight,
+                style.letter_spacing,
+                style.font_family.as_deref(),
+            )
+        } else {
+            0.
+        };
+        low = low.max(w);
+        words.push((w, space));
+    }
+    let lines = |limit: f32| {
+        let mut count = 1;
+        let mut used = 0.;
+        for &(word, space) in &words {
+            let end = used + space + word;
+            if used > 0. && end - limit > f32::EPSILON * limit {
+                count += 1;
+                used = word;
+            } else if used == 0. {
+                used = word;
+            } else {
+                used = end;
+            }
+        }
+        count
+    };
+    let natural = lines(width);
+    if !(2..=6).contains(&natural) || low >= width {
+        return width;
+    }
+    let mut high = width;
+    for _ in 0..24 {
+        if high - low < 1. / 64. {
+            break;
+        }
+        let mid = (low + high) / 2.;
+        if lines(mid) > natural {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    high
 }
 
 impl InlineItem {
@@ -572,34 +805,62 @@ pub(crate) fn collect_inline_items(
             child.content,
             BoxContent::Block | BoxContent::Inline | BoxContent::Image(_) | BoxContent::Widget(_)
         );
+        if is_element_box {
+            if let Some(cs) = style_of(&child, styles) {
+                crate::block::resolve_margin_percentages(&mut child, cs, cb_width, measurer);
+            }
+        }
         let is_atomic = is_element_box
-            && child.node.and_then(|n| styles.get(&n)).is_some_and(|cs| {
-                matches!(
-                    cs.display,
-                    style::Display::InlineBlock
-                        | style::Display::InlineFlex
-                        | style::Display::InlineGrid
-                )
-            });
+            && matches!(
+                display_of(&child, styles),
+                style::Display::InlineBlock
+                    | style::Display::InlineFlex
+                    | style::Display::InlineGrid
+            );
 
         if is_atomic {
+            // Resolve before shrink-to-fit replaces the available width.
+            if let Some(cs) = style_of(&child, styles) {
+                resolve_padding(&mut child, cs, cb_width);
+            }
             // Lay the atomic box out as a block at a tentative origin (0,0); it'll be repositioned on
             // its line. An atomic box with an EXPLICIT width (px or %) resolves it against the inline
             // formatting context's width (`cb_width`) — so e.g. `width:73%` works. An AUTO-width
-            // atomic shrink-to-fits to its intrinsic (max-content) width.
+            // inline-block fits the available width between its intrinsic limits.
             let m = child.dimensions.margin;
-            let width = if resolved_width(&child, styles, cb_width).is_some() {
+            // A textarea resolves its own auto size from its grid. Keep the real
+            // containing block for percentage constraints on that intrinsic size.
+            let textarea = child.textarea_grid.is_some();
+            let width = if textarea || resolved_width(&child, styles, cb_width).is_some() {
                 cb_width
             } else {
-                intrinsic_width(&child, styles, measurer) + m.left + m.right
+                let preferred = intrinsic_width(&child, styles, measurer) + m.left + m.right;
+                if preferred > cb_width && display_of(&child, styles) == style::Display::InlineBlock
+                {
+                    let minimum = crate::table::cell_min_content_width(&child, styles, measurer)
+                        + m.left
+                        + m.right;
+                    preferred.min(cb_width.max(minimum))
+                } else {
+                    preferred
+                }
             };
             let containing = Rect {
                 x: 0.0,
                 y: 0.0,
                 width,
-                height: 0.0,
+                height: if textarea { cb_height } else { 0.0 },
             };
             layout_block(&mut child, containing, ctx, styles, measurer);
+            // CSS 2.2 §10.3.9–10.3.10: inline-level auto margins are zero.
+            // Undo block centering before measuring the line. Placement below
+            // translates the whole subtree from its resulting margin box.
+            child.dimensions.margin.left = m.left;
+            child.dimensions.margin.right = m.right;
+            if let Some(used) = &mut child.used_margins {
+                used[3] = m.left;
+                used[1] = m.right;
+            }
             out.push(InlineItem::Atomic(Box::new(child)));
             continue;
         }
@@ -623,8 +884,22 @@ pub(crate) fn collect_inline_items(
                             node,
                             leads_space: false,
                             ends_space: false,
+                            leading: 0.,
+                            trailing: 0.,
                         });
                         rest = &rest[end..];
+                    }
+                } else if child.style.white_space == style::WhiteSpace::BreakSpaces {
+                    for segment in crate::linebreak::break_spaces(text, child.style.word_break) {
+                        out.push(InlineItem::Word {
+                            text: segment.to_owned(),
+                            style: child.style.clone(),
+                            node,
+                            leads_space: false,
+                            ends_space: false,
+                            leading: 0.,
+                            trailing: 0.,
+                        });
                     }
                 } else if child.style.white_space.preserves_spaces() {
                     // `white-space: pre`: the run is atomic — spaces are PRESERVED (no
@@ -637,6 +912,8 @@ pub(crate) fn collect_inline_items(
                             node,
                             leads_space: false,
                             ends_space: false,
+                            leading: 0.,
+                            trailing: 0.,
                         });
                     }
                 } else {
@@ -647,6 +924,15 @@ pub(crate) fn collect_inline_items(
                     // splits (leading/trailing/consecutive separators) are dropped, like
                     // `split_whitespace`.
                     let start = out.len();
+                    // A text-node boundary (for example a comment) is not whitespace.
+                    let separated = text.starts_with(is_breaking_space)
+                        || matches!(
+                            out.last(),
+                            Some(InlineItem::Word {
+                                ends_space: true,
+                                ..
+                            })
+                        );
                     for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
                         // A word is the atomic unit the line-filling loop wraps between, so any
                         // break opportunity *inside* it has to be expressed by emitting several
@@ -661,8 +947,10 @@ pub(crate) fn collect_inline_items(
                                 text: seg.to_string(),
                                 style: child.style.clone(),
                                 node,
-                                leads_space: i == 0,
+                                leads_space: i == 0 && (separated || out.len() != start),
                                 ends_space: false,
+                                leading: 0.,
+                                trailing: 0.,
                             });
                         }
                     }
@@ -680,7 +968,46 @@ pub(crate) fn collect_inline_items(
                 });
             }
             BoxContent::Inline => {
-                collect_inline_items(child.children, ctx, containing_size, styles, measurer, out);
+                let start = out.len();
+                collect_inline_items(
+                    std::mem::take(&mut child.children),
+                    ctx,
+                    containing_size,
+                    styles,
+                    measurer,
+                    out,
+                );
+                if out.len() == start {
+                    // An empty inline creates a line only if it has inline-axis
+                    // edges. Vertical decorations paint outside the line box.
+                    let d = &mut child.dimensions;
+                    if d.margin_box().width != 0. {
+                        d.content.height = child.style.line_height.unwrap_or_else(|| {
+                            measurer.line_height(
+                                child.style.font_size,
+                                child.style.font_family.as_deref(),
+                            )
+                        });
+                        d.margin.top = -d.padding.top - d.border.top;
+                        d.margin.bottom = -d.padding.bottom - d.border.bottom;
+                        out.push(InlineItem::Atomic(Box::new(child)));
+                    }
+                    continue;
+                }
+                // The wrapper disappears during flattening. Attach its padding to
+                // the boundary fragments so it neither wraps alone nor repeats on
+                // continuation lines. Nested wrappers contribute cumulatively.
+                let padding = child.dimensions.padding;
+                match out[start..].first_mut() {
+                    Some(InlineItem::Word { leading, .. }) => *leading += padding.left,
+                    Some(InlineItem::Atomic(b)) => b.dimensions.margin.left += padding.left,
+                    _ => {}
+                }
+                match out[start..].last_mut() {
+                    Some(InlineItem::Word { trailing, .. }) => *trailing += padding.right,
+                    Some(InlineItem::Atomic(b)) => b.dimensions.margin.right += padding.right,
+                    _ => {}
+                }
             }
             BoxContent::Image(_) => {
                 // An atomic inline image: position its (pre-sized) content box at a tentative
@@ -692,9 +1019,39 @@ pub(crate) fn collect_inline_items(
                     width: cb_width,
                     height: cb_height,
                 };
-                crate::block::size_iframe(&mut child, containing, styles);
+                crate::block::size_replaced_viewport(&mut child, containing, styles);
                 if !child.style.is_iframe {
                     if let Some(cs) = style_of(&child, styles) {
+                        // A ratio-only inline SVG takes the available width. A percentage
+                        // height with an indefinite containing height behaves as auto.
+                        if child.style.svg_ratio_only
+                            && cs.width.is_none()
+                            && cs.width_pct.is_none()
+                            && cs.height.is_none()
+                            && (cs.height_pct.is_none() || cb_height <= 0.)
+                            && cb_width < f32::MAX
+                        {
+                            if let Some(ratio) = child.style.auto_image_ratio {
+                                child.dimensions.content.width = cb_width;
+                                child.dimensions.content.height = cb_width / ratio;
+                            }
+                        }
+                        // Unlike intrinsic measurement, line construction knows the
+                        // actual containing width. Resolve it before wrapping the line.
+                        if let Some(width) = resolved_width(&child, styles, cb_width)
+                            .filter(|_| !child.style.is_svg && cs.width_pct.is_some())
+                        {
+                            let d = &mut child.dimensions;
+                            let edges = if cs.box_sizing == style::BoxSizing::BorderBox {
+                                d.border.left + d.border.right + d.padding.left + d.padding.right
+                            } else {
+                                0.
+                            };
+                            d.content.width = (width - edges).max(0.);
+                            if let Some(ratio) = child.style.auto_image_ratio.filter(|r| *r > 0.) {
+                                d.content.height = d.content.width / ratio;
+                            }
+                        }
                         let rect = &mut child.dimensions.content;
                         let limit = |size: Option<style::SizeConstraint>, basis: f32| match size {
                             Some(style::SizeConstraint::Px(px)) => px.max(0.),
@@ -753,8 +1110,8 @@ pub(crate) fn collect_inline_items(
     }
 }
 
-/// Recursively collect words from an inline subtree (used by intrinsic sizing). Inline element
-/// boxes contribute their children's words.
+/// Collect words for intrinsic sizing. Min-content needs the widest word
+/// across paragraphs, while max-content measures each block separately.
 pub(crate) fn collect_inline_words(
     children: &[LayoutBox],
     out: &mut Vec<InlineWord>,
@@ -763,21 +1120,52 @@ pub(crate) fn collect_inline_words(
     for child in children {
         match &child.content {
             BoxContent::Text(text) => {
+                // A preformatted line has no soft breaks, even if it contains only spaces.
+                let preserved = match child.style.white_space {
+                    style::WhiteSpace::Pre if !text.contains('\n') => Some(vec![&text[..]]),
+                    style::WhiteSpace::BreakSpaces => {
+                        Some(crate::linebreak::break_spaces(text, child.style.word_break))
+                    }
+                    _ => None,
+                };
+                if let Some(segments) = preserved {
+                    for segment in segments {
+                        out.push(InlineWord {
+                            leads_space: false,
+                            ends_space: false,
+                            text: segment.to_owned(),
+                            style: child.style.clone(),
+                            node: child.node,
+                        });
+                    }
+                    continue;
+                }
                 // Segment as the line-filling path does, so min-content width agrees with what
                 // can actually be put on a line: for ideographic text that is one character, not
                 // the whole run. Sizing that consults min-content (grid, flex, tables) depends on
                 // this matching.
-                for word in text.split_whitespace() {
-                    for seg in crate::linebreak::segments(word, child.style.word_break) {
+                let start = out.len();
+                let separated =
+                    text.starts_with(is_breaking_space) || out.last().is_some_and(|w| w.ends_space);
+                for word in text.split(is_breaking_space).filter(|w| !w.is_empty()) {
+                    for (i, seg) in crate::linebreak::segments(word, child.style.word_break)
+                        .into_iter()
+                        .enumerate()
+                    {
                         out.push(InlineWord {
+                            leads_space: i == 0 && (separated || out.len() != start),
+                            ends_space: false,
                             text: seg.to_string(),
                             style: child.style.clone(),
                             node: child.node,
                         });
                     }
                 }
+                if let Some(last) = out[start..].last_mut() {
+                    last.ends_space = text.ends_with(is_breaking_space);
+                }
             }
-            BoxContent::Inline if descend(child) => {
+            BoxContent::Inline | BoxContent::Block | BoxContent::Anonymous if descend(child) => {
                 collect_inline_words(&child.children, out, descend);
             }
             _ => {}

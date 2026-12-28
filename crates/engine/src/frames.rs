@@ -25,10 +25,100 @@ fn image_key(doc: &dom::Document) -> u64 {
 }
 
 impl Engine {
+    /// Map a frame-local WebDriver client rectangle into the window viewport for hit testing.
+    pub fn webdriver_rect_in(&self, frames: &[u64], handle: usize) -> Option<layout::Rect> {
+        let rect = self
+            .session
+            .as_ref()?
+            .webdriver_rect_in(frames.last().copied(), handle)?;
+        self.window_rect(frames, rect)
+    }
+
+    fn window_rect(&self, frames: &[u64], rect: layout::Rect) -> Option<layout::Rect> {
+        let Some((&generation, remaining)) = frames.split_first() else {
+            return Some(rect);
+        };
+        let (node, frame) = self
+            .frame_renderers
+            .iter()
+            .find(|(_, f)| f.generation == generation)?;
+        let child = &frame.engine;
+        let local = child.window_rect(remaining, rect)?;
+        let mut boxes = HashMap::new();
+        collect_content_rects(&self.layout_cache.as_ref()?.root, &mut boxes);
+        let content = boxes.get(&node.0)?;
+        let sx = content.width / child.vp_w as f32 / self.scale;
+        let sy = content.height / child.vp_h as f32 / self.scale;
+        Some(layout::Rect {
+            x: content.x / self.scale + local.x * sx,
+            y: (content.y - self.scroll_y) / self.scale + local.y * sy,
+            width: local.width * sx,
+            height: local.height * sy,
+        })
+    }
+
+    /// Descend through the painted content boxes. Border and padding still
+    /// belong to the embedding document. Return viewport CSS pixels in the
+    /// innermost frame, whose bitmap may be scaled to fit the replaced box.
+    pub(crate) fn frame_mouse_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<(u64, dom::NodeId, f64, f64)> {
+        if self.frame_renderers.is_empty() {
+            return None;
+        }
+        let hit = deepest_box_at(&self.layout_cache.as_ref()?.root, x, y + self.scroll_y)?;
+        let frame = self.frame_renderers.get(&hit.node?)?;
+        let rect = hit.dimensions.content;
+        let dx = x - rect.x;
+        let dy = y + self.scroll_y - rect.y;
+        if dx < 0. || dy < 0. || dx >= rect.width || dy >= rect.height {
+            return None;
+        }
+        let child = &frame.engine;
+        let x = dx * child.vp_w as f32 / rect.width;
+        let y = dy * child.vp_h as f32 / rect.height;
+        let px = x * child.scale;
+        let py = y * child.scale;
+        child.frame_mouse_target(px, py).or_else(|| {
+            let target = child.mouse_target(px, py)?;
+            Some((frame.generation, target, x.into(), y.into()))
+        })
+    }
+
+    pub(crate) fn child_needs_audio_ticks(&self) -> bool {
+        self.frame_renderers
+            .values()
+            .any(|frame| frame.engine.needs_audio_ticks())
+    }
+
+    pub(crate) fn advance_videos(&mut self, now: Instant) -> bool {
+        let mut dirty = self.videos.advance(now);
+        for frame in self.frame_renderers.values_mut() {
+            dirty |= frame.engine.advance_videos(now);
+        }
+        dirty
+    }
+
     fn frame_pixels(&self, out: &mut Vec<js::FramePixels>) {
         for frame in self.frame_renderers.values() {
             out.push(js::FramePixels {
                 generation: frame.generation,
+                images: match &frame.engine.state {
+                    LoadState::Loaded {
+                        doc: Some(doc),
+                        images,
+                        ..
+                    } => images
+                        .iter()
+                        .filter_map(|(&id, image)| {
+                            matches!(&doc.get(id).data, dom::NodeData::Element(el) if el.tag=="img")
+                                .then_some((id.0, image.w as f32, image.h as f32))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 canvases: frame
                     .engine
                     .canvas_bitmaps
@@ -91,6 +181,8 @@ impl Engine {
             }
             let child = &mut renderer.engine;
             child.js_context = snapshot.host;
+            child.open_audio = self.open_audio;
+            child.background_media = self.background_media;
             if child.is_dark != self.is_dark {
                 child.layout_cache = None;
             }
@@ -107,6 +199,12 @@ impl Engine {
                 };
                 renderer.resource_key = key;
                 child.load_web_fonts(&snapshot.styles, &snapshot.url, &snapshot.doc);
+                child.videos.sync(
+                    &snapshot.doc,
+                    &base_url(&snapshot.doc, &snapshot.url),
+                    child.open_audio,
+                    child.background_media,
+                );
                 child.state = LoadState::Loaded {
                     url: snapshot.url,
                     doc: Some(snapshot.doc),
@@ -129,7 +227,7 @@ impl Engine {
                 rgba: frame.pixels.clone(),
             };
             if let LoadState::Loaded { images, .. } = &mut self.state {
-                images.insert(id, bitmap);
+                images.insert(id, bitmap.into());
             }
         }
         if let Some(session) = &self.session {
@@ -167,6 +265,61 @@ mod tests {
         let i = y * fb.stride as usize + x * 4;
         [fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]]
     }
+    #[test]
+    fn iframe_pointer_sequence_uses_child_coordinates_and_bubbles_only_inside() {
+        let child = r#"<body style="margin:0"><button style="width:80px;height:60px">Go</button>
+            <script>
+                const seen = [];
+                for (const kind of ['mousemove', 'mousedown', 'mouseup', 'click']) {
+                    document.body.addEventListener(kind, e => {
+                        seen.push(e.type);
+                        if (kind === 'click') parent.postMessage([seen.join('/'), e.target.tagName, e.clientX, e.clientY].join(), '*');
+                    });
+                }
+            </script>"#;
+        let mut e = page(&format!(
+            r#"<body style="margin:0">
+            <iframe style="position:absolute;left:10px;top:20px;border:4px solid;width:80px;height:60px" srcdoc="{}"></iframe>
+            <script>var clicks=0; document.onclick=()=>clicks++; onmessage=e=>document.title=e.data;</script>"#,
+            escape(child)
+        ));
+        e.set_viewport(200, 160, 2.);
+        e.render();
+        assert!(e.frame_mouse_target(22., 60.).is_none(), "frame border");
+        e.dispatch_move(68., 88.);
+        e.dispatch_mouse("mousedown", 68., 88.);
+        e.dispatch_mouse("mouseup", 68., 88.);
+        e.dispatch_click(68., 88.);
+        e.tick();
+        assert_eq!(
+            e.console_eval("document.title + ':' + clicks"),
+            "mousemove/mousedown/mouseup/click,BUTTON,20,20:0"
+        );
+    }
+
+    #[test]
+    fn nested_frame_click_respects_parent_overlay() {
+        let inner = r#"<body style="margin:0"><button style="width:60px;height:40px" onclick="parent.postMessage('hit','*')">Go</button>"#;
+        let child = format!(
+            r#"<body style="margin:0"><iframe style="border:0;width:60px;height:40px" srcdoc="{}"></iframe>
+            <script>addEventListener('message', e=>parent.postMessage(e.data,'*'))</script>"#,
+            escape(inner)
+        );
+        let mut e = page(&format!(
+            r#"<body style="margin:0"><iframe style="border:0;width:100px;height:80px" srcdoc="{}"></iframe>
+            <div style="position:absolute;top:0;left:0;width:20px;height:20px;z-index:1"></div>
+            <script>addEventListener('message', e=>document.title=e.data)</script>"#,
+            escape(&child)
+        ));
+        e.render();
+        assert!(e.frame_mouse_target(10., 10.).is_none());
+        e.dispatch_click(30., 20.);
+        for _ in 0..3 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("document.title"), "hit");
+    }
+
     #[test]
     fn iframe_paints_live_content_clipped_in_parent_stacking_order() {
         let child = "<body style='margin:0;background:red'><div style='width:300px;height:300px;background:red'></div></body>";
@@ -219,6 +372,57 @@ mod tests {
             "255,0,0,255"
         );
     }
+    #[test]
+    fn iframe_lazy_image_loads_once_after_intersection() {
+        let child = r#"<body style="margin:0;background:red">
+            <img id="photo" width="10" height="10">
+            <script>
+            let count = 0;
+            const img = document.querySelector('#photo');
+            img.addEventListener('load', () => {
+                document.body.style.background = ++count === 1 && img.naturalWidth === 1 ? 'lime' : 'blue';
+            });
+            new IntersectionObserver(([entry]) => {
+                if (entry.isIntersecting) img.src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+            }).observe(img);
+            </script>"#;
+        let mut e = page(&format!(
+            r#"<body style='margin:0'><iframe style='width:80px;height:60px;border:0' srcdoc="{}"></iframe>"#,
+            escape(child)
+        ));
+        for _ in 0..4 {
+            e.render();
+            e.tick();
+        }
+        assert_eq!(pixel(e.render(), 30, 30), [0, 255, 0]);
+    }
+
+    #[test]
+    fn iframe_observes_visibility_changes_in_its_own_viewport() {
+        let child = r#"<body style="margin:0;background:red">
+            <div id="target" style="position:absolute;top:70px;width:20px;height:10px"></div>
+            <script>
+            let calls = 0;
+            new IntersectionObserver(entries => {
+                const e = entries[0];
+                document.body.style.background = ++calls === 1 && !e.isIntersecting ? "blue" :
+                    calls === 2 && e.intersectionRatio === 1 ? "lime" : "red";
+            }).observe(document.querySelector('#target'));
+            </script>"#;
+        let mut e = page(&format!(
+            r#"<body style='margin:0'><iframe id=f style='width:80px;height:60px;border:0' srcdoc="{}"></iframe>"#,
+            escape(child)
+        ));
+        e.render();
+        e.tick();
+        assert_eq!(pixel(e.render(), 30, 30), [0, 0, 255]);
+        e.console_eval("f.contentDocument.querySelector('#target').style.top='5px'");
+        e.tick();
+        assert_eq!(pixel(e.render(), 30, 30), [0, 255, 0]);
+        e.tick();
+        assert_eq!(pixel(e.render(), 30, 30), [0, 255, 0]);
+    }
+
     #[test]
     fn iframe_tasks_have_paint_opportunities_between_them() {
         let mut e = page(
