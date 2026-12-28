@@ -690,6 +690,20 @@ mod tests {
     }
 
     #[test]
+    fn scale_distinguishes_identity_and_none_and_computes_each_axis() {
+        let mut e = load_rendered("<div style='font-size:20px'></div>", "scale.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const el=document.querySelector('div'), scale=()=>getComputedStyle(el).scale;
+            const log=[scale()];
+            for (const value of ['100% 1 1','2 calc(300% * sign(1em - 10px))','4 4 2','0px','none']) {
+                el.style.scale=value;
+                log.push(scale());
+            }
+            return log.join('|');
+        })()"#),"none|1|2 3|4 4 2|4 4 2|none");
+    }
+
+    #[test]
     fn constant_trig_serializes_before_computed_value_resolution() {
         let mut e = load_rendered("<div style='scale:cos(0)'></div>", "trig.html", 320, 200);
         assert_eq!(e.console_eval(r#"const el=document.querySelector('div');

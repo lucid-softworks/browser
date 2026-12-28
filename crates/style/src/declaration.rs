@@ -2505,12 +2505,9 @@ pub(crate) fn apply_declaration(
             }
         }
         "scale" => {
-            if let Some(value) =
-                math::Metrics::current(style.font_size).computed_number(val, parent.width)
-            {
-                style.extra_properties.insert("scale".into(), value);
-            } else if val == "none" {
-                style.extra_properties.remove("scale");
+            let context = (math::Metrics::current(style.font_size), parent.width);
+            if let Some(value) = math::scale(val, Some(context)) {
+                style.extra_properties.insert(prop.into(), value);
             }
         }
         "z-index" => {
