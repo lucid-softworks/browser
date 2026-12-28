@@ -1,16 +1,16 @@
 # Website gauntlet
 
-Track desktop compatibility across 1,000 numbered website checks. The list preserves the original order, including repeated sites with different tasks.
+Track desktop compatibility across 1,086 numbered website checks. The list preserves the original order, including repeated sites with different tasks.
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
 | ✅ 100% passing | 8 | All checks for this entry passed on the main branch. |
 | 🟡 Partial | 992 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
-| ⚪ Untested | 0 | No recorded test of this entry yet. |
+| ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
 
-We attempted all 1,000 entries signed out on Linux at 1280 × 800 using Browser’s release WebDriver and Chromium 158. Both browsers returned page data for 763 entries. We recorded the outcome of clicking the same link in both browsers for 192 entries. The sweep produced **50 bug reports across 68 entries**, linked in the affected rows.
+We attempted entries 1–1000 signed out on Linux at 1280 × 800 using Browser’s release WebDriver and Chromium 158. Both browsers returned page data for 763 entries. We recorded the outcome of clicking the same link in both browsers for 192 entries. The sweep produced **50 bug reports across 68 entries**, linked in the affected rows.
 
 The three full passes retain their earlier tested commits. The sweep established no new full passes. A page can return data even when it shows a challenge, an error or a blank screen. A timeout means the test client stopped waiting. A script deadline means Browser stopped JavaScript execution.
 
@@ -53,6 +53,7 @@ Earlier diagnostics with the preview browser are separate from the standalone ti
 | [701–800](#tier-8) | Cloud Productivity, Rich Text Editors & Collaborative Apps |
 | [801–900](#tier-9) | WebGL, WebGPU, WebAssembly & Browser Games |
 | [901–1000](#tier-10) | Real-Time Comms, DRM Streaming & The Final Bosses |
+| [1001–1086](#tier-11) | Native Web3 TLDs & Decentralized Protocols |
 
 ## Tier 1
 
@@ -1143,3 +1144,98 @@ WebRTC (audio/video/data channels), Media Source Extensions (MSE), Encrypted Med
 | 998 | [twitch.tv](https://twitch.tv) | 🟡 Partial |  |  | **PENULTIMATE BOSS** Low-latency HLS/MSE video, extreme WebSocket chat DOM thrashing, animated emotes, and heavy React state. **Sweep** · Placeholders remained instead of the player and navigation. Playback and chat were blocked. [#1079](https://github.com/lucid-softworks/browser/issues/1079) |
 | 999 | [netflix.com](https://netflix.com) | 🟡 Partial |  |  | **CO-FINAL BOSS** Strict EME/Widevine DRM, adaptive 4K HDR MSE streaming, custom subtitle rendering, and hardware-accelerated compositing. **Sweep** · The UK homepage omitted the heading and email form. DRM playback was unverified. [#1080](https://github.com/lucid-softworks/browser/issues/1080) |
 | 1000 | [youtube.com](https://youtube.com) | 🟡 Partial |  |  | **THE FINAL BOSS** Polymer/Lit Web Components, deep Shadow DOM trees, Custom Elements, Media Source Extensions (MSE), EME/DRM, AV1/VP9/H.264 hardware decoding, massive JavaScript bundles, live chat DOM thrashing, Service Workers, Ambient Mode canvas blur, and relentless SPA navigation. Earlier homepage checks did not verify playback or live chat. **Sweep** · JavaScript stopped on both Browser attempts. Chromium showed the signed-out homepage. [#509](https://github.com/lucid-softworks/browser/issues/509) |
+
+## Tier 11
+
+**Native Web3 TLDs & Decentralized Protocols**
+
+Enter each target as shown. Record the resolver or gateway used and whether the browser resolved the name or URI natively. For ENS, check the `contenthash` multicodec prefix and any wildcard or CCIP-Read lookup. For IPFS, check that root-relative assets load and that different CIDs have separate origins.
+
+| # | Website | Status | Load (ms) | First render (ms) | Notes |
+| ---: | --- | --- | ---: | ---: | --- |
+| 1001 | [vitalik.eth](https://vitalik.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1002 | [ens.eth](https://ens.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1003 | [uniswap.eth](https://uniswap.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1004 | [aave.eth](https://aave.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1005 | [compound.eth](https://compound.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1006 | [makerdao.eth](https://makerdao.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1007 | [curve.eth](https://curve.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1008 | [balancer.fi.eth](https://balancer.fi.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1009 | [sushi.eth](https://sushi.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1010 | [1inch.eth](https://1inch.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1011 | [gitcoin.eth](https://gitcoin.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1012 | [rotki.eth](https://rotki.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1013 | [planetable.eth](https://planetable.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1014 | [esteroids.eth](https://esteroids.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1015 | [almonit.eth](https://almonit.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1016 | [brantly.eth](https://brantly.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1017 | [nick.eth](https://nick.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1018 | [ricmoo.eth](https://ricmoo.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1019 | [pooltogether.eth](https://pooltogether.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1020 | [synthetix.eth](https://synthetix.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1021 | [yearn.eth](https://yearn.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1022 | [nexusmutual.eth](https://nexusmutual.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1023 | [tornado.eth](https://tornado.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1024 | [snapshot.eth](https://snapshot.eth) | ⚪ Untested |  |  | Check ENS `contenthash` resolution. |
+| 1025 | [eth.limo](https://eth.limo) | ⚪ Untested |  |  | Check the ENS gateway homepage over HTTPS. |
+| 1026 | [brad.crypto](https://brad.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1027 | [sandy.crypto](https://sandy.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1028 | [matt.crypto](https://matt.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1029 | [ud.crypto](https://ud.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1030 | [unstoppable.crypto](https://unstoppable.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1031 | [pomelo.crypto](https://pomelo.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1032 | [myeth.crypto](https://myeth.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1033 | [wallet.crypto](https://wallet.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1034 | [defi.crypto](https://defi.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1035 | [nft.crypto](https://nft.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1036 | [web3.x](https://web3.x) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1037 | [metaverses.nft](https://metaverses.nft) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1038 | [gaming.wallet](https://gaming.wallet) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1039 | [polygon.polygon](https://polygon.polygon) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1040 | [satoshi.bitcoin](https://satoshi.bitcoin) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1041 | [kava.crypto](https://kava.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1042 | [chainlink.crypto](https://chainlink.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1043 | [brave.crypto](https://brave.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1044 | [opera.crypto](https://opera.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1045 | [cloudflare.crypto](https://cloudflare.crypto) | ⚪ Untested |  |  | Check the Unstoppable Domains IPFS record or URL redirect. |
+| 1046 | [bonfida.sol](https://bonfida.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1047 | [toly.sol](https://toly.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1048 | [solana.sol](https://solana.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1049 | [jupiter.sol](https://jupiter.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1050 | [raydium.sol](https://raydium.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1051 | [phantom.sol](https://phantom.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1052 | [magic-eden.sol](https://magic-eden.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1053 | [tensor.sol](https://tensor.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1054 | [drift.sol](https://drift.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1055 | [marinade.sol](https://marinade.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1056 | [jito.sol](https://jito.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1057 | [helius.sol](https://helius.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1058 | [backpack.sol](https://backpack.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1059 | [step.sol](https://step.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1060 | [orca.sol](https://orca.sol) | ⚪ Untested |  |  | Check Solana Name Service IPFS, Arweave or URL records. |
+| 1061 | [welcome.nb/](https://welcome.nb/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1062 | [proofofconcept/](https://proofofconcept/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1063 | [alphasec/](https://alphasec/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1064 | [sinpapeles/](https://sinpapeles/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1065 | [impervious/](https://impervious/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1066 | [namebase/](https://namebase/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1067 | [bobwallet/](https://bobwallet/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1068 | [niami/](https://niami/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1069 | [shake/](https://shake/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1070 | [hns/](https://hns/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1071 | [dweb/](https://dweb/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1072 | [p2p/](https://p2p/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1073 | [decentralized/](https://decentralized/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1074 | [sovereign/](https://sovereign/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1075 | [root/](https://root/) | ⚪ Untested |  |  | Check Handshake resolution and DANE validation against DNSSEC-signed TLSA records. |
+| 1076 | [ipfs://bafybeiemxf5abjwjbikoz4mc3a3dla6ual3jsgpdr4cjr3oz3evfyavhwq/wiki/Vincent_van_Gogh.html](ipfs://bafybeiemxf5abjwjbikoz4mc3a3dla6ual3jsgpdr4cjr3oz3evfyavhwq/wiki/Vincent_van_Gogh.html) | ⚪ Untested |  |  | Open the Vincent van Gogh article by CIDv1 and follow a relative link. |
+| 1077 | [ipfs://QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco/wiki/](ipfs://QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco/wiki/) | ⚪ Untested |  |  | Open the CIDv0 wiki path with its trailing slash. |
+| 1078 | [ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi](ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi) | ⚪ Untested |  |  | Check CIDv1 retrieval and content integrity. |
+| 1079 | [ipfs://bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly](ipfs://bafybeihkoviema7g3gxyt6la7vd5ho32ictqbilu3wnlo3rs7ewhnp7lly) | ⚪ Untested |  |  | Check CIDv1 retrieval and content integrity. |
+| 1080 | [ipns://docs.ipfs.tech](ipns://docs.ipfs.tech) | ⚪ Untested |  |  | Follow DNSLink records through any nested IPNS names. |
+| 1081 | [ipns://en.wikipedia-on-ipfs.org](ipns://en.wikipedia-on-ipfs.org) | ⚪ Untested |  |  | Follow DNSLink records through any nested IPNS names. |
+| 1082 | [ipns://vitalik.eth](ipns://vitalik.eth) | ⚪ Untested |  |  | Compare IPNS navigation with the corresponding ENS name. |
+| 1083 | [ipns://uniswap.eth](ipns://uniswap.eth) | ⚪ Untested |  |  | Compare IPNS navigation with the corresponding ENS name. |
+| 1084 | [ar://bNbA3TEQVL60xlgpscixruntBvZhf7p546s-2-6_x28](ar://bNbA3TEQVL60xlgpscixruntBvZhf7p546s-2-6_x28) | ⚪ Untested |  |  | Load the Arweave transaction by ID. |
+| 1085 | [ar://f-6-9-4-2-0-arweave-permacast-app](ar://f-6-9-4-2-0-arweave-permacast-app) | ⚪ Untested |  |  | Check error handling for a short Arweave transaction ID. |
+| 1086 | [bzz://65571288a7846266693954399722316370003995479109359333000181515218](bzz://65571288a7846266693954399722316370003995479109359333000181515218) | ⚪ Untested |  |  | Check Swarm retrieval and chunk verification. |
