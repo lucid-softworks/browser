@@ -43,8 +43,83 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
     }
 }
 
-/// Immutable font handles for the script worker, shared without borrowing the engine.
+/// Script-driven layout can repeat within a single frame. Keep measured runs
+/// with their page's font set. Replacing that set also drops these widths.
+#[derive(Default)]
+pub(crate) struct RunWidths {
+    entries: std::sync::Mutex<HashMap<RunKey, f32>>,
+}
+
+#[derive(Eq, PartialEq, Hash)]
+struct RunKey {
+    text: Box<str>,
+    family: Option<Box<str>>,
+    px: u32,
+    weight: u32,
+}
+
+impl RunWidths {
+    fn measure(
+        &self,
+        text: &str,
+        px: f32,
+        weight: f32,
+        family: Option<&str>,
+        compute: impl FnOnce() -> f32,
+    ) -> f32 {
+        // Bound both the number and the size of retained strings.
+        if text.len() > 128 || family.is_some_and(|name| name.len() > 128) {
+            return compute();
+        }
+        let key = RunKey {
+            text: text.into(),
+            family: family.map(Into::into),
+            px: px.to_bits(),
+            weight: weight.to_bits(),
+        };
+        if let Some(&width) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return width;
+        }
+        let width = compute();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= 4096 {
+            entries.clear();
+        }
+        entries.insert(key, width);
+        width
+    }
+}
+
+#[test]
+fn repeated_layout_reuses_only_matching_font_runs() {
+    let widths = RunWidths::default();
+    let calls = std::cell::Cell::new(0);
+    let measure = |text, px, weight, family| {
+        widths.measure(text, px, weight, family, || {
+            calls.set(calls.get() + 1);
+            calls.get() as f32
+        })
+    };
+    for _ in 0..3 {
+        assert_eq!(measure("Docs", 16., 400., Some("Inter")), 1.);
+    }
+    assert_eq!(measure("Docs", 16., 700., Some("Inter")), 2.);
+    assert_eq!(measure("Docs", 18., 400., Some("Inter")), 3.);
+    assert_eq!(measure("Docs", 16., 400., None), 4.);
+    assert_eq!(measure("Blog", 16., 400., Some("Inter")), 5.);
+    let long = "x".repeat(129);
+    assert_eq!(measure(&long, 16., 400., None), 6.);
+    assert_eq!(measure(&long, 16., 400., None), 7.);
+}
+
+/// Immutable font handles shared between script-driven and rendering layout.
 pub(crate) struct PageMeasurer {
+    pub(crate) widths: RunWidths,
     pub(crate) font: SystemFont,
     pub(crate) faces: HashMap<String, SystemFont>,
 }
@@ -68,11 +143,13 @@ impl layout::TextMeasurer for PageMeasurer {
     }
 
     fn text_width(&self, text: &str, px: f32, weight: f32, family: Option<&str>) -> f32 {
-        FontMeasurer {
-            font: &self.font,
-            faces: &self.faces,
-        }
-        .text_width(text, px, weight, family)
+        self.widths.measure(text, px, weight, family, || {
+            FontMeasurer {
+                font: &self.font,
+                faces: &self.faces,
+            }
+            .text_width(text, px, weight, family)
+        })
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {

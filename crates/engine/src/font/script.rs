@@ -31,6 +31,7 @@ impl State {
             self.changed = Some(faces.clone());
         }
         host.set_page_measurer(Some(Arc::new(PageMeasurer {
+            widths: Default::default(),
             font: font.clone(),
             faces,
         })));
