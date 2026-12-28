@@ -10751,7 +10751,7 @@ mod tests {
                     "ok"
                 }
             };
-            Some(serde_json::json!({"status":200, "ok":true, "url":url, "body":body, "contentType":"text/html"}).to_string())
+            Some(serde_json::json!({"status":200, "ok":true, "url":url, "body":body, "contentType":"text/html"}).to_string().into())
         });
         let source = r#"
             Promise.resolve().then(() => fetch('/catalog'));
