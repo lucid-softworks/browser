@@ -183,7 +183,7 @@ mod tests {
         data.extend(&bytes[track.samples[0].byte_range()]);
         let mut sample = Sample {
             config: config.into(),
-            data,
+            data: data.into(),
             pts: 0.,
             duration: 1.,
             sync: true,
@@ -191,7 +191,7 @@ mod tests {
         let mut live = Live::new(Default::default(), None);
         let frame = live.decode(&sample).expect("first keyframe");
         assert!(frame.rgba[0] > 245);
-        sample.data[5] ^= 1;
+        std::sync::Arc::make_mut(&mut sample.data)[5] ^= 1;
         assert!(
             live.decode(&sample).is_none(),
             "unvalidated SPS must still fail"
