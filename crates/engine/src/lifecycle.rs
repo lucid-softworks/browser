@@ -430,12 +430,16 @@ impl Engine {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
             let result = net::fetch_navigation_chunks(&target, deadline, &mut |chunk, hint| {
-                // Try once, after enough HTML for a first screen. The full
+                // Try an early screen of text, then retry once for large heads. The full
                 // parse will check the base URL and stylesheet list again.
-                const PREFIX: usize = 32 * 1024;
-                let crossed = parser.bytes().len() < PREFIX;
+                let before = parser.bytes().len();
                 parser.feed(chunk);
-                if crossed && parser.bytes().len() >= PREFIX {
+                if preview.is_some()
+                    && prefix_styles.is_none()
+                    && [12 * 1024, 32 * 1024]
+                        .into_iter()
+                        .any(|limit| before < limit && parser.bytes().len() >= limit)
+                {
                     if let (Some(paint), Some((url, mime))) = (preview.as_deref_mut(), hint) {
                         if mime
                             .split(';')
