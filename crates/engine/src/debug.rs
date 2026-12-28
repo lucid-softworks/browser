@@ -165,7 +165,7 @@ impl Engine {
     }
 
     /// The element NodeId under DEVICE-pixel point `(x, y)` (viewport-relative): hit-test the cached
-    /// layout in document space (`y + scroll_y`), then walk up to the nearest element. Used for the
+    /// layout in document space, then walk up to the nearest element. Used for the
     /// right-click "Inspect Element" flow. `None` if there's no layout/DOM or no element is hit.
     pub fn node_at_point(&self, x: f32, y: f32) -> Option<usize> {
         let cache = self.layout_cache.as_ref()?;
@@ -173,7 +173,7 @@ impl Engine {
             LoadState::Loaded { doc: Some(d), .. } => d,
             _ => return None,
         };
-        let node = deepest_node_at(&cache.root, x, y + self.scroll_y)?;
+        let node = deepest_node_at(&cache.root, x + self.scroll_x, y + self.scroll_y)?;
         // Walk up to the nearest ancestor-or-self that is an element.
         let mut cur = Some(node);
         while let Some(id) = cur {
@@ -280,7 +280,7 @@ impl Engine {
     }
 
     /// Test-only: device-pixel center of the cached layout box for `id` (inverse of the
-    /// layout→device mapping in `render`: left=0, header_h=0, so device = layout - scroll_y).
+    /// layout→device mapping in `render`: subtract the viewport offsets).
     #[cfg(test)]
     pub(crate) fn node_center_device(&self, id: dom::NodeId) -> Option<(f32, f32)> {
         fn find(b: &layout::LayoutBox, id: dom::NodeId) -> Option<&layout::LayoutBox> {
@@ -301,7 +301,7 @@ impl Engine {
         let r = bx.dimensions.border_box();
         let lx = r.x + r.width / 2.0;
         let ly = r.y + r.height / 2.0;
-        Some((lx, ly - self.scroll_y))
+        Some((lx - self.scroll_x, ly - self.scroll_y))
     }
 
     /// Test-only: the device-px border-box rect of a node (scroll-folded, viewport-relative).
@@ -322,6 +322,7 @@ impl Engine {
         let cache = self.layout_cache.as_ref()?;
         let bx = find(&cache.root, id)?;
         let mut r = bx.dimensions.border_box();
+        r.x -= self.scroll_x;
         r.y -= self.scroll_y;
         Some(r)
     }

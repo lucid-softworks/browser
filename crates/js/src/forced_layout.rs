@@ -270,9 +270,10 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
         }
         let mut root = measure(state, doc, styles, vw, vh);
         let scroll = state.viewport_scroll_y.get();
-        if scroll != 0. {
+        let x = state.viewport_scroll_x.get();
+        if scroll != 0. || x != 0. {
             let paths = layout::viewport_fixed_paths(&root, styles);
-            layout::offset_fixed_boxes(&mut root, &paths, scroll);
+            layout::offset_fixed_boxes(&mut root, &paths, x, scroll);
             let mut sticky = layout::viewport_sticky_paths(&root, styles, vh as f32, 1.);
             layout::offset_sticky_boxes(&mut root, &mut sticky, styles, scroll);
         }
@@ -297,6 +298,9 @@ pub(crate) fn ensure_layout_fresh(state: &HostState) {
                 .into_iter()
                 .map(|(id, r)| (id, (r.x, r.y, r.width, r.height))),
         );
+        state
+            .doc_width
+            .set(layout::document_scroll_width(&root, styles));
         state
             .doc_height
             .set(layout::document_scroll_height(&root, styles));

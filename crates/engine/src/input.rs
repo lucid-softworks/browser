@@ -189,7 +189,7 @@ impl Engine {
     // over a painted label target its enclosing element, just like elementFromPoint.
     pub(crate) fn mouse_target(&self, x: f32, y: f32) -> Option<dom::NodeId> {
         let root = &self.layout_cache.as_ref()?.root;
-        let hit = deepest_box_at(root, x, y + self.scroll_y)?;
+        let hit = deepest_box_at(root, x + self.scroll_x, y + self.scroll_y)?;
         let mut id = hit.node?;
         let LoadState::Loaded { doc: Some(doc), .. } = &self.state else {
             return None;
@@ -204,7 +204,7 @@ impl Engine {
                     if let Some(area) = image_map::hit(
                         doc,
                         name,
-                        (x - r.x) / self.scale,
+                        (x + self.scroll_x - r.x) / self.scale,
                         (y + self.scroll_y - r.y) / self.scale,
                     ) {
                         return Some(area);
@@ -213,6 +213,33 @@ impl Engine {
             }
         }
         Some(id)
+    }
+
+    /// Save offsets in CSS pixels so a scale change while away preserves the location.
+    pub fn history_scroll(&self) -> Option<(f32, f32)> {
+        let _host = self.js_context.enter();
+        (!js::manual_scroll_restoration())
+            .then_some((self.scroll_x / self.scale, self.scroll_y / self.scale))
+    }
+
+    pub fn restore_history_scroll(&mut self, position: Option<(f32, f32)>) {
+        let _host = self.js_context.enter();
+        if let Some((x, y)) = position.filter(|_| !js::manual_scroll_restoration()) {
+            self.scroll_x = x * self.scale;
+            self.scroll_y = y * self.scale;
+        }
+    }
+
+    /// Horizontal wheel motion in device pixels.
+    pub fn scroll_horizontal(&mut self, dx: f32) {
+        if dx.is_finite()
+            && !self
+                .layout_cache
+                .as_ref()
+                .is_some_and(|c| c.viewport_x_hidden)
+        {
+            self.scroll_x = (self.scroll_x + dx).max(0.);
+        }
     }
 
     /// Scroll the innermost movable container under the pointer, chaining to the
@@ -333,7 +360,7 @@ impl Engine {
         if let Some((generation, node, cx, cy)) = self.frame_mouse_target(x, y) {
             return self.send_mouse("click", Some(generation), node, cx, cy);
         }
-        // Hit-test in layout (document) coordinates: header_h = 0, left = 0, so add scroll_y.
+        // Hit-test in layout (document) coordinates: add both viewport offsets.
         let Some(node) = self.mouse_target(x, y) else {
             return false;
         };
@@ -442,8 +469,8 @@ impl Engine {
             LoadState::Loaded { doc: Some(d), .. } => d,
             _ => return None,
         };
-        // Same hit-test mapping as dispatch_click: layout coords add scroll_y.
-        let node = deepest_node_at(&cache.root, x, y + self.scroll_y)?;
+        // Same hit-test mapping as dispatch_click: layout coords add both scroll offsets.
+        let node = deepest_node_at(&cache.root, x + self.scroll_x, y + self.scroll_y)?;
 
         // Nearest ancestor-or-self <select>.
         let mut cur = Some(node);
@@ -473,7 +500,7 @@ impl Engine {
         let r = rects.get(&select_id.0)?;
         Some(SelectHit {
             node_id: select_id.0,
-            x: fnum(r.x),
+            x: fnum(r.x - self.scroll_x),
             y: fnum(r.y - self.scroll_y),
             width: fnum(r.width),
             height: fnum(r.height),
@@ -506,21 +533,21 @@ impl Engine {
 
     /// Begin a text selection at viewport-relative device pixel `(x, y)`: set the anchor (and the
     /// focus, so it starts collapsed) to that DOCUMENT-space point. The caller passes the SAME
-    /// pre-scroll coordinates it would pass to [`dispatch_click`]; the engine folds in `scroll_y`
+    /// pre-scroll coordinates it would pass to [`dispatch_click`]; the engine folds in both scroll offsets
     /// here so the stored point is in document space and stays valid as the page scrolls.
     pub fn selection_start(&mut self, x: f32, y: f32) {
         let p = Point {
-            x,
+            x: x + self.scroll_x,
             y: y + self.scroll_y,
         };
         self.selection = Some((p, p));
     }
 
     /// Extend the active selection's focus to viewport-relative device pixel `(x, y)` (document
-    /// space after folding in `scroll_y`), keeping the anchor fixed. No-op if no selection exists.
+    /// space after folding in the viewport offsets), keeping the anchor fixed. No-op if no selection exists.
     pub fn selection_extend(&mut self, x: f32, y: f32) {
         let p = Point {
-            x,
+            x: x + self.scroll_x,
             y: y + self.scroll_y,
         };
         if let Some((anchor, _)) = self.selection {
@@ -651,7 +678,7 @@ impl Engine {
         self.sync_script_focus();
         let _host = self.js_context.enter();
         let node = match self.layout_cache.as_ref() {
-            Some(cache) => deepest_node_at(&cache.root, x, y + self.scroll_y),
+            Some(cache) => deepest_node_at(&cache.root, x + self.scroll_x, y + self.scroll_y),
             None => None,
         };
         // Unchanged target: no-op (hover stays cheap; we avoid per-pixel churn).
@@ -917,9 +944,17 @@ impl Engine {
 
     /// Apply a JS-requested scroll (`window.scrollTo` / `element.scrollIntoView`): the JS native
     /// stored a document-CSS-px target; convert to device px and move the scroll offset. Returns
-    /// whether the offset changed (so the caller re-renders). The render clamps to the page height.
+    /// whether the offset changed (so the caller re-renders). The render clamps to the document extent.
     pub(crate) fn apply_pending_scroll(&mut self) -> bool {
         let _host = self.js_context.enter();
+        let mut changed = false;
+        if let Some(x_css) = js::take_pending_scroll_x() {
+            let x = x_css * self.scale;
+            if x != self.scroll_x {
+                self.scroll_x = x;
+                changed = true;
+            }
+        }
         if let Some(y_css) = js::take_pending_scroll() {
             let y = (y_css * self.scale).max(0.0);
             if (y - self.scroll_y).abs() > 0.5 {
@@ -927,7 +962,7 @@ impl Engine {
                 return true;
             }
         }
-        false
+        changed
     }
 
     /// Compute IntersectionObserver / ResizeObserver geometry for the page's observed targets and,
@@ -978,8 +1013,8 @@ impl Engine {
         let root_h = dh as f32;
         let view_top = self.scroll_y;
         let view_bottom = self.scroll_y + root_h;
-        let view_left = 0.0_f32;
-        let view_right = root_w;
+        let view_left = self.scroll_x;
+        let view_right = view_left + root_w;
 
         // Build the delivery JSON, recording only changed/initial observations.
         let mut items: Vec<String> = Vec::new();

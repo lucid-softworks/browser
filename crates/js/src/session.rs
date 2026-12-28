@@ -39,6 +39,8 @@ pub struct LayoutSnapshot {
     /// `(node_id, top, right, bottom, left)` per box: the CSSOM *used* margin values in CSS px.
     /// Backs `getComputedStyle(el).margin*` so resolved `auto` margins report their used value.
     pub margins: Vec<(usize, f32, f32, f32, f32)>,
+    pub scroll_x_css: f32,
+    pub doc_width_css: f32,
     /// Vertical scroll offset in CSS px (subtracted to make rects viewport-relative).
     pub scroll_y_css: f32,
     /// Full document content height in CSS px (reported as documentElement/body scrollHeight).
@@ -78,6 +80,8 @@ impl LayoutSnapshot {
                 nat.insert(id, (w, h));
             }
         }
+        state.viewport_scroll_x.set(self.scroll_x_css);
+        state.doc_width.set(self.doc_width_css);
         state.viewport_scroll_y.set(self.scroll_y_css);
         state.doc_height.set(self.doc_height_css);
         // The engine's rects reflect the current DOM: mark layout clean so reads don't re-lay-out
@@ -154,7 +158,7 @@ pub(crate) enum SessionCmd {
         scroll_y_css: f32,
     },
     /// Cached document rects remain valid when only the viewport moves.
-    SetViewportScroll(f32),
+    SetViewportScroll(f32, f32),
     /// Push the engine's freshly-rasterized canvas/image pixels onto `HostState` so `getImageData`
     /// can read real RGBA. Fire-and-forget: no reply. `(node_id, width, height, rgba8)` per source.
     SetCanvasPixels {
@@ -684,8 +688,8 @@ impl Session {
         });
     }
 
-    pub fn set_viewport_scroll(&self, y_css: f32) {
-        let _ = self.tx.send(SessionCmd::SetViewportScroll(y_css));
+    pub fn set_viewport_scroll(&self, x_css: f32, y_css: f32) {
+        let _ = self.tx.send(SessionCmd::SetViewportScroll(x_css, y_css));
     }
 
     /// Push freshly-rasterized canvas/image RGBA pixels to the worker so `getImageData` returns real
@@ -1434,7 +1438,11 @@ pub(crate) fn session_thread_main(
                 );
                 state.viewport_scroll_y.set(scroll_y_css);
             }
-            SessionCmd::SetViewportScroll(y) => host_state(engine.ctx()).viewport_scroll_y.set(y),
+            SessionCmd::SetViewportScroll(x, y) => {
+                let state = host_state(engine.ctx());
+                state.viewport_scroll_x.set(x);
+                state.viewport_scroll_y.set(y);
+            }
             SessionCmd::SetCanvasPixels { pixels } => {
                 // Store the engine's rasterized RGBA on HostState for getImageData. Re-enter the
                 // persistent context to reach the slot. Fire-and-forget: no reply.

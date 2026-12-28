@@ -715,6 +715,8 @@ pub(crate) fn compute_initial_rects(
         insets: inset_list,
         margins: margin_list,
         grid_tracks,
+        scroll_x_css: 0.,
+        doc_width_css: layout::document_scroll_width(&root, &computed) * inv,
         scroll_y_css: 0.,
         doc_height_css: content_h * inv,
         hit_regions: layout::HitRegions::from_layout(&root, inv),

@@ -50,6 +50,8 @@ struct HostData {
     response_size: u32,
     selection: Option<(usize, u32, usize, u32)>,
     highlights: Vec<(usize, String)>,
+    manual_scroll_restoration: bool,
+    scroll_x: Option<f32>,
     scroll: Option<f32>,
     history_position: (usize, usize),
     history_changes: Option<Vec<(String, bool)>>,
@@ -77,6 +79,8 @@ impl Default for HostContext {
             response_size: 0,
             selection: None,
             highlights: Vec::new(),
+            manual_scroll_restoration: false,
+            scroll_x: None,
             scroll: None,
             navigation: None,
             blank_link: None,
@@ -294,6 +298,18 @@ pub fn active_highlights() -> Vec<(usize, String)> {
 }
 pub(crate) fn pending_scroll() -> Option<f32> {
     with_data(|d| d.scroll)
+}
+pub fn manual_scroll_restoration() -> bool {
+    with_data(|d| d.manual_scroll_restoration)
+}
+pub fn set_manual_scroll_restoration(manual: bool) {
+    with_data(|d| d.manual_scroll_restoration = manual);
+}
+pub fn take_pending_scroll_x() -> Option<f32> {
+    with_data(|d| d.scroll_x.take())
+}
+pub(crate) fn set_pending_scroll_x(x: f32) {
+    with_data(|d| d.scroll_x = Some(x));
 }
 pub fn take_pending_scroll() -> Option<f32> {
     with_data(|d| d.scroll.take())

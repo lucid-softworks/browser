@@ -2267,44 +2267,46 @@ pub(crate) fn page_background(root: &layout::LayoutBox, root_scheme_dark: bool) 
     }
 }
 
-/// Draw a macOS-style overlay scrollbar (a semi-transparent rounded thumb on the right edge) when
-/// the document is taller than the viewport. `top` is the content area's top (device px), `viewport_h`
-/// its height, `content_h` the full document height, `scroll_y` the current offset — all device px.
+/// Draw a proportional overlay thumb on the right or bottom viewport edge.
 pub(crate) fn paint_scrollbar(
     fb: &mut Framebuffer,
-    top: f32,
-    viewport_h: f32,
-    content_h: f32,
-    scroll_y: f32,
+    horizontal: bool,
+    start: f32,
+    viewport: f32,
+    content: f32,
+    scroll: f32,
     scale: f32,
 ) {
-    if content_h <= viewport_h + 1.0 || viewport_h <= 1.0 {
-        return; // nothing to scroll
+    if content <= viewport + 1.0 || viewport <= 1.0 {
+        return;
     }
-    let w = (7.0 * scale).round().max(4.0);
-    let margin = 2.0 * scale;
-    let x = (fb.width as f32 - w - margin).round() as i32;
-    let min_thumb = 28.0 * scale;
-    let thumb_h = ((viewport_h / content_h) * viewport_h).clamp(min_thumb, viewport_h);
-    let max_off = (viewport_h - thumb_h).max(0.0);
-    let frac = (scroll_y / (content_h - viewport_h)).clamp(0.0, 1.0);
-    let y = (top + frac * max_off).round() as i32;
-    // Semi-transparent neutral grey reads on both light and dark pages.
-    let thumb = Color {
-        r: 128,
-        g: 128,
-        b: 128,
-        a: 150,
+    let thickness = (7. * scale).round().max(4.);
+    let cross = if horizontal { fb.height } else { fb.width };
+    let edge = (cross as f32 - thickness - 2. * scale).round() as i32;
+    let length = (viewport * viewport / content)
+        .max(28. * scale)
+        .min(viewport);
+    let fraction = (scroll / (content - viewport)).clamp(0., 1.);
+    let pos = (start + fraction * (viewport - length)).round() as i32;
+    let (x, y, w, h) = if horizontal {
+        (pos, edge, length, thickness)
+    } else {
+        (edge, pos, thickness, length)
     };
     fb.fill_round_rect(
         Rect {
             x,
             y,
             w: w.round() as i32,
-            h: thumb_h.round() as i32,
+            h: h.round() as i32,
         },
-        w / 2.0,
-        thumb,
+        thickness / 2.,
+        Color {
+            r: 128,
+            g: 128,
+            b: 128,
+            a: 150,
+        },
     );
 }
 

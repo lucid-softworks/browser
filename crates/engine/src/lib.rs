@@ -50,6 +50,18 @@ pub type FrameCallback = extern "C" fn(*mut std::ffi::c_void, FrameView);
 /// intermediate frames.
 const PARTIAL_PAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(30);
 
+/// State associated with a single top-level navigation, including duplicate URLs.
+pub struct HistoryEntry {
+    pub url: String,
+    pub scroll: Option<(f32, f32)>,
+}
+
+impl HistoryEntry {
+    pub fn new(url: String) -> Self {
+        Self { url, scroll: None }
+    }
+}
+
 /// A decoded raster image ready to blit: straight-alpha RGBA8 pixels plus dimensions.
 #[derive(Clone)]
 struct DecodedImage {
@@ -108,15 +120,19 @@ struct LayoutCache {
     /// layout or a scroll translation moves boxes.
     observer_rects: Option<HashMap<usize, layout::Rect>>,
     /// Last viewport offset sent to the script worker for these document rects, in CSS px.
+    script_scroll_x: f32,
     script_scroll_y: f32,
     /// Paths to outermost viewport-fixed boxes in the cached tree.
     fixed_paths: Vec<Vec<usize>>,
     fixed_geometry: layout::FixedScrollGeometry,
+    fixed_scroll_x: f32,
     fixed_scroll_y: f32,
     sticky_paths: Vec<layout::StickyPath>,
     dw: u32,
     dh: u32,
     root: layout::LayoutBox,
+    content_w: f32,
+    viewport_x_hidden: bool,
     content_h: f32,
     viewport_scroll_hidden: bool,
     /// The cascade's computed styles (kept so SVG rasterization can read inline `<svg>` shapes'
@@ -136,7 +152,7 @@ struct LayoutCache {
 /// currently-selected option in `options`.
 /// A point in DOCUMENT space: device pixels, top-origin, with the page scroll offset already
 /// folded in (i.e. the same space the layout tree's absolute rects live in, and what
-/// `dispatch_click` hit-tests against as `x`, `y + scroll_y`). Storing the selection anchor/focus
+/// `dispatch_click` hit-tests against as `x + scroll_x`, `y + scroll_y`). Storing the selection anchor/focus
 /// as document points (rather than run/char indices) keeps a selection valid across re-layout and
 /// scrolling — it is re-resolved to text positions at paint / copy time.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,6 +209,7 @@ pub struct Engine {
     font_faces: HashMap<String, SystemFont>,
     script_fonts: font::script::ScriptFonts,
     active_fonts: Option<HashMap<String, SystemFont>>,
+    scroll_x: f32,
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
@@ -270,7 +287,7 @@ pub struct Engine {
     /// The root/body `background-image` propagated to the viewport (CSS background propagation),
     /// composed at the full viewport size. Painted on the canvas after the background color; the
     /// originating box does not paint it. `None` when no root/body background image is set.
-    canvas_bg: Option<(dom::NodeId, DecodedImage)>,
+    canvas_bg: Option<(dom::NodeId, DecodedImage, bool)>,
     navigation_css: Option<NavigationCss>,
     videos: media::Videos,
     video_waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -2488,6 +2505,55 @@ mod tests {
             ),
             "820"
         );
+    }
+
+    #[test]
+    fn horizontal_viewport_scroll_moves_links_and_preserves_fixed_controls() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0;height:600px">
+            <a id="product" href="https://example.org/" style="position:absolute;left:600px;top:150px;width:100px;height:50px;background:red">Go</a>
+            <div id="pin" style="position:fixed;top:0;left:0;width:50px;height:40px;background:blue"></div>"#,
+            "horizontal-viewport.html",
+            300,
+            200,
+        );
+        e.console_eval("window.scrollTo(900,100)");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("[scrollX,pageXOffset,scrollY,document.body.scrollWidth,product.getBoundingClientRect().left,document.elementFromPoint(210,60).id,document.elementFromPoint(10,10).id].join()"),"400,400,100,700,200,product,pin");
+        e.console_eval("scrollBy({left:-100})");
+        e.apply_pending_scroll();
+        e.render();
+        assert_eq!(e.console_eval("[scrollX,scrollY].join()"), "300,100");
+        e.scroll_horizontal(200.);
+        e.render();
+        assert_eq!(px_at(&e, 250, 80), (255, 0, 0));
+        assert_eq!(px_at(&e, 20, 20), (0, 0, 255));
+        assert_eq!(e.history_scroll(), Some((400., 100.)));
+        e.console_eval("history.scrollRestoration='manual'");
+        assert_eq!(e.history_scroll(), None);
+        e.restore_history_scroll(Some((0., 0.)));
+        assert_eq!(e.scroll_x, 400.);
+        e.dispatch_click(250., 80.);
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/"
+        );
+    }
+
+    #[test]
+    fn clipped_and_fixed_overflow_do_not_widen_the_viewport() {
+        let mut e = load_rendered(
+            r#"<!doctype html><body style="margin:0">
+          <div style="width:100px;overflow:auto"><div style="width:700px;height:80px"></div></div>
+          <div style="position:fixed;left:650px;width:100px;height:20px"></div>"#,
+            "horizontal-clipped.html",
+            300,
+            200,
+        );
+        e.scroll_horizontal(1000.);
+        e.render();
+        assert_eq!(e.scroll_x, 0.);
     }
 
     #[test]
@@ -6704,13 +6770,16 @@ mod tests {
     #[test]
     fn propagated_body_tile_is_visible_over_bgcolor_inside_and_outside_the_body() {
         // A red 1x1 PNG tiles across the canvas. The body has an opaque black fallback.
-        let e = load_rendered(
-            r#"<body bgcolor="black" background="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"><div style="height:60px"></div></body>"#,
+        let mut e = load_rendered(
+            r#"<body bgcolor="black" background="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"><div style="height:60px;width:950px"></div></body>"#,
             "browser_body_background_tile.html",
             80,
             80,
         );
         assert_eq!(px_at(&e, 1, 1), (255, 0, 0));
+        e.scroll_horizontal(751.);
+        e.render();
+        assert_eq!(e.scroll_x, 751.);
         assert_eq!(px_at(&e, 40, 40), (255, 0, 0));
     }
 

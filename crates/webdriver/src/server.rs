@@ -32,7 +32,7 @@ struct ParkedWindow {
     engine: engine::Engine,
     document_id: uuid::Uuid,
     url: String,
-    history: Vec<String>,
+    history: Vec<engine::HistoryEntry>,
     history_index: usize,
 }
 
@@ -46,7 +46,7 @@ struct Session {
     document_id: uuid::Uuid,
     url: String,
     /// Top-level navigation entries for the current window.
-    history: Vec<String>,
+    history: Vec<engine::HistoryEntry>,
     /// Index of the active entry in `history`.
     history_index: usize,
     keyboard: keyboard::Keyboard,
@@ -199,10 +199,11 @@ impl Session {
 
     fn record_navigation(&mut self, url: String, replace: bool) {
         if replace {
-            self.history[self.history_index] = url.clone();
+            self.history[self.history_index] = engine::HistoryEntry::new(url.clone());
         } else {
             self.history.truncate(self.history_index + 1);
-            self.history.push(url.clone());
+            self.history[self.history_index].scroll = self.engine.history_scroll();
+            self.history.push(engine::HistoryEntry::new(url.clone()));
             self.history_index += 1;
         }
         self.url = url;
@@ -222,7 +223,7 @@ impl Session {
                 engine,
                 document_id: uuid::Uuid::new_v4(),
                 url: "about:blank".to_string(),
-                history: vec!["about:blank".to_string()],
+                history: vec![engine::HistoryEntry::new("about:blank".to_string())],
                 history_index: 0,
             },
         );
@@ -698,7 +699,7 @@ fn settle_navigation(session: &mut Session) -> Result<(), WdError> {
         if let Some(url) = session.engine.take_new_tab_request() {
             let handle = session.new_window()?;
             let tab = session.parked.get_mut(&handle).unwrap();
-            tab.history[0] = url.clone();
+            tab.history[0].url = url.clone();
             tab.url = url;
             tab.engine.load_url(&tab.url);
         }
@@ -734,7 +735,7 @@ fn new_session(body: &str, sessions: &Mutex<Sessions>) -> WdResult {
         engine,
         document_id: uuid::Uuid::new_v4(),
         url: "about:blank".to_string(),
-        history: vec!["about:blank".to_string()],
+        history: vec![engine::HistoryEntry::new("about:blank".to_string())],
         history_index: 0,
         keyboard: keyboard::Keyboard::default(),
         rect: WindowRect {
@@ -999,7 +1000,7 @@ fn load_and_wait_with_body(
     // HTTP redirects belong to the current history entry, rather than adding another entry.
     if let Some(url) = session.engine.current_url() {
         session.url = url.to_owned();
-        session.history[session.history_index] = session.url.clone();
+        session.history[session.history_index].url = session.url.clone();
     }
     if session.page_load_strategy != "none" && start.elapsed() >= timeout {
         return Err(WdError::new(500, "timeout", "Page load timed out"));
@@ -1031,11 +1032,14 @@ fn traverse_history(id: &str, delta: isize, sessions: &Mutex<Sessions>) -> WdRes
         if next >= s.history.len() || next == s.history_index {
             return Ok(Json::Null);
         }
+        s.history[s.history_index].scroll = s.engine.history_scroll();
         s.history_index = next;
-        let url = s.history[next].clone();
+        let url = s.history[next].url.clone();
         s.url = url.clone();
         if !s.engine.traverse_history_entry(&url, delta) {
             load_and_wait(s, &url)?;
+            s.engine.restore_history_scroll(s.history[next].scroll);
+            s.engine.render();
         }
         Ok(Json::Null)
     })
