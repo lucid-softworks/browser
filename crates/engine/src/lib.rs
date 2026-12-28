@@ -10653,6 +10653,19 @@ mod tests {
     }
 
     #[test]
+    fn vertical_gradient_preserves_rounded_corners_and_uniform_rows() {
+        let fb = render_html(
+            r#"<body style="margin:0;background:white"><div style="height:60px;border-radius:15px;background:linear-gradient(180deg,black,red)"></div></body>"#,
+            200,
+            80,
+        );
+        assert_eq!(px_rgb(&fb, 0, 0), px_rgb(&fb, 100, 70));
+        assert!(px_rgb(&fb, 100, 2)[0] < 40);
+        assert!(px_rgb(&fb, 100, 57)[0] > 215);
+        assert_eq!(px_rgb(&fb, 1, 30), px_rgb(&fb, 198, 30));
+    }
+
+    #[test]
     fn linear_gradient_left_dark_right_light() {
         // A full-width div with a left-to-right black→white gradient: left edge ≈ black, right ≈
         // white.

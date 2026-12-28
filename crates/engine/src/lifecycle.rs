@@ -1057,6 +1057,7 @@ impl Engine {
         };
         let mut rects = HashMap::new();
         collect_content_rects(&cache.root, &mut rects);
+        let ids = svg::SvgIds::new(doc);
         for (node, r) in rects {
             let id = dom::NodeId(node);
             let dom::NodeData::Element(el) = &doc.get(id).data else {
@@ -1075,8 +1076,8 @@ impl Engine {
             // the viewport aspect ratio and expose empty bands around viewBox art.
             let scale = (4096.0 / w.max(h)).min(1.);
             let pixels = |axis: f32| (axis * scale).round().clamp(1., 4096.) as u32;
-            let bmp = svg::rasterize_svg(
-                doc,
+            let bmp = svg::rasterize_with_ids(
+                &ids,
                 id,
                 pixels(w),
                 pixels(h),

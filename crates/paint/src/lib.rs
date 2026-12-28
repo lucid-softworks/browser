@@ -186,6 +186,19 @@ impl Framebuffer {
         let bottom_cy = (rect.y + rect.h) as f32 - r;
         for y in y0..y1 {
             let py = y as f32 + 0.5;
+            // Only the end caps need per-pixel coverage for a solid fill.
+            if stroke.is_none() && py >= top_cy && py <= bottom_cy {
+                self.fill_rect(
+                    Rect {
+                        x: x0,
+                        y,
+                        w: x1 - x0,
+                        h: 1,
+                    },
+                    c,
+                );
+                continue;
+            }
             let row = (y as u32 * self.stride) as usize;
             for x in x0..x1 {
                 let px = x as f32 + 0.5;

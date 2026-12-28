@@ -1182,8 +1182,10 @@ pub(crate) fn cascade_node(
     out: &mut HashMap<dom::NodeId, ComputedStyle>,
 ) {
     let node = doc.get(id);
-    let (computed, vars) = if let dom::NodeData::Element(el) = &node.data {
-        let (style, vars) = compute_element_style(
+    // Borrow the inherited style through non-elements and move each resolved
+    // style into the map only after its children have finished borrowing it.
+    let resolved = match &node.data {
+        dom::NodeData::Element(el) => Some(compute_element_style(
             doc,
             id,
             el,
@@ -1192,22 +1194,20 @@ pub(crate) fn cascade_node(
             parent_hidden,
             index,
             &mut ancestors,
-        );
-        out.insert(id, style.clone());
-        (style, vars)
-    } else {
-        // Non-elements inherit the parent style so text runs can read color/size off the
-        // nearest element ancestor via the parent passed down.
-        (parent.clone(), parent_vars.clone())
+        )),
+        _ => None,
     };
+    let (computed, vars) = resolved
+        .as_ref()
+        .map_or((parent, parent_vars), |(s, v)| (s, v));
     let hidden = parent_hidden || computed.display_none;
     for &child in &node.children {
-        // Defensive: skip any child id that points outside the arena. The engine prunes these
-        // after JS runs, but guarding here too means a stale id can never panic the renderer.
-        if child.0 >= doc.len() {
-            continue;
+        if child.0 < doc.len() {
+            cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
         }
-        cascade_node(doc, child, ancestors, &computed, &vars, hidden, index, out);
+    }
+    if let Some((style, _)) = resolved {
+        out.insert(id, style);
     }
 }
 
@@ -1412,49 +1412,50 @@ pub(crate) fn compute_element_style<'a>(
     };
     // These CSSOM-only entries are non-inherited; `extra_properties` otherwise begins as the
     // inherited text-property set.
-    for property in [
-        "filter",
-        "backdrop-filter",
-        "background-image",
-        "background-size",
-        "background-position",
-        "background-repeat",
-        "background-blend-mode",
-        "object-fit",
-        "shape-outside",
-        "object-position",
-        "text-overflow",
-        "text-decoration-line",
-        "unicode-bidi",
-        "overflow-x",
-        "overflow-y",
-        "position-area",
-        "scroll-padding-top",
-        "scroll-padding-right",
-        "scroll-padding-bottom",
-        "scroll-padding-left",
-        "contain",
-        "content-visibility",
-        "content",
-        "background-color",
-        "contain-intrinsic-size",
-        "contain-intrinsic-width",
-        "rotate",
-        "transition-delay",
-        "scale",
-        "contain-intrinsic-height",
-        "contain-intrinsic-inline-size",
-        "contain-intrinsic-block-size",
-        "anchor-name",
-        "position-anchor",
-        "position-try-fallbacks",
-        "left",
-        "right",
-        "top",
-        "bottom",
-    ] {
-        style.extra_properties.remove(property);
-    }
+    style.extra_properties.retain(|name, _| {
+        !matches!(
+            name.as_str(),
+            "filter"
+                | "backdrop-filter"
+                | "background-image"
+                | "background-size"
+                | "background-position"
+                | "background-repeat"
+                | "background-blend-mode"
+                | "object-fit"
+                | "shape-outside"
+                | "object-position"
+                | "text-overflow"
+                | "text-decoration-line"
+                | "unicode-bidi"
+                | "overflow-x"
+                | "overflow-y"
+                | "position-area"
+                | "scroll-padding-top"
+                | "scroll-padding-right"
+                | "scroll-padding-bottom"
+                | "scroll-padding-left"
+                | "contain"
+                | "content-visibility"
+                | "content"
+                | "background-color"
+                | "contain-intrinsic-size"
+                | "contain-intrinsic-width"
+                | "rotate"
+                | "transition-delay"
+                | "scale"
+                | "contain-intrinsic-height"
+                | "contain-intrinsic-inline-size"
+                | "contain-intrinsic-block-size"
+                | "anchor-name"
+                | "position-anchor"
+                | "position-try-fallbacks"
+                | "left"
+                | "right"
+                | "top"
+                | "bottom"
+        )
+    });
     // The SVG painter carries presentation paint (including gradients and
     // none) down the subtree. A local attribute replaces inherited CSS paint
     // before author rules and inline declarations are applied to this element.
@@ -1570,8 +1571,18 @@ pub(crate) fn compute_element_style<'a>(
             }
         }
     }
-    let tag_lower = el.tag.to_lowercase();
-    if let Some(bucket) = index.by_type.get(&tag_lower) {
+    let tag_lower;
+    let tag = if el
+        .tag
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        el.tag.as_str()
+    } else {
+        tag_lower = el.tag.to_lowercase();
+        &tag_lower
+    };
+    if let Some(bucket) = index.by_type.get(tag) {
         for e in bucket {
             consider(e);
         }
@@ -1622,7 +1633,7 @@ pub(crate) fn compute_element_style<'a>(
     let inline_base = DOCUMENT_BASE_URL.with(|b| b.borrow().clone());
     // The legacy body background is an HTML URL, not a CSS token stream.
     // Seed it before applying CSS so author rules can reset or replace it.
-    if tag_lower == "body"
+    if tag == "body"
         && matches!(
             el.namespace.as_deref(),
             None | Some("http://www.w3.org/1999/xhtml")
