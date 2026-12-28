@@ -191,14 +191,14 @@ pub(super) fn observe(ctx: &mut Ctx) -> Js<()> {
             ],
         )?;
         invoke(ctx, &mo, "observe", &[doc.clone(), opts])?;
-        ctx.member_set(&g, "__resourceMOStarted", Bool(true))?;
+        set_host_value(ctx, "__resourceMOStarted", Bool(true))?;
     }
     let root = ctx.member_get(&doc, "documentElement")?;
     subtree(ctx, root)
 }
-pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
+pub(super) fn install(ctx: &mut Ctx, _g: &Value) -> Js<()> {
     let seen = ctx.new_object_with_proto(&Null);
-    ctx.member_set(g, "__fetchedResources", seen)?;
+    set_host_value(ctx, "__fetchedResources", seen)?;
     let f = ctx.new_native_fn("__recordResourceTiming", 2, Rc::new(record));
-    ctx.member_set(g, "__recordResourceTiming", f)
+    set_host_value(ctx, "__recordResourceTiming", f)
 }

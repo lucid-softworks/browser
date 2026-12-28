@@ -221,7 +221,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let p = ctx.member_get(&ctor, "prototype")?;
     methods(ctx, &p, &[("postMessage", 2), ("terminate", 0)], control)?;
     let f = ctx.new_native_fn("__workerDeliver", 2, Rc::new(deliver));
-    hidden(ctx, &g, "__workerDeliver", f)?;
+    set_host_value(ctx, "__workerDeliver", f)?;
     let ctor = global(ctx, "MessagePort")?;
     let p = ctx.member_get(&ctor, "prototype")?;
     methods(

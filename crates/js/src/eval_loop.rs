@@ -81,9 +81,7 @@ pub(crate) fn prepare_environment(scope: &mut Ctx, url: &str) -> Result<(), &'st
 fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     let global = scope.global_this();
     let page_url = js_str(scope, url);
-    scope
-        .member_set(&global, "__pageURL", page_url)
-        .map_err(|_| "browser bootstrap: set URL")?;
+    set_host_value(scope, "__pageURL", page_url).map_err(|_| "browser bootstrap: set URL")?;
     *host_state(scope).page_url.borrow_mut() = url.to_string();
     let (vw, vh, dpr) = device_metrics();
     for (name, num) in [
@@ -92,12 +90,19 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
         ("innerHeight", vh),
         ("outerHeight", vh),
         ("devicePixelRatio", dpr),
-        ("__responseBodySize", response_body_size() as f64),
     ] {
         scope
             .member_set(&global, name, Value::Num(num))
             .map_err(|_| "browser bootstrap: set metrics")?;
     }
+    set_host_value(
+        scope,
+        "__responseBodySize",
+        Value::Num(response_body_size() as f64),
+    )
+    .map_err(|_| "browser bootstrap: set metrics")?;
+    #[cfg(test)]
+    crate::expose_host_table_for_tests(scope);
     Ok(())
 }
 
@@ -467,8 +472,8 @@ pub(crate) fn drain_event_loop(
     }
     // Collect timer/microtask errors recorded JS-side.
     let mut extra: Vec<String> = Vec::new();
-    let global = scope.global_this();
-    if let Ok(errors) = scope.member_get(&global, "__timerErrors") {
+    let errors = host_get(scope, "__timerErrors");
+    {
         let len = scope
             .member_get(&errors, "length")
             .ok()

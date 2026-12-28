@@ -227,7 +227,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
             run(ctx, &ready)
         }),
     );
-    hidden(ctx, g, "__fireLifecycleEvents", f)?;
+    set_host_value(ctx, "__fireLifecycleEvents", f)?;
     let f = ctx.new_native_fn("postMessage", 3, Rc::new(post));
     hidden(ctx, g, "postMessage", f)?;
     let get = ctx.new_native_fn(

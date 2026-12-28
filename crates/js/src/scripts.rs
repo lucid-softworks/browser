@@ -36,7 +36,7 @@ fn number(id: NodeId) -> Value {
 }
 fn wrapper(ctx: &mut Ctx, id: Option<NodeId>) -> Result<Value, Value> {
     let Some(id) = id else { return Ok(Value::Null) };
-    let wrap = ctx.member_get(&ctx.global_this(), "__wrapNode")?;
+    let wrap = host_get(ctx, "__wrapNode");
     ctx.invoke(wrap, Value::Undefined, &[number(id)])
 }
 
@@ -137,7 +137,7 @@ fn run_dynamic(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
     let external = matches!(url, Value::Str(_));
     let global = ctx.global_this();
     let source = if external {
-        let fetch = ctx.member_get(&global, "__fetch")?;
+        let fetch = host_get(ctx, "__fetch");
         ctx.invoke(fetch, Value::Undefined, std::slice::from_ref(url))?
     } else {
         inline.clone()
@@ -288,7 +288,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
             Ok(obj)
         }),
     );
-    ctx.member_set(&global, "__scriptInsertionPoint", point)?;
+    set_host_value(ctx, "__scriptInsertionPoint", point)?;
     for name in [
         "__scriptMarkInert",
         "__scriptAllowWritten",
@@ -358,7 +358,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
                 Ok(Value::Undefined)
             }),
         );
-        ctx.member_set(&global, name, f)?;
+        set_host_value(ctx, name, f)?;
     }
     Ok(())
 }

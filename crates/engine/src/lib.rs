@@ -7989,17 +7989,13 @@ mod tests {
 
     #[test]
     fn xhr_rejects_invalid_headers_before_mutating_the_request() {
-        let mut e = load_rendered(
-            r#"<script>
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let html = r#"<script>
             const errors = [];
-            const request = window.__request;
-            let sent;
-            window.__request = function(method,url,body,headers) {
-                sent = JSON.parse(headers);
-                return request(method,url,body,headers);
-            };
             const x = new XMLHttpRequest();
-            x.open("GET", "data:text/plain,ok", false);
+            x.open("GET", "/submit", false);
             x.setRequestHeader("X-Test","first");
             for (const [key,value] of [["X-Test:bad","bad"], ["X-Test","a\nb"], ["","bad"],
                 ["X-\u00ff","bad"], ["X-\u0100","bad"], ["X-Test","\u0100"]]) {
@@ -8008,16 +8004,56 @@ mod tests {
             x.setRequestHeader("x-test","  second\t");
             x.setRequestHeader("X-Token!","valid");
             x.send();
-        </script>"#,
-            "xhr-header-name.html",
-            320,
-            200,
-        );
+            document.title = errors.join(',');
+        </script>"#;
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = captured.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            )
+            .unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let lines = BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            *seen.lock().unwrap() = lines;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+            .unwrap();
+        });
+        let mut e = Engine::new();
+        e.set_viewport(320, 200, 1.0);
         assert_eq!(
-            e.console_eval("errors.join(',')"),
+            e.load_url(&format!("http://{addr}/xhr-header-name.html")),
+            0
+        );
+        server.join().unwrap();
+        assert_eq!(
+            e.console_eval("document.title"),
             "SyntaxError,SyntaxError,SyntaxError,SyntaxError,TypeError,TypeError"
         );
-        assert_eq!(e.console_eval("Object.keys(sent).filter(k => !k.startsWith('X-Lucid-')).sort().map(k => k + ':' + sent[k]).join('|')"),"X-Test:first, second|X-Token!:valid");
+        let lines = captured.lock().unwrap();
+        let header = |name: &str| {
+            lines
+                .iter()
+                .find(|l| {
+                    l.split_once(':')
+                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(name))
+                })
+                .map(|l| l.split_once(':').unwrap().1.trim().to_string())
+        };
+        assert_eq!(header("X-Test").as_deref(), Some("first, second"));
+        assert_eq!(header("X-Token!").as_deref(), Some("valid"));
     }
 
     #[test]

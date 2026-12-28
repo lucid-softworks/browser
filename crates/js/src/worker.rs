@@ -6,7 +6,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::primitives::{arg_str, js_str, set_fn};
 use crate::{
-    deliver_fetch_completion, deliver_ws_event, eval_source, host_state,
+    deliver_fetch_completion, deliver_ws_event, eval_source, host_get, host_state,
     install_browser_environment, register_host_state, run_due_timers, with_realm, Ctx,
     FetchCompletion, HostState, NativeArgs, NativeReturn, Realm, SharedDoc, Value, ValueExt,
     WsEvent,
@@ -496,10 +496,13 @@ pub(crate) fn page_context(scope: &mut Ctx) -> Option<Realm> {
 /// thrown exception (a misbehaving handler must not unwind through the host).
 pub(crate) fn call_global_fn(scope: &mut Ctx, name: &str, args: &[Value]) {
     let global = scope.global_this();
-    if let Ok(func) = scope.member_get(&global, name) {
-        if func.is_callable() {
-            let _ = scope.invoke(func, global, args);
-        }
+    let func = if name.starts_with("__") {
+        host_get(scope, name)
+    } else {
+        scope.member_get(&global, name).unwrap_or(Value::Undefined)
+    };
+    if func.is_callable() {
+        let _ = scope.invoke(func, global, args);
     }
 }
 
@@ -635,7 +638,7 @@ mod retirement_tests {
             ctx,
             r#"
             const keep = URL.createObjectURL(new Blob(['parent'],{type:'text/javascript'}));
-            __workerCreate(1, 'https://example.test/w.js', "URL.createObjectURL(new Blob(['x'.repeat(65536)],{type:'text/javascript'}))")
+            hostTestBridge.__workerCreate(1, 'https://example.test/w.js', "URL.createObjectURL(new Blob(['x'.repeat(65536)],{type:'text/javascript'}))")
         "#,
             "create",
         );
@@ -653,9 +656,11 @@ mod retirement_tests {
                 .unwrap();
             Rc::downgrade(data)
         });
-        assert!(eval_source(ctx, "__workerTerminate(1)", "terminate")
-            .error
-            .is_none());
+        assert!(
+            eval_source(ctx, "hostTestBridge.__workerTerminate(1)", "terminate")
+                .error
+                .is_none()
+        );
         assert!(weak.upgrade().is_none(), "worker Blob bytes still retained");
         with_workers(ctx, |r, _| assert_eq!(r.borrow().object_urls.len(), 1));
         clear_workers(ctx);
@@ -674,7 +679,7 @@ mod retirement_tests {
         let page = Realm::current(ctx).unwrap_or_else(|_| panic!("page realm"));
         set_page_context(ctx, page);
         for _ in 0..6 {
-            let output = eval_source(ctx, "__workerCreate(1, 'https://example.test/worker.js', 'var held = new Array(1000).fill(42);')", "create");
+            let output = eval_source(ctx, "hostTestBridge.__workerCreate(1, 'https://example.test/worker.js', 'var held = new Array(1000).fill(42);')", "create");
             assert_eq!(output.value.as_deref(), Some("true"), "{output:?}");
             assert!(pump_workers(ctx).0);
             let weak = with_workers(ctx, |r, ctx| {
@@ -684,9 +689,11 @@ mod retirement_tests {
                     .unwrap();
                 Rc::downgrade(&state)
             });
-            assert!(eval_source(ctx, "__workerTerminate(1)", "terminate")
-                .error
-                .is_none());
+            assert!(
+                eval_source(ctx, "hostTestBridge.__workerTerminate(1)", "terminate")
+                    .error
+                    .is_none()
+            );
             ctx.collect_garbage_for_host();
             assert!(
                 weak.upgrade().is_none(),
@@ -776,9 +783,10 @@ mod retirement_tests {
             r#"
             var f = document.createElement('iframe');
             document.body.appendChild(f);
-            __iframeLoad(f.__node, 'about:blank', '<body>frame</body>');
-            __frameGet(f.__node, '__workerCreate')(1, 'https://example.test/outer.js',
-                '__workerCreate(1, "https://example.test/inner.js", "var held = new Array(1000).fill(42)")');
+            hostTestBridge.__iframeLoad(f.__node, 'about:blank', '<body>frame</body>');
+            hostTestBridge.__frameGet(f.__node, 'hostTestBridge').__workerCreate(
+                1, 'https://example.test/outer.js',
+                'hostTestBridge.__workerCreate(1, "https://example.test/inner.js", "var held = new Array(1000).fill(42)")');
         "#,
             "nested workers",
         );
@@ -799,9 +807,13 @@ mod retirement_tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(states.len(), 2);
-        assert!(eval_source(ctx, "__frameUnload(f.__node)", "discard owner")
-            .error
-            .is_none());
+        assert!(eval_source(
+            ctx,
+            "hostTestBridge.__frameUnload(f.__node)",
+            "discard owner"
+        )
+        .error
+        .is_none());
         ctx.collect_garbage_for_host();
         assert!(with_workers(ctx, |r, _ctx| r.borrow().realms.is_empty()));
         assert!(

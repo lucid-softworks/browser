@@ -252,11 +252,9 @@ pub(super) fn report(ctx: &mut Ctx, error: &Value) {
         Ok(v @ Value::Str(_)) => v,
         _ => Value::str(error.to_rust_string_lossy(ctx)),
     };
-    let global = ctx.global_this();
-    if let Ok(errors) = ctx.member_get(&global, "__timerErrors") {
-        if let Ok(push) = ctx.member_get(&errors, "push") {
-            let _ = ctx.invoke(push, errors, &[message]);
-        }
+    let errors = host_get(ctx, "__timerErrors");
+    if let Ok(push) = ctx.member_get(&errors, "push") {
+        let _ = ctx.invoke(push, errors, &[message]);
     }
 }
 
@@ -319,7 +317,7 @@ fn run(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
             }
             t
         };
-        ctx.member_set(&global, "__frameTime", Value::Num(time))?;
+        set_host_value(ctx, "__frameTime", Value::Num(time))?;
         arguments.push(Value::Num(time));
     }
     if let Err(error) = ctx.invoke(callback, Value::Undefined, &arguments) {

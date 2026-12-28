@@ -12,9 +12,7 @@ fn current_src(ctx: &mut Ctx, img: Value, _: &[Value]) -> Js {
     let id = wrappers::node_id(ctx, &raw)
         .ok_or_else(|| ctx.make_error("TypeError", "Expected an image"))?;
     let state = host_state(ctx);
-    let page = ctx
-        .member_get(&ctx.global_this(), "__pageURL")?
-        .to_rust_string_lossy(ctx);
+    let page = host_get(ctx, "__pageURL").to_rust_string_lossy(ctx);
     let doc = state.doc.borrow();
     let dom::NodeData::Element(el) = &doc.get(id).data else {
         return Err(ctx.make_error("TypeError", "Expected an image"));
@@ -131,7 +129,7 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     ctx.set_constructor_prototype(&ctor, &proto);
     hidden(ctx, &g, "Image", ctor)?;
     let f = ctx.new_native_fn("__finishImage", 1, Rc::new(finish));
-    hidden(ctx, &g, "__finishImage", f)?;
+    set_host_value(ctx, "__finishImage", f)?;
     let ctor = ctx.new_native_fn("Audio", 0, Rc::new(audio));
     let proto = prototype(ctx, "HTMLAudioElement")?;
     ctx.set_constructor_prototype(&ctor, &proto);

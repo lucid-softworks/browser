@@ -124,5 +124,5 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     }
     methods(ctx, &p, &[("send", 1), ("close", 2)], operation)?;
     let f = ctx.new_native_fn("__wsDeliver", 3, Rc::new(deliver));
-    hidden(ctx, &g, "__wsDeliver", f)
+    set_host_value(ctx, "__wsDeliver", f)
 }

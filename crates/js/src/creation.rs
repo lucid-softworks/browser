@@ -181,7 +181,7 @@ pub(super) fn install(ctx: &mut Ctx, global: &Value) -> Result<(), Value> {
         2,
         Rc::new(|ctx, _, args| Name::extract(ctx, args)?.metadata(ctx, false)),
     );
-    ctx.member_set(global, "__validateAndExtractName", validate)?;
+    set_host_value(ctx, "__validateAndExtractName", validate)?;
     document::install(ctx, global)?;
     attributes::factories(ctx, global)
 }
@@ -325,7 +325,7 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
             0,
             Rc::new(move |ctx, _, _| {
                 let global = ctx.global_this();
-                let lookup = ctx.member_get(&global, primitive)?;
+                let lookup = host_get(ctx, primitive);
                 let number = ctx.invoke(lookup, Value::Undefined, &[])?;
                 let Some(id) = wrappers::node_id(ctx, &number) else {
                     return Ok(Value::Null);
@@ -339,7 +339,7 @@ fn document_nodes(ctx: &mut Ctx, doc: &Value) -> Result<(), Value> {
         );
         ctx.define_accessor_value(doc, name, Some(getter), None, true);
     }
-    let get = ctx.member_get(&ctx.global_this(), "__titleText")?;
+    let get = host_get(ctx, "__titleText");
     let set = ctx.new_native_fn(
         "set title",
         1,
