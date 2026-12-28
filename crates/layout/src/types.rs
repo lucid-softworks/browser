@@ -334,6 +334,8 @@ pub struct LayoutBox {
     pub used_margins: Option<[f32; 4]>,
     /// Width in CSS pixels for an explicit ch length.
     pub measured_ch_width: Option<f32>,
+    /// The selected face's measured limit overrides the cascade's half-em estimate.
+    pub(crate) measured_ch_max_width: Option<f32>,
     /// Resolved grid line positions for grid containers, used by abspos grid children.
     pub grid_geometry: Option<GridGeometry>,
     /// Keep generated boxes out of DOM geometry while retaining their computed style.
@@ -347,6 +349,12 @@ pub(crate) enum GeneratedPseudo {
 }
 
 impl LayoutBox {
+    pub(crate) fn max_width(&self, cs: &style::ComputedStyle) -> Option<style::SizeConstraint> {
+        self.measured_ch_max_width
+            .map(style::SizeConstraint::Px)
+            .or(cs.max_width)
+    }
+
     pub fn new(content: BoxContent, style: PaintStyle, node: Option<dom::NodeId>) -> Self {
         LayoutBox {
             dimensions: Dimensions::default(),
@@ -364,6 +372,7 @@ impl LayoutBox {
             used_insets: None,
             used_margins: None,
             measured_ch_width: None,
+            measured_ch_max_width: None,
             grid_geometry: None,
             generated_pseudo: None,
         }

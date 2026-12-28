@@ -110,7 +110,7 @@ pub(crate) fn clamp_width(
         0.0
     };
     let mut w = width;
-    if let Some(max) = cs.max_width {
+    if let Some(max) = boxx.max_width(cs) {
         w = w.min(max.resolve(cb_width) - edges);
     }
     if let Some(min) = cs.min_width {

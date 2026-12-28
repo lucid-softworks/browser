@@ -2043,6 +2043,38 @@ mod tests {
     }
 
     #[test]
+    fn max_width_ch_uses_the_selected_fonts_zero_advance() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                main { width:880px; font-family:monospace; font-size:14px; line-height:23px }
+                #sample { width:58ch; height:1px }
+                #intro { max-width:58CH }
+            </style>
+            <main><div id="sample"></div><div id="intro">
+            0000000000000000000000000000000000000000
+            0000000000000000000000000000000000000000
+            0000000000000000000000000000000000000000
+            </div></main>"#,
+            "browser-max-width-ch.html",
+            1280,
+            800,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const intro=document.querySelector('#intro'), sample=document.querySelector('#sample');
+            const matches=()=>{
+                const width=sample.getBoundingClientRect().width;
+                const box=intro.getBoundingClientRect();
+                return Math.abs(box.width-width)<0.01 && Math.abs(parseFloat(getComputedStyle(intro).maxWidth)-width)<0.01 && box.height===69;
+            };
+            const first=matches();
+            document.querySelector('main').style.fontSize='18px';
+            const resized=matches();
+            intro.style.maxWidth='none';
+            return [first,resized,intro.getBoundingClientRect().width,getComputedStyle(intro).maxWidth].join();
+        })()"#), "true,true,880,none");
+    }
+
+    #[test]
     fn positioned_auto_width_redistributes_space_after_max_width() {
         let mut e = load_rendered(
             r#"<style>div {position:fixed;left:0;right:0;margin:auto;max-width:300px;height:20px}
