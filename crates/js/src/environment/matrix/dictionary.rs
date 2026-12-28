@@ -45,7 +45,7 @@ fn planar(values: [f64; 6]) -> Matrix {
     }
     m
 }
-fn convert(ctx: &mut Ctx, obj: &Value) -> Js<Matrix> {
+pub(super) fn convert(ctx: &mut Ctx, obj: &Value) -> Js<Matrix> {
     let mut matrix = planar(affine(ctx, obj)?);
     if matches!(obj, Undefined | Null) {
         return Ok(matrix);
@@ -70,7 +70,7 @@ fn convert(ctx: &mut Ctx, obj: &Value) -> Js<Matrix> {
     }
     Ok(matrix)
 }
-fn create(ctx: &mut Ctx, name: &str, m: Matrix) -> Js {
+pub(super) fn create(ctx: &mut Ctx, name: &str, m: Matrix) -> Js {
     let proto = collections::root(ctx, name);
     let obj = ctx.new_object_with_proto(&proto);
     write(ctx, &obj, m)?;

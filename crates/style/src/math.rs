@@ -1,5 +1,7 @@
 //! Dimension checking and evaluation of CSS arithmetic. Percentages remain
 //! separate until layout supplies the percentage basis.
+mod scale;
+pub use scale::scale;
 pub fn numeric(s: &str) -> Option<(f64, &str)> {
     let bytes = s.as_bytes();
     let mut i = usize::from(s.starts_with(['+', '-']));
@@ -674,14 +676,6 @@ impl Metrics {
             return None;
         };
         Some(n)
-    }
-    pub(crate) fn computed_number(self, s: &str, basis: Option<f32>) -> Option<String> {
-        let n = self.number(s, basis)?;
-        Some(fmt(if n.is_nan() {
-            0.
-        } else {
-            n.clamp(f32::MIN as f64, f32::MAX as f64)
-        }))
     }
 }
 pub fn compute(s: &str, metrics: Metrics) -> Option<String> {

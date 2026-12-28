@@ -258,7 +258,7 @@ impl ComputedStyle {
     /// Map a CSS *logical* longhand (`block-size`, `margin-inline-start`, …) to the physical property
     /// it resolves to for this element's writing mode + direction. Returns `None` for non-logical
     /// names. Logical *shorthands* (`margin-block`, `padding-inline`, …) are intentionally not mapped.
-    fn physical_for_logical(&self, name: &str) -> Option<String> {
+    pub(crate) fn physical_for_logical(&self, name: &str) -> Option<String> {
         let (block_start, inline_start) = self.writing_mode.start_edges(self.direction);
         let opp = |e: EdgeSide| match e {
             EdgeSide::Top => EdgeSide::Bottom,
@@ -300,6 +300,10 @@ impl ComputedStyle {
             "margin-block-end" => format!("margin-{}", side(be)),
             "margin-inline-start" => format!("margin-{}", side(is)),
             "margin-inline-end" => format!("margin-{}", side(ie)),
+            "scroll-padding-block-start" => format!("scroll-padding-{}", side(bs)),
+            "scroll-padding-block-end" => format!("scroll-padding-{}", side(be)),
+            "scroll-padding-inline-start" => format!("scroll-padding-{}", side(is)),
+            "scroll-padding-inline-end" => format!("scroll-padding-{}", side(ie)),
             "padding-block-start" => format!("padding-{}", side(bs)),
             "padding-block-end" => format!("padding-{}", side(be)),
             "padding-inline-start" => format!("padding-{}", side(is)),
@@ -716,6 +720,7 @@ impl ComputedStyle {
             "padding-right" => px(self.padding.right),
             "padding-bottom" => px(self.padding.bottom),
             "padding-left" => px(self.padding.left),
+            name if name.starts_with("scroll-padding") => self.scroll_padding(name),
             "padding" => edges_str(self.padding),
 
             // --- border widths ---
@@ -1042,6 +1047,14 @@ impl ComputedStyle {
             "margin-block-end",
             "margin-inline-start",
             "margin-inline-end",
+            "scroll-padding-top",
+            "scroll-padding-right",
+            "scroll-padding-bottom",
+            "scroll-padding-left",
+            "scroll-padding-block-start",
+            "scroll-padding-block-end",
+            "scroll-padding-inline-start",
+            "scroll-padding-inline-end",
             "padding-block-start",
             "padding-block-end",
             "padding-inline-start",

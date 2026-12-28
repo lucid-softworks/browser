@@ -304,7 +304,7 @@ pub fn serialize_unicode_ranges(value: &str) -> Option<String> {
     )
 }
 
-fn face_weight(value: &str) -> Option<(u16, u16)> {
+pub fn face_weight(value: &str) -> Option<(u16, u16)> {
     let parse = |word: &str| match word.to_ascii_lowercase().as_str() {
         "normal" => Some(400),
         "bold" => Some(700),
@@ -340,6 +340,26 @@ fn font_face_unicode_intervals() {
     for bad in ["U+?1", "U+110000", "U+bb-aa", "U+", "U+1234567"] {
         assert_eq!(unicode_range(bad), None);
     }
+}
+
+/// Ordered URL candidates shared by @font-face and the FontFace constructor.
+pub fn font_sources(v: &str) -> Vec<String> {
+    let mut src = Vec::new();
+    // Split the comma-separated source list and keep each `url(...)`'s target.
+    for part in split_top_level_commas(v) {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("url(") {
+            if let Some(idx) = rest.find(')') {
+                if let Some(u) = strip_url_or_string(&format!("url({}", &rest[..=idx])) {
+                    if !u.is_empty() {
+                        src.push(u);
+                    }
+                }
+            }
+        }
+    }
+
+    src
 }
 
 /// Parse an `@font-face` descriptor body into a [`FontFaceRule`]. Requires a `font-family` and at
@@ -381,22 +401,7 @@ fn parse_font_face_body(body: &str) -> Option<FontFaceRule> {
                     family = Some(unq.to_string());
                 }
             }
-            "src" => {
-                // Split the comma-separated source list and keep each `url(...)`'s target.
-                for part in split_top_level_commas(&v) {
-                    let part = part.trim();
-                    if let Some(rest) = part.strip_prefix("url(") {
-                        if let Some(idx) = rest.find(')') {
-                            if let Some(u) = strip_url_or_string(&format!("url({}", &rest[..=idx]))
-                            {
-                                if !u.is_empty() {
-                                    src.push(u);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            "src" => src.extend(font_sources(&v)),
             _ => {}
         }
     }
