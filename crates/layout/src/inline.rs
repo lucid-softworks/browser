@@ -94,6 +94,20 @@ pub(crate) fn layout_inline_children(
         .and_then(|cs| cs.line_clamp)
         .filter(|&n| n > 0)
         .map_or(usize::MAX, |n| n as usize);
+    let wrap_width = if !vertical
+        && text_indent == 0.
+        && limit == usize::MAX
+        && floats.is_none_or(FloatCtx::is_empty)
+        && style_of(boxx, styles).is_some_and(|cs| {
+            cs.extra_properties
+                .get("text-wrap-style")
+                .or_else(|| cs.extra_properties.get("text-wrap"))
+                .is_some_and(|value| value == "balance")
+        }) {
+        balanced_width(&items, avail, measurer)
+    } else {
+        avail
+    };
     let ellipsis_width = if limit == usize::MAX {
         0.
     } else {
@@ -180,7 +194,7 @@ pub(crate) fn layout_inline_children(
         });
         // `text-indent` narrows only the first line box (the one currently being filled while no
         // line has been emitted yet); later lines get the full available width.
-        let avail = available;
+        let avail = available.min(wrap_width);
         let line_avail = if lines.is_empty() {
             (avail - text_indent).max(0.0)
         } else {
@@ -596,6 +610,77 @@ pub(crate) enum InlineItem {
         font_size: f32,
         line_height: Option<f32>,
     },
+}
+
+/// Find the narrowest wrapping width that preserves the natural line count.
+/// Alignment still uses the original containing block. Restrict the search
+/// to short, ordinary paragraphs with a uniform wrapping area.
+fn balanced_width(items: &[InlineItem], width: f32, measurer: &dyn TextMeasurer) -> f32 {
+    let mut words = Vec::new();
+    let mut low = 0f32;
+    for item in items {
+        let InlineItem::Word {
+            style,
+            leading,
+            trailing,
+            leads_space,
+            ..
+        } = item
+        else {
+            return width;
+        };
+        if style.white_space != style::WhiteSpace::Normal {
+            return width;
+        }
+        let w = item.metrics(measurer).0 + leading + trailing;
+        let space = if *leads_space {
+            run_width(
+                measurer,
+                " ",
+                style.font_size,
+                style.font_weight,
+                style.letter_spacing,
+                style.font_family.as_deref(),
+            )
+        } else {
+            0.
+        };
+        low = low.max(w);
+        words.push((w, space));
+    }
+    let lines = |limit: f32| {
+        let mut count = 1;
+        let mut used = 0.;
+        for &(word, space) in &words {
+            let end = used + space + word;
+            if used > 0. && end - limit > f32::EPSILON * limit {
+                count += 1;
+                used = word;
+            } else if used == 0. {
+                used = word;
+            } else {
+                used = end;
+            }
+        }
+        count
+    };
+    let natural = lines(width);
+    if !(2..=6).contains(&natural) || low >= width {
+        return width;
+    }
+    let mut high = width;
+    for _ in 0..24 {
+        if high - low < 1. / 64. {
+            break;
+        }
+        let mid = (low + high) / 2.;
+        if lines(mid) > natural {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    high
 }
 
 impl InlineItem {

@@ -463,6 +463,37 @@ mod tests {
     }
 
     #[test]
+    fn balanced_text_keeps_line_count_and_centers_in_the_full_width() {
+        for (wrap, widths) in [
+            ("text-wrap:wrap", [84., 24.]),
+            ("text-wrap:balance", [54., 54.]),
+            ("text-wrap-style:balance", [54., 54.]),
+        ] {
+            let mut doc = dom::Document::new();
+            let parent = doc.append_element(doc.root(), "section");
+            set_attr(
+                &mut doc,
+                parent,
+                "style",
+                &format!("width:84px;text-align:center;{wrap}"),
+            );
+            let block = doc.append_element(parent, "div");
+            set_attr(&mut doc, block, "style", "font-size:10px;line-height:12px");
+            doc.append_child(block, dom::NodeData::Text("aaaa aaaa aaaa aaaa".into()));
+            let styles = style::cascade(&doc, &[]);
+            let tree = layout_document(&doc, &styles, 200., 100., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&tree, block).height, 24., "{wrap}");
+            let runs = collect_text_box_list(&tree);
+            assert_eq!(runs.len(), 2);
+            for (run, width) in runs.iter().zip(widths) {
+                let r = run.dimensions.content;
+                assert!((r.width - width).abs() < 0.001, "{wrap}");
+                assert!((r.x - (84. - width) / 2.).abs() < 0.001, "{wrap}");
+            }
+        }
+    }
+
+    #[test]
     fn text_wrap_mode_controls_inherited_line_breaks() {
         for (mode, height) in [("nowrap", 12.), ("wrap", 24.)] {
             let mut doc = dom::Document::new();
