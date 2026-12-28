@@ -5,6 +5,7 @@ pub(crate) struct CachedCascade {
     styles: HashMap<dom::NodeId, style::ComputedStyle>,
     scope: CascadeScope,
     additional_scopes: Vec<CascadeScope>,
+    serialized: Option<(dom::NodeId, String, Value)>,
     classes: Option<Rc<style::ClassDependencies>>,
 }
 
@@ -34,11 +35,14 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     // not style thousands of unrelated siblings. Cache at most three paths
     // or small branches before promoting a scan to a document cascade.
     // Only Branch covers descendants, even when an ancestor is in styles.
-    if doc.len() >= 1024
+    if (matches!(target, CascadeScope::Element(_)) || doc.len() >= 1024)
         && current.is_none_or(|c| c.additional_scopes.len() < 2 && c.styles.len() <= doc.len() / 8)
     {
+        let mut classes = None;
         let partial = match target {
-            CascadeScope::Element(id) => style::cascade_ancestors(&doc, &sheets, id),
+            CascadeScope::Element(id) => {
+                style::cascade_ancestors_with_classes(&doc, &sheets, id, &mut classes)
+            }
             CascadeScope::Branch(id) => style::cascade_branch(&doc, &sheets, id),
             CascadeScope::Document => None,
         };
@@ -51,8 +55,9 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
                     version,
                     styles,
                     scope: target,
-                    classes: None,
+                    classes,
                     additional_scopes: Vec::new(),
+                    serialized: None,
                 });
             }
             return;
@@ -65,6 +70,7 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
         classes: Some(classes),
         scope: CascadeScope::Document,
         additional_scopes: Vec::new(),
+        serialized: None,
     });
 }
 
@@ -686,6 +692,29 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
     // A 4th truthy arg requests the *computed* value (computedStyleMap) rather than the resolved
     // value (getComputedStyle) — they differ for colors the forced-colors override replaced.
     let raw = matches!(args.get(3), Value::Bool(true));
+    rv.set(resolved_property(scope, node, name, pseudo, raw));
+}
+
+/// A serialized value needs no thread-local CSS setup. Only properties
+/// independent of geometry are stored by resolved_property below.
+pub(crate) fn cached_property(state: &HostState, id: dom::NodeId, name: &str) -> Option<Value> {
+    let cache = state.computed_cache.borrow();
+    let current = cache.as_ref()?;
+    let (node, key, value) = current.serialized.as_ref()?;
+    (*node == id
+        && key == name
+        && current.version == state.dom_version.get()
+        && style_context_current(state))
+    .then(|| value.clone())
+}
+
+pub(crate) fn resolved_property(
+    scope: &mut Ctx,
+    node: Option<dom::NodeId>,
+    name: String,
+    pseudo: style::GcsPseudo,
+    raw: bool,
+) -> Value {
     let get = |cs: &style::ComputedStyle| {
         if raw {
             cs.get_property_computed(&name)
@@ -909,13 +938,35 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                             resolved_inset_value(doc, map, n, side, used).unwrap_or_default()
                         })
                     }
+                    // Only the pure computed-value path may reuse serialization.
+                    // Used sizes, insets, grid tracks and pseudo styles above
+                    // can depend on geometry or a separate style context.
+                    None if !raw && name.len() <= 128 && !name.starts_with("--") => {
+                        ensure_cascade(&state, CascadeScope::Element(n));
+                        if let Some(cache) = state.computed_cache.borrow_mut().as_mut() {
+                            if let Some((node, key, text)) = &cache.serialized {
+                                if *node == n && *key == name {
+                                    return text.clone();
+                                }
+                            }
+                            if let Some(cs) = cache.styles.get(&n) {
+                                let value = js_str(scope, &get(cs));
+                                if let Value::Str(text) = &value {
+                                    if text.len() <= 1024 {
+                                        cache.serialized = Some((n, name, value.clone()));
+                                    }
+                                }
+                                return value;
+                            }
+                        }
+                        with_computed_style(&state, n, |cs| cs.map(get).unwrap_or_default())
+                    }
                     None => with_computed_style(&state, n, |cs| cs.map(get).unwrap_or_default()),
                 }
             }
         }
     };
-    let s = js_str(scope, &value);
-    rv.set(s);
+    js_str(scope, &value)
 }
 
 /// The computed-style property names for one element: the standard tracked longhands plus this
@@ -982,6 +1033,53 @@ pub(crate) fn prim_set_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut NativeR
     }
 }
 
+/// Keep one small path cascade across consecutive class writes. Outside
+/// the cached path, classes can affect its styles only via selector tests.
+/// On the path require exact equality if attr(class) can read raw text.
+/// Geometry and the DOM generation are never restored.
+pub(crate) struct ClassSnapshot {
+    node: dom::NodeId,
+    class: String,
+    cascade: CachedCascade,
+}
+
+fn save_class_path(state: &HostState, node: dom::NodeId, value: &str) {
+    let version = state.dom_version.get();
+    let mut cache = state.computed_cache.borrow_mut();
+    let mut previous = state.previous_class_style.borrow_mut();
+    let restored = previous.take().filter(|old| {
+        old.node == node
+            && old.cascade.version.wrapping_add(1) == version
+            && (old.class == value
+                || ((!old.cascade.styles.contains_key(&node)
+                    || (!state.linked_css.borrow().references_attribute("class")
+                        && matches!(&state.doc.borrow().get(node).data,
+                                dom::NodeData::Element(e) if !e.attrs.contains_key("style"))))
+                    && old
+                        .cascade
+                        .classes
+                        .as_ref()
+                        .is_some_and(|deps| !deps.affected(Some(&old.class), value))))
+    });
+    if cache.as_ref().is_some_and(|c| {
+        c.version == version && matches!(c.scope, CascadeScope::Element(_)) && c.styles.len() <= 32
+    }) {
+        if let dom::NodeData::Element(e) = &state.doc.borrow().get(node).data {
+            if let Some(class) = e.attrs.get("class") {
+                *previous = Some(ClassSnapshot {
+                    node,
+                    class: class.clone(),
+                    cascade: cache.take().unwrap(),
+                });
+            }
+        }
+    }
+    if let Some(mut old) = restored {
+        old.cascade.version = version.wrapping_add(1);
+        *cache = Some(old.cascade);
+    }
+}
+
 // Keep the DOM mutation visible to live collections and observers while
 // carrying forward only geometry and styles known to be current.
 fn preserve_class_layout(state: &HostState, n: dom::NodeId, value: &str) {
@@ -993,6 +1091,9 @@ fn preserve_class_layout(state: &HostState, n: dom::NodeId, value: &str) {
     let Some(current) = cache.as_mut().filter(|c| c.version == version) else {
         return;
     };
+    if current.scope != CascadeScope::Document {
+        return;
+    }
     let Some(classes) = &current.classes else {
         return;
     };
@@ -1035,7 +1136,7 @@ fn preserve_data_layout(state: &HostState, n: dom::NodeId, name: &str) {
     if e.attrs
         .get("style")
         .is_some_and(|v| v.to_ascii_lowercase().contains("attr("))
-        || state.linked_css.borrow().references_data(name)
+        || state.linked_css.borrow().references_attribute(name)
     {
         return;
     }
@@ -1067,6 +1168,7 @@ pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String,
     }
     if name == "class" {
         preserve_class_layout(state, n, &value);
+        save_class_path(state, n, &value);
     } else {
         preserve_data_layout(state, n, &name);
     }
@@ -1189,6 +1291,77 @@ pub(crate) fn prim_attr_names(scope: &mut Ctx, args: NativeArgs, rv: &mut Native
 #[cfg(test)]
 mod cascade_tests {
     use super::*;
+
+    #[test]
+    fn has_class_reuse_checks_nested_selectors_and_attribute_tests() {
+        let doc = html::parse(
+            "<style>main {width:10px} main:has(> :is(.on,.active)) {width:20px}
+          main:has([class$=wide]) {width:30px!important}</style><main><i class=off></i></main>",
+        );
+        let main = find_by_tag(&doc, doc.root(), "main").unwrap();
+        let i = find_by_tag(&doc, doc.root(), "i").unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        let width = || with_computed_style(&state, main, |cs| cs.unwrap().width.unwrap());
+        assert_eq!(width(), 10.);
+        for (class, expected) in [
+            ("on a", 20.),
+            ("off b", 10.),
+            ("on c", 20.),
+            ("off wide", 30.),
+            ("active", 20.),
+            ("on", 20.),
+            ("on wide", 30.),
+        ] {
+            set_dom_attribute(&state, i, "class".into(), class.into());
+            assert_eq!(width(), expected, "{class}");
+        }
+    }
+
+    #[test]
+    fn class_reversal_preserves_raw_class_reads() {
+        let doc = html::parse(
+            "<style>.row.on { width: 42px } .row::before { content: attr(class) }</style>
+             <div class='row'></div>",
+        );
+        let id = find_by_tag(&doc, doc.root(), "div").unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        for class in ["row on x", "row y", "row on z", "row w"] {
+            set_dom_attribute(&state, id, "class".into(), class.into());
+            with_computed_style(&state, id, |cs| {
+                let cs = cs.unwrap();
+                assert_eq!(cs.width, class.contains("on").then_some(42.));
+                assert_eq!(cs.before.as_ref().unwrap().content.as_deref(), Some(class));
+            });
+        }
+    }
+
+    #[test]
+    fn has_class_reversal_requires_an_unchanged_tree() {
+        let doc = html::parse(
+            "<style>main {width:10px} main:has(.on) {width:20px}</style>
+            <main><i class=off></i><b></b></main>",
+        );
+        let main = find_by_tag(&doc, doc.root(), "main").unwrap();
+        let i = find_by_tag(&doc, doc.root(), "i").unwrap();
+        let b = find_by_tag(&doc, doc.root(), "b").unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        let width = || with_computed_style(&state, main, |cs| cs.unwrap().width.unwrap());
+        let write = |id, value: &str| set_dom_attribute(&state, id, "class".into(), value.into());
+        assert_eq!(width(), 10.);
+        for _ in 0..3 {
+            write(i, "on");
+            assert_eq!(width(), 20.);
+            write(i, "off");
+            assert_eq!(width(), 10.);
+        }
+        write(i, "on");
+        assert_eq!(width(), 20.);
+        write(b, "on");
+        write(i, "off");
+        assert_eq!(width(), 20.);
+        write(b, "off");
+        assert_eq!(width(), 10.);
+    }
 
     #[test]
     fn unreferenced_class_writes_preserve_current_layout_only() {

@@ -50,23 +50,7 @@ pub(crate) fn cascade_document(
     let index = prepare_document(doc, sheets);
     let mut out = HashMap::new();
     if let Some(classes) = classes {
-        *classes = index
-            .classes
-            .get_or_init(|| {
-                let mut deps = ClassDependencies::default();
-                for entry in index
-                    .by_class
-                    .values()
-                    .chain(index.by_id.values())
-                    .chain(index.by_type.values())
-                    .flatten()
-                    .chain(&index.universal)
-                {
-                    deps.record(&entry.compiled.selector);
-                }
-                Rc::new(deps)
-            })
-            .clone();
+        *classes = index.class_dependencies();
     }
     // The root inherits from a fresh default style (now themed by the resolved scheme above).
     let initial = ComputedStyle::default();
@@ -173,7 +157,18 @@ pub fn cascade_ancestors(
     sheets: &[css::Stylesheet],
     id: dom::NodeId,
 ) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
-    cascade_path(doc, sheets, id, false)
+    cascade_path(doc, sheets, id, false, None)
+}
+
+/// Resolve a path and retain the active selector tests for later changes
+/// to the classes of nodes outside that path.
+pub fn cascade_ancestors_with_classes(
+    doc: &dom::Document,
+    sheets: &[css::Stylesheet],
+    id: dom::NodeId,
+    classes: &mut Option<Rc<ClassDependencies>>,
+) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
+    cascade_path(doc, sheets, id, false, Some(classes))
 }
 
 /// Resolve the target's inheritance chain and all descendants for rendered text.
@@ -184,7 +179,7 @@ pub fn cascade_branch(
     sheets: &[css::Stylesheet],
     id: dom::NodeId,
 ) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
-    cascade_path(doc, sheets, id, true)
+    cascade_path(doc, sheets, id, true, None)
 }
 
 fn cascade_path(
@@ -192,6 +187,7 @@ fn cascade_path(
     sheets: &[css::Stylesheet],
     id: dom::NodeId,
     descendants: bool,
+    classes: Option<&mut Option<Rc<ClassDependencies>>>,
 ) -> Option<HashMap<dom::NodeId, ComputedStyle>> {
     if forced_colors_active()
         || id.0 >= doc.len()
@@ -209,6 +205,9 @@ fn cascade_path(
         current = doc.get(current).parent?;
     }
     let index = prepare_document(doc, sheets);
+    if let Some(classes) = classes {
+        *classes = Some(index.class_dependencies());
+    }
     let mut out = HashMap::with_capacity(path.len());
     let mut parent = ComputedStyle::default();
     let mut vars = Arc::new(HashMap::new());
@@ -644,6 +643,27 @@ pub(crate) struct SelectorBuckets {
     pub(crate) by_class: HashMap<String, Vec<Entry>>,
     pub(crate) by_type: HashMap<String, Vec<Entry>>,
     pub(crate) universal: Vec<Entry>,
+}
+
+impl SelectorBuckets {
+    fn class_dependencies(&self) -> Rc<ClassDependencies> {
+        self.classes
+            .get_or_init(|| {
+                let mut deps = ClassDependencies::default();
+                for entry in self
+                    .by_class
+                    .values()
+                    .chain(self.by_id.values())
+                    .chain(self.by_type.values())
+                    .flatten()
+                    .chain(&self.universal)
+                {
+                    deps.record(&entry.compiled.selector);
+                }
+                Rc::new(deps)
+            })
+            .clone()
+    }
 }
 
 // The theme and root font prepasses and subsequent DOM queries usually see

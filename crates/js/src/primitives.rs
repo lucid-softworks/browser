@@ -436,7 +436,7 @@ pub(crate) struct LinkedCss {
 impl LinkedCss {
     /// Index possible references once per parsed sheet set. Overcounting is
     /// safe: selectors, generated content and typed attr() must all invalidate.
-    pub(crate) fn references_data(&self, name: &str) -> bool {
+    pub(crate) fn references_attribute(&self, name: &str) -> bool {
         let names = self.data_names.get_or_init(|| {
             let mut names = std::collections::HashSet::new();
             let mut record = |source: &str| {
@@ -449,7 +449,7 @@ impl LinkedCss {
                 for word in
                     text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
                 {
-                    if word.starts_with("data-") {
+                    if word.starts_with("data-") || word == "class" {
                         names.insert(word.to_owned());
                     }
                 }
@@ -463,14 +463,14 @@ impl LinkedCss {
                         }
                     }
                     for (_, value) in &rule.declarations {
-                        if value.contains("attr(") {
+                        if value.contains('\\') || value.to_ascii_lowercase().contains("attr(") {
                             record(value)?;
                         }
                     }
                 }
                 for rule in &sheet.position_try_rules {
                     for (_, value) in &rule.declarations {
-                        if value.contains("attr(") {
+                        if value.contains('\\') || value.to_ascii_lowercase().contains("attr(") {
                             record(value)?;
                         }
                     }

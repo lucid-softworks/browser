@@ -58,7 +58,8 @@ pub(crate) fn file_list(ctx: &mut Ctx, files: Value) -> Js {
 fn set(ctx: &mut Ctx, obj: Value, args: &[Value]) -> Js {
     let id = input(ctx, &obj)?;
     if let Some(list) = args.first().filter(|v| !matches!(v, Null | Undefined)) {
-        let bag = record(ctx, list)?;
+        let target = ctx.proxy_target_value(list).unwrap_or_else(|| list.clone());
+        let bag = record(ctx, "collections.map", &target)?;
         check(ctx, &bag)?;
         if let Some(id) = id {
             store(ctx, id, list);

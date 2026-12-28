@@ -2984,6 +2984,49 @@ mod tests {
     }
 
     #[test]
+    fn has_sibling_cursor_agrees_with_individual_matches() {
+        let rows = "<i></i> text <!-- skip --><i class=hit></i><i></i>".repeat(12);
+        let doc = html::parse(&format!("<main>{rows}</main><aside>{rows}</aside>"));
+        let candidates = query_descendants(&doc, doc.root(), "i", None).unwrap();
+        for sel in [
+            "i:has(+ .hit)",
+            "i:has(~ .hit)",
+            "i:has(~ .missing)",
+            "i:has(~ .missing, + .hit)",
+            "i:not(:has(+ .hit))",
+        ] {
+            let expected: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|&id| element_matches(&doc, id, sel) == Some(true))
+                .collect();
+            let snapshot = query_snapshot(&doc, doc.root(), sel, None).unwrap();
+            assert!(snapshot.tree_only);
+            assert_eq!(snapshot.nodes, expected, "{sel}");
+            let compiled = parse_complex(sel).unwrap();
+            let cache = HasCache::default();
+            for &id in candidates.iter().rev() {
+                assert_eq!(
+                    match_selector(&doc, id, &compiled, Some(&cache)),
+                    expected.contains(&id),
+                    "backtracking on {sel} at {id:?}"
+                );
+            }
+        }
+        for sel in [
+            "main:has(:focus)",
+            "aside:not(:has(:checked))",
+            ":is(:target, i)",
+        ] {
+            assert!(
+                !query_snapshot(&doc, doc.root(), sel, None)
+                    .unwrap()
+                    .tree_only
+            );
+        }
+    }
+
+    #[test]
     fn has_relative_selectors_follow_the_anchor() {
         let doc = html::parse("<main class=cover><i></i> text <b><em></em></b></main><aside></aside><footer></footer>");
         let id = elem(&doc, |e| e.tag == "main");
