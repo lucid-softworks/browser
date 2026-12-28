@@ -1742,9 +1742,20 @@ pub(crate) fn draw_run(
     px: f32,
     color: Color,
     bold: bool,
+    italic: bool,
     letter_spacing: f32,
 ) -> f32 {
-    let end = draw_text_spaced(fb, font, text, x, baseline_y, px, color, letter_spacing);
+    let end = draw_text_spaced(
+        fb,
+        font,
+        text,
+        x,
+        baseline_y,
+        px,
+        color,
+        italic,
+        letter_spacing,
+    );
     if bold {
         draw_text_spaced(
             fb,
@@ -1754,6 +1765,7 @@ pub(crate) fn draw_run(
             baseline_y,
             px,
             color,
+            italic,
             letter_spacing,
         );
     }

@@ -884,6 +884,7 @@ pub(crate) fn paint_box_opacity(
                     fs,
                     color,
                     font.synthetic_bold(),
+                    b.style.italic,
                     b.style.letter_spacing * scale,
                 );
                 let run_w = (end_x - x).max(0.0);
@@ -987,6 +988,7 @@ pub(crate) fn paint_box_opacity(
                     fs,
                     color,
                     font.synthetic_bold(),
+                    b.style.italic,
                     b.style.letter_spacing * scale,
                 );
             }
@@ -2331,7 +2333,7 @@ pub(crate) fn draw_text(
     px: f32,
     color: Color,
 ) -> f32 {
-    draw_text_spaced(fb, font, text, x, baseline_y, px, color, 0.0)
+    draw_text_spaced(fb, font, text, x, baseline_y, px, color, false, 0.0)
 }
 
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the
@@ -2345,18 +2347,38 @@ pub(crate) fn draw_text_spaced(
     baseline_y: f32,
     px: f32,
     color: Color,
+    italic: bool,
     letter_spacing: f32,
 ) -> f32 {
     let mut draw = |pen: f32, baseline_y: f32, g: &paint::GlyphBitmap| {
         for row in 0..g.height {
-            for col in 0..g.width {
-                let cov = g.coverage[row * g.width + col];
-                if cov == 0 {
-                    continue;
+            // Synthesize a 14-degree slant about the baseline. Interpolate
+            // coverage across columns so the shear preserves thin strokes
+            // without changing advances, kerning or selection geometry.
+            let y = g.top + row as i32;
+            let quarter_pixels = if italic { -y } else { 0 };
+            let start = pen as i32 + g.left + quarter_pixels.div_euclid(4);
+            let fraction = quarter_pixels.rem_euclid(4) as u16;
+            let pixels = &g.coverage[row * g.width..(row + 1) * g.width];
+            let mut blend = |col: usize, cov: u8| {
+                if cov != 0 {
+                    fb.blend_coverage(start + col as i32, baseline_y as i32 + y, cov, color);
                 }
-                let dx = pen as i32 + g.left + col as i32;
-                let dy = baseline_y as i32 + g.top + row as i32;
-                fb.blend_coverage(dx, dy, cov, color);
+            };
+            if fraction == 0 {
+                for (col, &cov) in pixels.iter().enumerate() {
+                    blend(col, cov);
+                }
+            } else {
+                let mut prev = 0;
+                for (col, cov) in pixels.iter().copied().chain(std::iter::once(0)).enumerate() {
+                    let coverage = u16::from(cov);
+                    blend(
+                        col,
+                        ((coverage * (4 - fraction) + prev * fraction + 2) / 4) as u8,
+                    );
+                    prev = coverage;
+                }
             }
         }
     };
