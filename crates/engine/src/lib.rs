@@ -925,7 +925,15 @@ mod tests {
             e.tick();
         }
         assert_eq!(e.console_eval("document.title"), "吹水台 | Forum");
-        assert_eq!(e.console_eval("location.pathname"), "/category/1");
+        // Root-relative file URLs retain the volume of the temporary file on Windows.
+        let path = e.console_eval("location.pathname");
+        let expected = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .join("category/1");
+        let expected = expected.to_string_lossy().replace('\\', "/");
+        assert_eq!(path, format!("/{}", expected.trim_start_matches('/')));
         assert_eq!(e.console_eval("document.links.length"), "2");
         e.render();
         for (y, path) in [(70., "/thread/17/page/1"), (142., "/thread/23/page/1")] {
