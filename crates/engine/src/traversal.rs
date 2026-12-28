@@ -17,19 +17,28 @@ impl layout::TextMeasurer for FontMeasurer<'_> {
         .pick(family, weight);
         // Synthetic bold overpaints the same run at an offset. It changes ink
         // bounds, not advances. Real weight axes are handled by the font.
-        font.shape_run(text, px, weight, 0., None)
-            .unwrap_or_else(|| {
-                let mut prev = None;
-                let mut width = 0.;
-                for ch in text.chars() {
-                    if let Some(left) = prev {
-                        width += font.kerning(left, ch, px);
+        let mut total = 0.;
+        font::emoji::runs(text, |text, emoji| {
+            if emoji.is_some() {
+                total += px;
+                return;
+            }
+            total += font
+                .shape_run(text, px, weight, 0., None)
+                .unwrap_or_else(|| {
+                    let mut prev = None;
+                    let mut width = 0.;
+                    for ch in text.chars() {
+                        if let Some(left) = prev {
+                            width += font.kerning(left, ch, px);
+                        }
+                        width += font.advance(ch, px);
+                        prev = Some(ch);
                     }
-                    width += font.advance(ch, px);
-                    prev = Some(ch);
-                }
-                width
-            })
+                    width
+                });
+        });
+        total
     }
 
     fn line_height(&self, px: f32, family: Option<&str>) -> f32 {

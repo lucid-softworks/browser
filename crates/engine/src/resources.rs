@@ -1745,31 +1745,40 @@ pub(crate) fn draw_run(
     italic: bool,
     letter_spacing: f32,
 ) -> f32 {
-    let end = draw_text_spaced(
-        fb,
-        font,
-        text,
-        x,
-        baseline_y,
-        px,
-        color,
-        italic,
-        letter_spacing,
-    );
-    if bold {
-        draw_text_spaced(
+    let mut pen = x;
+    font::emoji::runs(text, |text, emoji| {
+        if let Some(id) = emoji {
+            font::emoji::draw(fb, id, pen, baseline_y, px, color.a);
+            pen += px + letter_spacing;
+            return;
+        }
+        let start = pen;
+        pen = draw_text_spaced(
             fb,
             font,
             text,
-            x + 1.0,
+            start,
             baseline_y,
             px,
             color,
             italic,
             letter_spacing,
         );
-    }
-    end
+        if bold {
+            draw_text_spaced(
+                fb,
+                font,
+                text,
+                start + 1.,
+                baseline_y,
+                px,
+                color,
+                italic,
+                letter_spacing,
+            );
+        }
+    });
+    pen
 }
 
 #[cfg(test)]

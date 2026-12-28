@@ -2333,7 +2333,7 @@ pub(crate) fn draw_text(
     px: f32,
     color: Color,
 ) -> f32 {
-    draw_text_spaced(fb, font, text, x, baseline_y, px, color, false, 0.0)
+    draw_run(fb, font, text, x, baseline_y, px, color, false, false, 0.0)
 }
 
 /// Like [`draw_text`] but adds `letter_spacing` px to the pen after each character. Returns the

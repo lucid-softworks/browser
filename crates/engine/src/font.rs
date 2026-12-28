@@ -2,6 +2,7 @@
 //! the same GlyphRasterizer boundary so layout and painting agree on advances.
 
 mod arabic;
+pub(crate) mod emoji;
 mod metrics;
 pub(crate) mod script;
 mod variable;
