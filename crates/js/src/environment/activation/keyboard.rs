@@ -385,7 +385,7 @@ fn handle(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
     }
     Ok(Bool(allowed))
 }
-pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
+pub(super) fn install(ctx: &mut Ctx, _g: &Value) -> Js<()> {
     let f = ctx.new_native_fn("__handleKeyInput", 6, Rc::new(handle));
-    hidden(ctx, g, "__handleKeyInput", f)
+    set_host_value(ctx, "__handleKeyInput", f)
 }

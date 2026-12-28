@@ -95,7 +95,7 @@ fn ctm(ctx: &mut Ctx, mut id: NodeId) -> Js<Matrix> {
             "svg" => {
                 let v = animation::vector(&raw(ctx, id, "viewBox"));
                 if v.len() == 4 && v[2] > 0. && v[3] > 0. {
-                    let rect = ctx.member_get(&ctx.global_this(), "__rect")?;
+                    let rect = host_get(ctx, "__rect");
                     let r = ctx.invoke(rect, Undefined, &[Num(id.0 as f64)])?;
                     let mut size = [v[2], v[3]];
                     for (i, key) in ["width", "height"].iter().enumerate() {
@@ -157,7 +157,7 @@ pub(crate) fn client_rect(ctx: &mut Ctx, id: NodeId) -> Js<Option<[f64; 4]>> {
         };
         root = parent;
     }
-    let rect = ctx.member_get(&ctx.global_this(), "__rect")?;
+    let rect = host_get(ctx, "__rect");
     let viewport = ctx.invoke(rect, Undefined, &[Num(root.0 as f64)])?;
     if viewport.as_obj().is_none() {
         return Ok(None);
@@ -302,7 +302,7 @@ pub(crate) fn hit_node(ctx: &mut Ctx, id: NodeId, x: f64, y: f64) -> Js<Option<N
     if tag(ctx, id) != "svg" {
         return Ok(None);
     }
-    let rect = ctx.member_get(&ctx.global_this(), "__rect")?;
+    let rect = host_get(ctx, "__rect");
     let r = ctx.invoke(rect, Undefined, &[Num(id.0 as f64)])?;
     if r.as_obj().is_none() {
         return Ok(None);
@@ -531,6 +531,6 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         Rc::new(|ctx, _, _| Ok(ctx.make_array(vec![]))),
     )?;
     let f = ctx.new_native_fn("__svgHitTest", 3, Rc::new(hit));
-    ctx.member_set(&ctx.global_this(), "__svgHitTest", f)?;
+    set_host_value(ctx, "__svgHitTest", f)?;
     Ok(())
 }

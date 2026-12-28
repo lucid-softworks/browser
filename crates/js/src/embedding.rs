@@ -51,6 +51,49 @@ pub(crate) fn host_state_opt(ctx: &mut Ctx) -> Option<Rc<HostState>> {
 pub(crate) fn host_state(ctx: &mut Ctx) -> Rc<HostState> {
     host_state_opt(ctx).expect("browser host state installed for realm")
 }
+
+const HOST_TABLE: &str = "browser.hostTable";
+
+fn host_table(ctx: &mut Ctx, global: &Value) -> Value {
+    match ctx.realm_value_for_host(global, HOST_TABLE) {
+        Some(table) => table,
+        None => {
+            let table = ctx.new_object_with_proto(&Value::Null);
+            ctx.set_realm_value_for_host(global, HOST_TABLE, table.clone());
+            table
+        }
+    }
+}
+
+/// Read a host-only realm value: internal primitives and state that page scripts must not reach.
+pub(crate) fn host_value(ctx: &mut Ctx, key: &str) -> Option<Value> {
+    let global = ctx.global_this();
+    let table = ctx.realm_value_for_host(&global, HOST_TABLE)?;
+    ctx.member_get(&table, key).ok()
+}
+
+/// Read a host-only realm value, yielding `undefined` when absent.
+pub(crate) fn host_get(ctx: &mut Ctx, key: &str) -> Value {
+    host_value(ctx, key).unwrap_or(Value::Undefined)
+}
+
+/// Store a host-only realm value. Unlike `member_set`, page scripts cannot read or overwrite it.
+pub(crate) fn set_host_value(ctx: &mut Ctx, key: &str, value: Value) -> Result<(), Value> {
+    let global = ctx.global_this();
+    let table = host_table(ctx, &global);
+    ctx.member_set(&table, key, value)
+}
+
+/// Unit-test harness only: expose the host table under a non-`__` name so tests can invoke and
+/// stub internal primitives without putting them on the page global. Never compiled into the
+/// library or shipped binaries.
+#[cfg(test)]
+pub(crate) fn expose_host_table_for_tests(ctx: &mut Ctx) {
+    let global = ctx.global_this();
+    let table = host_table(ctx, &global);
+    let _ = ctx.member_set(&global, "hostTestBridge", table);
+}
+
 /// Execute a script using private host intrinsics captured before author scripts run.
 pub(crate) fn eval_value(ctx: &mut Ctx, source: &str) -> Result<Value, Value> {
     let global = ctx.global_this();

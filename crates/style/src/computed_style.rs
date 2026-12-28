@@ -55,6 +55,7 @@ impl Default for ComputedStyle {
             width_pct: None,
             width_pct_offset: 0.,
             width_ch: None,
+            max_width_ch: None,
             margin_ch: [0.; 4],
             margin_pct: [None; 4],
             margin_math: None,
@@ -509,6 +510,12 @@ impl ComputedStyle {
             .to_string(),
             "position-area" | "position-try-fallbacks" | "anchor-name" => "none".into(),
             "position-anchor" => "auto".into(),
+            "float" => match self.float {
+                Float::None => "none",
+                Float::Left => "left",
+                Float::Right => "right",
+            }
+            .to_string(),
             "position" => match self.position {
                 Position::Static => "static",
                 Position::Relative => "relative",
@@ -696,7 +703,10 @@ impl ComputedStyle {
             "height" => size_value(self.height, self.height_pct, self.height_pct_offset),
             "min-width" => self.min_width.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
             "min-height" => self.min_height.map(size_constraint_str).unwrap_or_else(|| "auto".to_string()),
-            "max-width" => self.max_width.map(size_constraint_str).unwrap_or_else(|| "none".to_string()),
+            "max-width" => self.max_width_ch
+                .and_then(|n| shapes::font_unit(self, "ch").map(|advance| px(n * advance)))
+                .or_else(|| self.max_width.map(size_constraint_str))
+                .unwrap_or_else(|| "none".to_string()),
             "max-height" => self.max_height.map(size_constraint_str).unwrap_or_else(|| "none".to_string()),
 
             // --- insets (position offsets) ---

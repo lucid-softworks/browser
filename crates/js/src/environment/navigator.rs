@@ -230,7 +230,7 @@ pub(crate) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
             ("busy", Bool(false)),
         ],
     )?;
-    ctx.member_set(g, "__contactsMock", mock)?;
+    set_host_value(ctx, "__contactsMock", mock)?;
     let ctor = constructor(ctx, "WebContactsTest", 0, |_, _, _| Ok(Undefined))?;
     let p = ctx.member_get(&ctor, "prototype")?;
     methods(ctx, &p, &[("setSelectedContacts", 1)], |ctx, _, _, args| {

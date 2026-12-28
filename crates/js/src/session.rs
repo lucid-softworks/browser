@@ -1523,6 +1523,11 @@ mod session_tests {
             rx.try_recv().unwrap(),
             ("wss://example.org/404".into(), String::new())
         );
+        // A render turn can yield after any socket event. Allow one turn per
+        // queued event (open, message, close, error, close) before reading.
+        for _ in 0..5 {
+            s.eval_full("void 0".into());
+        }
         let (out, _, _) = s.eval_full("result".into());
         assert_eq!(
             out.value.as_deref(),
@@ -1596,6 +1601,41 @@ mod session_tests {
         session.repl_eval("p.clearRect(0,0,2,1); p.fillStyle='red'; p.fillRect(0,0,1,1)");
         session.set_canvas_pixels(frame);
         assert_eq!(session.repl_eval(read).0, "255,0,0,255,0,0,0,0");
+    }
+
+    #[test]
+    fn message_channel_can_finish_a_dialog_update_before_a_future_frame() {
+        let session = session();
+        let (out, _, _) = session.eval_full(
+            r#"
+            let now = Date.now();
+            Date.now = () => now;
+            const dialog = document.createElement("dialog");
+            document.body.appendChild(dialog);
+            const input = document.createElement("input");
+            dialog.appendChild(input);
+            const channel = new MessageChannel();
+            const order = [];
+            channel.port1.onmessage = e => {
+              order.push(e.data);
+              if (e.data < 3) {
+                Promise.resolve().then(() => channel.port2.postMessage(e.data + 1));
+              } else {
+                dialog.showModal();
+                input.focus();
+                console.log(order.join(), dialog.open, document.activeElement === input);
+              }
+            };
+            requestAnimationFrame(() => console.log("frame"));
+            window.setTimeout = () => { throw Error("MessagePort must queue its own task"); };
+            channel.port2.postMessage(0);
+            "#
+            .into(),
+        );
+        assert_eq!(out.error, None);
+        let (_, log) = session.tick().unwrap();
+        assert_eq!(log, ["0,1,2,3 true true"]);
+        assert_eq!(session.repl_eval("now += 20; dialog.open").0, "true");
     }
 
     #[test]

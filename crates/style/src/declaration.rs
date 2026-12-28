@@ -1769,6 +1769,19 @@ pub(crate) fn apply_declaration(
                 _ => {}
             }
         }
+        if matches!(prop, "overflow-wrap" | "word-wrap") {
+            if !matches!(computed.as_str(), "normal" | "anywhere" | "break-word") {
+                return;
+            }
+            let alias = if prop == "overflow-wrap" {
+                "word-wrap"
+            } else {
+                "overflow-wrap"
+            };
+            style
+                .extra_properties
+                .insert(alias.to_string(), computed.clone());
+        }
         style.extra_properties.insert(prop.to_string(), computed);
         if prop == "white-space" {
             let current = style.get_property("text-wrap");
@@ -2042,6 +2055,18 @@ pub(crate) fn apply_declaration(
                     style
                         .background_gradient
                         .clone_from(&parent.background_gradient);
+                    for key in [
+                        "background-image",
+                        "background-size",
+                        "background-position",
+                        "background-repeat",
+                    ] {
+                        if let Some(value) = parent.extra_properties.get(key) {
+                            style.extra_properties.insert(key.into(), value.clone());
+                        } else {
+                            style.extra_properties.remove(key);
+                        }
+                    }
                     style.background_size = parent.background_size.clone();
                     style.background_repeat = parent.background_repeat;
                     style.background_position = parent.background_position;
@@ -2086,7 +2111,14 @@ pub(crate) fn apply_declaration(
                 };
                 style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
                 style.background_gradient = bg.gradient;
-                style.extra_properties.remove("background-image");
+                for key in [
+                    "background-image",
+                    "background-size",
+                    "background-position",
+                    "background-repeat",
+                ] {
+                    style.extra_properties.remove(key);
+                }
                 style.background_repeat = bg.repeat;
                 style.background_size = bg.size;
                 style.background_position = bg.position;
@@ -2124,9 +2156,25 @@ pub(crate) fn apply_declaration(
                 _ => BoxSizing::ContentBox,
             }
         }
-        "background-size" => style.background_size = parse_bg_size(val, style.font_size),
-        "background-repeat" => style.background_repeat = parse_bg_repeat(val),
-        "background-position" => style.background_position = parse_bg_position(val),
+        "background-size"
+        | "background-repeat"
+        | "background-position"
+        | "background-blend-mode" => {
+            let (first, rest) = split_first_comma(val);
+            if rest.is_some() || prop == "background-blend-mode" {
+                style
+                    .extra_properties
+                    .insert(prop.into(), val.trim().into());
+            } else {
+                style.extra_properties.remove(prop);
+            }
+            match prop {
+                "background-size" => style.background_size = parse_bg_size(first, style.font_size),
+                "background-repeat" => style.background_repeat = parse_bg_repeat(first),
+                "background-position" => style.background_position = parse_bg_position(first),
+                _ => {}
+            }
+        }
         "background-image" => {
             // Keep the URL fallback for unsupported stacks. A gradient listed
             // before a URL paints over it, never the other way around.
@@ -2137,6 +2185,19 @@ pub(crate) fn apply_declaration(
                 style.extra_properties.remove("background-image");
                 style.background_image_url = Some(resolve_css_url(&u, base));
                 let (front, back) = split_first_comma(val);
+                if back.is_some() {
+                    let urls = split_top_level_commas(val)
+                        .into_iter()
+                        .map(|layer| {
+                            let url = extract_css_url(&layer)?;
+                            let url = resolve_css_url(&url, base);
+                            Some(format!("url({})", serialize_css_string(&url)))
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(urls) = urls {
+                        style.extra_properties.insert(prop.into(), urls.join(", "));
+                    }
+                }
                 style.background_gradient = back
                     .filter(|layer| split_first_comma(layer).1.is_none())
                     .and_then(|_| parse_gradient(front, current_color, inherited_color));
@@ -2200,7 +2261,7 @@ pub(crate) fn apply_declaration(
             }
         }
         "box-shadow" => {
-            let shadows = parse_box_shadows(val, current_color, inherited_color);
+            let shadows = parse_box_shadows(val, current_color, inherited_color, style.font_size);
             if val.trim().eq_ignore_ascii_case("none") {
                 style.box_shadows.clear();
             } else if !shadows.is_empty() {
@@ -3153,7 +3214,10 @@ pub(crate) fn apply_declaration(
 
         // --- Sizing constraints (min/max) ---
         "min-width" => style.min_width = parse_size_constraint(val, style.font_size),
-        "max-width" => style.max_width = parse_size_constraint(val, style.font_size),
+        "max-width" => {
+            style.max_width_ch = ch_count(val).filter(|v| *v >= 0.);
+            style.max_width = parse_size_constraint(val, style.font_size);
+        }
         "min-height" => style.min_height = parse_size_constraint(val, style.font_size),
         "max-height" => style.max_height = parse_size_constraint(val, style.font_size),
 

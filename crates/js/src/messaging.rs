@@ -21,14 +21,14 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
         Rc::new(move |ctx, _, args| {
             if !stopped.get() {
                 let global = ctx.global_this();
-                let send = ctx.member_get(
-                    &global,
+                let send = host_get(
+                    ctx,
                     if worker {
                         "__workerPostToParent"
                     } else {
                         "__framePostToParent"
                     },
-                )?;
+                );
                 ctx.invoke(
                     send,
                     global,
@@ -161,5 +161,5 @@ pub(super) fn install(ctx: &mut Ctx, id: u32, endpoint: Endpoint) -> Result<(), 
             Ok(Value::Undefined)
         }),
     );
-    ctx.member_set(&global, key, accept)
+    set_host_value(ctx, key, accept)
 }

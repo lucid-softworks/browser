@@ -524,7 +524,7 @@ pub(crate) fn paint_box_opacity(
             }
         }
 
-        if let Some(ex) = extras.filter(|e| e.background_image.is_none()) {
+        if let Some(ex) = extras.filter(|e| e.background_images.is_empty()) {
             if let Some(grad) = ex
                 .background_gradient
                 .as_ref()
@@ -578,7 +578,7 @@ pub(crate) fn paint_box_opacity(
         // if the underlying image failed to load.
         if mask_cov.is_none() {
             if let Some(grad) = extras
-                .filter(|e| e.background_image.is_some())
+                .filter(|e| !e.background_images.is_empty())
                 .and_then(|e| e.background_gradient.as_ref())
             {
                 paint_gradient_fill(fb, xf, border, radius, grad, opacity, axis);
