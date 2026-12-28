@@ -134,6 +134,7 @@ impl Engine {
             mask_sources: HashMap::new(),
             mask_bitmaps: HashMap::new(),
             favicon: None,
+            verified_ipfs: false,
             bg_sources: HashMap::new(),
             bg_bitmaps: HashMap::new(),
             canvas_bg: None,
@@ -311,6 +312,11 @@ impl Engine {
         }
     }
 
+    /// True only for a document committed by the CID-verifying transport.
+    pub fn verified_ipfs(&self) -> bool {
+        self.verified_ipfs
+    }
+
     /// The current page's decoded favicon as straight-alpha RGBA8 `(pixels, width, height)`, or
     /// `None` if the page has no (loadable) icon. The shell renders it in the tab + address bar.
     pub fn favicon(&self) -> Option<(&[u8], u32, u32)> {
@@ -373,6 +379,7 @@ impl Engine {
         js::set_response_body_size(0);
         js::clear_active_highlights(); // and no CSS Custom Highlight registrations
         self.inspect_node = None; // and nothing highlighted in the Elements inspector
+        self.verified_ipfs = false;
         self.favicon = None; // and no site icon until this page's loads
         net::clear_network_log(); // devtools Network tab tracks this navigation's requests
 
@@ -590,6 +597,7 @@ impl Engine {
                 // Fetch + decode the site favicon (best-effort; the page is already painted via the
                 // streaming/final frame, so this only gates the shell's icon update).
                 self.favicon = favicon_url.and_then(|u| fetch_favicon(&u, self.font.as_ref()));
+                self.verified_ipfs = meta.verified_ipfs;
                 self.state = LoadState::Loaded {
                     url: meta.final_url,
                     doc,

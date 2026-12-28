@@ -532,6 +532,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 mod gateway;
 pub use gateway::GatewayAddress;
 mod issuers;
+mod native_ipfs;
 
 /// A single shared HTTP agent: it pools TCP/TLS connections and caches DNS per host, so many
 /// concurrent fetches to the same origin (e.g. a 200+ module graph) reuse connections instead
@@ -705,6 +706,8 @@ pub struct ResponseMeta {
     /// Drives `self.crossOriginIsolated` in page JS. Non-HTTP responses (about:/file:/cache) are
     /// never isolated.
     pub cross_origin_isolated: bool,
+    /// Set only by the native transport after verifying the complete document.
+    pub verified_ipfs: bool,
 }
 
 /// Result of [`fixup_url`]: the normalized URL plus whether we supplied a default `https://` scheme
@@ -717,6 +720,12 @@ pub struct Fixup {
 /// Resolve decentralized addresses before ordinary URL fixup. Never retry a
 /// gateway over cleartext or send unresolved names to DNS.
 pub fn navigation_target(input: &str) -> Result<Fixup, RequestFailure> {
+    if native_ipfs::selected(input.trim()) {
+        return Ok(Fixup {
+            url: native_ipfs::target(input.trim())?,
+            https_defaulted: false,
+        });
+    }
     match gateway::resolve(input.trim()) {
         Ok(Some(gateway)) => Ok(Fixup {
             url: gateway.target,
@@ -1370,6 +1379,10 @@ fn request_streaming_inner(
 ) -> Result<ResponseMeta, RequestFailure> {
     let method_uc = method.to_ascii_uppercase();
 
+    if native_ipfs::selected(url) {
+        return native_ipfs::fetch(&method_uc, url, kind, on_chunk);
+    }
+
     // HSTS: force https for any http URL whose host is pinned (documents AND subresources), so a
     // pinned host is never contacted over plaintext. No-op for non-http(s) URLs.
     let upgraded = hsts_upgrade(url);
@@ -1388,6 +1401,7 @@ fn request_streaming_inner(
             final_url: url.to_string(),
             headers: Vec::new(),
             cross_origin_isolated: false,
+            verified_ipfs: false,
         });
     }
 
@@ -1407,6 +1421,7 @@ fn request_streaming_inner(
             final_url: resp.final_url,
             headers: resp.headers,
             cross_origin_isolated: false,
+            verified_ipfs: false,
         });
     }
 
@@ -1443,6 +1458,7 @@ fn request_streaming_inner(
                 final_url,
                 headers: Vec::new(),
                 cross_origin_isolated: false,
+                verified_ipfs: false,
             });
         }
     }
@@ -1759,6 +1775,7 @@ fn request_streaming_inner(
         final_url,
         headers: resp_headers,
         cross_origin_isolated,
+        verified_ipfs: false,
     })
 }
 

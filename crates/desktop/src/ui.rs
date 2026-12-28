@@ -529,6 +529,8 @@ fn view(state: &Browser, cx: &mut Cx<Browser>) -> El {
         .or_else(|| snapshot.and_then(|s| s.hover_link.as_deref()))
         .unwrap_or(if snapshot.is_some_and(|s| s.loading) {
             "Loading…"
+        } else if snapshot.is_some_and(|s| s.verified_ipfs) {
+            "Document verified against its IPFS content identifier"
         } else {
             gateway_status.as_deref().unwrap_or("Ready")
         });

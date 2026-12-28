@@ -66,6 +66,7 @@ fn gateway_navigation() {
             ])
             .env("GATEWAY_WORKER_TEST", port.to_string())
             .env("BROWSER_STORAGE_DIR", &profile)
+            .env_remove("BROWSER_IPFS_PEER")
             .env("BROWSER_IPFS_GATEWAY", &gateway)
             .env("BROWSER_ENS_GATEWAY", &gateway)
             .env("NET_CACHE_DIR", "")
@@ -140,6 +141,68 @@ fn gateway_navigation() {
     assert!(tab.snapshot.error.is_some());
     assert_eq!(tab.snapshot.url, "ipns://site.example/offline");
     tab.navigate("ipfs://bad/".into(), true);
+    assert!(tab.snapshot.error.is_some());
+    assert!(tab.snapshot.gateway.is_none());
+}
+
+#[test]
+fn native_site_reloads_offline_and_fails_closed_on_corruption() {
+    // Fixture is a UnixFS directory linking the two raw leaves below. Keep
+    // its known CID independent of the browser's encoder and hash checks.
+    const ROOT: &str = "ipfs://bafybeiahx4tp5ntoyazy2brcr6obl7nayaibjz5oyvioduizxp2z4c42zy/";
+    if std::env::var_os("NATIVE_IPFS_WORKER_TEST").is_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "browser-ipfs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let cache = dir.join("ipfs-v1");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(
+            cache.join("07.block"),
+            include_bytes!("../../tests/fixtures/ipfs/directory.dag-pb"),
+        )
+        .unwrap();
+        std::fs::write(cache.join("3d.block"),r#"<!doctype html><title>Field notes</title><h1>Coastal walks</h1><script src="site.js"></script>"#).unwrap();
+        std::fs::write(cache.join("3f.block"), r#"document.title="Verified site";"#).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worker::gateway_tests::native_site_reloads_offline_and_fails_closed_on_corruption",
+                "--nocapture",
+            ])
+            .env("NATIVE_IPFS_WORKER_TEST", &cache)
+            .env("NET_CACHE_DIR", &dir)
+            .env("BROWSER_STORAGE_DIR", dir.join("storage"))
+            .env("BROWSER_IPFS_PEER", "offline")
+            .env("BROWSER_IPFS_GATEWAY", "http://localhost:1")
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success());
+        return;
+    }
+    let mut tab = Tab::new(Default::default(), Arc::new(|| {}), false);
+    tab.engine.set_viewport(640, 400, 1.);
+    tab.navigate(format!("{ROOT}?page=1#notes"), true);
+    assert_eq!(tab.snapshot.url, format!("{ROOT}?page=1#notes"));
+    assert!(tab.snapshot.verified_ipfs);
+    assert!(tab.snapshot.gateway.is_none());
+    assert_eq!(tab.snapshot.title, "Verified site");
+    assert_eq!(
+        tab.engine.console_eval("location.origin"),
+        ROOT.trim_end_matches('/')
+    );
+    tab.handle(Command::Reload);
+    assert_eq!(tab.snapshot.title, "Verified site");
+    let cache = std::path::PathBuf::from(std::env::var_os("NATIVE_IPFS_WORKER_TEST").unwrap());
+    std::fs::write(cache.join("3d.block"), b"<title>Not verified</title>").unwrap();
+    tab.handle(Command::Reload);
+    assert!(!tab.snapshot.verified_ipfs);
     assert!(tab.snapshot.error.is_some());
     assert!(tab.snapshot.gateway.is_none());
 }

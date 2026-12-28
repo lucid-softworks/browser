@@ -155,6 +155,41 @@ status bar names the provider. Cross-origin redirects show the actual destinatio
 This experiment covers top-level navigation.
 Use relative or HTTP(S) URLs for embedded resources.
 
+### Native IPFS and signed IPNS
+
+Set `BROWSER_IPFS_PEER` before launch to select the experimental Rust client for
+`ipfs://` and `ipns://`. Use a TCP multiaddress with a literal IPv4 or IPv6 address
+and the peer's ID. For example, replace `PEER_ID` below with the ID of a local node
+that already has the site’s blocks.
+
+```sh
+BROWSER_IPFS_PEER=/ip4/127.0.0.1/tcp/4001/p2p/PEER_ID cargo run --locked -p browser-desktop
+```
+
+The peer sees your network address and the names and block identifiers you request.
+Browser uses a fresh identity for each connection, opens no listener, serves no
+blocks and follows no peer referrals. There is no automatic gateway fallback.
+Unset `BROWSER_IPFS_PEER` to return to configured gateways. Bare ENS names still
+use their separately configured gateway.
+
+- **Verified IPFS** means Browser checked the document’s blocks against the requested
+  CID. It does not authenticate the author or verify external HTTP(S) resources.
+  Browser supports SHA-256 raw blocks and UnixFS files and directories, including
+  `index.html`. Each resource has a 15-second budget and limits of 64 blocks,
+  2 MiB per block and 16 MiB of assembled content.
+- For `ipns://`, use an Ed25519 libp2p-key CID. The peer must support Kademlia
+  and have a signed record pointing directly to `/ipfs/<CID>`. Browser verifies
+  the name, signature and expiry and rejects older records than those it has
+  retained. One peer can withhold a newer record. Navigation commits the resolved
+  `ipfs://` address so relative resources and reload stay on that snapshot.
+  Re-enter the name for a fresh lookup. DNSLink and chained names require a gateway.
+- Set `BROWSER_IPFS_PEER=offline` to use cached blocks and unexpired signed records
+  without contacting a peer. This affects IPFS and IPNS only. External URLs can
+  still use the network. Browser rechecks cached data on every read. The cache
+  under `NET_CACHE_DIR` has 64 replaceable block slots (128 MiB maximum) and up to
+  256 signed records. Sites can be evicted, including when two blocks share a slot.
+  Set `NET_CACHE_DIR=off` to disable disk caching.
+
 ## Headless inspection
 
 The desktop crate enables Rune's `tooling` feature, including in release builds. Rune can

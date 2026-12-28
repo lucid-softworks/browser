@@ -622,6 +622,9 @@ impl Url {
 
     pub fn origin(&self) -> String {
         match self.scheme.as_str() {
+            "ipfs" if !self.host_null_or_empty() && self.port.is_none() => {
+                format!("ipfs://{}", self.hostname())
+            }
             "ftp" | "http" | "https" | "ws" | "wss" => {
                 // tuple origin: scheme://host[:port]
                 let mut s = String::new();

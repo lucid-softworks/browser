@@ -132,7 +132,10 @@ impl Chrome {
             .on_edit(|s: &mut Browser| &mut s.address)
             .on_input_key(shortcuts)
             .on_submit(|s: &mut Browser, tx| s.navigate(tx));
-        let identity = if let Some(gateway) = snapshot.and_then(|s| s.gateway.as_ref()) {
+        let identity = if snapshot.is_some_and(|s| s.verified_ipfs) {
+            text("Verified IPFS").key("ipfs").font(type_::LABEL).color(self.accent)
+                .help("The document matches its IPFS identifier. External resources may come from other sites.")
+        } else if let Some(gateway) = snapshot.and_then(|s| s.gateway.as_ref()) {
             let detail = format!(
                 "Browser trusts {} to serve this site. Content is not independently verified.",
                 gateway.provider
