@@ -336,11 +336,50 @@ impl Engine {
         self.load_url_inner(url, false, Some(&mut preview), None)
     }
 
+    fn paint_html_prefix(
+        &mut self,
+        bytes: &[u8],
+        url: &str,
+        mime: &str,
+        paint: &mut dyn FnMut(Framebuffer),
+    ) -> Option<(NavigationCss, Vec<css::Stylesheet>)> {
+        let doc = html::parse_bytes(bytes, mime);
+        let base = base_url(&doc, url);
+        let (css, styles) = NavigationCss::preview(&doc, &base)?;
+        self.state = LoadState::Loaded {
+            url: url.to_owned(),
+            doc: Some(doc),
+            styles,
+            console: Vec::new(),
+            images: HashMap::new(),
+            image_sources: None,
+        };
+        self.layout_cache = None;
+        self.bg_bitmaps.clear();
+        self.canvas_bg = None;
+        let dw = (self.vp_w as f32 * self.scale).round().max(1.) as u32;
+        let dh = (self.vp_h as f32 * self.scale).round().max(1.) as u32;
+        self.ensure_layout(dw, dh, 0.);
+        if !self.has_layout_content() {
+            return None;
+        }
+        // Skip mask and SVG resource loading while the response is open.
+        self.mask_bitmaps.clear();
+        if let Some(cache) = self.layout_cache.as_mut() {
+            cache.bitmaps_ready = true;
+        }
+        paint(self.render_owned());
+        let LoadState::Loaded { styles, .. } = &mut self.state else {
+            return None;
+        };
+        Some((css, std::mem::take(styles)))
+    }
+
     fn load_url_inner(
         &mut self,
         url: &str,
         fetch_icon: bool,
-        preview: Option<&mut dyn FnMut(Framebuffer)>,
+        mut preview: Option<&mut dyn FnMut(Framebuffer)>,
         deadline: Option<Instant>,
     ) -> i32 {
         let _host = self.js_context.enter();
@@ -386,11 +425,28 @@ impl Engine {
         // (some sites are http-only), unless HSTS pins the host to https. A real HTTP error status
         // is NOT a fallback trigger. Each attempt streams into a fresh parser.
         let mut target = fixup.url;
+        let mut prefix_styles = None;
         let (parser, result) = loop {
             let mut parser = html::StreamParser::new();
             let mut last_paint: Option<Instant> = None;
-            let result = net::fetch_navigation_until(&target, deadline, &mut |chunk| {
+            let result = net::fetch_navigation_chunks(&target, deadline, &mut |chunk, hint| {
+                // Try once, after enough HTML for a first screen. The full
+                // parse will check the base URL and stylesheet list again.
+                const PREFIX: usize = 32 * 1024;
+                let crossed = parser.bytes().len() < PREFIX;
                 parser.feed(chunk);
+                if crossed && parser.bytes().len() >= PREFIX {
+                    if let (Some(paint), Some((url, mime))) = (preview.as_deref_mut(), hint) {
+                        if mime
+                            .split(';')
+                            .next()
+                            .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/html"))
+                        {
+                            prefix_styles =
+                                self.paint_html_prefix(parser.bytes(), url, mime, paint);
+                        }
+                    }
+                }
                 // Partial frames are pure cost when nobody is listening — only paint when a frame
                 // callback is installed.
                 if !streaming {
@@ -494,7 +550,7 @@ impl Engine {
                 } else {
                     None
                 };
-                let mut navigation_css = NavigationCss::default();
+                let (mut navigation_css, mut early_styles) = prefix_styles.unwrap_or_default();
                 let doc = if scriptable {
                     // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
                     // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
@@ -505,9 +561,8 @@ impl Engine {
                     // the right font (the inline cascade below names the family; the face is loaded
                     // here from the page's stylesheets, including external ones like WPT's ahem.css).
                     let initial_rects = if previewed {
-                        let sources = collect_style_sources(&final_doc, &base);
-                        let (styles, messages) = navigation_css.collect(sources, &base);
-                        console.extend(messages);
+                        navigation_css.refresh(&final_doc, &base, &mut early_styles, &mut console);
+                        let styles = early_styles;
                         self.load_web_fonts(&styles, &base, &final_doc);
                         self.state = LoadState::Loaded {
                             url: meta.final_url.clone(),

@@ -12400,6 +12400,51 @@ mod tests {
     }
 
     #[test]
+    fn desktop_paints_styled_text_before_response_finishes() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (painted, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|l| !l.is_empty())
+                .for_each(drop);
+            let prefix = format!(
+                "<!doctype html><style>body{{margin:0;background:red}}</style><body>First story{}",
+                " ".repeat(33000)
+            );
+            let tail = "<p id=last>Final story</p>";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prefix}", prefix.len()+tail.len()).unwrap();
+            let early = wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            stream.write_all(tail.as_bytes()).unwrap();
+            early
+        });
+        let mut engine = Engine::new();
+        engine.set_viewport(200, 100, 1.);
+        assert_eq!(
+            engine.load_page(&format!("http://{addr}/"), |frame| {
+                assert_eq!(&frame.pixels[0..3], &[255, 0, 0]);
+                assert!(frame
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[0] < 200));
+                let _ = painted.send(());
+            }),
+            0
+        );
+        assert!(server.join().unwrap());
+        assert_eq!(
+            engine.console_eval("document.getElementById('last').textContent"),
+            "Final story"
+        );
+    }
+
+    #[test]
     fn desktop_preview_uses_linked_css_and_refreshes_after_script_changes() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

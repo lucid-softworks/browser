@@ -1088,7 +1088,7 @@ pub fn request_ext(
         headers,
         RequestKind::Resource,
         opts,
-        &mut |chunk| {
+        &mut |chunk, _| {
             buf.extend_from_slice(chunk);
         },
     )
@@ -1134,7 +1134,7 @@ pub fn fetch_streaming(url: &str, on_chunk: &mut dyn FnMut(&[u8])) -> Result<Res
         &[],
         RequestKind::Resource,
         RequestOpts::default(),
-        on_chunk,
+        &mut |chunk, _| on_chunk(chunk),
     )
     .map_err(|err| err.message)
 }
@@ -1152,6 +1152,18 @@ pub fn fetch_navigation_until(
     url: &str,
     deadline: Option<std::time::Instant>,
     on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<ResponseMeta, RequestFailure> {
+    fetch_navigation_chunks(url, deadline, &mut |chunk, _| on_chunk(chunk))
+}
+
+/// Live HTML chunks carry the final response URL and MIME type. Buffered
+/// cache hits and synthetic responses are delivered whole without a hint.
+pub type NavigationSink<'a> = dyn FnMut(&[u8], Option<(&str, &str)>) + 'a;
+
+pub fn fetch_navigation_chunks(
+    url: &str,
+    deadline: Option<std::time::Instant>,
+    on_chunk: &mut NavigationSink<'_>,
 ) -> Result<ResponseMeta, RequestFailure> {
     // GET-only streaming: no request body or custom headers. Records the network log exactly once.
     request_streaming_core(
@@ -1186,7 +1198,7 @@ pub fn fetch_bounded_http(url: &str, limit: usize) -> Option<Vec<u8>> {
         &[],
         RequestKind::Bounded(limit),
         RequestOpts::default(),
-        &mut |chunk| bytes.extend_from_slice(chunk),
+        &mut |chunk, _| bytes.extend_from_slice(chunk),
     )
     .ok()?;
     (bytes.len() <= limit).then_some(bytes)
@@ -1200,7 +1212,7 @@ fn request_streaming_core(
     headers: &[(String, String)],
     kind: RequestKind,
     opts: RequestOpts,
-    on_chunk: &mut dyn FnMut(&[u8]),
+    on_chunk: &mut NavigationSink<'_>,
 ) -> Result<ResponseMeta, RequestFailure> {
     let start = std::time::Instant::now();
     let observer = NetworkObserver::current().0.map(|notify| {
@@ -1229,16 +1241,23 @@ fn request_streaming_core(
     // Count the total bytes streamed (sum of chunk lengths) for the network log.
     let mut total: usize = 0;
     let mut preview = Vec::new();
-    let mut result =
-        request_streaming_inner(method, url, body, headers, kind, opts, &mut |chunk| {
+    let mut result = request_streaming_inner(
+        method,
+        url,
+        body,
+        headers,
+        kind,
+        opts,
+        &mut |chunk, hint| {
             total += chunk.len();
             if observer.is_some() {
                 const LIMIT: usize = 16 * 1024;
                 let take = chunk.len().min(LIMIT - preview.len());
                 preview.extend_from_slice(&chunk[..take]);
             }
-            on_chunk(chunk);
-        });
+            on_chunk(chunk, hint);
+        },
+    );
     // Keep the local error page for a denial with no document to render.
     if matches!(kind, RequestKind::Navigation(_)) && total == 0 {
         if let Ok(meta) = &result {
@@ -1344,7 +1363,7 @@ fn request_streaming_inner(
     headers: &[(String, String)],
     kind: RequestKind,
     opts: RequestOpts,
-    on_chunk: &mut dyn FnMut(&[u8]),
+    on_chunk: &mut NavigationSink<'_>,
 ) -> Result<ResponseMeta, RequestFailure> {
     let method_uc = method.to_ascii_uppercase();
 
@@ -1358,7 +1377,7 @@ fn request_streaming_inner(
     // scriptable `about:blank` (used by new windows / WebDriver sessions before the first navigation).
     if url == "about:blank" || url == "about:" {
         let html = b"<!DOCTYPE html><html><head></head><body></body></html>";
-        on_chunk(html);
+        on_chunk(html, None);
         return Ok(ResponseMeta {
             status: 200,
             status_text: "OK".to_string(),
@@ -1377,7 +1396,7 @@ fn request_streaming_inner(
             category: "file",
             message,
         })?;
-        on_chunk(&resp.body);
+        on_chunk(&resp.body, None);
         return Ok(ResponseMeta {
             status: resp.status,
             status_text: resp.status_text,
@@ -1413,7 +1432,7 @@ fn request_streaming_inner(
                 None => (url.to_string(), content_type_from_url(url), 0),
             };
             // Deliver the cached body in one chunk.
-            on_chunk(&bytes[body_off..]);
+            on_chunk(&bytes[body_off..], None);
             return Ok(ResponseMeta {
                 status: 200,
                 status_text: "OK".to_string(),
@@ -1705,7 +1724,10 @@ fn request_streaming_inner(
         if want_cache {
             cache_buf.extend_from_slice(&buf[..n]);
         }
-        on_chunk(&buf[..n]);
+        on_chunk(
+            &buf[..n],
+            (status == 200).then_some((&final_url, &content_type)),
+        );
     }
 
     // Populate the opt-in disk cache on success (GET only). Persist the post-redirect final URL and
@@ -1770,6 +1792,14 @@ fn parse_cache_header(bytes: &[u8]) -> Option<(String, String, usize)> {
     let content_type = std::str::from_utf8(&after[..nl2]).ok()?.to_string();
     let body_offset = CACHE_MAGIC.len() + nl1 + 1 + nl2 + 1;
     Some((final_url, content_type, body_offset))
+}
+
+/// Read a previously cached subresource without opening a connection.
+pub fn cached_body(url: &str) -> Option<Vec<u8>> {
+    let mut bytes = std::fs::read(cache_path(url)?).ok()?;
+    let (_, _, offset) = parse_cache_header(&bytes)?;
+    bytes.drain(..offset);
+    Some(bytes)
 }
 
 /// Disk-cache file path for `url` (a stable hash of the URL under [`cache_dir`]), or `None` when the
