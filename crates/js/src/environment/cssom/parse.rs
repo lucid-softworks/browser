@@ -5,7 +5,39 @@ pub(super) struct Rule<'a> {
     pub property: Option<css::PropertyRule>,
     pub prelude: &'a str,
     pub body: &'a str,
+    pub scope: Option<Scope>,
 }
+pub(super) struct Scope {
+    pub start: Option<String>,
+    pub end: Option<String>,
+}
+fn scope(s: &str) -> Option<Scope> {
+    let s = css::strip_comments(s);
+    let mut rest = s.trim();
+    let start = if let Some(raw) = rest.strip_prefix('(') {
+        let i = find(raw, ')')?;
+        rest = raw[i + 1..].trim_start();
+        Some(super::selector::Namespaces::scope(&raw[..i], false)?)
+    } else {
+        None
+    };
+    let end = if rest.is_empty() {
+        None
+    } else {
+        let (keyword, group) = rest.split_once(char::is_whitespace)?;
+        if !keyword.eq_ignore_ascii_case("to") {
+            return None;
+        }
+        let raw = group.trim().strip_prefix('(')?;
+        let i = find(raw, ')')?;
+        if !raw[i + 1..].trim().is_empty() {
+            return None;
+        }
+        Some(super::selector::Namespaces::scope(&raw[..i], true)?)
+    };
+    Some(Scope { start, end })
+}
+
 fn boundary(s: &str, body: bool) -> usize {
     let mut quote = None;
     let mut depth = 0usize;
@@ -65,6 +97,7 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
         if prelude.is_empty() {
             continue;
         }
+        let mut parsed_scope = None;
         let kind = if prelude.starts_with('@') {
             let end = prelude[1..]
                 .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
@@ -79,6 +112,12 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
                 continue;
             }
             prelude = prelude[end..].trim();
+            if name == "@scope" {
+                let Some(parsed) = block.then(|| scope(prelude)).flatten() else {
+                    continue;
+                };
+                parsed_scope = Some(parsed);
+            }
             if name == "@position-try" && (!block || !super::selector::dashed_ident(prelude)) {
                 continue;
             }
@@ -133,6 +172,7 @@ pub(super) fn rules(mut s: &str) -> Vec<Rule<'_>> {
             kind,
             prelude,
             body,
+            scope: parsed_scope,
         });
     }
     result

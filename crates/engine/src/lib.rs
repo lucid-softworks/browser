@@ -1483,6 +1483,17 @@ mod tests {
     }
 
     #[test]
+    fn scope_blocks_preserve_limits_and_live_children() {
+        let mut e=load_rendered("<style>@scope (.a)to (> .b) { p { color: red } } @scope {} @scope (div::before) {}</style>","css-scope-block.html",320,200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const rules=document.querySelector('style').sheet.cssRules,r=rules[0];
+            const out=[rules.length,r instanceof CSSScopeRule,r.start,r.end,r.cssRules[0].parentRule===r,r.cssText];
+            r.deleteRule(0);out.push(r.cssText,rules[1].start===null,rules[1].end===null);
+            return out.join('|');
+        })()"#),"2|true|.a|> .b|true|@scope (.a) to (> .b) {\n  p { color: red; }\n}|@scope (.a) to (> .b) {\n}|true|true");
+    }
+
+    #[test]
     fn registered_property_multipliers_validate_before_reserving_a_name() {
         let doc = html::parse(
             r#"<script>
