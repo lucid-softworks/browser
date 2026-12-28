@@ -28,16 +28,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Download and verify TLC
+      - name: Download and verify Everystate
         working-directory: ${{ runner.temp }}
         run: |
           curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o tla2tools.jar
-          echo '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  tla2tools.jar' | sha256sum --check
+            https://github.com/mattzcarey/everystate/releases/download/v0.4.14/everystate-linux-x64.tar.gz -o everystate.tar.gz
+          echo 'ea859928a337615de7eb28498c0788bdbe705238134728af9c25c62d435dcb6e  everystate.tar.gz' | sha256sum --check
+          tar -xzf everystate.tar.gz everystate
       - name: Check all models
         working-directory: docs/tla
         run: |
           for model in *.tla; do
             echo "Checking $model"
-            java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC "$model"
+            "$RUNNER_TEMP/everystate" "$model"
           done

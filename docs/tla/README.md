@@ -5,16 +5,17 @@ pull requests and pushes to main that change a model, configuration or the
 workflow itself. Add each model directly in this directory with matching
 `.tla` and `.cfg` filenames. README-only edits skip the checks.
 
-Run from the repository root with Nix and nixpkgs available. With TLC on
-your PATH, omit `nix shell nixpkgs#tlaplus -c`. The temporary directory
-keeps TLC output and experiments out of the checkout.
+Install [Everystate 0.4.14](https://github.com/mattzcarey/everystate/releases/tag/v0.4.14)
+from the release or with `cargo install --locked everystate --version 0.4.14`.
+Run from the repository root. The temporary directory keeps experiments
+out of the checkout.
 
 ```sh
 work=$(mktemp -d)
 cp docs/tla/*.tla docs/tla/*.cfg "$work/"
 cd "$work"
-nix shell nixpkgs#tlaplus -c tlc NavigationCancellation
-nix shell nixpkgs#tlaplus -c tlc MediaDelivery
+everystate NavigationCancellation.tla
+everystate MediaDelivery.tla
 ```
 
 ## Navigation cancellation
@@ -25,8 +26,8 @@ entered its loop and a navigation command is waiting. Closing the tab sets
 the shutdown flag and queues Close. The model records the document ID at
 shutdown. No later navigation decision should increment it.
 
-TLC 2.19 checked 11 distinct states. In the temporary cfg file, turn off
-one check at a time and rerun TLC to reproduce the two failure paths.
+Everystate checked 11 distinct states. In the temporary cfg file, turn off
+one check at a time and rerun Everystate to reproduce the two failure paths.
 
 - With `CheckFollow = FALSE`, the worker starts a load, the tab closes,
   and the response queues a meta refresh. Following it starts document 2.
@@ -49,7 +50,7 @@ network I/O, or cover a second navigation replacing the first in an open tab.
 overwrite the replacement? Can the final request get stranded when several
 source changes share one wake?
 
-TLC 2.19 explored 55 distinct states. Both properties passed.
+Everystate explored 55 distinct states. Both properties passed.
 
 - **NoStaleFrame** checks that any picture shown belongs to the selected
   source. No scheduling assumption is needed for this safety check.
@@ -61,13 +62,13 @@ TLC 2.19 explored 55 distinct states. Both properties passed.
 
 In the temporary copy, try each change independently.
 
-1. Set `CheckPending = FALSE` in the cfg file and rerun TLC. This removes
+1. Set `CheckPending = FALSE` in the cfg file and rerun Everystate. This removes
    the effect of `if slot.request.is_some() { continue; }` in `run`.
    The worker takes A, the page requests B, the worker publishes A and
    the page polls A. Clearing the ready slot in `sync` alone is insufficient.
 2. Restore `TRUE`. In `Send`, replace `wake' = TRUE` with
-   `wake' = (worker = "idle")` and rerun TLC. Now a busy worker can miss
-   the wake for B. It discards A and sleeps with B pending. TLC reports
+   `wake' = (worker = "idle")` and rerun Everystate. A busy worker can
+   miss the wake for B. It discards A and sleeps with B pending. Everystate reports
    a temporal violation ending in stuttering, meaning the state can stay
    unchanged forever.
 
