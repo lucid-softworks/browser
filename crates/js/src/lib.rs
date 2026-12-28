@@ -629,6 +629,34 @@ mod tests {
     }
 
     #[test]
+    fn structured_clone_copies_data_from_custom_class_instances() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            class LocationData {
+                constructor(path) { this.path = path; }
+                get inherited() { throw new Error("prototype getter invoked"); }
+                describe() { return this.path; }
+            }
+            const locationData = new LocationData("/workspace");
+            const copy = structuredClone({ items: [locationData], active: locationData });
+            let rejected = false;
+            locationData.callback = () => {};
+            try { structuredClone(locationData); }
+            catch (e) { rejected = e.name === "DataCloneError"; }
+            [copy.active.path, copy.active === copy.items[0], copy.active !== locationData,
+             Object.getPrototypeOf(copy.active) === Object.prototype,
+             !("describe" in copy.active), rejected].join("|")
+            "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("/workspace|true|true|true|true|true")
+        );
+    }
+
+    #[test]
     fn clone_preserves_buffer_aliases_and_defers_transfer_until_success() {
         let out = env_eval(
             "https://example.com/",
