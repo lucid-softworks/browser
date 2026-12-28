@@ -1088,6 +1088,10 @@ mod tests {
             "https://example.test/",
             r#"(() => {
             const descriptor = Object.getOwnPropertyDescriptor;
+            for (const key of ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"]) {
+                const method = descriptor(Document.prototype, key)?.value;
+                if (typeof method !== "function" || descriptor(document, key) || document[key] !== method) return key;
+            }
             for (const [proto,keys] of [
                 [Document.prototype, ["createElement", "createElementNS", "append", "prepend", "write", "cookie", "getElementsByTagName"]],
                 [Node.prototype, ["parentElement"]],
@@ -10720,7 +10724,7 @@ mod tests {
                     "ok"
                 }
             };
-            Some(serde_json::json!({"status":200, "ok":true, "url":url, "body":body, "contentType":"text/html"}).to_string())
+            Some(serde_json::json!({"status":200, "ok":true, "url":url, "body":body, "contentType":"text/html"}).to_string().into())
         });
         let source = r#"
             Promise.resolve().then(() => fetch('/catalog'));
