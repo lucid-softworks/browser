@@ -1871,6 +1871,35 @@ mod tests {
     }
 
     #[test]
+    fn nested_announcement_uses_its_childrens_line_heights() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0; font:16px/26px sans-serif }
+                header { display:flex; align-items:center; padding:16px 40px }
+                section { display:flex; width:100%; justify-content:center; gap:8px }
+                div { display:flex; align-items:center }
+                p { font:14px/20px sans-serif; margin:0 }
+            </style>
+            <header><section>
+                <div><p>Introducing a new way to build more ambitious products</p></div>
+                <a><p>Learn more →</p></a>
+            </section></header><nav>Navigation</nav>"#,
+            "announcement-intrinsic-height.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll("header,section,p,a,nav"), e => {
+                let r = e.getBoundingClientRect();
+                return [r.top,r.height].join();
+            }).join("|")"#
+            ),
+            "0,52|16,20|16,20|16,20|16,20|52,26"
+        );
+    }
+
+    #[test]
     fn single_flex_line_aligns_inside_a_constrained_auto_height() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
