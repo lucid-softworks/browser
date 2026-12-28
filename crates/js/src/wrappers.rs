@@ -377,7 +377,7 @@ pub(crate) fn getter(ctx: &Ctx, obj: &Value, key: &str, value: Value) {
         0,
         Rc::new(move |_, _, _| Ok(value.clone())),
     );
-    ctx.define_accessor_value(obj, key, Some(get), None, true);
+    ctx.define_accessor_value(obj, key, Some(get), None, false);
 }
 
 enum ElementName {

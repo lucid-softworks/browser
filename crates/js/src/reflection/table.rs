@@ -646,6 +646,7 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
             Attr("type", "type", Text),
             Attr("noModule", "nomodule", Flag),
             Attr("charset", "charset", Text),
+            Attr("async", "async", Flag),
             Attr("defer", "defer", Flag),
             Attr(
                 "crossOrigin",

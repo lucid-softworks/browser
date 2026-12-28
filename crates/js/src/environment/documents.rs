@@ -392,6 +392,27 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let f = ctx.new_native_fn("getElementsByName", 1, Rc::new(by_name));
     hidden(ctx, &doc, "getElementsByName", f)?;
     let proto = prototype(ctx, "Document")?;
+    // The initial document is bound before its interface exists. Relocate
+    // those early descriptors so prototype inspection and overrides work.
+    for key in [
+        "open",
+        "close",
+        "write",
+        "writeln",
+        "cookie",
+        "getElementsByTagName",
+        "getElementsByTagNameNS",
+        "getElementsByClassName",
+    ] {
+        let args = [doc.clone(), Value::str(key)];
+        let desc = collections::reflect(ctx, "getOwnPropertyDescriptor", &args)?;
+        collections::reflect(
+            ctx,
+            "defineProperty",
+            &[proto.clone(), Value::str(key), desc],
+        )?;
+        collections::reflect(ctx, "deleteProperty", &args)?;
+    }
     let f = ctx.new_native_fn("createRange", 0, Rc::new(range));
     hidden(ctx, &proto, "createRange", f)?;
     for (op, n) in [
