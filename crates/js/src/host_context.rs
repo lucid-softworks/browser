@@ -402,6 +402,10 @@ pub(crate) fn font() -> Option<Arc<fontdue::Font>> {
     with_data(|d| d.font.clone())
 }
 
+pub(crate) fn style_context_current(state: &crate::HostState) -> bool {
+    with_data(|d| d.revision == state.style_context_revision.get())
+}
+
 /// Install session settings on the JS thread before computing styles or geometry. A settings
 /// change invalidates caches even when the DOM itself has not changed.
 pub(crate) fn sync_style_context(state: &crate::HostState) {
@@ -423,6 +427,7 @@ pub(crate) fn sync_style_context(state: &crate::HostState) {
     style::set_document_base_url(Some(&state.page_url.borrow()));
     if state.style_context_revision.replace(revision) != revision {
         *state.computed_cache.borrow_mut() = None;
+        state.previous_class_style.borrow_mut().take();
         state.rects_dom_version.set(u64::MAX);
     }
 }

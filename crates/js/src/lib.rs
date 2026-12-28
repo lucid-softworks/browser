@@ -161,6 +161,7 @@ struct HostState {
     /// inline style on a probe element and immediately reads it back via `getComputedStyle`, so
     /// invalidate-on-mutation is essential for the read to reflect the write.
     dom_version: Cell<u64>,
+    query_index: RefCell<style::QueryIndex>,
     /// Moves with every change that may alter the names `document` exposes: a subtree holding a
     /// named iframe, embed, form, img or object came, went or moved, or one of those got another
     /// `id` or `name`. `__documentNamedInvalidate` scans the document again only when it moved.
@@ -170,6 +171,7 @@ struct HostState {
     /// `dom_version`. Computed entirely in-Session (the JS thread holds the DOM while the engine is
     /// blocked, so we cannot reach the engine's cascade — we run `style::cascade` here ourselves).
     computed_cache: RefCell<Option<style_query::CachedCascade>>,
+    previous_class_style: RefCell<Option<style_query::ClassSnapshot>>,
     /// Individual clipped fragments in paint order, in document CSS pixels.
     hit_regions: RefCell<layout::HitRegions>,
     /// Per-line document CSS rectangles for wrapped inline elements.
@@ -315,8 +317,10 @@ impl HostState {
             mutations: RefCell::new(Vec::new()),
             observers_active: Cell::new(false),
             dom_version: Cell::new(0),
+            query_index: RefCell::default(),
             document_names_version: Cell::new(0),
             computed_cache: RefCell::new(None),
+            previous_class_style: RefCell::default(),
             hit_regions: RefCell::default(),
             inline_fragments: RefCell::default(),
             layout_rects: RefCell::new(HashMap::new()),
@@ -9527,6 +9531,108 @@ mod tests {
         );
         assert_eq!(out[0].error, None, "{:?}", out[0]);
         assert_eq!(out[0].value.as_deref(), Some("2/4"));
+    }
+
+    #[test]
+    fn compact_query_lists_keep_index_and_prototype_semantics() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const main = document.createElement('main');
+            main.innerHTML = '<section><b></b></section>';
+            const first = main.firstElementChild;
+            const empty = main.querySelectorAll('section:has(i)');
+            const one = main.querySelectorAll('section:has(b)');
+            const other = main.querySelectorAll(' section:has(b) ');
+            const length = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length').get;
+            Object.defineProperty(one, 'length', {value: 9});
+            first.remove();
+            let receiver;
+            Object.setPrototypeOf(other, {get length(){receiver=this; return 7}});
+            [empty.item(0) === null, !(0 in empty), one[0] === first, one.item(0) === first,
+             Object.keys(one).join(), length.call(one), one.length, other.length, receiver === other,
+             Object.getOwnPropertyDescriptor(other, '0').value === first,
+             Reflect.set(one, '0', main), Reflect.deleteProperty(one, '0'),
+             Reflect.get(one, '0', {}) === first, main.querySelectorAll('section:has(b)').length].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|true|true|0|1|9|7|true|true|false|false|true|0")
+        );
+    }
+
+    #[test]
+    fn native_style_handle_stays_live_after_property_enumeration() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const el = document.createElement('div');
+            document.body.appendChild(el);
+            el.style.opacity = '0.5';
+            const style = getComputedStyle(el);
+            const count = style.length;
+            el.style.opacity = '0.75';
+            [style !== getComputedStyle(el), count > 0, style.item(0) === style[0],
+             style.opacity, style.getPropertyValue('opacity')].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true|true|true|0.75|0.75"));
+    }
+
+    #[test]
+    fn shared_query_lists_keep_membership_and_independent_properties() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const host = document.createElement('main');
+            host.innerHTML = '<i class="row"></i>'.repeat(12);
+            const first = host.querySelectorAll('.row');
+            const second = host.querySelectorAll('.row');
+            first.extra = 7;
+            const last = host.lastElementChild;
+            last.remove();
+            for (let i = 0; i < 32; i++) {
+                host.querySelectorAll(i % 2 ? 'i' : '*.row');
+            }
+            const fresh = host.querySelectorAll('.row');
+            const original = first[11];
+            Object.setPrototypeOf(first, {get length(){ return this.extra }});
+            [first !== second, first.length, second.length, !second.extra,
+             original === last, second.item(11) === last, !Reflect.deleteProperty(second, "11"), fresh.length,
+             Array.from(second).length, Object.keys(second).length].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|7|12|true|true|true|true|11|12|12")
+        );
+    }
+
+    #[test]
+    fn has_snapshots_are_independent_and_refresh_after_edits() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            const host = document.createElement('main');
+            host.innerHTML = '<div><i class="hit"></i></div><div><i></i></div>';
+            const query = () => host.querySelectorAll('div:has(.hit)');
+            const a = query(), b = query();
+            a.extra = 1;
+            const first = host.firstElementChild, second = host.lastElementChild;
+            second.appendChild(first.firstElementChild);
+            const c = query();
+            second.lastElementChild.className = 'miss';
+            const d = query();
+            [a !== b, !b.extra, a.length, b.item(0) === first, a[0] === first,
+             c.length, Array.from(c)[0] === second, d.length].join('|')
+        "#,
+        );
+        assert_eq!(out.error, None, "{out:?}");
+        assert_eq!(out.value.as_deref(), Some("true|true|1|true|true|1|true|0"));
     }
 
     #[test]

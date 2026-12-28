@@ -1,6 +1,39 @@
 //! The small Lumen embedding boundary used by native browser callbacks.
 use crate::*;
 
+// Native handles are opaque to script. Keep arena indices scoped to the
+// owning realm even if a caller borrows a getter from a different window.
+#[derive(Clone, Copy)]
+pub(crate) struct HandleRealm(u64);
+
+impl HandleRealm {
+    pub(crate) fn current(ctx: &Ctx) -> Self {
+        *ctx.realm_resource_for_host::<Self>(&ctx.global_this())
+            .expect("installed realm")
+    }
+
+    pub(crate) fn target(self, proto: &Value, kind: u8, index: u32) -> Value {
+        lumen::embed::HostHandle::new(proto, kind, self.0 | u64::from(index)).into_value()
+    }
+
+    pub(crate) fn index(self, ctx: &Ctx, target: &Value, kind: u8) -> Option<u32> {
+        let id = ctx.host_handle_id(target, kind)?;
+        (id >> 32 == self.0 >> 32).then_some(id as u32)
+    }
+}
+
+pub(crate) const NODE_LIST_HANDLE: u8 = 0x80;
+pub(crate) const COMPUTED_HANDLE: u8 = 0x81;
+pub(crate) const SNAPSHOT_HANDLE: u8 = 0x82;
+
+pub(crate) fn native_target(ctx: &Ctx, proto: &Value, kind: u8, index: u32) -> Value {
+    HandleRealm::current(ctx).target(proto, kind, index)
+}
+
+pub(crate) fn native_index(ctx: &Ctx, target: &Value, kind: u8) -> Option<u32> {
+    HandleRealm::current(ctx).index(ctx, target, kind)
+}
+
 pub(crate) fn register_host_state(ctx: &mut Ctx, global: &Value, state: Rc<HostState>) {
     // The host's evalScript performs GlobalDeclarationInstantiation, unlike indirect eval,
     // which would lose top-level lexical declarations between successive script elements.
@@ -35,6 +68,10 @@ pub(crate) fn register_host_state(ctx: &mut Ctx, global: &Value, state: Rc<HostS
         .member_get(global, "Boolean")
         .ok()
         .expect("Boolean intrinsic");
+    static NEXT_REALM: AtomicU64 = AtomicU64::new(1);
+    let realm = NEXT_REALM.fetch_add(1, Ordering::Relaxed);
+    assert!(u32::try_from(realm).is_ok());
+    ctx.set_realm_resource_for_host(global, Rc::new(HandleRealm(realm << 32)));
     ctx.set_realm_resource_for_host(global, state);
     for (key, value) in [("browser.eval", eval), ("browser.boolean", boolean)] {
         ctx.set_realm_value_for_host(global, key, value);

@@ -219,6 +219,17 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, interface: Interface) {
                         return Err(ctx.make_error("TypeError", "Illegal invocation"));
                     }
                     let arg = args.first().unwrap_or(&Value::Undefined);
+                    if matches!(name, "id" | "className") {
+                        let field = if name == "id" { "id" } else { "class" };
+                        let text = ctx.coerce_string(arg)?;
+                        style_query::set_dom_attribute(
+                            &host_state(ctx),
+                            id,
+                            field.into(),
+                            primitives::decode_lumen_string(&text),
+                        );
+                        return Ok(Value::Undefined);
+                    }
                     let empty = match name {
                         "innerHTML" | "nodeValue" => matches!(arg, Value::Null | Value::Undefined),
                         "data" | "innerText" | "outerText" => matches!(arg, Value::Null),
@@ -230,17 +241,6 @@ pub(super) fn install(ctx: &Ctx, proto: &Value, interface: Interface) {
                         Value::from_string(ctx.coerce_string(arg)?.to_string())
                     };
                     match name {
-                        "id" | "className" => {
-                            call(
-                                ctx,
-                                "__setAttr",
-                                &[
-                                    n,
-                                    Value::str(if name == "id" { "id" } else { "class" }),
-                                    value,
-                                ],
-                            )?;
-                        }
                         "innerHTML" => {
                             call(ctx, "__setInnerHTML", &[n.clone(), value])?;
                             let hook = host_get(ctx, "__scriptMarkInert");

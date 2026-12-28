@@ -141,7 +141,7 @@ pub(crate) fn get(ctx: &mut Ctx, doc: &Value, id: NodeId) -> Js {
     ctx.member_set(&bag, "resolver", resolver)?;
     ctx.member_set(&bag, "html", Bool(true))?;
     ctx.member_set(&bag, "allRoot", Num(id.0 as f64))?;
-    let list = wrap_proxy(ctx, target, bag)?;
+    let list = wrap_proxy(ctx, target, bag, "collections.handler")?;
     if !ctx.mark_html_dda_for_host(&list) {
         return Err(ctx.make_error("TypeError", "Expected callable HTMLAllCollection"));
     }

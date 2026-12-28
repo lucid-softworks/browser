@@ -1655,6 +1655,51 @@ pub fn query_descendants(
     selectors: &str,
     target: Option<dom::NodeId>,
 ) -> Option<Vec<dom::NodeId>> {
+    query_snapshot(doc, root, selectors, target).map(|snapshot| snapshot.nodes)
+}
+
+/// Only tree-dependent results can be reused across calls at one DOM version.
+pub struct QuerySnapshot {
+    pub nodes: Vec<dom::NodeId>,
+    pub tree_only: bool,
+}
+
+fn tree_only(sel: &ComplexSelector) -> bool {
+    sel.parts.iter().all(|(_, c)| {
+        c.pseudos.iter().all(|p| match p {
+            Pseudo::Has(args) | Pseudo::Not(args) | Pseudo::Is(args) | Pseudo::Where(args) => {
+                args.iter().all(tree_only)
+            }
+            Pseudo::Root
+            | Pseudo::Empty
+            | Pseudo::FirstChild
+            | Pseudo::LastChild
+            | Pseudo::OnlyChild
+            | Pseudo::FirstOfType
+            | Pseudo::LastOfType
+            | Pseudo::OnlyOfType
+            | Pseudo::NthChild(_)
+            | Pseudo::NthLastChild(_)
+            | Pseudo::NthOfType(_)
+            | Pseudo::NthLastOfType(_) => true,
+            _ => false,
+        })
+    })
+}
+
+mod query_index;
+pub use query_index::QueryIndex;
+
+pub fn query_snapshot(
+    doc: &dom::Document,
+    root: dom::NodeId,
+    selectors: &str,
+    target: Option<dom::NodeId>,
+) -> Option<QuerySnapshot> {
+    Some(scan_groups(doc, root, &query_groups(selectors, target)?))
+}
+
+fn query_groups(selectors: &str, target: Option<dom::NodeId>) -> Option<Vec<ComplexSelector>> {
     let mut groups = Vec::new();
     for group in split_selector_list(selectors) {
         let mut selector = parse_complex(&group)?;
@@ -1665,15 +1710,35 @@ pub fn query_descendants(
             groups.push(selector);
         }
     }
+    Some(groups)
+}
+
+fn scan_groups(
+    doc: &dom::Document,
+    root: dom::NodeId,
+    groups: &[ComplexSelector],
+) -> QuerySnapshot {
+    let cache = HasCache {
+        // A single compound is visited once per candidate. Only selectors
+        // with a left-hand side can retest an anchor for different subjects.
+        single_compounds: groups.iter().all(|g| g.parts.len() == 1),
+        ..HasCache::default()
+    };
     let mut result = Vec::new();
     let mut work: Vec<_> = doc.get(root).children.iter().rev().copied().collect();
     while let Some(id) = work.pop() {
-        if groups.iter().any(|g| complex_matches(doc, id, g)) {
+        if groups
+            .iter()
+            .any(|g| match_selector(doc, id, g, Some(&cache)))
+        {
             result.push(id);
         }
         work.extend(doc.get(id).children.iter().rev().copied());
     }
-    Some(result)
+    QuerySnapshot {
+        nodes: result,
+        tree_only: groups.iter().all(tree_only),
+    }
 }
 
 /// Match Element.matches() against the receiver, even outside the document tree.
@@ -1755,11 +1820,76 @@ fn relative_matches(
 /// addresses identify expressions without retaining results across DOM edits.
 #[derive(Default)]
 pub(crate) struct HasCache {
+    single_compounds: bool,
     last: std::cell::RefCell<std::collections::HashMap<*const Pseudo, (dom::NodeId, bool)>>,
+    siblings: std::cell::RefCell<std::collections::HashMap<*const ComplexSelector, SiblingMatches>>,
+}
+
+struct SiblingMatches {
+    parent: dom::NodeId,
+    position: usize,
+    // For ~, the next match or children.len() if the suffix has no match.
+    next_match: usize,
 }
 
 impl HasCache {
+    // In document order, each sibling list needs only two forward cursors:
+    // the current anchor and the first matching element after that anchor.
+    fn relative(&self, doc: &dom::Document, id: dom::NodeId, sel: &ComplexSelector) -> bool {
+        let [(_, next), (comb @ (Combinator::NextSibling | Combinator::SubsequentSibling), _)] =
+            sel.parts.as_slice()
+        else {
+            return relative_matches(doc, id, &sel.parts);
+        };
+        let Some(parent) = parent_of(doc, id) else {
+            return false;
+        };
+        let children = &doc.get(parent).children;
+        if children.len() < 16 {
+            return relative_matches(doc, id, &sel.parts);
+        }
+        let mut cache = self.siblings.borrow_mut();
+        let initial = || SiblingMatches {
+            parent,
+            position: 0,
+            next_match: 0,
+        };
+        let cursor = cache.entry(std::ptr::from_ref(sel)).or_insert_with(initial);
+        if cursor.parent != parent {
+            *cursor = initial();
+        }
+        if let Some(offset) = children[cursor.position..].iter().position(|&n| n == id) {
+            cursor.position += offset;
+        } else {
+            // Backtracking may revisit an earlier anchor. Discard the suffix
+            // result because an intervening match could have been skipped.
+            let Some(pos) = children[..cursor.position].iter().position(|&n| n == id) else {
+                return false;
+            };
+            cursor.position = pos;
+            cursor.next_match = 0;
+        }
+        let start = cursor.position + 1;
+        if *comb == Combinator::NextSibling {
+            return children[start..]
+                .iter()
+                .copied()
+                .find(|&n| el_of(doc, n).is_some())
+                .is_some_and(|n| compound_matches(doc, n, next, None));
+        }
+        if cursor.next_match < start {
+            cursor.next_match = children[start..]
+                .iter()
+                .position(|&n| compound_matches(doc, n, next, None))
+                .map_or(children.len(), |offset| start + offset);
+        }
+        cursor.next_match < children.len()
+    }
+
     fn matches(&self, pseudo: &Pseudo, id: dom::NodeId, evaluate: impl FnOnce() -> bool) -> bool {
+        if self.single_compounds {
+            return evaluate();
+        }
         let key = std::ptr::from_ref(pseudo);
         if let Some(&(anchor, result)) = self.last.borrow().get(&key) {
             if anchor == id {
@@ -2115,13 +2245,10 @@ fn pseudo_matches(
                 l == *want || l.starts_with(&format!("{want}-"))
             })
             .unwrap_or(false),
-        Pseudo::Has(list) => {
-            let evaluate = || list.iter().any(|s| relative_matches(doc, id, &s.parts));
-            match cache {
-                Some(cache) => cache.matches(p, id, evaluate),
-                None => evaluate(),
-            }
-        }
+        Pseudo::Has(list) => match cache {
+            Some(cache) => cache.matches(p, id, || list.iter().any(|s| cache.relative(doc, id, s))),
+            None => list.iter().any(|s| relative_matches(doc, id, &s.parts)),
+        },
         Pseudo::Not(list) => !list.iter().any(|s| match_selector(doc, id, s, cache)),
         Pseudo::Is(list) | Pseudo::Where(list) => {
             list.iter().any(|s| match_selector(doc, id, s, cache))

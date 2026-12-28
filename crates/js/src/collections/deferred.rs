@@ -49,7 +49,7 @@ pub(super) fn element(ctx: &mut Ctx, id: dom::NodeId) -> Js {
         root(ctx, "collections.proxy"),
         &[obj.clone(), root(ctx, "collections.deferred")],
     )?;
-    remember(ctx, &obj, &shape)?;
+    remember(ctx, "collections.deferredMap", &obj, &shape)?;
     state
         .node_wrappers
         .borrow_mut()
@@ -58,7 +58,7 @@ pub(super) fn element(ctx: &mut Ctx, id: dom::NodeId) -> Js {
 }
 fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
     let target = &args[0];
-    let shape = record(ctx, target)?;
+    let shape = record(ctx, "collections.deferredMap", target)?;
     if !matches!(shape, Null) {
         let proto = ctx.member_get(&shape, "prototype")?;
         if op == "getPrototypeOf" {
@@ -82,7 +82,7 @@ fn trap(ctx: &mut Ctx, op: &str, args: &[Value]) -> Js {
             }
         }
         // Publish the initialized state before any reentrant property accesses.
-        remember(ctx, target, &Null)?;
+        remember(ctx, "collections.deferredMap", target, &Null)?;
         let number = ctx.member_get(target, "__node")?;
         let Some(id) = wrappers::node_id(ctx, &number) else {
             return Err(ctx.make_error("TypeError", "Invalid collection entry"));
