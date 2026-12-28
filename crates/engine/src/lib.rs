@@ -6096,6 +6096,34 @@ mod tests {
     }
 
     #[test]
+    fn tag_name_queries_adjust_parser_svg_names_but_preserve_explicit_names() {
+        let doc = html::parse(
+            r#"<div><svg><LINEARGRADIENT/><lineargradient/><foreignObject><DIV></DIV></foreignObject></svg></div>
+        <script>
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.querySelector("svg");
+        const names = document.getElementsByTagName("linearGradient");
+        console.log(names.length, svg.getElementsByTagName("lineargradient").length,
+                    document.getElementsByTagNameNS(ns, "linearGradient").length);
+        console.log(names[0].localName, names[1].tagName, names[0].nodeName);
+        console.log(document.getElementsByTagName("DiV").length, svg.getElementsByTagName("foreignObject").length);
+        svg.appendChild(document.createElementNS(ns, "lineargradient"));
+        console.log(names.length, document.getElementsByTagNameNS(ns, "lineargradient").length);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "2 0 2",
+                "linearGradient linearGradient linearGradient",
+                "2 1",
+                "2 1"
+            ]
+        );
+    }
+
+    #[test]
     fn mathml_scriptlevel_computes_from_parent_depth() {
         let doc = html::parse(
             r#"<math><mrow><mi>x</mi></mrow></math>
