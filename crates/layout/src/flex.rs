@@ -308,7 +308,10 @@ pub(crate) fn layout_flex_with_height(
         // Base main size (content-box): flex-basis (px, then percentage of the container main size),
         // else explicit main size, else intrinsic.
         let basis = ccs.flex_basis.or_else(|| {
-            if main_avail.is_finite() && style::math::has_exponential(&ccs.flex_basis_css) {
+            if main_avail.is_finite()
+                && (style::math::has_exponential(&ccs.flex_basis_css)
+                    || style::math::has_inverse_trig(&ccs.flex_basis_css))
+            {
                 style::math::Metrics::current(ccs.font_size)
                     .length(&ccs.flex_basis_css, Some(main_avail))
                     .map(|v| v.max(0.))

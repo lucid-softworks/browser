@@ -744,6 +744,25 @@ mod tests {
     }
 
     #[test]
+    fn inverse_trig_requires_compatible_inputs_and_returns_angles() {
+        let mut e = load_rendered("<div></div><div></div>", "inverse.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelectorAll('div')[1], out=[];
+            for(const angle of ['acos(0)', 'asin(-1)', 'atan(1)', 'atan2(1em, -1em)', 'atan2(sibling-index(), 2)']){
+                el.style.rotate=angle;
+                out.push(getComputedStyle(el).rotate);
+            }
+            el.style.flexBasis='calc(1px * tan(atan2(50%, 1px)))';
+            out.push(getComputedStyle(el).flexBasis);
+            for(const angle of ['asin(1deg)','acos()','atan(1,2)','atan2(1px,1s)']){
+                el.style.transform='rotate('+angle+')';
+                out.push(el.style.transform);
+            }
+            return out.join('|')
+        })()"#),"90deg|-90deg|45deg|135deg|45deg|calc(1px * tan(atan2(50%, 1px)))||||");
+    }
+
+    #[test]
     fn constant_trig_serializes_before_computed_value_resolution() {
         let mut e = load_rendered("<div style='scale:cos(0)'></div>", "trig.html", 320, 200);
         assert_eq!(e.console_eval(r#"const el=document.querySelector('div');

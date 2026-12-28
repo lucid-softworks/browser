@@ -2735,7 +2735,7 @@ pub(crate) fn apply_declaration(
                 if let Some(pct) = style.flex_basis_pct {
                     style.flex_basis_css = format!("{}%", num(pct * 100.0));
                 }
-            } else if math::has_exponential(&v) {
+            } else if math::has_exponential(&v) || math::has_inverse_trig(&v) {
                 let metrics = math::Metrics::current(style.font_size);
                 if let Some(length) = metrics.length(&v, None) {
                     let length = length.max(0.);

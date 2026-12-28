@@ -1657,7 +1657,7 @@ pub(crate) fn compute_element_style<'a>(
             return value;
         }
         let lower = value.to_ascii_lowercase();
-        if !math::has_exponential(&lower)
+        if !(math::has_exponential(&lower) || math::has_inverse_trig(&lower))
             || !lower.contains("sibling-index()")
             || lower.contains("url(")
         {

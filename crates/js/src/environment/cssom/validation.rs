@@ -160,7 +160,18 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if !svg.is_empty() {
         return svg.contains(&v);
     }
-    if v.contains("min(") || v.contains("max(") {
+    // At parse time sibling-index() has a known integer type. Its actual
+    // value is resolved against the element during cascade.
+    let typed;
+    let v = if (name == "scale" || calc::has_exponential(v) || calc::has_inverse_trig(v))
+        && v.contains("sibling-index()")
+    {
+        typed = v.replace("sibling-index()", "1");
+        typed.as_str()
+    } else {
+        v
+    };
+    if v.contains("min(") || v.contains("max(") || calc::has_inverse_trig(v) {
         let metrics = calc::Metrics::default();
         let angle = |s: &str| metrics.dimension("rotate", s, None).is_some();
         match name {
@@ -213,15 +224,6 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
         return number(v.strip_suffix('%').unwrap_or(v)).is_some()
             || v.starts_with("calc(") && calc::number(v).is_some();
     }
-    // At parse time sibling-index() has a known integer type. Its actual
-    // value is resolved against the element during cascade.
-    let typed;
-    let v = if (name == "scale" || calc::has_exponential(v)) && v.contains("sibling-index()") {
-        typed = v.replace("sibling-index()", "1");
-        typed.as_str()
-    } else {
-        v
-    };
     if name == "scale" {
         return calc::scale(v, None).is_some();
     }
