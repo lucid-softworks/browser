@@ -3654,6 +3654,73 @@ mod tests {
     }
 
     #[test]
+    fn dismissing_an_announcement_through_its_svg_moves_the_header() {
+        let mut e = load_rendered(
+            r#"
+            <style>
+                body {margin:0}
+                aside {height:52px}
+                button {position:absolute;right:15px;top:9px;width:34px;height:34px;padding:0}
+                header {padding-top:20px}
+            </style>
+            <aside><a href="/express">Railway Express</a>
+              <button title="Dismiss"><svg width="16" height="16"><path d="M0 0L16 16 M0 16L16 0" stroke="black"/></svg></button>
+            </aside>
+            <header><nav>Product</nav></header>
+            <script type=module>
+              const dismiss=document.querySelector('button');
+              dismiss.addEventListener('click', () => dismiss.closest('aside').remove());
+            </script>
+        "#,
+            "dismiss-landing-announcement.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval("document.querySelector('nav').getBoundingClientRect().y"),
+            "72"
+        );
+        assert_announcement_dismissed(&mut e);
+    }
+
+    #[test]
+    #[ignore = "requires fresh BROWSER_STORAGE_DIR and live Railway with its Express announcement"]
+    fn railway_dismissing_the_announcement_moves_navigation_up() {
+        let mut e = Engine::new();
+        e.set_viewport(1280, 800, 1.);
+        assert_eq!(e.load_url("https://railway.com/"), 0);
+        e.render();
+        for _ in 0..4 {
+            e.tick();
+        }
+        assert_announcement_dismissed(&mut e);
+    }
+
+    fn assert_announcement_dismissed(e: &mut Engine) {
+        assert!(e.visible_text().contains("Railway Express"));
+        let point = e.console_eval(
+            r#"(() => {
+            const r=document.querySelector('button[title="Dismiss"]').getBoundingClientRect();
+            return [r.left+r.width/2,r.top+r.height/2].join(",");
+        })()"#,
+        );
+        let (x, y) = point.split_once(',').expect("announcement close button");
+        let (x, y) = (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap());
+        assert!(x > 1200. && y < 52., "{point}");
+        e.dispatch_click(x, y);
+        for _ in 0..4 {
+            e.tick();
+        }
+        e.render();
+        assert!(!e.script_execution_stopped());
+        assert!(!e.visible_text().contains("Railway Express"));
+        assert_eq!(
+            e.console_eval("document.querySelector('nav').getBoundingClientRect().y"),
+            "20"
+        );
+    }
+
+    #[test]
     fn script_focus_reveals_controls_and_routes_keyboard_input() {
         let mut e = load_rendered(
             r#"<body>
