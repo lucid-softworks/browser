@@ -4831,6 +4831,47 @@ mod tests {
     }
 
     #[test]
+    fn banner_clears_navigation_and_its_table_cards_stay_centered() {
+        let e = load_rendered(
+            r#"<style>
+              body { width:1190px; margin:0 auto }
+              header { height:90px }
+              nav a { display:block; height:34px; background:lime }
+              main { width:960px; margin:0 auto }
+              section { position:relative; height:360px }
+              article { position:absolute; left:0; width:calc(100% - 40px);
+                        padding:20px; height:320px; background:red; z-index:1 }
+              ul { display:table; table-layout:fixed; position:relative; z-index:2;
+                   margin:-70px 19px -30px; padding:0 }
+              li { display:table-cell; width:1%; border:1px solid }
+              li a { display:block; padding:19px 15px 20px 60px; overflow:hidden }
+            </style><header></header><nav><a href="https://example.org/about/">About</a></nav>
+            <main><section><article id="banner"></article></section>
+            <ul><li id="first"><a>Download the latest release</a>
+            <li><a>Explore the available features</a>
+            <li><a>Visit the community gallery</a>
+            <li id="last"><a>Learn from tutorials and videos</a></ul></main>"#,
+            "browser_navigation_and_banner_cards.html",
+            1280,
+            800,
+        );
+        let rect = |id| e.node_device_rect(e.node_by_attr_id(id).unwrap()).unwrap();
+        let banner = rect("banner");
+        assert_eq!((banner.y, banner.width), (124., 960.));
+        assert_eq!(
+            e.link_at(480., 110.).as_deref(),
+            Some("https://example.org/about/")
+        );
+        assert_eq!(px_at(&e, 480, 110), (0, 255, 0));
+        assert_eq!(px_at(&e, 480, 125), (255, 0, 0));
+        let (first, last) = (rect("first"), rect("last"));
+        assert_eq!(first.y, last.y);
+        assert!(first.x >= banner.x + 19.);
+        assert!(last.x + last.width <= banner.x + banner.width - 19.);
+        assert!((first.x + last.x + last.width - 1280.).abs() < 1.);
+    }
+
+    #[test]
     fn centered_table_resets_inherited_alignment_to_start() {
         let mut e = load_rendered(
             r#"<!doctype html><style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0}</style>
