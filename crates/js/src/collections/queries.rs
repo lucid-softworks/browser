@@ -110,12 +110,6 @@ fn live(ctx: &mut Ctx, id: NodeId, op: &'static str, args: &[Value]) -> Js {
     make(ctx, "HTMLCollection", true, &[resolver])
 }
 pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()> {
-    let document_id = if kind == 9 {
-        let raw = ctx.member_get(target, "__node")?;
-        wrappers::node_id(ctx, &raw).unwrap_or(NodeId(0))
-    } else {
-        NodeId(0)
-    };
     for (op, n) in [
         ("querySelector", 1),
         ("querySelectorAll", 1),
@@ -130,22 +124,20 @@ pub(crate) fn install_methods(ctx: &mut Ctx, target: &Value, kind: i32) -> Js<()
             op,
             n,
             Rc::new(move |ctx, obj, args| {
-                let mut id = document_id;
-                if kind != 9 {
-                    let number = ctx.member_get(&obj, "__node")?;
-                    id = wrappers::node_id(ctx, &number)
-                        .filter(|id| {
-                            primitives::node_type(&host_state(ctx).doc.borrow().get(*id).data)
-                                == kind
-                        })
-                        .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
-                    if !op.starts_with("query") && args.is_empty() {
-                        return Err(ctx.make_error("TypeError", "Missing required argument"));
-                    }
-                    if kind == 11 {
-                        let source = ctx.member_get(&obj, "__templateSource")?;
-                        id = wrappers::node_id(ctx, &source).unwrap_or(id);
-                    }
+                // A method borrowed from another document (including a
+                // template's inert owner) operates on the receiver's tree.
+                let number = ctx.member_get(&obj, "__node")?;
+                let mut id = wrappers::node_id(ctx, &number)
+                    .filter(|id| {
+                        primitives::node_type(&host_state(ctx).doc.borrow().get(*id).data) == kind
+                    })
+                    .ok_or_else(|| ctx.make_error("TypeError", "Illegal invocation"))?;
+                if !op.starts_with("query") && args.is_empty() {
+                    return Err(ctx.make_error("TypeError", "Missing required argument"));
+                }
+                if kind == 11 {
+                    let source = ctx.member_get(&obj, "__templateSource")?;
+                    id = wrappers::node_id(ctx, &source).unwrap_or(id);
                 }
                 if op.starts_with("query") {
                     let arg = args
@@ -349,7 +341,6 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let doc = ctx.member_get(&g, "document")?;
     ctx.set_realm_value_for_host(&g, "collections.document", doc.clone());
-    install_methods(ctx, &doc, 9)?;
     let get = ctx.new_native_fn(
         "getElementById",
         1,

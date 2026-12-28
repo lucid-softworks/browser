@@ -260,8 +260,14 @@ pub(super) fn install(ctx: &mut Ctx, proto: &Value, interfaces: &wrappers::Inter
         let f = ctx.new_native_fn(
             op,
             n,
-            Rc::new(move |ctx, el, args| method(ctx, el, op, args)),
+            Rc::new(move |ctx, el, args| {
+                if let Some(native) = receiver_method(ctx, &el, op)? {
+                    return ctx.invoke(native, el, args);
+                }
+                method(ctx, el, op, args)
+            }),
         );
+        ctx.set_realm_value_for_host(&ctx.global_this(), op, f.clone());
         interfaces.builtin(ctx, proto, op, f)?;
     }
     map::install(ctx, proto)

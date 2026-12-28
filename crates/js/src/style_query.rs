@@ -825,65 +825,75 @@ pub(crate) fn prim_computed_style_prop(scope: &mut Ctx, args: NativeArgs, rv: &m
                     }
                 })
             } else if let Some(is_width) = size_is_width {
-                crate::forced_layout::ensure_layout_fresh(&state);
-                with_computed_style(&state, n, |cs| {
-                    let cs = match cs {
-                        Some(c) => c,
-                        None => return String::new(),
+                // Most feature-detection probes read explicit sizes. These and
+                // fixed margins can use an ancestor cascade without laying out
+                // the whole document. Release the style borrow before reflow.
+                let (computed, edges) = with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else {
+                        return (String::new(), None);
                     };
                     let computed = cs.get_property(&name);
-                    // A specified length is already the used value (and stays fresh between layouts);
-                    // only resolve `auto`/percentage via the laid-out box. width/height don't apply to
-                    // non-replaced inline boxes or display:none, where the computed value is reported.
                     if (computed != "auto" && !computed.ends_with('%'))
                         || cs.display_none
-                        || matches!(cs.display, style::Display::Inline)
+                        || cs.display == style::Display::Inline
                     {
-                        return computed;
+                        return (computed, None);
                     }
-                    match state.layout_rects.borrow().get(&n.0) {
-                        Some(&(_, _, w, h)) => {
-                            let (b0, b1, p0, p1) = if is_width {
-                                (
-                                    cs.border.left,
-                                    cs.border.right,
-                                    cs.padding.left,
-                                    cs.padding.right,
-                                )
-                            } else {
-                                (
-                                    cs.border.top,
-                                    cs.border.bottom,
-                                    cs.padding.top,
-                                    cs.padding.bottom,
-                                )
-                            };
+                    let edges = if is_width {
+                        (
+                            cs.border.left,
+                            cs.border.right,
+                            cs.padding.left,
+                            cs.padding.right,
+                        )
+                    } else {
+                        (
+                            cs.border.top,
+                            cs.border.bottom,
+                            cs.padding.top,
+                            cs.padding.bottom,
+                        )
+                    };
+                    (computed, Some(edges))
+                });
+                if let Some((b0, b1, p0, p1)) = edges {
+                    crate::forced_layout::ensure_layout_fresh(&state);
+                    state
+                        .layout_rects
+                        .borrow()
+                        .get(&n.0)
+                        .map(|&(_, _, w, h)| {
                             let border_box = if is_width { w } else { h };
-                            style::serialize_px((border_box - b0 - b1 - p0 - p1).max(0.0))
-                        }
-                        None => computed,
-                    }
-                })
+                            style::serialize_px((border_box - b0 - b1 - p0 - p1).max(0.))
+                        })
+                        .unwrap_or(computed)
+                } else {
+                    computed
+                }
             } else if let Some(idx) = margin_idx {
-                // Refresh used geometry before borrowing the computed style cache.
-                crate::forced_layout::ensure_layout_fresh(&state);
-                with_computed_style(&state, n, |cs| match cs {
-                    Some(cs)
-                        if cs.margin_auto[idx]
+                let (computed, needs_layout) = with_computed_style(&state, n, |cs| {
+                    let Some(cs) = cs else {
+                        return (String::new(), false);
+                    };
+                    (
+                        cs.get_property(&name),
+                        cs.margin_auto[idx]
                             || cs.margin_pct[idx].is_some()
                             || cs.margin_ch[idx] != 0.
-                            || cs.margin_math.is_some() =>
-                    {
-                        state
-                            .used_margins
-                            .borrow()
-                            .get(&n.0)
-                            .map(|&(t, r, b, l)| style::serialize_px([t, r, b, l][idx]))
-                            .unwrap_or_else(|| cs.get_property(&name))
-                    }
-                    Some(cs) => cs.get_property(&name),
-                    None => String::new(),
-                })
+                            || cs.margin_math.is_some(),
+                    )
+                });
+                if needs_layout {
+                    crate::forced_layout::ensure_layout_fresh(&state);
+                    state
+                        .used_margins
+                        .borrow()
+                        .get(&n.0)
+                        .map(|&(t, r, b, l)| style::serialize_px([t, r, b, l][idx]))
+                        .unwrap_or(computed)
+                } else {
+                    computed
+                }
             } else {
                 match inset_side {
                     Some(side) => {
@@ -1009,9 +1019,44 @@ fn preserve_class_layout(state: &HostState, n: dom::NodeId, value: &str) {
     }
 }
 
+// Metadata updates are still observable DOM mutations. If CSS cannot see
+// this attribute, keep the same branch styles and any already-valid layout.
+fn preserve_data_layout(state: &HostState, n: dom::NodeId, name: &str) {
+    if !name.starts_with("data-")
+        || matches!(name, "data-base-url" | "data-frame-host")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return;
+    }
+    let version = state.dom_version.get();
+    let mut cache = state.computed_cache.borrow_mut();
+    let Some(current) = cache.as_mut().filter(|c| c.version == version) else {
+        return;
+    };
+    let doc = state.doc.borrow();
+    let dom::NodeData::Element(e) = &doc.get(n).data else {
+        return;
+    };
+    if e.attrs
+        .get("style")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("attr("))
+        || state.linked_css.borrow().references_data(name)
+    {
+        return;
+    }
+    current.version = version.wrapping_add(1);
+    if state.rects_dom_version.get() == version {
+        state.rects_dom_version.set(current.version);
+    }
+}
+
 pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String, value: String) {
     if name == "class" {
         preserve_class_layout(state, n, &value);
+    } else {
+        preserve_data_layout(state, n, &name);
     }
     state.bump_dom_version();
     update_image_request(state, n, &name);
@@ -1069,6 +1114,7 @@ pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: Stri
     if name == "popover" {
         std::sync::Arc::make_mut(&mut state.doc.borrow_mut().open_popovers).shift_remove(&n);
     }
+    preserve_data_layout(state, n, &name);
     state.bump_dom_version(); // invalidate getComputedStyle cache
     update_image_request(state, n, &name);
     let old = if state.observers_active.get() {
@@ -1218,6 +1264,32 @@ mod cascade_tests {
     }
 
     #[test]
+    fn metadata_writes_preserve_cached_styles_only_for_unreferenced_attributes() {
+        let doc = html::parse(
+            r#"<style>article[data-active] span{text-transform:uppercase} article::after{content:attr(data-caption)}</style><article><span>news</span></article>"#,
+        );
+        let article = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data,dom::NodeData::Element(e) if e.tag=="article"))
+            .unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        assert_eq!(rendered_text(&state, article).as_deref(), Some("news"));
+        state.rects_dom_version.set(state.dom_version.get());
+        let fresh =
+            || state.computed_cache.borrow().as_ref().unwrap().version == state.dom_version.get();
+        set_dom_attribute(&state, article, "data-card_index".into(), "3".into());
+        assert!(fresh());
+        assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
+        remove_dom_attribute(&state, article, "data-card_index".into());
+        assert!(fresh());
+        set_dom_attribute(&state, article, "data-active".into(), "".into());
+        assert!(!fresh());
+        assert_eq!(rendered_text(&state, article).as_deref(), Some("NEWS"));
+        set_dom_attribute(&state, article, "data-caption".into(), "new".into());
+        assert!(!fresh());
+    }
+
+    #[test]
     fn rendered_text_caches_small_branches_and_promotes_long_scans() {
         let doc = html::parse(&format!(
             "<style>article {{ text-transform: uppercase }} span {{ display:none }}</style>
@@ -1241,6 +1313,38 @@ mod cascade_tests {
         set_dom_attribute(&state, a, "style".into(), "text-transform:none".into());
         assert_eq!(read(a), "a");
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+    }
+
+    #[test]
+    fn explicit_size_and_margin_reads_do_not_flush_layout() {
+        let mut engine = lumen::Engine::new();
+        let ctx = engine.ctx();
+        let doc=html::parse(&format!("<main style='width:300px'><div style='width:90px;height:20px;margin-left:4px'></div>{}</main>","<span></span>".repeat(1100)));
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        install_host_state(ctx, state.clone());
+        install_browser_environment(ctx, "https://example.test/").unwrap();
+        let out = eval_source(
+            ctx,
+            r#"
+            const box=document.querySelector('div'), cs=getComputedStyle(box);
+            [cs.width,cs.height,cs.marginLeft].join('|')
+        "#,
+            "<test>",
+        );
+        assert_eq!(out.value.as_deref(), Some("90px|20px|4px"));
+        assert_ne!(state.rects_dom_version.get(), state.dom_version.get());
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
+        let out = eval_source(
+            ctx,
+            r#"
+            box.style.width='50%';
+            box.style.marginLeft='10%';
+            [cs.width,cs.marginLeft].join('|')
+        "#,
+            "<test>",
+        );
+        assert_eq!(out.value.as_deref(), Some("150px|30px"));
+        assert_eq!(state.rects_dom_version.get(), state.dom_version.get());
     }
 
     #[test]

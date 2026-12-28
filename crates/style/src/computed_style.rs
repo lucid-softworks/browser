@@ -34,6 +34,7 @@ impl Default for ComputedStyle {
             text_align: TextAlign::Start,
             display_none: false,
             display_block: false,
+            static_position_block: false,
             display: Display::Inline,
             display_detail: None,
             box_parent_display: Display::Inline,
@@ -232,6 +233,11 @@ pub(crate) fn rgba_str((r, g, b): (u8, u8, u8), a: u8) -> String {
 }
 
 impl ComputedStyle {
+    /// Resolve a live presentation attribute in this element's cascaded variable environment.
+    pub fn resolve_presentation_value(&self, name: &str, value: &str) -> String {
+        variables::resolve_declaration_value(name, value, &self.custom_props)
+    }
+
     /// Resolve the specified width before box-sizing adjustments, using the
     /// containing block as the basis for percentages and mixed lengths.
     pub fn resolve_width(&self, basis: f32) -> Option<f32> {
@@ -419,6 +425,7 @@ impl ComputedStyle {
             return value.clone();
         }
         let extra_initial = match name.as_str() {
+            "cursor" => Some("auto"),
             "math-depth" => Some("0"),
             "math-style" => Some("normal"),
             "hanging-punctuation"
@@ -614,6 +621,7 @@ impl ComputedStyle {
                 TextTransform::Uppercase => "uppercase",
                 TextTransform::Lowercase => "lowercase",
                 TextTransform::Capitalize => "capitalize",
+                TextTransform::MathAuto => "math-auto",
             }
             .to_string(),
             "letter-spacing" => {
@@ -661,11 +669,11 @@ impl ComputedStyle {
                 if self.underline {
                     parts.push("underline");
                 }
-                if self.line_through {
-                    parts.push("line-through");
-                }
                 if self.overline {
                     parts.push("overline");
+                }
+                if self.line_through {
+                    parts.push("line-through");
                 }
                 if parts.is_empty() {
                     "none".to_string()
@@ -935,6 +943,7 @@ impl ComputedStyle {
             "contain-intrinsic-inline-size",
             "contain-intrinsic-block-size",
             "color",
+            "cursor",
             "background-color",
             "border-color",
             "border-top-color",

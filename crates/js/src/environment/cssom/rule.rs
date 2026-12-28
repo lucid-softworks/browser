@@ -18,6 +18,7 @@ pub(super) fn class(kind: &str) -> (&'static str, u8) {
         "@import" => ("CSSImportRule", 3),
         "@media" => ("CSSMediaRule", 4),
         "@font-face" => ("CSSFontFaceRule", 5),
+        "@property" => ("CSSPropertyRule", 0),
         "@position-try" => ("CSSPositionTryRule", 0),
         "@page" => ("CSSPageRule", 6),
         "@keyframes" | "@-webkit-keyframes" => ("CSSKeyframesRule", 7),
@@ -27,6 +28,7 @@ pub(super) fn class(kind: &str) -> (&'static str, u8) {
         "@supports" => ("CSSSupportsRule", 12),
         "@font-feature-values" => ("CSSFontFeatureValuesRule", 14),
         "@container" => ("CSSContainerRule", 0),
+        "@scope" => ("CSSScopeRule", 0),
         _ => ("CSSRule", 0),
     }
 }
@@ -36,6 +38,10 @@ fn group_edit(ctx: &mut Ctx, parent: Value, op: &'static str, args: &[Value]) ->
 }
 pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
     let base = prototype(ctx, "CSSRule")?;
+    let list = prototype(ctx, "CSSRuleList")?;
+    let array = prototype(ctx, "Array")?;
+    let values = ctx.member_get(&array, "values")?;
+    install_iterator(ctx, &list, values)?;
     properties(
         ctx,
         &base,
@@ -76,6 +82,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             &[],
         ),
         ("CSSGroupingRule", &["cssRules"], &[]),
+        ("CSSScopeRule", &["start", "end"], &[]),
         (
             "CSSImportRule",
             &["media", "href", "supportsText", "layerName", "styleSheet"],
@@ -83,6 +90,11 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         ),
         ("CSSNamespaceRule", &["namespaceURI", "prefix"], &[]),
         ("CSSFontFaceRule", &["style"], &[]),
+        (
+            "CSSPropertyRule",
+            &["name", "syntax", "inherits", "initialValue"],
+            &[],
+        ),
         ("CSSPositionTryRule", &["style", "name"], &["style"]),
         ("CSSCounterStyleRule", &["name"], &["name"]),
         ("CSSFontFeatureValuesRule", &["fontFamily"], &["fontFamily"]),
@@ -116,6 +128,10 @@ pub(super) fn make(
     let kind = if frame { "keyframe" } else { &parsed.kind };
     let (name, ty) = class(kind);
     let r = instance(ctx, name)?;
+    if let Some(scope) = parsed.scope {
+        hidden(ctx, &r, "__start", scope.start.map_or(Null, Value::str))?;
+        hidden(ctx, &r, "__end", scope.end.map_or(Null, Value::str))?;
+    }
     for (key, v) in [
         ("__sheet", sheet.clone()),
         ("__parent", parent.clone()),
@@ -125,6 +141,27 @@ pub(super) fn make(
         ("__type", Num(ty.into())),
     ] {
         hidden(ctx, &r, key, v)?;
+    }
+    if let Some(p) = parsed.property {
+        let mut text = format!(
+            "@property {} {{ syntax: {}; inherits: {};",
+            syntax::escape(&p.name),
+            syntax::quote(&p.syntax),
+            p.inherits
+        );
+        if let Some(value) = &p.initial_value {
+            text.push_str(&format!(" initial-value: {value};"));
+        }
+        text.push_str(" }");
+        for (key, v) in [
+            ("__name", Value::str(p.name)),
+            ("__syntax", Value::str(p.syntax)),
+            ("__inherits", Bool(p.inherits)),
+            ("__initialValue", p.initial_value.map_or(Null, Value::str)),
+            ("__cssText", Value::str(text)),
+        ] {
+            hidden(ctx, &r, key, v)?;
+        }
     }
     match kind {
         "style" | "@font-face" | "@position-try" | "@counter-style" | "@page" | "keyframe" => {
@@ -142,7 +179,7 @@ pub(super) fn make(
             }
             hidden(ctx, &r, "__style", style)?;
         }
-        "@media" | "@container" | "@supports" | "@keyframes" | "@-webkit-keyframes" => {
+        "@scope" | "@media" | "@container" | "@supports" | "@keyframes" | "@-webkit-keyframes" => {
             if ty == 4 {
                 let m = media::make(ctx, &Null, sheet, parsed.prelude)?;
                 hidden(ctx, &r, "__media", m)?;
@@ -170,6 +207,8 @@ fn property(ctx: &mut Ctx, r: Value, key: &'static str, value: Option<&Value>) -
     let sheet = ctx.member_get(&r, "__sheet")?;
     match key {
         "type" => return ctx.member_get(&r, "__type"),
+        "start" => return ctx.member_get(&r, "__start"),
+        "end" => return ctx.member_get(&r, "__end"),
         "parentRule" => return ctx.member_get(&r, "__parent"),
         "parentStyleSheet" => return Ok(sheet),
         "cssRules" => return ctx.member_get(&r, "__rules"),
@@ -204,6 +243,9 @@ fn property(ctx: &mut Ctx, r: Value, key: &'static str, value: Option<&Value>) -
         _ => {}
     }
     let kind = field(ctx, &r, "__kind")?;
+    if kind.as_ref() == "@property" {
+        return ctx.member_get(&r, &format!("__{key}"));
+    }
     let pre = field(ctx, &r, "__prelude")?;
     let s = pre.trim();
     if kind.as_ref() == "@counter-style" && COUNTER.contains(&key) {
@@ -258,6 +300,16 @@ fn serialize(ctx: &mut Ctx, r: &Value, kind: &str, s: &str) -> Js<String> {
     let mut head = kind.to_string();
     let mut suffix = s.to_string();
     match kind {
+        "@scope" => {
+            if let Value::Str(start) = ctx.member_get(r, "__start")? {
+                head.push_str(&format!(" ({start})"));
+            }
+            if let Value::Str(end) = ctx.member_get(r, "__end")? {
+                head.push_str(&format!(" to ({end})"));
+            }
+            let inner = list::serialize(ctx, r, true)?;
+            return Ok(format!("{head} {{\n{inner}}}"));
+        }
         "@font-feature-values" => return features::serialize(ctx, r, s),
         "@namespace" => {
             let (prefix, uri) = selector::namespace(s);

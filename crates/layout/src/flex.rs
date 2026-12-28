@@ -267,6 +267,12 @@ pub(crate) fn layout_flex_with_height(
         if ccs.margin_auto[1] {
             m.right = 0.;
         }
+        if ccs.margin_auto[0] {
+            m.top = 0.;
+        }
+        if ccs.margin_auto[2] {
+            m.bottom = 0.;
+        }
         child.dimensions.margin = m;
         let b = child.dimensions.border;
         let p = child.dimensions.padding;
@@ -296,13 +302,27 @@ pub(crate) fn layout_flex_with_height(
             match resolved_width(child, styles, content.width) {
                 Some(w) if ccs.box_sizing == style::BoxSizing::BorderBox => (w - edges).max(0.0),
                 Some(w) => w,
-                None => (intrinsic_width(child, styles, measurer) - edges).max(0.0),
+                None => {
+                    let preferred = (intrinsic_width(child, styles, measurer) - edges).max(0.);
+                    let available = (content.width - cross_edges).max(0.);
+                    if !main_horizontal && !ccs.width_max_content && preferred > available {
+                        // Non-stretched column items with auto width use fit-content.
+                        // Leave room for the margins and preserve unbreakable text.
+                        let min = crate::table::cell_min_content_width(child, styles, measurer);
+                        available.max(min - edges).min(preferred)
+                    } else {
+                        preferred
+                    }
+                }
             }
         };
         // Base main size (content-box): flex-basis (px, then percentage of the container main size),
         // else explicit main size, else intrinsic.
         let basis = ccs.flex_basis.or_else(|| {
-            if main_avail.is_finite() && style::math::has_exponential(&ccs.flex_basis_css) {
+            if main_avail.is_finite()
+                && (style::math::has_exponential(&ccs.flex_basis_css)
+                    || style::math::has_inverse_trig(&ccs.flex_basis_css))
+            {
                 style::math::Metrics::current(ccs.font_size)
                     .length(&ccs.flex_basis_css, Some(main_avail))
                     .map(|v| v.max(0.))
@@ -579,6 +599,16 @@ pub(crate) fn layout_flex_with_height(
             let mut dimensions = child.dimensions;
             let main = (item_main - meta.main_edges).max(0.);
             let cross = (meta.cross - meta.cross_edges).max(0.);
+            // An estimated line height is not a definite percentage basis. Let
+            // auto-height row items measure their in-flow children before stretch.
+            let cross = if main_horizontal
+                && explicit_height(child, styles).is_none()
+                && matches!(child.content, BoxContent::Block)
+            {
+                0.
+            } else {
+                cross
+            };
             (dimensions.content.width, dimensions.content.height) = if main_horizontal {
                 (main, cross)
             } else {
@@ -749,22 +779,24 @@ pub(crate) fn layout_flex_with_height(
         let used_main: f32 = line.iter().map(|&mi| extents[mi]).sum::<f32>() + total_gap;
         // Positional alignment can shift overflowing content before the start edge.
         // Distributed alignment must not turn a deficit into negative gaps.
-        // An auto-height column grows with its contents.
+        // An auto-height column grows with its contents. Its minimum may
+        // still leave space to align the measured items, without becoming
+        // a definite height for percentage-sized descendants.
         let free_space = if main_avail.is_finite() {
             main_box - used_main
+        } else if cs.min_height.is_some() {
+            (clamp_height(boxx, used_main, 0., styles) - used_main).max(0.)
         } else {
             0.
         };
         // Positive main-axis space goes to auto margins before justify-content.
         // Distribute per line, after flex growth and shrinkage have settled.
-        let auto_count = if main_horizontal {
-            line.iter()
-                .filter_map(|&mi| style_of(&boxx.children[metas[mi].idx], styles))
-                .map(|s| usize::from(s.margin_auto[1]) + usize::from(s.margin_auto[3]))
-                .sum::<usize>()
-        } else {
-            0
-        };
+        let (start, end) = if main_horizontal { (3, 1) } else { (0, 2) };
+        let auto_count = line
+            .iter()
+            .filter_map(|&mi| style_of(&boxx.children[metas[mi].idx], styles))
+            .map(|s| usize::from(s.margin_auto[start]) + usize::from(s.margin_auto[end]))
+            .sum::<usize>();
         let (free_space, share) = if auto_count > 0 && free_space > 0. {
             (0., free_space / auto_count as f32)
         } else {
@@ -875,23 +907,6 @@ pub(crate) fn layout_flex_with_height(
             // Place the child. content size along main = item_main - main_edges; along cross =
             // item_cross_outer - cross_edges.
             let child = &mut boxx.children[meta.idx];
-            let mut auto_space = 0.;
-            if main_horizontal && auto_count > 0 {
-                if let Some(s) = style_of(child, styles) {
-                    let m = &mut child.dimensions.margin;
-                    if s.margin_auto[3] {
-                        m.left = share;
-                        auto_space += share;
-                    }
-                    if s.margin_auto[1] {
-                        m.right = share;
-                        auto_space += share;
-                    }
-                    if s.margin_auto[1] || s.margin_auto[3] {
-                        child.used_margins = Some([m.top, m.right, m.bottom, m.left]);
-                    }
-                }
-            }
             if auto_inline {
                 resolve_block_margins(
                     child,
@@ -900,6 +915,28 @@ pub(crate) fn layout_flex_with_height(
                     (item_cross_outer - meta.cross_edges).max(0.0),
                     true,
                 );
+            }
+            let mut auto_space = 0.;
+            if auto_count > 0 {
+                if let Some(s) = style_of(child, styles) {
+                    let m = &mut child.dimensions.margin;
+                    let (before, after) = if main_horizontal {
+                        (&mut m.left, &mut m.right)
+                    } else {
+                        (&mut m.top, &mut m.bottom)
+                    };
+                    if s.margin_auto[start] {
+                        *before = share;
+                        auto_space += share;
+                    }
+                    if s.margin_auto[end] {
+                        *after = share;
+                        auto_space += share;
+                    }
+                    if s.margin_auto[start] || s.margin_auto[end] {
+                        child.used_margins = Some([m.top, m.right, m.bottom, m.left]);
+                    }
+                }
             }
             let m = child.dimensions.margin;
             let b = child.dimensions.border;
@@ -959,7 +996,7 @@ pub(crate) fn layout_flex_with_height(
             if main_horizontal {
                 pos += item_main + auto_space + main_gap + between_extra;
             } else {
-                col_pos += main_extent + main_gap + between_extra;
+                col_pos += main_extent + auto_space + main_gap + between_extra;
             }
         }
         if !main_horizontal {
@@ -1263,6 +1300,16 @@ fn table_baseline(
         .fold(None, |acc, b| Some(acc.map_or(b, |a: f32| a.max(b))))
 }
 
+/// Match the painter by centering the em box in the computed line height.
+pub(crate) fn text_baseline(b: &LayoutBox) -> f32 {
+    let size = b.style.font_size;
+    let half_leading = b
+        .style
+        .line_height
+        .map_or(0., |height| (height - size) * 0.5);
+    half_leading + size * 0.8
+}
+
 pub(crate) fn nth_line_baseline(
     item: &LayoutBox,
     n: u32,
@@ -1288,7 +1335,7 @@ pub(crate) fn nth_line_baseline(
             BoxContent::Text(_) | BoxContent::Marker(_) => {
                 out.push((
                     b.dimensions.content.y,
-                    b.dimensions.content.y + b.style.font_size * 0.8,
+                    b.dimensions.content.y + text_baseline(b),
                 ));
             }
             _ if b.children.is_empty() => {
@@ -1433,7 +1480,7 @@ pub(crate) fn intrinsic_cross_height(
     };
 
     let fs = boxx.style.font_size;
-    let line_h = if lines > 0 || has_any_text(boxx) {
+    let line_h = if lines > 0 || has_inline_text(boxx) {
         // A specified `line-height` *is* the line box's height, so it has to win over the font's
         // natural metric here as it does everywhere else the two are combined. Grid takes the greater
         // of this estimate and the item's laid-out height, so a too-tall estimate is not a harmless
@@ -1508,11 +1555,15 @@ fn vertical_inline_extent(
     lines.into_iter().fold(0.0, f32::max)
 }
 
-pub(crate) fn has_any_text(boxx: &LayoutBox) -> bool {
+// Block descendants establish their own lines. Applying the wrapper's
+// font metrics to their text creates a spurious minimum cross size.
+fn has_inline_text(boxx: &LayoutBox) -> bool {
     if matches!(&boxx.content, BoxContent::Text(_)) {
         return true;
     }
-    boxx.children.iter().any(has_any_text)
+    boxx.children.iter().any(|child| {
+        matches!(child.content, BoxContent::Text(_) | BoxContent::Inline) && has_inline_text(child)
+    })
 }
 
 /// Lay out a flex item's own contents now that its content rect is fixed. The item itself acts

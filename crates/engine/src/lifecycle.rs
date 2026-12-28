@@ -38,16 +38,31 @@ impl LayoutCache {
 }
 
 impl Engine {
-    /// Whether the current layout contains text, replaced content or a control.
+    /// Whether the document has reachable text, replaced content or a control.
     /// Used by headless navigation to distinguish empty app shells from content.
     pub fn has_layout_content(&self) -> bool {
         fn contains_content(b: &layout::LayoutBox) -> bool {
             use layout::BoxContent;
-            match &b.content {
-                BoxContent::Text(text) if !text.trim().is_empty() => true,
-                BoxContent::Image(_) | BoxContent::Widget(_) => true,
-                _ => b.children.iter().any(contains_content),
+            if b.style.opacity <= 0. {
+                return false;
             }
+            let r = b.dimensions.content;
+            // Skip links are often parked above or left of the scroll origin
+            // until focused. Content below the fold still counts, and children
+            // can escape their parent's bounds or restore visibility.
+            let reachable = b.style.visible
+                && r.width > 0.
+                && r.height > 0.
+                && r.x + r.width > 0.
+                && r.y + r.height > 0.;
+            if reachable {
+                match &b.content {
+                    BoxContent::Text(text) if !text.trim().is_empty() => return true,
+                    BoxContent::Image(_) | BoxContent::Widget(_) => return true,
+                    _ => {}
+                }
+            }
+            b.children.iter().any(contains_content)
         }
         self.layout_cache
             .as_ref()
@@ -57,6 +72,12 @@ impl Engine {
     /// Prepare one single-use, blank script environment while the tab is idle.
     pub fn prepare_navigation(&self) {
         self.js_context.prepare_navigation();
+    }
+
+    /// For hosts with a regular tick loop, return from navigation after the
+    /// lifecycle checkpoint and leave queued work for subsequent ticks.
+    pub fn defer_startup_tasks(&self) {
+        self.js_context.defer_startup_tasks();
     }
 
     pub fn interrupt_handle(&self) -> InterruptHandle {
@@ -118,6 +139,7 @@ impl Engine {
             canvas_bg: None,
             navigation_css: None,
             videos: media::Videos::default(),
+            background_media: false,
             open_audio: None,
             picture_in_picture_enabled: false,
             frame_renderers: HashMap::new(),
@@ -837,7 +859,9 @@ impl Engine {
             self.hovered_node.map(|n| n.0),
             self.focused_node.map(|n| n.0),
         );
-        if matches!(&self.layout_cache, Some(c) if c.dw == dw && c.dh == dh) {
+        if !self.videos.resized()
+            && matches!(&self.layout_cache, Some(c) if c.dw == dw && c.dh == dh)
+        {
             return false;
         }
         // Both CSSOM edits and new image sources can arrive in a later DOM snapshot.
@@ -855,7 +879,8 @@ impl Engine {
                 css.refresh(doc, &base, styles, console);
             }
             refresh_images(doc, &base, console, sources, images);
-            self.videos.sync(doc, &base, self.open_audio);
+            self.videos
+                .sync(doc, &base, self.open_audio, self.background_media);
         }
         // Compute into owned values first so the `&self.state` borrow ends before we assign.
         let computed = if let (
@@ -881,14 +906,28 @@ impl Engine {
             // size at line ~315 — consistent with the layout viewport.
             let vw = (dw as f32 / self.scale).max(1.0);
             let vh = ((page_max_y - header_h) / self.scale).max(1.0);
-            let measurer = FontMeasurer {
+            let page = self.js_context.page_measurer();
+            let fallback = FontMeasurer {
                 font,
                 faces: self.active_fonts.as_ref().unwrap_or(&self.font_faces),
+            };
+            let measurer: &dyn layout::TextMeasurer = match page.as_deref() {
+                Some(m) => m,
+                None => &fallback,
             };
             let mut intrinsic_sizes: HashMap<dom::NodeId, (f32, f32)> = images
                 .iter()
                 .map(|(&id, img)| (id, (img.w as f32, img.h as f32)))
                 .collect();
+            // Keep a replaced box while the decoder prepares its first frame.
+            // Reflow when intrinsic dimensions arrive, not on every picture.
+            if self.background_media {
+                for (&id, &playing) in d.media_playing.iter() {
+                    if playing {
+                        intrinsic_sizes.entry(id).or_insert((300., 150.));
+                    }
+                }
+            }
             for (id, frame) in self.videos.frames() {
                 intrinsic_sizes.insert(id, (frame.w as f32, frame.h as f32));
             }
@@ -903,7 +942,7 @@ impl Engine {
                 &computed,
                 vw,
                 vh,
-                &measurer,
+                measurer,
                 &intrinsic_sizes,
                 self.focused_node,
             );
@@ -912,7 +951,7 @@ impl Engine {
                 .filter(|id| id.0 < d.len() && is_editable_text_field(d, *id))
             {
                 if let Some(offset) = self.session.as_ref().and_then(|s| s.caret_offset(id)) {
-                    layout::position_control_caret(&mut root, d, id, offset, &measurer);
+                    layout::position_control_caret(&mut root, d, id, offset, measurer);
                 }
             }
             // CSS px → device px: bake the backing scale into the box tree so every downstream
@@ -931,6 +970,12 @@ impl Engine {
                 script_scroll_y: 0.,
                 fixed_scroll_y: 0.,
                 fixed_paths: layout::viewport_fixed_paths(&root, &styles),
+                sticky_paths: layout::viewport_sticky_paths(
+                    &root,
+                    &styles,
+                    dh as f32 / self.scale,
+                    self.scale,
+                ),
                 dw,
                 dh,
                 root,
@@ -1042,14 +1087,16 @@ impl Engine {
                 _ => continue,
             };
             let (iw, ih) = svg::intrinsic_size(el);
-            let (mut w, mut h) = match rects.get(&id.0) {
+            let (w, h) = match rects.get(&id.0) {
                 Some(r) if r.width >= 1.0 && r.height >= 1.0 => (r.width, r.height),
                 // No box yet: rasterize at intrinsic size × scale.
                 _ => (iw * self.scale, ih * self.scale),
             };
-            w = w.round().clamp(1.0, 4096.0);
-            h = h.round().clamp(1.0, 4096.0);
-            let bmp = svg::rasterize_svg(doc, id, w as u32, h as u32, font, svg_styles);
+            // Clamp both axes by the same factor. Independent limits change
+            // the viewport aspect ratio and expose empty bands around viewBox art.
+            let scale = (4096.0 / w.max(h)).min(1.);
+            let pixels = |axis: f32| (axis * scale).round().clamp(1., 4096.) as u32;
+            let bmp = svg::rasterize_svg(doc, id, pixels(w), pixels(h), font, svg_styles);
             next.insert(id, bmp);
         }
         self.svg_bitmaps = next;
@@ -1370,21 +1417,27 @@ impl Engine {
         // Expensive: cascade + layout (cached across scrolls / repeated renders at this size).
         // When the layout was actually (re)built (first paint, viewport resize, or a DOM mutation
         // invalidated the cache), push the fresh rects to the JS Session so element-geometry reads
-        // stay current. Scroll-only repaints need new rects only when fixed boxes moved in document space.
+        // stay current. Scroll-only repaints need new rects only when viewport-positioned boxes moved in document space.
         let layout_changed = self.ensure_layout(dw, dh, header_h);
         // The painter and hit tester use document coordinates. Compensate for viewport
         // scroll once per fixed subtree, including on a rebuild at a nonzero offset.
-        let fixed_changed = self.layout_cache.as_mut().is_some_and(|cache| {
+        let positioned_changed = self.layout_cache.as_mut().is_some_and(|cache| {
             let y = cache.clamp_scroll_y(self.scroll_y);
             let dy = y - cache.fixed_scroll_y;
-            if dy == 0. || cache.fixed_paths.is_empty() {
+            if dy == 0. {
                 return false;
             }
             cache.fixed_scroll_y = y;
             layout::offset_fixed_boxes(&mut cache.root, &cache.fixed_paths, dy);
-            true
+            let moved = layout::offset_sticky_boxes(
+                &mut cache.root,
+                &mut cache.sticky_paths,
+                &cache.styles,
+                y,
+            );
+            moved || !cache.fixed_paths.is_empty()
         });
-        if layout_changed || fixed_changed {
+        if layout_changed || positioned_changed {
             if layout_changed {
                 // A rebuilt tree is in unscrolled document geometry; reapply every live CSSOM offset.
                 self.element_scroll_offsets.clear();

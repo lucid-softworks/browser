@@ -2,6 +2,7 @@
 //! timer tasks so scripts can finish installing listeners before dispatch.
 use super::*;
 use collections::root;
+mod broadcast;
 
 fn message(ctx: &mut Ctx, obj: &Value, data: Value, ports: Value) -> Js {
     let e = event(
@@ -202,6 +203,7 @@ fn port(ctx: &mut Ctx) -> Js {
     Ok(obj)
 }
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
+    broadcast::install(ctx)?;
     let g = ctx.global_this();
     let api = wrappers::Interfaces::new(ctx)?;
     // Worker-only interfaces are installed in the worker realm. Exposing

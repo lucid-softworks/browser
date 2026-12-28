@@ -1,6 +1,9 @@
 use super::{calc, shorthand::canonical_factor, syntax::*, tables::*};
 use crate::primitives::normalize_css_numbers;
 
+/// Shared with declaration validation so parsing and serialization agree.
+pub(super) mod content;
+
 mod anchor;
 pub(super) mod size;
 
@@ -81,43 +84,6 @@ pub(super) fn normalize(v: &str) -> String {
     }
     out.push_str(&v[start..]);
     normalize_css_numbers(&out)
-}
-/// Normalize only the style argument. Counter names are case sensitive and
-/// the separator string in counters() may itself contain commas.
-pub(super) fn counter_content(value: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for token in words(value) {
-        let Some((name, body)) = token.strip_suffix(')').and_then(|t| t.split_once('(')) else {
-            parts.push(token.to_owned());
-            continue;
-        };
-        let name = name.to_ascii_lowercase();
-        let required = match name.as_str() {
-            "counter" => 1,
-            "counters" => 2,
-            _ => {
-                parts.push(token.to_owned());
-                continue;
-            }
-        };
-        let args = split(body, |c| c == ',');
-        if args.len() < required || args.len() > required + 1 || args.iter().any(|a| a.is_empty()) {
-            return None;
-        }
-        let mut text = args[..required].join(", ");
-        if let Some(kind) = args.get(required) {
-            let kind = style::counter_style_name(kind);
-            if kind == "none" {
-                return None;
-            }
-            if kind != "decimal" {
-                text.push_str(", ");
-                text.push_str(&kind);
-            }
-        }
-        parts.push(format!("{name}({text})"));
-    }
-    Some(parts.join(" "))
 }
 fn spacing(s: &str) -> String {
     if let Some(expr) = s.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
@@ -215,8 +181,31 @@ pub(super) fn value(name: &str, v: &str) -> String {
     if matches!(name, "filter" | "backdrop-filter") {
         return style::serialize_filter(v).unwrap_or_default();
     }
+    if name == "cursor" {
+        return style::serialize_cursor(v).unwrap_or_default();
+    }
     if super::image_set::handles(name, v) {
         return super::image_set::serialize(name, v).unwrap_or_default();
+    }
+    if matches!(
+        name,
+        "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "min-block-size"
+            | "max-block-size"
+            | "flex-basis"
+    ) {
+        if let Some(sum) = dimension_sum(&s) {
+            return sum;
+        }
     }
     if name == "scale" {
         return calc::scale(v, None).unwrap_or(s);
@@ -232,8 +221,8 @@ pub(super) fn value(name: &str, v: &str) -> String {
     if name == "list-style-type" {
         return style::counter_style_name(&strings(v));
     }
-    if name == "content" && s.contains("counter") {
-        return strings(&counter_content(&s).unwrap_or_default());
+    if name == "content" {
+        return content::serialize(&s).unwrap_or_default();
     }
     let ordered = |order: &str| {
         order
@@ -252,6 +241,7 @@ pub(super) fn value(name: &str, v: &str) -> String {
         {
             anchor::serialize(&s, 0).unwrap_or(s)
         }
+        "text-decoration-line" => style::text_decoration_line(&s).unwrap_or_default(),
         "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end" => {
             super::shorthand::grid::line(v.trim()).unwrap_or(s)
         }
@@ -366,4 +356,53 @@ pub(super) fn stored(name: &str, v: String) -> String {
             .join(", ");
     }
     v
+}
+
+/// In a sum of lengths, combine compatible absolute units before sorting.
+/// Keep relative units distinct until their font, viewport or container is known.
+fn dimension_sum(v: &str) -> Option<String> {
+    let lower = v.to_ascii_lowercase();
+    let terms = words(lower.strip_prefix("calc(")?.strip_suffix(')')?);
+    if terms.len() < 3 || terms.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut sums = std::collections::BTreeMap::<&str, f64>::new();
+    let mut sign = 1.;
+    for (i, word) in terms.into_iter().enumerate() {
+        if i % 2 == 1 {
+            sign = match word {
+                "+" => 1.,
+                "-" => -1.,
+                _ => return None,
+            };
+            continue;
+        }
+        let (mut n, mut unit) = calc::numeric(word)?;
+        if !n.is_finite()
+            || unit.is_empty()
+            || !unit.bytes().all(|c| c.is_ascii_lowercase()) && unit != "%"
+        {
+            return None;
+        }
+        if matches!(unit, "cm" | "mm" | "q" | "in" | "pc" | "pt") {
+            let calc::TransformValue::Pixels(px) = calc::transform_value(word)? else {
+                return None;
+            };
+            n = px;
+            unit = "px";
+        }
+        *sums.entry(unit).or_default() += sign * n;
+    }
+    let mut out = String::new();
+    // '%' sorts before every ASCII letter.
+    for (unit, n) in sums {
+        if !out.is_empty() {
+            out.push_str(if n < 0. { " - " } else { " + " });
+        } else if n < 0. {
+            out.push('-');
+        }
+        let magnitude = (n.abs() * 1e6).round() / 1e6;
+        out.push_str(&format!("{magnitude}{unit}"));
+    }
+    Some(format!("calc({out})"))
 }

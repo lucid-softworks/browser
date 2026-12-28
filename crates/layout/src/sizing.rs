@@ -119,6 +119,24 @@ pub(crate) fn clamp_width(
     w.max(0.0)
 }
 
+/// Transfer a definite content width through the preferred aspect ratio.
+/// An authored ratio uses the sizing box, while an intrinsic one uses content.
+pub(crate) fn ratio_content_height(
+    cs: &style::ComputedStyle,
+    content_width: f32,
+    horizontal_edges: f32,
+    vertical_edges: f32,
+) -> Option<f32> {
+    let ratio = cs.aspect_ratio.filter(|ratio| *ratio > 0.)?;
+    Some(
+        if cs.box_sizing == style::BoxSizing::BorderBox && !cs.aspect_ratio_auto {
+            ((content_width + horizontal_edges) / ratio - vertical_edges).max(0.)
+        } else {
+            (content_width / ratio).max(0.)
+        },
+    )
+}
+
 /// Clamp a used content `height` to the box's `[min-height, max-height]` (resolved against the
 /// containing block height `cb_height`). Percentages of an indefinite container height resolve
 /// against `cb_height` (which may be 0 → percentage min/max effectively unset).
@@ -175,9 +193,11 @@ pub(crate) fn display_of(
                 // context. The editor itself always lays out one inline line.
                 match cs.display {
                     style::Display::Flex | style::Display::Grid => style::Display::Block,
-                    style::Display::InlineFlex | style::Display::InlineGrid => {
-                        style::Display::InlineBlock
-                    }
+                    // The editor is an atomic inline even with display:inline. Flattening
+                    // it into its parent would discard its size, background and clipping.
+                    style::Display::Inline
+                    | style::Display::InlineFlex
+                    | style::Display::InlineGrid => style::Display::InlineBlock,
                     _ => cs.display,
                 }
             } else {

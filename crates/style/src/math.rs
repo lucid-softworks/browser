@@ -381,6 +381,20 @@ impl Parser<'_> {
             }
             self.rest = self.rest.trim_start().strip_prefix(')')?;
             result
+        } else if let Some((name, inner)) = s
+            .split_once('(')
+            .filter(|(name, _)| matches!(*name, "asin" | "acos" | "atan"))
+        {
+            self.rest = inner;
+            let Quantity::Scalar(arg) = self.expr(0, depth + 1)? else {
+                return None;
+            };
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            Quantity::Angle(match name {
+                "asin" => arg.asin(),
+                "acos" => arg.acos(),
+                _ => arg.atan(),
+            })
         } else if let Some(inner) = s.strip_prefix("atan2(") {
             use Quantity::*;
             self.rest = inner;
@@ -772,6 +786,12 @@ fn progress_is_a_typed_number() {
     assert_eq!(number("progress(1deg, 0s, 2deg)"), None);
     assert_eq!(number("progress(1, 0, 2, 3)"), None);
 }
+pub fn has_inverse_trig(v: &str) -> bool {
+    ["asin(", "acos(", "atan(", "atan2("]
+        .iter()
+        .any(|f| v.contains(f))
+}
+
 pub fn has_sign(v: &str) -> bool {
     v.contains("abs(") || v.contains("sign(")
 }

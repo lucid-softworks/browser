@@ -237,13 +237,19 @@ impl Default for Config {
     }
 }
 impl Config {
-    pub(crate) fn options(ctx: &mut Ctx, options: &Value) -> Js<Self> {
-        let options = dictionary(ctx, options)?;
+    pub(crate) fn stream_options(ctx: &mut Ctx, opts: &Value, safe: bool) -> Js<Self> {
+        let options = dictionary(ctx, opts)?;
         let value = ctx.member_get(&options, "sanitizer")?;
+        if !safe && matches!(value, Undefined) {
+            return Self::read(ctx, &Null);
+        }
         if let Some(config) = instance(ctx, &value)? {
             return Ok(config);
         }
         Self::read(ctx, &value)
+    }
+    pub(crate) fn options(ctx: &mut Ctx, options: &Value) -> Js<Self> {
+        Self::stream_options(ctx, options, true)
     }
     fn read(ctx: &mut Ctx, v: &Value) -> Js<Self> {
         if matches!(v, Undefined) || matches!(v,Value::Str(s) if s.as_ref()=="default") {
@@ -302,21 +308,24 @@ impl Config {
             )?,
         })
     }
-    fn attribute(&self, local: Option<&Rules<Name>>, key: &str, value: &str) -> bool {
-        if events::handlers::HANDLERS.contains(&key)
-            || events::handlers::WINDOW.contains(&key)
-            || matches!(key, "srcdoc" | "is" | "onbegin" | "onrepeat" | "onend")
+    fn attribute(&self, local: Option<&Rules<Name>>, key: &str, value: &str, safe: bool) -> bool {
+        if safe
+            && (events::handlers::HANDLERS.contains(&key)
+                || events::handlers::WINDOW.contains(&key)
+                || matches!(key, "srcdoc" | "is" | "onbegin" | "onrepeat" | "onend"))
         {
             return false;
         }
-        if matches!(
-            key,
-            "href" | "xlink:href" | "action" | "formaction" | "src" | "data"
-        ) && value
-            .trim_start_matches(|c: char| c <= ' ')
-            .replace(['\t', '\n', '\r'], "")
-            .to_ascii_lowercase()
-            .starts_with("javascript:")
+        if (safe || !self.javascript_urls)
+            && matches!(
+                key,
+                "href" | "xlink:href" | "action" | "formaction" | "src" | "data"
+            )
+            && value
+                .trim_start_matches(|c: char| c <= ' ')
+                .replace(['\t', '\n', '\r'], "")
+                .to_ascii_lowercase()
+                .starts_with("javascript:")
         {
             return false;
         }
@@ -346,8 +355,20 @@ impl Config {
             NodeData::Element(e) => e.tag.as_str(),
             _ => "body",
         };
+        let tag = tag.to_owned();
+        self.append_stream(doc, target, html, &tag, true, &mut Default::default());
+    }
+    pub(crate) fn append_stream(
+        &self,
+        doc: &mut Document,
+        target: NodeId,
+        html: &str,
+        tag: &str,
+        safe: bool,
+        emitted: &mut std::collections::HashMap<NodeId, NodeId>,
+    ) {
         // Even text nodes become executable content in a script context.
-        if tag == "script" {
+        if safe && tag == "script" {
             return;
         }
         let unwrap_tables = self
@@ -358,6 +379,12 @@ impl Config {
         let mut stack = vec![(frag.root(), target)];
         while let Some((id, parent)) = stack.pop() {
             let node = frag.get_mut(id);
+            // Replaying an open prefix allocates the same source IDs. Reuse
+            // previously published nodes even if script moved them elsewhere.
+            if let Some(&live) = emitted.get(&id) {
+                stack.extend(node.children.iter().rev().map(|&c| (c, live)));
+                continue;
+            }
             let mut data = std::mem::replace(&mut node.data, NodeData::DocumentFragment);
             let mut unwrap = false;
             match &mut data {
@@ -370,20 +397,22 @@ impl Config {
                 }
                 NodeData::Element(e) => {
                     let ns = e.namespace.as_deref().unwrap_or(HTML);
-                    if matches!(
-                        e.tag.as_str(),
-                        "script"
-                            | "iframe"
-                            | "object"
-                            | "embed"
-                            | "frame"
-                            | "base"
-                            | "use"
-                            | "animate"
-                            | "set"
-                            | "animatetransform"
-                            | "animatemotion"
-                    ) {
+                    if safe
+                        && matches!(
+                            e.tag.as_str(),
+                            "script"
+                                | "iframe"
+                                | "object"
+                                | "embed"
+                                | "frame"
+                                | "base"
+                                | "use"
+                                | "animate"
+                                | "set"
+                                | "animatetransform"
+                                | "animatemotion"
+                        )
+                    {
                         continue;
                     }
                     let name = Name {
@@ -400,7 +429,7 @@ impl Config {
                             continue;
                         }
                         e.attrs
-                            .retain(|k, v| self.attribute(entry.map(|e| &e.attrs), k, v));
+                            .retain(|k, v| self.attribute(entry.map(|e| &e.attrs), k, v, safe));
                     }
                 }
                 NodeData::ProcessingInstruction(pi)
@@ -411,6 +440,7 @@ impl Config {
                     if let Some(&last) = doc.get(parent).children.last() {
                         if let NodeData::Text(previous) = &mut doc.get_mut(last).data {
                             previous.push_str(text);
+                            emitted.insert(id, last);
                             continue;
                         }
                     }
@@ -420,7 +450,9 @@ impl Config {
             let dst = if unwrap {
                 parent
             } else {
-                doc.append_child(parent, data)
+                let live = doc.append_child(parent, data);
+                emitted.insert(id, live);
+                live
             };
             stack.extend(node.children.iter().rev().map(|&c| (c, dst)));
         }

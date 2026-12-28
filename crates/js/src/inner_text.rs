@@ -260,6 +260,9 @@ fn push_text(doc: &dom::Document, map: &Styles, id: dom::NodeId, raw: &str, out:
 fn apply_text_transform(s: &str, t: TextTransform) -> String {
     match t {
         TextTransform::None => s.to_string(),
+        TextTransform::MathAuto => {
+            style::math_auto(s).map_or_else(|| s.to_owned(), |c| c.to_string())
+        }
         TextTransform::Uppercase => s.to_uppercase(),
         TextTransform::Lowercase => s.to_lowercase(),
         TextTransform::Capitalize => {

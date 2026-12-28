@@ -87,14 +87,11 @@ pub(crate) fn resolve_content_attr(content: &str, el: &dom::ElementData) -> Stri
 }
 
 /// Parse a `min-width`/`max-width`/`min-height`/`max-height` value. `none`/`auto`/empty → `None`
-/// (no constraint). Supports px (and pt/unitless via [`parse_length`]) and `%`.
-pub(crate) fn parse_size_constraint(val: &str) -> Option<SizeConstraint> {
+/// (no constraint). Resolve font-relative lengths against the element and retain percentages.
+pub(crate) fn parse_size_constraint(val: &str, font_size: f32) -> Option<SizeConstraint> {
     let v = val.trim().to_ascii_lowercase();
     if v.is_empty() || v == "none" || v == "auto" {
         return None;
-    }
-    if has_math_func(&v) {
-        return eval_length(&v, 16.0).map(SizeConstraint::Px);
     }
     if let Some(p) = v.strip_suffix('%') {
         return p
@@ -103,7 +100,7 @@ pub(crate) fn parse_size_constraint(val: &str) -> Option<SizeConstraint> {
             .ok()
             .map(|x| SizeConstraint::Pct(x / 100.0));
     }
-    parse_length(val).map(SizeConstraint::Px)
+    parse_length_fs(val, font_size).map(SizeConstraint::Px)
 }
 
 /// Parse an `inset` shorthand of 1–4 values into per-side `Option<f32>` (auto → None).
@@ -325,32 +322,39 @@ pub(crate) fn parse_angle_deg(tok: &str) -> Option<f32> {
     }
 }
 
+/// Return the first CSS url() and the text after its closing parenthesis.
+/// A quoted argument is a CSS string, so a ')' inside a data URL is ordinary
+/// payload. Escaped quotes and escaped unquoted ')' must not end the token.
+fn css_url_and_tail(value: &str) -> Option<(String, &str)> {
+    let start = value.to_ascii_lowercase().find("url(")?;
+    let arg = value[start + 4..].trim_start();
+    let quote = arg.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let body = if quote.is_some() { &arg[1..] } else { arg };
+    let mut chars = body.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next()?;
+        } else if c == quote.unwrap_or(')') {
+            let mut tail = &body[i + 1..];
+            if quote.is_some() {
+                tail = tail.trim_start().strip_prefix(')')?;
+            }
+            let raw = body[..i].trim();
+            return (!raw.is_empty()).then(|| (unescape_content_string(raw), tail));
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_css_url(val: &str) -> Option<String> {
+    css_url_and_tail(val).map(|(url, _)| url)
+}
+
 /// Resolve a relative CSS `url(...)` value against the stylesheet's `base` URL, returning an
 /// absolute URL. `data:` URLs and anything that fails to resolve (e.g. no base, or `base` isn't a
 /// valid absolute URL) are returned unchanged — the engine then falls back to resolving against the
 /// document URL. This is what makes `url('../icons/x.svg')` in an external sheet load from the
 /// sheet's directory, not the document's.
-/// Extract the first `url(...)` source from a CSS value (surrounding quotes stripped). `None` when
-/// there's no `url(...)` or the source is empty.
-pub(crate) fn extract_css_url(val: &str) -> Option<String> {
-    let lower = val.to_ascii_lowercase();
-    let start = lower.find("url(")?;
-    let rest = &val[start + 4..];
-    let close = rest.find(')')?;
-    let mut raw = rest[..close].trim().to_string();
-    if raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')))
-    {
-        raw = raw[1..raw.len() - 1].to_string();
-    }
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw)
-    }
-}
-
 pub(crate) fn resolve_css_url(url: &str, base: Option<&str>) -> String {
     let trimmed = url.trim();
     // `data:` URLs are already self-contained; never rewrite them.
@@ -368,26 +372,8 @@ pub(crate) fn resolve_css_url(url: &str, base: Option<&str>) -> String {
 /// after `/` in the shorthand). Other tokens (`no-repeat`, `center`, position, etc.) are ignored.
 /// Returns `None` when there's no `url(...)` (e.g. a gradient-as-mask, which is out of scope).
 pub(crate) fn parse_mask(val: &str) -> Option<MaskImage> {
-    let lower = val.to_ascii_lowercase();
-    // Find the first `url(` and its matching `)`.
-    let start = lower.find("url(")?;
-    let inner_start = start + 4;
-    let rest = &val[inner_start..];
-    let close = rest.find(')')?;
-    let mut raw = rest[..close].trim().to_string();
-    // Strip optional surrounding quotes.
-    if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
-        || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
-    {
-        raw = raw[1..raw.len() - 1].to_string();
-    }
-    let url = raw.trim().to_string();
-    if url.is_empty() {
-        return None;
-    }
-    // Size keyword: look at the tokens AFTER the `/` (CSS `position / size`), else scan the whole
-    // value for `contain`/`cover`. Default is `Stretch` (no keyword → fit-to-box).
-    let after_url = &lower[inner_start + close + 1..];
+    let (url, tail) = css_url_and_tail(val)?;
+    let after_url = tail.to_ascii_lowercase();
     let size = if after_url.contains("cover") {
         MaskSize::Cover
     } else if after_url.contains("contain") {
@@ -446,6 +432,7 @@ pub(crate) fn parse_background_shorthand(
     val: &str,
     current: (u8, u8, u8),
     inherited: (u8, u8, u8),
+    font_size: f32,
 ) -> Option<BgShorthand> {
     // Preserve a foreground gradient over one URL. For other stacks
     // keep the preferred image and the final layer's background color.
@@ -457,7 +444,7 @@ pub(crate) fn parse_background_shorthand(
             '(' => depth += 1,
             ')' => depth -= 1,
             ',' if depth == 0 => {
-                let layer = parse_background_layer(&spaced, current, inherited)?;
+                let layer = parse_background_layer(&spaced, current, inherited, font_size)?;
                 if layer.color.is_some() {
                     return None;
                 }
@@ -476,7 +463,7 @@ pub(crate) fn parse_background_shorthand(
     if depth != 0 {
         return None;
     }
-    let mut last = parse_background_layer(&spaced, current, inherited)?;
+    let mut last = parse_background_layer(&spaced, current, inherited, font_size)?;
     if layers.is_empty() {
         return Some(last);
     }
@@ -498,6 +485,7 @@ fn parse_background_layer(
     spaced: &str,
     current: (u8, u8, u8),
     inherited: (u8, u8, u8),
+    font_size: f32,
 ) -> Option<BgShorthand> {
     if spaced.trim().is_empty() {
         return None;
@@ -536,12 +524,7 @@ fn parse_background_layer(
             "/" if after_position && size.is_none() => {
                 let mut value = tokens.next()?.to_ascii_lowercase();
                 if !matches!(value.as_str(), "cover" | "contain") {
-                    let valid_size = |v: &str| match parse_bg_len(v) {
-                        Some(BgLen::Calc(_, _)) => true,
-                        Some(BgLen::Auto) => true,
-                        Some(BgLen::Pct(n) | BgLen::Px(n)) => n >= 0.0,
-                        None => false,
-                    };
+                    let valid_size = |v: &str| valid_bg_dimension(v, font_size);
                     if !valid_size(&value) {
                         return None;
                     }
@@ -550,7 +533,7 @@ fn parse_background_layer(
                         value.push_str(&tokens.next()?);
                     }
                 }
-                size = Some(parse_bg_size(&value));
+                size = Some(parse_bg_size(&value, font_size));
             }
             "inherit" | "auto" => return None,
             t if matches!(t, "left" | "right" | "center" | "top" | "bottom")
@@ -602,7 +585,7 @@ fn parse_background_layer(
 
 /// Parse `background-size`: `cover` / `contain` / `auto`, or one–two components (px / percentage /
 /// `auto`). A single component sets the width; the height defaults to `auto`.
-pub(crate) fn parse_bg_size(val: &str) -> BgSize {
+pub(crate) fn parse_bg_size(val: &str, font_size: f32) -> BgSize {
     let v = val.trim().to_ascii_lowercase();
     match v.as_str() {
         "cover" => return BgSize::Cover,
@@ -610,13 +593,33 @@ pub(crate) fn parse_bg_size(val: &str) -> BgSize {
         "" | "auto" | "auto auto" | "initial" | "unset" | "normal" => return BgSize::Auto,
         _ => {}
     }
-    let mut it = v.split_whitespace();
-    let x = it.next().and_then(parse_bg_len);
-    let y = it.next().and_then(parse_bg_len);
-    match (x, y) {
-        (None, _) => BgSize::Auto,
+    let mut tokens = tokenize_paren_aware(&v).into_iter();
+    let Some(x) = tokens.next() else {
+        return BgSize::Auto;
+    };
+    let y = tokens.next().unwrap_or_else(|| "auto".into());
+    if tokens.next().is_some() {
+        return BgSize::Auto;
+    }
+    match (parse_bg_len(&x), parse_bg_len(&y)) {
         (Some(w), Some(h)) => BgSize::Exact(w, h),
-        (Some(w), None) => BgSize::Exact(w, BgLen::Auto),
+        _ if valid_bg_dimension(&x, font_size) && valid_bg_dimension(&y, font_size) => {
+            BgSize::Calculated(std::sync::Arc::new(CalculatedBgSize {
+                axes: [x, y],
+                metrics: math::Metrics::current(font_size),
+            }))
+        }
+        _ => BgSize::Auto,
+    }
+}
+
+fn valid_bg_dimension(v: &str, font_size: f32) -> bool {
+    match parse_bg_len(v) {
+        Some(BgLen::Calc(_, _) | BgLen::Auto) => true,
+        Some(BgLen::Pct(n) | BgLen::Px(n)) => n >= 0.,
+        None => math::Metrics::current(font_size)
+            .length(v, Some(100.))
+            .is_some(),
     }
 }
 
@@ -731,9 +734,10 @@ impl ComputedStyle {
                         .get(i)
                         .and_then(|s| extract_css_url(s))
                         .unwrap_or_else(|| first.clone()),
-                    size: sizes
-                        .get(at(&sizes))
-                        .map_or(self.background_size, |s| parse_bg_size(s)),
+                    size: sizes.get(at(&sizes)).map_or_else(
+                        || self.background_size.clone(),
+                        |s| parse_bg_size(s, self.font_size),
+                    ),
                     position: positions
                         .get(at(&positions))
                         .map_or(self.background_position, |s| parse_bg_position(s)),

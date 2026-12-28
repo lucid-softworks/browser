@@ -1291,6 +1291,16 @@ pub(crate) fn presentational_hints(
         out.push(("display".into(), "none".into()));
     }
     if el.namespace.as_deref() == Some("http://www.w3.org/1998/Math/MathML") {
+        if tag == "mi" {
+            let normal = el
+                .attrs
+                .get("mathvariant")
+                .is_some_and(|v| v.eq_ignore_ascii_case("normal"));
+            out.push((
+                "text-transform".into(),
+                if normal { "none" } else { "math-auto" }.into(),
+            ));
+        }
         if let Some(dir) = el.attrs.get("dir") {
             if dir.eq_ignore_ascii_case("rtl") || dir.eq_ignore_ascii_case("ltr") {
                 out.push(("direction".into(), dir.clone()));
@@ -1728,6 +1738,17 @@ pub(crate) fn apply_declaration(
         if matches!(prop, "white-space" | "white-space-collapse") && computed == "break-spaces" {
             style.white_space = WhiteSpace::BreakSpaces;
         }
+        if prop == "white-space-collapse" {
+            let nowrap = matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
+            style.white_space = match computed.as_str() {
+                "preserve" if nowrap => WhiteSpace::Pre,
+                "preserve" => WhiteSpace::PreWrap,
+                "collapse" if nowrap => WhiteSpace::Nowrap,
+                "collapse" => WhiteSpace::Normal,
+                "preserve-breaks" => WhiteSpace::PreLine,
+                _ => style.white_space,
+            };
+        }
         if prop == "text-wrap-mode" {
             style.white_space = match (style.white_space, computed.as_str()) {
                 (WhiteSpace::Normal, "nowrap") => WhiteSpace::Nowrap,
@@ -1907,7 +1928,21 @@ pub(crate) fn apply_declaration(
                         style.underline_style.color = Some(color);
                     }
                 }
-                "fill" => style.svg_fill_current = is_current,
+                "fill" => {
+                    let paint = val.trim();
+                    if paint.eq_ignore_ascii_case("none")
+                        || paint.eq_ignore_ascii_case("transparent")
+                        || paint.starts_with("url(")
+                    {
+                        style.extra_properties.insert(prop.into(), paint.into());
+                        if let Some(colors) = style.extra_colors.as_mut() {
+                            colors.remove(prop);
+                        }
+                    } else if parse_color_ctx(paint, current_color, inherited_color).is_some() {
+                        style.extra_properties.remove(prop);
+                    }
+                    style.svg_fill_current = is_current;
+                }
                 "stroke" => style.svg_stroke_current = is_current,
                 _ => {}
             }
@@ -2019,7 +2054,7 @@ pub(crate) fn apply_declaration(
                             style.extra_properties.remove(key);
                         }
                     }
-                    style.background_size = parent.background_size;
+                    style.background_size = parent.background_size.clone();
                     style.background_repeat = parent.background_repeat;
                     style.background_position = parent.background_position;
                 }
@@ -2053,8 +2088,12 @@ pub(crate) fn apply_declaration(
             };
             let shorthand_color;
             let color = if prop == "background" {
-                let Some(bg) = parse_background_shorthand(val, current_color, inherited_color)
-                else {
+                let Some(bg) = parse_background_shorthand(
+                    val,
+                    current_color,
+                    inherited_color,
+                    style.font_size,
+                ) else {
                     return;
                 };
                 style.background_image_url = bg.url.as_deref().map(|u| resolve_css_url(u, base));
@@ -2117,7 +2156,7 @@ pub(crate) fn apply_declaration(
                 style.extra_properties.remove(prop);
             }
             match prop {
-                "background-size" => style.background_size = parse_bg_size(first),
+                "background-size" => style.background_size = parse_bg_size(first, style.font_size),
                 "background-repeat" => style.background_repeat = parse_bg_repeat(first),
                 "background-position" => style.background_position = parse_bg_position(first),
                 _ => {}
@@ -2162,6 +2201,20 @@ pub(crate) fn apply_declaration(
                 style.extra_properties.remove("background-image");
                 style.background_gradient = None;
                 style.background_image_url = None;
+            }
+        }
+        "cursor" => {
+            let cursor = match val.trim().to_ascii_lowercase().as_str() {
+                "initial" | "revert" | "revert-layer" => Some("auto".into()),
+                "inherit" | "unset" => Some(parent.get_property("cursor")),
+                _ => cursor::compute(
+                    val,
+                    base,
+                    Some(style.color_scheme.resolves_dark(color_scheme_dark())),
+                ),
+            };
+            if let Some(value) = cursor {
+                style.extra_properties.insert(prop.into(), value);
             }
         }
         "color-scheme" => {
@@ -2430,6 +2483,7 @@ pub(crate) fn apply_declaration(
                 style.extra_properties.insert(prop.into(), value);
             }
         }
+        "min-height" if val.eq_ignore_ascii_case("inherit") => style.min_height = parent.min_height,
         "position" => match val.trim().to_ascii_lowercase().as_str() {
             "static" => style.position = Position::Static,
             "relative" => style.position = Position::Relative,
@@ -2751,7 +2805,7 @@ pub(crate) fn apply_declaration(
                 if let Some(pct) = style.flex_basis_pct {
                     style.flex_basis_css = format!("{}%", num(pct * 100.0));
                 }
-            } else if math::has_exponential(&v) {
+            } else if math::has_exponential(&v) || math::has_inverse_trig(&v) {
                 let metrics = math::Metrics::current(style.font_size);
                 if let Some(length) = metrics.length(&v, None) {
                     let length = length.max(0.);
@@ -3146,10 +3200,10 @@ pub(crate) fn apply_declaration(
         }
 
         // --- Sizing constraints (min/max) ---
-        "min-width" => style.min_width = parse_size_constraint(val),
-        "max-width" => style.max_width = parse_size_constraint(val),
-        "min-height" => style.min_height = parse_size_constraint(val),
-        "max-height" => style.max_height = parse_size_constraint(val),
+        "min-width" => style.min_width = parse_size_constraint(val, style.font_size),
+        "max-width" => style.max_width = parse_size_constraint(val, style.font_size),
+        "min-height" => style.min_height = parse_size_constraint(val, style.font_size),
+        "max-height" => style.max_height = parse_size_constraint(val, style.font_size),
 
         // --- Logical / shorthand insets ---
         "inset" => {
@@ -3256,6 +3310,7 @@ pub(crate) fn apply_declaration(
             "uppercase" => style.text_transform = TextTransform::Uppercase,
             "lowercase" => style.text_transform = TextTransform::Lowercase,
             "capitalize" => style.text_transform = TextTransform::Capitalize,
+            "math-auto" => style.text_transform = TextTransform::MathAuto,
             _ => {}
         },
         "letter-spacing" => {
@@ -3377,6 +3432,15 @@ pub(crate) fn apply_declaration(
         }
         // --- text-decoration (underline / line-through) ---
         "text-decoration" | "text-decoration-line" => {
+            // Computed style also exposes blink and error decorations, which
+            // have no corresponding paint flag.
+            if let Some(line) = text_decoration_line(val) {
+                style
+                    .extra_properties
+                    .insert("text-decoration-line".into(), line);
+            } else {
+                style.extra_properties.remove("text-decoration-line");
+            }
             apply_text_decoration(style, val);
         }
 
@@ -3413,7 +3477,24 @@ pub(crate) fn apply_declaration(
         // `attr(name)` references can't be resolved here (we lack the originating element), so they
         // are stored verbatim and resolved by the pseudo cascade via `resolve_content_attr`.
         "content" => {
-            style.content = parse_content(val);
+            // Keep CSSOM tokens separate from the generated text used by layout.
+            let value = val.trim();
+            if value.is_empty() {
+                // An invalid substitution resets this non-inherited property.
+                style.content = None;
+                style.extra_properties.remove(prop);
+                return;
+            }
+            style.content = parse_content(value);
+            let serialized = crate::gradient::computed_gradient(
+                value,
+                style.font_size,
+                current_color,
+                inherited_color,
+            )
+            .map(|(text, _)| text)
+            .unwrap_or_else(|| value.to_owned());
+            style.extra_properties.insert(prop.into(), serialized);
         }
 
         _ => {}
