@@ -1,5 +1,10 @@
 # Browser concurrency models
 
+The [TLA+ workflow](../../.github/workflows/tla.yml) checks every model on
+pull requests and pushes to main that change a model, configuration or the
+workflow itself. Add each model directly in this directory with matching
+`.tla` and `.cfg` filenames. README-only edits skip the checks.
+
 Run from the repository root with Nix and nixpkgs available. With TLC on
 your PATH, omit `nix shell nixpkgs#tlaplus -c`. The temporary directory
 keeps TLC output and experiments out of the checkout.

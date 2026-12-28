@@ -1,0 +1,43 @@
+name: TLA+ models
+
+on:
+  pull_request:
+    paths:
+      - 'docs/tla/*.tla'
+      - 'docs/tla/*.cfg'
+      - '.github/workflows/tla.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'docs/tla/*.tla'
+      - 'docs/tla/*.cfg'
+      - '.github/workflows/tla.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tla-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Download and verify TLC
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o tla2tools.jar
+          echo '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  tla2tools.jar' | sha256sum --check
+      - name: Check all models
+        working-directory: docs/tla
+        run: |
+          for model in *.tla; do
+            echo "Checking $model"
+            java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC "$model"
+          done
