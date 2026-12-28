@@ -1029,6 +1029,29 @@ mod tests {
     }
 
     #[test]
+    fn script_feature_probes_leave_reference_links_clickable() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0"><a href="https://example.test/reference/" style="display:block;width:160px;height:40px"><b>Reference</b></a>
+            <script>
+                const probe = document.createElement('iframe').sandbox;
+                const features = [probe.supports('unknown'),probe.supports('ALLOW-SCRIPTS'),
+                    probe.supports('allow-same-origin'),document.querySelector('G\\:TEST') === null];
+                document.title = features.join(',');
+            </script>"#,
+            "reference-feature-probes.html",
+            1280,
+            800,
+        );
+        assert_eq!(e.console_eval("document.title"), "false,true,true,true");
+        e.dispatch_click(70., 12.);
+        assert!(e
+            .take_navigation_request()
+            .unwrap()
+            .0
+            .ends_with("/reference/"));
+    }
+
+    #[test]
     fn location_protocol_rejects_invalid_schemes_before_navigation() {
         let mut e = load_rendered(
             "<body><script>window.ready = true</script></body>",

@@ -574,6 +574,20 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
     // must be the LAST token in the compound, so once seen, nothing else may follow.
     let mut pseudo_element: Option<PseudoElement> = None;
 
+    // Type names can contain escaped delimiters, e.g. a custom tag
+    // selected as G\:TEST. Only an unescaped colon begins a pseudo-class.
+    let type_name = |i: &mut usize| -> Option<String> {
+        let mut name = String::new();
+        while *i < n && is_name_char(chars[*i]) {
+            if chars[*i] == '\\' {
+                name.push(consume_escape(&chars, i)?);
+            } else {
+                name.push(chars[*i]);
+                *i += 1;
+            }
+        }
+        (!name.is_empty()).then(|| name.to_lowercase())
+    };
     // Optional leading namespace prefix + type / universal. A `|` may appear after an ident, a `*`,
     // or at the very start (`|tag` = null namespace). Recognize: `prefix|tag`, `prefix|*`, `*|tag`,
     // `*|*`, `|tag`, `|*`, plain `tag`, plain `*`.
@@ -613,15 +627,7 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
         if i < n && chars[i] == '*' {
             i += 1; // universal within this namespace
         } else if i < n && !matches!(chars[i], '.' | '#' | '[' | ':') {
-            let start = i;
-            while i < n && !matches!(chars[i], '.' | '#' | '[' | ':' | '*') {
-                i += 1;
-            }
-            let t: String = chars[start..i].iter().collect();
-            if !is_ident(&t) {
-                return None;
-            }
-            compound.type_part = Some(t.to_lowercase());
+            compound.type_part = Some(type_name(&mut i)?);
             spec.c += 1;
         } else {
             return None; // `ns|` with no type/universal is invalid
@@ -633,15 +639,7 @@ pub(crate) fn parse_compound(text: &str) -> Option<(Compound, Spec, Option<Pseud
         && chars[i] != ':'
         && chars[i] != '*'
     {
-        let start = i;
-        while i < n && !matches!(chars[i], '.' | '#' | '[' | ':' | '*') {
-            i += 1;
-        }
-        let t: String = chars[start..i].iter().collect();
-        if !is_ident(&t) {
-            return None;
-        }
-        compound.type_part = Some(t.to_lowercase());
+        compound.type_part = Some(type_name(&mut i)?);
         spec.c += 1;
     } else if i < n && chars[i] == '*' {
         i += 1; // universal, no specificity, no type constraint

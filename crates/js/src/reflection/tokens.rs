@@ -129,6 +129,15 @@ fn method(ctx: &mut Ctx, obj: Value, op: &str, args: &[Value]) -> Js {
             return Ok(js_str(ctx, &raw));
         }
         "supports" => {
+            if binding.attr == "sandbox" {
+                // A sandbox has a supported-token set even when the frame
+                // currently has no flags. Only advertise the flags we honor.
+                let token = string(ctx, arg(0))?;
+                return Ok(Bool(
+                    token.eq_ignore_ascii_case("allow-scripts")
+                        || token.eq_ignore_ascii_case("allow-same-origin"),
+                ));
+            }
             if binding.attr != "rel" {
                 return Err(ctx.make_error("TypeError", "No supported tokens"));
             }
