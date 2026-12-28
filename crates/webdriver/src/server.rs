@@ -695,6 +695,13 @@ fn settle_navigation(session: &mut Session) -> Result<(), WdError> {
         for (url, replace) in session.engine.take_history_changes() {
             session.record_navigation(url, replace);
         }
+        if let Some(url) = session.engine.take_new_tab_request() {
+            let handle = session.new_window()?;
+            let tab = session.parked.get_mut(&handle).unwrap();
+            tab.history[0] = url.clone();
+            tab.url = url;
+            tab.engine.load_url(&tab.url);
+        }
         let Some((url, replace)) = session.engine.take_navigation_request() else {
             break;
         };

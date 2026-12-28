@@ -1464,6 +1464,7 @@ pub(crate) fn compute_element_style<'a>(
         bg_is_currentcolor: false, // not inherited
         visited_link: false,   // not inherited; set by the forced-colors pass
         font_size: parent.font_size,
+        font_size_medium: parent.font_size_medium,
         font_family: parent.font_family.clone(),
         font_weight: parent.font_weight,
         italic: parent.italic,
@@ -1934,6 +1935,7 @@ pub(crate) fn compute_element_style<'a>(
         for m in &matches {
             for (prop, val) in m.decls {
                 if prop.eq_ignore_ascii_case("color-scheme")
+                    || prop.eq_ignore_ascii_case("font-family")
                     || prop.eq_ignore_ascii_case("font-size")
                     || prop.eq_ignore_ascii_case("font")
                 {
@@ -1957,10 +1959,25 @@ pub(crate) fn compute_element_style<'a>(
                         m.base,
                     );
                     style.font_size = font.font_size;
+                    style.font_size_medium = font.font_size_medium;
+                    style.font_family = font.font_family;
                     style.color_scheme = font.color_scheme;
                 }
             }
         }
+    }
+    // A generic fixed-width medium is smaller than proportional medium.
+    // Resolve it before lengths in em and inherited line-height multipliers.
+    if style.font_size_medium {
+        style.font_size = if style
+            .font_family
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("monospace"))
+        {
+            13.
+        } else {
+            16.
+        };
     }
     if let Some(ratio) = style.line_height_ratio {
         style.line_height = Some(ratio * style.font_size);

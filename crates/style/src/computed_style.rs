@@ -28,6 +28,7 @@ impl Default for ComputedStyle {
             bg_is_system: false,
             border_is_system: false,
             font_size: 16.0,
+            font_size_medium: true,
             font_family: None,
             font_weight: 400.,
             italic: false,

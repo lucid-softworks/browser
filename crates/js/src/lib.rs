@@ -1390,6 +1390,61 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_script_referrer_uses_document_origin_and_respects_policy() {
+        let (session, _, outputs) = Session::new(
+            html::parse("<head><base href='https://assets.test/'></head><body></body>"),
+            vec![r#"
+            var events = [];
+            function add(src, policy) {
+                let s = document.createElement('script');
+                s.src = src;
+                if (policy) s.setAttribute('referrerpolicy', policy);
+                document.head.appendChild(s);
+            }
+            add('first.js');
+            add('second.js','no-referrer');
+            add('http://cdn.test/plain.js');
+            "#
+            .into()],
+            Vec::new(),
+            HashMap::new(),
+            "https://site.test:8443/private?query#anchor",
+            Box::new(|_| Some(("events.push('omitted')".into(), "text/javascript".into()))),
+            Arc::new(|_, url, _, headers| {
+                assert_eq!(url, "https://assets.test/first.js");
+                assert_eq!(headers, r#"{"Referer":"https://site.test:8443/"}"#);
+                Some(FetchResponse::Http {
+                    status: 200,
+                    status_text: "OK".into(),
+                    url: url.into(),
+                    content_type: "text/javascript".into(),
+                    headers: vec![],
+                    body: b"events.push('origin')".to_vec(),
+                })
+            }),
+            no_ws(),
+            noop_cookie_get(),
+            noop_cookie_set(),
+            None,
+        );
+        assert!(outputs.iter().all(|out| out.error.is_none()), "{outputs:?}");
+        assert_eq!(
+            session.repl_eval("events.join('|')").0,
+            "origin|omitted|omitted"
+        );
+    }
+
+    #[test]
+    fn legacy_java_probe_reports_no_plugin() {
+        assert_eq!(
+            env_eval("https://example.com/", "navigator.javaEnabled()")
+                .value
+                .as_deref(),
+            Some("false")
+        );
+    }
+
+    #[test]
     fn dynamic_classic_scripts_execute_once_with_current_script() {
         let doc = html::parse("<body></body>");
         let (session, _, outputs) = Session::new(
@@ -13804,6 +13859,30 @@ mod tests {
         );
         assert_eq!(out.error, None, "{out:?}");
         assert_eq!(out.value.as_deref(), Some("object|1|a { color: red; }"));
+    }
+
+    #[test]
+    fn cssom_priority_loop_keeps_indices_and_refreshes_rule_text() {
+        let out = env_eval(
+            "https://example.com/",
+            r#"
+            var el = document.createElement('style');
+            document.head.appendChild(el);
+            el.textContent = 'div { opacity: 1 !important } .panel div {height:100%; opacity:0.6; top:0px; position:fixed}';
+            var r = el.sheet.cssRules[1], s = r.style;
+            var before = r.cssText;
+            for (let i=0; i<s.length; i++) {
+                let key = s.item(i);
+                s.setProperty(key, s.getPropertyValue(key), 'important');
+            }
+            [s.item(1), s.getPropertyPriority('opacity'), r.cssText.includes('0.6 !important'), el.textContent.includes('0.6 !important')].join('|')
+        "#,
+        );
+        assert_eq!(
+            out.value.as_deref(),
+            Some("opacity|important|true|true"),
+            "{out:?}"
+        );
     }
 
     #[test]

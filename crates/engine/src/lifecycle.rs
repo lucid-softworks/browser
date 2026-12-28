@@ -530,6 +530,11 @@ impl Engine {
                 } else {
                     parser.finish_with_content_type(&ct)
                 };
+                final_doc.referrer_policy = meta
+                    .headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("referrer-policy"))
+                    .map(|(_, value)| value.clone());
                 let looks_html = is_image
                     || ct.contains("html")
                     || (ct.is_empty() || ct == "application/octet-stream")
@@ -565,6 +570,8 @@ impl Engine {
                     None
                 };
                 let (mut navigation_css, mut early_styles) = prefix_styles.unwrap_or_default();
+                let mut images = HashMap::new();
+                let mut sources = ImageSources::new();
                 let doc = if scriptable {
                     // Pre-layout the parsed document (inline-CSS only, no network) so the JS session
                     // can seed `layout_rects` BEFORE its scripts run. Synchronous layout-dependent
@@ -623,13 +630,36 @@ impl Engine {
                                     })
                                 })
                         });
-                    let (session, mut snapshot, sess_console) = start_session(
-                        final_doc,
-                        &meta.final_url,
-                        &base,
-                        initial_rects,
-                        preview.map(|paint| || paint(self.render_owned())),
-                    );
+                    // Overlap the parser's image requests with desktop script
+                    // startup. Keep the same bounded worker pool and observer.
+                    let mut image_log = Vec::new();
+                    let (session, mut snapshot, sess_console) = std::thread::scope(|scope| {
+                        if previewed {
+                            let batch = prepare_images(
+                                &final_doc,
+                                &base,
+                                &mut image_log,
+                                &mut sources,
+                                &mut images,
+                            );
+                            if !batch.is_empty() {
+                                let observer = net::NetworkObserver::current();
+                                let (base, log, bitmaps) = (&base, &mut image_log, &mut images);
+                                scope.spawn(move || {
+                                    let _guard = observer.enter();
+                                    load_images(batch, base, log, bitmaps);
+                                });
+                            }
+                        }
+                        start_session(
+                            final_doc,
+                            &meta.final_url,
+                            &base,
+                            initial_rects,
+                            preview.map(|paint| || paint(self.render_owned())),
+                        )
+                    });
+                    console.extend(image_log);
                     console.extend(sess_console);
                     // Page JS can leave stale node ids; drop any out of the arena.
                     snapshot.prune_invalid();
@@ -656,8 +686,8 @@ impl Engine {
                     }
                 }
                 self.navigation_css = Some(navigation_css);
-                let mut images = HashMap::new();
-                let mut sources = ImageSources::new();
+                // Reconcile removals, changed candidates and script-created images
+                // without fetching unchanged sources a second time.
                 if let Some(d) = &doc {
                     refresh_images(d, &base, &mut console, &mut sources, &mut images);
                 }

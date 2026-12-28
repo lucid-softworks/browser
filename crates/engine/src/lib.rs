@@ -3962,6 +3962,36 @@ mod tests {
     }
 
     #[test]
+    fn blank_link_click_respects_base_override_and_cancellation() {
+        for (attrs, tab, same) in [
+            ("", true, false),
+            ("target='_self'", false, true),
+            ("onclick='event.preventDefault()'", false, false),
+        ] {
+            let mut e = load_rendered(
+                &format!(
+                    r#"<base href="https://example.org/docs/" target="_blank"><style>body{{margin:0}}a{{display:block;height:40px}}</style><a href="tools" {attrs}>Tools</a>"#
+                ),
+                "browser_blank_link.html",
+                480,
+                360,
+            );
+            e.dispatch_click(10., 10.);
+            let dest = "https://example.org/docs/tools";
+            assert_eq!(
+                e.take_new_tab_request().as_deref(),
+                tab.then_some(dest),
+                "{attrs}"
+            );
+            assert_eq!(
+                e.take_navigation_request(),
+                same.then(|| (dest.into(), false)),
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
     fn stopped_scripts_respect_link_targets_and_interactive_descendants() {
         let mut e = load_rendered(
             r##"<base href="https://example.org/docs/"><base target="_blank">
@@ -8247,6 +8277,34 @@ mod tests {
                 "https://example.org/assets/default.png"
             ]
         );
+    }
+
+    #[test]
+    fn preview_image_batch_reconciles_changed_and_removed_sources() {
+        let svg = |width| {
+            format!("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='{width}'%20height='2'/%3E")
+        };
+        let base = "https://example.org/";
+        let initial = html::parse(&format!(
+            r#"<img src="{}"><img src="{}"><img src="{}">"#,
+            svg(2),
+            svg(3),
+            svg(4)
+        ));
+        let mut images = PageImages::new();
+        let mut sources = ImageSources::new();
+        let mut log = Vec::new();
+        let batch = prepare_images(&initial, base, &mut log, &mut sources, &mut images);
+        let updated = html::parse(&format!(r#"<img src="{}"><img src="{}">"#, svg(2), svg(7)));
+        load_images(batch, base, &mut log, &mut images);
+        assert_eq!(images.len(), 3, "{log:?}");
+        let retained = images.values().find(|i| i.w == 2).unwrap().clone();
+        refresh_images(&updated, base, &mut log, &mut sources, &mut images);
+        assert_eq!(images.len(), 2);
+        assert!(images
+            .values()
+            .any(|i| std::sync::Arc::ptr_eq(i, &retained)));
+        assert!(images.values().any(|i| i.w == 7));
     }
 
     #[test]

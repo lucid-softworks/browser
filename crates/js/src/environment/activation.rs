@@ -327,6 +327,11 @@ impl Activation {
                     href = attr(ctx, &el, "href")?;
                 }
                 if href.boolean_value(ctx) {
+                    if let Value::Str(url) = &href {
+                        if crate::activate_blank_link(url) {
+                            return Ok(());
+                        }
+                    }
                     let loc = global(ctx, "location")?;
                     ctx.member_set(&loc, "href", href)?;
                 }

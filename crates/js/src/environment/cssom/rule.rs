@@ -369,7 +369,19 @@ fn serialize(ctx: &mut Ctx, r: &Value, kind: &str, s: &str) -> Js<String> {
         }
     }
     let style = ctx.member_get(r, "__style")?;
-    let body = field(ctx, &style, "cssText")?;
+    // Updating one declaration serializes its owning sheet. Reuse unchanged
+    // declaration blocks while recomputing selectors in their namespace.
+    let body = if kind == "style" {
+        if let cached @ Value::Str(_) = ctx.member_get(r, "__serializedBody")? {
+            string(ctx, &cached)?
+        } else {
+            let text = field(ctx, &style, "cssText")?;
+            hidden(ctx, r, "__serializedBody", Value::str(text.as_ref()))?;
+            text
+        }
+    } else {
+        field(ctx, &style, "cssText")?
+    };
     Ok(if body.is_empty() {
         format!("{head} {{ }}")
     } else {

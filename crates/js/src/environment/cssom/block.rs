@@ -100,7 +100,9 @@ impl Block {
             if parsing && *old && !imp {
                 return;
             }
-            if *old != imp || parsing && logical(n).is_some() {
+            // CSSOM setProperty updates in place. Moving a declaration when
+            // its priority changes skips the next entry in an indexed loop.
+            if parsing && (*old != imp || logical(n).is_some()) {
                 self.entries.shift_remove(n);
             }
         }

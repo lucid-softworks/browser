@@ -153,6 +153,7 @@ fn operation(ctx: &mut Ctx, _: Value, op: &str, args: &[Value]) -> Js {
             Ok(p) => Ok(p),
             Err(e) => promise(ctx, Err(e)),
         },
+        "javaEnabled" => Ok(Bool(false)),
         "watchPosition" => Ok(Num(0.)),
         "sendBeacon" => {
             let base = global(ctx, "location")
@@ -283,6 +284,7 @@ pub(crate) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         ctx,
         &nav,
         &[
+            ("javaEnabled", 0),
             ("sendBeacon", 1),
             ("registerProtocolHandler", 0),
             ("unregisterProtocolHandler", 0),

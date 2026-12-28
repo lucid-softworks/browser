@@ -107,6 +107,7 @@ pub struct Snapshot {
 pub enum Event {
     ScriptPrompt(Option<mpsc::Sender<engine::ScriptDecision>>),
     OpenMail(String),
+    OpenTab(String),
     LeavePage,
     Clipboard(String),
     Select(engine::SelectHit),
@@ -543,6 +544,11 @@ impl Tab {
         // A load or tick can finish with a pending refresh after the tab closes.
         if shutdown.load(Ordering::Relaxed) {
             return;
+        }
+        if let Some(url) = self.engine.take_new_tab_request() {
+            if self.active {
+                self.event(Event::OpenTab(url));
+            }
         }
         // One request per event-loop turn keeps a redirecting page from starving commands.
         if let Some((url, replace)) = self.engine.take_navigation_request() {

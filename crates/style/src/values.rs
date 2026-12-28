@@ -391,6 +391,8 @@ pub struct ComputedStyle {
     pub extra_colors: Option<Box<std::collections::HashMap<String, (u8, u8, u8)>>>,
     /// Font size in pixels.
     pub font_size: f32,
+    /// The medium keyword follows the generic family across inheritance.
+    pub font_size_medium: bool,
     /// The specified `font-family` list, serialized to CSSOM canonical form (quoting normalized).
     /// `None` = the UA/initial default (reported as the empty string). Inherited.
     pub font_family: Option<String>,

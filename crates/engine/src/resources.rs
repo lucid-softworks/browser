@@ -907,6 +907,31 @@ pub(crate) fn refresh_images(
     sources: &mut ImageSources,
     images: &mut PageImages,
 ) {
+    let batch = prepare_images(doc, base, console, sources, images);
+    load_images(batch, base, console, images);
+}
+
+#[derive(Default)]
+pub(crate) struct ImageBatch {
+    targets: Vec<(dom::NodeId, String, bool)>,
+    aliases: Vec<(dom::NodeId, dom::NodeId)>,
+}
+
+impl ImageBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.targets.is_empty() && self.aliases.is_empty()
+    }
+}
+
+// Select responsive candidates on the layout thread, where the viewport
+// is installed. Only owned requests cross the worker boundary.
+pub(crate) fn prepare_images(
+    doc: &dom::Document,
+    base: &str,
+    console: &mut Vec<String>,
+    sources: &mut ImageSources,
+    images: &mut PageImages,
+) -> ImageBatch {
     // Gather (node, absolute-url) pairs in document order.
     fn walk(
         doc: &dom::Document,
@@ -1025,7 +1050,7 @@ pub(crate) fn refresh_images(
                 .is_some_and(|(old, kind)| old == url && kind == object)
         })
     {
-        return;
+        return ImageBatch::default();
     }
     // Keep failed attempts too, so unrelated layout changes don't retry broken URLs.
     // Remove only managed entries: the same bitmap table also holds child frames.
@@ -1063,6 +1088,18 @@ pub(crate) fn refresh_images(
         false
     });
     *sources = next;
+    ImageBatch { targets, aliases }
+}
+
+pub(crate) fn load_images(
+    ImageBatch { targets, aliases }: ImageBatch,
+    base: &str,
+    console: &mut Vec<String>,
+    images: &mut PageImages,
+) {
+    if targets.is_empty() && aliases.is_empty() {
+        return;
+    }
 
     // An object/embed SVG (vs a raster/img source) is decoded with its background applied.
     fn decode_src(

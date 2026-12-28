@@ -607,7 +607,7 @@ fn build_browsing_context(
                 .get("referrerpolicy")
                 .map(String::as_str)
                 .unwrap_or("");
-            referrer = frame_origin_referrer(&page_url, url, policy).unwrap_or_default();
+            referrer = origin_referrer(&page_url, url, policy).unwrap_or_default();
         }
     }
 
@@ -1134,7 +1134,7 @@ fn extract_envelope_body(env: &str) -> Option<String> {
 }
 
 /// The serialized origin never includes credentials, a path, query or fragment.
-fn frame_origin_referrer(page: &str, dest: &str, policy: &str) -> Option<String> {
+pub(crate) fn origin_referrer(page: &str, dest: &str, policy: &str) -> Option<String> {
     let from = wurl::Url::parse(page).ok()?;
     let to = wurl::Url::parse(dest).ok()?;
     if !matches!(from.scheme(), "http" | "https")
@@ -1256,7 +1256,7 @@ mod tests {
         let source = "https://user:pw@parent.test:8443/private?q=secret#fragment";
         let policy = "strict-origin-when-cross-origin";
         assert_eq!(
-            super::frame_origin_referrer(source, "https://child.test/embed", policy).as_deref(),
+            super::origin_referrer(source, "https://child.test/embed", policy).as_deref(),
             Some("https://parent.test:8443/")
         );
         for dest in [
@@ -1265,11 +1265,11 @@ mod tests {
             "file:///tmp/a",
             "about:blank",
         ] {
-            assert_eq!(super::frame_origin_referrer(source, dest, policy), None);
+            assert_eq!(super::origin_referrer(source, dest, policy), None);
         }
         for policy in ["", "no-referrer", "same-origin", "invalid"] {
             assert_eq!(
-                super::frame_origin_referrer(source, "https://child.test/", policy),
+                super::origin_referrer(source, "https://child.test/", policy),
                 None
             );
         }
