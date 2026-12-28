@@ -988,6 +988,52 @@ mod tests {
     }
 
     #[test]
+    fn async_category_route_replaces_loading_title_and_paints_thread_links() {
+        let mut e = load_rendered(
+            r#"<html lang="yue"><head><meta charset="utf-8"><title>載入中...</title>
+            <style>body{margin:0}nav{height:48px}main{width:384px}a{display:block;height:72px}</style>
+            </head><body><nav></nav><main></main><script>
+              history.replaceState(null, '', '/category/1');
+              fetch('data:application/json,%5B17,23%5D').then(r => r.json()).then(ids => {
+                requestAnimationFrame(() => {
+                  document.title = '吹水台 | Forum';
+                  document.querySelector('nav').textContent = '吹水台';
+                  const list = document.createDocumentFragment();
+                  for (const id of ids) {
+                    const link = document.createElement('a');
+                    link.href = '/thread/' + id + '/page/1';
+                    link.textContent = '討論 ' + id;
+                    list.appendChild(link);
+                  }
+                  document.querySelector('main').replaceChildren(list);
+                });
+              });
+            </script></body></html>"#,
+            "browser_category_route.html",
+            1280,
+            800,
+        );
+        for _ in 0..4 {
+            e.tick();
+        }
+        assert_eq!(e.console_eval("document.title"), "吹水台 | Forum");
+        // Root-relative file URLs retain the volume of the temporary file on Windows.
+        let path = e.console_eval("location.pathname");
+        let expected = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .unwrap()
+            .join("category/1");
+        let expected = expected.to_string_lossy().replace('\\', "/");
+        assert_eq!(path, format!("/{}", expected.trim_start_matches('/')));
+        assert_eq!(e.console_eval("document.links.length"), "2");
+        e.render();
+        for (y, path) in [(70., "/thread/17/page/1"), (142., "/thread/23/page/1")] {
+            assert!(e.link_at(40., y).is_some_and(|href| href.ends_with(path)));
+        }
+    }
+
+    #[test]
     fn immediate_meta_refresh_replaces_history_once() {
         let mut e = load_rendered(
             r#"<base href="https://example.org/sub/"><meta http-equiv="Refresh" content="0; URL = '../wiki?q=1'">"#,
