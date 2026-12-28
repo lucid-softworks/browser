@@ -3352,6 +3352,203 @@ mod tests {
     }
 
     #[test]
+    fn elements_keep_their_interface_when_a_page_reuses_its_name() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var HTMLTableCellElement = function () {}, HTMLElement = {}, SVGAElement = null;
+                window.Element = function Element() {};
+                var td = document.createElement("td"), custom = document.createElement("x-a");
+                var a = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                td.colSpan = 3; custom.title = "t"; a.ariaLabel = "l";
+                [td.outerHTML, custom.getAttribute("title"), a.getAttribute("aria-label")].join("|");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("<td colspan=\"3\"></td>|t|l"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn aria_element_references_work_on_non_extensible_elements() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var label = document.body.appendChild(document.createElement("span"));
+                    label.id = "name";
+                    var el = Object.preventExtensions(document.body.appendChild(document.createElement("div")));
+                    r.push(el.ariaLabelledByElements === null && el.ariaActiveDescendantElement === null);
+                    el.ariaLabelledByElements = [label];
+                    el.ariaActiveDescendantElement = label;
+                    r.push(el.ariaLabelledByElements[0] === label && el.ariaActiveDescendantElement === label);
+                    r.push(el.ariaLabelledByElements === el.ariaLabelledByElements);
+                    el.setAttribute("aria-labelledby", "nobody");
+                    r.push(el.ariaLabelledByElements.length === 0);
+                    el.setAttribute("aria-labelledby", "name");
+                    r.push(el.ariaLabelledByElements[0] === label);
+                    return r.join("|");
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true|true|true|true|true"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn image_constructor_returns_an_insertable_img_element() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var img = new Image(3, 4);
+                img.alt = "a"; img.src = "x.png";
+                document.body.appendChild(img);
+                [img.tagName, img instanceof HTMLImageElement, Image.prototype === HTMLImageElement.prototype,
+                 img.width, img.height, img.src, new Image().complete, img.complete,
+                 document.body.innerHTML].join("|");
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some(
+                "IMG|true|true|3|4|https://example.com/x.png|true|false|\
+                 <img width=\"3\" height=\"4\" alt=\"a\" src=\"x.png\">"
+            ),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn custom_element_class_can_define_a_reflected_attribute() {
+        let doc = html::parse("<html><body></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                customElements.define("x-card", class extends HTMLElement {
+                    get title() { return "card:" + (this.getAttribute("title") || ""); }
+                    set title(v) { this.setAttribute("title", v + "!"); }
+                });
+                var card = document.createElement("x-card");
+                card.title = "a";
+                card.title + "|" + card.getAttribute("title");
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("card:a!|a!"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn aria_element_reflection_single_and_array() {
+        // ARIA element reflection: ariaActiveDescendantElement (single Element) and the
+        // FrozenArray<Element> family. Covers content-attribute fallback, IDL set emptying the
+        // content attribute + storing the reference, null clearing it, and a setAttribute reset.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"
+                var p = document.createElement("div");
+                var a = document.createElement("div"); a.id = "a";
+                var b = document.createElement("div"); b.id = "b";
+                document.body.appendChild(p);
+                document.body.appendChild(a);
+                document.body.appendChild(b);
+                var r = [];
+                // Content-attribute fallback resolves the IDREF to the element.
+                p.setAttribute("aria-activedescendant", "a");
+                r.push(p.ariaActiveDescendantElement === a);     // true
+                // IDL set stores the reference and empties the content attribute.
+                p.ariaActiveDescendantElement = b;
+                r.push(p.getAttribute("aria-activedescendant")); // ""
+                r.push(p.ariaActiveDescendantElement === b);     // true
+                // setAttribute clears the explicit reference (falls back to IDREF lookup).
+                p.setAttribute("aria-activedescendant", "a");
+                r.push(p.ariaActiveDescendantElement === a);     // true
+                // null removes the content attribute.
+                p.ariaActiveDescendantElement = null;
+                r.push(p.hasAttribute("aria-activedescendant")); // false
+                // FrozenArray family: parsed IDREF list, caching invariant, and type checking.
+                p.setAttribute("aria-describedby", "a b");
+                r.push(p.ariaDescribedByElements.length);        // 2
+                r.push(p.ariaDescribedByElements === p.ariaDescribedByElements); // true (cached)
+                p.ariaDescribedByElements = [b];
+                r.push(p.getAttribute("aria-describedby"));      // ""
+                r.push(p.ariaDescribedByElements[0] === b);      // true
+                var threw = false;
+                try { p.ariaControlsElements = [1]; } catch (e) { threw = e instanceof TypeError; }
+                r.push(threw);                                   // true
+                r.join("|");
+            "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("true||true|true|false|2|true||true|true")
+        );
+    }
+
+    #[test]
+    fn create_element_ns_records_namespace_prefix_localname_and_preserves_case() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![
+                r#"var e = document.createElementNS("http://www.w3.org/2000/svg", "svg:Rect");
+                    [e.namespaceURI, e.prefix, e.localName, e.tagName, e.nodeName].join("|")"#
+                    .to_string(),
+            ],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        // Non-HTML namespace preserves the qualifiedName case for tagName/nodeName.
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("http://www.w3.org/2000/svg|svg|Rect|svg:Rect|svg:Rect")
+        );
+    }
+
+    #[test]
+    fn create_element_ns_prefix_without_namespace_throws_namespace_error() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var name=null, code=null;
+                    try { document.createElementNS(null, "p:foo"); }
+                    catch (e) { name=e.name; code=e.code; }
+                    [name, code].join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("NamespaceError|14"));
+    }
+
+    #[test]
     fn attributes_and_child_collections_work_on_non_extensible_nodes() {
         // These are created on first read, which may come after script has made the wrapper
         // non-extensible.
@@ -3495,6 +3692,265 @@ mod tests {
             Some(["true"; 8].join("|")),
             "err: {:?}",
             out[0].error
+        );
+    }
+
+    #[test]
+    fn create_attribute_lowercases_in_html_document() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var a = document.createAttribute("Foo");
+                    [a.name, a.localName, a.value, a.nodeName, a.namespaceURI, a.prefix].join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("foo|foo||foo||"));
+    }
+
+    #[test]
+    fn node_members_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body><div id=a>x<p id=b></p></div></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var a = document.getElementById("a"), b = document.getElementById("b"), text = a.firstChild;
+                    // A wrapper has nothing of its own for script to see.
+                    r.push(Object.keys(a).length === 0 && Object.keys(text).length === 0);
+                    r.push("getAttribute" in Element.prototype && !("getAttribute" in text));
+                    r.push("data" in CharacterData.prototype && !("data" in a) && "splitText" in Text.prototype);
+                    r.push("querySelector" in DocumentFragment.prototype && !("querySelector" in text));
+                    // Attribute nodes, namespaced attributes and collections stay per element.
+                    a.setAttributeNS("urn:x", "x:k", "1"); a.setAttribute("k", "2");
+                    r.push(a.getAttributeNS("urn:x", "k") === "1" && a.getAttribute("x:k") === "1" && a.getAttribute("k") === "2");
+                    r.push(!b.hasAttribute("k") && b.attributes.length === 1 && a.attributes === a.attributes);
+                    r.push(a.getAttributeNode("k") === a.attributes.k && a.attributes.k.ownerElement === a);
+                    r.push(a.childNodes === a.childNodes && a.childNodes !== b.childNodes && a.children[0] === b);
+                    // Interface methods work on any receiver, and reject what isn't a node.
+                    Node.prototype.appendChild.call(b, document.createTextNode("y"));
+                    r.push(b.textContent === "y" && a.lastChild === b && text.nextSibling === b);
+                    [function () { Node.prototype.nodeType; },
+                     function () { Element.prototype.getAttribute.call({}, "id"); },
+                     function () { Node.prototype.appendChild.call({}, b); },
+                     function () { a.appendChild({}); }].forEach(function (f) {
+                        try { f(); r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    });
+                    // An override on the interface is used, as is one in a custom element class.
+                    var original = Element.prototype.setAttribute;
+                    Element.prototype.setAttribute = function (n, v) { return original.call(this, n, v + "!"); };
+                    b.setAttribute("q", "1"); Element.prototype.setAttribute = original;
+                    r.push(b.getAttribute("q") === "1!");
+                    customElements.define("x-list", class extends HTMLElement { append(v) { this.last = v; } });
+                    var list = document.createElement("x-list"); list.append("item");
+                    r.push(list.last === "item" && list.childNodes.length === 0);
+                    // Nodes outside the arena answer too.
+                    var bare = new Document(), attr = a.getAttributeNode("k");
+                    r.push(bare.nodeType === 9 && bare.childNodes.length === 0);
+                    r.push(attr.parentNode === null && attr.childNodes.length === 0);
+                    var copy = document.importNode(attr);
+                    r.push(copy !== attr && copy.name === "k" && copy.value === "2" && copy.ownerElement === null);
+                    var pi = document.createProcessingInstruction("t", 'a="1"');
+                    r.push(typeof pi.getAttribute === "function" && !("attributes" in pi));
+                    b.setAttributeNS("urn:x", "toString", "1");
+                    r.push(typeof b.attributes.toString === "function");
+                    return r.indexOf(false) + "/" + r.length;
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1/20"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn get_elements_by_tag_name_ns_matches_namespace_and_localname() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var svg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+                    var html = document.createElement("rect");
+                    document.body.appendChild(svg);
+                    document.body.appendChild(html);
+                    var svgMatches = document.getElementsByTagNameNS("http://www.w3.org/2000/svg", "rect");
+                    var starMatches = document.getElementsByTagNameNS("*", "rect");
+                    [svgMatches.length, svgMatches[0].namespaceURI, starMatches.length].join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("1|http://www.w3.org/2000/svg|2")
+        );
+    }
+
+    #[test]
+    fn element_members_live_on_interface_prototypes() {
+        let doc = html::parse("<html><body><div id=a><p id=b></p></div></body></html>");
+        let (_d, out) = run_with_dom(
+            doc,
+            vec![r#"
+                (function () {
+                    var r = [];
+                    var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+                    var a = document.getElementById("a"), b = document.getElementById("b");
+                    ["classList", "dataset", "scrollTop", "getBoundingClientRect", "onclick",
+                     "addEventListener", "ownerDocument"].forEach(function (k) {
+                        r.push(!own(a, k) && k in a);
+                    });
+                    // Listener state is per element, and handlers still run in tree order.
+                    var log = [];
+                    a.addEventListener("click", function () { log.push("a"); });
+                    b.onclick = function () { log.push("b"); };
+                    r.push(a.onclick === null && HTMLElement.prototype.hasOwnProperty("onclick"));
+                    b.click();
+                    r.push(log.join("") === "ba");
+                    // Per-element objects keep their identity and don't leak between elements.
+                    a.classList.add("x"); a.dataset.k = "v"; a.style.color = "red";
+                    r.push(a.classList === a.classList && b.className === "" && b.dataset.k === undefined);
+                    r.push(a.dataset === a.dataset && a.style === a.style && b.style.color === "");
+                    // Members only exist where the interface has them.
+                    var text = document.createTextNode("t");
+                    r.push(!("classList" in text) && !("onclick" in text) && "addEventListener" in text);
+                    r.push(!("submit" in a) && "submit" in document.createElement("form"));
+                    r.push(!("play" in a) && "play" in document.createElement("video"));
+                    // Patching the interface reaches every element, as analytics scripts expect.
+                    var click = Element.prototype.click;
+                    Element.prototype.click = function () { log.push("patched"); return click.call(this); };
+                    b.click(); Element.prototype.click = click;
+                    r.push(log.join() === "b,a,patched,b,a");
+                    try { EventTarget.prototype.addEventListener.call({}, "x", function () {}); r.push(false); }
+                    catch (e) { r.push(e instanceof TypeError); }
+                    try { Element.prototype.classList; r.push(false); } catch (e) { r.push(e instanceof TypeError); }
+                    return r.indexOf(false) + "/" + r.length;
+                })();
+            "#
+            .to_string()],
+            "",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("-1/17"),
+            "err: {:?}",
+            out[0].error
+        );
+    }
+
+    #[test]
+    fn parsed_html_element_reports_html_namespace_and_case() {
+        // Elements that came from parsed HTML (no createElement metadata) still report the HTML
+        // namespace, a lowercase localName and an uppercase tagName.
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var b = document.body;
+                    [b.namespaceURI, b.localName, b.tagName, b.prefix].join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("http://www.w3.org/1999/xhtml|body|BODY|")
+        );
+    }
+
+    #[test]
+    fn captured_element_attribute_methods_bypass_overrides_and_preserve_reactions() {
+        let (doc, _) = doc_with_body("");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            const {getAttribute, setAttribute, removeAttribute, hasAttribute} = Element.prototype;
+            const changes = [];
+            class Item extends HTMLElement {
+                static get observedAttributes() { return ["data-v"]; }
+                attributeChangedCallback(k, old, value) { changes.push(old + ">" + value); }
+                setAttribute() { throw new Error("unexpected override"); }
+            }
+            customElements.define("x-item", Item);
+            const el = document.createElement("x-item");
+            setAttribute.call(el, "DATA-V", 42);
+            const value = getAttribute.call(el, "data-v");
+            removeAttribute.call(el, "data-v");
+            let rejected = false;
+            try { getAttribute.call(document.createTextNode(""), "id"); }
+            catch (e) { rejected = e instanceof TypeError; }
+            [Object.hasOwn(el, "setAttribute"), value, hasAttribute.call(el, "data-v"),
+             changes.join(","), rejected].join("|")
+            "#
+            .into()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("false|42|false|null>42,42>null|true")
+        );
+    }
+
+    #[test]
+    fn set_attribute_lowercases_name_on_html_element() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![r#"var d = document.createElement("div");
+                    d.setAttribute("DATA-X", "1");
+                    [d.attributes[0].localName, d.getAttribute("data-x")].join("|")"#
+                .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("data-x|1"));
+    }
+
+    #[test]
+    fn window_self_globalthis_are_aliased_objects() {
+        let (doc, _) = doc_with_body("");
+        let (_doc, out) = run_with_dom(
+            doc,
+            vec![
+                "typeof window === 'object' && typeof self === 'object' && window === self && window === globalThis"
+                    .to_string(),
+                "window.foo = 123; foo".to_string(),
+            ],
+            "https://example.com/",
+        );
+        assert_eq!(out[0].error, None, "{:?}", out[0]);
+        assert_eq!(out[0].value.as_deref(), Some("true"));
+        // Setting a property on `window` creates a global.
+        assert_eq!(out[1].value.as_deref(), Some("123"));
+    }
+
+    #[test]
+    fn event_subclasses_and_legacy_factories_keep_independent_state() {
+        let out = env_eval(
+            "https://example.test/",
+            r#"
+            class Gesture extends PointerEvent { label() { return this.pointerType; } }
+            let e=new Gesture("tap",{pointerType:"pen",clientX:12,ctrlKey:true});
+            let result=[e instanceof Gesture,e instanceof MouseEvent,e.label(),e.clientX,e.getModifierState("Control")];
+            let a=new MessageEvent("x"), b=document.createEvent("MessageEvent");
+            result.push(a.ports!==b.ports);
+            let items=[{name:"session"}], change=new CookieChangeEvent("change",{changed:items});
+            items.length=0;
+            result.push(Object.isFrozen(change.changed), change.changed===change.changed, change.changed.length);
+            try {Event.prototype.stopPropagation.call(Object.create(e));}catch(err){result.push(err.name);}
+            result.join("|")
+        "#,
+        );
+        assert_eq!(out.error, None);
+        assert_eq!(
+            out.value.as_deref(),
+            Some("true|true|pen|12|true|true|true|true|1|TypeError")
         );
     }
 
@@ -3654,462 +4110,6 @@ mod tests {
             Some("true|true|true|true|true|true||true|2"),
             "err: {:?}",
             out[0].error
-        );
-    }
-
-    #[test]
-    fn elements_keep_their_interface_when_a_page_reuses_its_name() {
-        let doc = html::parse("<html><body></body></html>");
-        let (_d, out) = run_with_dom(
-            doc,
-            vec![r#"
-                var HTMLTableCellElement = function () {}, HTMLElement = {}, SVGAElement = null;
-                window.Element = function Element() {};
-                var td = document.createElement("td"), custom = document.createElement("x-a");
-                var a = document.createElementNS("http://www.w3.org/2000/svg", "a");
-                td.colSpan = 3; custom.title = "t"; a.ariaLabel = "l";
-                [td.outerHTML, custom.getAttribute("title"), a.getAttribute("aria-label")].join("|");
-            "#
-            .to_string()],
-            "",
-        );
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("<td colspan=\"3\"></td>|t|l"),
-            "err: {:?}",
-            out[0].error
-        );
-    }
-
-    #[test]
-    fn aria_element_references_work_on_non_extensible_elements() {
-        let doc = html::parse("<html><body></body></html>");
-        let (_d, out) = run_with_dom(
-            doc,
-            vec![r#"
-                (function () {
-                    var r = [];
-                    var label = document.body.appendChild(document.createElement("span"));
-                    label.id = "name";
-                    var el = Object.preventExtensions(document.body.appendChild(document.createElement("div")));
-                    r.push(el.ariaLabelledByElements === null && el.ariaActiveDescendantElement === null);
-                    el.ariaLabelledByElements = [label];
-                    el.ariaActiveDescendantElement = label;
-                    r.push(el.ariaLabelledByElements[0] === label && el.ariaActiveDescendantElement === label);
-                    r.push(el.ariaLabelledByElements === el.ariaLabelledByElements);
-                    el.setAttribute("aria-labelledby", "nobody");
-                    r.push(el.ariaLabelledByElements.length === 0);
-                    el.setAttribute("aria-labelledby", "name");
-                    r.push(el.ariaLabelledByElements[0] === label);
-                    return r.join("|");
-                })();
-            "#
-            .to_string()],
-            "",
-        );
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("true|true|true|true|true"),
-            "err: {:?}",
-            out[0].error
-        );
-    }
-
-    #[test]
-    fn image_constructor_returns_an_insertable_img_element() {
-        let doc = html::parse("<html><body></body></html>");
-        let (_d, out) = run_with_dom(
-            doc,
-            vec![r#"
-                var img = new Image(3, 4);
-                img.alt = "a"; img.src = "x.png";
-                document.body.appendChild(img);
-                [img.tagName, img instanceof HTMLImageElement, Image.prototype === HTMLImageElement.prototype,
-                 img.width, img.height, img.src, new Image().complete, img.complete,
-                 document.body.innerHTML].join("|");
-            "#
-            .to_string()],
-            "https://example.com/",
-        );
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some(
-                "IMG|true|true|3|4|https://example.com/x.png|true|false|\
-                 <img width=\"3\" height=\"4\" alt=\"a\" src=\"x.png\">"
-            ),
-            "err: {:?}",
-            out[0].error
-        );
-    }
-
-    #[test]
-    fn element_members_live_on_interface_prototypes() {
-        let doc = html::parse("<html><body><div id=a><p id=b></p></div></body></html>");
-        let (_d, out) = run_with_dom(
-            doc,
-            vec![r#"
-                (function () {
-                    var r = [];
-                    var own = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
-                    var a = document.getElementById("a"), b = document.getElementById("b");
-                    ["classList", "dataset", "scrollTop", "getBoundingClientRect", "onclick",
-                     "addEventListener", "ownerDocument"].forEach(function (k) {
-                        r.push(!own(a, k) && k in a);
-                    });
-                    // Listener state is per element, and handlers still run in tree order.
-                    var log = [];
-                    a.addEventListener("click", function () { log.push("a"); });
-                    b.onclick = function () { log.push("b"); };
-                    r.push(a.onclick === null && HTMLElement.prototype.hasOwnProperty("onclick"));
-                    b.click();
-                    r.push(log.join("") === "ba");
-                    // Per-element objects keep their identity and don't leak between elements.
-                    a.classList.add("x"); a.dataset.k = "v"; a.style.color = "red";
-                    r.push(a.classList === a.classList && b.className === "" && b.dataset.k === undefined);
-                    r.push(a.dataset === a.dataset && a.style === a.style && b.style.color === "");
-                    // Members only exist where the interface has them.
-                    var text = document.createTextNode("t");
-                    r.push(!("classList" in text) && !("onclick" in text) && "addEventListener" in text);
-                    r.push(!("submit" in a) && "submit" in document.createElement("form"));
-                    r.push(!("play" in a) && "play" in document.createElement("video"));
-                    // Patching the interface reaches every element, as analytics scripts expect.
-                    var click = Element.prototype.click;
-                    Element.prototype.click = function () { log.push("patched"); return click.call(this); };
-                    b.click(); Element.prototype.click = click;
-                    r.push(log.join() === "b,a,patched,b,a");
-                    try { EventTarget.prototype.addEventListener.call({}, "x", function () {}); r.push(false); }
-                    catch (e) { r.push(e instanceof TypeError); }
-                    try { Element.prototype.classList; r.push(false); } catch (e) { r.push(e instanceof TypeError); }
-                    return r.indexOf(false) + "/" + r.length;
-                })();
-            "#
-            .to_string()],
-            "",
-        );
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("-1/17"),
-            "err: {:?}",
-            out[0].error
-        );
-    }
-
-    #[test]
-    fn node_members_live_on_interface_prototypes() {
-        let doc = html::parse("<html><body><div id=a>x<p id=b></p></div></body></html>");
-        let (_d, out) = run_with_dom(
-            doc,
-            vec![r#"
-                (function () {
-                    var r = [];
-                    var a = document.getElementById("a"), b = document.getElementById("b"), text = a.firstChild;
-                    // A wrapper has nothing of its own for script to see.
-                    r.push(Object.keys(a).length === 0 && Object.keys(text).length === 0);
-                    r.push("getAttribute" in Element.prototype && !("getAttribute" in text));
-                    r.push("data" in CharacterData.prototype && !("data" in a) && "splitText" in Text.prototype);
-                    r.push("querySelector" in DocumentFragment.prototype && !("querySelector" in text));
-                    // Attribute nodes, namespaced attributes and collections stay per element.
-                    a.setAttributeNS("urn:x", "x:k", "1"); a.setAttribute("k", "2");
-                    r.push(a.getAttributeNS("urn:x", "k") === "1" && a.getAttribute("x:k") === "1" && a.getAttribute("k") === "2");
-                    r.push(!b.hasAttribute("k") && b.attributes.length === 1 && a.attributes === a.attributes);
-                    r.push(a.getAttributeNode("k") === a.attributes.k && a.attributes.k.ownerElement === a);
-                    r.push(a.childNodes === a.childNodes && a.childNodes !== b.childNodes && a.children[0] === b);
-                    // Interface methods work on any receiver, and reject what isn't a node.
-                    Node.prototype.appendChild.call(b, document.createTextNode("y"));
-                    r.push(b.textContent === "y" && a.lastChild === b && text.nextSibling === b);
-                    [function () { Node.prototype.nodeType; },
-                     function () { Element.prototype.getAttribute.call({}, "id"); },
-                     function () { Node.prototype.appendChild.call({}, b); },
-                     function () { a.appendChild({}); }].forEach(function (f) {
-                        try { f(); r.push(false); } catch (e) { r.push(e instanceof TypeError); }
-                    });
-                    // An override on the interface is used, as is one in a custom element class.
-                    var original = Element.prototype.setAttribute;
-                    Element.prototype.setAttribute = function (n, v) { return original.call(this, n, v + "!"); };
-                    b.setAttribute("q", "1"); Element.prototype.setAttribute = original;
-                    r.push(b.getAttribute("q") === "1!");
-                    customElements.define("x-list", class extends HTMLElement { append(v) { this.last = v; } });
-                    var list = document.createElement("x-list"); list.append("item");
-                    r.push(list.last === "item" && list.childNodes.length === 0);
-                    // Nodes outside the arena answer too.
-                    var bare = new Document(), attr = a.getAttributeNode("k");
-                    r.push(bare.nodeType === 9 && bare.childNodes.length === 0);
-                    r.push(attr.parentNode === null && attr.childNodes.length === 0);
-                    var copy = document.importNode(attr);
-                    r.push(copy !== attr && copy.name === "k" && copy.value === "2" && copy.ownerElement === null);
-                    var pi = document.createProcessingInstruction("t", 'a="1"');
-                    r.push(typeof pi.getAttribute === "function" && !("attributes" in pi));
-                    b.setAttributeNS("urn:x", "toString", "1");
-                    r.push(typeof b.attributes.toString === "function");
-                    return r.indexOf(false) + "/" + r.length;
-                })();
-            "#
-            .to_string()],
-            "",
-        );
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("-1/20"),
-            "err: {:?}",
-            out[0].error
-        );
-    }
-
-    #[test]
-    fn custom_element_class_can_define_a_reflected_attribute() {
-        let doc = html::parse("<html><body></body></html>");
-        let (_d, out) = run_with_dom(
-            doc,
-            vec![r#"
-                customElements.define("x-card", class extends HTMLElement {
-                    get title() { return "card:" + (this.getAttribute("title") || ""); }
-                    set title(v) { this.setAttribute("title", v + "!"); }
-                });
-                var card = document.createElement("x-card");
-                card.title = "a";
-                card.title + "|" + card.getAttribute("title");
-            "#
-            .to_string()],
-            "",
-        );
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("card:a!|a!"),
-            "err: {:?}",
-            out[0].error
-        );
-    }
-
-    #[test]
-    fn aria_element_reflection_single_and_array() {
-        // ARIA element reflection: ariaActiveDescendantElement (single Element) and the
-        // FrozenArray<Element> family. Covers content-attribute fallback, IDL set emptying the
-        // content attribute + storing the reference, null clearing it, and a setAttribute reset.
-        let (doc, _) = doc_with_body("");
-        let (_doc, out) = run_with_dom(
-            doc,
-            vec![r#"
-                var p = document.createElement("div");
-                var a = document.createElement("div"); a.id = "a";
-                var b = document.createElement("div"); b.id = "b";
-                document.body.appendChild(p);
-                document.body.appendChild(a);
-                document.body.appendChild(b);
-                var r = [];
-                // Content-attribute fallback resolves the IDREF to the element.
-                p.setAttribute("aria-activedescendant", "a");
-                r.push(p.ariaActiveDescendantElement === a);     // true
-                // IDL set stores the reference and empties the content attribute.
-                p.ariaActiveDescendantElement = b;
-                r.push(p.getAttribute("aria-activedescendant")); // ""
-                r.push(p.ariaActiveDescendantElement === b);     // true
-                // setAttribute clears the explicit reference (falls back to IDREF lookup).
-                p.setAttribute("aria-activedescendant", "a");
-                r.push(p.ariaActiveDescendantElement === a);     // true
-                // null removes the content attribute.
-                p.ariaActiveDescendantElement = null;
-                r.push(p.hasAttribute("aria-activedescendant")); // false
-                // FrozenArray family: parsed IDREF list, caching invariant, and type checking.
-                p.setAttribute("aria-describedby", "a b");
-                r.push(p.ariaDescribedByElements.length);        // 2
-                r.push(p.ariaDescribedByElements === p.ariaDescribedByElements); // true (cached)
-                p.ariaDescribedByElements = [b];
-                r.push(p.getAttribute("aria-describedby"));      // ""
-                r.push(p.ariaDescribedByElements[0] === b);      // true
-                var threw = false;
-                try { p.ariaControlsElements = [1]; } catch (e) { threw = e instanceof TypeError; }
-                r.push(threw);                                   // true
-                r.join("|");
-            "#
-            .to_string()],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("true||true|true|false|2|true||true|true")
-        );
-    }
-
-    #[test]
-    fn create_element_ns_records_namespace_prefix_localname_and_preserves_case() {
-        let (doc, _) = doc_with_body("");
-        let (_doc, out) = run_with_dom(
-            doc,
-            vec![
-                r#"var e = document.createElementNS("http://www.w3.org/2000/svg", "svg:Rect");
-                    [e.namespaceURI, e.prefix, e.localName, e.tagName, e.nodeName].join("|")"#
-                    .to_string(),
-            ],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        // Non-HTML namespace preserves the qualifiedName case for tagName/nodeName.
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("http://www.w3.org/2000/svg|svg|Rect|svg:Rect|svg:Rect")
-        );
-    }
-
-    #[test]
-    fn create_element_ns_prefix_without_namespace_throws_namespace_error() {
-        let (doc, _) = doc_with_body("");
-        let (_doc, out) = run_with_dom(
-            doc,
-            vec![r#"var name=null, code=null;
-                    try { document.createElementNS(null, "p:foo"); }
-                    catch (e) { name=e.name; code=e.code; }
-                    [name, code].join("|")"#
-                .to_string()],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(out[0].value.as_deref(), Some("NamespaceError|14"));
-    }
-
-    #[test]
-    fn create_attribute_lowercases_in_html_document() {
-        let (doc, _) = doc_with_body("");
-        let (_doc, out) = run_with_dom(
-            doc,
-            vec![r#"var a = document.createAttribute("Foo");
-                    [a.name, a.localName, a.value, a.nodeName, a.namespaceURI, a.prefix].join("|")"#
-                .to_string()],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(out[0].value.as_deref(), Some("foo|foo||foo||"));
-    }
-
-    #[test]
-    fn get_elements_by_tag_name_ns_matches_namespace_and_localname() {
-        let (doc, _) = doc_with_body("");
-        let (_doc, out) = run_with_dom(
-            doc,
-            vec![r#"var svg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-                    var html = document.createElement("rect");
-                    document.body.appendChild(svg);
-                    document.body.appendChild(html);
-                    var svgMatches = document.getElementsByTagNameNS("http://www.w3.org/2000/svg", "rect");
-                    var starMatches = document.getElementsByTagNameNS("*", "rect");
-                    [svgMatches.length, svgMatches[0].namespaceURI, starMatches.length].join("|")"#
-                .to_string()],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("1|http://www.w3.org/2000/svg|2")
-        );
-    }
-
-    #[test]
-    fn parsed_html_element_reports_html_namespace_and_case() {
-        // Elements that came from parsed HTML (no createElement metadata) still report the HTML
-        // namespace, a lowercase localName and an uppercase tagName.
-        let (doc, _) = doc_with_body("");
-        let (_doc, out) = run_with_dom(
-            doc,
-            vec![r#"var b = document.body;
-                    [b.namespaceURI, b.localName, b.tagName, b.prefix].join("|")"#
-                .to_string()],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("http://www.w3.org/1999/xhtml|body|BODY|")
-        );
-    }
-
-    #[test]
-    fn captured_element_attribute_methods_bypass_overrides_and_preserve_reactions() {
-        let (doc, _) = doc_with_body("");
-        let (_, out) = run_with_dom(
-            doc,
-            vec![r#"
-            const {getAttribute, setAttribute, removeAttribute, hasAttribute} = Element.prototype;
-            const changes = [];
-            class Item extends HTMLElement {
-                static get observedAttributes() { return ["data-v"]; }
-                attributeChangedCallback(k, old, value) { changes.push(old + ">" + value); }
-                setAttribute() { throw new Error("unexpected override"); }
-            }
-            customElements.define("x-item", Item);
-            const el = document.createElement("x-item");
-            setAttribute.call(el, "DATA-V", 42);
-            const value = getAttribute.call(el, "data-v");
-            removeAttribute.call(el, "data-v");
-            let rejected = false;
-            try { getAttribute.call(document.createTextNode(""), "id"); }
-            catch (e) { rejected = e instanceof TypeError; }
-            [Object.hasOwn(el, "setAttribute"), value, hasAttribute.call(el, "data-v"),
-             changes.join(","), rejected].join("|")
-            "#
-            .into()],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(
-            out[0].value.as_deref(),
-            Some("false|42|false|null>42,42>null|true")
-        );
-    }
-
-    #[test]
-    fn set_attribute_lowercases_name_on_html_element() {
-        let (doc, _) = doc_with_body("");
-        let (_doc, out) = run_with_dom(
-            doc,
-            vec![r#"var d = document.createElement("div");
-                    d.setAttribute("DATA-X", "1");
-                    [d.attributes[0].localName, d.getAttribute("data-x")].join("|")"#
-                .to_string()],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(out[0].value.as_deref(), Some("data-x|1"));
-    }
-
-    #[test]
-    fn window_self_globalthis_are_aliased_objects() {
-        let (doc, _) = doc_with_body("");
-        let (_doc, out) = run_with_dom(
-            doc,
-            vec![
-                "typeof window === 'object' && typeof self === 'object' && window === self && window === globalThis"
-                    .to_string(),
-                "window.foo = 123; foo".to_string(),
-            ],
-            "https://example.com/",
-        );
-        assert_eq!(out[0].error, None, "{:?}", out[0]);
-        assert_eq!(out[0].value.as_deref(), Some("true"));
-        // Setting a property on `window` creates a global.
-        assert_eq!(out[1].value.as_deref(), Some("123"));
-    }
-
-    #[test]
-    fn event_subclasses_and_legacy_factories_keep_independent_state() {
-        let out = env_eval(
-            "https://example.test/",
-            r#"
-            class Gesture extends PointerEvent { label() { return this.pointerType; } }
-            let e=new Gesture("tap",{pointerType:"pen",clientX:12,ctrlKey:true});
-            let result=[e instanceof Gesture,e instanceof MouseEvent,e.label(),e.clientX,e.getModifierState("Control")];
-            let a=new MessageEvent("x"), b=document.createEvent("MessageEvent");
-            result.push(a.ports!==b.ports);
-            let items=[{name:"session"}], change=new CookieChangeEvent("change",{changed:items});
-            items.length=0;
-            result.push(Object.isFrozen(change.changed), change.changed===change.changed, change.changed.length);
-            try {Event.prototype.stopPropagation.call(Object.create(e));}catch(err){result.push(err.name);}
-            result.join("|")
-        "#,
-        );
-        assert_eq!(out.error, None);
-        assert_eq!(
-            out.value.as_deref(),
-            Some("true|true|pen|12|true|true|true|true|1|TypeError")
         );
     }
 
