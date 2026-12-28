@@ -445,7 +445,13 @@ fn intrinsic_line_width(
                     let margin = child.dimensions.margin;
                     max_inline += width + margin.left + margin.right;
                 }
-                BoxContent::Inline => pending.push(&child.children),
+                BoxContent::Inline => {
+                    // The line builder attaches wrapper padding to the first and last
+                    // fragments. Reserve both edges once in the unwrapped width.
+                    let padding = child.dimensions.padding;
+                    max_inline += padding.left + padding.right;
+                    pending.push(&child.children);
+                }
                 BoxContent::Block | BoxContent::Anonymous => {
                     (left, right) = (0., 0.);
                     // Use specified margins here so a previous layout's resolved auto
