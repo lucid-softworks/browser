@@ -12107,6 +12107,36 @@ mod tests {
     }
 
     #[test]
+    fn fixed_navigation_cell_survives_a_wide_neighbor() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <style>
+                body { margin:0 }
+                table { border-spacing:0 }
+                td { padding:0; vertical-align:top }
+                .wide { width:1200px; height:60px }
+            </style>
+            <table><tr>
+                <td width="160"><a href="news">Recent News</a></td>
+                <td><div class="wide"></div></td>
+            </tr></table>"#,
+            "browser-navigation-table-minimum.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('td'),c=>c.getBoundingClientRect().width).join()"#
+            ),
+            "160,1200"
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(10,8)===document.querySelector('a')"),
+            "true"
+        );
+    }
+
+    #[test]
     fn auto_tables_shrink_and_center_after_sizing_their_columns() {
         for (attrs, width, expected) in [
             ("", 320, "107,106,109"),
