@@ -593,7 +593,9 @@ fn build_module_graph(
                     continue;
                 };
                 let scheme = resolved.split(':').next().unwrap_or("");
-                if !matches!(scheme, "http" | "https" | "file") {
+                if !matches!(scheme, "http" | "https" | "file")
+                    && !(scheme == "ipfs" && page_url.starts_with("ipfs://"))
+                {
                     notes.push(format!("[skipped non-loadable import: {}]", sp.spec));
                     continue;
                 }

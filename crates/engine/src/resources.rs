@@ -397,6 +397,7 @@ pub fn resolve_url(base: &str, href: &str) -> Option<String> {
     let base = wurl::Url::parse(base).ok()?;
     let joined = wurl::Url::parse_with_base(trimmed, &base).ok()?;
     match joined.scheme() {
+        "ipfs" if base.scheme() == "ipfs" => Some(joined.href()),
         "http" | "https" | "file" => Some(joined.href()),
         _ => None,
     }

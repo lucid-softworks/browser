@@ -94,6 +94,7 @@ pub struct Snapshot {
     pub pip: Option<engine::PictureInPictureFrame>,
     pub url: String,
     pub gateway: Option<engine::GatewayAddress>,
+    pub verified_ipfs: bool,
     pub title: String,
     pub loading: bool,
     pub error: Option<String>,
@@ -488,6 +489,7 @@ impl Tab {
         // Ignore any not-yet-published old-document logs when publishing the loading snapshot.
         self.console_count = self.engine.console_lines().len();
         self.snapshot.gateway = engine::GatewayAddress::from_input(&url);
+        self.snapshot.verified_ipfs = false;
         self.snapshot.url = url.clone();
         self.snapshot.loading = true;
         self.snapshot.error = None;
@@ -510,6 +512,7 @@ impl Tab {
             (self.repaint)();
         });
         let destination = self.engine.current_url().unwrap_or(&url);
+        self.snapshot.verified_ipfs = self.engine.verified_ipfs();
         let final_url = self
             .snapshot
             .gateway

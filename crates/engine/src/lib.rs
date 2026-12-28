@@ -252,6 +252,7 @@ pub struct Engine {
     /// origin's `/favicon.ico`) during `load_url`. `None` until one loads. Read by the shell to show
     /// the site icon in the tab and address bar. Cleared at the start of each navigation.
     favicon: Option<DecodedImage>,
+    verified_ipfs: bool,
     /// Decoded `background-image` sources at natural size, keyed by resolved url (fetched once,
     /// shared across boxes that use the same image). Rebuilt per navigation.
     bg_sources: HashMap<String, ImageSource>,

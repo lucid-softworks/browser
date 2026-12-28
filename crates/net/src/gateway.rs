@@ -89,7 +89,7 @@ pub(super) fn tenant(host: &str) -> bool {
 }
 
 // https://specs.ipfs.tech/http-gateways/subdomain-gateway/
-fn label(name: &str, ipns: bool) -> Option<String> {
+pub(super) fn label(name: &str, ipns: bool) -> Option<String> {
     if ipns && name.contains('.') && dns_name(name) {
         let label = name
             .to_ascii_lowercase()
@@ -189,6 +189,9 @@ pub struct GatewayAddress {
 
 impl GatewayAddress {
     pub fn from_input(input: &str) -> Option<Self> {
+        if super::native_ipfs::selected(input.trim()) {
+            return None;
+        }
         resolve(input.trim()).ok()?
     }
 

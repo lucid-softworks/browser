@@ -22,6 +22,7 @@ fn local_gateway() {
         });
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .env("BROWSER_GATEWAY_TEST_CHILD", "1")
+            .env_remove("BROWSER_IPFS_PEER")
             .env("BROWSER_IPFS_GATEWAY", format!("http://localhost:{port}"))
             .env("BROWSER_ENS_GATEWAY", "https://eth.example")
             .env("NET_CACHE_DIR", "")
