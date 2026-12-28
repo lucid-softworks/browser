@@ -131,6 +131,7 @@ pub(super) fn paint(
                 size * scale,
                 color,
                 bold,
+                false,
                 0.,
             );
         };

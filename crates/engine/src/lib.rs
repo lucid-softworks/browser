@@ -11948,6 +11948,47 @@ mod tests {
     }
 
     #[test]
+    fn italic_shears_glyphs_around_the_baseline_without_moving_the_pen() {
+        struct Stroke;
+        impl GlyphRasterizer for Stroke {
+            fn advance(&self, _: char, _: f32) -> f32 {
+                6.
+            }
+            fn rasterize(&self, _: char, _: f32) -> Option<paint::GlyphBitmap> {
+                Some(paint::GlyphBitmap {
+                    width: 1,
+                    height: 9,
+                    left: 0,
+                    top: -4,
+                    advance: 6.,
+                    coverage: vec![255; 9],
+                })
+            }
+        }
+        for italic in [false, true] {
+            let mut fb = Framebuffer::new(8, 9);
+            let end = draw_run(
+                &mut fb,
+                &Stroke,
+                "I",
+                2.,
+                4.,
+                9.,
+                Color::WHITE,
+                false,
+                italic,
+                1.,
+            );
+            assert_eq!(end, 9.);
+            let red = |x: usize, y: usize| fb.pixels[4 * (8 * y + x)];
+            assert_eq!(red(2, 4), 255);
+            assert_eq!(red(2 + usize::from(italic), 0), 255);
+            assert_eq!(red(2 - usize::from(italic), 8), 255);
+            assert_eq!(red(3, 2), if italic { 128 } else { 0 });
+        }
+    }
+
+    #[test]
     fn pair_kerning_matches_painted_advance() {
         use layout::TextMeasurer;
         let Some(font) = SystemFont::load() else {
@@ -11966,7 +12007,18 @@ mod tests {
         let mut fb = Framebuffer::new(120, 50);
         let expected =
             font.advance('A', 24.) + font.advance('V', 24.) + font.kerning('A', 'V', 24.);
-        let end = draw_run(&mut fb, &run, "AV", 0., 30., 24., Color::BLACK, false, 1.);
+        let end = draw_run(
+            &mut fb,
+            &run,
+            "AV",
+            0.,
+            30.,
+            24.,
+            Color::BLACK,
+            false,
+            false,
+            1.,
+        );
         assert!((m.text_width("AV", 24., 400., None) - expected).abs() < 0.01);
         assert!((end - expected - 2.).abs() < 0.01);
     }
@@ -11991,7 +12043,18 @@ mod tests {
         assert!(run.synthetic_bold());
         let mut fb = Framebuffer::new(400, 50);
         let text = "A heading with spaces";
-        let end = draw_run(&mut fb, &run, text, 0., 30., 24., Color::BLACK, true, 0.);
+        let end = draw_run(
+            &mut fb,
+            &run,
+            text,
+            0.,
+            30.,
+            24.,
+            Color::BLACK,
+            true,
+            false,
+            0.,
+        );
         assert!((m.text_width(text, 24., 700., None) - end).abs() < 0.01);
     }
 

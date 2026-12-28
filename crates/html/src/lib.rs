@@ -838,6 +838,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn reconstruct_formatting(&mut self) {
+        for el in std::mem::take(&mut self.pending_formatting) {
+            let id = self.fragment_insert(NodeData::Element(el), true);
+            self.open.push(id);
+        }
+    }
+
     fn flush_text(&mut self) {
         if self.text_buf.is_empty() {
             return;
@@ -859,10 +866,7 @@ impl<'a> Parser<'a> {
                 self.ensure_body();
             }
         }
-        for el in std::mem::take(&mut self.pending_formatting) {
-            let id = self.fragment_insert(NodeData::Element(el), true);
-            self.open.push(id);
-        }
+        self.reconstruct_formatting();
         let text = std::mem::take(&mut self.text_buf);
         let foster = !text.trim().is_empty();
         self.fragment_insert(NodeData::Text(text), foster);
@@ -1167,6 +1171,9 @@ impl<'a> Parser<'a> {
             _ => {}
         }
 
+        if tag == "br" {
+            self.reconstruct_formatting();
+        }
         self.fragment_table_start(&tag);
         let parent = self.current_parent();
         let namespace = match &self.doc.get(parent).data {
@@ -1332,25 +1339,30 @@ impl<'a> Parser<'a> {
             )
     }
 
-    /// The simple adoption agency case where the current paragraph is the direct
-    /// child of a misnested formatting element. Move the paragraph after that
-    /// element and wrap its existing contents in a clone. Subsequent text stays
-    /// inside the paragraph, outside the formatting that just ended.
-    fn adopt_paragraph(&mut self, idx: usize) -> bool {
-        let Some(&paragraph) = self.open.last() else {
+    /// Handle a misnested formatting end tag across a block. Move the block
+    /// after the formatting element and wrap its existing contents in a clone.
+    /// Formatting inside that block resumes on the next run of inline content.
+    fn adopt_block(&mut self, idx: usize) -> bool {
+        let Some(&child) = self.open.get(idx + 1) else {
             return false;
         };
-        if self.open.len() < idx + 2 {
+        let formatting = self.open[idx];
+        let direct = matches!(self.tag_of(child), "p" | "center" | "div" | "blockquote");
+        let block_idx = if direct { idx + 1 } else { self.open.len() - 1 };
+        let block = self.open[block_idx];
+        let trailing = &self.open[block_idx + 1..];
+        if !trailing.iter().all(|&id| {
+            matches!(&self.doc.get(id).data,
+            NodeData::Element(el) if is_formatting(el))
+        }) {
             return false;
         }
-        let formatting = self.open[idx];
-        let direct = self.open.len() == idx + 2 && self.tag_of(paragraph) == "p";
         // In fragments a special block can be separated from the formatting
         // element by inline wrappers. Keep those wrappers in their old parent.
         if !direct
             && (self.context.is_none()
                 || !matches!(
-                    self.tag_of(paragraph),
+                    self.tag_of(block),
                     "p" | "article" | "aside" | "div" | "section" | "nav" | "main" | "blockquote"
                 )
                 || self.open[idx + 1..self.open.len() - 1].iter().any(|&id| {
@@ -1362,48 +1374,35 @@ impl<'a> Parser<'a> {
         {
             return false;
         }
-        let block_parent = self.open[self.open.len() - 2];
+        let block_parent = self.open[block_idx - 1];
         let NodeData::Element(el) = &self.doc.get(formatting).data else {
             return false;
         };
-        if el.namespace.is_some()
-            || !matches!(
-                el.tag.as_str(),
-                "a" | "b"
-                    | "big"
-                    | "code"
-                    | "em"
-                    | "font"
-                    | "i"
-                    | "nobr"
-                    | "s"
-                    | "small"
-                    | "strike"
-                    | "strong"
-                    | "tt"
-                    | "u"
-            )
-            || self.doc.get(block_parent).children.last() != Some(&paragraph)
-        {
+        if !is_formatting(el) || self.doc.get(block_parent).children.last() != Some(&block) {
             return false;
         }
         let Some(parent) = self.doc.get(formatting).parent else {
             return false;
         };
-        // The open paragraph is the last child, since insertion is append-only.
+        // The open block is the last child, since insertion is append-only.
         let copy = el.clone();
         self.doc.get_mut(block_parent).children.pop();
-        self.doc.get_mut(parent).children.push(paragraph);
-        self.doc.get_mut(paragraph).parent = Some(parent);
+        self.doc.get_mut(parent).children.push(block);
+        self.doc.get_mut(block).parent = Some(parent);
 
-        let contents = std::mem::take(&mut self.doc.get_mut(paragraph).children);
-        let wrapper = self.doc.append_child(paragraph, NodeData::Element(copy));
+        let contents = std::mem::take(&mut self.doc.get_mut(block).children);
+        let wrapper = self.doc.append_child(block, NodeData::Element(copy));
         for &child in &contents {
             self.doc.get_mut(child).parent = Some(wrapper);
         }
         self.doc.get_mut(wrapper).children = contents;
+        for &id in trailing {
+            if let NodeData::Element(el) = &self.doc.get(id).data {
+                self.pending_formatting.push(el.clone());
+            }
+        }
         self.open.truncate(idx);
-        self.open.push(paragraph);
+        self.open.push(block);
         true
     }
 
@@ -1500,7 +1499,7 @@ impl<'a> Parser<'a> {
                 .and_then(|b| self.open.iter().rposition(|&id| id == b))
                 .map(|i| i + 1)
                 .unwrap_or(0);
-            if idx >= floor && !self.adopt_paragraph(idx) {
+            if idx >= floor && !self.adopt_block(idx) {
                 // Formatting popped by a misnested closer is reconstructed
                 // when text resumes. Compare original token attributes here,
                 // before the fragment sanitizer can remove any of them.
@@ -1509,24 +1508,7 @@ impl<'a> Parser<'a> {
                         let NodeData::Element(e) = &self.doc.get(id).data else {
                             continue;
                         };
-                        if e.namespace.is_some()
-                            || !matches!(
-                                e.tag.as_str(),
-                                "a" | "b"
-                                    | "big"
-                                    | "code"
-                                    | "em"
-                                    | "font"
-                                    | "i"
-                                    | "nobr"
-                                    | "s"
-                                    | "small"
-                                    | "strike"
-                                    | "strong"
-                                    | "tt"
-                                    | "u"
-                            )
-                        {
+                        if !is_formatting(e) {
                             continue;
                         }
                         let same =
@@ -1652,6 +1634,26 @@ fn processing_instruction(input: &str) -> Option<dom::ProcessingInstructionData>
 
 fn is_tag_name_start(c: u8) -> bool {
     c.is_ascii_alphabetic()
+}
+
+fn is_formatting(el: &ElementData) -> bool {
+    el.namespace.is_none()
+        && matches!(
+            el.tag.as_str(),
+            "a" | "b"
+                | "big"
+                | "code"
+                | "em"
+                | "font"
+                | "i"
+                | "nobr"
+                | "s"
+                | "small"
+                | "strike"
+                | "strong"
+                | "tt"
+                | "u"
+        )
 }
 
 fn is_tag_name_char(c: u8) -> bool {
@@ -2152,6 +2154,21 @@ mod tests {
             assert!(tables.into_iter().all(|id| tag_of(&doc, id) == "table"));
             assert_eq!(tag_of(&doc, body[1]), "p");
         }
+    }
+
+    #[test]
+    fn formatting_across_a_center_keeps_the_break_inside_the_block() {
+        let doc = parse("<b><center><font color=green>title</b></a><br>links</center>");
+        let body = children(&doc, body_of(&doc));
+        assert_eq!(body.len(), 2);
+        let center = body[1];
+        assert_eq!(tag_of(&doc, center), "center");
+        let runs = children(&doc, center);
+        assert_eq!(tag_of(&doc, runs[0]), "b");
+        assert_eq!(tag_of(&doc, runs[1]), "font");
+        let links = children(&doc, runs[1]);
+        assert_eq!(tag_of(&doc, links[0]), "br");
+        assert_eq!(text_of(&doc, links[1]), Some("links"));
     }
 
     #[test]

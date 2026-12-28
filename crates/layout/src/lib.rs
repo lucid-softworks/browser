@@ -7501,6 +7501,44 @@ mod tests {
     }
 
     #[test]
+    fn table_column_reserves_only_non_shrinkable_image_width() {
+        for (rule, expected, margin) in [
+            ("", 160., 6.),
+            ("max-width:80px", 80., 6.),
+            ("max-width:100%", 0., 0.),
+        ] {
+            let mut doc = dom::Document::new();
+            let table = doc.append_element(doc.root(), "table");
+            set_attr(&mut doc, table, "style", "width:240px");
+            let tr = doc.append_element(table, "tr");
+            let cell = doc.append_element(tr, "td");
+            let link = doc.append_element(cell, "a");
+            let img = doc.append_element(link, "img");
+            set_attr(
+                &mut doc,
+                img,
+                "style",
+                &format!("margin-right:{margin}px;{rule}"),
+            );
+            let other = doc.append_element(tr, "td");
+            doc.append_child(other, dom::NodeData::Text("word ".repeat(40)));
+            let styles = style::cascade(&doc, &[]);
+            let images = HashMap::from([(img, (160., 90.))]);
+            let root = layout_document(&doc, &styles, 800., 600., &Stub, &images, None);
+            let image = rect_of(&root, img);
+            assert!(
+                image.x + image.width + margin <= rect_of(&root, other).x + 0.01,
+                "{rule}"
+            );
+            if expected > 0. {
+                assert_eq!(image.width, expected);
+            } else {
+                assert!(image.width < 160.);
+            }
+        }
+    }
+
+    #[test]
     fn table_column_reserves_nowrap_heading_width() {
         for nested in [true, false] {
             let mut doc = dom::Document::new();

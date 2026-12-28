@@ -358,6 +358,23 @@ pub(crate) fn cell_min_content_width(
                 max_word = max_word.max(nested_table_floor(child, styles, measurer));
                 continue;
             }
+            // An image cannot wrap. Reserve its outer width unless it can
+            // shrink with the cell once the percentage basis is known.
+            if matches!(child.content, BoxContent::Image(_)) {
+                let d = child.dimensions;
+                let width = d.content.width;
+                let minimum = match style_of(child, styles) {
+                    Some(cs) if cs.width_pct.is_some() || child.style.svg_ratio_only => 0.,
+                    Some(cs) => match child.max_width(cs) {
+                        Some(style::SizeConstraint::Pct(_)) => 0.,
+                        Some(style::SizeConstraint::Px(limit)) => width.min(limit),
+                        None => width,
+                    },
+                    None => width,
+                };
+                max_word = max_word.max(d.margin_box().width - width + minimum);
+                continue;
+            }
             if matches!(child.content, BoxContent::Block) && explicit_width(child, styles).is_some()
             {
                 max_word = max_word.max(intrinsic_width(child, styles, measurer));
