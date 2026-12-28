@@ -931,6 +931,12 @@ impl Engine {
                 script_scroll_y: 0.,
                 fixed_scroll_y: 0.,
                 fixed_paths: layout::viewport_fixed_paths(&root, &styles),
+                sticky_paths: layout::viewport_sticky_paths(
+                    &root,
+                    &styles,
+                    dh as f32 / self.scale,
+                    self.scale,
+                ),
                 dw,
                 dh,
                 root,
@@ -1374,21 +1380,27 @@ impl Engine {
         // Expensive: cascade + layout (cached across scrolls / repeated renders at this size).
         // When the layout was actually (re)built (first paint, viewport resize, or a DOM mutation
         // invalidated the cache), push the fresh rects to the JS Session so element-geometry reads
-        // stay current. Scroll-only repaints need new rects only when fixed boxes moved in document space.
+        // stay current. Scroll-only repaints need new rects only when viewport-positioned boxes moved in document space.
         let layout_changed = self.ensure_layout(dw, dh, header_h);
         // The painter and hit tester use document coordinates. Compensate for viewport
         // scroll once per fixed subtree, including on a rebuild at a nonzero offset.
-        let fixed_changed = self.layout_cache.as_mut().is_some_and(|cache| {
+        let positioned_changed = self.layout_cache.as_mut().is_some_and(|cache| {
             let y = cache.clamp_scroll_y(self.scroll_y);
             let dy = y - cache.fixed_scroll_y;
-            if dy == 0. || cache.fixed_paths.is_empty() {
+            if dy == 0. {
                 return false;
             }
             cache.fixed_scroll_y = y;
             layout::offset_fixed_boxes(&mut cache.root, &cache.fixed_paths, dy);
-            true
+            let moved = layout::offset_sticky_boxes(
+                &mut cache.root,
+                &mut cache.sticky_paths,
+                &cache.styles,
+                y,
+            );
+            moved || !cache.fixed_paths.is_empty()
         });
-        if layout_changed || fixed_changed {
+        if layout_changed || positioned_changed {
             if layout_changed {
                 // A rebuilt tree is in unscrolled document geometry; reapply every live CSSOM offset.
                 self.element_scroll_offsets.clear();

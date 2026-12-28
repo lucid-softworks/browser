@@ -99,6 +99,7 @@ struct LayoutCache {
     /// Paths to outermost viewport-fixed boxes in the cached tree.
     fixed_paths: Vec<Vec<usize>>,
     fixed_scroll_y: f32,
+    sticky_paths: Vec<layout::StickyPath>,
     dw: u32,
     dh: u32,
     root: layout::LayoutBox,
@@ -1933,6 +1934,51 @@ mod tests {
             e.console_eval("action.scrollIntoView({block:'nearest'});panel.scrollTop"),
             "140"
         );
+    }
+
+    #[test]
+    fn sticky_navigation_tracks_viewport_until_its_container_ends() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                html,body {margin:0;overflow-x:clip}
+                header {height:80px}
+                nav {position:sticky; top:0; height:60px; z-index:10; display:flex;
+                     overflow:auto hidden; background:red}
+                article {height:860px}
+                footer {height:1000px}
+            </style><header></header><section><nav id="bar">Home</nav><article></article></section><footer></footer>"#,
+            "browser-sticky-scroll.html",
+            320,
+            200,
+        );
+        for scale in [1., 2.] {
+            e.set_viewport(320, 200, scale);
+            for (dy, top) in [
+                (40., 40.),
+                (710., 0.),
+                (220., -30.),
+                (-220., 0.),
+                (-750., 80.),
+            ] {
+                e.scroll_by(dy * scale);
+                let frame = e.render();
+                if top == 0. {
+                    let i = ((20. * scale) as usize * frame.width as usize
+                        + (100. * scale) as usize)
+                        * 4;
+                    assert_eq!(&frame.pixels[i..i + 3], &[255, 0, 0]);
+                    assert_eq!(
+                        e.console_eval("document.elementFromPoint(100,20).id"),
+                        "bar"
+                    );
+                }
+                assert_eq!(
+                    e.console_eval("bar.getBoundingClientRect().top"),
+                    top.to_string(),
+                    "scale {scale}, scroll delta {dy}"
+                );
+            }
+        }
     }
 
     #[test]

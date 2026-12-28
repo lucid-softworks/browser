@@ -212,6 +212,13 @@ fn order_subtree(
             child_escape,
             (dx, dy),
         );
+        // A positive z-index can lift a sticky box out of its containing
+        // block. Record its limit before the paint tree loses that ancestry.
+        if position == Position::Sticky {
+            let mb = child.dimensions.margin_box();
+            let containing = boxx.dimensions.content;
+            child.sticky_travel = (containing.y + containing.height - mb.y - mb.height).max(0.);
+        }
         // Overflow alone does not trap viewport-fixed overlays. Forward them
         // to the stacking context even when other overlays stay in this clip.
         if collect_here && !is_context {
@@ -592,4 +599,100 @@ pub fn offset_fixed_boxes(root: &mut LayoutBox, paths: &[Vec<usize>], dy: f32) {
         }
         translate_layout_subtree(node, 0., dy);
     }
+}
+
+/// A viewport-relative sticky box. Its natural position and available travel
+/// are measured after auto-height ancestors have their final dimensions.
+pub struct StickyPath {
+    path: Vec<usize>,
+    top: f32,
+    travel: f32,
+    applied: f32,
+}
+
+pub fn viewport_sticky_paths(
+    root: &LayoutBox,
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    viewport_height: f32,
+    scale: f32,
+) -> Vec<StickyPath> {
+    fn visit(
+        parent: &LayoutBox,
+        styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+        height: f32,
+        scale: f32,
+        path: &mut Vec<usize>,
+        out: &mut Vec<StickyPath>,
+    ) {
+        if crate::style_of(parent, styles)
+            .is_some_and(|s| s.overflow_scrollport || s.position == style::Position::Fixed)
+        {
+            return;
+        }
+        for (i, child) in parent.children.iter().enumerate() {
+            path.push(i);
+            if let Some(top) = crate::style_of(child, styles)
+                .filter(|s| s.position == style::Position::Sticky)
+                .and_then(|s| s.top_spec.resolve_px(height).or(s.top))
+            {
+                out.push(StickyPath {
+                    path: path.clone(),
+                    top: top * scale,
+                    travel: child.sticky_travel * scale,
+                    applied: 0.,
+                });
+            }
+            visit(child, styles, height, scale, path, out);
+            path.pop();
+        }
+    }
+    let mut paths = Vec::new();
+    if styles
+        .values()
+        .any(|s| s.position == style::Position::Sticky)
+    {
+        visit(
+            root,
+            styles,
+            viewport_height,
+            scale,
+            &mut Vec::new(),
+            &mut paths,
+        );
+    }
+    paths
+}
+
+/// Shift only the cached subtrees, leaving layout and the document scroll
+/// extent unchanged. Fixed descendants already receive their own correction.
+pub fn offset_sticky_boxes(
+    root: &mut LayoutBox,
+    paths: &mut [StickyPath],
+    styles: &HashMap<dom::NodeId, style::ComputedStyle>,
+    scroll: f32,
+) -> bool {
+    fn shift(b: &mut LayoutBox, dy: f32, styles: &HashMap<dom::NodeId, style::ComputedStyle>) {
+        translate_box(b, 0., dy);
+        for child in &mut b.children {
+            if crate::position_of(child, styles) != style::Position::Fixed {
+                shift(child, dy, styles);
+            }
+        }
+    }
+    let mut changed = false;
+    for entry in paths {
+        let mut node = &mut *root;
+        for &i in &entry.path {
+            node = &mut node.children[i];
+        }
+        // A sticky ancestor may already have moved this box during this pass.
+        let natural = node.dimensions.margin_box().y - entry.applied;
+        let offset = (scroll + entry.top - natural).clamp(0., entry.travel);
+        if offset != entry.applied {
+            shift(node, offset - entry.applied, styles);
+            entry.applied = offset;
+            changed = true;
+        }
+    }
+    changed
 }
