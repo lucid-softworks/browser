@@ -7851,6 +7851,27 @@ mod tests {
     }
 
     #[test]
+    fn focused_button_keeps_layout_across_non_mutating_tasks() {
+        let mut e = load_rendered(
+            r#"<body><button id="item">Open</button><script>
+                item.focus();
+                function next() { requestAnimationFrame(next); }
+                next();
+            </script></body>"#,
+            "browser_button_layout.html",
+            320,
+            180,
+        );
+        e.tick();
+        assert!(e.focused_node.is_some());
+        // Mark the existing layout with spare capacity so a rebuild is observable.
+        e.layout_cache.as_mut().unwrap().styles.reserve(1024);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(e.tick());
+        assert!(e.layout_cache.as_ref().unwrap().styles.capacity() >= 1024);
+    }
+
+    #[test]
     fn focused_input_caret_tracks_selection_without_moving_value_text() {
         fn geometry(e: &mut Engine, start: usize, end: usize, direction: &str) -> (f32, f32, f32) {
             e.console_eval(&format!(
@@ -11283,6 +11304,46 @@ mod tests {
         assert!(!classic
             .iter()
             .any(|s| matches!(s, ScriptSource::External(u) if u.ends_with("app.js"))));
+    }
+
+    #[test]
+    fn editor_module_hides_the_loading_overlay_when_the_workbench_is_ready() {
+        let mut engine = load_rendered(
+            r#"<style>
+                body { margin: 0 }
+                #splash.loading { position:fixed; inset:0; background:red; z-index:10 }
+                main { height:100vh; background:#202020; color:white }
+            </style><body>
+            <script>
+                const splash = document.createElement('div');
+                splash.id = 'splash';
+                document.body.appendChild(splash);
+                setTimeout(() => splash.classList.add('loading'), 0);
+            </script>
+            <script type="module">
+                const pane = document.createElement('main');
+                pane.innerHTML = '<button>Open Folder</button>';
+                document.body.appendChild(pane);
+                requestAnimationFrame(() => {
+                    document.getElementById('splash').style.display = 'none';
+                    document.title = 'Workspace';
+                });
+            </script></body>"#,
+            "browser_editor_startup.html",
+            1280,
+            800,
+        );
+        for _ in 0..4 {
+            engine.tick();
+        }
+        assert_eq!(engine.console_eval("document.title"), "Workspace");
+        assert_eq!(
+            engine.console_eval("document.querySelector('#splash.loading').offsetHeight"),
+            "0"
+        );
+        assert!(engine.visible_text().contains("Open Folder"));
+        engine.render();
+        assert_eq!(px_at(&engine, 640, 400), (32, 32, 32));
     }
 
     #[test]
