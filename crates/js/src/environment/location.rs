@@ -16,6 +16,9 @@ fn main_location(ctx: &Ctx) -> Rc<Location> {
     ctx.realm_resource_for_host(&ctx.global_this())
         .expect("window location")
 }
+pub(super) fn file_document(ctx: &Ctx) -> bool {
+    main_location(ctx).initial.borrow().starts_with("file:")
+}
 pub(crate) fn origin(ctx: &Ctx) -> String {
     main_location(ctx)
         .current

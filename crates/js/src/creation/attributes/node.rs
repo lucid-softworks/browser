@@ -88,6 +88,7 @@ pub(super) fn modify(ctx: &mut Ctx, el: &Value, id: NodeId, attr: &Value, removi
     };
     let state = host_state(ctx);
     style_query::set_dom_attribute(&state, id, key.clone(), value);
+    svg_interfaces::members::list_changed(ctx, el, &key)?;
     state
         .attribute_names
         .borrow_mut()
@@ -153,7 +154,8 @@ fn access(ctx: &mut Ctx, attr: Value, op: &str, args: &[Value]) -> Js {
     let id = element(ctx, &owner)?;
     let key = field(ctx, &b, "key")?.unwrap_or_default();
     if let Some(v) = v {
-        style_query::set_dom_attribute(&host_state(ctx), id, key, v);
+        style_query::set_dom_attribute(&host_state(ctx), id, key.clone(), v);
+        svg_interfaces::members::list_changed(ctx, &owner, &key)?;
         return Ok(Undefined);
     }
     Ok(match read(ctx, id, &key) {

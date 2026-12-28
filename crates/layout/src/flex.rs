@@ -419,13 +419,15 @@ pub(crate) fn layout_flex_with_height(
     if wrap && main_avail.is_finite() {
         let mut line: Vec<usize> = Vec::new();
         let mut used = 0.0f32;
+        // Complementary percentages can round up by one f32 step when summed.
+        let tolerance = main_avail.abs() * f32::EPSILON;
         for (mi, m) in metas.iter().enumerate() {
             let add = if line.is_empty() {
                 m.hyp_main
             } else {
                 main_gap + m.hyp_main
             };
-            if !line.is_empty() && used + add > main_avail {
+            if !line.is_empty() && used + add - main_avail > tolerance {
                 lines.push(std::mem::take(&mut line));
                 used = m.hyp_main;
                 line.push(mi);

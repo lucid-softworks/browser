@@ -16,6 +16,7 @@ pub(super) enum Kind {
     Page,
     Keyframe,
     Descriptor,
+    FontFace,
     PositionTry,
 }
 #[derive(Clone, Default)]
@@ -64,7 +65,10 @@ impl Block {
         b
     }
     fn raw(&self) -> bool {
-        matches!(self.kind, Kind::Descriptor | Kind::Keyframe)
+        matches!(
+            self.kind,
+            Kind::Descriptor | Kind::FontFace | Kind::Keyframe
+        )
     }
     fn put(&mut self, n: &str, value: String, imp: bool, parsing: bool) {
         if !n.starts_with("--") {
@@ -127,7 +131,15 @@ impl Block {
             }
             return;
         }
-        if self.kind == Kind::Descriptor && name == "unicode-range" {
+        if self.kind == Kind::FontFace
+            && matches!(name, "font-weight" | "font-stretch" | "font-style")
+        {
+            if let Some(range) = style::font_face_range(name, v) {
+                self.put(name, range, imp, parsing);
+            }
+            return;
+        }
+        if self.kind == Kind::FontFace && name == "unicode-range" {
             if let Some(ranges) = css::serialize_unicode_ranges(original) {
                 self.put(name, ranges, imp, parsing);
             }

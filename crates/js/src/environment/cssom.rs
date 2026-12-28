@@ -9,6 +9,7 @@ mod list;
 mod media;
 mod normalize;
 mod parse;
+mod registration;
 mod rule;
 mod selector;
 mod sheet;
@@ -37,12 +38,14 @@ fn supports(ctx: &mut Ctx, args: &[Value]) -> Js<bool> {
         return Ok(check(&input, &ctx.coerce_string(arg(args, 1))?));
     }
     let s = input.trim();
-    if syntax::function(s, "selector") && s.to_ascii_lowercase().contains("::view-transition") {
+    if syntax::function(s, "selector")
+        && (s.to_ascii_lowercase().contains("::view-transition")
+            || s.to_ascii_lowercase().contains("::slotted"))
+    {
         return Ok(s
             .split_once('(')
             .and_then(|(_, body)| body.strip_suffix(')'))
-            .and_then(|body| selector::Namespaces::default().normalize(body))
-            .is_some());
+            .is_some_and(selector::Namespaces::supported));
     }
     if ["selector", "font-tech", "font-format"]
         .iter()
@@ -61,6 +64,7 @@ fn namespace(ctx: &mut Ctx, _: Value, op: &'static str, args: &[Value]) -> Js {
                 .ok_or_else(|| ctx.make_error("TypeError", "CSS.escape requires one argument"))?;
             Ok(Value::str(syntax::escape(&ctx.coerce_string(v)?)))
         }
+        "registerProperty" => registration::register(ctx, arg(args, 0)),
         "px" => {
             let ctor = global(ctx, "CSSUnitValue")?;
             ctx.construct_value(ctor, &[arg(args, 0).clone(), Value::str("px")])

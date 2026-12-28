@@ -242,28 +242,90 @@ fn hit(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         return Ok(Null);
     }
     let id = node(ctx, el)?;
+    let x = ctx.coerce_number(x)?;
+    let y = ctx.coerce_number(y)?;
+    match hit_node(ctx, id, x, y)? {
+        Some(hit) => wrap(ctx, hit),
+        None => Ok(Null),
+    }
+}
+
+/// Layout owns the clipped viewport. SVG descendants are painted into that
+/// viewport without CSS boxes, so test them in reverse paint order.
+pub(crate) fn hit_node(ctx: &mut Ctx, id: NodeId, x: f64, y: f64) -> Js<Option<NodeId>> {
     if tag(ctx, id) != "svg" {
-        return Ok(Null);
+        return Ok(None);
     }
-    let r = invoke(ctx, el, "getBoundingClientRect", &[])?;
-    let x = ctx.coerce_number(x)? - field(ctx, &r, "left")?;
-    let y = ctx.coerce_number(y)? - field(ctx, &r, "top")?;
-    let mut stack: Vec<_> = children(ctx, id).into_iter().rev().collect();
-    let mut candidates = vec![];
+    let rect = ctx.member_get(&ctx.global_this(), "__rect")?;
+    let r = ctx.invoke(rect, Undefined, &[Num(id.0 as f64)])?;
+    if r.as_obj().is_none() {
+        return Ok(None);
+    }
+    let x = x - field(ctx, &r, "left")?;
+    let y = y - field(ctx, &r, "top")?;
+    let mut stack = children(ctx, id);
     while let Some(n) = stack.pop() {
-        if graphic(&tag(ctx, n)) {
-            candidates.push(n)
+        let name = tag(ctx, n);
+        if !graphic(&name) && !matches!(name.as_str(), "g" | "a" | "svg" | "switch") {
+            continue;
         }
-        stack.extend(children(ctx, n).into_iter().rev());
-    }
-    // Reverse document order, with descendants ahead of their parent.
-    for n in candidates.into_iter().rev() {
-        let b = viewport(ctx, n)?;
-        if x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h {
-            return wrap(ctx, n);
+        let el = wrap(ctx, n)?;
+        if style(ctx, &el, "display")? == "none" {
+            continue;
+        }
+        if !graphic(&name) {
+            stack.extend(children(ctx, n));
+            continue;
+        }
+        if name == "rect" {
+            if rect_hit(ctx, n, &el, x, y)? {
+                return Ok(Some(n));
+            }
+        } else {
+            let b = viewport(ctx, n)?;
+            if x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h {
+                return Ok(Some(n));
+            }
         }
     }
-    Ok(Null)
+    Ok(None)
+}
+
+fn rect_hit(ctx: &mut Ctx, id: NodeId, el: &Value, x: f64, y: f64) -> Js<bool> {
+    let Some(inverse) = ctm(ctx, id)?.inverse() else {
+        return Ok(false);
+    };
+    let [x, y] = inverse.point(x, y);
+    let b = bounds(ctx, id)?;
+    if b.w <= 0. || b.h <= 0. {
+        return Ok(false);
+    }
+    let prop = |ctx: &mut Ctx, key: &str| {
+        presentation::computed(ctx, el, key).map(|v| v.unwrap_or_default())
+    };
+    let events = prop(ctx, "pointer-events")?;
+    if events == "none"
+        || ((events.starts_with("visible") || events == "auto")
+            && prop(ctx, "visibility")? != "visible")
+    {
+        return Ok(false);
+    }
+    let painted = matches!(events.as_str(), "auto" | "visiblepainted" | "painted");
+    let fill = !matches!(events.as_str(), "stroke" | "visiblestroke")
+        && (!painted || prop(ctx, "fill")? != "none");
+    // Signed distance to the closest axis-aligned edge in local coordinates.
+    // Both edges of the centered stroke are inclusive, including miter corners.
+    let distance = (x - b.x).min(b.x + b.w - x).min(y - b.y).min(b.y + b.h - y);
+    if fill && distance >= 0. {
+        return Ok(true);
+    }
+    if matches!(events.as_str(), "fill" | "visiblefill" | "bounding-box")
+        || (painted && prop(ctx, "stroke")? == "none")
+    {
+        return Ok(false);
+    }
+    let width = geometry::length(&prop(ctx, "stroke-width")?).0;
+    Ok(width > 0. && distance.abs() <= width * 0.5)
 }
 fn intersection(ctx: &mut Ctx, el: Value, args: &[Value]) -> Js {
     let rect = Rect::read(ctx, &args[0])?;

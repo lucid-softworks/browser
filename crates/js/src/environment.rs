@@ -11,6 +11,7 @@ pub(super) mod cache;
 pub(super) mod canvas;
 pub(super) mod channel;
 pub(super) mod clear;
+pub(super) mod clipboard;
 pub(super) mod clone;
 pub(super) mod cookies;
 pub(crate) mod cssom;
@@ -183,6 +184,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         hidden(ctx, &p, "substr", f)?;
     }
     location::install(ctx, &g)?;
+    sanitizer::install(ctx, &g)?;
     viewport::install(ctx, &g)?;
     lifecycle::install(ctx, &g)?;
     activation::install(ctx, &g)?;

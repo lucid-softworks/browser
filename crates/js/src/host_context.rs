@@ -12,7 +12,32 @@ use std::{
 #[derive(Clone)]
 pub struct HostContext(Arc<Mutex<HostData>>);
 
+pub enum FontSource {
+    Urls(Vec<String>),
+    Bytes(Vec<u8>),
+}
+
+pub enum FontAction {
+    Load {
+        id: usize,
+        family: String,
+        weight: (u16, u16),
+        source: FontSource,
+    },
+    Activate {
+        id: usize,
+        active: bool,
+    },
+}
+pub type FontLoader = Arc<dyn Fn(&HostContext, FontAction) -> bool + Send + Sync>;
+
+pub(crate) fn font_action(action: FontAction) -> bool {
+    let loader = with_data(|d| d.font_loader.clone());
+    loader.is_some_and(|load| load(&HostContext::current(), action))
+}
+
 struct HostData {
+    font_loader: Option<FontLoader>,
     execution: crate::ExecutionControl,
     spare: Option<crate::session::Spare>,
     shutdown: bool,
@@ -54,6 +79,7 @@ impl Default for HostContext {
             revision: 0,
             font: None,
             page_measurer: None,
+            font_loader: None,
         })))
     }
 }
@@ -84,6 +110,10 @@ impl HostContext {
             .as_mut()
             .map(std::mem::take)
             .unwrap_or_default()
+    }
+
+    pub fn set_font_loader(&self, loader: FontLoader) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).font_loader = Some(loader);
     }
 
     /// Use this document's font selection for synchronous layout. Child

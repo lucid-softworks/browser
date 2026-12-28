@@ -5,6 +5,7 @@ use std::collections::HashMap;
 pub(super) struct Namespaces {
     pub default: Option<String>,
     pub prefixes: HashMap<String, String>,
+    strict: bool,
 }
 pub(super) fn namespace(s: &str) -> (&str, &str) {
     let s = s.trim();
@@ -55,41 +56,43 @@ pub(super) fn ident(s: &str) -> Option<&str> {
     let id = &s[..end];
     (!matches!(id, "" | "-")).then_some(id)
 }
-fn nth(s: &str) -> Option<String> {
-    let s = s
-        .split_whitespace()
-        .collect::<String>()
-        .to_ascii_lowercase();
-    match s.as_str() {
-        "even" => return Some("2n".into()),
-        "odd" => return Some("2n+1".into()),
-        _ => {}
+/// Drop malformed structural pseudo-classes even when a sheet was parsed
+/// from text, without requiring support for every surrounding selector.
+pub(super) fn valid_nth(selector: &str) -> bool {
+    let clean = css::strip_comments(selector);
+    let mut rest = clean.as_ref();
+    while let Some(i) = find(rest, ':') {
+        rest = &rest[i + 1..];
+        let Some(name) = ident(rest) else { continue };
+        let name = name.to_ascii_lowercase();
+        if !matches!(
+            name.as_str(),
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type"
+        ) {
+            continue;
+        }
+        let Some(raw) = rest[name.len()..].strip_prefix('(') else {
+            return false;
+        };
+        let Some(end) = find(raw, ')') else {
+            return false;
+        };
+        let arg = &raw[..end];
+        let formula = if matches!(name.as_str(), "nth-child" | "nth-last-child") {
+            // Preserve a following selector list, which is not part of An+B.
+            arg.split_ascii_whitespace()
+                .find(|word| word.eq_ignore_ascii_case("of"))
+                .and_then(|word| arg.split_once(word))
+                .map_or(arg, |(formula, _)| formula)
+        } else {
+            arg
+        };
+        if style::parse_nth(formula).is_none() {
+            return false;
+        }
+        rest = &raw[end + 1..];
     }
-    let Some((a, b)) = s.split_once('n') else {
-        return Some(s.parse::<i64>().ok()?.to_string());
-    };
-    let a = match a {
-        "" | "+" => 1,
-        "-" => -1,
-        _ => a.parse::<i64>().ok()?,
-    };
-    let b = if b.is_empty() {
-        0
-    } else if b.starts_with(['+', '-']) {
-        b.parse::<i64>().ok()?
-    } else {
-        return None;
-    };
-    let mut out = match a {
-        0 => return Some(b.to_string()),
-        1 => "n".into(),
-        -1 => "-n".into(),
-        _ => format!("{a}n"),
-    };
-    if b != 0 {
-        out.push_str(&format!("{b:+}"))
-    }
-    Some(out)
+    true
 }
 fn attribute(s: &str) -> Option<String> {
     let mut name = s.trim();
@@ -154,6 +157,14 @@ fn part(s: &str) -> Option<&str> {
 impl Namespaces {
     pub fn normalize(&self, s: &str) -> Option<String> {
         self.list(css::strip_comments(s).trim(), 0)
+    }
+    pub(super) fn supported(s: &str) -> bool {
+        Self {
+            strict: true,
+            ..Self::default()
+        }
+        .normalize(s)
+        .is_some()
     }
     fn list(&self, s: &str, depth: usize) -> Option<String> {
         if depth > 48 {
@@ -227,6 +238,14 @@ impl Namespaces {
                         )?);
                         break;
                     }
+                    if name == "slotted" {
+                        if !double || !functional || depth != 0 {
+                            return None;
+                        }
+                        out.push_str("::");
+                        out.push_str(&style::slotted_pseudo(arg, s, self.strict)?);
+                        break;
+                    }
                     if PSEUDO_ELEMENTS.contains(&name.as_str()) && arg.is_empty() {
                         out.push_str("::");
                         out.push_str(&name);
@@ -244,7 +263,7 @@ impl Namespaces {
                             .map(i32::to_string)
                             .collect::<Vec<_>>()
                             .join(", "),
-                        n if n.starts_with("nth-") => nth(arg)?,
+                        n if n.starts_with("nth-") => style::parse_nth(arg)?.to_string(),
                         _ => arg.to_string(),
                     };
                     if !arg.is_empty() {
