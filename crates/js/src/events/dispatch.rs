@@ -370,12 +370,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
             op,
             n,
             Rc::new(move |ctx, obj, args| {
-                let owner = ctx.member_get(&obj, "__listeners")?;
-                if owner.as_obj().is_none()
-                    || !ctx.has_own_value(&obj, &Value::str("__listeners"))?
-                {
-                    return Err(ctx.make_error("TypeError", "Illegal invocation"));
-                }
+                let owner = handlers::listener_owner(ctx, &obj)?;
                 if op == "dispatchEvent" {
                     dispatch(ctx, &obj, arg(args, 0))
                 } else {

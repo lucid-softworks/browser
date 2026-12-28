@@ -3398,13 +3398,25 @@ mod tests {
 
     #[test]
     fn listeners_are_refused_for_objects_that_inherit_from_a_target() {
-        let doc = html::parse("<html><body></body></html>");
+        let doc = html::parse("<html><body><i></i><i></i></body></html>");
         let (_d, out) = run_with_dom(
             doc,
             vec![r#"
                 (function () {
                     function refuses(f) { try { f(); return false; } catch (e) { return e instanceof TypeError; } }
                     var proto = EventTarget.prototype, onclick = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "onclick");
+                    var el = document.createElement("div"), proxyCalls = 0;
+                    var proxy = new Proxy(el, {});
+                    if (!refuses(function () {
+                        proto.addEventListener.call(proxy, "x", function () { proxyCalls++; });
+                    })) return "accepted proxy";
+                    el.dispatchEvent(new Event("x"));
+                    if (proxyCalls !== 0) return "proxy registered a listener";
+                    var items = document.getElementsByTagName("i");
+                    var first = items[0], second = items[1], calls = 0;
+                    proto.addEventListener.call(second, "x", function () { calls++; });
+                    second.dispatchEvent(new Event("x"));
+                    if (calls !== 1 || first === second) return "deferred receiver";
                     // A node without listeners, one that may have some, and targets that are no nodes.
                     return [document.createElement("div"), document.body, new EventTarget(), window].map(function (target) {
                         var calls = 0, heir = Object.create(target);
