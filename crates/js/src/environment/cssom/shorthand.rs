@@ -220,6 +220,9 @@ pub(super) fn expand(name: &str, v: &str) -> Option<Vec<String>> {
         }
         "grid-row" | "grid-column" | "grid-area" => return grid::expand(name, v),
         "font-variant" => return variant(s),
+        "scroll-padding" | "scroll-padding-inline" | "scroll-padding-block" => {
+            return style::scroll_padding::expand(name, v, None)
+        }
         "contain-intrinsic-size" => return intrinsic(v),
         "marker" => vec![v; 3],
         "border-image" if s == "none" => IMAGE.to_vec(),
@@ -314,6 +317,8 @@ fn pair(name: &str) -> bool {
                 | "gap"
                 | "margin-inline"
                 | "margin-block"
+                | "scroll-padding-block"
+                | "scroll-padding-inline"
                 | "padding-inline"
                 | "padding-block"
                 | "inset-inline"

@@ -206,6 +206,11 @@ pub(super) fn value(name: &str, v: &str) -> String {
     if name.starts_with("corner-") && name.ends_with("-shape") {
         return super::shorthand::corner_shape(&s).unwrap_or_default();
     }
+    if name.starts_with("scroll-padding") {
+        return style::scroll_padding::expand(name, &s, None)
+            .unwrap_or_default()
+            .join(" ");
+    }
     if name == "list-style-type" {
         return style::counter_style_name(&strings(v));
     }

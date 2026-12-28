@@ -4320,6 +4320,23 @@ mod tests {
     }
 
     #[test]
+    fn scroll_padding_maps_logical_edges_after_cascading_writing_mode() {
+        let mut e = load_rendered("<div></div>", "scroll-padding.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelector('div'),s=el.style,c=getComputedStyle(el),out=[c.scrollPadding];
+            s.scrollPadding='10px auto 20% 0';
+            s.scrollPaddingBlockStart='calc(1em + 10px)';
+            s.fontSize='20px';
+            out.push(c.scrollPadding,c.scrollPaddingInline);
+            s.writingMode='vertical-rl';
+            out.push(c.scrollPadding,c.scrollPaddingBlock,c.scrollPaddingInline);
+            s.direction='rtl';
+            out.push(c.scrollPaddingInlineStart);
+            return out.join('|')
+        })()"#),"auto|30px auto 20% 0px|0px auto|10px 30px 20% 0px|30px 0px|10px 20%|20%");
+    }
+
+    #[test]
     fn legacy_center_passes_through_blocks_but_respects_author_alignment() {
         let mut e = load_rendered(
             r#"<style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0}</style>

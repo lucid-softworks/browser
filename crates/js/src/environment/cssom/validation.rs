@@ -123,6 +123,9 @@ pub(super) fn valid(name: &str, value: &str) -> bool {
     if name == "font-family" {
         return style::serialize_font_family(value).is_some();
     }
+    if name.starts_with("scroll-padding") {
+        return style::scroll_padding::expand(name, v, None).is_some();
+    }
     if name == "will-change" {
         return will_change(v);
     }
