@@ -5211,6 +5211,26 @@ mod tests {
     }
 
     #[test]
+    fn webkit_transform_writes_the_standard_transform() {
+        let (mut doc, body) = doc_with_body("");
+        doc.append_element(body, "div");
+        let (_, out) = run_with_dom(
+            doc,
+            vec![r#"
+            var s = document.querySelector('div').style;
+            s.webkitTransform = 'translate(-600px, 0px)';
+            [s.transform, s.getPropertyValue('-webkit-transform')].join('|');
+        "#
+            .to_string()],
+            "https://example.com/",
+        );
+        assert_eq!(
+            out[0].value.as_deref(),
+            Some("translate(-600px, 0px)|translate(-600px, 0px)")
+        );
+    }
+
+    #[test]
     fn webkit_flex_properties_are_true_aliases() {
         let (mut doc, body) = doc_with_body("");
         doc.append_element(body, "div");

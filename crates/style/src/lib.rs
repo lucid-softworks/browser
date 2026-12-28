@@ -287,6 +287,17 @@ mod tests {
     }
 
     #[test]
+    fn planar_translate3d_preserves_pixel_and_percentage_offsets() {
+        for depth in ["0", "0px"] {
+            let value = format!("translate3d(159px, 50%, {depth})");
+            assert_eq!(
+                parse_transform(&value, 16.),
+                parse_transform("translate(159px, 50%)", 16.)
+            );
+        }
+    }
+
+    #[test]
     fn transform_percentages_follow_the_composed_axes() {
         let (m, pct) = parse_transform(
             "translateX(10px) matrix(0,2,-3,0,0,0) translate(50%,25%) translateY(-50%)",

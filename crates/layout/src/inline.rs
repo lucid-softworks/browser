@@ -1120,7 +1120,7 @@ pub(crate) fn collect_inline_items(
                     width: cb_width,
                     height: cb_height,
                 };
-                crate::block::size_replaced_viewport(&mut child, containing, styles);
+                crate::block::resolve_replaced_percentages(&mut child, containing, styles);
                 if !child.style.is_iframe {
                     if let Some(cs) = style_of(&child, styles) {
                         // A ratio-only inline SVG takes the available width. A percentage
@@ -1135,22 +1135,6 @@ pub(crate) fn collect_inline_items(
                             if let Some(ratio) = child.style.auto_image_ratio {
                                 child.dimensions.content.width = cb_width;
                                 child.dimensions.content.height = cb_width / ratio;
-                            }
-                        }
-                        // Unlike intrinsic measurement, line construction knows the
-                        // actual containing width. Resolve it before wrapping the line.
-                        if let Some(width) = resolved_width(&child, styles, cb_width)
-                            .filter(|_| !child.style.is_svg && cs.width_pct.is_some())
-                        {
-                            let d = &mut child.dimensions;
-                            let edges = if cs.box_sizing == style::BoxSizing::BorderBox {
-                                d.border.left + d.border.right + d.padding.left + d.padding.right
-                            } else {
-                                0.
-                            };
-                            d.content.width = (width - edges).max(0.);
-                            if let Some(ratio) = child.style.auto_image_ratio.filter(|r| *r > 0.) {
-                                d.content.height = d.content.width / ratio;
                             }
                         }
                         let max_width = child.max_width(cs);

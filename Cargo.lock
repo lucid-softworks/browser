@@ -1218,6 +1218,7 @@ dependencies = [
  "dom",
  "fontdue",
  "html",
+ "icu_properties",
  "image",
  "js",
  "jxl-oxide",
@@ -1230,6 +1231,7 @@ dependencies = [
  "style",
  "swash",
  "symphonia",
+ "unicode-segmentation",
  "wurl",
 ]
 

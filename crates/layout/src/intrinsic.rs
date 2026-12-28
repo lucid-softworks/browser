@@ -252,12 +252,7 @@ pub(crate) fn intrinsic_width_for(
 
     // A row group sized independently (e.g. as a flex item) contains rows
     // whose cells sit side by side. Reserve each column's widest contribution.
-    if matches!(
-        display_of(boxx, styles),
-        style::Display::TableRowGroup
-            | style::Display::TableHeaderGroup
-            | style::Display::TableFooterGroup
-    ) {
+    if crate::table::wraps_rows(boxx, styles) {
         return edges + crate::table::row_group_width(boxx, styles, measurer);
     }
 

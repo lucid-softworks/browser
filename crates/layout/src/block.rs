@@ -949,6 +949,18 @@ pub(crate) fn layout_multicol(
     let content = boxx.dimensions.content;
     let cs = style_of(boxx, styles).cloned().unwrap_or_default();
     let n = cs.column_count.unwrap_or(1).max(1) as usize;
+    // One auto-height column has no fragmentation boundary. Its floats
+    // share the usual exclusion bands instead of each consuming a full row.
+    if n == 1
+        && cs.height.is_none()
+        && content.height == 0.
+        && boxx
+            .children
+            .iter()
+            .any(|child| float_of(child, styles) != style::Float::None)
+    {
+        return layout_block_children(boxx, ctx, styles, measurer);
+    }
     let gap = cs.column_gap;
     let col_width = ((content.width - gap * n.saturating_sub(1) as f32) / n as f32).max(0.0);
     let mut col_y: Vec<f32> = vec![content.y; n];
@@ -1113,7 +1125,9 @@ fn layout_float_child(
     let mb = child.dimensions.margin_box();
     // Place the margin box and slide the whole subtree from its tentative origin to the slot.
     let (fx, fy) = floats.place(mb.width, mb.height, start_y, side);
-    shift_subtree(child, fx - mb.x, fy - mb.y);
+    // Move from the tentative flow origin. The margin box already
+    // includes relative offsets, which must survive float placement.
+    shift_subtree(child, fx - size_rc.x, fy - size_rc.y);
 }
 
 /// Resolve percentage dimensions for nested SVG, video poster and iframe viewports.
@@ -1127,7 +1141,7 @@ pub(crate) fn size_replaced_viewport(
     }
 }
 
-fn resolve_replaced_percentages(
+pub(crate) fn resolve_replaced_percentages(
     boxx: &mut LayoutBox,
     containing: Rect,
     styles: &HashMap<dom::NodeId, style::ComputedStyle>,
