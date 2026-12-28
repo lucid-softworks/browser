@@ -40,12 +40,7 @@ pub enum StyleSource {
     External(String, Option<String>),
 }
 
-/// Build the host `request_fetcher` capability passed into the JS runtime: it backs the rewritten
-/// JS `fetch()` (arbitrary method + headers + body). Given `(method, resolved_url, body,
-/// headers_json)` it parses the headers JSON object, issues the request via [`net::request`], and
-/// returns a JSON *envelope* string the JS side parses into a `Response`. Returns `None` on
-/// transport error (→ `fetch` rejects with `TypeError`). Runs on the JS worker thread; blocking is
-/// fine there.
+/// Fetch on the request thread and transfer ownership of the HTTP response to JS.
 pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
     let observer = net::NetworkObserver::current();
     std::sync::Arc::new(move |method, url, body, headers_json| {
@@ -54,7 +49,7 @@ pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
             .get(..5)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
         {
-            return data_response(method, url);
+            return data_response(method, url).map(Into::into);
         }
         let mut headers = parse_headers_json(headers_json);
         let body_opt: Option<&[u8]> = if body.is_empty() { None } else { Some(body) };
@@ -113,22 +108,21 @@ pub(crate) fn build_request_fetcher() -> js::RequestFetcher {
         } else {
             net::request_ext(method, url, body_opt, &headers, opts).ok()?
         };
-        let ok = (200..300).contains(&resp.status);
+
         // The server's verbatim reason phrase; fall back to a synthesized one only when absent.
         let status_text = if resp.status_text.is_empty() {
             reason_phrase(resp.status).to_string()
         } else {
             resp.status_text.clone()
         };
-        Some(build_response_envelope(
-            ok,
-            resp.status,
-            &status_text,
-            &resp.final_url,
-            &resp.content_type,
-            &resp.headers,
-            &resp.body,
-        ))
+        Some(js::FetchResponse::Http {
+            status: resp.status,
+            status_text,
+            url: resp.final_url,
+            content_type: resp.content_type,
+            headers: resp.headers,
+            body: resp.body,
+        })
     })
 }
 

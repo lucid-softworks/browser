@@ -510,7 +510,17 @@ pub(crate) fn deliver_fetch_completion(scope: &mut Ctx, completion: FetchComplet
         state.in_flight.set(state.in_flight.get().saturating_sub(1));
     }
     match env {
-        Some(envelope) => {
+        Some(response @ crate::FetchResponse::Http { .. }) => {
+            let state = host_state(scope);
+            let key = id.to_string();
+            state
+                .fetch_responses
+                .borrow_mut()
+                .insert(key.clone(), response);
+            let _ = crate::environment::network::deliver_native(scope, &key);
+            state.fetch_responses.borrow_mut().remove(&key);
+        }
+        Some(crate::FetchResponse::Json(envelope)) => {
             let envelope = js_str(scope, &envelope);
             call_global_fn(scope, "__resolveFetch", &[Value::Num(id as f64), envelope]);
         }

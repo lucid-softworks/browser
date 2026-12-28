@@ -1764,7 +1764,7 @@ pub(crate) fn prim_request(scope: &mut Ctx, args: NativeArgs, rv: &mut NativeRet
     let envelope = (host_state(scope).request_fetcher)(&method, &resolved, &body, &headers_json);
     match envelope {
         Some(s) => {
-            let v = js_str(scope, &s);
+            let v = js_str(scope, &s.into_json());
             rv.set(v);
         }
         None => rv.set_null(),

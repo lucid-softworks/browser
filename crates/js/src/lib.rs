@@ -25,13 +25,16 @@ pub(crate) use std::rc::Rc;
 pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use std::sync::mpsc::{Receiver, Sender};
 pub(crate) use std::sync::Arc;
+mod transport;
+pub use transport::FetchResponse;
 /// Host request callback receiving method, URL, body bytes and JSON headers.
-pub type RequestFetcher = Arc<dyn Fn(&str, &str, &[u8], &str) -> Option<String> + Send + Sync>;
+pub type RequestFetcher =
+    Arc<dyn Fn(&str, &str, &[u8], &str) -> Option<FetchResponse> + Send + Sync>;
 
 /// A completion delivered from a background request thread back to the worker: `(request id,
-/// response-envelope JSON or None on transport error)`. Drained on the worker thread inside
+/// response or None on transport error)`. Drained on the worker thread inside
 /// [`drain_event_loop`] to resolve/reject the pending JS `fetch()` promise.
-type FetchCompletion = (u64, Option<String>);
+type FetchCompletion = (u64, Option<FetchResponse>);
 
 /// A WebSocket event delivered from a background socket thread to the worker: `(socket id, kind,
 /// payload)`. kind `0`=open, `1`=text, `2`=binary(base64), `3`=close("code:reason"), `4`=error.
@@ -110,7 +113,7 @@ struct HostState {
     fetcher: Rc<dyn Fn(&str) -> Option<(String, String)>>,
     /// Host network capability for arbitrary-method requests (method, url, body, headers-JSON),
     /// backing the `__request` native primitive that powers JS `fetch()` with method/headers/body.
-    /// Returns a JSON response *envelope* (see `engine`'s builder) or `None` on transport error.
+    /// Returns an owned response or `None` on transport error.
     /// Distinct from `fetcher` (a GET-only body fetcher) which module loading still relies on.
     /// No-DOM / `run_with_dom` paths install a no-op that always returns `None`.
     ///
@@ -123,6 +126,8 @@ struct HostState {
     /// so storing it in the (non-`Send`) `HostState` is fine. The matching `Receiver` is owned by
     /// the worker thread and drained inside [`drain_event_loop`].
     fetch_tx: Sender<FetchCompletion>,
+    /// Native responses live only for the synchronous invocation of the pending callback.
+    fetch_responses: RefCell<HashMap<String, FetchResponse>>,
     /// Monotonic id source for async `fetch()` requests (handed to JS so it can correlate the
     /// completion). `Atomic` only for `Send`-ability of the closure capture; logically single-thread.
     next_fetch_id: AtomicU64,
@@ -298,6 +303,7 @@ impl HostState {
             fetcher,
             request_fetcher,
             fetch_tx,
+            fetch_responses: RefCell::default(),
             next_fetch_id: AtomicU64::new(1),
             in_flight: Cell::new(0),
             ws_connector,
@@ -9228,7 +9234,7 @@ mod tests {
             );
             Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/data.json","contentType":"application/json","body":"{\"score\": 99}"}"#
-                        .to_string(),
+                        .to_string().into(),
                 )
         });
 
@@ -9313,7 +9319,8 @@ mod tests {
                             ["Location", "https://other.test/moved"]
                         ]
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 );
             }
             Some(r#"{"status":200,"headers":[["Access-Control-Allow-Origin","*"]]}"#.into())
@@ -9378,7 +9385,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/a","contentType":"text/plain","body":"AA"}"#
-                        .to_string(),
+                        .to_string().into(),
                 )
         });
         let (_session, snapshot, out) = Session::new(
@@ -9437,7 +9444,7 @@ mod tests {
         let request_fetcher: crate::RequestFetcher = Arc::new(|_m, u, _b, _h| {
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"// worker"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -9497,7 +9504,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{worker_body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -9549,7 +9556,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -9601,7 +9608,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -10287,7 +10294,11 @@ mod tests {
                 frames.lock().unwrap().push(url.to_owned());
                 ""
             };
-            Some(serde_json::json!({"url":url,"body":body,"status":200}).to_string())
+            Some(
+                serde_json::json!({"url":url,"body":body,"status":200})
+                    .to_string()
+                    .into(),
+            )
         });
         let (session, _, results) = Session::new(
             html::parse("<body></body>"),
@@ -10434,7 +10445,7 @@ mod tests {
                 let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { parent.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -10496,12 +10507,12 @@ mod tests {
                 let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { var k = e.data.key; var x = new XMLHttpRequest(); x.open('GET', 'https://x/data.txt', true); x.onload = function(){ parent.postMessage('got:' + k + ':' + x.responseText, '*'); }; x.onerror = function(){ parent.postMessage('err', '*'); }; x.send(); });<\\/script></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                ))
+                ).into())
             } else if u.ends_with("data.txt") {
                 // ACAO:* so the cross-origin fetch passes the CORS check.
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","headers":[["access-control-allow-origin","*"]],"body":"HELLO"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -10555,7 +10566,7 @@ mod tests {
                 let body = "<!doctype html><html><body><script>self.addEventListener('message', function (e) { e.source.postMessage('echo:' + e.data, '*'); });<\\/script></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -10726,7 +10737,7 @@ mod tests {
                     "<!doctype html><html><body><a href='http://h/p?q=1#frag'>x</a></body></html>";
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{body}"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -10894,7 +10905,7 @@ mod tests {
                 let frame = r#"<!doctype html><title>Range test iframe</title><body><p id='marker' data-value='copied'>inside</p><script>window.readImported = function () { var n = document.querySelector('#marker'); return n && n.getAttribute('data-value') + ':' + n.textContent; }; window.exportedRange = document.createRange(); window.makeRange = function () { var n = document.querySelector('#marker').firstChild; var r = document.createRange(); r.setStart(n, window.rangeStart); r.setEnd(n, window.rangeStart + 1); window.testRange = r; };</script></body>"#;
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/html","body":"{frame}"}}"#
-                ))
+                ).into())
             } else {
                 None
             }
@@ -10967,11 +10978,11 @@ mod tests {
                 return None;
             };
             if u.ends_with("data.txt") {
-                Some(body)
+                Some(body.into())
             } else {
                 Some(format!(
                     r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-                ))
+                ).into())
             }
         });
         let (_session, snapshot, out) = Session::new(
@@ -11246,7 +11257,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -11444,7 +11455,7 @@ mod tests {
             };
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/javascript","body":"{body}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -11503,7 +11514,7 @@ mod tests {
             let seg = u.rsplit('/').next().unwrap_or("");
             Some(format!(
                 r#"{{"ok":true,"status":200,"statusText":"OK","url":"{u}","contentType":"text/plain","body":"{seg}"}}"#
-            ))
+            ).into())
         });
         let (_session, snapshot, out) = Session::new(
             doc,
@@ -11959,7 +11970,7 @@ mod tests {
             assert_eq!(url, "https://x/submit");
             Some(
                     r#"{"ok":true,"status":201,"statusText":"Created","url":"https://x/submit","contentType":"text/plain","body":"done"}"#
-                        .to_string(),
+                        .to_string().into(),
                 )
         });
         let (doc, _) = doc_with_body("");
@@ -12014,7 +12025,7 @@ mod tests {
                 );
                 Some(
                     r#"{"ok":true,"status":200,"statusText":"OK","url":"https://x/u","contentType":"text/plain","body":"ok"}"#
-                        .to_string(),
+                        .to_string().into(),
                 )
             },
         );

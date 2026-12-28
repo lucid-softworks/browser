@@ -96,7 +96,7 @@ fn import_scripts(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Valu
         };
         let json = ctx.member_get(&global, "JSON")?;
         let parse = ctx.member_get(&json, "parse")?;
-        let envelope = js_str(ctx, &env);
+        let envelope = js_str(ctx, &env.into_json());
         let Ok(response) = ctx.invoke(parse, json, &[envelope]) else {
             return network_error(ctx, &format!("bad response for {address}"));
         };
