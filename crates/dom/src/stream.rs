@@ -37,6 +37,8 @@ pub struct Stream {
     pub ended: bool,
     pub last_update: f64,
     pub waiting: bool,
+    pub seeking: bool,
+    pub seek_announced: bool,
     pub reported_end: bool,
     pub reported_error: bool,
     pub failed: bool,

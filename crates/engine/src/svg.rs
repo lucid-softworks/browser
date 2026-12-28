@@ -485,6 +485,18 @@ pub fn rasterize_svg(
     font: Option<&SystemFont>,
     styles: Option<&StyleMap>,
 ) -> DecodedImage {
+    rasterize_with_ids(&SvgIds::new(doc), svg_id, out_w, out_h, font, styles)
+}
+
+pub(crate) fn rasterize_with_ids(
+    ids: &SvgIds<'_>,
+    svg_id: NodeId,
+    out_w: u32,
+    out_h: u32,
+    font: Option<&SystemFont>,
+    styles: Option<&StyleMap>,
+) -> DecodedImage {
+    let doc = ids.doc;
     let out_w = out_w.clamp(1, MAX_DIM);
     let out_h = out_h.clamp(1, MAX_DIM);
     let mut surf = Surface::new(out_w, out_h);
@@ -517,6 +529,7 @@ pub fn rasterize_svg(
         PaintState::default(),
     );
     let mut context = RenderContext {
+        ids,
         font,
         styles,
         viewport: (out_w as f32 / base.a, out_h as f32 / base.d),
@@ -557,22 +570,46 @@ fn viewbox_affine(el: &dom::ElementData, out_w: f32, out_h: f32) -> Affine {
     Affine::identity()
 }
 
-/// Find the first element in the document with `id="id"` (for `<use xlink:href="#id">` resolution).
-fn find_by_id(doc: &Document, id: &str) -> Option<NodeId> {
-    // Template clones can leave a detached definition with the same ID in
-    // the arena. Fragment references use the first match in document order.
-    let mut pending = vec![doc.root()];
-    while let Some(node) = pending.pop() {
-        let entry = doc.get(node);
-        if matches!(&entry.data, NodeData::Element(el) if el.id()==Some(id)) {
-            return Some(node);
-        }
-        pending.extend(entry.children.iter().rev().copied());
-    }
-    None
+/// Share one lazy fragment index across the SVGs in a layout pass. Borrowing
+/// the document prevents retaining stale entries across DOM mutations.
+pub(crate) struct SvgIds<'a> {
+    doc: &'a Document,
+    index: std::cell::OnceCell<std::collections::HashMap<&'a str, NodeId>>,
 }
 
-struct RenderContext<'a> {
+impl<'a> SvgIds<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            index: Default::default(),
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<NodeId> {
+        self.index
+            .get_or_init(|| {
+                // Visit connected nodes in tree order. A later duplicate or a
+                // detached template clone must never shadow the first match.
+                let mut index = std::collections::HashMap::new();
+                let mut pending = vec![self.doc.root()];
+                while let Some(node) = pending.pop() {
+                    let entry = self.doc.get(node);
+                    if let NodeData::Element(el) = &entry.data {
+                        if let Some(key) = el.id() {
+                            index.entry(key).or_insert(node);
+                        }
+                    }
+                    pending.extend(entry.children.iter().rev().copied());
+                }
+                index
+            })
+            .get(id)
+            .copied()
+    }
+}
+
+struct RenderContext<'a, 'doc> {
+    ids: &'a SvgIds<'doc>,
     font: Option<&'a SystemFont>,
     styles: Option<&'a StyleMap>,
     // Percentage lengths use the nearest SVG viewport in local user units.
@@ -682,7 +719,7 @@ fn apply_clip(
     context: &mut RenderContext,
     depth: usize,
 ) {
-    let cid = match find_by_id(doc, clip_id) {
+    let cid = match context.ids.find(clip_id) {
         Some(n) => n,
         None => return,
     };
@@ -731,7 +768,7 @@ fn apply_mask(
     context: &mut RenderContext,
     depth: usize,
 ) {
-    let mid = match find_by_id(doc, mask_id) {
+    let mid = match context.ids.find(mask_id) {
         Some(n) => n,
         None => return,
     };
@@ -854,7 +891,7 @@ fn render_element_body(
                 let gradient = child_state
                     .fill_url
                     .as_deref()
-                    .and_then(|id| resolve_gradient(doc, id, context.styles));
+                    .and_then(|id| resolve_gradient(context.ids, id, context.styles));
                 paint_shape(
                     gradient,
                     surf,
@@ -912,7 +949,7 @@ fn render_element_body(
                 let href = attr(el, "href").or_else(|| attr(el, "xlink:href"));
                 if let Some(id) = href.and_then(|h| h.trim().strip_prefix('#').map(str::to_string))
                 {
-                    if let Some(target) = find_by_id(doc, &id) {
+                    if let Some(target) = context.ids.find(&id) {
                         if target != child && !context.active.contains(&target) {
                             let ux = num_attr(el, "x", 0.0);
                             let uy = num_attr(el, "y", 0.0);
@@ -1106,8 +1143,9 @@ fn grad_coord(el: &dom::ElementData, name: &str, default: f32) -> f32 {
 /// Resolve a gradient element (by id) into a [`Gradient`]: its stops (following one level of
 /// `xlink:href` stop inheritance), geometry, units, and `gradientTransform`. `None` if the id isn't a
 /// gradient or has no stops.
-fn resolve_gradient(doc: &Document, id: &str, styles: Option<&StyleMap>) -> Option<Gradient> {
-    let node = find_by_id(doc, id)?;
+fn resolve_gradient(ids: &SvgIds<'_>, id: &str, styles: Option<&StyleMap>) -> Option<Gradient> {
+    let doc = ids.doc;
+    let node = ids.find(id)?;
     let el = match &doc.get(node).data {
         NodeData::Element(e) => e,
         _ => return None,
@@ -1130,7 +1168,7 @@ fn resolve_gradient(doc: &Document, id: &str, styles: Option<&StyleMap>) -> Opti
     if stops.is_empty() {
         if let Some(href) = attr(el, "href").or_else(|| attr(el, "xlink:href")) {
             if let Some(rid) = href.trim().strip_prefix('#') {
-                if let Some(rnode) = find_by_id(doc, rid) {
+                if let Some(rnode) = ids.find(rid) {
                     stops = collect_stops(doc, rnode, styles);
                 }
             }
@@ -1399,7 +1437,7 @@ fn render_pattern(
     context: &mut RenderContext,
     depth: usize,
 ) -> Option<Pattern> {
-    let node = find_by_id(doc, id)?;
+    let node = context.ids.find(id)?;
     let NodeData::Element(el) = &doc.get(node).data else {
         return None;
     };
@@ -1988,7 +2026,7 @@ mod tests {
           <path class="outline" d="M0 0H50V10H0Z" fill="black"/>
         </svg>"##,
         );
-        let stale = find_by_id(&doc, "snow").unwrap();
+        let stale = SvgIds::new(&doc).find("snow").unwrap();
         let parent = doc.get(stale).parent.unwrap();
         doc.get_mut(parent).children.retain(|&id| id != stale);
         doc.get_mut(stale).parent = None;

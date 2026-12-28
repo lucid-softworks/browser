@@ -30,8 +30,8 @@ pub fn cascade_with_root_scheme(
 pub fn cascade_with_class_dependencies(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
-) -> (HashMap<dom::NodeId, ComputedStyle>, ClassDependencies) {
-    let mut classes = ClassDependencies::default();
+) -> (HashMap<dom::NodeId, ComputedStyle>, Rc<ClassDependencies>) {
+    let mut classes = Rc::default();
     let styles = cascade_document(doc, sheets, None, Some(&mut classes)).0;
     (styles, classes)
 }
@@ -42,7 +42,7 @@ pub(crate) fn cascade_document(
     doc: &dom::Document,
     sheets: &[css::Stylesheet],
     os_dark: Option<bool>,
-    classes: Option<&mut ClassDependencies>,
+    classes: Option<&mut Rc<ClassDependencies>>,
 ) -> (HashMap<dom::NodeId, ComputedStyle>, bool) {
     if let Some(dark) = os_dark {
         set_color_scheme_dark(dark);
@@ -50,16 +50,23 @@ pub(crate) fn cascade_document(
     let index = prepare_document(doc, sheets);
     let mut out = HashMap::new();
     if let Some(classes) = classes {
-        for entry in index
-            .by_class
-            .values()
-            .chain(index.by_id.values())
-            .chain(index.by_type.values())
-            .flatten()
-            .chain(&index.universal)
-        {
-            classes.record(&entry.compiled.selector);
-        }
+        *classes = index
+            .classes
+            .get_or_init(|| {
+                let mut deps = ClassDependencies::default();
+                for entry in index
+                    .by_class
+                    .values()
+                    .chain(index.by_id.values())
+                    .chain(index.by_type.values())
+                    .flatten()
+                    .chain(&index.universal)
+                {
+                    deps.record(&entry.compiled.selector);
+                }
+                Rc::new(deps)
+            })
+            .clone();
     }
     // The root inherits from a fresh default style (now themed by the resolved scheme above).
     let initial = ComputedStyle::default();
@@ -135,13 +142,24 @@ fn prepare_document<'a>(doc: &dom::Document, sheets: &'a [css::Stylesheet]) -> S
 
     // Rule inclusion can depend on the rem basis through math expressions
     // in media/container queries. Rebuild only when an input has changed.
+    // Only math expressions in query conditions consult the document's
+    // rem basis. Declarations are resolved later against the live basis.
+    let font_sensitive = std::cell::LazyCell::new(|| {
+        std::iter::once(ua).chain(sheets).any(|sheet| {
+            sheet.owner_media.as_deref().is_some_and(has_math_func)
+                || sheet.rules.iter().any(|r| {
+                    r.media.as_deref().is_some_and(has_math_func)
+                        || r.container.as_deref().is_some_and(has_math_func)
+                })
+        })
+    });
     let previous_em = root_em();
     set_root_em(16.0);
-    if dark || previous_em != root_em() {
+    if dark || (previous_em != root_em() && *font_sensitive) {
         index = SelectorIndex::build(ua, sheets);
     }
     set_root_em(resolve_root_font_size(doc, &index));
-    if root_em() != 16.0 {
+    if root_em() != 16.0 && *font_sensitive {
         index = SelectorIndex::build(ua, sheets);
     }
     index
@@ -581,9 +599,9 @@ pub(crate) fn meta_color_scheme(doc: &dom::Document) -> Option<ColorScheme> {
     walk(doc, doc.root())
 }
 
-/// One indexed selector. Points back at the rule's declarations and carries everything needed
+/// One indexed selector. Identifies the rule by its global slot and carries everything needed
 /// to confirm a full compound match and slot the result into the cascade ordering.
-pub(crate) struct Entry<'a> {
+pub(crate) struct Entry {
     /// 0 = UA origin, 1 = author origin (matches `MatchEntry.origin`).
     pub(crate) origin: u8,
     /// Global source order, incremented across UA rules then author rules in sheet/rule order
@@ -592,11 +610,6 @@ pub(crate) struct Entry<'a> {
     /// Keep the filter inline so rejected candidates never dereference the compiled selector.
     required: [u16; 3],
     pub(crate) compiled: Rc<Compiled>,
-    /// The rule's declarations (applied as a unit when any of its selectors match).
-    pub(crate) decls: &'a [(String, String)],
-    /// The owning stylesheet's base URL (for resolving relative `url(...)` in `mask-image` etc.
-    /// against the stylesheet, not the document). `None` if the sheet was parsed without a base.
-    pub(crate) base: Option<&'a str>,
 }
 
 /// An index over all UA + author selectors, bucketed most-selective-key-first so a given
@@ -610,10 +623,27 @@ pub(crate) struct Entry<'a> {
 pub(crate) struct SelectorIndex<'a> {
     has_cache: HasCache,
     position_tries: HashMap<&'a str, &'a css::PositionTryRule>,
-    pub(crate) by_id: HashMap<String, Vec<Entry<'a>>>,
-    pub(crate) by_class: HashMap<String, Vec<Entry<'a>>>,
-    pub(crate) by_type: HashMap<String, Vec<Entry<'a>>>,
-    pub(crate) universal: Vec<Entry<'a>>,
+    pub(crate) rules: Vec<&'a css::Rule>,
+    buckets: Rc<SelectorBuckets>,
+}
+
+impl std::ops::Deref for SelectorIndex<'_> {
+    type Target = SelectorBuckets;
+    fn deref(&self) -> &Self::Target {
+        &self.buckets
+    }
+}
+
+// Only immutable syntax and its global rule slots may survive a cascade.
+// Resolve declarations and URLs through the current sheets, and keep the
+// :has match cache local to this document traversal.
+#[derive(Default)]
+pub(crate) struct SelectorBuckets {
+    classes: std::cell::OnceCell<Rc<ClassDependencies>>,
+    pub(crate) by_id: HashMap<String, Vec<Entry>>,
+    pub(crate) by_class: HashMap<String, Vec<Entry>>,
+    pub(crate) by_type: HashMap<String, Vec<Entry>>,
+    pub(crate) universal: Vec<Entry>,
 }
 
 // The theme and root font prepasses and subsequent DOM queries usually see
@@ -622,6 +652,9 @@ pub(crate) struct SelectorIndex<'a> {
 #[derive(Default)]
 struct SelectorCache {
     entries: Vec<(Box<str>, Option<Rc<Compiled>>)>,
+    buckets: Option<Rc<SelectorBuckets>>,
+    counts: Vec<usize>,
+    ua_len: usize,
     next: usize,
     bytes: usize,
 }
@@ -705,6 +738,17 @@ mod selector_cache_tests {
         assert_eq!(branch[&p].width, Some(32.));
         assert_eq!(INDEX_BUILDS.get(), 1);
 
+        let resized = [css::parse("html {font-size:10px} p {width:2rem}")];
+        INDEX_BUILDS.set(0);
+        assert_eq!(cascade(&doc, &resized)[&p].width, Some(20.));
+        assert_eq!(INDEX_BUILDS.get(), 1);
+        let conditional = [css::parse(
+            "html {font-size:12px} @media (min-width:calc(2rem)) { p {width:2rem} }",
+        )];
+        INDEX_BUILDS.set(0);
+        assert_eq!(cascade(&doc, &conditional)[&p].width, Some(24.));
+        assert_eq!(INDEX_BUILDS.get(), 3);
+
         let dark = [css::parse(
             "html {color-scheme:dark; font-size:20px} p {width:2rem}",
         )];
@@ -727,7 +771,10 @@ mod selector_cache_tests {
             &before.by_class["foo"][0].compiled,
             &after.by_class["foo"][0].compiled
         ));
-        assert_eq!(after.by_class["foo"][0].decls[0].1, "blue");
+        assert_eq!(
+            after.rules[after.by_class["foo"][0].order].declarations[0].1,
+            "blue"
+        );
         assert!(!after.by_class.contains_key("bar"));
         assert!(after.by_class.contains_key("baz"));
         let mut disabled = second;
@@ -735,6 +782,26 @@ mod selector_cache_tests {
         let empty = SelectorIndex::build(&ua, &disabled);
         assert!(empty.by_class.is_empty());
         LAST_SELECTORS.with_borrow(|cache| assert!(cache.entries.is_empty()));
+    }
+
+    #[test]
+    fn cached_buckets_use_live_declarations_and_preserve_grouping_and_origin() {
+        let ua = css::Stylesheet::default();
+        let first = [css::parse(".a, .b { width: 1px } .c { width: 2px }")];
+        let edited = [css::parse(".a, .b { width: 3px } .c { width: 4px }")];
+        let grouped = [css::parse(".a { width: 1px } .b, .c { width: 5px }")];
+        let before = SelectorIndex::build(&ua, &first);
+        let after = SelectorIndex::build(&ua, &edited);
+        assert!(Rc::ptr_eq(&before.buckets, &after.buckets));
+        assert_eq!(
+            after.rules[after.by_class["b"][0].order].declarations[0].1,
+            "3px"
+        );
+        let moved = SelectorIndex::build(&ua, &grouped);
+        assert_eq!(moved.by_class["b"][0].order, 1);
+        assert_eq!(moved.by_class["b"][0].origin, 1);
+        let as_ua = SelectorIndex::build(&grouped[0], &[]);
+        assert_eq!(as_ua.by_class["b"][0].origin, 0);
     }
 
     #[test]
@@ -749,7 +816,7 @@ mod selector_cache_tests {
 }
 
 impl<'a> SelectorIndex<'a> {
-    pub(crate) fn matches(&self, doc: &dom::Document, id: dom::NodeId, entry: &Entry<'_>) -> bool {
+    pub(crate) fn matches(&self, doc: &dom::Document, id: dom::NodeId, entry: &Entry) -> bool {
         match_selector(doc, id, &entry.compiled.selector, Some(&self.has_cache))
     }
 
@@ -759,56 +826,73 @@ impl<'a> SelectorIndex<'a> {
     ) -> SelectorIndex<'a> {
         #[cfg(test)]
         INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
-        let mut idx = SelectorIndex {
-            has_cache: HasCache::default(),
-            position_tries: HashMap::new(),
-            by_id: HashMap::new(),
-            by_class: HashMap::new(),
-            by_type: HashMap::new(),
-            universal: Vec::new(),
-        };
-        let mut cache = LAST_SELECTORS.take();
-        cache.next = 0;
-        cache.bytes = 0;
-        let mut order = 0usize;
-        // UA rules first, then author rules — preserving the exact global ordering the
-        // brute-force scan assigns (order increments across every rule whether or not it is
-        // indexed).
-        for rule in &ua.rules {
-            idx.add_rule(rule, 0, order, &mut cache);
-            order += 1;
-        }
-        for sheet in author {
-            if !media_applies(sheet.owner_media.as_deref()) {
-                order += sheet.rules.len();
-                continue;
-            }
-            for rule in &sheet.position_try_rules {
-                idx.position_tries.insert(&rule.name, rule);
+        let mut position_tries = HashMap::new();
+        let mut rules = Vec::with_capacity(
+            ua.rules.len() + author.iter().map(|s| s.rules.len()).sum::<usize>(),
+        );
+        let mut counts = Vec::with_capacity(rules.capacity());
+        for (i, sheet) in std::iter::once(ua).chain(author).enumerate() {
+            let enabled = i == 0 || media_applies(sheet.owner_media.as_deref());
+            if enabled && i != 0 {
+                for rule in &sheet.position_try_rules {
+                    position_tries.insert(rule.name.as_str(), rule);
+                }
             }
             for rule in &sheet.rules {
-                idx.add_rule(rule, 1, order, &mut cache);
-                order += 1;
+                rules.push(rule);
+                let active = enabled
+                    && media_applies(rule.media.as_deref())
+                    && container_applies(rule.container.as_deref());
+                counts.push(if active { rule.selectors.len() } else { 0 });
             }
         }
-        cache.entries.truncate(cache.next);
+        let mut cache = LAST_SELECTORS.take();
+        // Exact text, grouping, origin and active rule positions must all
+        // match. A media change or moving a selector can change precedence.
+        let reused = cache.buckets.as_ref().filter(|_| {
+            cache.ua_len == ua.rules.len()
+                && cache.counts == counts
+                && rules
+                    .iter()
+                    .zip(&counts)
+                    .flat_map(|(rule, &n)| rule.selectors[..n].iter().map(String::as_str))
+                    .eq(cache.entries.iter().map(|(text, _)| text.as_ref()))
+        });
+        let buckets = if let Some(previous) = reused {
+            Rc::clone(previous)
+        } else {
+            cache.next = 0;
+            cache.bytes = 0;
+            let mut built = SelectorBuckets::default();
+            for (order, (rule, &n)) in rules.iter().zip(&counts).enumerate() {
+                if n > 0 {
+                    built.add_rule(rule, u8::from(order >= ua.rules.len()), order, &mut cache);
+                }
+            }
+            cache.entries.truncate(cache.next);
+            let built = Rc::new(built);
+            cache.buckets = (counts.len() <= 65536 && counts.iter().sum::<usize>() == cache.next)
+                .then(|| Rc::clone(&built));
+            cache.counts = if cache.buckets.is_some() {
+                counts
+            } else {
+                Vec::new()
+            };
+            cache.ua_len = ua.rules.len();
+            built
+        };
         LAST_SELECTORS.set(cache);
-        idx
-    }
-
-    /// Index every (indexable) selector of one rule, unless its media/container precludes it.
-    fn add_rule(
-        &mut self,
-        rule: &'a css::Rule,
-        origin: u8,
-        order: usize,
-        cache: &mut SelectorCache,
-    ) {
-        // media/container don't depend on the element, so evaluate once here and skip the
-        // whole rule if it doesn't apply (it can never contribute to any element).
-        if !(media_applies(rule.media.as_deref()) && container_applies(rule.container.as_deref())) {
-            return;
+        SelectorIndex {
+            has_cache: HasCache::default(),
+            position_tries,
+            rules,
+            buckets,
         }
+    }
+}
+
+impl SelectorBuckets {
+    fn add_rule(&mut self, rule: &css::Rule, origin: u8, order: usize, cache: &mut SelectorCache) {
         for sel in &rule.selectors {
             let Some(compiled) = cache.compile(sel) else {
                 continue; // unsupported selector (e.g. pseudo-element) — drop it
@@ -825,8 +909,6 @@ impl<'a> SelectorIndex<'a> {
                 order,
                 required: compiled.required,
                 compiled,
-                decls: &rule.declarations,
-                base: rule.base_url.as_deref(),
             });
         }
     }
@@ -1100,8 +1182,10 @@ pub(crate) fn cascade_node(
     out: &mut HashMap<dom::NodeId, ComputedStyle>,
 ) {
     let node = doc.get(id);
-    let (computed, vars) = if let dom::NodeData::Element(el) = &node.data {
-        let (style, vars) = compute_element_style(
+    // Borrow the inherited style through non-elements and move each resolved
+    // style into the map only after its children have finished borrowing it.
+    let resolved = match &node.data {
+        dom::NodeData::Element(el) => Some(compute_element_style(
             doc,
             id,
             el,
@@ -1110,22 +1194,20 @@ pub(crate) fn cascade_node(
             parent_hidden,
             index,
             &mut ancestors,
-        );
-        out.insert(id, style.clone());
-        (style, vars)
-    } else {
-        // Non-elements inherit the parent style so text runs can read color/size off the
-        // nearest element ancestor via the parent passed down.
-        (parent.clone(), parent_vars.clone())
+        )),
+        _ => None,
     };
+    let (computed, vars) = resolved
+        .as_ref()
+        .map_or((parent, parent_vars), |(s, v)| (s, v));
     let hidden = parent_hidden || computed.display_none;
     for &child in &node.children {
-        // Defensive: skip any child id that points outside the arena. The engine prunes these
-        // after JS runs, but guarding here too means a stale id can never panic the renderer.
-        if child.0 >= doc.len() {
-            continue;
+        if child.0 < doc.len() {
+            cascade_node(doc, child, ancestors, computed, vars, hidden, index, out);
         }
-        cascade_node(doc, child, ancestors, &computed, &vars, hidden, index, out);
+    }
+    if let Some((style, _)) = resolved {
+        out.insert(id, style);
     }
 }
 
@@ -1330,49 +1412,50 @@ pub(crate) fn compute_element_style<'a>(
     };
     // These CSSOM-only entries are non-inherited; `extra_properties` otherwise begins as the
     // inherited text-property set.
-    for property in [
-        "filter",
-        "backdrop-filter",
-        "background-image",
-        "background-size",
-        "background-position",
-        "background-repeat",
-        "background-blend-mode",
-        "object-fit",
-        "shape-outside",
-        "object-position",
-        "text-overflow",
-        "text-decoration-line",
-        "unicode-bidi",
-        "overflow-x",
-        "overflow-y",
-        "position-area",
-        "scroll-padding-top",
-        "scroll-padding-right",
-        "scroll-padding-bottom",
-        "scroll-padding-left",
-        "contain",
-        "content-visibility",
-        "content",
-        "background-color",
-        "contain-intrinsic-size",
-        "contain-intrinsic-width",
-        "rotate",
-        "transition-delay",
-        "scale",
-        "contain-intrinsic-height",
-        "contain-intrinsic-inline-size",
-        "contain-intrinsic-block-size",
-        "anchor-name",
-        "position-anchor",
-        "position-try-fallbacks",
-        "left",
-        "right",
-        "top",
-        "bottom",
-    ] {
-        style.extra_properties.remove(property);
-    }
+    style.extra_properties.retain(|name, _| {
+        !matches!(
+            name.as_str(),
+            "filter"
+                | "backdrop-filter"
+                | "background-image"
+                | "background-size"
+                | "background-position"
+                | "background-repeat"
+                | "background-blend-mode"
+                | "object-fit"
+                | "shape-outside"
+                | "object-position"
+                | "text-overflow"
+                | "text-decoration-line"
+                | "unicode-bidi"
+                | "overflow-x"
+                | "overflow-y"
+                | "position-area"
+                | "scroll-padding-top"
+                | "scroll-padding-right"
+                | "scroll-padding-bottom"
+                | "scroll-padding-left"
+                | "contain"
+                | "content-visibility"
+                | "content"
+                | "background-color"
+                | "contain-intrinsic-size"
+                | "contain-intrinsic-width"
+                | "rotate"
+                | "transition-delay"
+                | "scale"
+                | "contain-intrinsic-height"
+                | "contain-intrinsic-inline-size"
+                | "contain-intrinsic-block-size"
+                | "anchor-name"
+                | "position-anchor"
+                | "position-try-fallbacks"
+                | "left"
+                | "right"
+                | "top"
+                | "bottom"
+        )
+    });
     // The SVG painter carries presentation paint (including gradients and
     // none) down the subtree. A local attribute replaces inherited CSS paint
     // before author rules and inline declarations are applied to this element.
@@ -1435,7 +1518,7 @@ pub(crate) fn compute_element_style<'a>(
     let mut placeholder_matches = Vec::new();
     let mut first_letter_matches = Vec::new();
     ancestors.include(el);
-    let mut consider = |entry: &Entry<'a>| {
+    let mut consider = |entry: &Entry| {
         // The compound must match the originating element for every pseudo-element.
         if !ancestors.allows(&entry.required) || !index.matches(doc, node_id, entry) {
             return;
@@ -1444,8 +1527,8 @@ pub(crate) fn compute_element_style<'a>(
             entry.origin,
             entry.compiled.specificity,
             entry.order,
-            entry.decls,
-            entry.base,
+            index.rules[entry.order].declarations.as_slice(),
+            index.rules[entry.order].base_url.as_deref(),
         );
         match &entry.compiled.pseudo_element {
             Some(PseudoElement::Before) => before_matches.push(rule),
@@ -1467,8 +1550,8 @@ pub(crate) fn compute_element_style<'a>(
                     .or_insert((
                         entry.origin,
                         entry.compiled.specificity,
-                        entry.decls,
-                        entry.base,
+                        index.rules[entry.order].declarations.as_slice(),
+                        index.rules[entry.order].base_url.as_deref(),
                     ));
             }
         }
@@ -1488,8 +1571,18 @@ pub(crate) fn compute_element_style<'a>(
             }
         }
     }
-    let tag_lower = el.tag.to_lowercase();
-    if let Some(bucket) = index.by_type.get(&tag_lower) {
+    let tag_lower;
+    let tag = if el
+        .tag
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        el.tag.as_str()
+    } else {
+        tag_lower = el.tag.to_lowercase();
+        &tag_lower
+    };
+    if let Some(bucket) = index.by_type.get(tag) {
         for e in bucket {
             consider(e);
         }
@@ -1540,7 +1633,7 @@ pub(crate) fn compute_element_style<'a>(
     let inline_base = DOCUMENT_BASE_URL.with(|b| b.borrow().clone());
     // The legacy body background is an HTML URL, not a CSS token stream.
     // Seed it before applying CSS so author rules can reset or replace it.
-    if tag_lower == "body"
+    if tag == "body"
         && matches!(
             el.namespace.as_deref(),
             None | Some("http://www.w3.org/1999/xhtml")
@@ -2045,8 +2138,8 @@ fn cascade_pseudo(
 pub(crate) fn candidate_entries<'i, 'a>(
     index: &'i SelectorIndex<'a>,
     el: &dom::ElementData,
-) -> Vec<&'i Entry<'a>> {
-    let mut out: Vec<&'i Entry<'a>> = Vec::new();
+) -> Vec<&'i Entry> {
+    let mut out: Vec<&'i Entry> = Vec::new();
     if let Some(id) = el.id() {
         if let Some(bucket) = index.by_id.get(id) {
             out.extend(bucket.iter());
@@ -2103,8 +2196,8 @@ pub fn compute_pseudo_style(
             origin,
             entry.compiled.specificity,
             entry.order,
-            entry.decls,
-            entry.base,
+            index.rules[entry.order].declarations.as_slice(),
+            index.rules[entry.order].base_url.as_deref(),
         ));
     }
 

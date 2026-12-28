@@ -949,12 +949,17 @@ impl Engine {
         let dw = ((self.vp_w as f32) * self.scale).round().max(1.0) as u32;
         let dh = ((self.vp_h as f32) * self.scale).round().max(1.0) as u32;
         self.ensure_layout(dw, dh, 0.0);
-        let cache = match &self.layout_cache {
-            Some(c) => c,
-            None => return false,
+        let Some(cache) = self.layout_cache.as_mut() else {
+            return false;
         };
-        let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
-        collect_node_rects(&cache.root, &self.state, &cache.styles, &mut rects);
+        let rects = cache
+            .observer_rects
+            .get_or_insert_with(|| match &self.state {
+                LoadState::Loaded { doc: Some(doc), .. } => {
+                    layout::node_rects(&cache.root, doc, &cache.styles)
+                }
+                _ => HashMap::new(),
+            });
 
         // Viewport visible region in layout (device-px) coords.
         let root_w = dw as f32;

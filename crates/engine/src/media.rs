@@ -16,12 +16,16 @@ type Picture = (f64, Arc<DecodedImage>);
 struct Players(HashMap<NodeId, Player>);
 
 mod delivery;
+mod layer;
+pub(crate) use layer::Capture;
+pub use layer::VideoLayer;
 
 #[derive(Default)]
 pub(super) struct Videos {
     local: Players,
     worker: Option<delivery::Worker>,
     presented: PageImages,
+    pub(super) layer: Option<VideoLayer>,
 }
 
 #[derive(Clone)]
@@ -388,25 +392,59 @@ fn rgb(frame: Frame, full: bool, hd: bool) -> Option<DecodedImage> {
     } else {
         (1.402, 0.3441, 0.7141, 1.772)
     };
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y / 2 * frame.chroma_width() + x / 2) as usize;
-            let luma = f32::from(*frame.y.get((y * w + x) as usize)?);
-            let luma = if full {
-                luma
-            } else {
-                (luma - 16.) * 255. / 219.
-            };
-            let scale = if full { 1. } else { 255. / 224. };
-            let u = (f32::from(*frame.u.get(i)?) - 128.) * scale;
-            let v = (f32::from(*frame.v.get(i)?) - 128.) * scale;
-            rgba.extend_from_slice(&[
-                (luma + rv * v).round() as u8,
-                (luma - gu * u - gv * v).round() as u8,
-                (luma + bu * u).round() as u8,
+    // configure() admits only eight-bit 4:2:0. Both pixels in a pair
+    // share chroma. Keep 14 fractional bits and round once at the end.
+    let width = w as usize;
+    let height = h as usize;
+    let stride = frame.chroma_width() as usize;
+    let size = width.checked_mul(height)?;
+    if width == 0
+        || height == 0
+        || frame.y.len() < size
+        || stride < width.div_ceil(2)
+        || frame.u.len().min(frame.v.len()) < stride * height.div_ceil(2)
+    {
+        return None;
+    }
+    const ONE: i32 = 1 << 14;
+    let scale = if full { 1.0 } else { 255.0 / 224.0 };
+    let coeff = |v: f64| (v * scale * f64::from(ONE)).round() as i32;
+    let (rv, gu, gv, bu) = (coeff(rv), coeff(gu), coeff(gv), coeff(bu));
+    let gain = if full { ONE } else { (255 * ONE + 109) / 219 };
+    let bias = ONE / 2 - if full { 0 } else { 16 * gain };
+    let channel = |v: i32| (v >> 14).clamp(0, 255) as u8;
+    let mut rgba = vec![0; size.checked_mul(4)?];
+    for (y, (input, output)) in frame
+        .y
+        .chunks_exact(width)
+        .zip(rgba.chunks_exact_mut(width * 4))
+        .enumerate()
+    {
+        let start = y / 2 * stride;
+        let chroma = |i: usize| {
+            let u = i32::from(frame.u[start + i]) - 128;
+            let v = i32::from(frame.v[start + i]) - 128;
+            (rv * v + bias, bias - gu * u - gv * v, bu * u + bias)
+        };
+        let pixel = |luma: u8, (red, green, blue): (i32, i32, i32)| {
+            let value = i32::from(luma) * gain;
+            [
+                channel(value + red),
+                channel(value + green),
+                channel(value + blue),
                 255,
-            ]);
+            ]
+        };
+        // Fixed-size pairs keep the odd-width tail out of the hot loop.
+        let (pairs, tail) = input.as_chunks::<2>();
+        let (out, last) = output.as_chunks_mut::<8>();
+        for (i, (&[a, b], dst)) in pairs.iter().zip(out).enumerate() {
+            let color = chroma(i);
+            dst[..4].copy_from_slice(&pixel(a, color));
+            dst[4..].copy_from_slice(&pixel(b, color));
+        }
+        if let Some(&luma) = tail.first() {
+            last.copy_from_slice(&pixel(luma, chroma(pairs.len())));
         }
     }
     Some(DecodedImage { rgba, w, h })
@@ -479,6 +517,47 @@ impl super::Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_conversion_matches_full_and_limited_range_color_matrices() {
+        for full in [true, false] {
+            for hd in [true, false] {
+                let (rv, gu, gv, bu) = if hd {
+                    (1.5748, 0.1873, 0.4681, 1.8556)
+                } else {
+                    (1.402, 0.3441, 0.7141, 1.772)
+                };
+                for (u, v) in [(0, 255), (128, 128), (60, 29), (141, 187), (255, 0)] {
+                    let frame = Frame {
+                        width: 256,
+                        height: 2,
+                        y: (0..=255).cycle().take(512).collect(),
+                        u: vec![u; 128],
+                        v: vec![v; 128],
+                        pic_order_cnt: 0,
+                        chroma_format: rust_h264::decoder::ChromaFormat::Yuv420,
+                        bit_depth: 8,
+                    };
+                    let image = rgb(frame, full, hd).unwrap();
+                    let scale = if full { 1. } else { 255. / 224. };
+                    let u = (f64::from(u) - 128.) * scale;
+                    let v = (f64::from(v) - 128.) * scale;
+                    for (i, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+                        let y = (i % 256) as f64;
+                        let y = if full { y } else { (y - 16.) * 255. / 219. };
+                        for (actual, expected) in
+                            pixel
+                                .iter()
+                                .zip([y + rv * v, y - gu * u - gv * v, y + bu * u])
+                        {
+                            assert!(actual.abs_diff(expected.round() as u8) <= 1);
+                        }
+                        assert_eq!(pixel[3], 255);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn clock_crosses_timestamp_rounding_boundaries() {

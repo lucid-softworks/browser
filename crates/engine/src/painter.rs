@@ -15,6 +15,7 @@ pub(crate) fn paint_box(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -35,6 +36,7 @@ pub(crate) fn paint_box(
         clip_top,
         clip_bottom,
         images,
+        video,
         canvas_bitmaps,
         svg_bitmaps,
         mask_bitmaps,
@@ -349,6 +351,7 @@ pub(crate) fn paint_box_opacity(
     clip_top: f32,
     clip_bottom: f32,
     images: &PageImages,
+    video: &mut Option<media::Capture>,
     canvas_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     svg_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
     mask_bitmaps: &HashMap<dom::NodeId, DecodedImage>,
@@ -1057,7 +1060,9 @@ pub(crate) fn paint_box_opacity(
                             fb.clip = Some(intersect_clip(saved, dst));
                         }
                         if opacity >= 0.999 {
-                            fb.blit_rgba(target, &img.rgba, img.w, img.h);
+                            if !video.as_mut().is_some_and(|v| v.reserve(fb, *node, target)) {
+                                fb.blit_rgba(target, &img.rgba, img.w, img.h);
+                            }
                         } else {
                             let mut scaled = img.rgba.clone();
                             for px in scaled.as_chunks_mut::<4>().0 {
@@ -1155,6 +1160,7 @@ pub(crate) fn paint_box_opacity(
             clip_top,
             clip_bottom,
             images,
+            video,
             canvas_bitmaps,
             svg_bitmaps,
             mask_bitmaps,
@@ -1305,7 +1311,7 @@ fn save_rounded_corners(fb: &Framebuffer, r: Rect, radius: f32) -> Vec<(usize, [
 }
 
 /// Intersect an optional existing clip rect with `r` (both device px) for nested overflow clipping.
-fn intersect_clip(prev: Option<Rect>, r: Rect) -> Rect {
+pub(crate) fn intersect_clip(prev: Option<Rect>, r: Rect) -> Rect {
     match prev {
         None => r,
         Some(p) => {
@@ -1881,7 +1887,12 @@ fn gradient_sampler(grad: &style::Gradient, dst: Rect) -> impl Fn(f32, f32) -> s
         style::Gradient::Linear { angle_deg, .. } => {
             let a = angle_deg.to_radians();
             // Direction the gradient progresses (toward 100%).
-            dirx = a.sin();
+            // sin(π) in f32 leaves a small horizontal drift at hard stops.
+            dirx = if angle_deg % 180.0 == 0.0 {
+                0.0
+            } else {
+                a.sin()
+            };
             diry = -a.cos();
             // Projection length so the gradient spans corner-to-corner along the axis.
             half_len = (dw * dirx.abs() + dh * diry.abs()) * 0.5;
@@ -1960,8 +1971,38 @@ pub(crate) fn paint_gradient_fill(
         .min(dst.h as f32 / 2.0)
         .max(0.0);
     let sample = gradient_sampler(grad, dst);
+    let vertical =
+        matches!(grad, style::Gradient::Linear { angle_deg, .. } if angle_deg % 180.0 == 0.0);
     for y in y0..y1 {
         let py = y as f32 + 0.5;
+        if vertical {
+            let col = sample(x0 as f32 + 0.5, py);
+            let mut left = x0;
+            let mut right = x1;
+            if r > 0.0 {
+                while left < right && !inside_round_rect(left as f32 + 0.5, py, dst, r) {
+                    left += 1;
+                }
+                while right > left && !inside_round_rect(right as f32 - 0.5, py, dst, r) {
+                    right -= 1;
+                }
+            }
+            fb.fill_rect(
+                Rect {
+                    x: left,
+                    y,
+                    w: right - left,
+                    h: 1,
+                },
+                Color {
+                    r: col.r,
+                    g: col.g,
+                    b: col.b,
+                    a: scale_alpha(col.a, opacity),
+                },
+            );
+            continue;
+        }
         let row = (y as u32 * fb.stride) as usize;
         for x in x0..x1 {
             let px = x as f32 + 0.5;

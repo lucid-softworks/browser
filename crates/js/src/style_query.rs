@@ -4,8 +4,8 @@ pub(crate) struct CachedCascade {
     version: u64,
     styles: HashMap<dom::NodeId, style::ComputedStyle>,
     scope: CascadeScope,
-    additional_branches: Vec<dom::NodeId>,
-    classes: Option<style::ClassDependencies>,
+    additional_scopes: Vec<CascadeScope>,
+    classes: Option<Rc<style::ClassDependencies>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -23,45 +23,38 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
     if current.is_some_and(|c| {
         c.scope == CascadeScope::Document
             || c.scope == target
-            || matches!(target, CascadeScope::Branch(id) if c.additional_branches.contains(&id))
+            || c.additional_scopes.contains(&target)
             || matches!(target, CascadeScope::Element(id) if c.styles.contains_key(&id))
     }) {
         return;
     }
     let doc = state.doc.borrow();
     let sheets = state.author_sheets(&doc);
-    // An isolated read after a mutation need not style thousands of siblings.
-    // Card scripts often read a few labels between mutations. Keep up to
-    // three small branches at this version before promoting longer scans to
-    // a document cascade. Ancestors appear in each partial map, but only
-    // explicitly cascaded branch roots guarantee complete descendant styles.
-    if let (Some(c), CascadeScope::Branch(id)) = (current, target) {
-        if matches!(c.scope, CascadeScope::Branch(_))
-            && c.additional_branches.len() < 2
-            && c.styles.len() <= doc.len() / 8
-        {
-            if let Some(styles) = style::cascade_branch(&doc, &sheets, id) {
-                let c = cache.as_mut().expect("current branch cache");
-                c.styles.extend(styles);
-                c.additional_branches.push(id);
-                return;
-            }
-        }
-    }
-    if current.is_none() && doc.len() >= 1024 {
+    // A few reads of different labels or controls after a mutation should
+    // not style thousands of unrelated siblings. Cache at most three paths
+    // or small branches before promoting a scan to a document cascade.
+    // Only Branch covers descendants, even when an ancestor is in styles.
+    if doc.len() >= 1024
+        && current.is_none_or(|c| c.additional_scopes.len() < 2 && c.styles.len() <= doc.len() / 8)
+    {
         let partial = match target {
             CascadeScope::Element(id) => style::cascade_ancestors(&doc, &sheets, id),
             CascadeScope::Branch(id) => style::cascade_branch(&doc, &sheets, id),
             CascadeScope::Document => None,
         };
         if let Some(styles) = partial {
-            *cache = Some(CachedCascade {
-                version,
-                styles,
-                scope: target,
-                classes: None,
-                additional_branches: Vec::new(),
-            });
+            if let Some(c) = cache.as_mut().filter(|c| c.version == version) {
+                c.styles.extend(styles);
+                c.additional_scopes.push(target);
+            } else {
+                *cache = Some(CachedCascade {
+                    version,
+                    styles,
+                    scope: target,
+                    classes: None,
+                    additional_scopes: Vec::new(),
+                });
+            }
             return;
         }
     }
@@ -71,7 +64,7 @@ fn ensure_cascade(state: &HostState, target: CascadeScope) {
         styles,
         classes: Some(classes),
         scope: CascadeScope::Document,
-        additional_branches: Vec::new(),
+        additional_scopes: Vec::new(),
     });
 }
 
@@ -1053,6 +1046,25 @@ fn preserve_data_layout(state: &HostState, n: dom::NodeId, name: &str) {
 }
 
 pub(crate) fn set_dom_attribute(state: &HostState, n: dom::NodeId, name: String, value: String) {
+    // Repeated UI state writes still enqueue an attribute mutation, but
+    // need no copy-on-write DOM page or new style generation. Keep resource
+    // requests and form state on their normal attribute-change paths.
+    if (matches!(name.as_str(), "class" | "style" | "hidden")
+        || name.starts_with("aria-")
+        || name.starts_with("data-"))
+        && matches!(&state.doc.borrow().get(n).data, dom::NodeData::Element(e)
+            if e.attrs.get(&name) == Some(&value))
+    {
+        state.record_mutation(MutationRec {
+            kind: "attributes",
+            target: n,
+            attr_name: Some(name),
+            old_value: Some(value),
+            added: Vec::new(),
+            removed: Vec::new(),
+        });
+        return;
+    }
     if name == "class" {
         preserve_class_layout(state, n, &value);
     } else {
@@ -1108,6 +1120,10 @@ pub(crate) fn prim_remove_attr(scope: &mut Ctx, args: NativeArgs, _rv: &mut Nati
 }
 
 pub(crate) fn remove_dom_attribute(state: &HostState, n: dom::NodeId, name: String) {
+    if !matches!(&state.doc.borrow().get(n).data, dom::NodeData::Element(e) if e.attrs.contains_key(&name))
+    {
+        return;
+    }
     if name == "open" {
         std::sync::Arc::make_mut(&mut state.doc.borrow_mut().modal_dialogs).shift_remove(&n);
     }
@@ -1264,6 +1280,31 @@ mod cascade_tests {
     }
 
     #[test]
+    fn repeated_control_state_writes_preserve_geometry_and_notify_observers() {
+        let doc = html::parse("<button aria-expanded='false'>open</button>");
+        let button = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "button"))
+            .unwrap();
+        let snapshot = doc.clone();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        state.observers_active.set(true);
+        let version = state.dom_version.get();
+        set_dom_attribute(&state, button, "aria-expanded".into(), "false".into());
+        remove_dom_attribute(&state, button, "hidden".into());
+        assert!(snapshot.shares_snapshot(&state.doc.borrow()));
+        assert_eq!(state.dom_version.get(), version);
+        assert_eq!(state.mutations.borrow().len(), 1);
+        assert_eq!(
+            state.mutations.borrow()[0].old_value.as_deref(),
+            Some("false")
+        );
+        set_dom_attribute(&state, button, "aria-expanded".into(), "true".into());
+        assert_ne!(state.dom_version.get(), version);
+        assert!(!snapshot.shares_snapshot(&state.doc.borrow()));
+    }
+
+    #[test]
     fn metadata_writes_preserve_cached_styles_only_for_unreferenced_attributes() {
         let doc = html::parse(
             r#"<style>article[data-active] span{text-transform:uppercase} article::after{content:attr(data-caption)}</style><article><span>news</span></article>"#,
@@ -1287,6 +1328,22 @@ mod cascade_tests {
         assert_eq!(rendered_text(&state, article).as_deref(), Some("NEWS"));
         set_dom_attribute(&state, article, "data-caption".into(), "new".into());
         assert!(!fresh());
+    }
+
+    #[test]
+    fn reading_a_control_style_does_not_mark_its_children_as_styled() {
+        let doc = html::parse(&format!(
+            "<style>span {{ display:none }}</style><button>play<span>hidden</span></button>{}",
+            "<aside>unrelated</aside>".repeat(1024)
+        ));
+        let button = (0..doc.len())
+            .map(dom::NodeId)
+            .find(|&id| matches!(&doc.get(id).data, dom::NodeData::Element(e) if e.tag == "button"))
+            .unwrap();
+        let state = HostState::new(Rc::new(RefCell::new(doc)));
+        with_computed_style(&state, button, |style| assert!(style.is_some()));
+        assert_eq!(rendered_text(&state, button).as_deref(), Some("play"));
+        assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
     }
 
     #[test]
@@ -1370,7 +1427,13 @@ mod cascade_tests {
         assert_eq!(read(), 40.);
         assert!(state.computed_cache.borrow().as_ref().unwrap().styles.len() < 10);
         with_computed_style(&state, sibling, |cs| assert_eq!(cs.unwrap().font_size, 20.));
-        assert!(state.computed_cache.borrow().as_ref().unwrap().scope == CascadeScope::Document);
+        {
+            let cache = state.computed_cache.borrow();
+            let styles = &cache.as_ref().unwrap().styles;
+            assert!(styles.len() < 10);
+            assert_eq!(styles[&list].font_size, 40.);
+            assert_eq!(styles[&sibling].font_size, 20.);
+        }
         if let dom::NodeData::Element(e) = &mut state.doc.borrow_mut().get_mut(parent).data {
             e.attrs.shift_remove("class");
         }

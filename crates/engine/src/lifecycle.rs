@@ -139,6 +139,7 @@ impl Engine {
             canvas_bg: None,
             navigation_css: None,
             videos: media::Videos::default(),
+            video_waker: None,
             background_media: false,
             open_audio: None,
             picture_in_picture_enabled: false,
@@ -966,6 +967,8 @@ impl Engine {
         };
         self.layout_cache = computed.map(
             |(root, content_h, root_scheme_dark, styles, viewport_scroll_hidden)| LayoutCache {
+                bitmaps_ready: false,
+                observer_rects: None,
                 viewport_scroll_hidden,
                 script_scroll_y: 0.,
                 fixed_scroll_y: 0.,
@@ -1043,63 +1046,46 @@ impl Engine {
         self.canvas_bitmaps = next;
     }
 
-    /// Rebuild [`Self::svg_bitmaps`] by walking each inline `<svg>` DOM subtree and rasterizing it
-    /// into an RGBA bitmap (composited below exactly like a decoded `<img>` / canvas). Rasterizes at
-    /// the laid-out content-box's device size (so the SVG is crisp at any scale), falling back to the
-    /// element's intrinsic size when no layout box exists yet. Guarded: pages with no `<svg>` clear
-    /// the cache and pay nothing. Call AFTER `ensure_layout` so box rects are available.
+    /// Only replaced boxes consume SVG bitmaps. Nested shapes, definitions
+    /// and hidden icons need no independent rasterization.
     pub(crate) fn update_svg_bitmaps(&mut self) {
-        let doc = match &self.state {
-            LoadState::Loaded { doc: Some(d), .. } => d,
-            _ => {
-                if !self.svg_bitmaps.is_empty() {
-                    self.svg_bitmaps.clear();
-                }
-                return;
-            }
-        };
-        // Collect every <svg> element's node id (top-level svgs only render once; nested ones are
-        // drawn by their ancestor's walk, but rasterizing them standalone is harmless).
-        let svg_ids: Vec<dom::NodeId> = (0..doc.len())
-            .map(dom::NodeId)
-            .filter(|&id| {
-                matches!(&doc.get(id).data,
-                dom::NodeData::Element(e) if e.tag.eq_ignore_ascii_case("svg"))
-            })
-            .collect();
-        if svg_ids.is_empty() {
-            if !self.svg_bitmaps.is_empty() {
-                self.svg_bitmaps.clear();
-            }
+        self.svg_bitmaps.clear();
+        let (LoadState::Loaded { doc: Some(doc), .. }, Some(cache)) =
+            (&self.state, &self.layout_cache)
+        else {
             return;
-        }
-        // Laid-out content-box pixel sizes (device px) keyed by node id, for crisp rasterization.
-        let mut rects: HashMap<usize, layout::Rect> = HashMap::new();
-        if let Some(cache) = &self.layout_cache {
-            collect_content_rects(&cache.root, &mut rects);
-        }
-        let font = self.font.as_ref();
-        let svg_styles = self.layout_cache.as_ref().map(|c| &c.styles);
-        let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
-        for id in svg_ids {
-            let el = match &doc.get(id).data {
-                dom::NodeData::Element(e) => e,
-                _ => continue,
+        };
+        let mut rects = HashMap::new();
+        collect_content_rects(&cache.root, &mut rects);
+        let ids = svg::SvgIds::new(doc);
+        for (node, r) in rects {
+            let id = dom::NodeId(node);
+            let dom::NodeData::Element(el) = &doc.get(id).data else {
+                continue;
             };
-            let (iw, ih) = svg::intrinsic_size(el);
-            let (w, h) = match rects.get(&id.0) {
-                Some(r) if r.width >= 1.0 && r.height >= 1.0 => (r.width, r.height),
-                // No box yet: rasterize at intrinsic size × scale.
-                _ => (iw * self.scale, ih * self.scale),
+            if !el.tag.eq_ignore_ascii_case("svg") {
+                continue;
+            }
+            let (w, h) = if r.width >= 1.0 && r.height >= 1.0 {
+                (r.width, r.height)
+            } else {
+                let (iw, ih) = svg::intrinsic_size(el);
+                (iw * self.scale, ih * self.scale)
             };
             // Clamp both axes by the same factor. Independent limits change
             // the viewport aspect ratio and expose empty bands around viewBox art.
             let scale = (4096.0 / w.max(h)).min(1.);
             let pixels = |axis: f32| (axis * scale).round().clamp(1., 4096.) as u32;
-            let bmp = svg::rasterize_svg(doc, id, pixels(w), pixels(h), font, svg_styles);
-            next.insert(id, bmp);
+            let bmp = svg::rasterize_with_ids(
+                &ids,
+                id,
+                pixels(w),
+                pixels(h),
+                self.font.as_ref(),
+                Some(&cache.styles),
+            );
+            self.svg_bitmaps.insert(id, bmp);
         }
-        self.svg_bitmaps = next;
     }
 
     /// Build a per-box `mask-image` coverage bitmap for every masked element (the icon technique:
@@ -1286,6 +1272,11 @@ impl Engine {
             .iter()
             .map(|(&id, r)| (id, r.x, r.y, r.width, r.height))
             .collect();
+        // At unit scale the CSSOM already collected precisely the bounds
+        // used by observers. Retain the map instead of walking the tree again.
+        if inv == 1.0 {
+            cache.observer_rects = Some(geometry.bounds);
+        }
         // Decoded intrinsic size of each <img>, for img.naturalWidth/naturalHeight. The decoded
         // bitmap's w/h are stored in CSS px (the same values layout seeds into intrinsic_sizes).
         let naturals: Vec<(usize, f32, f32)> = match &self.state {
@@ -1386,6 +1377,7 @@ impl Engine {
             if (dx.abs() > f32::EPSILON || dy.abs() > f32::EPSILON)
                 && translate_scroll_descendants(&mut cache.root, node, dx, dy)
             {
+                cache.observer_rects = None;
                 changed = true;
             }
         }
@@ -1435,7 +1427,11 @@ impl Engine {
                 &cache.styles,
                 y,
             );
-            moved || !cache.fixed_paths.is_empty()
+            let changed = moved || !cache.fixed_paths.is_empty();
+            if changed {
+                cache.observer_rects = None;
+            }
+            changed
         });
         if layout_changed || positioned_changed {
             if layout_changed {
@@ -1454,10 +1450,17 @@ impl Engine {
         self.update_canvas_bitmaps();
         // Rasterize each inline <svg> subtree to a bitmap (also composited like a decoded <img>).
         // After ensure_layout so each SVG's content-box device size is known for crisp output.
-        self.update_svg_bitmaps();
-        // Build per-box mask coverage bitmaps (the `mask-image` icon technique). After ensure_layout
-        // so each masked box's border-box device size is known for the contain/cover fit.
-        self.update_mask_bitmaps();
+        if !self
+            .layout_cache
+            .as_ref()
+            .is_some_and(|cache| cache.bitmaps_ready)
+        {
+            self.update_svg_bitmaps();
+            self.update_mask_bitmaps();
+            if let Some(cache) = self.layout_cache.as_mut() {
+                cache.bitmaps_ready = true;
+            }
+        }
         // Compose per-box `background-image` bitmaps. Only when layout was (re)built — these can be
         // large (full-page backgrounds), so we don't recompose on every scroll repaint.
         if layout_changed {
@@ -1466,6 +1469,7 @@ impl Engine {
 
         self.update_frame_bitmaps();
 
+        let mut video = self.videos.capture(self.video_waker.as_ref());
         let mut fb;
         let mut scroll_y = self.scroll_y;
 
@@ -1601,6 +1605,7 @@ impl Engine {
                             header_h,
                             page_max_y,
                             &self.videos.overlay(images),
+                            &mut video,
                             &self.canvas_bitmaps,
                             &self.svg_bitmaps,
                             &self.mask_bitmaps,
@@ -1712,7 +1717,13 @@ impl Engine {
                 cache.script_scroll_y = y_css;
             }
         }
+        self.videos.layer = video.and_then(|v| v.finish(&mut fb));
         fb
+    }
+
+    /// Transfer the frame already painted by a dirty tick to the desktop.
+    pub fn take_framebuffer(&mut self) -> Option<Framebuffer> {
+        self.framebuffer.take()
     }
 
     /// Borrow the last-rendered framebuffer, if any.

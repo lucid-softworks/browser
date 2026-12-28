@@ -90,6 +90,7 @@ pub struct Snapshot {
     // A fresh queue for each navigation isolates late completions from old JS sessions.
     pub requests: Arc<Mutex<VecDeque<Request>>>,
     pub frame: Option<Arc<Frame>>,
+    video: Option<engine::VideoLayer>,
     pub pip: Option<engine::PictureInPictureFrame>,
     pub url: String,
     pub title: String,
@@ -115,7 +116,14 @@ struct Mailbox {
     events: VecDeque<Event>,
 }
 
+fn next_sequence() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct Worker {
+    // Window-side state, independent of the busy page worker.
+    presenting: Mutex<Option<Snapshot>>,
     interrupt: Arc<Mutex<Option<engine::InterruptHandle>>>,
     commands: Arc<Commands>,
     mailbox: Arc<Mutex<Mailbox>>,
@@ -205,6 +213,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
+            presenting: Mutex::default(),
             interrupt,
             commands,
             mailbox,
@@ -228,11 +237,34 @@ impl Worker {
     }
 
     pub fn take_snapshot(&self) -> Option<Snapshot> {
-        self.mailbox
+        let pending = self
+            .mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot
-            .take()
+            .take();
+        let mut presenting = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = pending.is_some();
+        if let Some(snapshot) = pending {
+            if snapshot.video.is_none() || snapshot.loading || snapshot.error.is_some() {
+                *presenting = None;
+                return Some(snapshot);
+            }
+            *presenting = Some(snapshot);
+        }
+        let snapshot = presenting.as_mut()?;
+        let frame = snapshot.frame.as_ref()?;
+        if let Some(rgba) = snapshot.video.as_mut()?.refresh(&frame.rgba) {
+            snapshot.frame = Some(Arc::new(Frame {
+                width: frame.width,
+                height: frame.height,
+                rgba,
+                sequence: next_sequence(),
+            }));
+        } else if !changed {
+            return None;
+        }
+        Some(snapshot.clone())
     }
 
     pub fn drain_events(&self) -> Vec<Event> {
@@ -314,7 +346,6 @@ struct Tab {
     mailbox: Arc<Mutex<Mailbox>>,
     repaint: Arc<dyn Fn() + Send + Sync>,
     active: bool,
-    sequence: u64,
     console_count: usize,
     network_scope: Option<engine::NetworkScope>,
 }
@@ -333,6 +364,7 @@ impl Tab {
         let mut engine = engine::Engine::with_default_font(font.clone());
         engine.set_audio_output(crate::audio::open);
         engine.enable_background_media();
+        engine.set_video_waker(repaint.clone());
         if picture_in_picture {
             engine.enable_picture_in_picture();
         }
@@ -345,13 +377,12 @@ impl Tab {
             mailbox,
             repaint,
             active: true,
-            sequence: 0,
             console_count: 0,
             network_scope: None,
         }
     }
 
-    fn store_frame(frame: engine::Framebuffer, sequence: &mut u64, snapshot: &mut Snapshot) {
+    fn store_frame(frame: engine::Framebuffer, snapshot: &mut Snapshot) {
         let row_bytes = frame.width as usize * 4;
         let rgba = if frame.stride as usize == row_bytes {
             frame.pixels
@@ -362,19 +393,20 @@ impl Tab {
                 .flat_map(|row| row[..row_bytes].iter().copied())
                 .collect()
         };
-        *sequence = sequence.wrapping_add(1);
+        snapshot.video = None;
         snapshot.frame = Some(Arc::new(Frame {
             width: frame.width,
             height: frame.height,
             rgba,
-            sequence: *sequence,
+            sequence: next_sequence(),
         }));
     }
 
     fn publish(&mut self, render: bool) {
         if render {
             let frame = self.engine.render_owned();
-            Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
+            Self::store_frame(frame, &mut self.snapshot);
+            self.snapshot.video = self.engine.take_video_layer();
         }
         self.snapshot.pip = if self.snapshot.loading {
             None
@@ -449,7 +481,7 @@ impl Tab {
         // if neither the UI nor the mailbox still holds the old pixels.
         let previous = self.snapshot.frame.clone();
         let status = self.engine.load_page(&url, |frame| {
-            Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
+            Self::store_frame(frame, &mut self.snapshot);
             self.mailbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -471,7 +503,7 @@ impl Tab {
             .map(|frame| frame.rgba)
             .unwrap_or_default();
         let frame = self.engine.render_reusing(pixels);
-        Self::store_frame(frame, &mut self.sequence, &mut self.snapshot);
+        Self::store_frame(frame, &mut self.snapshot);
         self.publish(false);
         self.engine.prepare_navigation();
     }
@@ -546,10 +578,18 @@ impl Tab {
             }
             // A steady stream of mouse/scroll commands must not starve page timers.
             if last_tick.elapsed() >= delay && !shutdown.load(Ordering::Relaxed) {
-                if self.engine.tick() {
-                    self.publish(true);
-                }
+                // Measure from the start of the turn. A slow page must not
+                // pay another whole frame interval after it finishes painting.
                 last_tick = Instant::now();
+                if self.engine.tick() {
+                    if let Some(frame) = self.engine.take_framebuffer() {
+                        Self::store_frame(frame, &mut self.snapshot);
+                        self.snapshot.video = self.engine.take_video_layer();
+                        self.publish(false);
+                    } else {
+                        self.publish(true);
+                    }
+                }
             }
             self.follow_page_navigation(None);
         }

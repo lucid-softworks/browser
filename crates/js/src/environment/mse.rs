@@ -80,6 +80,12 @@ fn fire(ctx: &mut Ctx, obj: &Value, kind: &str) -> Js<()> {
     invoke(ctx, obj, "dispatchEvent", &[ev])?;
     Ok(())
 }
+// Media element tasks are independent of the page's setTimeout function.
+fn schedule_media(ctx: &mut Ctx, task: Value, bindings: &[Value]) -> Js<()> {
+    let callback = bind(ctx, task, bindings)?;
+    crate::timers::queue_media(ctx, callback)
+}
+
 fn queue(ctx: &mut Ctx, obj: &Value, kind: &'static str) -> Js<()> {
     let task = ctx.new_native_fn(
         "",
@@ -89,7 +95,7 @@ fn queue(ctx: &mut Ctx, obj: &Value, kind: &'static str) -> Js<()> {
             Ok(Undefined)
         }),
     );
-    schedule(ctx, task, std::slice::from_ref(obj))
+    schedule_media(ctx, task, std::slice::from_ref(obj))
 }
 pub(crate) fn url(ctx: &mut Ctx, obj: &Value) -> Js<Option<Value>> {
     let Some(urls) = ctx.realm_value_for_host(&ctx.global_this(), "mse.urls") else {
@@ -113,6 +119,31 @@ pub(crate) fn revoke(ctx: &mut Ctx, args: &[Value]) -> Js {
         collections::reflect(ctx, "deleteProperty", &[urls, Value::str(&*key)])?;
     }
     Ok(Undefined)
+}
+
+// A later buffered range cannot supply the next frame across a gap.
+// Before initial playback the clock is advanced to the first sample's PTS.
+fn playable(s: &Stream) -> bool {
+    s.ranges.iter().any(|&(start, end)| {
+        (start <= s.position || (s.position == 0. && s.played.is_empty())) && s.position < end
+    })
+}
+
+pub(super) fn playback_changed(ctx: &mut Ctx, video: &Value, playing: bool) -> Js<()> {
+    if !playing {
+        queue(ctx, video, "timeupdate")?;
+        return queue(ctx, video, "pause");
+    }
+    queue(ctx, video, "play")?;
+    if let Some(shared) = stream(ctx, video)? {
+        let ready = {
+            let mut s = shared.lock().unwrap();
+            s.waiting = !playable(&s);
+            !s.waiting
+        };
+        queue(ctx, video, if ready { "playing" } else { "waiting" })?;
+    }
+    Ok(())
 }
 
 fn stream(ctx: &mut Ctx, video: &Value) -> Js<Option<Shared>> {
@@ -150,7 +181,7 @@ pub(crate) fn attach(ctx: &mut Ctx, video: &Value, id: NodeId, src: &str) -> Js<
                 Ok(Undefined)
             }),
         );
-        schedule(ctx, task, &[video.clone(), Value::str(src)])?;
+        schedule_media(ctx, task, &[video.clone(), Value::str(src)])?;
     }
     if !is_video {
         return Ok(());
@@ -207,7 +238,7 @@ pub(crate) fn attach(ctx: &mut Ctx, video: &Value, id: NodeId, src: &str) -> Js<
             Ok(Undefined)
         }),
     );
-    schedule(ctx, task, &[source, video.clone()])
+    schedule_media(ctx, task, &[source, video.clone()])
 }
 
 fn source_method(ctx: &mut Ctx, source: Value, op: &str, args: &[Value]) -> Js {
@@ -414,9 +445,10 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
                 return Ok(Undefined);
             }
             let video = arg(args, 0);
-            let (ok, metadata, loaded) = {
+            let (ok, metadata, loaded, can_play) = {
                 let mut s = shared.lock().unwrap();
                 let empty = s.ranges.is_empty();
+                let was_playable = playable(&s);
                 let initial = s.width == 0 && s.audio.init.is_empty();
                 let ok = if let Some((start, end)) = removal {
                     if !audio {
@@ -445,6 +477,7 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
                     ok,
                     initial && (s.width > 0 || !s.audio.init.is_empty()),
                     empty && !s.ranges.is_empty(),
+                    !was_playable && playable(&s),
                 )
             };
             readonly(ctx, &b, "updating", Bool(false))?;
@@ -457,11 +490,17 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
             }
             if loaded {
                 queue(ctx, video, "loadeddata")?;
+            }
+            if can_play {
                 queue(ctx, video, "canplay")?;
-                if flag(ctx, video, "autoplay")? {
-                    invoke(ctx, video, "play", &[])?;
-                }
-                if !flag(ctx, video, "paused")? {
+                if flag(ctx, video, "paused")? {
+                    if loaded && flag(ctx, video, "autoplay")? {
+                        invoke(ctx, video, "play", &[])?;
+                    }
+                } else {
+                    // Queue playing after canplay, before the next tick can
+                    // report the same transition from the decoder clock.
+                    shared.lock().unwrap().waiting = false;
                     queue(ctx, video, "playing")?;
                 }
             }
@@ -477,7 +516,7 @@ fn buffer_method(ctx: &mut Ctx, b: Value, op: &str, args: &[Value]) -> Js {
             Ok(Undefined)
         }),
     );
-    schedule(ctx, task, &[b, video])?;
+    schedule_media(ctx, task, &[b, video])?;
     Ok(Undefined)
 }
 
@@ -564,11 +603,26 @@ pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
 pub(crate) fn notifications(doc: &dom::Document) -> Vec<(NodeId, Shared, &'static str)> {
     let mut output = vec![];
     for (&id, shared) in doc.media_streams.iter() {
+        let mut s = shared.lock().unwrap();
+        let mut notify = |kind| output.push((id, shared.clone(), kind));
+        // Seeking is independent of play/pause. A new seek supersedes the
+        // previous target, and an unbuffered seek waits for a later append.
+        if s.seeking {
+            if !s.seek_announced {
+                s.seek_announced = true;
+                notify("seeking");
+            } else if playable(&s)
+                || (s.ended && s.ranges.last().is_some_and(|r| r.1 == s.position))
+            {
+                s.seeking = false;
+                s.last_update = s.position;
+                notify("timeupdate");
+                notify("seeked");
+            }
+        }
         if doc.media_playing.get(&id) != Some(&true) {
             continue;
         }
-        let mut s = shared.lock().unwrap();
-        let mut notify = |kind| output.push((id, shared.clone(), kind));
         if s.failed {
             if !s.reported_error {
                 notify("error");
@@ -588,7 +642,7 @@ pub(crate) fn notifications(doc: &dom::Document) -> Vec<(NodeId, Shared, &'stati
             notify("ended");
         }
         s.reported_end = finished;
-        let stalled = !finished && s.position >= end;
+        let stalled = !finished && !playable(&s);
         if stalled != s.waiting && !finished {
             notify(if stalled { "waiting" } else { "playing" });
         }
@@ -607,6 +661,9 @@ pub(crate) fn notify(ctx: &mut Ctx, id: NodeId, shared: Shared, kind: &str) -> J
     {
         let raw = Num(id.0 as f64);
         let video = call(ctx, "__nodeById", std::slice::from_ref(&raw))?;
+        if kind == "seeked" && shared.lock().unwrap().seeking {
+            return Ok(Undefined);
+        }
         if kind == "ended" {
             call(ctx, "__mediaPlaying", &[raw, Bool(false)])?;
         }

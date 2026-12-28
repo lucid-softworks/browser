@@ -67,6 +67,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         "duration",
         "readyState",
         "paused",
+        "seeking",
         "ended",
     ] {
         let get = ctx.new_native_fn(
@@ -118,13 +119,16 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     "videoWidth" => Num(s.width as f64),
                     "videoHeight" => Num(s.height as f64),
                     "duration" => Num(f64::NAN),
-                    "readyState" => Num(if !s.ranges.is_empty() {
-                        4.
-                    } else if s.width > 0 || !s.audio.init.is_empty() {
-                        1.
-                    } else {
-                        0.
-                    }),
+                    "seeking" => Bool(s.seeking),
+                    "readyState" => Num(
+                        if playable(s) || (!s.ranges.is_empty() && s.ended && s.position == end) {
+                            4.
+                        } else if s.width > 0 || !s.audio.init.is_empty() {
+                            1.
+                        } else {
+                            0.
+                        },
+                    ),
                     _ => Bool(s.ended && s.position >= end),
                 })
             }),
@@ -141,6 +145,8 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
                     if let Some(shared) = stream(ctx, &video)? {
                         let mut s = shared.lock().unwrap();
                         s.position = value.max(0.);
+                        s.seeking = true;
+                        s.seek_announced = false;
                         s.generation += 1;
                     }
                     Ok(Undefined)

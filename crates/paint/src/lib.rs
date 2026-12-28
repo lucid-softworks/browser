@@ -124,14 +124,20 @@ impl Framebuffer {
         let y0 = rect.y.max(cy0);
         let x1 = (rect.x + rect.w).min(cx1);
         let y1 = (rect.y + rect.h).min(cy1);
-        if x1 <= x0 || y1 <= y0 {
+        if x1 <= x0 || y1 <= y0 || c.a == 0 {
             return;
         }
         for y in y0..y1 {
             let row = (y as u32 * self.stride) as usize;
-            for x in x0..x1 {
-                let i = row + (x as usize) * 4;
-                blend_over(&mut self.pixels[i..i + 4], c);
+            let pixels = self.pixels[row + x0 as usize * 4..row + x1 as usize * 4]
+                .as_chunks_mut::<4>()
+                .0;
+            if c.a == 255 {
+                pixels.fill([c.r, c.g, c.b, 255]);
+            } else {
+                for pixel in pixels {
+                    blend_over(pixel, c);
+                }
             }
         }
     }
@@ -180,6 +186,19 @@ impl Framebuffer {
         let bottom_cy = (rect.y + rect.h) as f32 - r;
         for y in y0..y1 {
             let py = y as f32 + 0.5;
+            // Only the end caps need per-pixel coverage for a solid fill.
+            if stroke.is_none() && py >= top_cy && py <= bottom_cy {
+                self.fill_rect(
+                    Rect {
+                        x: x0,
+                        y,
+                        w: x1 - x0,
+                        h: 1,
+                    },
+                    c,
+                );
+                continue;
+            }
             let row = (y as u32 * self.stride) as usize;
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
@@ -270,9 +289,32 @@ impl Framebuffer {
         let pad = feather.ceil() as i32;
         let right = core.x.saturating_add(core.w).saturating_add(pad).min(x1);
         let bottom = core.y.saturating_add(core.h).saturating_add(pad).min(y1);
+        let left = core.x.saturating_sub(pad).max(x0);
+        if left >= right {
+            return;
+        }
+        // The interior of the original border cannot receive an outer
+        // shadow. Only the rounded corners need the distance test inside it.
+        let corner = radius.max(0.).ceil() as i32;
         for y in core.y.saturating_sub(pad).max(y0)..bottom {
             let py = y as f32 + 0.5;
-            for x in core.x.saturating_sub(pad).max(x0)..right {
+            let dy = y.saturating_sub(border.y);
+            let inset = if dy < corner || dy >= border.h.saturating_sub(corner) {
+                corner
+            } else {
+                0
+            };
+            let skip = border.x.saturating_add(inset).clamp(left, right);
+            let resume = if y >= border.y && dy < border.h {
+                border
+                    .x
+                    .saturating_add(border.w)
+                    .saturating_sub(inset)
+                    .clamp(skip, right)
+            } else {
+                skip
+            };
+            for x in (left..skip).chain(resume..right) {
                 let px = x as f32 + 0.5;
                 let outside = (distance(border, radius, px, py) + 0.5).clamp(0., 1.);
                 if outside == 0. {
@@ -449,6 +491,38 @@ mod tests {
         let before = fb.pixels.clone();
         fb.fill_outer_shadow(rect, 5., rect, 5., 0., Color::WHITE);
         assert_eq!(fb.pixels, before);
+    }
+
+    #[test]
+    fn outer_shadow_clips_the_interior_but_preserves_rounded_corners() {
+        let mut fb = Framebuffer::new(20, 20);
+        let border = Rect {
+            x: 3,
+            y: 3,
+            w: 14,
+            h: 14,
+        };
+        let shadow = Rect {
+            x: 1,
+            y: 1,
+            w: 18,
+            h: 18,
+        };
+        fb.clip = Some(Rect {
+            x: 2,
+            y: 0,
+            w: 18,
+            h: 20,
+        });
+        fb.fill_outer_shadow(shadow, 0., border, 5., 0., Color::WHITE);
+        let sample = |x: usize, y: usize| fb.pixels[(20 * y + x) * 4];
+        assert_eq!(sample(1, 10), 0);
+        assert_eq!(sample(2, 10), 255);
+        assert_eq!(sample(3, 3), 255);
+        assert_eq!(sample(3, 10), 0);
+        assert_eq!(sample(10, 3), 0);
+        assert_eq!(sample(16, 16), 255);
+        assert_eq!(sample(17, 10), 255);
     }
 
     #[test]
