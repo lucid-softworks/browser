@@ -4,8 +4,8 @@ Track desktop compatibility across 1,000 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 3 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 997 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 4 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 996 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 0 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -48,7 +48,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 1 | [example.com](https://example.com) | ✅ 100% passing | [65420ab6](https://github.com/lucid-softworks/browser/commit/65420ab6) · Verified the desktop layout and all six languages with Noto CJK available. Checked the title, followed Learn more to IANA and returned with Back. **Sweep** · The document lacks element-child accessors used to traverse the DOM. [#1036](https://github.com/lucid-softworks/browser/issues/1036) |
 | 2 | [info.cern.ch](http://info.cern.ch/) | ✅ 100% passing | [fd2ba319](https://github.com/lucid-softworks/browser/commit/fd2ba319) · Compared all four destinations with Chromium and verified Back from each, including CERN’s own 404 for the history link. In the simulator, wheel input left the prompt in place and entering 1 opened What is Hypertext? **Sweep** · The document lacks element-child accessors used to traverse the DOM. [#1036](https://github.com/lucid-softworks/browser/issues/1036) |
 | 3 | [motherfuckingwebsite.com](https://motherfuckingwebsite.com) | ✅ 100% passing | [fd2ba319](https://github.com/lucid-softworks/browser/commit/fd2ba319) · Compared the title, headings, list and closing quote with Chromium at 1280 × 900. Both reported a 1,204 px document height. Scrolled to the end and back to the top. **Sweep** · Both still measured 1,204 px at the new viewport. |
-| 4 | [textfiles.com](https://textfiles.com) | 🟡 Partial | Browser reported no live page. Chromium reported a network change. |
+| 4 | [textfiles.com](http://textfiles.com/) | ✅ 100% passing | [3a4b0cc2](https://github.com/lucid-softworks/browser/commit/3a4b0cc259c0a6c0f661a1986910b6f9e42fb623) · Compared the HTTP archive with Chromium at 1280 × 800. Opened all five homepage image links and checked Back. Followed the directory through Adventure to 221baker.txt, scrolled to the end and returned through all three pages. Both browsers failed to connect over HTTPS. |
 | 5 | [craigslist.org](https://craigslist.org) | 🟡 Partial | Both reached the same URL via “about craigslist”. Back restored the original URL in Browser. |
 | 6 | [news.ycombinator.com](https://news.ycombinator.com) | 🟡 Partial | Front page rendered. **Sweep** · Both reached the same URL via “Hacker News”. Back restored the original URL in Browser. |
 | 7 | [lobste.rs](https://lobste.rs) | 🟡 Partial | Front page rendered. **Sweep** · Story tags sit below titles and stretch the rows. [#1037](https://github.com/lucid-softworks/browser/issues/1037) |
