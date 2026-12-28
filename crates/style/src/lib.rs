@@ -15,6 +15,8 @@ mod cascade;
 mod color_mix;
 mod colors;
 mod computed_style;
+mod cursor;
+pub use cursor::serialize_cursor;
 mod declaration;
 mod display;
 pub use display::display_value;
@@ -3577,7 +3579,7 @@ mod tests {
         // (`caret-color`/`outline-color` ARE modeled — they resolve to the used color — so they're
         // covered separately, not here.)
         assert_eq!(cs.get_property("transform"), "");
-        assert_eq!(cs.get_property("cursor"), "");
+        assert_eq!(cs.get_property("cursor"), "auto");
         assert_eq!(cs.get_property("--custom-var"), "");
         assert_eq!(cs.get_property("transition"), "");
     }
