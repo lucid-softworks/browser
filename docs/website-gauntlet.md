@@ -4,8 +4,8 @@ Track desktop compatibility across 1,086 numbered website checks. The list prese
 
 | Status | Entries | Meaning |
 | --- | ---: | --- |
-| ✅ 100% passing | 9 | All checks for this entry passed on the main branch. |
-| 🟡 Partial | 991 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
+| ✅ 100% passing | 10 | All checks for this entry passed on the main branch. |
+| 🟡 Partial | 990 | Testing started, but a problem, access restriction or missing check prevents a full pass. |
 | ⚪ Untested | 86 | No recorded test of this entry yet. |
 
 ## Desktop sweep at [9bd13b69](https://github.com/lucid-softworks/browser/commit/9bd13b694c4386202c5f097b505ee490317552e8)
@@ -72,7 +72,7 @@ HTML5 parser error recovery, Quirks Mode, table layouts, gigantic DOM trees, and
 | 7 | [lobste.rs](https://lobste.rs) | ✅ 100% passing | 🟠 29.3 / 26 | 🟢 15.5 / 48 | [ffa0e540](https://github.com/lucid-softworks/browser/commit/ffa0e540bf78d6950cc84ce51c909ccaba8906f1) · Compared with Chromium 158 at 1280 × 800. All 25 tag lists fit on one line. Opened Linux, Recent and a discussion, folded and reopened a comment, and checked Back. Searched for “linux” and switched from newest comments to stories by score. [#1037](https://github.com/lucid-softworks/browser/issues/1037) |
 | 8 | [slashdot.org](https://slashdot.org) | ✅ 100% passing | 🟢 2807.4 / 6141.4 | 🟢 191.9 / 232 | [f397fb1e](https://github.com/lucid-softworks/browser/commit/f397fb1e020fdbb8bfc40d69b8edb846050809bd) · Verified the homepage against standalone Chromium. Earlier interaction checks at [7b4c0ca3](https://github.com/lucid-softworks/browser/commit/7b4c0ca347357e5b74b0932509d6751f134432d8) covered All, Back, a story with comments and a search for “linux”. Standalone Chromium encountered verification pages on those subpages during the repeat check. Untitled won 6 of 10 homepage loads and 7 of 10 first renders. |
 | 9 | [drudgereport.com](https://drudgereport.com) | ✅ 100% passing | 🟢 351.8 / 401.3 | 🟢 12.9 / 120 | [6f06e1c1](https://github.com/lucid-softworks/browser/commit/6f06e1c155e8b40a04c7a7d641ee58848f48b5f0) · Compared the consent dialog, headlines, photos and three equal columns with standalone Chromium 146. Declined consent, opened the earthquake and weather pages in separate tabs and searched the archives for “weather”. Untitled won all five paired revisits on both metrics. The consent prompt appears after the measured load. |
-| 10 | [berkshirehathaway.com](https://berkshirehathaway.com) | 🟡 Partial |  |  | Reports opened. **Sweep** · WebDriver missed the two-line News Releases link. [#1038](https://github.com/lucid-softworks/browser/issues/1038) |
+| 10 | [berkshirehathaway.com](https://berkshirehathaway.com) | ✅ 100% passing | 🟠 68.0 / 47.1 | 🟢 3.2 / 28.0 | [bec805a6](https://github.com/lucid-softworks/browser/commit/bec805a6e5032aa23e6683f71a4b8fe23993bec9) · Verified the two-line News Releases link ([#1038](https://github.com/lucid-softworks/browser/issues/1038)), the 2025 archive, Back, Annual & Interim Reports and the first-quarter 2026 report index against standalone Chromium 146. Untitled won all five first renders and lost all five loads. Cached resource requests took under 1 ms each. |
 | 11 | [spacejam.com/1996](https://spacejam.com/1996) | 🟡 Partial |  |  | Press Box opened. **Sweep** · Links 16 / 15. |
 | 12 | [lingeries.com](https://lingeries.com) | 🟡 Partial |  |  | The initial request failed. **Sweep** · Browser reported no live page. Chromium could not resolve the hostname. |
 | 13 | [lingscars.com](https://lingscars.com) | 🟡 Partial |  |  | A car listing opened. **Sweep** · Links 150 / 150. |
