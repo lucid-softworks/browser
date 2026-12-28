@@ -7284,6 +7284,61 @@ mod tests {
     }
 
     #[test]
+    fn realtime_audio_factories_build_a_context_bound_graph() {
+        let mut e = load_rendered(
+            r#"<script>
+            const ac = new AudioContext();
+            const filter = ac.createBiquadFilter();
+            const gain = ac.createGain();
+            const results = [filter instanceof BiquadFilterNode, filter.frequency instanceof AudioParam,
+                filter.Q.value, filter.frequency.value, filter.context === ac,
+                filter.connect(gain).connect(ac.destination) === ac.destination];
+            filter.frequency.setValueAtTime(800, ac.currentTime).setValueAtTime(1200, ac.currentTime + 60);
+            results.push(filter.frequency.value, ac.createChannelMerger(2).numberOfInputs,
+                ac.createChannelSplitter().numberOfOutputs);
+            try { ac.createChannelMerger(0); } catch (err) { results.push(err.name); }
+            try { gain.connect(new AudioContext().destination); } catch (err) { results.push(err.name); }
+            try { gain.gain.setValueAtTime(1, -1); } catch (err) { results.push(err.name); }
+            </script>"#,
+            "audio-graph.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            "true|true|1|350|true|true|800|2|6|IndexSizeError|InvalidAccessError|RangeError"
+        );
+    }
+
+    #[test]
+    fn xhr_arraybuffer_preserves_binary_data_and_can_instantiate_wasm() {
+        let mut e = load_rendered(
+            r#"<script>
+            const results = [];
+            const x = new XMLHttpRequest();
+            x.open('GET', 'data:application/octet-stream;base64,AP+AQQ==', false);
+            x.responseType = 'arraybuffer';
+            x.send();
+            results.push(x.response instanceof ArrayBuffer, x.response === x.response,
+                new Uint8Array(x.response).join());
+            const y = new XMLHttpRequest();
+            y.open('GET', 'data:application/wasm;base64,AGFzbQEAAAA=');
+            y.responseType = 'arraybuffer';
+            y.onload = () => results.push(new WebAssembly.Module(y.response) instanceof WebAssembly.Module);
+            y.send();
+            </script>"#,
+            "xhr-arraybuffer.html",
+            320,
+            200,
+        );
+        e.tick();
+        assert_eq!(
+            e.console_eval("results.join('|')"),
+            "true|true|0,255,128,65|true"
+        );
+    }
+
+    #[test]
     fn xhr_blob_uses_effective_mime_type_without_changing_headers() {
         let mut e = load_rendered(
             r#"<script>
