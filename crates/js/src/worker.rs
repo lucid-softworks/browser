@@ -626,7 +626,7 @@ mod retirement_tests {
             ctx,
             r#"
             const keep = URL.createObjectURL(new Blob(['parent'],{type:'text/javascript'}));
-            __workerCreate(1, 'https://example.test/w.js', "URL.createObjectURL(new Blob(['x'.repeat(65536)],{type:'text/javascript'}))")
+            hostTestBridge.__workerCreate(1, 'https://example.test/w.js', "URL.createObjectURL(new Blob(['x'.repeat(65536)],{type:'text/javascript'}))")
         "#,
             "create",
         );
@@ -644,9 +644,11 @@ mod retirement_tests {
                 .unwrap();
             Rc::downgrade(data)
         });
-        assert!(eval_source(ctx, "__workerTerminate(1)", "terminate")
-            .error
-            .is_none());
+        assert!(
+            eval_source(ctx, "hostTestBridge.__workerTerminate(1)", "terminate")
+                .error
+                .is_none()
+        );
         assert!(weak.upgrade().is_none(), "worker Blob bytes still retained");
         with_workers(ctx, |r, _| assert_eq!(r.borrow().object_urls.len(), 1));
         clear_workers(ctx);
