@@ -2278,6 +2278,7 @@ pub(crate) fn user_agent_stylesheet() -> css::Stylesheet {
          li { display: list-item }
          blockquote { display: block; margin: 1em 40px }
          pre { display: block; margin: 1em 0; white-space: pre }
+         pre, code, kbd, samp, tt, textarea { font-family: monospace }
          center { display: block; text-align: -webkit-center }
          table { display: table; border-spacing: 2px }
          thead, tbody, tfoot, tr { vertical-align: middle }
