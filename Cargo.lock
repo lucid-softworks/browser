@@ -3506,26 +3506,26 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumen"
-version = "0.1.20"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.20#9d62cdc7e973a14acdd1a70ab6198b97dcdafef1"
+version = "0.1.21"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.21#2fe1bbbc174cd87d9bf819c80e541f0465a67ff4"
 
 [[package]]
 name = "lumen-host"
-version = "0.1.20"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.20#9d62cdc7e973a14acdd1a70ab6198b97dcdafef1"
+version = "0.1.21"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.21#2fe1bbbc174cd87d9bf819c80e541f0465a67ff4"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-tls"
-version = "0.1.20"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.20#9d62cdc7e973a14acdd1a70ab6198b97dcdafef1"
+version = "0.1.21"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.21#2fe1bbbc174cd87d9bf819c80e541f0465a67ff4"
 
 [[package]]
 name = "lumen-web"
-version = "0.1.20"
-source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.20#9d62cdc7e973a14acdd1a70ab6198b97dcdafef1"
+version = "0.1.21"
+source = "git+https://github.com/lucid-softworks/lumen?tag=v0.1.21#2fe1bbbc174cd87d9bf819c80e541f0465a67ff4"
 dependencies = [
  "lumen",
  "lumen-host",
