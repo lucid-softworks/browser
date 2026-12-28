@@ -131,6 +131,13 @@ impl Plane {
             let sy = ((y - t.y) as u64 * image.h as u64 / t.h as u64) as usize;
             let row = &image.rgba[sy * image.w as usize * 4..];
             let start = y as usize * self.stride + a.x as usize * 4;
+            // At native width, rows without controls or masks can be
+            // copied directly, including horizontally clipped video.
+            if t.w == image.w as i32 && over.iter().all(|&v| v == 0) {
+                let left = columns[0];
+                page[start..start + over.len()].copy_from_slice(&row[left..left + over.len()]);
+                continue;
+            }
             for ((out, top), &x) in page[start..start + over.len()]
                 .as_chunks_mut::<4>()
                 .0

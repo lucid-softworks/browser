@@ -421,21 +421,30 @@ fn rgb(frame: Frame, full: bool, hd: bool) -> Option<DecodedImage> {
         .enumerate()
     {
         let start = y / 2 * stride;
-        for (i, (pair, pixels)) in input.chunks(2).zip(output.chunks_mut(8)).enumerate() {
+        let chroma = |i: usize| {
             let u = i32::from(frame.u[start + i]) - 128;
             let v = i32::from(frame.v[start + i]) - 128;
-            let red = rv * v + bias;
-            let green = bias - gu * u - gv * v;
-            let blue = bu * u + bias;
-            for (&luma, pixel) in pair.iter().zip(pixels.as_chunks_mut::<4>().0) {
-                let value = i32::from(luma) * gain;
-                *pixel = [
-                    channel(value + red),
-                    channel(value + green),
-                    channel(value + blue),
-                    255,
-                ];
-            }
+            (rv * v + bias, bias - gu * u - gv * v, bu * u + bias)
+        };
+        let pixel = |luma: u8, (red, green, blue): (i32, i32, i32)| {
+            let value = i32::from(luma) * gain;
+            [
+                channel(value + red),
+                channel(value + green),
+                channel(value + blue),
+                255,
+            ]
+        };
+        // Fixed-size pairs keep the odd-width tail out of the hot loop.
+        let (pairs, tail) = input.as_chunks::<2>();
+        let (out, last) = output.as_chunks_mut::<8>();
+        for (i, (&[a, b], dst)) in pairs.iter().zip(out).enumerate() {
+            let color = chroma(i);
+            dst[..4].copy_from_slice(&pixel(a, color));
+            dst[4..].copy_from_slice(&pixel(b, color));
+        }
+        if let Some(&luma) = tail.first() {
+            last.copy_from_slice(&pixel(luma, chroma(pairs.len())));
         }
     }
     Some(DecodedImage { rgba, w, h })

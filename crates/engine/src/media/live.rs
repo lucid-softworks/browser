@@ -28,6 +28,16 @@ impl Live {
         }
     }
 
+    /// A buffered picture can be due between the decoder's regular polls.
+    pub(super) fn next_picture(&self) -> Option<std::time::Duration> {
+        let pts = self.pending.first()?.0;
+        let s = self.stream.lock().unwrap();
+        if s.generation != self.generation || pts <= s.position || pts - s.position > 0.008 {
+            return None;
+        }
+        Some(std::time::Duration::from_secs_f64(pts - s.position))
+    }
+
     pub fn advance(&mut self, delta: f64, frames: &mut Vec<Picture>) -> bool {
         let shared = self.stream.clone();
         let stream = shared.lock().unwrap();
@@ -94,11 +104,24 @@ impl Live {
             .iter()
             .rposition(|f| f.pts <= position)
             .map_or(0, |n| n + 1);
+        // Use otherwise idle polls to decode one access unit ahead. A
+        // future reference picture can precede several B pictures in coding
+        // order. Bound both the lookahead and the queued picture count.
+        let mut count = end_index.saturating_sub(self.next).min(4);
+        if count == 0
+            && self.pending.len() < 4
+            && self.pending.first().is_none_or(|p| p.0 > position)
+            && s.samples
+                .get(self.next)
+                .is_some_and(|sample| sample.pts < end && sample.pts <= position + 0.1)
+        {
+            count = 1;
+        }
         let batch: Vec<_> = s
             .samples
             .iter()
             .skip(self.next)
-            .take(end_index.saturating_sub(self.next).min(4))
+            .take(count)
             .cloned()
             .collect();
         drop(s);
@@ -172,6 +195,37 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_ahead_does_not_display_a_future_picture() {
+        let bytes = include_bytes!("../../tests/fixtures/red-blue-fragmented.mp4");
+        let movie = re_mp4::Mp4::read_bytes(bytes).unwrap();
+        let track = movie.tracks().values().next().unwrap();
+        let mut live = Live::new(Default::default(), None);
+        {
+            let mut s = live.stream.lock().unwrap();
+            s.ranges.push((0., 0.08));
+            for (i, sample) in track.samples.iter().enumerate() {
+                s.samples.push_back(Sample {
+                    config: track.raw_codec_config(&movie).unwrap().into(),
+                    data: bytes[sample.byte_range()].into(),
+                    pts: i as f64 * 0.04,
+                    duration: 0.04,
+                    sync: sample.is_sync,
+                });
+            }
+        }
+        let mut frames = vec![];
+        assert!(live.advance(0., &mut frames));
+        assert!(!live.advance(0.035, &mut frames));
+        assert_eq!(
+            live.next_picture(),
+            Some(std::time::Duration::from_millis(5))
+        );
+        assert!(frames[0].1.rgba[0] > 245);
+        assert!(live.advance(0.006, &mut frames));
+        assert!(frames[0].1.rgba[2] > 245);
+    }
 
     #[test]
     fn unbuffered_seeks_wait_without_advancing_or_failing() {

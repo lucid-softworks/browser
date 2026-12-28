@@ -112,8 +112,15 @@ fn run(events: mpsc::Receiver<()>, exchange: Arc<Mutex<Exchange>>, open: Option<
     let mut last = Instant::now();
     loop {
         if playing {
+            let delay = players
+                .0
+                .values()
+                .filter(|player| player.last.is_some())
+                .filter_map(|player| player.live.as_ref()?.next_picture())
+                .min()
+                .unwrap_or(Duration::from_millis(8));
             if let Err(mpsc::RecvTimeoutError::Disconnected) =
-                events.recv_timeout(Duration::from_millis(8).saturating_sub(last.elapsed()))
+                events.recv_timeout(delay.saturating_sub(last.elapsed()))
             {
                 break;
             }
