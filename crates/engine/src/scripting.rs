@@ -92,7 +92,7 @@ pub fn collect_module_entries(doc: &dom::Document, base: &str) -> Vec<ModuleEntr
     collect_module_scripts(doc, base).0
 }
 
-/// Exact bare names in top-level imports. Record the first entry that can see each
+/// Exact bare names and normalized URL keys in top-level imports. Record the first entry that can see each
 /// mapping so a later script cannot change an earlier module graph.
 #[derive(Default)]
 struct ImportMap {
@@ -108,9 +108,16 @@ impl ImportMap {
             return;
         };
         for (name, value) in imports {
-            if name.is_empty() || !is_bare_specifier(name) {
+            if name.is_empty() {
                 continue;
             }
+            let key = if is_bare_specifier(name) {
+                name.clone()
+            } else if let Some(url) = wurl::resolve(name, base) {
+                url
+            } else {
+                continue;
+            };
             let target = value
                 .as_str()
                 .filter(|s| !is_bare_specifier(s))
@@ -118,9 +125,17 @@ impl ImportMap {
                 .filter(|url| !url.starts_with("file:") || base.starts_with("file:"))
                 .filter(|url| !name.ends_with('/') || url.ends_with('/'));
             // An invalid address blocks the name, including in subsequent maps.
-            self.imports
-                .entry(name.clone())
-                .or_insert((first_entry, target));
+            self.imports.entry(key).or_insert((first_entry, target));
+        }
+    }
+
+    // Normalize the module specifier against its importing module. Map keys
+    // themselves were normalized against the document when registered.
+    fn resolve_url(&self, name: &str, referrer: &str, entry: usize) -> Option<String> {
+        let url = wurl::resolve(name.trim(), referrer)?;
+        match self.imports.get(&url) {
+            Some((first, target)) if entry >= *first => target.clone(),
+            _ => Some(url),
         }
     }
 
@@ -549,7 +564,7 @@ fn build_module_graph(
                         continue;
                     };
                     mapped.to_owned()
-                } else if let Some(resolved) = wurl::resolve(sp.spec.trim(), &base) {
+                } else if let Some(resolved) = maps.resolve_url(&sp.spec, &base, entry) {
                     resolved
                 } else {
                     notes.push(format!(
@@ -563,7 +578,11 @@ fn build_module_graph(
                     notes.push(format!("[skipped non-loadable import: {}]", sp.spec));
                     continue;
                 }
-                replacements.push((sp.start, sp.end, json_str(&resolved)));
+                // Preserve the original request if rewriting would apply a
+                // second mapping to the first mapping's target at link time.
+                if !maps.imports.contains_key(&resolved) {
+                    replacements.push((sp.start, sp.end, json_str(&resolved)));
+                }
                 if !entry_indices.contains_key(&resolved) {
                     entry_indices.insert(resolved.clone(), entry);
                     next.push(resolved);
@@ -584,10 +603,10 @@ fn build_module_graph(
     // and computed dynamic imports at link time with the same document map.
     if !maps.imports.is_empty() {
         modules.resolve_import = Some(Box::new(move |name, referrer| {
-            if !is_bare_specifier(name) {
-                return wurl::resolve(name, referrer);
-            }
             let entry = entry_indices.get(referrer).copied().unwrap_or(usize::MAX);
+            if !is_bare_specifier(name) {
+                return maps.resolve_url(name, referrer, entry);
+            }
             maps.resolve(name, entry).map(str::to_owned)
         }));
     }
@@ -892,6 +911,75 @@ mod import_map_tests {
         );
         for name in ["bad", "blocked", "local", "react/unknown"] {
             assert_eq!(map.resolve(name, 1), None);
+        }
+    }
+
+    #[test]
+    fn url_import_keys_match_the_resolved_request_and_respect_blocking() {
+        let mut map = ImportMap::default();
+        map.register(
+            r#"{"imports":{"/assets/old.js":"./new.js","./blocked.js":null}}"#,
+            "https://site.test/app/",
+            1,
+        );
+        let base = "https://site.test/assets/main.js";
+        assert_eq!(
+            map.resolve_url("./old.js", base, 0).as_deref(),
+            Some("https://site.test/assets/old.js")
+        );
+        assert_eq!(
+            map.resolve_url("../assets/old.js", base, 1).as_deref(),
+            Some("https://site.test/app/new.js")
+        );
+        assert_eq!(map.resolve_url("/app/blocked.js", base, 1), None);
+        assert_eq!(
+            map.resolve_url("./old.js", "https://other.test/assets/", 1)
+                .as_deref(),
+            Some("https://other.test/assets/old.js")
+        );
+    }
+
+    #[test]
+    fn module_graph_remaps_static_and_dynamic_urls_once() {
+        let dir = std::env::temp_dir().join(format!("engine_url_map_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("assets/app.js"),
+            r#"
+            import { value } from "./old.js";
+            document.body.dataset.static = value;
+            const path = "./old.js";
+            import(path).then(mod => document.body.dataset.dynamic = mod.value);
+        "#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("new.js"), "export const value = 'loaded';").unwrap();
+        let page = dir.join("index.html");
+        std::fs::write(
+            &page,
+            r#"<body>
+            <script type="importmap">{"imports":{
+              "./assets/old.js":"./new.js","./new.js":"./wrong.js"
+            }}</script>
+            <script type="module" src="./assets/app.js"></script>"#,
+        )
+        .unwrap();
+        let url = format!(
+            "file:///{}",
+            page.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let mut engine = Engine::new();
+        assert_eq!(engine.load_url(&url), 0);
+        let _ = std::fs::remove_dir_all(dir);
+        for attr in ["data-static", "data-dynamic"] {
+            assert_eq!(
+                engine.body_attr(attr).as_deref(),
+                Some("loaded"),
+                "{:?}",
+                engine.console_lines()
+            );
         }
     }
 
