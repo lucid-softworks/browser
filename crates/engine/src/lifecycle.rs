@@ -38,16 +38,31 @@ impl LayoutCache {
 }
 
 impl Engine {
-    /// Whether the current layout contains text, replaced content or a control.
+    /// Whether the document has reachable text, replaced content or a control.
     /// Used by headless navigation to distinguish empty app shells from content.
     pub fn has_layout_content(&self) -> bool {
         fn contains_content(b: &layout::LayoutBox) -> bool {
             use layout::BoxContent;
-            match &b.content {
-                BoxContent::Text(text) if !text.trim().is_empty() => true,
-                BoxContent::Image(_) | BoxContent::Widget(_) => true,
-                _ => b.children.iter().any(contains_content),
+            if b.style.opacity <= 0. {
+                return false;
             }
+            let r = b.dimensions.content;
+            // Skip links are often parked above or left of the scroll origin
+            // until focused. Content below the fold still counts, and children
+            // can escape their parent's bounds or restore visibility.
+            let reachable = b.style.visible
+                && r.width > 0.
+                && r.height > 0.
+                && r.x + r.width > 0.
+                && r.y + r.height > 0.;
+            if reachable {
+                match &b.content {
+                    BoxContent::Text(text) if !text.trim().is_empty() => return true,
+                    BoxContent::Image(_) | BoxContent::Widget(_) => return true,
+                    _ => {}
+                }
+            }
+            b.children.iter().any(contains_content)
         }
         self.layout_cache
             .as_ref()
