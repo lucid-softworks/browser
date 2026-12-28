@@ -184,6 +184,7 @@ pub(super) fn install(ctx: &mut Ctx) -> Js<()> {
         hidden(ctx, &p, "substr", f)?;
     }
     location::install(ctx, &g)?;
+    sanitizer::install(ctx, &g)?;
     viewport::install(ctx, &g)?;
     lifecycle::install(ctx, &g)?;
     activation::install(ctx, &g)?;

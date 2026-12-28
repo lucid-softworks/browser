@@ -35,7 +35,7 @@ impl Matrix {
             f,
         ])
     }
-    fn inverse(self) -> Option<Self> {
+    pub(super) fn inverse(self) -> Option<Self> {
         let [a, b, c, d, e, f] = self.0;
         let det = a * d - b * c;
         if det == 0. || !det.is_finite() {

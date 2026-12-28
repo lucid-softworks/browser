@@ -167,6 +167,8 @@ pub struct Engine {
     /// stylesheets after load; consulted (alongside `font`) when measuring/painting text whose
     /// computed `font-family` names a declared face.
     font_faces: HashMap<String, SystemFont>,
+    script_fonts: font::script::ScriptFonts,
+    active_fonts: Option<HashMap<String, SystemFont>>,
     /// Vertical scroll offset of the page content, in device pixels (0 = top). Clamped to
     /// the laid-out document height during `render`.
     scroll_y: f32,
@@ -315,6 +317,21 @@ mod tests {
         assert!(!engine.traverse_same_document_history("https://example.test/#other"));
         assert_eq!(engine.console_eval("location.href"), "about:blank#next");
         assert!(engine.take_navigation_request().is_none());
+    }
+
+    #[test]
+    fn dom_point_coordinates_use_homogeneous_defaults_and_preserve_zero() {
+        let mut e = load_rendered("<p></p>", "point.html", 100, 100);
+        assert_eq!(e.console_eval(r#"
+            const p = new DOMPoint(2);
+            const q = DOMPointReadOnly.fromPoint({x:2,w:0});
+            q.x = 3;
+            const t = new DOMMatrix().translate(4,5,6);
+            const a = p.matrixTransform(t);
+            const b = t.transformPoint(q);
+            p.y = undefined;
+            [a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w,Number.isNaN(p.y),p instanceof DOMPointReadOnly].join('|')
+        "#),"6|5|6|1|2|0|0|0|true|true");
     }
 
     #[test]
@@ -511,6 +528,27 @@ mod tests {
     }
 
     #[test]
+    fn font_face_variation_ranges_are_absolute_and_atomic() {
+        let mut e = load_rendered(
+            "<style>@font-face {font-family: Demo; font-weight:lighter;}</style>",
+            "face.html",
+            320,
+            200,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const f=document.styleSheets[0].cssRules[0].style;
+            const out=[f.fontWeight];
+            f.fontWeight='calc(100 + 100) 900';
+            for(const bad of ['bolder', '100 1001', '500 200 300']) f.fontWeight=bad;
+            f.fontStretch='50% 50%';
+            f.fontStyle='oblique 20deg 10deg';
+            f.fontStyle='oblique 91deg';
+            document.body.style.fontWeight='lighter';
+            return [...out,f.fontWeight,f.fontStretch,f.fontStyle,document.body.style.fontWeight].join('|')
+        })()"#),"|calc(200) 900|50%|oblique 20deg 10deg|lighter");
+    }
+
+    #[test]
     fn unicode_range_descriptor_rejects_invalid_lists_atomically() {
         let doc = html::parse(
             r#"<style>@font-face {font-family: Demo; src: url(a.ttf); unicode-range: U+0041}</style>
@@ -528,6 +566,43 @@ mod tests {
         );
         let (_, logs) = run_scripts(doc, "https://example.org/");
         assert_eq!(logs, ["U+41", "U+A0-AF, U+1E-20", "U+A0-AF, U+1E-20 Demo"]);
+    }
+
+    #[test]
+    fn font_face_loads_a_local_resource_and_tracks_set_membership() {
+        let dir = std::env::temp_dir().join(format!("browser_script_font_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.html");
+        std::fs::write(
+            dir.join("face.ttf"),
+            include_bytes!("../../desktop/assets/Inter-Regular.ttf"),
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            r#"<body><span style="font-family:TestFace">Hello</span><script>
+        const face=new FontFace("TestFace","url(face.ttf)",{weight:"500"});
+        const pending=face.loaded;
+        face.load().then(f=>document.fonts.add(f));
+        </script>"#,
+        )
+        .unwrap();
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&format!("file://{}", path.display())), 0);
+        e.render();
+        assert_eq!(e.console_eval("[face.status,face.weight,pending===face.loaded,document.fonts.has(face),document.fonts.size,document.fonts.check('500 16px TestFace')].join('|')"),"loaded|500|true|true|1|true");
+        assert!(e
+            .active_fonts
+            .as_ref()
+            .is_some_and(|m| m.contains_key("testface")));
+        assert_eq!(
+            e.console_eval("document.fonts.delete(face);document.fonts.size"),
+            "0"
+        );
+        e.render();
+        assert!(!e.active_fonts.as_ref().unwrap().contains_key("testface"));
+        assert_eq!(e.console_eval("const bad=new FontFace('Bad','url(data:,bad)');bad.load().catch(()=>{});bad.status"),"error");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -654,6 +729,20 @@ mod tests {
     }
 
     #[test]
+    fn scale_distinguishes_identity_and_none_and_computes_each_axis() {
+        let mut e = load_rendered("<div style='font-size:20px'></div>", "scale.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const el=document.querySelector('div'), scale=()=>getComputedStyle(el).scale;
+            const log=[scale()];
+            for (const value of ['100% 1 1','2 calc(300% * sign(1em - 10px))','4 4 2','0px','none']) {
+                el.style.scale=value;
+                log.push(scale());
+            }
+            return log.join('|');
+        })()"#),"none|1|2 3|4 4 2|4 4 2|none");
+    }
+
+    #[test]
     fn constant_trig_serializes_before_computed_value_resolution() {
         let mut e = load_rendered("<div style='scale:cos(0)'></div>", "trig.html", 320, 200);
         assert_eq!(e.console_eval(r#"const el=document.querySelector('div');
@@ -663,6 +752,29 @@ mod tests {
                 values.push(el.style.scale);
             }
             values.join('|')"#),"calc(1)|1|calc(0.5)|calc(1)|calc(2)|sin(var(--a))");
+    }
+
+    #[test]
+    fn progress_folds_constants_and_defers_relative_lengths() {
+        let mut e = load_rendered("<div></div>", "css-progress.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const el=document.querySelector('div'),s=el.style,c=getComputedStyle(el),out=[];
+            for(const value of ['0px','5px','10px','15px']){
+                s.opacity='progress('+value+', 0px, 10px)';
+                out.push(s.opacity,c.opacity);
+            }
+            s.fontSize='10px';
+            s.opacity='progress(1em, 0px, 20px)';
+            out.push(s.opacity,c.opacity);
+            s.fontSize='20px';out.push(c.opacity);
+            s.opacity='progress(1deg, 0px, 2px)';out.push(c.opacity);
+            return out.join('|');
+        })()"#
+            ),
+            "calc(0)|0|calc(0.5)|0.5|calc(1)|1|calc(1)|1|progress(1em, 0px, 20px)|0.5|1|1"
+        );
     }
 
     #[test]
@@ -726,6 +838,24 @@ mod tests {
             ),
             "20px|2|-1|30px|-3|10px"
         );
+    }
+
+    #[test]
+    fn calc_size_scopes_size_and_checks_the_intrinsic_basis() {
+        let mut e = load_rendered("<div></div>", "calc-size.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(() => {
+            const s=document.querySelector('div').style;
+            s.width='calc-size(auto, size)';
+            const initial=s.width;
+            s.width='calc-size(any, size)';
+            s.maxHeight='calc-size(auto, size)';
+            s.flexBasis='calc-size(content, size / 2)';
+            s.minWidth='calc-size(calc-size(1in, size), 20px + size * 2)';
+            return [initial,s.width,s.maxHeight,s.flexBasis,s.minWidth,
+                    CSS.supports('width','calc-size(any, 0)'),
+                    CSS.supports('width','calc-size(10px, sign(size) * size)'),
+                    CSS.supports('width','calc-size(min-content, size, 5px)')].join('|');
+        })()"#),"calc-size(auto, size)|calc-size(auto, size)||calc-size(content, 0.5 * size)|calc-size(calc-size(96px, size), 20px + (2 * size))|false|true|false");
     }
 
     #[test]
@@ -821,6 +951,38 @@ mod tests {
         assert_eq!(
             e.console_eval("eventsSeen.join()"),
             "timer,first,same,timer,next"
+        );
+    }
+
+    #[test]
+    fn mask_shorthand_resets_border_longhands_and_keeps_layer_images() {
+        let doc = html::parse(
+            r#"<script>
+          const s=document.createElement("div").style;
+          s.maskBorderMode="luminance";
+          s.maskBorderSource="url(old.svg)";
+          s.maskBorderWidth="4px";
+          s.mask='url("Icon.svg") repeat-x top left';
+          console.log(s.maskImage,s.maskPosition,s.maskRepeat);
+          console.log(s.maskBorderMode,s.maskBorderSource,s.maskBorderWidth,s.maskBorderOutset,s.maskBorderRepeat,s.maskBorderSlice);
+          s.mask="none / auto";
+          console.log(s.maskImage);
+          s.mask='url("a,b") center / contain no-repeat, none alpha';
+          console.log(s.maskImage,s.maskSize,s.maskMode,s.maskBorderMode);
+          s.mask="";
+          console.log(s.length);
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                r#"url("Icon.svg") left top repeat-x"#,
+                "alpha none auto 0 stretch 0",
+                r#"url("Icon.svg")"#,
+                r#"url("a,b"), none contain, auto match-source, alpha alpha"#,
+                "0"
+            ]
         );
     }
 
@@ -2196,6 +2358,32 @@ mod tests {
                 "false/true false/true false/true true/false"
             ]
         );
+    }
+
+    #[test]
+    fn positioned_widget_overlays_label_for_delegated_clicks() {
+        let mut e = load_rendered(
+            r#"<body style="margin:0">
+            <div style="position:relative;width:180px;height:44px">
+             <input type="checkbox" id="trigger" style="position:absolute;top:0;left:0;width:100%;height:100%;margin:0;opacity:0;z-index:2">
+             <label for="trigger" style="display:block;width:180px;height:44px"><span>Languages</span></label>
+            </div>
+            <script>
+              document.addEventListener('click', e=>{
+                e.preventDefault();
+                if(e.target.id==='trigger') document.body.dataset.menu='open';
+              });
+            </script>"#,
+            "widget-overlay.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval("document.elementFromPoint(90,22).id"),
+            "trigger"
+        );
+        e.dispatch_click(90., 22.);
+        assert_eq!(e.console_eval("document.body.dataset.menu"), "open");
     }
 
     #[test]
@@ -3937,6 +4125,23 @@ mod tests {
     }
 
     #[test]
+    fn grid_area_copies_only_omitted_named_lines() {
+        let mut e = load_rendered("<div></div>", "grid-placement.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const s=document.querySelector('div').style;
+            s.gridArea='North / 2 / span 1 South';
+            const log=[s.gridRowStart,s.gridColumnStart,s.gridRowEnd,s.gridColumnEnd];
+            s.gridRow='West'; s.gridColumn='+4 i / 2 Last span';
+            s.gridColumn='0 / 7';
+            return log.concat([s.gridRowEnd,s.gridRow,s.gridColumnStart,s.gridColumnEnd]).join('|');
+        })()"#
+            ),
+            "North|2|span South|auto|West|West|4 i|span 2 Last"
+        );
+    }
+    #[test]
     fn grid_tracks_update_after_inserting_and_removing_an_overlapping_item() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
@@ -4165,6 +4370,23 @@ mod tests {
         assert_eq!(e.console_eval(offsets), "9,1");
         e.console_eval("control.style.height='16px'");
         assert_eq!(e.console_eval(offsets), "1,1");
+    }
+
+    #[test]
+    fn scroll_padding_maps_logical_edges_after_cascading_writing_mode() {
+        let mut e = load_rendered("<div></div>", "scroll-padding.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const el=document.querySelector('div'),s=el.style,c=getComputedStyle(el),out=[c.scrollPadding];
+            s.scrollPadding='10px auto 20% 0';
+            s.scrollPaddingBlockStart='calc(1em + 10px)';
+            s.fontSize='20px';
+            out.push(c.scrollPadding,c.scrollPaddingInline);
+            s.writingMode='vertical-rl';
+            out.push(c.scrollPadding,c.scrollPaddingBlock,c.scrollPaddingInline);
+            s.direction='rtl';
+            out.push(c.scrollPaddingInlineStart);
+            return out.join('|')
+        })()"#),"auto|30px auto 20% 0px|0px auto|10px 30px 20% 0px|30px 0px|10px 20%|20%");
     }
 
     #[test]
@@ -4721,6 +4943,21 @@ mod tests {
     }
 
     #[test]
+    fn clip_path_rejects_invalid_shapes_without_replacing_the_previous_value() {
+        let mut e = load_rendered("<div></div>", "clip-path-parsing.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.clipPath='fill-box';const first=s.clipPath;
+            s.clipPath='content-box circle(8px at 20% 30%)';
+            for(const v of ['auto','circle(-2px)','inset(0 round -2%)','polygon(1%)','fill-box view-box','path("M0 0 L")']){
+                if(CSS.supports('clip-path',v))return v;
+                s.clipPath=v;
+            }
+            return first+'|'+s.clipPath;
+        })()"#),"fill-box|circle(8px at 20% 30%) content-box");
+    }
+
+    #[test]
     fn shape_insets_compute_offsets_and_elliptical_radii_independently() {
         let doc = html::parse(
             r#"<body><script>
@@ -5151,6 +5388,27 @@ mod tests {
     }
 
     #[test]
+    fn meter_recomputes_dependent_values_as_bounds_change() {
+        let mut e = load_rendered("<meter></meter>", "meter.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"
+            const m = document.querySelector('meter');
+            const read = () => [m.min,m.max,m.value,m.low,m.high,m.optimum].join(',');
+            const results = [read()];
+            m.value = 7; m.low = 4; m.high = 2;
+            m.min = 3; results.push(read());
+            m.max = 9; results.push(read());
+            m.optimum = 11; m.min = -1; results.push(read());
+            try { m.max = Infinity; } catch(e) { results.push(e.name, m.max); }
+            results.join('|')
+        "#
+            ),
+            "0,1,0,0,1,0.5|3,3,3,3,3,3|3,9,7,4,4,6|-1,9,7,4,4,9|TypeError|9"
+        );
+    }
+
+    #[test]
     fn progress_and_meter_fill_proportionally() {
         let html = "<html><body>\
             <progress id=p value=0.6 max=1></progress><br>\
@@ -5209,6 +5467,31 @@ mod tests {
     }
 
     #[test]
+    fn minmax_invalid_writes_preserve_prior_typed_values() {
+        let mut e = load_rendered("<div></div>", "minmax-invalid.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const s=document.querySelector('div').style;
+            for (const [key,valid,bad] of [
+                ['transitionDelay','min(1s, 500ms), 2s',['min()', 'max(1s,)', 'min(1s, 0deg)']],
+                ['rotate','max(1deg, 2turn)',['min(,)', 'max(5deg, 0%)']],
+                ['transform','rotate(min(1turn, 30deg))',['rotate(max())','rotate(min(5deg, 0))']],
+                ['marginLeft','max(1%, 2px)',['min(1% + )','max(0s, 1%)']]
+            ]){
+                s[key]=valid;
+                const previous=s[key];
+                if (!previous)return key+' rejected';
+                for(const value of bad){s[key]=value;if(s[key]!==previous)return value;}
+            }
+            return 'ok';
+        })()"#
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
     fn sign_and_abs_resolve_with_font_and_container_metrics() {
         let doc = html::parse(
             r#"<main style="width:100px;font-size:20px"><div></div></main>
@@ -5226,6 +5509,24 @@ mod tests {
         );
         let (_, console) = run_scripts(doc, "https://example.org/");
         assert_eq!(console, ["4", "-1", "0", "1", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn slotted_requires_one_compound_and_checks_tree_abiding_suffixes() {
+        let mut e = load_rendered("<style></style><div></div>", "slotted.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const sheet=document.styleSheets[0],out=[];
+            for (const sel of ['::slotted','::slotted()', '::slotted(a b)','::slotted(div > span)','::slotted(.a, .b)','::slotted(*)::selection']){
+                for(const f of [()=>document.querySelector(sel),()=>sheet.insertRule(sel+'{}')]){
+                    try {f();return 'accepted '+sel;} catch(e){if(e.name!=='SyntaxError')return e.name;}
+                }
+            }
+            for(const sel of ['slot::slotted([name]:hover)::before','::slotted(*):where(:hover)']){
+                sheet.insertRule(sel+'{}',0);
+                out.push(sheet.cssRules[0].selectorText, CSS.supports('selector('+sel+')'));
+            }
+            return out.join('|')
+        })()"#),"slot::slotted([name]:hover)::before|true|::slotted(*):where(:hover)|false");
     }
 
     #[test]
@@ -5368,6 +5669,32 @@ mod tests {
                 "11:querySelector",
                 "11:querySelectorAll"
             ]
+        );
+    }
+
+    #[test]
+    fn svg_rect_hits_respect_stroke_edges_and_transform() {
+        let mut e = load_rendered(
+            r#"<body><svg id="view" width="220" height="160">
+        <rect id="box" x="40" y="40" width="100" height="50" fill="none" stroke="red" stroke-width="20" transform="translate(20 0)"/>
+        </svg></body>"#,
+            "svg-rect-hit.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const bounds=document.querySelector('svg').getBoundingClientRect();
+            const hit=(x,y)=>document.elementFromPoint(x+bounds.left,y+bounds.top).id;
+            const results=[hit(49,30),hit(50,30),hit(70,50),hit(100,60)];
+            const rect=document.querySelector('rect');
+            rect.setAttribute('fill','green');results.push(hit(100,60));
+            rect.style.pointerEvents='none';results.push(hit(100,60));
+            return results.join(',');
+        })()"#
+            ),
+            "view,box,box,view,box,view"
         );
     }
 
@@ -5853,6 +6180,34 @@ mod tests {
         assert_eq!(
             e.console_eval("clicked + ':' + document.getElementById('toggle').checked"),
             "toggle:true"
+        );
+    }
+
+    #[test]
+    fn tag_name_queries_adjust_parser_svg_names_but_preserve_explicit_names() {
+        let doc = html::parse(
+            r#"<div><svg><LINEARGRADIENT/><lineargradient/><foreignObject><DIV></DIV></foreignObject></svg></div>
+        <script>
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.querySelector("svg");
+        const names = document.getElementsByTagName("linearGradient");
+        console.log(names.length, svg.getElementsByTagName("lineargradient").length,
+                    document.getElementsByTagNameNS(ns, "linearGradient").length);
+        console.log(names[0].localName, names[1].tagName, names[0].nodeName);
+        console.log(document.getElementsByTagName("DiV").length, svg.getElementsByTagName("foreignObject").length);
+        svg.appendChild(document.createElementNS(ns, "lineargradient"));
+        console.log(names.length, document.getElementsByTagNameNS(ns, "lineargradient").length);
+        </script>"#,
+        );
+        let (_, logs) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            logs,
+            [
+                "2 0 2",
+                "linearGradient linearGradient linearGradient",
+                "2 1",
+                "2 1"
+            ]
         );
     }
 
@@ -6790,6 +7145,33 @@ mod tests {
     }
 
     #[test]
+    fn header_link_click_commits_a_deferred_client_side_route() {
+        let mut e = load_rendered(
+            r#"<header><a id="route" href="/series/rfc/" style="position:absolute;right:0;top:120px;width:160px;height:48px">
+            <span style="display:block;height:100%">What is an RFC?</span></a></header>
+            <script>
+              document.querySelector('header').addEventListener('click', event => {
+                const link = event.target.closest('a');
+                event.preventDefault();
+                setTimeout(() => history.pushState({}, '', link.href), 0);
+              });
+            </script>"#,
+            "browser_header_route.html",
+            1280,
+            800,
+        );
+        e.track_history(0, 1);
+        let href = e.link_at(1274., 144.).unwrap();
+        assert!(href.ends_with("/series/rfc/"));
+        assert_eq!(e.link_at(1200., 144.).as_ref(), Some(&href));
+        assert!(e.dispatch_click(1200., 144.));
+        assert!(e.take_navigation_request().is_none());
+        e.tick();
+        assert_eq!(e.console_eval("location.href"), href);
+        assert_eq!(e.take_history_changes(), vec![(href, false)]);
+    }
+
+    #[test]
     fn link_at_returns_resolved_url_for_anchor_text() {
         // A page with a single anchor. The engine needs a font to lay text out; if none is
         // available in this environment, skip (layout produces no text boxes).
@@ -7065,6 +7447,52 @@ mod tests {
     }
 
     #[test]
+    fn startup_gallery_measurements_leave_footer_navigation_usable() {
+        // Exercise repeated carousel layout reads, then a real footer click.
+        // The session uses its ordinary script budget, including queued work.
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                main {height:800px; overflow:hidden}
+                img {display:inline-block; width:48px; height:32px}
+                footer a {display:block; height:48px; width:140px}
+                </style>
+                <main></main><footer><ul><li><a href="https://example.org/toons">Toons</a></li></ul></footer>
+                <script>
+                    const gallery=document.querySelector('main');
+                    for(let i=0;i<52;i++) gallery.appendChild(document.createElement('img'));
+                    let measured=0;
+                    for(const slide of gallery.querySelectorAll('img')){
+                        slide.classList.add('initialized');
+                        if (slide.getBoundingClientRect().width>0) measured++;
+                    }
+                    const footerLink=document.querySelector('footer a');
+                    footerLink.addEventListener('click',()=>window.followed=true);
+                </script>"#,
+            "browser-startup-gallery.html",
+            1280,
+            800,
+        );
+        assert!(!e.script_execution_stopped());
+        assert_eq!(e.console_eval("String(measured)"), "52");
+        e.scroll_at(500., 400., 200.);
+        e.render();
+        let center = e.console_eval(
+                "(()=>{const r=document.querySelector('footer a').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2].join()})()",
+            );
+        let (x, y) = center.split_once(',').unwrap();
+        let (x, y) = (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap());
+        assert!((0.0..1280.).contains(&x) && (0.0..800.).contains(&y));
+        e.dispatch_click(x, y);
+        assert_eq!(e.console_eval("window.followed"), "true");
+        assert_eq!(
+            e.take_navigation_request().unwrap().0,
+            "https://example.org/toons"
+        );
+        assert!(!e.script_execution_stopped());
+    }
+
+    #[test]
     fn split_bundles_run_late_startup_scripts_in_both_load_paths() {
         let path = std::env::temp_dir().join(format!("split_{}.js", rand_suffix()));
         std::fs::write(&path, "parts.push(parts.length);").unwrap();
@@ -7317,6 +7745,45 @@ mod tests {
     }
 
     #[test]
+    fn screen_layout_exposes_desktop_navigation_and_both_sidebars() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                body { margin:0 }
+                nav, aside { display:none }
+                </style><style media="screen">
+                @media (min-width: 960px) {
+                    nav, aside { display:block }
+                    nav a { display:inline-block; padding:12px }
+                    main { display:flex }
+                    aside { width:25% }
+                    article { width:50% }
+                }
+                </style>
+                <nav><a href="/home">Home</a><a href="/about">About</a><a href="/books">Books and Interviews</a></nav>
+                <main><aside>Author</aside><article>Biography</article><aside>Selected Works</aside></main>
+                <script>void 0</script>"#,
+            "browser-desktop-screen-columns.html",
+            1280,
+            800,
+        );
+        let check = r#"(()=>{
+                const sidebarWidths = Array.from(document.querySelectorAll('aside'), e=>e.getBoundingClientRect().width);
+                const clickable = Array.from(document.querySelectorAll('nav a')).filter(a=>{
+                    const r=a.getBoundingClientRect();
+                    return r.width>0 && r.height>0 && a.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+                });
+                return [clickable.length,...sidebarWidths].join();
+            })()"#;
+        assert_eq!(e.console_eval(check), "3,320,320");
+        e.set_viewport(640, 800, 1.);
+        e.render();
+        assert_eq!(e.console_eval(check), "0,0,0");
+        e.set_viewport(1280, 800, 1.);
+        e.render();
+        assert_eq!(e.console_eval(check), "3,320,320");
+    }
+
+    #[test]
     fn stylesheet_media_gates_linked_and_inline_rules_on_resize() {
         let dir = std::env::temp_dir().join(format!("browser_sheet_media_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -7346,6 +7813,22 @@ mod tests {
         engine.render();
         assert_eq!(engine.node_device_rect(id).unwrap().width, 70.);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn transition_property_requires_a_comma_separated_identifier_list() {
+        let mut e = load_rendered("<div></div>", "transition-property-parsing.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.transitionProperty='opacity,ALL,--Mixed,customName';
+            for(const v of ['one two three','width,','none, width','width, INHERIT','default','1px','top,,left']){
+                if(CSS.supports('transition-property',v))return v;
+                s.transitionProperty=v;
+            }
+            const list=s.transitionProperty;
+            s.transitionProperty='NONE';
+            return list+'|'+s.transitionProperty;
+        })()"#),"opacity, all, --Mixed, customName|none");
     }
 
     #[test]
@@ -7655,6 +8138,38 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with('⚠') && l.contains("boom")),
             "got {console:?}"
+        );
+    }
+
+    #[test]
+    fn sanitizer_config_is_canonical_private_and_reusable() {
+        let doc = html::parse(
+            r#"<p>old</p><script>
+          const el=document.querySelector("p"), s=new Sanitizer({elements:["b"],attributes:["title"]});
+          const copy=s.get();
+          console.log(s instanceof Sanitizer,copy.elements[0].namespace,copy.attributes[0].namespace,copy.dataAttributes);
+          copy.elements.length=0;
+          el.setHTML("<b title='ok'>yes</b><i>no</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          console.log(s.allowElement("i"),s.allowElement("i"),s.removeElement("b"));
+          el.setHTML("<b>no</b><i>yes</i>",{sanitizer:s});
+          console.log(el.innerHTML);
+          for(const cfg of [{elements:[],removeElements:[]},{attributes:["id",{name:"id",namespace:""}]}]){
+            try {new Sanitizer(cfg)}catch(e){console.log(e.name)}
+          }
+        </script>"#,
+        );
+        let (_, log) = run_scripts(doc, "https://example.org/");
+        assert_eq!(
+            log,
+            [
+                "true http://www.w3.org/1999/xhtml null true",
+                r#"<b title="ok">yes</b>"#,
+                "true false true",
+                "<i>yes</i>",
+                "TypeError",
+                "TypeError"
+            ]
         );
     }
 
@@ -8514,6 +9029,34 @@ mod tests {
     }
 
     #[test]
+    fn complementary_percentage_columns_share_a_wrapping_flex_line() {
+        let mut e = load_rendered(
+            r#"<!doctype html>
+            <style>
+                .card { display:flex; flex-wrap:wrap; width:454px; border:1px solid }
+                .card > div { flex:0 0 auto }
+                .photo { width:33.3333%; height:100px }
+                .description { width:66.6667% }
+                .extra { column-gap:0.01px }
+            </style>
+            <section class="card"><div class="photo"></div><div class="description">Event details</div></section>
+            <section class="card extra"><div class="photo"></div><div class="description">Event details</div></section>"#,
+            "browser-wrapping-percentage-columns.html",
+            1280,
+            800,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"Array.from(document.querySelectorAll('.card'),card=>{
+            const [image,text]=Array.from(card.children,el=>el.getBoundingClientRect());
+            return [Math.round(text.left-image.left),Math.round(text.top-image.top)].join();
+        }).join('|')"#
+            ),
+            "151,0|0,100"
+        );
+    }
+
+    #[test]
     fn flex_rows_respect_width_limits_when_sharing_space() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
@@ -9324,6 +9867,24 @@ mod tests {
                 "16px serif"
             ]
         );
+    }
+
+    #[test]
+    fn font_size_adjust_invalid_writes_preserve_the_metric_and_value() {
+        let mut e = load_rendered("<div></div>", "adjust.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.fontSizeAdjust='cap-height 0.8';
+            for (const bad of ['auto', '-0.1', 'ex-height', 'none from-font', 'em 0.2', '0.5 ch-width', 'ic-height none']) {
+                s.setProperty('font-size-adjust',bad);
+            }
+            const out=[s.fontSizeAdjust];
+            for(const value of ['ex-height 0.5','ic-width from-font','ch-width calc(0.5 + 1)','none']){
+                s.fontSizeAdjust=value;
+                out.push(s.fontSizeAdjust);
+            }
+            return out.join('|')
+        })()"#),"cap-height 0.8|0.5|ic-width from-font|ch-width calc(1.5)|none");
     }
 
     #[test]

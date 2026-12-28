@@ -117,12 +117,15 @@ impl Element {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     elements: Rules<Element>,
     attrs: Rules<Name>,
     replace: Vec<Name>,
     comments: bool,
     data: bool,
+    javascript_urls: bool,
+    instructions: Rules<String>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -225,6 +228,11 @@ impl Default for Config {
             replace: vec![],
             comments: false,
             data: false,
+            javascript_urls: false,
+            instructions: Rules {
+                allow: true,
+                entries: vec![],
+            },
         }
     }
 }
@@ -232,6 +240,9 @@ impl Config {
     pub(crate) fn options(ctx: &mut Ctx, options: &Value) -> Js<Self> {
         let options = dictionary(ctx, options)?;
         let value = ctx.member_get(&options, "sanitizer")?;
+        if let Some(config) = instance(ctx, &value)? {
+            return Ok(config);
+        }
         Self::read(ctx, &value)
     }
     fn read(ctx: &mut Ctx, v: &Value) -> Js<Self> {
@@ -281,6 +292,14 @@ impl Config {
             replace,
             comments: boolean(ctx, v, "comments")?.unwrap_or(true),
             data,
+            javascript_urls: boolean(ctx, v, "javascriptURLs")?.unwrap_or(true),
+            instructions: Rules::read(
+                ctx,
+                v,
+                "processingInstructions",
+                "removeProcessingInstructions",
+                |ctx, x, _| target(ctx, x),
+            )?,
         })
     }
     fn attribute(&self, local: Option<&Rules<Name>>, key: &str, value: &str) -> bool {
@@ -368,11 +387,7 @@ impl Config {
                         continue;
                     }
                     let name = Name {
-                        local: match (ns, e.tag.as_str()) {
-                            (SVG, "foreignobject") => "foreignObject".into(),
-                            (SVG, "textpath") => "textPath".into(),
-                            _ => e.tag.clone(),
-                        },
+                        local: html::element_local_name(e).into(),
                         ns: ns.into(),
                     };
                     unwrap = self.replace.contains(&name);
@@ -388,6 +403,9 @@ impl Config {
                             .retain(|k, v| self.attribute(entry.map(|e| &e.attrs), k, v));
                     }
                 }
+                NodeData::ProcessingInstruction(pi)
+                    if self.instructions.entries.contains(&pi.target)
+                        == self.instructions.allow => {}
                 NodeData::Comment(_) if self.comments => (),
                 NodeData::Text(text) => {
                     if let Some(&last) = doc.get(parent).children.last() {
@@ -429,4 +447,234 @@ pub(crate) fn set_html(ctx: &mut Ctx, target: NodeId, args: &[Value]) -> Js {
     drop(doc);
     state.note_document_names(target);
     Ok(Undefined)
+}
+
+fn target(ctx: &mut Ctx, value: &Value) -> Js<String> {
+    let t = if value.as_obj().is_some() {
+        let t = ctx.member_get(value, "target")?;
+        if matches!(t, Undefined) {
+            return Err(invalid(ctx));
+        }
+        t
+    } else {
+        value.clone()
+    };
+    Ok(ctx.coerce_string(&t)?.to_string())
+}
+
+fn array<T>(ctx: &mut Ctx, list: &[T], convert: impl Fn(&mut Ctx, &T) -> Js) -> Js {
+    let entries = list
+        .iter()
+        .map(|item| convert(ctx, item))
+        .collect::<Js<Vec<_>>>()?;
+    Ok(ctx.make_array(entries))
+}
+impl Name {
+    fn value(&self, ctx: &mut Ctx) -> Js {
+        let ns = if self.ns.is_empty() {
+            Null
+        } else {
+            Value::str(self.ns.as_str())
+        };
+        object(
+            ctx,
+            &[("name", Value::str(self.local.as_str())), ("namespace", ns)],
+        )
+    }
+}
+impl Rules<Name> {
+    fn write(&self, ctx: &mut Ctx, obj: &Value) -> Js<()> {
+        let a = array(ctx, &self.entries, |ctx, n| n.value(ctx))?;
+        ctx.member_set(
+            obj,
+            if self.allow {
+                "attributes"
+            } else {
+                "removeAttributes"
+            },
+            a,
+        )?;
+        Ok(())
+    }
+}
+impl<T: PartialEq> Rules<T> {
+    fn update(&mut self, value: T, allow: bool) {
+        if allow != self.allow {
+            self.entries.retain(|x| *x != value)
+        } else if !self.entries.contains(&value) {
+            self.entries.push(value)
+        }
+    }
+}
+impl Config {
+    fn snapshot(&self, ctx: &mut Ctx) -> Js {
+        let elements = array(ctx, &self.elements.entries, |ctx, e| {
+            let obj = e.name.value(ctx)?;
+            if self.elements.allow {
+                e.attrs.write(ctx, &obj)?
+            }
+            Ok(obj)
+        })?;
+        let replace = array(ctx, &self.replace, |ctx, n| n.value(ctx))?;
+        let instructions = array(ctx, &self.instructions.entries, |ctx, target| {
+            object(ctx, &[("target", Value::str(target.as_str()))])
+        })?;
+        let obj = object(
+            ctx,
+            &[
+                (
+                    if self.elements.allow {
+                        "elements"
+                    } else {
+                        "removeElements"
+                    },
+                    elements,
+                ),
+                ("replaceWithChildrenElements", replace),
+                (
+                    if self.instructions.allow {
+                        "processingInstructions"
+                    } else {
+                        "removeProcessingInstructions"
+                    },
+                    instructions,
+                ),
+                ("comments", Bool(self.comments)),
+                ("javascriptURLs", Bool(self.javascript_urls)),
+            ],
+        )?;
+        self.attrs.write(ctx, &obj)?;
+        if self.attrs.allow {
+            ctx.member_set(&obj, "dataAttributes", Bool(self.data))?;
+        }
+        Ok(obj)
+    }
+    fn store(&self, ctx: &mut Ctx, obj: &Value) -> Js {
+        let snapshot = self.snapshot(ctx)?;
+        ctx.invoke(
+            collections::root(ctx, "collections.set"),
+            collections::root(ctx, "sanitizer.config"),
+            &[obj.clone(), snapshot],
+        )
+    }
+    fn edit_element(&mut self, ctx: &mut Ctx, op: &str, v: &Value) -> Js<()> {
+        let allow = op == "allowElement";
+        let replace = op == "replaceElementWithChildren";
+        let e = Element::read(ctx, v, allow)?;
+        if replace && e.name.root() {
+            return Ok(());
+        }
+        if replace {
+            if !self.replace.contains(&e.name) {
+                self.replace.push(e.name.clone())
+            }
+        } else {
+            self.replace.retain(|n| *n != e.name)
+        }
+        let entries = &mut self.elements.entries;
+        if replace || allow != self.elements.allow {
+            entries.retain(|old| old.name != e.name);
+        } else if let Some(old) = entries.iter_mut().find(|old| old.name == e.name) {
+            *old = e;
+        } else {
+            entries.push(e)
+        }
+        Ok(())
+    }
+}
+
+// Keep canonical dictionaries private to the realm. A get() call constructs
+// fresh nested arrays, so edits to a returned snapshot cannot alter policy.
+fn instance(ctx: &mut Ctx, obj: &Value) -> Js<Option<Config>> {
+    if obj.as_obj().is_none() {
+        return Ok(None);
+    }
+    let stored = ctx.invoke(
+        collections::root(ctx, "collections.get"),
+        collections::root(ctx, "sanitizer.config"),
+        std::slice::from_ref(obj),
+    )?;
+    if matches!(stored, Undefined) {
+        return Ok(None);
+    }
+    Ok(Some(Config::read(ctx, &stored)?))
+}
+fn method(ctx: &mut Ctx, obj: Value, op: &'static str, args: &[Value]) -> Js {
+    let Some(mut config) = instance(ctx, &obj)? else {
+        return Err(ctx.make_error("TypeError", "Illegal invocation"));
+    };
+    if op == "get" {
+        return config.snapshot(ctx);
+    }
+    let Some(v) = args.first() else {
+        return Err(ctx.make_error("TypeError", "Missing sanitizer argument"));
+    };
+    let before = config.clone();
+    match op {
+        "setComments" => config.comments = v.boolean_value(ctx),
+        "setDataAttributes" if config.attrs.allow => {
+            config.data = v.boolean_value(ctx);
+            if config.data {
+                config.attrs.entries.retain(|n| !n.data());
+                for e in &mut config.elements.entries {
+                    if e.attrs.allow {
+                        e.attrs.entries.retain(|n| !n.data())
+                    }
+                }
+            }
+        }
+        "setJavascriptURLs" => config.javascript_urls = v.boolean_value(ctx),
+        "allowElement" | "removeElement" | "replaceElementWithChildren" => {
+            config.edit_element(ctx, op, v)?
+        }
+        "allowProcessingInstruction" | "removeProcessingInstruction" => config
+            .instructions
+            .update(target(ctx, v)?, op == "allowProcessingInstruction"),
+        "allowAttribute" | "removeAttribute" => {
+            let n = Name::read(ctx, v, false)?;
+            let allow = op == "allowAttribute";
+            if !(config.data && n.data()) {
+                for e in &mut config.elements.entries {
+                    if e.attrs.allow == allow || !allow {
+                        e.attrs.entries.retain(|a| *a != n)
+                    }
+                }
+                config.attrs.update(n, allow);
+            }
+        }
+        _ => (),
+    }
+    if before == config {
+        return Ok(Bool(false));
+    }
+    config.store(ctx, &obj)?;
+    Ok(Bool(true))
+}
+pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
+    let weak = global(ctx, "WeakMap")?;
+    let map = ctx.construct_value(weak, &[])?;
+    ctx.set_realm_value_for_host(g, "sanitizer.config", map);
+    let ctor = constructor(ctx, "Sanitizer", 0, |ctx, obj, args| {
+        Config::read(ctx, arg(args, 0))?.store(ctx, obj)
+    })?;
+    let proto = ctx.member_get(&ctor, "prototype")?;
+    methods(
+        ctx,
+        &proto,
+        &[
+            ("get", 0),
+            ("setComments", 1),
+            ("setDataAttributes", 1),
+            ("setJavascriptURLs", 1),
+            ("allowElement", 1),
+            ("removeElement", 1),
+            ("replaceElementWithChildren", 1),
+            ("allowAttribute", 1),
+            ("removeAttribute", 1),
+            ("allowProcessingInstruction", 1),
+            ("removeProcessingInstruction", 1),
+        ],
+        method,
+    )?;
+    hidden(ctx, g, "Sanitizer", ctor)
 }

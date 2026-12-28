@@ -318,12 +318,12 @@ pub(super) fn attributes(tag: &str) -> &'static [Attr] {
         "output" | "map" | "slot" => &[Attr("name", "name", Text)],
         "progress" => &[Attr("max", "max", PositiveFloat)],
         "meter" => &[
-            Attr("value", "value", Float),
-            Attr("min", "min", Float),
-            Attr("max", "max", Float),
-            Attr("low", "low", Float),
-            Attr("high", "high", Float),
-            Attr("optimum", "optimum", Float),
+            Attr("value", "value", Meter),
+            Attr("min", "min", Meter),
+            Attr("max", "max", Meter),
+            Attr("low", "low", Meter),
+            Attr("high", "high", Meter),
+            Attr("optimum", "optimum", Meter),
         ],
         "img" => &[
             Attr("alt", "alt", Text),

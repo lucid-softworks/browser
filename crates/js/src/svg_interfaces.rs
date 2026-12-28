@@ -368,7 +368,6 @@ pub(super) fn install(ctx: &mut Ctx) -> Result<(), Value> {
     let classes = wrappers::Interfaces::new(ctx)?;
     for (name, parent) in [
         ("DOMRect", "DOMRectReadOnly"),
-        ("DOMPoint", "DOMPointReadOnly"),
         ("SVGRect", "DOMRect"),
         ("SVGPoint", "DOMPoint"),
         ("SVGMatrix", "DOMMatrix"),
