@@ -1163,13 +1163,13 @@ impl Engine {
         self.mask_bitmaps = next;
     }
 
-    /// Build a per-box `background-image` bitmap for every box with `extras.background_image`: fetch
+    /// Build a per-box `background-image` bitmap for every box with `extras.background_images`: fetch
     /// + decode each distinct source once (cached in `self.bg_sources` keyed by url), then compose it
     /// into the box's border-box device size honoring `background-size`/`-repeat`/`-position`. The
     /// painter blits the result (source-over) atop the box's background color. Background-free pages
     /// clear the caches and pay nothing. Call AFTER `ensure_layout`.
     pub(crate) fn update_bg_image_bitmaps(&mut self) {
-        let mut targets: Vec<(dom::NodeId, layout::Dimensions, style::BgImage)> = Vec::new();
+        let mut targets = Vec::new();
         if let Some(cache) = &self.layout_cache {
             collect_bg_targets(&cache.root, &mut targets);
         }
@@ -1190,7 +1190,7 @@ impl Engine {
             LoadState::Loaded { url, .. } => url.clone(),
             _ => String::new(),
         };
-        for (_, _, bg) in &targets {
+        for bg in targets.iter().flat_map(|(_, _, layers)| layers) {
             if self.bg_sources.contains_key(&bg.url) {
                 continue;
             }
@@ -1198,8 +1198,11 @@ impl Engine {
                 self.bg_sources.insert(bg.url.clone(), src);
             }
         }
-        let live: std::collections::HashSet<&String> =
-            targets.iter().map(|(_, _, b)| &b.url).collect();
+        let live: std::collections::HashSet<&String> = targets
+            .iter()
+            .flat_map(|(_, _, layers)| layers)
+            .map(|b| &b.url)
+            .collect();
         self.bg_sources.retain(|k, _| live.contains(k));
 
         // CSS background propagation: the root (`<html>`) background image — or the `<body>`'s when
@@ -1230,25 +1233,20 @@ impl Engine {
                 let vh = ((self.vp_h as f32 * self.scale).max(content_h))
                     .round()
                     .clamp(1.0, 8192.0) as u32;
-                if let Some(src) = self.bg_sources.get(&bg.url) {
-                    self.canvas_bg = Some((
-                        pid,
-                        compose_background(src, vw, vh, layout::Edges::default(), &bg),
-                    ));
-                }
+                self.canvas_bg =
+                    compose_layers(&self.bg_sources, vw, vh, layout::Edges::default(), &bg)
+                        .map(|image| (pid, image));
             }
         }
 
         let mut next: HashMap<dom::NodeId, DecodedImage> = HashMap::new();
         for (id, dimensions, bg) in targets {
             let rect = dimensions.border_box();
-            let src = match self.bg_sources.get(&bg.url) {
-                Some(s) => s,
-                None => continue, // fetch/decode failed
-            };
             let w = rect.width.round().clamp(1.0, 8192.0) as u32;
             let h = rect.height.round().clamp(1.0, 8192.0) as u32;
-            next.insert(id, compose_background(src, w, h, dimensions.border, &bg));
+            if let Some(image) = compose_layers(&self.bg_sources, w, h, dimensions.border, &bg) {
+                next.insert(id, image);
+            }
         }
         self.bg_bitmaps = next;
     }

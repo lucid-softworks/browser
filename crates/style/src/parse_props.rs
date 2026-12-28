@@ -708,6 +708,51 @@ pub(crate) fn parse_position(val: &str) -> Option<(BgLen, BgLen)> {
     }
 }
 
+impl ComputedStyle {
+    /// Match longhands to URL layers after cascade. Shorter CSS lists repeat
+    /// cyclically, independent of the order in which declarations appeared.
+    pub fn background_images(&self) -> Vec<BgImage> {
+        let Some(first) = &self.background_image_url else {
+            return Vec::new();
+        };
+        let list = |key: &str| {
+            self.extra_properties
+                .get(key)
+                .map(|s| split_top_level_commas(s))
+                .unwrap_or_default()
+        };
+        let images = list("background-image");
+        let sizes = list("background-size");
+        let positions = list("background-position");
+        let repeats = list("background-repeat");
+        let modes = list("background-blend-mode");
+        (0..images.len().max(1))
+            .map(|i| {
+                let at = |items: &[String]| i % items.len().max(1);
+                BgImage {
+                    url: images
+                        .get(i)
+                        .and_then(|s| extract_css_url(s))
+                        .unwrap_or_else(|| first.clone()),
+                    size: sizes.get(at(&sizes)).map_or_else(
+                        || self.background_size.clone(),
+                        |s| parse_bg_size(s, self.font_size),
+                    ),
+                    position: positions
+                        .get(at(&positions))
+                        .map_or(self.background_position, |s| parse_bg_position(s)),
+                    repeat: repeats
+                        .get(at(&repeats))
+                        .map_or(self.background_repeat, |s| parse_bg_repeat(s)),
+                    lighten: modes
+                        .get(at(&modes))
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("lighten")),
+                }
+            })
+            .collect()
+    }
+}
+
 pub(crate) fn parse_bg_position(val: &str) -> (BgLen, BgLen) {
     parse_position(val).unwrap_or((BgLen::Pct(0.), BgLen::Pct(0.)))
 }
@@ -909,61 +954,128 @@ pub(crate) fn split_stop(part: &str) -> (&str, Option<(f32, f32)>) {
     (trimmed, None)
 }
 
-/// Parse a `box-shadow` value (comma-separated list) into [`BoxShadow`] layers. Each layer is
-/// `[inset]? <dx> <dy> [<blur>] [<spread>] [<color>]`. Color defaults to `current` (currentColor).
-/// Returns an empty vec if nothing parsed.
+/// Each shadow has one contiguous run of two to four lengths. Color
+/// and inset may precede or follow that run in either order.
+struct Shadow<'a> {
+    inset: bool,
+    color: Option<&'a str>,
+    lengths: Vec<&'a str>,
+}
+fn shadows(v: &str) -> Option<Vec<Shadow<'_>>> {
+    if v.trim().eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    registration::values(v, '#')?
+        .into_iter()
+        .map(|layer| {
+            let mut shadow = Shadow {
+                inset: false,
+                color: None,
+                lengths: Vec::new(),
+            };
+            let mut finished = false;
+            for token in registration::values(layer, '+')? {
+                if token.eq_ignore_ascii_case("inset") {
+                    if shadow.inset {
+                        return None;
+                    }
+                    shadow.inset = true;
+                } else if !token.eq_ignore_ascii_case("inherit")
+                    && parse_rgba_ctx(token, (0, 0, 0), (0, 0, 0)).is_some()
+                {
+                    if shadow.color.replace(token).is_some() {
+                        return None;
+                    }
+                } else {
+                    if finished || shadow.lengths.len() == 4 {
+                        return None;
+                    }
+                    let lower = token.to_ascii_lowercase();
+                    if let Some((n, unit)) = math::numeric(&lower) {
+                        if !(math::unit(unit) || unit.is_empty() && n == 0.)
+                            || !n.is_finite()
+                            || shadow.lengths.len() == 2 && n < 0.
+                        {
+                            return None;
+                        }
+                    } else if lower.contains('%')
+                        || math::Metrics::current(16.).length(&lower, None).is_none()
+                    {
+                        return None;
+                    }
+                    shadow.lengths.push(token);
+                    continue;
+                }
+                finished = !shadow.lengths.is_empty();
+            }
+            (shadow.lengths.len() >= 2).then_some(shadow)
+        })
+        .collect()
+}
+
+pub fn serialize_box_shadow(v: &str) -> Option<String> {
+    let layers = shadows(v)?;
+    if layers.is_empty() {
+        return Some("none".into());
+    }
+    Some(
+        layers
+            .into_iter()
+            .map(|s| {
+                let mut tokens: Vec<_> = s.color.into_iter().collect();
+                tokens.extend(s.lengths.into_iter().map(|v| {
+                    if math::numeric(v) == Some((0., "")) {
+                        "0px"
+                    } else {
+                        v
+                    }
+                }));
+                if s.inset {
+                    tokens.push("inset");
+                }
+                tokens.join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 pub(crate) fn parse_box_shadows(
     val: &str,
     current: (u8, u8, u8),
     inherited: (u8, u8, u8),
+    font_size: f32,
 ) -> Vec<BoxShadow> {
-    let v = val.trim();
-    if v.eq_ignore_ascii_case("none") || v.is_empty() {
+    let Some(layers) = shadows(val) else {
         return Vec::new();
-    }
-    let mut out = Vec::new();
-    for layer in split_top_commas(v) {
-        let mut inset = false;
-        let mut lengths: Vec<f32> = Vec::new();
-        let mut color: Option<Rgba> = None;
-        // Tokenize respecting parens (so `rgba(0,0,0,.5)` stays one token).
-        for tok in tokenize_paren_aware(&layer) {
-            let tl = tok.to_ascii_lowercase();
-            if tl == "inset" {
-                inset = true;
-                continue;
+    };
+    layers
+        .into_iter()
+        .map(|s| {
+            let length = |i: usize| {
+                s.lengths
+                    .get(i)
+                    .and_then(|t| parse_length_fs(t, font_size))
+                    .unwrap_or_default()
+            };
+            BoxShadow {
+                inset: s.inset,
+                dx: length(0),
+                dy: length(1),
+                blur: length(2).max(0.),
+                spread: length(3),
+                color: s
+                    .color
+                    .and_then(|v| parse_rgba_ctx(v, current, inherited))
+                    .unwrap_or(Rgba {
+                        r: current.0,
+                        g: current.1,
+                        b: current.2,
+                        a: 255,
+                    }),
             }
-            if lengths.len() < 4 {
-                if let Some(px) = parse_length(&tok) {
-                    lengths.push(px);
-                    continue;
-                }
-            }
-            if color.is_none() {
-                if let Some(c) = parse_rgba_ctx(&tok, current, inherited) {
-                    color = Some(c);
-                    continue;
-                }
-            }
-        }
-        if lengths.len() < 2 {
-            continue; // need at least dx, dy
-        }
-        out.push(BoxShadow {
-            inset,
-            dx: lengths[0],
-            dy: lengths[1],
-            blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
-            spread: lengths.get(3).copied().unwrap_or(0.0),
-            color: color.unwrap_or(Rgba {
-                r: current.0,
-                g: current.1,
-                b: current.2,
-                a: 255,
-            }),
-        });
-    }
-    out
+        })
+        .collect()
 }
 
 /// Tokenize a value on whitespace, keeping balanced parens together (so functional colors with

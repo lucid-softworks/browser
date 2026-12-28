@@ -119,6 +119,8 @@ pub struct PaintStyle {
     /// `word-break` mode. Read by inline layout to decide which soft-wrap opportunities exist inside
     /// a text run — notably whether an ideographic run may break at all.
     pub word_break: style::WordBreak,
+    /// Allow an emergency break inside a run that cannot fit on its own line.
+    pub emergency_wrap: bool,
     /// Per-box opacity (0.0..=1.0); the painter multiplies painted alpha by this (and threads it
     /// to the subtree). 1.0 = fully opaque.
     pub opacity: f32,
@@ -177,9 +179,9 @@ pub struct PaintExtras {
     /// box's background through the mask's opaque (alpha) pixels. `None` = unmasked.
     pub mask_image: Option<style::MaskImage>,
     pub mask_gradient: Option<Box<style::Gradient>>,
-    /// A `background-image: url(...)` layer, if any. The engine fetches/decodes it and composes a
+    /// URL background layers in front-to-back CSS order. The engine fetches/decodes it and composes a
     /// per-box bitmap (honoring size/repeat/position) the painter blits as the background.
-    pub background_image: Option<style::BgImage>,
+    pub background_images: Vec<style::BgImage>,
 }
 
 impl Default for PaintStyle {
@@ -213,6 +215,7 @@ impl Default for PaintStyle {
             vertical_align: style::VerticalAlign::Baseline,
             white_space: style::WhiteSpace::Normal,
             word_break: style::WordBreak::Normal,
+            emergency_wrap: false,
             opacity: 1.0,
             visible: true,
             pointer_events_none: false,
@@ -311,6 +314,8 @@ pub struct LayoutBox {
     pub may_overflow_vertically: bool,
     /// Preserve flex/grid item stack levels when moved to an ancestor paint context.
     pub(crate) stacked_item: bool,
+    /// A collapsed separator after an atomic inline, consumed only if another item follows on the line.
+    pub(crate) trailing_space: bool,
     /// CSS pixels available below a sticky box in its original containing block.
     pub(crate) sticky_travel: f32,
     /// The inline whose anonymous block contains this in-flow block. Its
@@ -334,6 +339,8 @@ pub struct LayoutBox {
     pub used_margins: Option<[f32; 4]>,
     /// Width in CSS pixels for an explicit ch length.
     pub measured_ch_width: Option<f32>,
+    /// The selected face's measured limit overrides the cascade's half-em estimate.
+    pub(crate) measured_ch_max_width: Option<f32>,
     /// Resolved grid line positions for grid containers, used by abspos grid children.
     pub grid_geometry: Option<GridGeometry>,
     /// Keep generated boxes out of DOM geometry while retaining their computed style.
@@ -347,6 +354,12 @@ pub(crate) enum GeneratedPseudo {
 }
 
 impl LayoutBox {
+    pub(crate) fn max_width(&self, cs: &style::ComputedStyle) -> Option<style::SizeConstraint> {
+        self.measured_ch_max_width
+            .map(style::SizeConstraint::Px)
+            .or(cs.max_width)
+    }
+
     pub fn new(content: BoxContent, style: PaintStyle, node: Option<dom::NodeId>) -> Self {
         LayoutBox {
             dimensions: Dimensions::default(),
@@ -356,6 +369,7 @@ impl LayoutBox {
             children: Vec::new(),
             may_overflow_vertically: false,
             stacked_item: false,
+            trailing_space: false,
             sticky_travel: 0.,
             split_inline_parent: None,
             children_collapse_through: false,
@@ -364,6 +378,7 @@ impl LayoutBox {
             used_insets: None,
             used_margins: None,
             measured_ch_width: None,
+            measured_ch_max_width: None,
             grid_geometry: None,
             generated_pseudo: None,
         }

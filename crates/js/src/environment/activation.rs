@@ -469,7 +469,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         ("__setSelectIndex", 2),
     ] {
         let f = ctx.new_native_fn(op, n, Rc::new(move |ctx, _, args| control(ctx, op, args)));
-        hidden(ctx, g, op, f)?;
+        set_host_value(ctx, op, f)?;
     }
     keyboard::install(ctx, g)
 }

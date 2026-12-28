@@ -1292,6 +1292,23 @@ mod tests {
     }
 
     #[test]
+    fn max_width_uses_the_font_advance_before_border_box_and_min_width_clamps() {
+        for (minimum, expected) in [(0, 696.), (710, 710.)] {
+            let mut doc = dom::Document::new();
+            let block = doc.append_element(doc.root(), "div");
+            set_attr(
+                &mut doc,
+                block,
+                "style",
+                &format!("width:880px;max-width:58ch;font-size:20px;box-sizing:border-box;padding:10px;min-width:{minimum}px"),
+            );
+            let styles = style::cascade(&doc, &[]);
+            let root = layout_document(&doc, &styles, 1280., 900., &Stub, &HashMap::new(), None);
+            assert_eq!(rect_of(&root, block).width, expected);
+        }
+    }
+
+    #[test]
     fn character_width_overrides_intrinsic_text_control_columns() {
         for (tag, attr) in [("input", "size"), ("textarea", "cols")] {
             let mut doc = dom::Document::new();

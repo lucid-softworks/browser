@@ -167,7 +167,7 @@ fn instruction(ctx: &mut Ctx, _: Value, args: &[Value]) -> Js {
         &mut rv,
     );
     let pi = wrappers::wrap(ctx, Undefined, &[rv.finish()?, Undefined])?;
-    let add = ctx.member_get(&ctx.global_this(), "__addPartialMethods")?;
+    let add = host_get(ctx, "__addPartialMethods");
     if add.is_callable() {
         ctx.invoke(add, Undefined, std::slice::from_ref(&pi))?;
     }
@@ -188,7 +188,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     let names = ctx.new_object_with_proto(&Null);
     ctx.set_realm_value_for_host(g, "browser.names", names.clone());
     ctx.set_realm_value_for_host(g, "browser.nodeToken", token.clone());
-    wrappers::hidden(ctx, g, "__nodeRealmToken", token.clone())?;
+    set_host_value(ctx, "__nodeRealmToken", token.clone())?;
     wrappers::hidden(ctx, &doc, "__nodeRealmToken", token)?;
     wrappers::hidden(ctx, &doc, "__node", Num(0.))?;
     wrappers::hidden(ctx, &doc, "nodeType", Num(9.))?;
@@ -204,7 +204,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
             }
         }),
     );
-    wrappers::hidden(ctx, g, "__wrapNode", f)?;
+    set_host_value(ctx, "__wrapNode", f)?;
     for op in ["lookupNamespaceURI", "lookupPrefix", "isDefaultNamespace"] {
         let f = ctx.new_native_fn(
             op,
@@ -237,7 +237,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
     }
     let f = ctx.new_native_fn("createDocumentType", 3, Rc::new(doctype));
     wrappers::hidden(ctx, &doc, "createDocumentType", f.clone())?;
-    wrappers::hidden(ctx, g, "__createDocumentTypeNode", f)?;
+    set_host_value(ctx, "__createDocumentTypeNode", f)?;
     let f = ctx.new_native_fn("createProcessingInstruction", 2, Rc::new(instruction));
     wrappers::hidden(ctx, &doc, "createProcessingInstruction", f)?;
     let f = ctx.new_native_fn(
@@ -245,7 +245,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
         0,
         Rc::new(|ctx, _, _| Err(exception(ctx, false))),
     );
-    wrappers::hidden(ctx, g, "__invalidCharacterError", f)?;
+    set_host_value(ctx, "__invalidCharacterError", f)?;
     for (key, lowercase) in [
         ("__createElementWithNs", true),
         ("__createElementCasePreserving", false),
@@ -273,7 +273,7 @@ pub(super) fn install(ctx: &mut Ctx, g: &Value) -> Js<()> {
                 )
             }),
         );
-        wrappers::hidden(ctx, g, key, f)?;
+        set_host_value(ctx, key, f)?;
     }
     transfer::install(ctx, &doc)?;
     document_nodes(ctx, &doc)?;

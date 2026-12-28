@@ -81,9 +81,7 @@ pub(crate) fn prepare_environment(scope: &mut Ctx, url: &str) -> Result<(), &'st
 fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
     let global = scope.global_this();
     let page_url = js_str(scope, url);
-    scope
-        .member_set(&global, "__pageURL", page_url)
-        .map_err(|_| "browser bootstrap: set URL")?;
+    set_host_value(scope, "__pageURL", page_url).map_err(|_| "browser bootstrap: set URL")?;
     *host_state(scope).page_url.borrow_mut() = url.to_string();
     let (vw, vh, dpr) = device_metrics();
     for (name, num) in [
@@ -92,12 +90,19 @@ fn configure_page(scope: &mut Ctx, url: &str) -> Result<(), &'static str> {
         ("innerHeight", vh),
         ("outerHeight", vh),
         ("devicePixelRatio", dpr),
-        ("__responseBodySize", response_body_size() as f64),
     ] {
         scope
             .member_set(&global, name, Value::Num(num))
             .map_err(|_| "browser bootstrap: set metrics")?;
     }
+    set_host_value(
+        scope,
+        "__responseBodySize",
+        Value::Num(response_body_size() as f64),
+    )
+    .map_err(|_| "browser bootstrap: set metrics")?;
+    #[cfg(test)]
+    crate::expose_host_table_for_tests(scope);
     Ok(())
 }
 
@@ -241,6 +246,10 @@ pub(crate) fn drain_event_loop(
     let mut budget = idle_budget;
     let mut iterations = 0usize;
     let mut did_work = false;
+    // One socket budget per interactive turn, including the final sweep.
+    // A timer that schedules another timer may otherwise consume a new
+    // batch on every pass through this loop before the host can paint.
+    let mut ws_evt_rx = ws_evt_rx;
     // Outstanding async fetches across all dedicated workers (updated each pass by pump_workers); the
     // loop stays alive on the network budget while either the page or a worker has requests pending.
     let mut worker_in_flight = 0usize;
@@ -265,6 +274,9 @@ pub(crate) fn drain_event_loop(
         // long-lived, so this never gates the loop (no `in_flight`); events simply arrive within
         // ~one drain pass. A delivered handler may queue microtasks, so checkpoint after.
         if deliver_ws_events(scope, ws_evt_rx) {
+            if render_turn {
+                ws_evt_rx = None;
+            }
             did_work = true;
             microtask_checkpoint(scope);
         }
@@ -312,7 +324,7 @@ pub(crate) fn drain_event_loop(
             did_work |= ran || wran;
             microtask_checkpoint(scope);
             // Let cooperative schedulers resume work within this frame.
-            // Yield at a DOM change or a pending animation frame, and keep
+            // Yield at a DOM change or a due animation frame, and keep
             // the microtask checkpoint above between individual tasks.
             if tick
                 && ran
@@ -320,7 +332,7 @@ pub(crate) fn drain_event_loop(
                 && iterations < EVENT_LOOP_CAP
                 && start.elapsed() < std::time::Duration::from_millis(12)
                 && initial_version == Some(host_state(scope).dom_version.get())
-                && !timers::has_frame(scope)
+                && !timers::frame_due(scope)
             {
                 continue;
             }
@@ -460,8 +472,8 @@ pub(crate) fn drain_event_loop(
     }
     // Collect timer/microtask errors recorded JS-side.
     let mut extra: Vec<String> = Vec::new();
-    let global = scope.global_this();
-    if let Ok(errors) = scope.member_get(&global, "__timerErrors") {
+    let errors = host_get(scope, "__timerErrors");
+    {
         let len = scope
             .member_get(&errors, "length")
             .ok()
@@ -571,7 +583,11 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
         Some(rx) => rx,
         None => return false,
     };
-    let mut any = false;
+    // An active socket can refill the queue faster than handlers drain it.
+    // Let live tabs paint between bursts, leaving remaining events in order.
+    let interactive = scope.op_state().has::<RenderTurns>();
+    let start = std::time::Instant::now();
+    let mut delivered = 0;
     while let Ok((id, kind, payload)) = rx.try_recv() {
         // On close, drop the outgoing sender for this id (the socket thread is finishing).
         if kind == 3 {
@@ -580,9 +596,15 @@ pub(crate) fn deliver_ws_events(scope: &mut Ctx, ws_evt_rx: Option<&Receiver<WsE
             }
         }
         deliver_ws_event(scope, id, kind, &payload);
-        any = true;
+        microtask_checkpoint(scope);
+        delivered += 1;
+        if interactive
+            && (delivered >= 64 || start.elapsed() >= std::time::Duration::from_millis(4))
+        {
+            break;
+        }
     }
-    any
+    delivered > 0
 }
 
 /// Dispatch one WebSocket event to JS by calling `__wsDeliver(id, kind, payload)` with the payload

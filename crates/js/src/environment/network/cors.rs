@@ -219,6 +219,13 @@ impl Request {
         Ok(())
     }
     pub(super) fn send(&mut self, ctx: &mut Ctx, body: &Value, sync: bool) -> Js {
+        // A `file:` target is only reachable from a `file:` initiator (the local-scheme rule).
+        // Reject it here rather than in `new` so redirects are covered too: `step` re-runs `send`
+        // after each hop with the redirected URL. The primitives enforce the same rule, so calling
+        // `__request`/`__fetch` directly cannot bypass it.
+        if crate::local_file_blocked(ctx, &self.url) {
+            return Err(failed(ctx));
+        }
         let transport = if sync { "__request" } else { "__startFetch" };
         if self.cross {
             match self.mode.as_str() {

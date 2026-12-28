@@ -815,6 +815,25 @@ mod tests {
     }
 
     #[test]
+    fn clamp_length_folds_absolute_bounds_and_preserves_context() {
+        let mut e = load_rendered("<div></div>", "clamp.html", 320, 200);
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const s=document.querySelector('div').style;
+            return ['clamp(1px, 2px, 3px)', 'clamp(30px, 40px, 20px)',
+                'calc(0px - clamp(1px, 1in, none))', 'clamp(none, 3px, 2px)',
+                'calc(clamp(1px, 1em, 1vh))', 'calc(clamp(1px, 1em, 1vh) + 2px)'].map(value=>{
+                    s.marginTop=value;
+                    return s.marginTop;
+                }).join('|');
+        })()"#
+            ),
+            "calc(2px)|calc(30px)|calc(-96px)|calc(2px)|clamp(1px, 1em, 1vh)|calc(clamp(1px, 1em, 1vh) + 2px)"
+        );
+    }
+
+    #[test]
     fn progress_folds_constants_and_defers_relative_lengths() {
         let mut e = load_rendered("<div></div>", "css-progress.html", 320, 200);
         assert_eq!(
@@ -2021,6 +2040,38 @@ mod tests {
                 "right"
             ]
         );
+    }
+
+    #[test]
+    fn max_width_ch_uses_the_selected_fonts_zero_advance() {
+        let mut e = load_rendered(
+            r#"<!doctype html><style>
+                main { width:880px; font-family:monospace; font-size:14px; line-height:23px }
+                #sample { width:58ch; height:1px }
+                #intro { max-width:58CH }
+            </style>
+            <main><div id="sample"></div><div id="intro">
+            0000000000000000000000000000000000000000
+            0000000000000000000000000000000000000000
+            0000000000000000000000000000000000000000
+            </div></main>"#,
+            "browser-max-width-ch.html",
+            1280,
+            800,
+        );
+        assert_eq!(e.console_eval(r#"(()=>{
+            const intro=document.querySelector('#intro'), sample=document.querySelector('#sample');
+            const matches=()=>{
+                const width=sample.getBoundingClientRect().width;
+                const box=intro.getBoundingClientRect();
+                return Math.abs(box.width-width)<0.01 && Math.abs(parseFloat(getComputedStyle(intro).maxWidth)-width)<0.01 && box.height===69;
+            };
+            const first=matches();
+            document.querySelector('main').style.fontSize='18px';
+            const resized=matches();
+            intro.style.maxWidth='none';
+            return [first,resized,intro.getBoundingClientRect().width,getComputedStyle(intro).maxWidth].join();
+        })()"#), "true,true,880,none");
     }
 
     #[test]
@@ -4859,6 +4910,31 @@ mod tests {
     }
 
     #[test]
+    fn right_floated_inline_flex_link_aligns_to_its_column_and_exposes_float() {
+        let mut e = load_rendered(
+            r#"<style>
+              main { display:grid; grid-template-columns: 558px 558px }
+              section { padding:8px 24px }
+              .action { float:right; display:inline-flex; align-items:center; padding:6px 12px }
+            </style><main><div></div><section id="column">
+              <p>Start here</p><a id="quick" class="action" href="/start">Quickstart<svg width="24" height="24"></svg></a>
+            </section></main>"#,
+            "browser_float_inline_flex.html",
+            1280,
+            800,
+        );
+        let column = e
+            .node_device_rect(e.node_by_attr_id("column").unwrap())
+            .unwrap();
+        let button = e
+            .node_device_rect(e.node_by_attr_id("quick").unwrap())
+            .unwrap();
+        assert!(button.width > 24. && button.width < column.width / 2.);
+        assert!((button.x + button.width - (column.x + column.width - 24.)).abs() < 0.01);
+        assert_eq!(e.console_eval("const s=getComputedStyle(quick); [s.float,s.cssFloat,s.getPropertyValue('float'),s.display].join()"), "right,right,right,flex");
+    }
+
+    #[test]
     fn max_content_grid_keeps_implicit_columns_in_a_clipped_strip() {
         let mut e = load_rendered(
             r#"<!doctype html><style>
@@ -4955,6 +5031,64 @@ mod tests {
             600,
         );
         assert_eq!(e.console_eval("[small,large].map(n=>[n.firstChild.getBoundingClientRect().width,n.lastChild.getBoundingClientRect().x,getComputedStyle(n).gridTemplateColumns].join()).join('|')"),"752,776,752px 196px|948,972,948px 196px");
+    }
+
+    #[test]
+    fn live_chat_aligns_badges_and_prefers_real_word_breaks() {
+        let mut e = load_rendered(
+            r#"<style>
+                main {width:180px; overflow:hidden; font: 14px/20px sans-serif; overflow-wrap:break-word}
+                i {display:inline-block; width:12px; height:12px; vertical-align:middle}
+                .big {width:28px; height:28px} .bottom {vertical-align:bottom}
+            </style><main></main>"#,
+            "chat-inline-badges.html",
+            320,
+            420,
+        );
+        e.console_eval(r#"
+            const chat = document.querySelector('main');
+            chat.innerHTML = '<div id="row"><i id="small"></i><i id="adjacent"></i> <i id="gap"></i> Sam: <i id="large" class="big"></i><i id="bottom" class="bottom"></i></div>' +
+                '<div id="long">Sam: <span id="word">' + 'W'.repeat(50) + '</span></div>';
+        "#);
+        e.tick();
+        e.render();
+        assert_eq!(
+            e.console_eval(
+                r#"(() => {
+            const box = id => document.getElementById(id).getBoundingClientRect();
+            const center = id => box(id).y + box(id).height / 2;
+            return [Math.abs(center('small') - center('large')) < 0.1,
+                box('bottom').bottom === box('row').bottom,
+                box('adjacent').left === box('small').right,
+                box('gap').left > box('adjacent').right,
+                box('word').top >= box('long').top + 19].join();
+        })()"#
+            ),
+            "true,true,true,true,true"
+        );
+    }
+
+    #[test]
+    fn incoming_long_messages_wrap_inside_a_clipped_column() {
+        let mut e = load_rendered(
+            r#"<style>
+            main { width:100px; overflow:hidden; line-height:20px; font-size:16px }
+            .wrap { overflow-wrap:break-word } .preserve { word-wrap:anywhere; white-space:pre-wrap }
+            .single { white-space:nowrap } i { display:inline-block; width:16px; height:12px }
+            </style><main><div class="wrap"></div><div class="preserve"></div>
+            <div class="wrap single"></div><div></div></main>"#,
+            "browser_message_wrapping.html",
+            340,
+            420,
+        );
+        e.console_eval(
+            r#"for (const row of document.querySelectorAll('main div')) {
+             row.innerHTML = '<i></i><span>ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789</span>'
+        }"#,
+        );
+        e.tick();
+        e.render();
+        assert_eq!(e.console_eval("Array.from(document.querySelectorAll('main div'), row => row.getBoundingClientRect().height > 40).join()"), "true,true,false,false");
     }
 
     #[test]
@@ -7377,6 +7511,36 @@ mod tests {
     }
 
     #[test]
+    fn layered_url_backgrounds_keep_each_images_size_position_and_repeat() {
+        let image = |color: &str| {
+            format!(
+                r#"url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='{color}'/%3E%3C/svg%3E")"#
+            )
+        };
+        let html = format!(
+            r#"<style>
+            body {{margin:0}}
+            div {{
+                width:100px;height:80px;background-color:black;
+                background-repeat:no-repeat,no-repeat;
+                background-size:20px 10px, 60px 40px, cover;
+                background-image:{},{},{};
+                background-position:center, bottom right, top right;
+                background-blend-mode:normal, lighten, normal
+            }}</style><div></div>"#,
+            image("red"),
+            image("lime"),
+            image("blue")
+        );
+        let e = load_rendered(&html, "browser-background-layers.html", 120, 90);
+        assert_eq!(px_at(&e, 50, 42), (255, 0, 0));
+        assert_eq!(px_at(&e, 20, 15), (0, 0, 255));
+        assert_eq!(px_at(&e, 80, 60), (0, 255, 255));
+        assert_eq!(px_at(&e, 20, 60), (0, 0, 255));
+        assert_eq!(px_at(&e, 80, 20), (0, 0, 255));
+    }
+
+    #[test]
     fn translucent_background_blends_without_dimming_children() {
         let html = r#"<html><body style="margin:0;background:white">
           <div style="width:100px;height:80px;background:rgba(0,0,0,.1)">
@@ -7825,17 +7989,13 @@ mod tests {
 
     #[test]
     fn xhr_rejects_invalid_headers_before_mutating_the_request() {
-        let mut e = load_rendered(
-            r#"<script>
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let html = r#"<script>
             const errors = [];
-            const request = window.__request;
-            let sent;
-            window.__request = function(method,url,body,headers) {
-                sent = JSON.parse(headers);
-                return request(method,url,body,headers);
-            };
             const x = new XMLHttpRequest();
-            x.open("GET", "data:text/plain,ok", false);
+            x.open("GET", "/submit", false);
             x.setRequestHeader("X-Test","first");
             for (const [key,value] of [["X-Test:bad","bad"], ["X-Test","a\nb"], ["","bad"],
                 ["X-\u00ff","bad"], ["X-\u0100","bad"], ["X-Test","\u0100"]]) {
@@ -7844,16 +8004,56 @@ mod tests {
             x.setRequestHeader("x-test","  second\t");
             x.setRequestHeader("X-Token!","valid");
             x.send();
-        </script>"#,
-            "xhr-header-name.html",
-            320,
-            200,
-        );
+            document.title = errors.join(',');
+        </script>"#;
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = captured.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            )
+            .unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let lines = BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            *seen.lock().unwrap() = lines;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+            .unwrap();
+        });
+        let mut e = Engine::new();
+        e.set_viewport(320, 200, 1.0);
         assert_eq!(
-            e.console_eval("errors.join(',')"),
+            e.load_url(&format!("http://{addr}/xhr-header-name.html")),
+            0
+        );
+        server.join().unwrap();
+        assert_eq!(
+            e.console_eval("document.title"),
             "SyntaxError,SyntaxError,SyntaxError,SyntaxError,TypeError,TypeError"
         );
-        assert_eq!(e.console_eval("Object.keys(sent).filter(k => !k.startsWith('X-Lucid-')).sort().map(k => k + ':' + sent[k]).join('|')"),"X-Test:first, second|X-Token!:valid");
+        let lines = captured.lock().unwrap();
+        let header = |name: &str| {
+            lines
+                .iter()
+                .find(|l| {
+                    l.split_once(':')
+                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(name))
+                })
+                .map(|l| l.split_once(':').unwrap().1.trim().to_string())
+        };
+        assert_eq!(header("X-Test").as_deref(), Some("first, second"));
+        assert_eq!(header("X-Token!").as_deref(), Some("valid"));
     }
 
     #[test]
@@ -11093,6 +11293,20 @@ mod tests {
             // The top-right rounded cutout remains outside the border.
             assert!(px_rgb(&fb, 58, 22)[0] > 0, "{shadow}");
         }
+    }
+
+    #[test]
+    fn box_shadow_validates_the_entire_list_before_replacing_it() {
+        let mut e = load_rendered("<div></div>", "box-shadow-validation.html", 320, 200);
+        assert_eq!(e.console_eval(r#"(()=>{
+            const s=document.querySelector('div').style;
+            s.boxShadow='inset 1px -2px red, 3px 4px 0 -5px';
+            for(const value of ['auto','1px','inset 1px inset 2px','red 1px 2px, 4px 2px -3px','1px 2px,','1px red 2px','2px 3px 0 1px 5px']){
+                if(CSS.supports('box-shadow',value))return value;
+                s.boxShadow=value;
+            }
+            return s.boxShadow;
+        })()"#),"red 1px -2px inset, 3px 4px 0px -5px");
     }
 
     #[test]

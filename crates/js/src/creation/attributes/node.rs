@@ -114,7 +114,7 @@ fn access(ctx: &mut Ctx, attr: Value, op: &str, args: &[Value]) -> Js {
             if op == "isSameNode" {
                 return Ok(Bool(false));
             }
-            let f = ctx.member_get(&ctx.global_this(), "__nodesEqual")?;
+            let f = host_get(ctx, "__nodesEqual");
             return ctx.invoke(f, Undefined, &[attr, a.clone()]);
         }
         _ => {}
@@ -289,7 +289,11 @@ pub(super) fn factories(ctx: &mut Ctx, g: &Value) -> Js<()> {
                 create(ctx, name, initial)
             }),
         );
-        wrappers::hidden(ctx, if n == 5 { g } else { &doc }, op, f)?;
+        if n == 5 {
+            set_host_value(ctx, op, f)?;
+        } else {
+            wrappers::hidden(ctx, &doc, op, f)?;
+        }
     }
     Ok(())
 }

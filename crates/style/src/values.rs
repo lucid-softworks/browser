@@ -445,6 +445,7 @@ pub struct ComputedStyle {
     pub width_pct_offset: f32,
     /// Font-relative counts resolved using the selected face at layout time.
     pub width_ch: Option<f32>,
+    pub max_width_ch: Option<f32>,
     pub margin_ch: [f32; 4],
     /// Percentage points, in top, right, bottom, left order.
     pub margin_pct: [Option<f32>; 4],
@@ -903,13 +904,10 @@ pub enum BgRepeat {
     NoRepeat,
 }
 
-/// A resolved `background-image: url(...)` layer for painting. Gradients use `background_gradient`;
-/// this is only for raster/SVG image sources. Multiple comma-separated layers collapse to the first.
-/// `position` is each axis as a fraction 0..1 (the CSS percentage convention: the image's f-point
-/// aligns to the box's f-point). Out of scope: explicit length positions/sizes, multiple layers,
-/// `background-attachment`, `background-origin`/`-clip` (painted in the border box).
+/// A resolved URL background layer, including the longhands that apply to it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BgImage {
+    pub lighten: bool,
     /// The image source url (quotes stripped, `var()` resolved): a `data:` URL or a URL to fetch.
     pub url: String,
     pub size: BgSize,

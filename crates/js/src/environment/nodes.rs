@@ -202,7 +202,7 @@ pub(super) fn by_id(ctx: &mut Ctx, obj: Value, args: &[Value]) -> Js {
 pub(crate) fn install(ctx: &mut Ctx) -> Js<()> {
     let g = ctx.global_this();
     let equal = ctx.new_native_fn("__nodesEqual", 2, Rc::new(equal));
-    hidden(ctx, &g, "__nodesEqual", equal)?;
+    set_host_value(ctx, "__nodesEqual", equal)?;
     let api = wrappers::Interfaces::new(ctx)?;
     api.install(ctx, "EventTarget", None, false)?;
     api.install(ctx, "Node", Some("EventTarget"), false)?;

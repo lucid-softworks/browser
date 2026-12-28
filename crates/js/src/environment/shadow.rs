@@ -119,11 +119,10 @@ fn create_root(ctx: &mut Ctx, host: Value, mode: &str, options: Options, declara
     collections::reflect(ctx, "setPrototypeOf", &[root.clone(), proto])?;
     wrappers::getter(ctx, &root, "nodeType", Num(11.));
     wrappers::getter(ctx, &root, "nodeName", Value::str("#document-fragment"));
-    let g = ctx.global_this();
     let mut ids = global(ctx, "__shadowRootIds")?;
     if ids.as_obj().is_none() {
         ids = ctx.new_object_with_proto(&Null);
-        hidden(ctx, &g, "__shadowRootIds", ids.clone())?;
+        set_host_value(ctx, "__shadowRootIds", ids.clone())?;
     }
     let raw = ctx.member_get(&root, "__node")?;
     let id = wrappers::node_id(ctx, &raw).ok_or(Undefined)?;
@@ -147,7 +146,7 @@ fn create_root(ctx: &mut Ctx, host: Value, mode: &str, options: Options, declara
         .as_num_opt()
         .unwrap_or_default()
         + 1.;
-    hidden(ctx, &g, "__shadowHostSeq", Num(seq))?;
+    set_host_value(ctx, "__shadowHostSeq", Num(seq))?;
     invoke(
         ctx,
         &host,

@@ -230,10 +230,26 @@ pub(crate) fn install_event_target(ctx: &mut Ctx) -> Js<()> {
     Ok(())
 }
 
+/// Internal slot access: the page global (window) keeps its slots in host storage so page
+/// scripts cannot read or overwrite them; other objects use hidden properties.
+pub(crate) fn slot_get(ctx: &mut Ctx, obj: &Value, key: &str) -> Js<Value> {
+    if key.starts_with("__") && ctx.values_strict_equal(obj, &ctx.global_this()) {
+        return Ok(host_get(ctx, key));
+    }
+    ctx.member_get(obj, key)
+}
+
+pub(crate) fn slot_set(ctx: &mut Ctx, obj: &Value, key: &str, value: Value) -> Js<()> {
+    if key.starts_with("__") && ctx.values_strict_equal(obj, &ctx.global_this()) {
+        return set_host_value(ctx, key, value);
+    }
+    wrappers::hidden(ctx, obj, key, value)
+}
+
 /// Allocate private listener storage without shadowing inherited EventTarget methods.
 pub(crate) fn init_listeners(ctx: &mut Ctx, obj: &Value) -> Js<()> {
     let owner = ctx.new_object_with_proto(&Null);
-    wrappers::hidden(ctx, obj, "__listeners", owner.clone())?;
+    slot_set(ctx, obj, "__listeners", owner.clone())?;
     register_target(ctx, obj, owner)
 }
 
@@ -265,7 +281,7 @@ pub(crate) fn register_target(ctx: &mut Ctx, obj: &Value, owner: Value) -> Js<()
 pub(super) fn listener_owner(ctx: &mut Ctx, obj: &Value) -> Js {
     // Reading the slot materializes deferred collection entries. A forwarding
     // proxy can see the same slot, but only the registered wrapper is a target.
-    let owner = ctx.member_get(obj, "__listeners")?;
+    let owner = slot_get(ctx, obj, "__listeners")?;
     ctx.object_addr(obj)
         .and_then(|key| ctx.op_state().get::<Targets>()?.0.get(&key))
         .filter(|(target, _)| target.upgrade().is_some())
@@ -275,7 +291,7 @@ pub(super) fn listener_owner(ctx: &mut Ctx, obj: &Value) -> Js {
 }
 
 pub(crate) fn target(ctx: &mut Ctx, obj: &Value) -> Js<()> {
-    if obj.as_obj().is_none() || flag(ctx, obj, "__listeners")? {
+    if obj.as_obj().is_none() || !matches!(slot_get(ctx, obj, "__listeners")?, Undefined) {
         return Ok(());
     }
     init_listeners(ctx, obj)?;
@@ -340,7 +356,7 @@ pub(super) fn install(ctx: &mut Ctx, methods: Value) -> Js<()> {
             wrappers::hidden(ctx, &g, key, Null)?;
         }
     }
-    wrappers::hidden(ctx, &g, "__windowReflectedBodyHandlers", reflected)?;
+    set_host_value(ctx, "__windowReflectedBodyHandlers", reflected)?;
     let target_ctor = environment::constructor(ctx, "EventTarget", 0, |ctx, obj, _| {
         target(ctx, obj)?;
         Ok(Undefined)
