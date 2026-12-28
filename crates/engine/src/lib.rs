@@ -7261,6 +7261,53 @@ mod tests {
     }
 
     #[test]
+    fn worker_fetch_and_xhr_preserve_http_response_bodies() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let segment = [0, 255, 128, 65].repeat(65536);
+            for mut socket in listener.incoming().take(5).map(Result::unwrap) {
+                let mut lines = BufReader::new(&socket).lines().map_while(Result::ok);
+                let request = lines.next().unwrap();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+                let (mime, body): (_, &[u8]) = match request.split_whitespace().nth(1).unwrap() {
+                    "/" => ("text/html", br#"<script>
+                        var results = {}, worker = new Worker('/worker.js');
+                        worker.onmessage = e => results.worker = e.data;
+                        for (const type of ['text', 'blob']) {
+                            const x = new XMLHttpRequest();
+                            x.open('GET', '/' + type);
+                            x.responseType = type;
+                            x.onload = async () => results[type] = type === 'text' ? x.responseText :
+                                new Uint8Array(await x.response.arrayBuffer()).join(',');
+                            x.send();
+                        }
+                    </script>"#),
+                    "/worker.js" => ("text/javascript", br#"
+                        fetch('/bytes').then(r => r.arrayBuffer()).then(buffer => {
+                            const bytes = new Uint8Array(buffer);
+                            postMessage([bytes.length, ...bytes.slice(-4)].join(','));
+                        });"#),
+                    "/bytes" => ("application/octet-stream", &segment),
+                    "/blob" => ("application/octet-stream", &segment[..4]),
+                    "/text" => ("text/plain; charset=utf-8", "café".as_bytes()),
+                    _ => panic!("{request}"),
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                socket.write_all(body).unwrap();
+            }
+        });
+        let mut e = Engine::new();
+        assert_eq!(e.load_url(&format!("http://{addr}/")), 0);
+        assert_eq!(
+            e.console_eval("[results.worker,results.text,results.blob].join('|')"),
+            "262144,0,255,128,65|café|0,255,128,65"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn plain_text_navigation_preserves_literal_content() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7323,10 +7370,10 @@ mod tests {
             r#"{"Referer":"https://example.org/"}"#,
         )
         .unwrap();
-        assert!(
-            response.contains(&format!("http://{addr}/final")),
-            "{response}"
-        );
+        let js::FetchResponse::Http { url, .. } = response else {
+            panic!("expected an HTTP response")
+        };
+        assert_eq!(url, format!("http://{addr}/final"));
         server.join().unwrap();
     }
 
