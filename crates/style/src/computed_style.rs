@@ -509,6 +509,12 @@ impl ComputedStyle {
             .to_string(),
             "position-area" | "position-try-fallbacks" | "anchor-name" => "none".into(),
             "position-anchor" => "auto".into(),
+            "float" => match self.float {
+                Float::None => "none",
+                Float::Left => "left",
+                Float::Right => "right",
+            }
+            .to_string(),
             "position" => match self.position {
                 Position::Static => "static",
                 Position::Relative => "relative",

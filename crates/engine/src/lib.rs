@@ -4859,6 +4859,31 @@ mod tests {
     }
 
     #[test]
+    fn right_floated_inline_flex_link_aligns_to_its_column_and_exposes_float() {
+        let mut e = load_rendered(
+            r#"<style>
+              main { display:grid; grid-template-columns: 558px 558px }
+              section { padding:8px 24px }
+              .action { float:right; display:inline-flex; align-items:center; padding:6px 12px }
+            </style><main><div></div><section id="column">
+              <p>Start here</p><a id="quick" class="action" href="/start">Quickstart<svg width="24" height="24"></svg></a>
+            </section></main>"#,
+            "browser_float_inline_flex.html",
+            1280,
+            800,
+        );
+        let column = e
+            .node_device_rect(e.node_by_attr_id("column").unwrap())
+            .unwrap();
+        let button = e
+            .node_device_rect(e.node_by_attr_id("quick").unwrap())
+            .unwrap();
+        assert!(button.width > 24. && button.width < column.width / 2.);
+        assert!((button.x + button.width - (column.x + column.width - 24.)).abs() < 0.01);
+        assert_eq!(e.console_eval("const s=getComputedStyle(quick); [s.float,s.cssFloat,s.getPropertyValue('float'),s.display].join()"), "right,right,right,flex");
+    }
+
+    #[test]
     fn max_content_grid_keeps_implicit_columns_in_a_clipped_strip() {
         let mut e = load_rendered(
             r#"<!doctype html><style>

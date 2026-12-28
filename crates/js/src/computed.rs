@@ -76,6 +76,9 @@ fn readonly(ctx: &mut Ctx) -> Js {
     )?)
 }
 pub(crate) fn kebab(key: &str) -> String {
+    if key == "cssFloat" {
+        return "float".into();
+    }
     if key.starts_with("--") {
         return key.to_owned();
     }
