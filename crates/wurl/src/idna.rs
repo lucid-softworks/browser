@@ -273,6 +273,20 @@ fn valid_label(chars: &[char], check_bidi: bool) -> bool {
 
 /// UTS-46 ToASCII (the host parser's domain-to-ASCII step).
 pub(crate) fn domain_to_ascii(domain: &str) -> Result<String, ()> {
+    // Ordinary ASCII hostnames are already NFC and cannot trigger the bidi rules.
+    // An ACE label anywhere can change validation of the entire domain.
+    if !domain.is_empty()
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && !domain.split('.').any(|label| {
+            label
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+        })
+    {
+        return Ok(domain.to_ascii_lowercase());
+    }
     // 1. Map (and reject disallowed code points).
     let mut mapped = String::with_capacity(domain.len());
     for c in domain.chars() {

@@ -1496,6 +1496,20 @@ mod unit {
     }
 
     #[test]
+    fn ascii_domains_preserve_empty_labels_and_validate_ace() {
+        use crate::idna::domain_to_ascii;
+        assert_eq!(domain_to_ascii("A-1..EXAMPLE."), Ok("a-1..example.".into()));
+        assert_eq!(domain_to_ascii(""), Err(()));
+        assert_eq!(domain_to_ascii("example.Xn--"), Err(()));
+        assert_eq!(
+            domain_to_ascii("XN--BCHER-KVA.Example"),
+            Ok("xn--bcher-kva.example".into())
+        );
+        // The decoded RTL label makes the leading digit in the first label invalid.
+        assert_eq!(domain_to_ascii("1.xn--4db"), Err(()));
+    }
+
+    #[test]
     fn idna_and_ipv4_ipv6_hosts() {
         // A Unicode host Punycode-encodes to an all-ASCII xn-- label.
         let u = Url::parse("http://√.com/").unwrap();
