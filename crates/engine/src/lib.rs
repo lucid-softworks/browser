@@ -5585,6 +5585,32 @@ mod tests {
     }
 
     #[test]
+    fn svg_rect_hits_respect_stroke_edges_and_transform() {
+        let mut e = load_rendered(
+            r#"<body><svg id="view" width="220" height="160">
+        <rect id="box" x="40" y="40" width="100" height="50" fill="none" stroke="red" stroke-width="20" transform="translate(20 0)"/>
+        </svg></body>"#,
+            "svg-rect-hit.html",
+            320,
+            200,
+        );
+        assert_eq!(
+            e.console_eval(
+                r#"(()=>{
+            const bounds=document.querySelector('svg').getBoundingClientRect();
+            const hit=(x,y)=>document.elementFromPoint(x+bounds.left,y+bounds.top).id;
+            const results=[hit(49,30),hit(50,30),hit(70,50),hit(100,60)];
+            const rect=document.querySelector('rect');
+            rect.setAttribute('fill','green');results.push(hit(100,60));
+            rect.style.pointerEvents='none';results.push(hit(100,60));
+            return results.join(',');
+        })()"#
+            ),
+            "view,box,box,view,box,view"
+        );
+    }
+
+    #[test]
     fn point_queries_follow_clipping_before_and_after_script_layout() {
         let html = r#"<body style="margin:0">
         <div id="under" style="height:120px"></div>
